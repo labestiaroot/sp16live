@@ -1,5 +1,7 @@
 #!/bin/sh
-# BOOT-CONTRACT v0.2 POSIX launcher for SP16:LIVE v3 (Mainline Linux 6.12 LTS, armhf).
+# Dual-stage POSIX launcher for SP16:LIVE v3 (BusyBox 1.20.2 ash & Linux 6.12 LTS).
+# Stage 1 (Linux 3.0.* via Boot Menu v1.3.0): delegates to ../live-kernel/launch-kernel.sh --app sp16live.
+# Stage 2 (Linux 6.12.* via BOOT-CONTRACT v0.2 / sp16-app-init.sh): launches bundled armhf sp16live.
 # Hardware-safety contract:
 # - Sole watchdog owner is PID 1 /bin/sp16-wdog; never open the watchdog device.
 # - Never alter hardware codec/PLL4 state via alsactl.
@@ -7,6 +9,27 @@
 set -eu
 
 APP_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+
+if [ -n "${SP16LIVE_UNAME_R:-}" ]; then
+  KREL="${SP16LIVE_UNAME_R}"
+else
+  KREL="$(uname -r 2>/dev/null || echo "")"
+fi
+
+case "${KREL}" in
+  3.0.*)
+    LIVE_KERNEL_DIR="${APP_DIR}/../live-kernel"
+    if [ ! -d "${LIVE_KERNEL_DIR}" ] || [ ! -f "${LIVE_KERNEL_DIR}/launch-kernel.sh" ]; then
+      printf 'sp16live: Stage 1 kernel handoff requires %s/launch-kernel.sh (not found)\n' "${LIVE_KERNEL_DIR}" >&2
+      exit 2
+    fi
+    LIVE_KERNEL_DIR="$(CDPATH='' cd -- "${LIVE_KERNEL_DIR}" && pwd)"
+    BOOTMENU_APP_DIR="${LIVE_KERNEL_DIR}"
+    export BOOTMENU_APP_DIR
+    exec /bin/sh "${LIVE_KERNEL_DIR}/launch-kernel.sh" --app sp16live
+    ;;
+esac
+
 NEXT_FILE="${SP16_NEXT_PATH:-/run/sp16-next}"
 
 write_sp16_next() {

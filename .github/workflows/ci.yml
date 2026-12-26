@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - main
+    tags:
+      - 'v*'
   pull_request:
     branches:
       - main
@@ -137,7 +139,7 @@ jobs:
       - host-test-and-coverage
       - armhf-cross-and-qemu
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
@@ -150,7 +152,10 @@ jobs:
             libc6-armhf-cross \
             libgcc-s1-armhf-cross \
             binutils-arm-linux-gnueabihf \
-            qemu-user
+            qemu-user \
+            curl \
+            jq \
+            unzip
 
       - name: Download sp16live-armhf binary
         uses: actions/download-artifact@v4
@@ -173,8 +178,20 @@ jobs:
           mv -f dist/staging/sp16live-nightly-v3-612-armhf.tar.gz dist/out/sp16live-nightly-v3-612-armhf.tar.gz
           mv -f dist/staging/sp16live-nightly-v3-612-armhf.zip dist/out/sp16live-nightly-v3-612-armhf.zip
 
+      - name: Build plug-and-play ALL-IN-ONE FAT32 USB ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash scripts/package-usb-all-in-one.sh \
+            dist/bin/sp16live \
+            dist/usb-out \
+            --archive-name sp16live-usb-all-in-one-armhf
+          cp -f dist/usb-out/sp16live-usb-all-in-one-armhf.zip dist/out/sp16live-usb-all-in-one-armhf.zip
+          cp -f dist/usb-out/USB_SHA256SUMS.txt dist/out/USB_SHA256SUMS.txt
+
       - name: Upload bundle artifact for PR / manual runs
-        if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+        if: github.event_name != 'push' || (github.ref != 'refs/heads/main' && github.ref_type != 'tag')
         uses: actions/upload-artifact@v4
         with:
           name: sp16live-nightly-v3-612-armhf
@@ -194,7 +211,13 @@ jobs:
             echo "Automated nightly build of **SP16:LIVE v3** targeting Mainline Linux 6.12 LTS (\`armhf\`, \`BOOT-CONTRACT v0.2\`)."
             echo ""
             echo "- Commit: \`${GITHUB_SHA}\`"
-            echo "- Bundle layout: \`apps/sp16live/\` (\`app.ini\`, \`launch.sh\`, \`bin/sp16live\`, \`lib/{ld-linux-armhf.so.3,libc.so.6,libm.so.6,libgcc_s.so.1}\`, \`share/alsa/alsa.conf\`, \`SBOM.spdx.json\`, \`SHA256SUMS.txt\`)"
+            echo "- **Plug-and-play ALL-IN-ONE FAT32 USB ZIP**: \`sp16live-usb-all-in-one-armhf.zip\` (extract directly to FAT32 USB root -> plug into TORAIZ SP-16 -> select **SP16:LIVE v3**)"
+            echo "- Standalone app bundle layout: \`apps/sp16live/\` (\`app.ini\`, \`launch.sh\`, \`bin/sp16live\`, \`lib/{ld-linux-armhf.so.3,libc.so.6,libm.so.6,libgcc_s.so.1}\`, \`share/alsa/alsa.conf\`, \`SBOM.spdx.json\`, \`SHA256SUMS.txt\`)"
+            echo ""
+            echo "### \`USB_SHA256SUMS.txt\`"
+            echo '```text'
+            cat dist/out/USB_SHA256SUMS.txt
+            echo '```'
             echo ""
             echo "### \`apps/sp16live/SHA256SUMS.txt\`"
             echo '```text'
@@ -204,6 +227,8 @@ jobs:
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" \
+              dist/out/sp16live-usb-all-in-one-armhf.zip \
+              dist/out/USB_SHA256SUMS.txt \
               dist/out/sp16live-nightly-v3-612-armhf.zip \
               dist/out/sp16live-nightly-v3-612-armhf.tar.gz \
               --clobber
@@ -214,10 +239,63 @@ jobs:
               --notes-file "${NOTES_FILE}"
           else
             gh release create "${TAG}" \
+              dist/out/sp16live-usb-all-in-one-armhf.zip \
+              dist/out/USB_SHA256SUMS.txt \
               dist/out/sp16live-nightly-v3-612-armhf.zip \
               dist/out/sp16live-nightly-v3-612-armhf.tar.gz \
               --prerelease \
               --title "SP16:LIVE v3 Nightly (Linux 6.12 armhf)" \
+              --target "${GITHUB_SHA}" \
+              --notes-file "${NOTES_FILE}"
+          fi
+
+          if gh release view "v0.1.0-hil.1" >/dev/null 2>&1; then
+            gh release upload "v0.1.0-hil.1" \
+              dist/out/sp16live-usb-all-in-one-armhf.zip \
+              dist/out/USB_SHA256SUMS.txt \
+              --clobber
+          fi
+
+      - name: Publish tagged GitHub Release assets
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          NOTES_FILE="dist/tag-release-notes.md"
+          {
+            echo "**SP16:LIVE v3 (\`${TAG}\`)** targeting Mainline Linux 6.12 LTS (\`armhf\`, \`BOOT-CONTRACT v0.2\`)."
+            echo ""
+            echo "- **Plug-and-play ALL-IN-ONE FAT32 USB ZIP**: \`sp16live-usb-all-in-one-armhf.zip\` (extract directly onto the root of a FAT32 USB stick, plug into the TORAIZ SP-16, and select **SP16:LIVE v3**)"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo ""
+            echo "### \`USB_SHA256SUMS.txt\`"
+            echo '```text'
+            cat dist/out/USB_SHA256SUMS.txt
+            echo '```'
+            echo ""
+            echo "### \`apps/sp16live/SHA256SUMS.txt\`"
+            echo '```text'
+            cat dist/staging/apps/sp16live/SHA256SUMS.txt
+            echo '```'
+          } > "${NOTES_FILE}"
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              dist/out/sp16live-usb-all-in-one-armhf.zip \
+              dist/out/USB_SHA256SUMS.txt \
+              dist/out/sp16live-nightly-v3-612-armhf.zip \
+              dist/out/sp16live-nightly-v3-612-armhf.tar.gz \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              dist/out/sp16live-usb-all-in-one-armhf.zip \
+              dist/out/USB_SHA256SUMS.txt \
+              dist/out/sp16live-nightly-v3-612-armhf.zip \
+              dist/out/sp16live-nightly-v3-612-armhf.tar.gz \
+              --prerelease \
+              --title "SP16:LIVE v3 (${TAG}) — Linux 6.12 armhf" \
               --target "${GITHUB_SHA}" \
               --notes-file "${NOTES_FILE}"
           fi
