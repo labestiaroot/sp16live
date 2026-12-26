@@ -3,19 +3,20 @@
 - **Originating Studio Session:** `conversation://ad3f986d-50a4-4154-8122-1f6068693c6e`
 - **Frozen Blueprint Checkpoint:** `V3-W0-blueprint-freeze`
 - **Target Repository:** `https://github.com/labestiaroot/sp16live` (`AGPL-3.0-only`, **PUBLIC** — 100% `INV-FW-03` clean-room)
-- **Execution Mode:** Antigravity Remote Agent Cloud (`/goal` + `/suiteorch` + `/swarm`, zero local workstation MCP required)
+- **Execution Mode:** Antigravity Remote Agent Cloud (`/goal` + `/suiteorch` + `/swarm`, using installed `/suiteorch` & `sp16-atlas` plugins when active, with `docs/00-inception/` + `docs/reference/` as full offline fallback)
 
 ---
 
-## 1. Authoritative Offline Reading & Reference Map
+## 1. Authoritative Pre-Flight Reading, Reference Map & External Repos
 
-Before writing any code, Remote Agents MUST inspect the repo-bundled SSOT constitution, frozen Wave 0 specs, and offline Reference Atlas:
+Before writing any code, Remote Agents MUST inspect the repo-bundled SSOT constitution, frozen Wave 0 specs, and offline Reference Atlas (remember: **100% clean-slate Rust** — never copy or port C/C++ code from external reference repos):
 
 | Surface | Path | Purpose |
 | :--- | :--- | :--- |
-| **Agent Constitution & Skill** | [`AGENTS.md`](./AGENTS.md), [`.agents/rules/sp16-rust-612-constitution.md`](./.agents/rules/sp16-rust-612-constitution.md), [`.agents/rules/sp16-ecosystem-naming.md`](./.agents/rules/sp16-ecosystem-naming.md), [`.agents/skills/sp16-v3-autopilot/SKILL.md`](./.agents/skills/sp16-v3-autopilot/SKILL.md) | Non-negotiable `/suiteorch` SoD rules, `6.12` hardware traps, canonical naming, and autonomous wave gate skill. |
+| **Agent Constitution & Skill** | [`AGENTS.md`](./AGENTS.md), [`.agents/rules/sp16-clean-slate-and-references.md`](./.agents/rules/sp16-clean-slate-and-references.md), [`.agents/rules/sp16-rust-612-constitution.md`](./.agents/rules/sp16-rust-612-constitution.md), [`.agents/rules/sp16-ecosystem-naming.md`](./.agents/rules/sp16-ecosystem-naming.md), [`.agents/skills/sp16-v3-autopilot/SKILL.md`](./.agents/skills/sp16-v3-autopilot/SKILL.md) | Non-negotiable `/suiteorch` SoD rules, clean-slate Rust mandate, `6.12` hardware traps, canonical naming, and autonomous wave gate skill. |
 | **Wave 0 Frozen Blueprints** | [`docs/00-inception/SP16-HARDWARE-TRUTH-612.md`](./docs/00-inception/SP16-HARDWARE-TRUTH-612.md)<br>[`docs/00-inception/PRD-SP16LIVE-V3-RUST.md`](./docs/00-inception/PRD-SP16LIVE-V3-RUST.md)<br>[`docs/00-inception/ADR-V3-ARCHITECTURE-AND-CRATES.md`](./docs/00-inception/ADR-V3-ARCHITECTURE-AND-CRATES.md)<br>[`docs/00-inception/THREAT-MODEL-AND-HARDWARE-SAFETY-V3.md`](./docs/00-inception/THREAT-MODEL-AND-HARDWARE-SAFETY-V3.md)<br>[`docs/00-inception/LEGACY-BUGHUNT-LESSONS.md`](./docs/00-inception/LEGACY-BUGHUNT-LESSONS.md) | Reconciled hardware truth (`6.12`), PRD (`16×16×16`, `WF-01..WF-18`), 10-crate DAG + `libsp16_hal.a`/`libsp16_neon.a`, STRIDE + `CrashGuard` + `MemoryBudget`, and top 25 historical pitfalls. |
-| **Bundled Hardware, HAL, Screen & `6.12` Atlas** | [`docs/reference/hardware-atlas/`](./docs/reference/hardware-atlas/README.md)<br>[`docs/reference/hal-contract/`](./docs/reference/hal-contract/hal-contract.json)<br>[`docs/reference/screens-and-workflows/screen-and-workflow-catalog.md`](./docs/reference/screens-and-workflows/screen-and-workflow-catalog.md)<br>[`docs/reference/linux-612-ecosystem.md`](./docs/reference/linux-612-ecosystem.md) | Complete offline replacement for `sp16-atlas` MCP: `15` hardware/protocol/Megasonda/QRT1001 docs, `sp16-hal` JSON contracts (`144`/`10`), `45` unique/`53` screens, `42` popups, `196` expanded params, `WF-01..WF-18`, and `newkernel`/`DriftOS`/`Ember16` `6.12` integration. |
+| **Bundled Hardware, HAL, Screen, Gallery & `6.12` Atlas** | [`docs/reference/hardware-atlas/`](./docs/reference/hardware-atlas/README.md)<br>[`docs/reference/hal-contract/`](./docs/reference/hal-contract/hal-contract.json)<br>[`docs/reference/screens-and-workflows/screen-and-workflow-catalog.md`](./docs/reference/screens-and-workflows/screen-and-workflow-catalog.md)<br>[`docs/reference/visual-gallery/README.md`](./docs/reference/visual-gallery/README.md)<br>[`docs/reference/linux-612-ecosystem.md`](./docs/reference/linux-612-ecosystem.md) | Complete offline `sp16-atlas` fallback: `15` hardware/Megasonda/QRT1001 docs, `sp16-hal` JSON contracts (`144`/`10`), `45`/`53` screens + `42` popups + `196` params + `WF-01..WF-18`, `30` clean-room `800×480` PNGs (visual reference only), and `6.12` integration. |
+| **Read-Only External Reference Repos** | `labestiaroot/livesp16` (`two-layer`)<br>`labestiaroot/newkernel` (`main`)<br>`hdslave/DriftOS` (`main`)<br>`Tristantinus/sp16-app` (`main` — Ember16) | Read-only design, `6.12` protocol (`BOOT-CONTRACT v0.2`, `panel-612` `spidev` `SPI_CS_WORD` + `XREADY2`, `etnaviv`/DRM), and UX anti-pattern study ONLY — zero code porting. |
 
 ---
 

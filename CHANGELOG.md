@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- Clean-room visual reference gallery in [`docs/reference/visual-gallery/`](./docs/reference/visual-gallery/README.md) bundling `30` `800×480` PNG captures (`24` manual, `5` media, `1` `sp16plugins` synth template) with explicit v2 defect bans (`FxPickerSheet` slot binding, `FocusState` `16×16` parity, 1-hand ergonomics).
+- Permanent `always_on` rule [`.agents/rules/sp16-clean-slate-and-references.md`](./.agents/rules/sp16-clean-slate-and-references.md) enforcing clean-slate Rust (zero legacy porting), read-only external repo references (`livesp16`, `newkernel`, `DriftOS`, `Tristantinus/sp16-app`), and active plugin usage with full offline fallback parity.
+
+### Changed
+- Aligned [`AGENTS.md`](./AGENTS.md), [`.agents/skills/sp16-v3-autopilot/SKILL.md`](./.agents/skills/sp16-v3-autopilot/SKILL.md), and [`HANDOFF.md`](./HANDOFF.md) to use active `TheOrchestratorSuite` (`/suiteorch`) and `sp16-atlas` plugins when installed, falling back seamlessly to `docs/00-inception/` and `docs/reference/` (including the `30`-PNG visual gallery and read-only reference repo map) when offline.
+
 ## [0.1.0-alpha.0] - 2026-12-26
 
 ### Added

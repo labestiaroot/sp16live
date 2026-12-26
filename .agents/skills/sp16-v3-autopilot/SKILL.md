@@ -9,21 +9,23 @@ Activate automatically on every `/goal`, `/suiteorch`, or `/swarm` execution wav
 
 ---
 
-## 1. Mandatory Pre-Flight Reading (Zero Local MCP)
+## 1. Mandatory Pre-Flight Reading & Clean-Slate Mandate (Plugins + Offline Fallback)
 
-Do **NOT** probe local workstation MCP servers. Read the local authoritative SSOT anchors before dispatching any write wave:
+Use **`TheOrchestratorSuite` (`/suiteorch`)** and **`sp16-atlas` MCP** plugins actively whenever installed and active in your session; whenever an MCP server is unavailable, use the bundled `docs/00-inception/` and `docs/reference/` directories as complete offline fallback.
 
-1. **Constitution & Scope Rules:** `AGENTS.md`, `.agents/rules/sp16-rust-612-constitution.md`, `.agents/rules/sp16-ecosystem-naming.md`.
-2. **Frozen Architecture & Survival Contracts:**
+1. **Clean-Slate Rust & No-Porting Rule:** Build 100% original Rust crates from `docs/00-inception/*` SSOT contracts — **NEVER** copy or port C/C++ code, structs, or v2 UX bugs from `livesp16`, `DriftOS`, or `Ember16` (`sp16-app`).
+2. **Constitution & Scope Rules:** `AGENTS.md`, `.agents/rules/sp16-clean-slate-and-references.md`, `.agents/rules/sp16-rust-612-constitution.md`, `.agents/rules/sp16-ecosystem-naming.md`.
+3. **Frozen Architecture & Survival Contracts:**
    - `docs/00-inception/SP16-HARDWARE-TRUTH-612.md`
    - `docs/00-inception/PRD-SP16LIVE-V3-RUST.md`
    - `docs/00-inception/ADR-V3-ARCHITECTURE-AND-CRATES.md`
    - `docs/00-inception/THREAT-MODEL-AND-HARDWARE-SAFETY-V3.md`
    - `docs/00-inception/LEGACY-BUGHUNT-LESSONS.md`
-3. **Offline Clean-Room Hardware, HAL, Screen & 6.12 Atlas:**
+4. **Offline Clean-Room Hardware, HAL, Screen, Visual & 6.12 Atlas:**
    - `docs/reference/hardware-atlas/` (protocols, `QRT1001` schematics, Megasonda live measurements, service modes)
    - `docs/reference/hal-contract/hal-contract.json` & `hal-symbols-catalog.json`
    - `docs/reference/screens-and-workflows/screen-and-workflow-catalog.md` (`45` unique/`53` screens, `42` popups, `196` params, `WF-01..WF-18`)
+   - `docs/reference/visual-gallery/README.md` (`30` clean-room `800×480` PNGs — layout reference only, zero v2 UX defect porting)
    - `docs/reference/linux-612-ecosystem.md` (`BOOT-CONTRACT v0.2`, `newkernel`, `DriftOS`, `Ember16` `panel-612`)
 
 ---

@@ -4,20 +4,29 @@ Mandatory engineering constitution for **all AI agents, Leads, and subagents** w
 
 ---
 
-## 1. Self-Contained Offline Hardware & Architecture Truth (Zero Local MCP Required)
+## 1. Authoritative Hardware & Architecture Truth (Plugins + Offline Fallback)
 
-Remote Cloud Agents **MUST NOT** expect or probe local PC MCP servers (`sp16-atlas`, `craftsman-vault`). All authoritative hardware, kernel, security, UX, screen/parameter, and architectural truth is frozen locally inside this repository under `docs/00-inception/` and `docs/reference/`:
+Use **`TheOrchestratorSuite` (`/suiteorch`)** and **`sp16-atlas` MCP** plugins actively whenever installed and active in your session (including **Antigravity Remote Agent Cloud**) for wave SoD governance, hardware/HAL queries, and `sp16_safety_preflight`. Whenever any MCP server is absent in a cloud sandbox, rely on the bundled local SSOT (`docs/00-inception/` and `docs/reference/`) as your complete offline fallback:
 
 1. [`docs/00-inception/SP16-HARDWARE-TRUTH-612.md`](./docs/00-inception/SP16-HARDWARE-TRUTH-612.md) — **Authoritative SP-16 Silicon & `newkernel` `6.12 LTS` Reference** (SoC, DDR3, LVDS0 timings, Triple-SSI ALSA, `XREADY2` SPI, `AD7147`, `DAC7811`, `GPIO_V2`, `etnaviv`/`kmsro`, `BOOT-CONTRACT v0.2`, thermal scale, `QRT1001` errata).
 2. [`docs/00-inception/PRD-SP16LIVE-V3-RUST.md`](./docs/00-inception/PRD-SP16LIVE-V3-RUST.md) — **Frozen PRD & Pro Groovebox UX/UI Spec** (`16×16×16`, `INV-V3-01..18`, 1-hand ergonomics, `800×480` `52+364+64 px` chrome, 10 screens/sheets, `WF-01..WF-18`).
 3. [`docs/00-inception/ADR-V3-ARCHITECTURE-AND-CRATES.md`](./docs/00-inception/ADR-V3-ARCHITECTURE-AND-CRATES.md) — **Frozen Crate DAG & Runtime Spec** (10 acyclic crates + `libsp16_hal.a` + `libsp16_neon.a`, exact Rust type contracts, 4-core pinning, `sp16-render`/`sp16-sim`, `M0–M3` roadmap).
 4. [`docs/00-inception/THREAT-MODEL-AND-HARDWARE-SAFETY-V3.md`](./docs/00-inception/THREAT-MODEL-AND-HARDWARE-SAFETY-V3.md) — **Frozen Hardware Survival & Crash-Safety Contract** (`ZERO-FLASH`, `H-05`, `ERR-11/12`, `RED-01/09`, `CrashGuard`, FAT32 `B.commit` WAL, `1 GiB` `MemoryBudget`, CLAP ELF32 `armhf` sandbox, STRIDE `TM-V3-01..12`, `VG-*`).
 5. [`docs/00-inception/LEGACY-BUGHUNT-LESSONS.md`](./docs/00-inception/LEGACY-BUGHUNT-LESSONS.md) — **Top 15 Critical Bugs & Top 10 Systemic Design Flaws** prevented by v3 design.
-6. [`docs/reference/`](./docs/reference/hardware-atlas/README.md) — **Bundled Offline Clean-Room Reference Atlas (`sp16-atlas` Replacement for Cloud Agents):**
+6. [`docs/reference/`](./docs/reference/hardware-atlas/README.md) — **Bundled Offline Clean-Room Reference Atlas (`sp16-atlas` Offline Fallback):**
    - [`docs/reference/hardware-atlas/`](./docs/reference/hardware-atlas/README.md) (`15` hardware protocol, schematics/`QRT1001`, Megasonda telemetry, service test mode, and front-panel/Prophet-6/ALSA specs).
    - [`docs/reference/hal-contract/hal-contract.json`](./docs/reference/hal-contract/hal-contract.json) & [`hal-symbols-catalog.json`](./docs/reference/hal-contract/hal-symbols-catalog.json) (`sp16-hal` C11/C++20 `144`/`10` subsystem contract & symbols).
    - [`docs/reference/screens-and-workflows/screen-and-workflow-catalog.md`](./docs/reference/screens-and-workflows/screen-and-workflow-catalog.md) (`45` unique/`53` screen records, `42` popups, `196` expanded parameters, and `WF-01..WF-18`).
+   - [`docs/reference/visual-gallery/README.md`](./docs/reference/visual-gallery/README.md) (`30` clean-room `800×480` PNG captures — visual proportions & layout reference ONLY, with explicit v2 defect bans).
    - [`docs/reference/linux-612-ecosystem.md`](./docs/reference/linux-612-ecosystem.md) (`newkernel` `BOOT-CONTRACT v0.2`, Tristan's `bootmenu`, `sp16-app-init.sh`, `sp16-wdog`, `sp16-audio-irqs`, `DriftOS`, and `Ember16` `panel-612` `spidev` `SPI_CS_WORD` + `XREADY2`).
+
+### 1.1 100% Clean-Slate Rust Mandate & Read-Only External Reference Repos
+
+Per [`.agents/rules/sp16-clean-slate-and-references.md`](./.agents/rules/sp16-clean-slate-and-references.md), ALL Rust crates MUST be written cleanly from scratch from `docs/00-inception/*`. The following external repositories are strictly **read-only reference** for Linux `6.12` protocols, kernel contracts, or UX anti-pattern study (NEVER copy or port code from them):
+- `https://github.com/labestiaroot/livesp16` (`two-layer`) — read-only UX/changelog & anti-pattern study.
+- `https://github.com/labestiaroot/newkernel` (`main`) — authoritative Linux `6.12 LTS` kernel, DTS, `sp16-app-init.sh`, and `BOOT-CONTRACT v0.2`.
+- `https://github.com/hdslave/DriftOS` (`main`) — read-only Linux `6.12` ecosystem & boot contract reference.
+- `https://github.com/Tristantinus/sp16-app` (`main` — Ember16) — read-only Linux `6.12` hardware protocol reference (`panel-612` `spidev` `SPI_CS_WORD` + `XREADY2`, `etnaviv`/DRM).
 
 **Zero Ambiguity Rule:** Never invent hardware addresses, ioctls, memory limits, UI dimensions, or persistence filenames. Read the relevant `docs/00-inception/*.md` or `docs/reference/*` anchor first and obey its single canonical SSOT choice.
 
