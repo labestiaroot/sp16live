@@ -42,6 +42,7 @@ version = "0.1.0-alpha.0"
 dependencies = [
  "sp16-core",
  "sp16-dsp",
+ "sp16-hal-sys",
  "sp16-seq",
 ]
 

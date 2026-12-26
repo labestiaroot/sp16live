@@ -286,6 +286,37 @@ uint8_t sp16_hal_backlight_step_to_pwm(uint8_t step)
     return SP16_BACKLIGHT_PWM_STEPS[step - 1u];
 }
 
+uint8_t sp16_hal_backlight_step_to_sysfs_value(uint8_t step, uint32_t max_brightness)
+{
+    uint8_t clamped_step = step;
+    if (clamped_step < (uint8_t)SP16_HAL_BACKLIGHT_STEP_MIN) {
+        clamped_step = (uint8_t)SP16_HAL_BACKLIGHT_STEP_MIN;
+    } else if (clamped_step > (uint8_t)SP16_HAL_BACKLIGHT_STEP_MAX) {
+        clamped_step = (uint8_t)SP16_HAL_BACKLIGHT_STEP_MAX;
+    }
+
+    if (max_brightness == 0u) {
+        return 0u;
+    }
+    if (max_brightness == (uint32_t)SP16_HAL_BACKLIGHT_STEP_MAX) {
+        return clamped_step;
+    }
+
+    const uint8_t pwm = sp16_hal_backlight_step_to_pwm(clamped_step);
+    if (max_brightness >= 248u) {
+        return pwm;
+    }
+
+    uint32_t scaled = ((uint32_t)pwm * max_brightness) / 255u;
+    if (scaled < 1u) {
+        scaled = 1u;
+    }
+    if (scaled > max_brightness) {
+        scaled = max_brightness;
+    }
+    return (uint8_t)scaled;
+}
+
 static bool sp16_str_eq_ascii_ci_pair(const char *s, const char *prefix, const char *suffix)
 {
     if (s == NULL || prefix == NULL || suffix == NULL) {
@@ -981,4 +1012,15 @@ sp16_hal_status_t sp16_hal_rt_set_cpu_affinity(uint32_t cpu_index)
     }
     return SP16_HAL_ERR_UNSUPPORTED;
 #endif
+}
+
+/*
+ * Bounded RT polling sleep guard [500, 10000] us preventing unbounded
+ * SCHED_FIFO loops from starving sp16-wdog (newkernel SP16_WDOG_CPU_SILENT
+ * 15 s heartbeat).
+ */
+bool sp16_hal_is_safe_rt_sleep_us(uint32_t sleep_us)
+{
+    return (sleep_us >= SP16_HAL_RT_SLEEP_MIN_US) &&
+           (sleep_us <= SP16_HAL_RT_SLEEP_MAX_US);
 }

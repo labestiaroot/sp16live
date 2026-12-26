@@ -86,6 +86,14 @@ pub fn backlight_step_to_pwm(step: u8) -> u8 {
     ffi::backlight_step_to_pwm(step)
 }
 
+/// Adaptively map calibrated backlight step `1..=5` (clamped) to the sysfs
+/// brightness value accepted by `/sys/class/backlight/pwm-backlight*/brightness`
+/// for a given `max_brightness` (`INV-MS-BL`, `newkernel` `imx6q-pioneer-cwx4352.dtsi`).
+#[inline]
+pub fn backlight_step_to_sysfs_value(step: u8, max_brightness: u32) -> u8 {
+    ffi::backlight_step_to_sysfs_value(step, max_brightness)
+}
+
 /// Validate that a sysfs backlight path strictly targets
 /// `/sys/class/backlight/pwm-backlight*/brightness` without traversal (`INV-MS-BL`).
 pub fn is_valid_backlight_path(path: &str) -> bool {
@@ -273,6 +281,14 @@ pub fn crc16_x25(data: &[u8]) -> u16 {
 #[inline]
 pub fn rt_set_cpu_affinity(cpu_index: u32) -> Result<(), HalStatus> {
     HalStatus::from_raw(ffi::rt_set_cpu_affinity(cpu_index)).into_result()
+}
+
+/// Return `true` iff `sleep_us` is within the bounded RT sleep window `[500, 10_000]` us,
+/// guarding against unbounded `SCHED_FIFO` loops starving `sp16-wdog`
+/// (`newkernel` `SP16_WDOG_CPU_SILENT` 15 s heartbeat).
+#[inline]
+pub fn is_safe_rt_sleep_us(sleep_us: u32) -> bool {
+    ffi::is_safe_rt_sleep_us(sleep_us)
 }
 
 #[cfg(test)]
@@ -593,5 +609,63 @@ mod tests {
             Err(HalStatus::ForbiddenPath)
         );
         assert_eq!(crash_guard_install(), Ok(()));
+    }
+
+    #[test]
+    fn backlight_adaptive_sysfs_mapping_handles_newkernel_and_raw_tables() {
+        // newkernel imx6q-pioneer-cwx4352.dtsi: max_brightness == 5 (table indices 1..=5)
+        assert_eq!(backlight_step_to_sysfs_value(0, 5), 1);
+        assert_eq!(backlight_step_to_sysfs_value(1, 5), 1);
+        assert_eq!(backlight_step_to_sysfs_value(2, 5), 2);
+        assert_eq!(backlight_step_to_sysfs_value(3, 5), 3);
+        assert_eq!(backlight_step_to_sysfs_value(4, 5), 4);
+        assert_eq!(backlight_step_to_sysfs_value(5, 5), 5);
+        assert_eq!(backlight_step_to_sysfs_value(6, 5), 5);
+        assert_eq!(backlight_step_to_sysfs_value(255, 5), 5);
+
+        // Raw 0..255 (or >= 248) scale uses exact calibrated PWM values
+        for max_b in [248u32, 255u32, 4095u32] {
+            assert_eq!(backlight_step_to_sysfs_value(0, max_b), 0x13);
+            assert_eq!(backlight_step_to_sysfs_value(1, max_b), 0x13);
+            assert_eq!(backlight_step_to_sysfs_value(2, max_b), 0x2C);
+            assert_eq!(backlight_step_to_sysfs_value(3, max_b), 0x5B);
+            assert_eq!(backlight_step_to_sysfs_value(4, max_b), 0x9E);
+            assert_eq!(backlight_step_to_sysfs_value(5, max_b), 0xF8);
+            assert_eq!(backlight_step_to_sysfs_value(6, max_b), 0xF8);
+        }
+
+        // Degenerate max_brightness == 0 returns 0
+        for step in [0u8, 1, 3, 5, 255] {
+            assert_eq!(backlight_step_to_sysfs_value(step, 0), 0);
+        }
+
+        // Intermediate DT tables scale proportionally and clamp to 1..=max_brightness
+        assert_eq!(backlight_step_to_sysfs_value(1, 1), 1);
+        assert_eq!(backlight_step_to_sysfs_value(5, 1), 1);
+
+        assert_eq!(backlight_step_to_sysfs_value(1, 10), 1);
+        assert_eq!(backlight_step_to_sysfs_value(5, 10), 9);
+
+        assert_eq!(backlight_step_to_sysfs_value(1, 100), 7);
+        assert_eq!(backlight_step_to_sysfs_value(2, 100), 17);
+        assert_eq!(backlight_step_to_sysfs_value(3, 100), 35);
+        assert_eq!(backlight_step_to_sysfs_value(4, 100), 61);
+        assert_eq!(backlight_step_to_sysfs_value(5, 100), 97);
+
+        assert_eq!(backlight_step_to_sysfs_value(1, 247), 18);
+        assert_eq!(backlight_step_to_sysfs_value(5, 247), 240);
+    }
+
+    #[test]
+    fn rt_sleep_guard_enforces_sp16_wdog_window() {
+        assert!(!is_safe_rt_sleep_us(0));
+        assert!(!is_safe_rt_sleep_us(1));
+        assert!(!is_safe_rt_sleep_us(499));
+        assert!(is_safe_rt_sleep_us(500));
+        assert!(is_safe_rt_sleep_us(3_000));
+        assert!(is_safe_rt_sleep_us(10_000));
+        assert!(!is_safe_rt_sleep_us(10_001));
+        assert!(!is_safe_rt_sleep_us(15_000_000));
+        assert!(!is_safe_rt_sleep_us(u32::MAX));
     }
 }

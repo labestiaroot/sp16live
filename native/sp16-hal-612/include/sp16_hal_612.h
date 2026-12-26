@@ -28,6 +28,8 @@ extern "C" {
 #define SP16_HAL_DIMMER_MAX (4u)
 #define SP16_HAL_BACKLIGHT_STEP_MIN (1u)
 #define SP16_HAL_BACKLIGHT_STEP_MAX (5u)
+#define SP16_HAL_RT_SLEEP_MIN_US (500u)
+#define SP16_HAL_RT_SLEEP_MAX_US (10000u)
 #define SP16_HAL_DAC7811_MIN (4u)
 #define SP16_HAL_DAC7811_MAX (3276u)
 #define SP16_HAL_DAC7811_CTRL_LOAD (0x1000u)
@@ -64,6 +66,19 @@ uint8_t sp16_hal_clamp_dimmer(int32_t level);
  * brightness value {0x13, 0x2c, 0x5b, 0x9e, 0xf8} (INV-MS-BL).
  */
 uint8_t sp16_hal_backlight_step_to_pwm(uint8_t step);
+
+/*
+ * Adaptively map calibrated backlight step 1..=5 (clamped) to the sysfs
+ * brightness value for the active pwm-backlight DT table (INV-MS-BL,
+ * newkernel imx6q-pioneer-cwx4352.dtsi):
+ * - max_brightness == 0: returns 0.
+ * - max_brightness == 5: returns clamped step 1..=5 (DT index into
+ *   brightness-levels = <0 19 44 91 158 248>, avoiding -EINVAL on raw 248).
+ * - max_brightness >= 248: returns sp16_hal_backlight_step_to_pwm(step).
+ * - Otherwise: scales (uint32_t)pwm * max_brightness / 255u clamped to
+ *   [1, max_brightness].
+ */
+uint8_t sp16_hal_backlight_step_to_sysfs_value(uint8_t step, uint32_t max_brightness);
 
 /*
  * Return true iff path strictly targets the pwm-backlight brightness sysfs node
@@ -184,6 +199,14 @@ uint16_t sp16_hal_crc16_x25(const uint8_t *data, size_t len);
 
 /* Pin the calling thread to a single CPU core index via sched_setaffinity. */
 sp16_hal_status_t sp16_hal_rt_set_cpu_affinity(uint32_t cpu_index);
+
+/*
+ * Return true iff sleep_us lies within the bounded RT sleep window
+ * [500, 10000] microseconds. Documents and enforces the newkernel
+ * SP16_WDOG_CPU_SILENT (15 s heartbeat) guard against unbounded SCHED_FIFO
+ * loops starving sp16-wdog.
+ */
+bool sp16_hal_is_safe_rt_sleep_us(uint32_t sleep_us);
 
 #ifdef __cplusplus
 }

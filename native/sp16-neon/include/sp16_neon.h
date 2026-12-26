@@ -105,6 +105,13 @@ void sp16_neon_dsf_condition_f32(
 void sp16_neon_biquad_block_f32(sp16_neon_biquad_t *st, float *buf, size_t len);
 
 /*
+ * Single-sample 4-point cubic Hermite (Catmull-Rom) interpolation with
+ * IEEE-754 NaN/Inf/subnormal scrub on inputs and output.
+ * Fractional position t is clamped to [0.0f, 1.0f].
+ */
+float sp16_neon_hermite_interp_f32(float y0, float y1, float y2, float y3, float t);
+
+/*
  * 4-point cubic Hermite (Catmull-Rom) fractional-pitch resampler.
  * Returns number of output samples written to dst and updates *out_end_pos.
  */

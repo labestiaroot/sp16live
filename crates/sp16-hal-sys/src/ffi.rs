@@ -8,6 +8,7 @@ extern "C" {
     fn sp16_hal_clamp_led_rgb(level: i32) -> u8;
     fn sp16_hal_clamp_dimmer(level: i32) -> u8;
     fn sp16_hal_backlight_step_to_pwm(step: u8) -> u8;
+    fn sp16_hal_backlight_step_to_sysfs_value(step: u8, max_brightness: u32) -> u8;
     fn sp16_hal_is_valid_backlight_path(path: *const c_char) -> bool;
     fn sp16_hal_gpio_line_is_forbidden(line_name: *const c_char, pin_num: i32) -> bool;
     fn sp16_hal_gpio_sel_dsf_thru_allowed_value(val: u8) -> bool;
@@ -40,6 +41,7 @@ extern "C" {
     fn sp16_hal_mlock_current_only() -> c_int;
     fn sp16_hal_crc16_x25(data: *const u8, len: usize) -> u16;
     fn sp16_hal_rt_set_cpu_affinity(cpu_index: u32) -> c_int;
+    fn sp16_hal_is_safe_rt_sleep_us(sleep_us: u32) -> bool;
 }
 
 pub(crate) fn is_forbidden_cstr(nul_terminated: &[u8]) -> bool {
@@ -60,6 +62,11 @@ pub(crate) fn clamp_dimmer(level: i32) -> u8 {
 pub(crate) fn backlight_step_to_pwm(step: u8) -> u8 {
     // SAFETY: Pure value-based C11 function with no pointer dereferences.
     unsafe { sp16_hal_backlight_step_to_pwm(step) }
+}
+
+pub(crate) fn backlight_step_to_sysfs_value(step: u8, max_brightness: u32) -> u8 {
+    // SAFETY: Pure value-based C11 function with no pointer dereferences.
+    unsafe { sp16_hal_backlight_step_to_sysfs_value(step, max_brightness) }
 }
 
 pub(crate) fn is_valid_backlight_cstr(nul_terminated: &[u8]) -> bool {
@@ -226,4 +233,9 @@ pub(crate) fn crc16_x25(data: &[u8]) -> u16 {
 pub(crate) fn rt_set_cpu_affinity(cpu_index: u32) -> c_int {
     // SAFETY: Calls sched_setaffinity on the calling thread after bounds check.
     unsafe { sp16_hal_rt_set_cpu_affinity(cpu_index) }
+}
+
+pub(crate) fn is_safe_rt_sleep_us(sleep_us: u32) -> bool {
+    // SAFETY: Pure value-based C11 function with no pointer dereferences.
+    unsafe { sp16_hal_is_safe_rt_sleep_us(sleep_us) }
 }

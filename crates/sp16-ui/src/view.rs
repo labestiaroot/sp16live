@@ -9,14 +9,18 @@
 //! - `LampFrame` LED channels strictly clamped `<= 74` and dimmer `1..=4`.
 
 use sp16_core::{
-    LampFrame, PadMode, RackId, ScreenId, SurfaceAction, TrackId, RACK_COUNT, SPI_LED_RGB_MAX,
+    LampFrame, PadMode, RackId, ScreenId, StepIdx, SurfaceAction, TrackId, RACK_COUNT,
+    SPI_LED_RGB_MAX, TRACK_COUNT,
 };
 use sp16_model::{
-    AlsaBufferFrames, AppSnapshot, ExitRequest, HeaderTelemetryMode, KnobParam, UtilityTab,
-    BACKLIGHT_PWM_STEPS, KNOB_COUNT, MAX_BACKLIGHT_LEVEL, MAX_LED_DIMMER, MIN_BACKLIGHT_LEVEL,
-    MIN_LED_DIMMER,
+    filter_builtin_fx_catalog, AlsaBufferFrames, AppSnapshot, ExitRequest, FxCategoryChip,
+    FxDescriptorId, FxPickerTab, FxSlotState, FxSlotTarget, HeaderTelemetryMode, KnobParam,
+    MixerLevel, OutputRoute, PatternLaunchScope, UtilityTab, BACKLIGHT_PWM_STEPS,
+    BUILTIN_FX_CATALOG, KNOB_COUNT, MAX_BACKLIGHT_LEVEL, MAX_LED_DIMMER, MIN_BACKLIGHT_LEVEL,
+    MIN_LED_DIMMER, TRACK_FX_SLOT_COUNT,
 };
 
+use crate::msg::TrackChainNode;
 use crate::theme::{
     self, rack_color, swatch_to_led, ACCENT_AMBER, ACCENT_BLUE, ACCENT_CYAN, ACCENT_GREEN,
     ACCENT_RED, BG_BODY, BG_CANVAS, BG_CARD, BG_CARD_ACTIVE, BG_FOOTER, BG_HEADER, BG_METER_TRACK,
@@ -32,6 +36,125 @@ const HEADER_Y: i16 = 0;
 const BODY_Y: i16 = HEADER_H as i16;
 const FOOTER_Y: i16 = (HEADER_H + BODY_H) as i16;
 
+/// Optional live RT audio telemetry snapshot injected into [`view_with_telemetry`].
+///
+/// Pure data container (zero hardware I/O). Calling [`view`] automatically derives
+/// deterministic active/muted VU levels and `muted_zero_cost_mask` from [`AppSnapshot`].
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub struct TelemetrySnapshot {
+    /// Per-rack peak meter level (`0..=100` percent).
+    pub rack_vu: [u8; RACK_COUNT],
+    /// Per-track peak meter level (`0..=100` percent) for the active rack.
+    pub track_vu: [u8; TRACK_COUNT],
+    /// Global Send A return peak (`0..=100`).
+    pub send_a_vu: u8,
+    /// Global Send B return peak (`0..=100`).
+    pub send_b_vu: u8,
+    /// Master bus peak (`0..=100`).
+    pub master_vu: u8,
+    /// Bitmask of racks in `MutedZeroCost` (`bit r == 1` -> `0%` DSP CPU, `INV-V3-02`).
+    pub muted_zero_cost_mask: u16,
+    /// Rolling DSP load percentage (`0..=100`).
+    pub dsp_load_pct: u8,
+}
+
+impl TelemetrySnapshot {
+    /// Deterministically derives live VU meter levels and muted zero-cost flags
+    /// strictly from `AppSnapshot` state.
+    pub fn from_snapshot(snap: &AppSnapshot) -> Self {
+        let mut out = Self::default();
+        let any_rack_solo = snap.racks.iter().any(|r| r.solo);
+        let mut active_racks: u8 = 0;
+        let mut max_rack_vu: u8 = 0;
+        let mut max_send_a: u8 = 0;
+        let mut max_send_b: u8 = 0;
+
+        for (r_idx, rack) in snap.racks.iter().enumerate() {
+            let rack_silenced = rack.mute || (any_rack_solo && !rack.solo);
+            let any_track_solo = rack.tracks.iter().any(|t| t.solo);
+            let audible_tracks = rack
+                .tracks
+                .iter()
+                .filter(|t| !t.mute && (!any_track_solo || t.solo) && t.volume > 0.0)
+                .count();
+            let has_content = rack
+                .tracks
+                .iter()
+                .any(|t| t.sample_id.is_some() || t.fx_slots.iter().any(|f| !f.is_empty()));
+
+            if rack_silenced {
+                out.muted_zero_cost_mask |= 1u16 << r_idx;
+                out.rack_vu[r_idx] = 0;
+            } else {
+                active_racks = active_racks.saturating_add(1);
+                if snap.playing && audible_tracks > 0 && rack.volume > 0.0 {
+                    let vol_pct = ((rack.volume.clamp(0.0, 2.0) * 50.0) as u8).min(100);
+                    let vu = if has_content {
+                        vol_pct.clamp(24, 96)
+                    } else {
+                        (vol_pct / 2).clamp(12, 60)
+                    };
+                    out.rack_vu[r_idx] = vu;
+                    if vu > max_rack_vu {
+                        max_rack_vu = vu;
+                    }
+                    for trk in &rack.tracks {
+                        if !trk.mute && (!any_track_solo || trk.solo) {
+                            let sa = ((trk.send_a.clamp(0.0, 1.0) * (vu as f32)) as u8).min(100);
+                            let sb = ((trk.send_b.clamp(0.0, 1.0) * (vu as f32)) as u8).min(100);
+                            if sa > max_send_a {
+                                max_send_a = sa;
+                            }
+                            if sb > max_send_b {
+                                max_send_b = sb;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let track_rack_idx = match snap.mixer_level {
+            MixerLevel::RackTracks(r) if snap.active_screen == ScreenId::Mixer => r.index(),
+            _ => snap.focus.focused_rack.index(),
+        };
+        let rack = &snap.racks[track_rack_idx];
+        let rack_silenced = rack.mute || (any_rack_solo && !rack.solo);
+        let any_track_solo = rack.tracks.iter().any(|t| t.solo);
+        for (t_idx, trk) in rack.tracks.iter().enumerate() {
+            let silenced = rack_silenced || trk.mute || (any_track_solo && !trk.solo);
+            if silenced || !snap.playing || trk.volume <= 0.0 || rack.volume <= 0.0 {
+                out.track_vu[t_idx] = 0;
+            } else {
+                let scaled = (trk.volume.clamp(0.0, 2.0) * rack.volume.clamp(0.0, 2.0) * 45.0)
+                    .clamp(0.0, 100.0) as u8;
+                out.track_vu[t_idx] = if trk.sample_id.is_some() {
+                    scaled.clamp(28, 96)
+                } else {
+                    (scaled / 2).clamp(10, 64)
+                };
+            }
+        }
+
+        if snap.playing {
+            let mst_scale = snap.global_buses.master_volume.clamp(0.0, 2.0);
+            out.master_vu = ((max_rack_vu as f32) * mst_scale).clamp(0.0, 100.0) as u8;
+            out.send_a_vu = ((max_send_a as f32) * snap.global_buses.send_a_return.clamp(0.0, 2.0))
+                .clamp(0.0, 100.0) as u8;
+            out.send_b_vu = ((max_send_b as f32) * snap.global_buses.send_b_return.clamp(0.0, 2.0))
+                .clamp(0.0, 100.0) as u8;
+            out.dsp_load_pct = (active_racks.saturating_mul(4)).min(95);
+        }
+
+        out
+    }
+
+    #[inline]
+    pub const fn is_rack_zero_cost(&self, rack_idx: usize) -> bool {
+        rack_idx < RACK_COUNT && (self.muted_zero_cost_mask & (1u16 << rack_idx)) != 0
+    }
+}
+
 struct PlanBuilder {
     commands: Vec<DrawCmd>,
     touch_targets: Vec<RectI16>,
@@ -41,9 +164,9 @@ struct PlanBuilder {
 impl PlanBuilder {
     fn new() -> Self {
         Self {
-            commands: Vec::with_capacity(256),
-            touch_targets: Vec::with_capacity(64),
-            hit_targets: Vec::with_capacity(64),
+            commands: Vec::with_capacity(320),
+            touch_targets: Vec::with_capacity(80),
+            hit_targets: Vec::with_capacity(80),
         }
     }
 
@@ -129,8 +252,148 @@ impl PlanBuilder {
     }
 }
 
+fn fx_descriptor_name(id: FxDescriptorId) -> &'static str {
+    for entry in BUILTIN_FX_CATALOG {
+        if entry.id == id {
+            return entry.name;
+        }
+    }
+    if id.is_plugin() {
+        "CLAP FX"
+    } else {
+        "FX"
+    }
+}
+
+fn fx_descriptor_source_tag(id: FxDescriptorId) -> &'static str {
+    for entry in BUILTIN_FX_CATALOG {
+        if entry.id == id {
+            return match entry.source {
+                FxPickerTab::Stock => "STK",
+                FxPickerTab::Studio => "STD",
+                FxPickerTab::Plugin => "CLAP",
+                FxPickerTab::All => "FX",
+            };
+        }
+    }
+    if id.is_plugin() {
+        "CLAP"
+    } else {
+        "FX"
+    }
+}
+
+fn fx_slot_short_label(slot: &FxSlotState) -> String {
+    match slot.descriptor {
+        None => "EMPTY".to_owned(),
+        Some(id) => {
+            let name = fx_descriptor_name(id);
+            if slot.bypassed {
+                format!("BYP {name}")
+            } else {
+                name.to_owned()
+            }
+        }
+    }
+}
+
+fn lookup_fx_slot(snap: &AppSnapshot, target: FxSlotTarget) -> FxSlotState {
+    match target {
+        FxSlotTarget::Track { rack, track, slot } => snap.racks[rack.index()].tracks[track.index()]
+            .fx_slots
+            .get(slot as usize)
+            .copied()
+            .unwrap_or_default(),
+        FxSlotTarget::Rack { rack, slot } => snap.racks[rack.index()]
+            .fx_slots
+            .get(slot as usize)
+            .copied()
+            .unwrap_or_default(),
+        FxSlotTarget::SendA { slot } => snap
+            .global_buses
+            .send_a_fx
+            .get(slot as usize)
+            .copied()
+            .unwrap_or_default(),
+        FxSlotTarget::SendB { slot } => snap
+            .global_buses
+            .send_b_fx
+            .get(slot as usize)
+            .copied()
+            .unwrap_or_default(),
+        FxSlotTarget::Master { slot } => snap
+            .global_buses
+            .master_fx
+            .get(slot as usize)
+            .copied()
+            .unwrap_or_default(),
+    }
+}
+
+fn short_sample_label(sample_id: Option<&str>, fallback: &str, max_chars: usize) -> String {
+    let raw = match sample_id {
+        Some(path) if !path.is_empty() => path.rsplit('/').next().unwrap_or(path),
+        _ => fallback,
+    };
+    let clean = raw
+        .strip_suffix(".wav")
+        .or_else(|| raw.strip_suffix(".WAV"))
+        .unwrap_or(raw);
+    let mut out = String::with_capacity(clean.len().min(max_chars));
+    for ch in clean.chars().take(max_chars) {
+        out.push(ch.to_ascii_uppercase());
+    }
+    out
+}
+
+fn output_route_badge(route: OutputRoute) -> &'static str {
+    match route {
+        OutputRoute::Main => "MAIN",
+        OutputRoute::Out12 => "1-2",
+        OutputRoute::Out34 => "3-4",
+        OutputRoute::Out56 => "5-6",
+        OutputRoute::Out78 => "7-8",
+        OutputRoute::Cue => "CUE",
+    }
+}
+
+fn format_pan_badge(pan: f32) -> String {
+    let pct = (pan.clamp(-1.0, 1.0) * 64.0).round() as i32;
+    if pct == 0 {
+        "C".to_owned()
+    } else if pct < 0 {
+        format!("L{}", -pct)
+    } else {
+        format!("R{pct}")
+    }
+}
+
+fn pattern_scope_label(scope: PatternLaunchScope) -> &'static str {
+    match scope {
+        PatternLaunchScope::All => "ALL",
+        PatternLaunchScope::Rack => "RACK",
+        PatternLaunchScope::Track => "TRACK",
+    }
+}
+
+fn vu_color(vu_pct: u8) -> ColorRgba8 {
+    if vu_pct >= 88 {
+        ACCENT_RED
+    } else if vu_pct >= 70 {
+        ACCENT_AMBER
+    } else {
+        ACCENT_GREEN
+    }
+}
+
 /// Pure Elm/TEA view projection from immutable `AppSnapshot` to `800 x 480` `RenderPlan`.
 pub fn view(snap: &AppSnapshot) -> RenderPlan {
+    let telemetry = TelemetrySnapshot::from_snapshot(snap);
+    view_with_telemetry(snap, &telemetry)
+}
+
+/// Pure Elm/TEA view projection accepting an explicit RT [`TelemetrySnapshot`].
+pub fn view_with_telemetry(snap: &AppSnapshot, telemetry: &TelemetrySnapshot) -> RenderPlan {
     let mut b = PlanBuilder::new();
     b.clear(BG_CANVAS);
 
@@ -138,14 +401,14 @@ pub fn view(snap: &AppSnapshot) -> RenderPlan {
         render_touch_cal_fullscreen(&mut b, snap);
     } else {
         // Region 1: Persistent Global Header (y = 0..51, h = 52 px)
-        render_global_header(&mut b, snap);
+        render_global_header(&mut b, snap, telemetry);
 
         // Region 2: Main Workspace Body (y = 52..415, h = 364 px)
         b.fill(RectI16::new(0, BODY_Y, SCREEN_W, BODY_H), BG_BODY);
         match snap.active_screen {
-            ScreenId::Home => render_home_body(&mut b, snap),
+            ScreenId::Home => render_home_body(&mut b, snap, telemetry),
             ScreenId::TrackView => render_track_view_body(&mut b, snap),
-            ScreenId::Mixer => render_mixer_body(&mut b, snap),
+            ScreenId::Mixer => render_mixer_body(&mut b, snap, telemetry),
             ScreenId::FxBuses => render_fx_buses_body(&mut b, snap),
             ScreenId::Sequencer => render_sequencer_body(&mut b, snap),
             ScreenId::Arranger => render_arranger_body(&mut b, snap),
@@ -158,9 +421,11 @@ pub fn view(snap: &AppSnapshot) -> RenderPlan {
         // Region 3: K1-K6 Encoder Footer (y = 416..479, h = 64 px)
         render_encoder_footer(&mut b, snap);
 
-        // Modal / Toast Overlays anchored strictly inside Body (y = 52..415)
+        // Modal / Sheet / Toast Overlays anchored strictly inside Body (y = 52..415)
         if snap.power_sheet_open {
             render_power_sheet_modal(&mut b);
+        } else if snap.fx_picker.open {
+            render_fx_picker_sheet(&mut b, snap);
         } else if let Some(toast) = snap.toast.as_deref() {
             render_toast_banner(&mut b, toast);
         }
@@ -183,13 +448,15 @@ pub fn view(snap: &AppSnapshot) -> RenderPlan {
 /// Region 1 — Persistent Global Header (`y = 0..51`, `h = 52 px`, `w = 800 px`).
 /// Exact PRD §6.2 slot geometry:
 /// `4 + 176 + 4 + 120 + 4 + 48 + 4 + 132 + 6 + (6*48 + 5*2) + 4 = 800 px`.
-fn render_global_header(b: &mut PlanBuilder, snap: &AppSnapshot) {
+fn render_global_header(b: &mut PlanBuilder, snap: &AppSnapshot, telemetry: &TelemetrySnapshot) {
     b.fill(RectI16::new(0, HEADER_Y, SCREEN_W, HEADER_H), BG_HEADER);
     b.fill(RectI16::new(0, HEADER_Y + 51, SCREEN_W, 1), BORDER_SUBTLE);
 
     let r_idx = snap.focus.focused_rack.index();
     let t_idx = snap.focus.selected_track.index();
-    let p_num = snap.focus.selected_pattern.get() + 1;
+    let rack = &snap.racks[r_idx];
+    let track = &rack.tracks[t_idx];
+    let p_num = rack.active_pattern + 1;
     let r_col = rack_color(r_idx);
     let t_col = rack_color(t_idx);
 
@@ -200,15 +467,36 @@ fn render_global_header(b: &mut PlanBuilder, snap: &AppSnapshot) {
         rack_rect,
         if snap.rack_layer_view {
             ACCENT_AMBER
+        } else if rack.mute {
+            ACCENT_RED
+        } else if rack.solo {
+            ACCENT_AMBER
         } else {
             BORDER_STRONG
         },
-        if snap.rack_layer_view { 2 } else { 1 },
+        if snap.rack_layer_view || rack.mute || rack.solo {
+            2
+        } else {
+            1
+        },
     );
     b.fill(RectI16::new(6, 6, 6, 40), r_col);
+    let rack_label = if let Some(q) = rack.queued_pattern {
+        format!(
+            "R{:02} {} P{:02}>P{:02}",
+            r_idx + 1,
+            rack.name,
+            p_num,
+            q + 1
+        )
+    } else if rack.mute {
+        format!("R{:02} {} P{:02} M", r_idx + 1, rack.name, p_num)
+    } else {
+        format!("R{:02} {} · P{:02}", r_idx + 1, rack.name, p_num)
+    };
     b.label(
         RectI16::new(16, 15, 160, 22),
-        format!("R{:02} RACK {:02} · P{:02}", r_idx + 1, r_idx + 1, p_num),
+        rack_label,
         TEXT_PRIMARY,
         FontSize::Badge,
     );
@@ -224,17 +512,20 @@ fn render_global_header(b: &mut PlanBuilder, snap: &AppSnapshot) {
     b.fill(track_rect, BG_CARD);
     b.stroke(
         track_rect,
-        if snap.selected_track_muted {
+        if track.mute {
             ACCENT_RED
+        } else if track.solo {
+            ACCENT_AMBER
         } else {
             BORDER_STRONG
         },
-        1,
+        if track.mute || track.solo { 2 } else { 1 },
     );
     b.fill(RectI16::new(186, 6, 6, 40), t_col);
+    let trk_short = short_sample_label(track.sample_id.as_deref(), &track.name, 7);
     b.label(
         RectI16::new(196, 15, 104, 22),
-        format!("T{:02} TRACK {:02}", t_idx + 1, t_idx + 1),
+        format!("T{:02} {trk_short}", t_idx + 1),
         TEXT_PRIMARY,
         FontSize::Badge,
     );
@@ -242,13 +533,19 @@ fn render_global_header(b: &mut PlanBuilder, snap: &AppSnapshot) {
 
     // 3. Playing / Telemetry Badge (x = 308, y = 4, w = 48, h = 44)
     let play_rect = RectI16::new(308, 4, 48, 44);
+    let active_racks = snap.racks.iter().filter(|r| !r.mute).count();
     let (play_text, play_bg, play_border, play_fg) = if snap.playing {
-        ("PLAY", BG_CARD_ACTIVE, ACCENT_GREEN, ACCENT_GREEN)
+        let tag = match snap.config.header_telemetry {
+            HeaderTelemetryMode::Dsp => format!("{}%", telemetry.dsp_load_pct),
+            HeaderTelemetryMode::Cpu => format!("{}R", active_racks),
+            HeaderTelemetryMode::Off => "PLAY".to_owned(),
+        };
+        (tag, BG_CARD_ACTIVE, ACCENT_GREEN, ACCENT_GREEN)
     } else {
         let tag = match snap.config.header_telemetry {
-            HeaderTelemetryMode::Off => "STOP",
-            HeaderTelemetryMode::Dsp => "DSP%",
-            HeaderTelemetryMode::Cpu => "CPU%",
+            HeaderTelemetryMode::Off => "STOP".to_owned(),
+            HeaderTelemetryMode::Dsp => "DSP%".to_owned(),
+            HeaderTelemetryMode::Cpu => "CPU%".to_owned(),
         };
         (tag, BG_CARD, BORDER_SUBTLE, TEXT_SECONDARY)
     };
@@ -336,21 +633,29 @@ fn render_encoder_footer(b: &mut PlanBuilder, snap: &AppSnapshot) {
     // Owner / Page Bar (y = 416..435, h = 20 px)
     let r_num = snap.focus.focused_rack.get() + 1;
     let t_num = snap.focus.selected_track.get() + 1;
-    let screen_owner = match snap.active_screen {
-        ScreenId::Home => "PERFORM",
-        ScreenId::TrackView => "TRACK",
-        ScreenId::Mixer => "MIXER",
-        ScreenId::FxBuses => "FX BUSES",
-        ScreenId::Sequencer => "SEQ",
-        ScreenId::Arranger => "ARRANGER",
-        ScreenId::Sampling => "SAMPLING",
-        ScreenId::SampleBrowser => "BROWSE",
-        ScreenId::Utility => "UTILITY",
-        ScreenId::TouchCal => "TOUCH CAL",
+    let owner_label = if snap.fx_picker.open {
+        format!("FX PICKER · {}", snap.fx_picker.target.breadcrumb())
+    } else {
+        let screen_owner = match snap.active_screen {
+            ScreenId::Home => "PERFORM",
+            ScreenId::TrackView => "TRACK",
+            ScreenId::Mixer => match snap.mixer_level {
+                MixerLevel::Racks1To16 => "MIXER · RACKS",
+                MixerLevel::RackTracks(_) => "MIXER · TRACKS",
+            },
+            ScreenId::FxBuses => "FX BUSES",
+            ScreenId::Sequencer => "SEQ",
+            ScreenId::Arranger => "ARRANGER",
+            ScreenId::Sampling => "SAMPLING",
+            ScreenId::SampleBrowser => "BROWSE",
+            ScreenId::Utility => "UTILITY",
+            ScreenId::TouchCal => "TOUCH CAL",
+        };
+        format!("R{r_num:02}·T{t_num:02} · {screen_owner}")
     };
     b.label(
-        RectI16::new(4, FOOTER_Y + 3, 320, 16),
-        format!("R{r_num:02}·T{t_num:02} · {screen_owner}"),
+        RectI16::new(4, FOOTER_Y + 3, 330, 16),
+        owner_label,
         TEXT_PRIMARY,
         FontSize::Badge,
     );
@@ -363,6 +668,33 @@ fn render_encoder_footer(b: &mut PlanBuilder, snap: &AppSnapshot) {
             BG_CANVAS,
             FontSize::Badge,
         );
+    } else if snap.arm_mute_latch.armed {
+        b.fill(RectI16::new(340, FOOTER_Y + 2, 310, 17), ACCENT_AMBER);
+        b.label(
+            RectI16::new(346, FOOTER_Y + 3, 298, 15),
+            "ARM MUTE LATCH ARMED",
+            BG_CANVAS,
+            FontSize::Badge,
+        );
+    } else if snap.focus.pad_mode == PadMode::StepSelect {
+        b.fill(RectI16::new(340, FOOTER_Y + 2, 310, 17), ACCENT_AMBER);
+        b.label(
+            RectI16::new(346, FOOTER_Y + 3, 298, 15),
+            "POLYMETER LENGTH EDIT",
+            BG_CANVAS,
+            FontSize::Badge,
+        );
+    } else if snap.focus.pad_mode == PadMode::Pattern {
+        b.fill(RectI16::new(340, FOOTER_Y + 2, 310, 17), ACCENT_CYAN);
+        b.label(
+            RectI16::new(346, FOOTER_Y + 3, 298, 15),
+            format!(
+                "PATTERN SCOPE: {}",
+                pattern_scope_label(snap.pattern_launch_scope)
+            ),
+            BG_CANVAS,
+            FontSize::Badge,
+        );
     } else {
         let mode_badge = if snap.focus.pads_silent {
             "MODE: SILENT TRACK"
@@ -372,7 +704,7 @@ fn render_encoder_footer(b: &mut PlanBuilder, snap: &AppSnapshot) {
                 PadMode::Mute => "MODE: MUTE",
                 PadMode::Chromatic => "MODE: SCALE",
                 PadMode::Slice => "MODE: SLICE",
-                PadMode::StepSelect => "MODE: STEP",
+                PadMode::StepSelect => "MODE: POLYMETER",
                 PadMode::Scene => "MODE: SCENE",
                 PadMode::Pattern => "MODE: PATTERN",
                 PadMode::RackSelect => "MODE: RACK SEL",
@@ -407,7 +739,6 @@ fn render_encoder_footer(b: &mut PlanBuilder, snap: &AppSnapshot) {
         b.fill(rect, BG_CARD);
         b.stroke(rect, border, 1);
 
-        // Parameter name (Badge = 13 px)
         b.label(
             RectI16::new(x + 4, col_y + 2, 123, 14),
             knob.name,
@@ -415,7 +746,6 @@ fn render_encoder_footer(b: &mut PlanBuilder, snap: &AppSnapshot) {
             FontSize::Badge,
         );
 
-        // Parameter value (Value = 18 px)
         let val_text = format_knob_value(&knob);
         b.label(
             RectI16::new(x + 4, col_y + 17, 123, 20),
@@ -424,7 +754,6 @@ fn render_encoder_footer(b: &mut PlanBuilder, snap: &AppSnapshot) {
             FontSize::Value,
         );
 
-        // Proportional 3 px bar at bottom of column (y = 475..478)
         let bar_x = x + 4;
         let bar_y = col_y + 39;
         let bar_w: u16 = 123;
@@ -455,128 +784,208 @@ fn format_knob_value(knob: &KnobParam) -> String {
     }
 }
 
-/// Screen 1: Home / Perform (`PRD §7.1`).
-fn render_home_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
+/// Screen 1: Home / Perform (`PRD §7.1`, `WF-04`, `WF-05`, `WF-10`).
+fn render_home_body(b: &mut PlanBuilder, snap: &AppSnapshot, telemetry: &TelemetrySnapshot) {
     // 1. 16 Mini-Racks Bar (y = 52..103, h = 52 px; 16 x 48x44 tiles, x = 1..799, 2 px gaps)
     b.fill(RectI16::new(0, BODY_Y, SCREEN_W, 52), BG_PANEL);
     let focused_r = snap.focus.focused_rack.index();
     for r in 0..RACK_COUNT {
+        let rack = &snap.racks[r];
+        let rack_id = RackId::clamped(r as u8);
         let x = 1 + (r as i16) * 50;
         let rect = RectI16::new(x, BODY_Y + 4, 48, 44);
         let is_active = r == focused_r;
+        let is_staged = snap.arm_mute_latch.is_rack_staged(rack_id);
+        let is_zc = telemetry.is_rack_zero_cost(r);
+
         b.fill(rect, if is_active { BG_CARD_ACTIVE } else { BG_CARD });
-        b.fill(RectI16::new(x + 1, BODY_Y + 5, 46, 3), rack_color(r));
-        b.stroke(
-            rect,
-            if is_active {
-                ACCENT_BLUE
-            } else {
-                BORDER_SUBTLE
-            },
-            if is_active { 2 } else { 1 },
+        b.fill(
+            RectI16::new(x + 1, BODY_Y + 5, 46, 3),
+            if rack.mute { TEXT_MUTED } else { rack_color(r) },
         );
+        let border = if is_staged {
+            ACCENT_AMBER
+        } else if rack.mute {
+            ACCENT_RED
+        } else if rack.solo {
+            ACCENT_AMBER
+        } else if is_active {
+            ACCENT_BLUE
+        } else {
+            BORDER_SUBTLE
+        };
+        let bw = if is_active || is_staged || rack.mute || rack.solo {
+            2
+        } else {
+            1
+        };
+        b.stroke(rect, border, bw);
+
+        let badge = if is_staged {
+            format!("R{:02}*", r + 1)
+        } else if rack.solo {
+            format!("R{:02}S", r + 1)
+        } else if is_zc {
+            format!("R{:02}Z", r + 1)
+        } else {
+            format!("R{:02}", r + 1)
+        };
         b.label(
-            RectI16::new(x + 4, BODY_Y + 14, 40, 16),
-            format!("R{:02}", r + 1),
-            if is_active {
+            RectI16::new(x + 3, BODY_Y + 11, 42, 16),
+            badge,
+            if rack.mute {
+                ACCENT_RED
+            } else if rack.solo || is_staged {
+                ACCENT_AMBER
+            } else if is_active {
                 TEXT_PRIMARY
             } else {
                 TEXT_SECONDARY
             },
             FontSize::Badge,
         );
-        // Mini stereo VU indicator stub
-        let vu_w = if is_active && snap.playing { 34 } else { 14 };
+
+        // Live mini VU meter bar from TelemetrySnapshot (0 px when muted / MutedZeroCost)
         b.fill(RectI16::new(x + 6, BODY_Y + 38, 36, 4), BG_METER_TRACK);
-        b.fill(
-            RectI16::new(x + 6, BODY_Y + 38, vu_w, 4),
-            if snap.playing {
-                ACCENT_GREEN
-            } else {
-                BORDER_STRONG
-            },
-        );
-        b.add_target(rect, UiMsg::SelectMiniRack(RackId::clamped(r as u8)));
+        let vu_pct = telemetry.rack_vu[r];
+        let vu_w = ((u16::from(vu_pct) * 36) / 100).min(36);
+        if vu_w > 0 {
+            b.fill(RectI16::new(x + 6, BODY_Y + 38, vu_w, 4), vu_color(vu_pct));
+        }
+
+        b.add_target(rect, UiMsg::SelectMiniRack(rack_id));
     }
 
     // 2. Matrix Control Sub-Header (y = 104..143, h = 40 px)
     let sub_y = BODY_Y + 52;
-    let ctx_text = if snap.rack_layer_view {
-        format!("16 RACKS OVERVIEW · FOCUSED R{:02}", focused_r + 1)
+    if snap.arm_mute_latch.armed {
+        b.fill(RectI16::new(0, sub_y, SCREEN_W, 40), BG_CARD_ACTIVE);
+        b.stroke(RectI16::new(2, sub_y, SCREEN_W - 4, 40), ACCENT_AMBER, 2);
+        let staged_racks = snap.arm_mute_latch.staged_rack_toggle_mask.count_ones();
+        let staged_tracks: u32 = snap
+            .arm_mute_latch
+            .staged_track_toggle_masks
+            .iter()
+            .map(|m| m.count_ones())
+            .sum();
+        b.label(
+            RectI16::new(10, sub_y + 10, 540, 20),
+            format!("ARM MUTE LATCH · STAGED R:{staged_racks} T:{staged_tracks} · TAP PADS"),
+            ACCENT_AMBER,
+            FontSize::Body,
+        );
+        b.button(
+            RectI16::new(568, sub_y, 112, 40),
+            "COMMIT",
+            BG_CARD_ACTIVE,
+            ACCENT_GREEN,
+            2,
+            ACCENT_GREEN,
+            FontSize::Badge,
+            UiMsg::ArmMuteCommit,
+        );
+        b.button(
+            RectI16::new(684, sub_y, 112, 40),
+            "CANCEL",
+            BG_CARD,
+            ACCENT_RED,
+            2,
+            ACCENT_RED,
+            FontSize::Badge,
+            UiMsg::ArmMuteCancel,
+        );
     } else {
-        format!(
-            "R{:02} RACK {:02} · 16 TRACKS",
-            focused_r + 1,
-            focused_r + 1
-        )
-    };
-    b.label(
-        RectI16::new(4, sub_y + 10, 432, 22),
-        ctx_text,
-        TEXT_PRIMARY,
-        FontSize::Body,
-    );
+        let focused_rack_model = &snap.racks[focused_r];
+        let zc_count = telemetry.muted_zero_cost_mask.count_ones();
+        let active_count = (RACK_COUNT as u32).saturating_sub(zc_count);
+        let ctx_text = if snap.rack_layer_view {
+            format!(
+                "16 RACKS · {active_count} ACT · {zc_count} ZC · R{:02}",
+                focused_r + 1
+            )
+        } else {
+            let pat = focused_rack_model.active_pattern + 1;
+            let state_tag = if focused_rack_model.mute {
+                "ZC 0%"
+            } else if focused_rack_model.solo {
+                "SOLO"
+            } else {
+                "ACT"
+            };
+            format!(
+                "R{:02} {} · P{pat:02} · {state_tag}",
+                focused_r + 1,
+                focused_rack_model.name
+            )
+        };
+        b.label(
+            RectI16::new(4, sub_y + 10, 432, 22),
+            ctx_text,
+            TEXT_PRIMARY,
+            FontSize::Body,
+        );
 
-    let tracks_active = !snap.rack_layer_view;
-    b.button(
-        RectI16::new(444, sub_y, 120, 40),
-        "TRACKS 4x4",
-        if tracks_active {
-            BG_CARD_ACTIVE
-        } else {
-            BG_CARD
-        },
-        if tracks_active {
-            ACCENT_BLUE
-        } else {
-            BORDER_SUBTLE
-        },
-        if tracks_active { 2 } else { 1 },
-        if tracks_active {
-            TEXT_PRIMARY
-        } else {
-            TEXT_SECONDARY
-        },
-        FontSize::Badge,
-        UiMsg::SetRackLayerView(false),
-    );
-    b.button(
-        RectI16::new(568, sub_y, 120, 40),
-        "RACKS 4x4",
-        if snap.rack_layer_view {
-            BG_CARD_ACTIVE
-        } else {
-            BG_CARD
-        },
-        if snap.rack_layer_view {
-            ACCENT_BLUE
-        } else {
-            BORDER_SUBTLE
-        },
-        if snap.rack_layer_view { 2 } else { 1 },
-        if snap.rack_layer_view {
-            TEXT_PRIMARY
-        } else {
-            TEXT_SECONDARY
-        },
-        FontSize::Badge,
-        UiMsg::SetRackLayerView(true),
-    );
-    b.button(
-        RectI16::new(692, sub_y, 104, 40),
-        "LATCH",
-        BG_CARD,
-        BORDER_SUBTLE,
-        1,
-        TEXT_SECONDARY,
-        FontSize::Badge,
-        UiMsg::Surface(SurfaceAction::ToggleArmMuteLatch),
-    );
+        let tracks_active = !snap.rack_layer_view;
+        b.button(
+            RectI16::new(444, sub_y, 120, 40),
+            "TRACKS 4x4",
+            if tracks_active {
+                BG_CARD_ACTIVE
+            } else {
+                BG_CARD
+            },
+            if tracks_active {
+                ACCENT_BLUE
+            } else {
+                BORDER_SUBTLE
+            },
+            if tracks_active { 2 } else { 1 },
+            if tracks_active {
+                TEXT_PRIMARY
+            } else {
+                TEXT_SECONDARY
+            },
+            FontSize::Badge,
+            UiMsg::SetRackLayerView(false),
+        );
+        b.button(
+            RectI16::new(568, sub_y, 120, 40),
+            "RACKS 4x4",
+            if snap.rack_layer_view {
+                BG_CARD_ACTIVE
+            } else {
+                BG_CARD
+            },
+            if snap.rack_layer_view {
+                ACCENT_BLUE
+            } else {
+                BORDER_SUBTLE
+            },
+            if snap.rack_layer_view { 2 } else { 1 },
+            if snap.rack_layer_view {
+                TEXT_PRIMARY
+            } else {
+                TEXT_SECONDARY
+            },
+            FontSize::Badge,
+            UiMsg::SetRackLayerView(true),
+        );
+        b.button(
+            RectI16::new(692, sub_y, 104, 40),
+            "LATCH",
+            BG_CARD,
+            BORDER_SUBTLE,
+            1,
+            TEXT_SECONDARY,
+            FontSize::Badge,
+            UiMsg::ToggleArmMuteLatch,
+        );
+    }
 
-    // 3. Large 4x4 Matrix (y = 144..415, 16 x 195x64 tiles, hardware pad order: bottom-left 1 -> top-right 16)
+    // 3. Large 4x4 Matrix (y = 146..414, 16 x 195x64 tiles, hardware pad order: bottom-left 1 -> top-right 16)
     let grid_y = BODY_Y + 94; // 146
     let sel_t = snap.focus.selected_track.index();
-    let pat_num = snap.focus.selected_pattern.get() + 1;
+    let focused_rack_model = &snap.racks[focused_r];
     for idx in 0..16usize {
         let col = (idx % 4) as i16;
         let hw_row = (idx / 4) as i16;
@@ -584,81 +993,168 @@ fn render_home_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
         let x = 4 + col * 199;
         let y = grid_y + screen_row * 68;
         let rect = RectI16::new(x, y, 195, 64);
-
-        let is_selected = if snap.rack_layer_view {
-            idx == focused_r
-        } else {
-            idx == sel_t
-        };
         let swatch = rack_color(idx);
-        b.fill(rect, if is_selected { BG_CARD_ACTIVE } else { BG_CARD });
-        b.fill(RectI16::new(x + 2, y + 2, 6, 60), swatch);
-        b.stroke(
-            rect,
-            if is_selected {
+
+        if snap.rack_layer_view {
+            let rack = &snap.racks[idx];
+            let rack_id = RackId::clamped(idx as u8);
+            let is_selected = idx == focused_r;
+            let is_staged = snap.arm_mute_latch.is_rack_staged(rack_id);
+            let is_zc = telemetry.is_rack_zero_cost(idx);
+            let populated = rack.tracks.iter().filter(|t| t.sample_id.is_some()).count();
+            let pat_num = rack.active_pattern + 1;
+
+            b.fill(rect, if is_selected { BG_CARD_ACTIVE } else { BG_CARD });
+            b.fill(
+                RectI16::new(x + 2, y + 2, 6, 60),
+                if rack.mute { TEXT_MUTED } else { swatch },
+            );
+            let border = if is_staged {
+                ACCENT_AMBER
+            } else if rack.mute {
+                ACCENT_RED
+            } else if rack.solo {
+                ACCENT_AMBER
+            } else if is_selected {
                 ACCENT_BLUE
             } else {
                 BORDER_SUBTLE
-            },
-            if is_selected { 2 } else { 1 },
-        );
-
-        if snap.rack_layer_view {
-            b.label(
-                RectI16::new(x + 14, y + 8, 174, 20),
-                format!("R{:02} RACK {:02}", idx + 1, idx + 1),
-                TEXT_PRIMARY,
-                FontSize::Body,
-            );
-            b.label(
-                RectI16::new(x + 14, y + 34, 174, 16),
-                format!("16 TRK · LAY · P{pat_num:02}"),
-                TEXT_SECONDARY,
-                FontSize::Badge,
-            );
-        } else {
-            let is_muted = is_selected && snap.selected_track_muted;
-            b.label(
-                RectI16::new(x + 14, y + 8, 174, 20),
-                format!("T{:02} TRACK {:02}", idx + 1, idx + 1),
-                TEXT_PRIMARY,
-                FontSize::Body,
-            );
-            let sub = if is_muted {
-                format!("SMP · P{pat_num:02} · MUTED")
-            } else {
-                format!("SMP · P{pat_num:02} · FX:0")
             };
-            b.label(
-                RectI16::new(x + 14, y + 34, 174, 16),
-                sub,
-                if is_muted { ACCENT_RED } else { TEXT_SECONDARY },
-                FontSize::Badge,
-            );
-        }
-
-        // Stereo mini-VU strip at bottom of tile
-        b.fill(RectI16::new(x + 14, y + 54, 172, 4), BG_METER_TRACK);
-        if is_selected {
-            let level = if snap.playing { 128 } else { 42 };
-            b.fill(
-                RectI16::new(x + 14, y + 54, level, 4),
-                if snap.playing {
-                    ACCENT_GREEN
+            b.stroke(
+                rect,
+                border,
+                if is_selected || is_staged || rack.mute || rack.solo {
+                    2
                 } else {
-                    ACCENT_BLUE
+                    1
                 },
             );
+
+            let badge = if is_staged {
+                " [ARM]"
+            } else if rack.solo {
+                " [S]"
+            } else if is_zc {
+                " [ZC 0%]"
+            } else if rack.mute {
+                " [M]"
+            } else {
+                ""
+            };
+            b.label(
+                RectI16::new(x + 14, y + 8, 174, 20),
+                format!("R{:02} {}{badge}", idx + 1, rack.name),
+                if rack.mute { ACCENT_RED } else { TEXT_PRIMARY },
+                FontSize::Body,
+            );
+            let sub = if let Some(q) = rack.queued_pattern {
+                format!("{populated}/16 · P{pat_num:02}>P{:02}", q + 1)
+            } else if is_zc {
+                format!("MUTED 0% CPU · P{pat_num:02}")
+            } else {
+                format!("{populated}/16 SMP · P{pat_num:02}")
+            };
+            b.label(
+                RectI16::new(x + 14, y + 32, 174, 16),
+                sub,
+                if is_zc { ACCENT_AMBER } else { TEXT_SECONDARY },
+                FontSize::Badge,
+            );
+
+            // Live VU bar from TelemetrySnapshot
+            b.fill(RectI16::new(x + 14, y + 54, 172, 4), BG_METER_TRACK);
+            let vu_pct = telemetry.rack_vu[idx];
+            let vu_w = ((u16::from(vu_pct) * 172) / 100).min(172);
+            if vu_w > 0 {
+                b.fill(RectI16::new(x + 14, y + 54, vu_w, 4), vu_color(vu_pct));
+            }
+        } else {
+            let track = &focused_rack_model.tracks[idx];
+            let track_id = TrackId::clamped(idx as u8);
+            let is_selected = idx == sel_t;
+            let is_staged = snap
+                .arm_mute_latch
+                .is_track_staged(snap.focus.focused_rack, track_id);
+            let fx_count = track.fx_slots.iter().filter(|s| !s.is_empty()).count();
+            let pat_num = focused_rack_model.active_pattern + 1;
+
+            b.fill(rect, if is_selected { BG_CARD_ACTIVE } else { BG_CARD });
+            b.fill(
+                RectI16::new(x + 2, y + 2, 6, 60),
+                if track.mute { TEXT_MUTED } else { swatch },
+            );
+            let border = if is_staged {
+                ACCENT_AMBER
+            } else if track.mute {
+                ACCENT_RED
+            } else if track.solo {
+                ACCENT_AMBER
+            } else if is_selected {
+                ACCENT_BLUE
+            } else {
+                BORDER_SUBTLE
+            };
+            b.stroke(
+                rect,
+                border,
+                if is_selected || is_staged || track.mute || track.solo {
+                    2
+                } else {
+                    1
+                },
+            );
+
+            let title = short_sample_label(track.sample_id.as_deref(), &track.name, 11);
+            b.label(
+                RectI16::new(x + 14, y + 8, 174, 20),
+                format!("T{:02} {title}", idx + 1),
+                if track.mute { ACCENT_RED } else { TEXT_PRIMARY },
+                FontSize::Body,
+            );
+            let state_str = if is_staged {
+                "ARM"
+            } else if track.solo {
+                "SOLO"
+            } else if track.mute {
+                "MUTED"
+            } else {
+                output_route_badge(track.output_route)
+            };
+            b.label(
+                RectI16::new(x + 14, y + 32, 174, 16),
+                format!("P{pat_num:02} · FX:{fx_count} · {state_str}"),
+                if is_staged || track.solo {
+                    ACCENT_AMBER
+                } else if track.mute {
+                    ACCENT_RED
+                } else {
+                    TEXT_SECONDARY
+                },
+                FontSize::Badge,
+            );
+
+            // Live stereo mini-VU strip from TelemetrySnapshot
+            b.fill(RectI16::new(x + 14, y + 54, 172, 4), BG_METER_TRACK);
+            let vu_pct = telemetry.track_vu[idx];
+            let vu_w = ((u16::from(vu_pct) * 172) / 100).min(172);
+            if vu_w > 0 {
+                b.fill(RectI16::new(x + 14, y + 54, vu_w, 4), vu_color(vu_pct));
+            }
         }
 
         b.add_target(rect, UiMsg::TapMatrixCell(idx as u8));
     }
 }
 
-/// Screen 2: Track View (`PRD §7.2`).
+/// Screen 2: Track View (`PRD §7.2`, `WF-06`, `WF-07`, `WF-08`, `INV-V3-08`).
 fn render_track_view_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
-    let t_idx = snap.focus.selected_track.index();
-    let r_idx = snap.focus.focused_rack.index();
+    let rack_id = snap.focus.focused_rack;
+    let track_id = snap.focus.selected_track;
+    let r_idx = rack_id.index();
+    let t_idx = track_id.index();
+    let track = &snap.racks[r_idx].tracks[t_idx];
+    let sel_slot = (track.selected_fx_slot as usize).min(TRACK_FX_SLOT_COUNT - 1) as u8;
+    let focused_node = TrackChainNode::from_focus(snap.focus.rack_layer, sel_slot);
 
     // Top Identity & Source Action Bar (y = 52..103, h = 52 px)
     b.fill(RectI16::new(0, BODY_Y, SCREEN_W, 52), BG_PANEL);
@@ -666,9 +1162,10 @@ fn render_track_view_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
     b.fill(id_rect, BG_CARD);
     b.fill(RectI16::new(6, BODY_Y + 6, 6, 40), rack_color(t_idx));
     b.stroke(id_rect, BORDER_STRONG, 1);
+    let title = short_sample_label(track.sample_id.as_deref(), &track.name, 9);
     b.label(
         RectI16::new(16, BODY_Y + 14, 156, 20),
-        format!("T{:02} TRACK {:02}", t_idx + 1, t_idx + 1),
+        format!("T{:02} {title}", t_idx + 1),
         TEXT_PRIMARY,
         FontSize::Body,
     );
@@ -681,33 +1178,43 @@ fn render_track_view_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
         1,
         TEXT_PRIMARY,
         FontSize::Badge,
-        UiMsg::NoOp,
+        UiMsg::SelectTrackChainNode(TrackChainNode::Src),
     );
     b.button(
         RectI16::new(296, BODY_Y + 4, 116, 44),
-        if snap.selected_track_muted {
-            "MUTE: ON"
-        } else {
-            "MUTE: OFF"
-        },
-        if snap.selected_track_muted {
-            BG_CARD_ACTIVE
-        } else {
-            BG_CARD
-        },
-        if snap.selected_track_muted {
+        if track.mute { "MUTE: ON" } else { "MUTE: OFF" },
+        if track.mute { BG_CARD_ACTIVE } else { BG_CARD },
+        if track.mute {
             ACCENT_RED
         } else {
             BORDER_SUBTLE
         },
-        if snap.selected_track_muted { 2 } else { 1 },
-        if snap.selected_track_muted {
+        if track.mute { 2 } else { 1 },
+        if track.mute {
             ACCENT_RED
         } else {
             TEXT_SECONDARY
         },
         FontSize::Badge,
-        UiMsg::ToggleTrackMute(snap.focus.selected_track),
+        UiMsg::ToggleTrackMute(track_id),
+    );
+    b.button(
+        RectI16::new(416, BODY_Y + 4, 116, 44),
+        if track.solo { "SOLO: ON" } else { "SOLO: OFF" },
+        if track.solo { BG_CARD_ACTIVE } else { BG_CARD },
+        if track.solo {
+            ACCENT_AMBER
+        } else {
+            BORDER_SUBTLE
+        },
+        if track.solo { 2 } else { 1 },
+        if track.solo {
+            ACCENT_AMBER
+        } else {
+            TEXT_SECONDARY
+        },
+        FontSize::Badge,
+        UiMsg::ToggleTrackSolo(track_id),
     );
     b.button(
         RectI16::new(592, BODY_Y + 4, 100, 44),
@@ -717,7 +1224,7 @@ fn render_track_view_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
         1,
         TEXT_PRIMARY,
         FontSize::Badge,
-        UiMsg::NavScreen(ScreenId::SampleBrowser),
+        UiMsg::OpenSampleBrowser,
     );
     b.button(
         RectI16::new(696, BODY_Y + 4, 100, 44),
@@ -732,56 +1239,122 @@ fn render_track_view_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
 
     // 6-Node Horizontal Signal Chain (y = 104..183, h = 80 px): 6 x 118x68 cards + 16 px arrow gutters
     let chain_y = BODY_Y + 58; // 110
-    let nodes: [(&str, &str, UiMsg, bool); 6] = [
-        ("SRC", "SAMPLE", UiMsg::NoOp, true),
-        ("ADSR", "1-SHOT", UiMsg::NoOp, false),
-        ("LFO", "FREE", UiMsg::NoOp, false),
+    let src_sub = short_sample_label(track.sample_id.as_deref(), "EMPTY", 10);
+    let fx0_sub = fx_slot_short_label(&track.fx_slots[0]);
+    let fx1_sub = fx_slot_short_label(&track.fx_slots[1]);
+    let fx2_sub = fx_slot_short_label(&track.fx_slots[2]);
+
+    let nodes: [(&str, String, UiMsg, TrackChainNode, Option<&FxSlotState>); 6] = [
+        (
+            "SRC",
+            src_sub,
+            UiMsg::SelectTrackChainNode(TrackChainNode::Src),
+            TrackChainNode::Src,
+            None,
+        ),
+        (
+            "ADSR",
+            "1-SHOT".to_owned(),
+            UiMsg::SelectTrackChainNode(TrackChainNode::Adsr),
+            TrackChainNode::Adsr,
+            None,
+        ),
+        (
+            "LFO",
+            "FREE".to_owned(),
+            UiMsg::SelectTrackChainNode(TrackChainNode::Lfo),
+            TrackChainNode::Lfo,
+            None,
+        ),
         (
             "FX1",
-            "+ ADD FX",
-            UiMsg::NavScreen(ScreenId::FxBuses),
-            false,
+            fx0_sub,
+            UiMsg::OpenFxPicker(FxSlotTarget::Track {
+                rack: rack_id,
+                track: track_id,
+                slot: 0,
+            }),
+            TrackChainNode::Fx1,
+            Some(&track.fx_slots[0]),
         ),
         (
             "FX2",
-            "+ ADD FX",
-            UiMsg::NavScreen(ScreenId::FxBuses),
-            false,
+            fx1_sub,
+            UiMsg::OpenFxPicker(FxSlotTarget::Track {
+                rack: rack_id,
+                track: track_id,
+                slot: 1,
+            }),
+            TrackChainNode::Fx2,
+            Some(&track.fx_slots[1]),
         ),
         (
             "FX3",
-            "+ ADD FX",
-            UiMsg::NavScreen(ScreenId::FxBuses),
-            false,
+            fx2_sub,
+            UiMsg::OpenFxPicker(FxSlotTarget::Track {
+                rack: rack_id,
+                track: track_id,
+                slot: 2,
+            }),
+            TrackChainNode::Fx3,
+            Some(&track.fx_slots[2]),
         ),
     ];
 
-    for (idx, &(title, sub, action, focused)) in nodes.iter().enumerate() {
+    for (idx, (title, sub, action, node_kind, fx_slot_opt)) in nodes.iter().enumerate() {
         let x = 6 + (idx as i16) * 134;
         let card = RectI16::new(x, chain_y, 118, 68);
-        b.fill(card, if focused { BG_CARD_ACTIVE } else { BG_CARD });
+        let is_focused = focused_node == *node_kind;
+        let is_selected_fx = node_kind.fx_slot() == Some(sel_slot);
+
+        let top_bar_color = match fx_slot_opt {
+            Some(slot) if slot.descriptor.is_some() && !slot.bypassed => ACCENT_GREEN,
+            Some(slot) if slot.descriptor.is_some() && slot.bypassed => ACCENT_AMBER,
+            Some(_) => BORDER_STRONG,
+            None if is_focused => ACCENT_CYAN,
+            None => BORDER_STRONG,
+        };
+        let border_color = if is_focused {
+            ACCENT_BLUE
+        } else if is_selected_fx {
+            ACCENT_AMBER
+        } else {
+            BORDER_SUBTLE
+        };
+
+        b.fill(
+            card,
+            if is_focused || is_selected_fx {
+                BG_CARD_ACTIVE
+            } else {
+                BG_CARD
+            },
+        );
         b.stroke(
             card,
-            if focused { ACCENT_BLUE } else { BORDER_SUBTLE },
-            if focused { 2 } else { 1 },
+            border_color,
+            if is_focused || is_selected_fx { 2 } else { 1 },
         );
-        b.fill(
-            RectI16::new(x + 2, chain_y + 2, 114, 4),
-            if focused { ACCENT_GREEN } else { BORDER_STRONG },
-        );
+        b.fill(RectI16::new(x + 2, chain_y + 2, 114, 4), top_bar_color);
         b.label(
-            RectI16::new(x + 8, chain_y + 14, 102, 20),
-            title,
+            RectI16::new(x + 8, chain_y + 12, 102, 20),
+            *title,
             TEXT_PRIMARY,
             FontSize::Body,
         );
         b.label(
-            RectI16::new(x + 8, chain_y + 40, 102, 16),
-            sub,
-            TEXT_SECONDARY,
+            RectI16::new(x + 8, chain_y + 38, 102, 18),
+            sub.clone(),
+            if fx_slot_opt.is_some_and(|s| s.bypassed) {
+                ACCENT_AMBER
+            } else if fx_slot_opt.is_some_and(|s| s.descriptor.is_some()) {
+                ACCENT_GREEN
+            } else {
+                TEXT_SECONDARY
+            },
             FontSize::Badge,
         );
-        b.add_target(card, action);
+        b.add_target(card, *action);
 
         if idx < 5 {
             let arrow_x = x + 118;
@@ -790,38 +1363,203 @@ fn render_track_view_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
         }
     }
 
-    // Focused Module Inspector (y = 184..415, h = 232 px)
+    // Focused Module Inspector & Dedicated FX Slot Action Bar (y = 186..412)
     let insp_rect = RectI16::new(4, BODY_Y + 134, 792, 224);
     b.fill(insp_rect, BG_PANEL);
     b.stroke(insp_rect, BORDER_SUBTLE, 1);
-    b.label(
-        RectI16::new(14, BODY_Y + 142, 460, 20),
-        format!(
-            "INSPECTOR · R{:02}·T{:02} · GAIN {}%",
-            r_idx + 1,
-            t_idx + 1,
-            snap.selected_track_gain_milli / 10
-        ),
+
+    // Row 1 inside Inspector: Dedicated FX Slot Controls (y = 194..236, h = 42 px)
+    let sel_target = FxSlotTarget::Track {
+        rack: rack_id,
+        track: track_id,
+        slot: sel_slot,
+    };
+    let sel_fx = track.fx_slots[sel_slot as usize];
+    let bar_y = BODY_Y + 142; // 194
+
+    b.button(
+        RectI16::new(14, bar_y, 104, 42),
+        if sel_fx.bypassed { "FX: BYP" } else { "FX: ON" },
+        if sel_fx.bypassed {
+            BG_CARD
+        } else {
+            BG_CARD_ACTIVE
+        },
+        if sel_fx.bypassed {
+            ACCENT_AMBER
+        } else {
+            ACCENT_GREEN
+        },
+        2,
+        if sel_fx.bypassed {
+            ACCENT_AMBER
+        } else {
+            ACCENT_GREEN
+        },
+        FontSize::Badge,
+        UiMsg::BypassFxSlot(sel_target),
+    );
+    b.button(
+        RectI16::new(124, bar_y, 132, 42),
+        format!("PICK FX{}", sel_slot + 1),
+        BG_CARD_ACTIVE,
+        ACCENT_BLUE,
+        2,
         TEXT_PRIMARY,
-        FontSize::Body,
+        FontSize::Badge,
+        UiMsg::OpenFxPicker(sel_target),
+    );
+    b.button(
+        RectI16::new(262, bar_y, 108, 42),
+        "< SWAP",
+        BG_CARD,
+        if sel_slot > 0 {
+            ACCENT_CYAN
+        } else {
+            BORDER_SUBTLE
+        },
+        1,
+        if sel_slot > 0 {
+            TEXT_PRIMARY
+        } else {
+            TEXT_MUTED
+        },
+        FontSize::Badge,
+        if sel_slot > 0 {
+            UiMsg::SwapTrackFxSlots {
+                slot_a: sel_slot - 1,
+                slot_b: sel_slot,
+            }
+        } else {
+            UiMsg::NoOp
+        },
+    );
+    b.button(
+        RectI16::new(376, bar_y, 108, 42),
+        "SWAP >",
+        BG_CARD,
+        if (sel_slot as usize) + 1 < TRACK_FX_SLOT_COUNT {
+            ACCENT_CYAN
+        } else {
+            BORDER_SUBTLE
+        },
+        1,
+        if (sel_slot as usize) + 1 < TRACK_FX_SLOT_COUNT {
+            TEXT_PRIMARY
+        } else {
+            TEXT_MUTED
+        },
+        FontSize::Badge,
+        if (sel_slot as usize) + 1 < TRACK_FX_SLOT_COUNT {
+            UiMsg::SwapTrackFxSlots {
+                slot_a: sel_slot,
+                slot_b: sel_slot + 1,
+            }
+        } else {
+            UiMsg::NoOp
+        },
+    );
+    b.button(
+        RectI16::new(490, bar_y, 104, 42),
+        "REMOVE",
+        BG_CARD,
+        ACCENT_RED,
+        1,
+        ACCENT_RED,
+        FontSize::Badge,
+        UiMsg::RemoveFxSlot(sel_target),
+    );
+    b.button(
+        RectI16::new(600, bar_y, 186, 42),
+        format!("FX{}: {}", sel_slot + 1, fx_slot_short_label(&sel_fx)),
+        BG_CARD_ACTIVE,
+        ACCENT_AMBER,
+        1,
+        TEXT_PRIMARY,
+        FontSize::Badge,
+        UiMsg::SelectTrackFxSlot((sel_slot + 1) % (TRACK_FX_SLOT_COUNT as u8)),
     );
 
-    // Stylized waveform preview pane
-    let wave_rect = RectI16::new(14, BODY_Y + 168, 772, 134);
+    // Visual pane inside Inspector (y = 244..352, h = 108 px)
+    let wave_rect = RectI16::new(14, BODY_Y + 192, 772, 108);
     b.fill(wave_rect, BG_METER_TRACK);
     b.stroke(wave_rect, BORDER_SUBTLE, 1);
-    let mid_y = wave_rect.y + (wave_rect.h as i16) / 2;
-    b.fill(
-        RectI16::new(wave_rect.x + 2, mid_y, wave_rect.w - 4, 1),
-        BORDER_STRONG,
-    );
-    for bar in 0..48i16 {
-        let bx = wave_rect.x + 10 + bar * 16;
-        let amp = (((bar * 19 + 11) % 44) + 8) as u16;
-        b.fill(
-            RectI16::new(bx, mid_y - amp as i16, 10, amp * 2),
-            ACCENT_CYAN,
+
+    if focused_node.fx_slot().is_some() {
+        b.label(
+            RectI16::new(24, wave_rect.y + 8, 748, 20),
+            format!(
+                "R{:02}·T{:02}·FX{} · {} · {}",
+                r_idx + 1,
+                t_idx + 1,
+                sel_slot + 1,
+                fx_slot_short_label(&sel_fx),
+                if sel_fx.bypassed {
+                    "BYPASSED"
+                } else {
+                    "ACTIVE"
+                }
+            ),
+            TEXT_PRIMARY,
+            FontSize::Body,
         );
+        for (p_idx, &val) in sel_fx.params.iter().enumerate() {
+            let px = wave_rect.x + 14 + (p_idx as i16) * 124;
+            let py = wave_rect.y + 38;
+            b.fill(RectI16::new(px, py, 112, 56), BG_CARD);
+            b.stroke(RectI16::new(px, py, 112, 56), BORDER_SUBTLE, 1);
+            let pct = (val.clamp(0.0, 1.0) * 100.0).round() as u16;
+            b.label(
+                RectI16::new(px + 8, py + 6, 96, 16),
+                format!("P{}  {pct}%", p_idx + 1),
+                TEXT_SECONDARY,
+                FontSize::Badge,
+            );
+            b.fill(RectI16::new(px + 8, py + 34, 96, 10), BG_METER_TRACK);
+            let fill_w = ((pct * 96) / 100).min(96);
+            if fill_w > 0 {
+                b.fill(
+                    RectI16::new(px + 8, py + 34, fill_w, 10),
+                    if sel_fx.bypassed {
+                        ACCENT_AMBER
+                    } else {
+                        ACCENT_BLUE
+                    },
+                );
+            }
+        }
+    } else {
+        b.label(
+            RectI16::new(24, wave_rect.y + 6, 748, 18),
+            format!(
+                "R{:02}·T{:02} · GAIN {}% · ROUTE {} · LEN {} · SMP: {}",
+                r_idx + 1,
+                t_idx + 1,
+                track.gain_milli() / 10,
+                output_route_badge(track.output_route),
+                track.pattern_length,
+                track.sample_id.as_deref().unwrap_or("NONE")
+            ),
+            TEXT_SECONDARY,
+            FontSize::Badge,
+        );
+        let mid_y = wave_rect.y + 64;
+        b.fill(
+            RectI16::new(wave_rect.x + 2, mid_y, wave_rect.w - 4, 1),
+            BORDER_STRONG,
+        );
+        for bar in 0..48i16 {
+            let bx = wave_rect.x + 10 + bar * 16;
+            let amp = (((bar * 19 + 11) % 28) + 6) as u16;
+            b.fill(
+                RectI16::new(bx, mid_y - amp as i16, 10, amp * 2),
+                if track.sample_id.is_some() {
+                    ACCENT_CYAN
+                } else {
+                    BORDER_STRONG
+                },
+            );
+        }
     }
 
     // Bottom Inspector Action Buttons (y = 360..404, h = 44 px)
@@ -867,223 +1605,703 @@ fn render_track_view_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
     );
 }
 
-/// Screen 3: Mixer (`PRD §7.5`).
-fn render_mixer_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
+/// Unified `FxPickerSheet` Modal anchored strictly inside Body (`y = 52..415`, `INV-V3-08`, `INV-V3-09`, `WF-06`/`WF-09`).
+fn render_fx_picker_sheet(b: &mut PlanBuilder, snap: &AppSnapshot) {
+    let body_rect = RectI16::new(0, BODY_Y, SCREEN_W, BODY_H);
+    b.fill(body_rect, BG_MODAL_SCRIM);
+    // Absorb clicks to underlying workspace while preserving 52 px header & 64 px footer.
+    b.add_target(body_rect, UiMsg::NoOp);
+
+    let sheet = RectI16::new(4, BODY_Y + 2, 792, BODY_H - 4);
+    b.fill(sheet, BG_MODAL);
+    b.stroke(sheet, ACCENT_BLUE, 2);
+
+    let picker = snap.fx_picker;
+    let target = picker.target;
+    let current_slot = lookup_fx_slot(snap, target);
+
+    // Row 1: Target Breadcrumb + [BYPASS] + [REMOVE] + [CLOSE] (y = 58..98, h = 40 px)
+    let r1_y = BODY_Y + 6;
+    b.label(
+        RectI16::new(12, r1_y + 10, 430, 22),
+        format!("FX PICKER · {}", target.breadcrumb()),
+        TEXT_PRIMARY,
+        FontSize::Body,
+    );
+    b.button(
+        RectI16::new(450, r1_y, 104, 40),
+        if current_slot.bypassed {
+            "BYP: ON"
+        } else {
+            "BYPASS"
+        },
+        if current_slot.bypassed {
+            BG_CARD_ACTIVE
+        } else {
+            BG_CARD
+        },
+        if current_slot.bypassed {
+            ACCENT_AMBER
+        } else {
+            BORDER_STRONG
+        },
+        if current_slot.bypassed { 2 } else { 1 },
+        if current_slot.bypassed {
+            ACCENT_AMBER
+        } else {
+            TEXT_PRIMARY
+        },
+        FontSize::Badge,
+        UiMsg::BypassFxSlot(target),
+    );
+    b.button(
+        RectI16::new(560, r1_y, 104, 40),
+        "REMOVE",
+        BG_CARD,
+        ACCENT_RED,
+        1,
+        ACCENT_RED,
+        FontSize::Badge,
+        UiMsg::RemoveFxSlot(target),
+    );
+    b.button(
+        RectI16::new(670, r1_y, 118, 40),
+        "CLOSE",
+        BG_CARD,
+        BORDER_STRONG,
+        1,
+        TEXT_PRIMARY,
+        FontSize::Badge,
+        UiMsg::CloseFxPicker,
+    );
+
+    // Row 2: 4 Source Tabs ([ALL], [STOCK], [STUDIO], [PLUGIN]) + Current Badge + [ASSIGN] (y = 102..142, h = 40 px)
+    let r2_y = BODY_Y + 50;
+    for (i, &tab) in FxPickerTab::ALL.iter().enumerate() {
+        let active = picker.tab == tab;
+        let x = 10 + (i as i16) * 96;
+        b.button(
+            RectI16::new(x, r2_y, 92, 40),
+            tab.label(),
+            if active { BG_CARD_ACTIVE } else { BG_CARD },
+            if active { ACCENT_BLUE } else { BORDER_SUBTLE },
+            if active { 2 } else { 1 },
+            if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+            FontSize::Badge,
+            UiMsg::SetFxPickerTab(tab),
+        );
+    }
+    b.label(
+        RectI16::new(398, r2_y + 11, 266, 20),
+        format!("CUR: {}", fx_slot_short_label(&current_slot)),
+        TEXT_SECONDARY,
+        FontSize::Badge,
+    );
+    b.button(
+        RectI16::new(670, r2_y, 118, 40),
+        "ASSIGN",
+        BG_CARD_ACTIVE,
+        ACCENT_GREEN,
+        2,
+        ACCENT_GREEN,
+        FontSize::Badge,
+        UiMsg::AssignSelectedFxFromPicker,
+    );
+
+    // Row 3: 8 Category Chips (y = 146..186, h = 40 px; 8 x 94x40, 3 px gaps)
+    let r3_y = BODY_Y + 94;
+    for (i, &chip) in FxCategoryChip::ALL.iter().enumerate() {
+        let active = picker.category == chip;
+        let x = 12 + (i as i16) * 97;
+        b.button(
+            RectI16::new(x, r3_y, 94, 40),
+            chip.label(),
+            if active { BG_CARD_ACTIVE } else { BG_CARD },
+            if active { ACCENT_CYAN } else { BORDER_SUBTLE },
+            if active { 2 } else { 1 },
+            if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+            FontSize::Badge,
+            UiMsg::SetFxPickerCategory(chip),
+        );
+    }
+
+    // Row 4: 2-Column Scrollable Catalog Grid (y = 192..402) + Scroll Rail (x = 740..788)
+    let grid_y = BODY_Y + 140; // 192
+    let entries = filter_builtin_fx_catalog(picker.tab, picker.category);
+    let selected_idx = if entries.is_empty() {
+        0
+    } else {
+        picker.selected_index.min(entries.len() - 1)
+    };
+    let page = selected_idx / 8;
+    let start = page * 8;
+
+    if entries.is_empty() {
+        let empty_box = RectI16::new(12, grid_y, 722, 108);
+        b.fill(empty_box, BG_CARD);
+        b.stroke(empty_box, BORDER_SUBTLE, 1);
+        b.label(
+            RectI16::new(28, grid_y + 42, 690, 22),
+            "NO MATCHING FX — CHANGE TAB OR RESCAN PLUGINS IN UTILITY",
+            TEXT_SECONDARY,
+            FontSize::Body,
+        );
+    } else {
+        let visible_end = (start + 8).min(entries.len());
+        for (slot_pos, entry) in entries[start..visible_end].iter().enumerate() {
+            let abs_idx = start + slot_pos;
+            let col = (slot_pos % 2) as i16;
+            let row = (slot_pos / 2) as i16;
+            let x = if col == 0 { 12 } else { 376 };
+            let y = grid_y + row * 54;
+            let card = RectI16::new(x, y, 358, 48);
+            let is_highlighted = abs_idx == selected_idx;
+            let is_loaded = current_slot.descriptor == Some(entry.id);
+
+            b.fill(
+                card,
+                if is_highlighted {
+                    BG_CARD_ACTIVE
+                } else {
+                    BG_CARD
+                },
+            );
+            b.stroke(
+                card,
+                if is_loaded {
+                    ACCENT_GREEN
+                } else if is_highlighted {
+                    ACCENT_BLUE
+                } else {
+                    BORDER_SUBTLE
+                },
+                if is_highlighted || is_loaded { 2 } else { 1 },
+            );
+            let src_tag = fx_descriptor_source_tag(entry.id);
+            let loaded_mark = if is_loaded { " [ON]" } else { "" };
+            b.label(
+                RectI16::new(x + 10, y + 6, 338, 18),
+                format!("{}{loaded_mark}", entry.name),
+                TEXT_PRIMARY,
+                FontSize::Body,
+            );
+            b.label(
+                RectI16::new(x + 10, y + 28, 338, 16),
+                format!("{src_tag} · {}", entry.category.label()),
+                if is_loaded {
+                    ACCENT_GREEN
+                } else {
+                    TEXT_SECONDARY
+                },
+                FontSize::Badge,
+            );
+
+            // 1st tap highlights item; 2nd tap on already-highlighted item assigns immediately.
+            let action = if is_highlighted {
+                UiMsg::AssignFxFromPicker(entry.id)
+            } else {
+                UiMsg::SelectFxPickerIndex(abs_idx)
+            };
+            b.add_target(card, action);
+        }
+    }
+
+    // Scroll Rail (x = 740..788)
+    b.button(
+        RectI16::new(740, grid_y, 48, 64),
+        "UP",
+        BG_CARD,
+        BORDER_STRONG,
+        1,
+        TEXT_PRIMARY,
+        FontSize::Badge,
+        UiMsg::ScrollFxPicker(-1),
+    );
+    b.fill(RectI16::new(760, grid_y + 70, 8, 70), BG_METER_TRACK);
+    let total_pages = entries.len().div_ceil(8).max(1);
+    let thumb_h = (70 / total_pages).clamp(16, 70) as u16;
+    let thumb_y = grid_y + 70 + (((70 - thumb_h as usize) * page) / total_pages.max(1)) as i16;
+    b.fill(RectI16::new(760, thumb_y, 8, thumb_h), ACCENT_BLUE);
+    b.button(
+        RectI16::new(740, grid_y + 146, 48, 64),
+        "DN",
+        BG_CARD,
+        BORDER_STRONG,
+        1,
+        TEXT_PRIMARY,
+        FontSize::Badge,
+        UiMsg::ScrollFxPicker(1),
+    );
+}
+
+/// Screen 3: 2-Level Mixer (`PRD §7.5`, `WF-05`, `WF-10`, `WF-11`, `WF-12`, `INV-V3-14`).
+fn render_mixer_body(b: &mut PlanBuilder, snap: &AppSnapshot, telemetry: &TelemetrySnapshot) {
     let focused_r = snap.focus.focused_rack.index();
     let sel_t = snap.focus.selected_track.index();
+    let is_racks_level = snap.mixer_level == MixerLevel::Racks1To16;
+    let tracks_rack_id = match snap.mixer_level {
+        MixerLevel::RackTracks(r) => r,
+        MixerLevel::Racks1To16 => snap.focus.focused_rack,
+    };
 
-    // Top Layer / Bank Bar (y = 52..99, h = 48 px)
+    // Bank 0 (1..8) vs Bank 1 (9..16) derived deterministically from active selection.
+    let active_idx = if is_racks_level { focused_r } else { sel_t };
+    let bank_offset = if active_idx >= 8 { 8 } else { 0 };
+
+    // Top Layer / Arm Mute Latch Banner (y = 52..99, h = 48 px)
     b.fill(RectI16::new(0, BODY_Y, SCREEN_W, 48), BG_PANEL);
-    b.button(
-        RectI16::new(4, BODY_Y + 2, 136, 44),
-        "RACKS 1-16",
-        if snap.rack_layer_view {
-            BG_CARD_ACTIVE
-        } else {
-            BG_CARD
-        },
-        if snap.rack_layer_view {
-            ACCENT_BLUE
-        } else {
-            BORDER_SUBTLE
-        },
-        if snap.rack_layer_view { 2 } else { 1 },
-        TEXT_PRIMARY,
-        FontSize::Badge,
-        UiMsg::SetRackLayerView(true),
-    );
-    b.button(
-        RectI16::new(144, BODY_Y + 2, 144, 44),
-        format!("R{:02} TRACKS", focused_r + 1),
-        if !snap.rack_layer_view {
-            BG_CARD_ACTIVE
-        } else {
-            BG_CARD
-        },
-        if !snap.rack_layer_view {
-            ACCENT_BLUE
-        } else {
-            BORDER_SUBTLE
-        },
-        if !snap.rack_layer_view { 2 } else { 1 },
-        TEXT_PRIMARY,
-        FontSize::Badge,
-        UiMsg::SetRackLayerView(false),
-    );
-    b.button(
-        RectI16::new(296, BODY_Y + 2, 96, 44),
-        "1-8+BUS",
-        BG_CARD_ACTIVE,
-        ACCENT_BLUE,
-        1,
-        TEXT_PRIMARY,
-        FontSize::Badge,
-        UiMsg::NoOp,
-    );
-    b.button(
-        RectI16::new(396, BODY_Y + 2, 96, 44),
-        "9-16+BUS",
-        BG_CARD,
-        BORDER_SUBTLE,
-        1,
-        TEXT_SECONDARY,
-        FontSize::Badge,
-        UiMsg::NoOp,
-    );
-    b.button(
-        RectI16::new(496, BODY_Y + 2, 76, 44),
-        "ALL 16",
-        BG_CARD,
-        BORDER_SUBTLE,
-        1,
-        TEXT_SECONDARY,
-        FontSize::Badge,
-        UiMsg::NoOp,
-    );
-    b.button(
-        RectI16::new(632, BODY_Y + 2, 92, 44),
-        "OUTPUTS",
-        BG_CARD,
-        BORDER_SUBTLE,
-        1,
-        TEXT_SECONDARY,
-        FontSize::Badge,
-        UiMsg::NoOp,
-    );
-    b.button(
-        RectI16::new(728, BODY_Y + 2, 68, 44),
-        "FX",
-        BG_CARD,
-        ACCENT_BLUE,
-        1,
-        TEXT_PRIMARY,
-        FontSize::Badge,
-        UiMsg::NavScreen(ScreenId::FxBuses),
-    );
-
-    // 8 Precision Channel Strips (68 x 308 px) + Divider + 3 Global Bus Strips (76 x 308 px)
-    let strip_y = BODY_Y + 52; // 104
-    for i in 0..8usize {
-        let x = 4 + (i as i16) * 68;
-        let rect = RectI16::new(x, strip_y, 68, 308);
-        let is_selected = if snap.rack_layer_view {
-            i == focused_r
-        } else {
-            i == sel_t
-        };
-
-        // Frame-only selection (PRD §7.5)
-        b.fill(rect, BG_CARD);
+    if snap.arm_mute_latch.armed {
+        b.fill(
+            RectI16::new(2, BODY_Y + 1, SCREEN_W - 4, 46),
+            BG_CARD_ACTIVE,
+        );
         b.stroke(
-            rect,
-            if is_selected {
+            RectI16::new(2, BODY_Y + 1, SCREEN_W - 4, 46),
+            ACCENT_AMBER,
+            2,
+        );
+        let staged_racks = snap.arm_mute_latch.staged_rack_toggle_mask.count_ones();
+        let staged_tracks: u32 = snap
+            .arm_mute_latch
+            .staged_track_toggle_masks
+            .iter()
+            .map(|m| m.count_ones())
+            .sum();
+        b.label(
+            RectI16::new(10, BODY_Y + 14, 432, 22),
+            format!("ARM MUTE · STAGED R:{staged_racks} T:{staged_tracks} · TAP [M]"),
+            ACCENT_AMBER,
+            FontSize::Body,
+        );
+        let toggle_target = if is_racks_level {
+            MixerLevel::RackTracks(snap.focus.focused_rack)
+        } else {
+            MixerLevel::Racks1To16
+        };
+        b.button(
+            RectI16::new(448, BODY_Y + 2, 116, 44),
+            if is_racks_level {
+                format!("R{:02} TRK", focused_r + 1)
+            } else {
+                "RACKS".to_owned()
+            },
+            BG_CARD,
+            ACCENT_BLUE,
+            1,
+            TEXT_PRIMARY,
+            FontSize::Badge,
+            UiMsg::SetMixerLevel(toggle_target),
+        );
+        b.button(
+            RectI16::new(568, BODY_Y + 2, 112, 44),
+            "COMMIT",
+            BG_CARD_ACTIVE,
+            ACCENT_GREEN,
+            2,
+            ACCENT_GREEN,
+            FontSize::Badge,
+            UiMsg::ArmMuteCommit,
+        );
+        b.button(
+            RectI16::new(684, BODY_Y + 2, 112, 44),
+            "CANCEL",
+            BG_CARD,
+            ACCENT_RED,
+            2,
+            ACCENT_RED,
+            FontSize::Badge,
+            UiMsg::ArmMuteCancel,
+        );
+    } else {
+        b.button(
+            RectI16::new(4, BODY_Y + 2, 136, 44),
+            "RACKS 1-16",
+            if is_racks_level {
+                BG_CARD_ACTIVE
+            } else {
+                BG_CARD
+            },
+            if is_racks_level {
                 ACCENT_BLUE
             } else {
                 BORDER_SUBTLE
             },
-            if is_selected { 2 } else { 1 },
+            if is_racks_level { 2 } else { 1 },
+            TEXT_PRIMARY,
+            FontSize::Badge,
+            UiMsg::SetMixerLevel(MixerLevel::Racks1To16),
+        );
+        b.button(
+            RectI16::new(144, BODY_Y + 2, 144, 44),
+            format!("R{:02} TRACKS", tracks_rack_id.get() + 1),
+            if !is_racks_level {
+                BG_CARD_ACTIVE
+            } else {
+                BG_CARD
+            },
+            if !is_racks_level {
+                ACCENT_BLUE
+            } else {
+                BORDER_SUBTLE
+            },
+            if !is_racks_level { 2 } else { 1 },
+            TEXT_PRIMARY,
+            FontSize::Badge,
+            UiMsg::SetMixerLevel(MixerLevel::RackTracks(tracks_rack_id)),
+        );
+        let bank_1_8_action = if is_racks_level {
+            UiMsg::SelectMiniRack(RackId::from_const(0))
+        } else {
+            UiMsg::SelectTrack(TrackId::from_const(0))
+        };
+        let bank_9_16_action = if is_racks_level {
+            UiMsg::SelectMiniRack(RackId::from_const(8))
+        } else {
+            UiMsg::SelectTrack(TrackId::from_const(8))
+        };
+        b.button(
+            RectI16::new(294, BODY_Y + 2, 80, 44),
+            "1-8",
+            if bank_offset == 0 {
+                BG_CARD_ACTIVE
+            } else {
+                BG_CARD
+            },
+            if bank_offset == 0 {
+                ACCENT_BLUE
+            } else {
+                BORDER_SUBTLE
+            },
+            1,
+            TEXT_PRIMARY,
+            FontSize::Badge,
+            bank_1_8_action,
+        );
+        b.button(
+            RectI16::new(378, BODY_Y + 2, 80, 44),
+            "9-16",
+            if bank_offset == 8 {
+                BG_CARD_ACTIVE
+            } else {
+                BG_CARD
+            },
+            if bank_offset == 8 {
+                ACCENT_BLUE
+            } else {
+                BORDER_SUBTLE
+            },
+            1,
+            TEXT_PRIMARY,
+            FontSize::Badge,
+            bank_9_16_action,
+        );
+        b.button(
+            RectI16::new(464, BODY_Y + 2, 120, 44),
+            "ARM MUTE",
+            BG_CARD,
+            ACCENT_AMBER,
+            1,
+            ACCENT_AMBER,
+            FontSize::Badge,
+            UiMsg::ToggleArmMuteLatch,
+        );
+        b.button(
+            RectI16::new(588, BODY_Y + 2, 116, 44),
+            "FX BUSES",
+            BG_CARD,
+            ACCENT_BLUE,
+            1,
+            TEXT_PRIMARY,
+            FontSize::Badge,
+            UiMsg::NavScreen(ScreenId::FxBuses),
+        );
+        b.button(
+            RectI16::new(708, BODY_Y + 2, 88, 44),
+            "PERF",
+            BG_CARD,
+            BORDER_STRONG,
+            1,
+            TEXT_SECONDARY,
+            FontSize::Badge,
+            UiMsg::NavScreen(ScreenId::Home),
+        );
+    }
+
+    // 8 Precision Channel Strips (66 x 308 px) + Divider + 3 Global Bus Strips (76 x 308 px)
+    let strip_y = BODY_Y + 52; // 104
+    let rack_model = &snap.racks[tracks_rack_id.index()];
+
+    for slot in 0..8usize {
+        let ch_idx = bank_offset + slot;
+        let x = 4 + (slot as i16) * 68;
+        let strip_rect = RectI16::new(x, strip_y, 66, 308);
+        let is_selected = ch_idx == active_idx;
+
+        let (
+            vol,
+            muted,
+            solo,
+            staged,
+            vu_pct,
+            pill_text,
+            pill_action,
+            mute_action,
+            solo_action,
+            sel_action,
+            tag,
+            sub_tag,
+        ) = if is_racks_level {
+            let r_id = RackId::clamped(ch_idx as u8);
+            let r = &snap.racks[ch_idx];
+            let stg = snap.arm_mute_latch.is_rack_staged(r_id);
+            let zc = telemetry.is_rack_zero_cost(ch_idx);
+            (
+                r.volume,
+                r.mute,
+                r.solo,
+                stg,
+                telemetry.rack_vu[ch_idx],
+                format!("P{:02}", r.active_pattern + 1),
+                UiMsg::SetMixerLevel(MixerLevel::RackTracks(r_id)),
+                UiMsg::ToggleRackMute(r_id),
+                UiMsg::ToggleRackSolo(r_id),
+                UiMsg::SelectMiniRack(r_id),
+                format!("R{:02}", ch_idx + 1),
+                if zc {
+                    "ZC".to_owned()
+                } else {
+                    "MAIN".to_owned()
+                },
+            )
+        } else {
+            let t_id = TrackId::clamped(ch_idx as u8);
+            let t = &rack_model.tracks[ch_idx];
+            let stg = snap.arm_mute_latch.is_track_staged(tracks_rack_id, t_id);
+            (
+                t.volume,
+                t.mute,
+                t.solo,
+                stg,
+                telemetry.track_vu[ch_idx],
+                output_route_badge(t.output_route).to_owned(),
+                UiMsg::CycleTrackOutputRoute(t_id),
+                UiMsg::ToggleTrackMute(t_id),
+                UiMsg::ToggleTrackSolo(t_id),
+                UiMsg::SelectTrack(t_id),
+                format!("T{:02}", ch_idx + 1),
+                format_pan_badge(t.pan),
+            )
+        };
+
+        // Frame-only strip outline
+        b.fill(strip_rect, BG_CARD);
+        b.stroke(
+            strip_rect,
+            if staged {
+                ACCENT_AMBER
+            } else if is_selected {
+                ACCENT_BLUE
+            } else {
+                BORDER_SUBTLE
+            },
+            if is_selected || staged { 2 } else { 1 },
         );
 
-        // Top Peak dB label
+        // Top Volume % readout (y = 106..122)
+        let vol_pct = (vol.clamp(0.0, 2.0) * 100.0).round() as u16;
         b.label(
-            RectI16::new(x + 4, strip_y + 4, 60, 20),
-            if is_selected { "-3.0" } else { "-6.0" },
+            RectI16::new(x + 4, strip_y + 2, 58, 18),
+            format!("{vol_pct}%"),
             if is_selected {
                 TEXT_PRIMARY
             } else {
                 TEXT_SECONDARY
             },
-            if is_selected {
-                FontSize::Value
-            } else {
-                FontSize::Badge
-            },
+            FontSize::Badge,
         );
 
-        // Stereo VU Bars (L/R) + Superimposed Fader Cap
-        let vu_y = strip_y + 30;
-        let vu_h: u16 = 214;
-        b.fill(RectI16::new(x + 14, vu_y, 16, vu_h), BG_METER_TRACK);
-        b.fill(RectI16::new(x + 36, vu_y, 16, vu_h), BG_METER_TRACK);
-        let fill_h: u16 = if snap.playing {
-            132 - ((i as u16) * 8)
-        } else {
-            36
-        };
-        let fill_top = vu_y + (vu_h - fill_h) as i16;
-        b.fill(RectI16::new(x + 14, fill_top, 16, fill_h), ACCENT_GREEN);
-        b.fill(RectI16::new(x + 36, fill_top, 16, fill_h), ACCENT_GREEN);
-        // Fader cap
-        let cap_y = vu_y + 72 + ((i as i16) % 3) * 14;
-        b.fill(RectI16::new(x + 8, cap_y, 52, 12), TEXT_PRIMARY);
-        b.fill(RectI16::new(x + 12, cap_y + 5, 44, 2), BG_CANVAS);
+        // Interactive Fader + Stereo VU Area (y = 124..228, 64x104 >= 44x40)
+        let fader_rect = RectI16::new(x + 1, strip_y + 20, 64, 104);
+        let vu_y = fader_rect.y + 4;
+        let vu_h: u16 = 96;
+        b.fill(RectI16::new(x + 12, vu_y, 16, vu_h), BG_METER_TRACK);
+        b.fill(RectI16::new(x + 38, vu_y, 16, vu_h), BG_METER_TRACK);
+        let fill_h = ((u16::from(vu_pct) * vu_h) / 100).min(vu_h);
+        if fill_h > 0 {
+            let fill_top = vu_y + (vu_h - fill_h) as i16;
+            let color = vu_color(vu_pct);
+            b.fill(RectI16::new(x + 12, fill_top, 16, fill_h), color);
+            b.fill(RectI16::new(x + 38, fill_top, 16, fill_h), color);
+        }
+        // Fader cap strictly positioned by real volume (0.0..=2.0)
+        let norm = (vol.clamp(0.0, 2.0) / 2.0).clamp(0.0, 1.0);
+        let cap_y = vu_y + ((1.0 - norm) * ((vu_h - 10) as f32)).round() as i16;
+        b.fill(RectI16::new(x + 6, cap_y, 54, 10), TEXT_PRIMARY);
+        b.fill(RectI16::new(x + 10, cap_y + 4, 46, 2), BG_CANVAS);
+        b.add_target(fader_rect, sel_action);
 
-        // Bottom Channel Label
-        let tag = if snap.rack_layer_view {
-            format!("R{:02}", i + 1)
-        } else {
-            format!("T{:02}", i + 1)
-        };
-        b.fill(RectI16::new(x + 6, strip_y + 258, 56, 4), rack_color(i));
+        // Pan / Output Route Pill (y = 232..272, 64x40 >= 44x40)
+        b.button(
+            RectI16::new(x + 1, strip_y + 128, 64, 40),
+            pill_text,
+            BG_PANEL,
+            BORDER_STRONG,
+            1,
+            ACCENT_CYAN,
+            FontSize::Badge,
+            pill_action,
+        );
+
+        // [M] Mute Button (y = 276..316, 64x40 >= 44x40)
+        b.button(
+            RectI16::new(x + 1, strip_y + 172, 64, 40),
+            if staged { "M*" } else { "M" },
+            if staged || muted {
+                BG_CARD_ACTIVE
+            } else {
+                BG_PANEL
+            },
+            if staged {
+                ACCENT_AMBER
+            } else if muted {
+                ACCENT_RED
+            } else {
+                BORDER_SUBTLE
+            },
+            if staged || muted { 2 } else { 1 },
+            if staged {
+                ACCENT_AMBER
+            } else if muted {
+                ACCENT_RED
+            } else {
+                TEXT_SECONDARY
+            },
+            FontSize::Body,
+            mute_action,
+        );
+
+        // [S] Solo Button (y = 320..360, 64x40 >= 44x40)
+        b.button(
+            RectI16::new(x + 1, strip_y + 216, 64, 40),
+            "S",
+            if solo { BG_CARD_ACTIVE } else { BG_PANEL },
+            if solo { ACCENT_AMBER } else { BORDER_SUBTLE },
+            if solo { 2 } else { 1 },
+            if solo { ACCENT_AMBER } else { TEXT_SECONDARY },
+            FontSize::Body,
+            solo_action,
+        );
+
+        // Bottom Identity / Pan Footer (y = 364..410, 64x46 >= 44x40)
+        let foot_rect = RectI16::new(x + 1, strip_y + 260, 64, 46);
+        b.fill(foot_rect, BG_PANEL);
+        b.fill(
+            RectI16::new(x + 4, strip_y + 262, 58, 4),
+            rack_color(ch_idx),
+        );
         b.label(
-            RectI16::new(x + 14, strip_y + 272, 44, 20),
+            RectI16::new(x + 6, strip_y + 268, 54, 18),
             tag,
             TEXT_PRIMARY,
             FontSize::Body,
         );
-
-        let action = if snap.rack_layer_view {
-            UiMsg::SelectMiniRack(RackId::clamped(i as u8))
-        } else {
-            UiMsg::SelectTrack(TrackId::clamped(i as u8))
-        };
-        b.add_target(rect, action);
+        b.label(
+            RectI16::new(x + 6, strip_y + 288, 54, 16),
+            sub_tag,
+            TEXT_SECONDARY,
+            FontSize::Badge,
+        );
+        b.add_target(foot_rect, sel_action);
     }
 
-    // Divider (x = 552..560)
-    b.fill(RectI16::new(555, strip_y, 2, 308), BORDER_STRONG);
+    // Divider (x = 552)
+    b.fill(RectI16::new(552, strip_y, 2, 308), BORDER_STRONG);
 
     // 3 Global Bus Strips: SND A, SND B, MST (76 x 308 px each)
-    let buses: [(&str, ColorRgba8); 3] = [
-        ("SND A", ACCENT_CYAN),
-        ("SND B", ACCENT_AMBER),
-        ("MST", ACCENT_GREEN),
+    let buses: [(&str, ColorRgba8, f32, u8, usize); 3] = [
+        (
+            "SND A",
+            ACCENT_CYAN,
+            snap.global_buses.send_a_return,
+            telemetry.send_a_vu,
+            snap.global_buses
+                .send_a_fx
+                .iter()
+                .filter(|s| !s.is_empty())
+                .count(),
+        ),
+        (
+            "SND B",
+            ACCENT_AMBER,
+            snap.global_buses.send_b_return,
+            telemetry.send_b_vu,
+            snap.global_buses
+                .send_b_fx
+                .iter()
+                .filter(|s| !s.is_empty())
+                .count(),
+        ),
+        (
+            "MST",
+            ACCENT_GREEN,
+            snap.global_buses.master_volume,
+            telemetry.master_vu,
+            snap.global_buses
+                .master_fx
+                .iter()
+                .filter(|s| !s.is_empty())
+                .count(),
+        ),
     ];
-    for (j, &(name, accent)) in buses.iter().enumerate() {
-        let x = 564 + (j as i16) * 78;
+    for (j, &(name, accent, level, vu_pct, fx_cnt)) in buses.iter().enumerate() {
+        let x = 560 + (j as i16) * 79;
         let rect = RectI16::new(x, strip_y, 76, 308);
         b.fill(rect, BG_PANEL);
         b.stroke(rect, BORDER_STRONG, 1);
+        let pct = (level.clamp(0.0, 2.0) * 100.0).round() as u16;
         b.label(
-            RectI16::new(x + 8, strip_y + 6, 60, 18),
-            "-1.2",
+            RectI16::new(x + 6, strip_y + 6, 64, 18),
+            format!("{pct}%"),
             TEXT_SECONDARY,
             FontSize::Badge,
         );
         let vu_y = strip_y + 30;
-        let vu_h: u16 = 214;
+        let vu_h: u16 = 204;
         b.fill(RectI16::new(x + 16, vu_y, 18, vu_h), BG_METER_TRACK);
         b.fill(RectI16::new(x + 42, vu_y, 18, vu_h), BG_METER_TRACK);
-        let fill_h: u16 = if snap.playing { 150 } else { 44 };
-        let fill_top = vu_y + (vu_h - fill_h) as i16;
-        b.fill(RectI16::new(x + 16, fill_top, 18, fill_h), accent);
-        b.fill(RectI16::new(x + 42, fill_top, 18, fill_h), accent);
-        b.fill(RectI16::new(x + 10, vu_y + 56, 56, 12), TEXT_PRIMARY);
-        b.fill(RectI16::new(x + 14, vu_y + 61, 48, 2), BG_CANVAS);
-        b.fill(RectI16::new(x + 6, strip_y + 258, 64, 4), accent);
+        let fill_h = ((u16::from(vu_pct) * vu_h) / 100).min(vu_h);
+        if fill_h > 0 {
+            let fill_top = vu_y + (vu_h - fill_h) as i16;
+            b.fill(RectI16::new(x + 16, fill_top, 18, fill_h), accent);
+            b.fill(RectI16::new(x + 42, fill_top, 18, fill_h), accent);
+        }
+        let norm = (level.clamp(0.0, 2.0) / 2.0).clamp(0.0, 1.0);
+        let cap_y = vu_y + ((1.0 - norm) * ((vu_h - 12) as f32)).round() as i16;
+        b.fill(RectI16::new(x + 10, cap_y, 56, 12), TEXT_PRIMARY);
+        b.fill(RectI16::new(x + 14, cap_y + 5, 48, 2), BG_CANVAS);
+
+        b.fill(RectI16::new(x + 6, strip_y + 246, 64, 4), accent);
         b.label(
-            RectI16::new(x + 10, strip_y + 272, 58, 20),
+            RectI16::new(x + 8, strip_y + 256, 60, 20),
             name,
             TEXT_PRIMARY,
             FontSize::Body,
+        );
+        b.label(
+            RectI16::new(x + 8, strip_y + 280, 60, 16),
+            format!("FX:{fx_cnt}"),
+            TEXT_SECONDARY,
+            FontSize::Badge,
         );
         b.add_target(rect, UiMsg::NavScreen(ScreenId::FxBuses));
     }
 }
 
-/// Screen 4: FX & Global Buses (`PRD §7.6`).
+/// Screen 4: FX & Global Buses (`PRD §7.6`, `WF-09`).
 fn render_fx_buses_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
-    let r_num = snap.focus.focused_rack.get() + 1;
+    let rack_id = snap.focus.focused_rack;
+    let r_num = rack_id.get() + 1;
+    let show_rack_fx = snap.rack_layer_view;
     b.fill(RectI16::new(0, BODY_Y, SCREEN_W, 48), BG_PANEL);
 
     b.button(
@@ -1094,27 +2312,51 @@ fn render_fx_buses_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
         1,
         TEXT_SECONDARY,
         FontSize::Badge,
-        UiMsg::NoOp,
+        UiMsg::NavScreen(ScreenId::TrackView),
     );
     b.button(
         RectI16::new(160, BODY_Y + 2, 152, 44),
-        "RACKS 1-16",
-        BG_CARD,
-        BORDER_SUBTLE,
-        1,
-        TEXT_SECONDARY,
+        format!("R{r_num:02} RACK FX"),
+        if show_rack_fx {
+            BG_CARD_ACTIVE
+        } else {
+            BG_CARD
+        },
+        if show_rack_fx {
+            ACCENT_BLUE
+        } else {
+            BORDER_SUBTLE
+        },
+        if show_rack_fx { 2 } else { 1 },
+        if show_rack_fx {
+            TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
+        },
         FontSize::Badge,
-        UiMsg::NoOp,
+        UiMsg::SetRackLayerView(true),
     );
     b.button(
         RectI16::new(316, BODY_Y + 2, 196, 44),
         "SEND A/B & MST",
-        BG_CARD_ACTIVE,
-        ACCENT_BLUE,
-        2,
-        TEXT_PRIMARY,
+        if !show_rack_fx {
+            BG_CARD_ACTIVE
+        } else {
+            BG_CARD
+        },
+        if !show_rack_fx {
+            ACCENT_BLUE
+        } else {
+            BORDER_SUBTLE
+        },
+        if !show_rack_fx { 2 } else { 1 },
+        if !show_rack_fx {
+            TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
+        },
         FontSize::Badge,
-        UiMsg::NoOp,
+        UiMsg::SetRackLayerView(false),
     );
     b.button(
         RectI16::new(516, BODY_Y + 2, 184, 44),
@@ -1127,14 +2369,29 @@ fn render_fx_buses_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
         UiMsg::NoOp,
     );
 
-    // 3 Global Bus Rows (SEND A, SEND B, MASTER)
-    let rows: [(&str, i16, ColorRgba8, usize); 3] = [
-        ("SEND A", BODY_Y + 56, ACCENT_CYAN, 3),
-        ("SEND B", BODY_Y + 156, ACCENT_AMBER, 3),
-        ("MASTER", BODY_Y + 256, ACCENT_GREEN, 4),
-    ];
+    // 3 Horizontal Bus Rows: either [Rxx RACK, SEND A, MASTER] or [SEND A, SEND B, MASTER]
+    let rack_fx_title = format!("R{r_num:02} RACK");
+    let rows: [(&str, i16, ColorRgba8, usize, u8); 3] = if show_rack_fx {
+        [
+            (
+                &rack_fx_title,
+                BODY_Y + 56,
+                rack_color(rack_id.index()),
+                3,
+                0,
+            ),
+            ("SEND A", BODY_Y + 156, ACCENT_CYAN, 3, 1),
+            ("MASTER", BODY_Y + 256, ACCENT_GREEN, 4, 3),
+        ]
+    } else {
+        [
+            ("SEND A", BODY_Y + 56, ACCENT_CYAN, 3, 1),
+            ("SEND B", BODY_Y + 156, ACCENT_AMBER, 3, 2),
+            ("MASTER", BODY_Y + 256, ACCENT_GREEN, 4, 3),
+        ]
+    };
 
-    for (bus_name, ry, accent, slots) in rows {
+    for (bus_name, ry, accent, slots, kind) in rows {
         b.fill(RectI16::new(4, ry, 792, 92), BG_PANEL);
         b.stroke(RectI16::new(4, ry, 792, 92), BORDER_SUBTLE, 1);
         b.fill(RectI16::new(6, ry + 2, 6, 88), accent);
@@ -1148,15 +2405,37 @@ fn render_fx_buses_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
         let slot_w: u16 = if slots == 4 { 128 } else { 156 };
         for s in 0..slots {
             let sx = 144 + (s as i16) * (slot_w as i16 + 8);
+            let target = match kind {
+                0 => FxSlotTarget::Rack {
+                    rack: rack_id,
+                    slot: s as u8,
+                },
+                1 => FxSlotTarget::SendA { slot: s as u8 },
+                2 => FxSlotTarget::SendB { slot: s as u8 },
+                _ => FxSlotTarget::Master { slot: s as u8 },
+            };
+            let slot_state = lookup_fx_slot(snap, target);
+            let loaded = slot_state.descriptor.is_some();
+            let text = if loaded {
+                format!("FX{} {}", s + 1, fx_slot_short_label(&slot_state))
+            } else {
+                format!("FX{} + ADD", s + 1)
+            };
             b.button(
                 RectI16::new(sx, ry + 12, slot_w, 68),
-                format!("FX{} + ADD", s + 1),
-                BG_CARD,
-                BORDER_STRONG,
-                1,
+                text,
+                if loaded { BG_CARD_ACTIVE } else { BG_CARD },
+                if slot_state.bypassed {
+                    ACCENT_AMBER
+                } else if loaded {
+                    ACCENT_GREEN
+                } else {
+                    BORDER_STRONG
+                },
+                if loaded { 2 } else { 1 },
                 TEXT_PRIMARY,
                 FontSize::Badge,
-                UiMsg::NoOp,
+                UiMsg::OpenFxPicker(target),
             );
         }
 
@@ -1176,76 +2455,257 @@ fn render_fx_buses_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
     }
 }
 
-/// Screen 5: Sequencer (`PRD §7.7`).
+/// Screen 5: Sequencer (`PRD §7.7`, `WF-08`, `WF-10`, `WF-11`).
 fn render_sequencer_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
-    let pat_num = snap.focus.selected_pattern.get() + 1;
-    b.fill(RectI16::new(0, BODY_Y, SCREEN_W, 48), BG_PANEL);
+    let rack_idx = snap.focus.focused_rack.index();
+    let track_idx = snap.focus.selected_track.index();
+    let rack = &snap.racks[rack_idx];
+    let track = &rack.tracks[track_idx];
+    let pat_num = rack.active_pattern + 1;
+    let track_len = track.pattern_length;
+    let page = snap.focus.rack_layer.as_u8() & 0x03;
+    let page_base = (page as usize) * 16;
+    let polymeter_active = snap.focus.pad_mode == PadMode::StepSelect;
+    let pattern_hold_active = snap.focus.pad_mode == PadMode::Pattern;
 
-    b.button(
-        RectI16::new(4, BODY_Y + 2, 68, 44),
-        format!("P{pat_num:02}"),
-        BG_CARD_ACTIVE,
-        ACCENT_BLUE,
-        2,
-        TEXT_PRIMARY,
-        FontSize::Body,
-        UiMsg::NoOp,
-    );
-    for bar in 0..4i16 {
+    // Top Strip (y = 52..99, h = 48 px)
+    if polymeter_active {
+        // High-contrast Amber POLYMETER Banner (SHIFT + PATTERN)
+        b.fill(RectI16::new(0, BODY_Y, SCREEN_W, 48), ACCENT_AMBER);
+        b.label(
+            RectI16::new(8, BODY_Y + 14, 360, 22),
+            format!(
+                "POLYMETER · R{:02}·T{:02} · LEN: {:02}/64",
+                rack_idx + 1,
+                track_idx + 1,
+                track_len
+            ),
+            BG_CANVAS,
+            FontSize::Body,
+        );
         b.button(
-            RectI16::new(76 + bar * 52, BODY_Y + 2, 48, 44),
-            format!("B{}", bar + 1),
-            if bar == 0 { BG_CARD_ACTIVE } else { BG_CARD },
-            if bar == 0 { ACCENT_BLUE } else { BORDER_SUBTLE },
+            RectI16::new(374, BODY_Y + 4, 52, 40),
+            "-1",
+            BG_CARD,
+            BG_CANVAS,
+            1,
+            TEXT_PRIMARY,
+            FontSize::Badge,
+            UiMsg::AdjustTrackPatternLength(-1),
+        );
+        b.button(
+            RectI16::new(430, BODY_Y + 4, 52, 40),
+            "+1",
+            BG_CARD,
+            BG_CANVAS,
+            1,
+            TEXT_PRIMARY,
+            FontSize::Badge,
+            UiMsg::AdjustTrackPatternLength(1),
+        );
+        b.button(
+            RectI16::new(486, BODY_Y + 4, 52, 40),
+            "16",
+            if track_len == 16 {
+                BG_CARD_ACTIVE
+            } else {
+                BG_CARD
+            },
+            BG_CANVAS,
+            1,
+            TEXT_PRIMARY,
+            FontSize::Badge,
+            UiMsg::SetTrackPatternLength(16),
+        );
+        b.button(
+            RectI16::new(542, BODY_Y + 4, 52, 40),
+            "32",
+            if track_len == 32 {
+                BG_CARD_ACTIVE
+            } else {
+                BG_CARD
+            },
+            BG_CANVAS,
+            1,
+            TEXT_PRIMARY,
+            FontSize::Badge,
+            UiMsg::SetTrackPatternLength(32),
+        );
+        b.button(
+            RectI16::new(598, BODY_Y + 4, 52, 40),
+            "64",
+            if track_len == 64 {
+                BG_CARD_ACTIVE
+            } else {
+                BG_CARD
+            },
+            BG_CANVAS,
+            1,
+            TEXT_PRIMARY,
+            FontSize::Badge,
+            UiMsg::SetTrackPatternLength(64),
+        );
+        b.button(
+            RectI16::new(656, BODY_Y + 4, 138, 40),
+            "DONE",
+            BG_CARD_ACTIVE,
+            BG_CANVAS,
+            2,
+            TEXT_PRIMARY,
+            FontSize::Body,
+            UiMsg::TogglePolymeterBanner,
+        );
+    } else if pattern_hold_active {
+        // High-contrast PATTERN SCOPE Banner (HOLD PATTERN)
+        b.fill(RectI16::new(0, BODY_Y, SCREEN_W, 48), BG_CARD_ACTIVE);
+        b.stroke(
+            RectI16::new(2, BODY_Y + 1, SCREEN_W - 4, 46),
+            ACCENT_CYAN,
+            2,
+        );
+        b.label(
+            RectI16::new(10, BODY_Y + 14, 158, 22),
+            "PATTERN SCOPE:",
+            ACCENT_CYAN,
+            FontSize::Body,
+        );
+        let scopes: [(PatternLaunchScope, &str, i16, u16); 3] = [
+            (PatternLaunchScope::All, "ALL", 172, 88),
+            (PatternLaunchScope::Rack, "RACK", 266, 88),
+            (PatternLaunchScope::Track, "TRACK", 360, 96),
+        ];
+        for (scope, lbl, sx, sw) in scopes {
+            let active = snap.pattern_launch_scope == scope;
+            b.button(
+                RectI16::new(sx, BODY_Y + 4, sw, 40),
+                lbl,
+                if active { BG_MODAL } else { BG_CARD },
+                if active { ACCENT_AMBER } else { BORDER_SUBTLE },
+                if active { 2 } else { 1 },
+                if active { ACCENT_AMBER } else { TEXT_PRIMARY },
+                FontSize::Badge,
+                UiMsg::SetPatternLaunchScope(scope),
+            );
+        }
+        let q_text = if let Some(q) = rack.queued_pattern {
+            format!("QUEUED: P{:02}", q + 1)
+        } else {
+            format!("ACTIVE: P{pat_num:02}")
+        };
+        b.label(
+            RectI16::new(464, BODY_Y + 14, 170, 20),
+            q_text,
+            TEXT_PRIMARY,
+            FontSize::Badge,
+        );
+        b.button(
+            RectI16::new(640, BODY_Y + 4, 80, 40),
+            "GO",
+            BG_CARD_ACTIVE,
+            ACCENT_GREEN,
+            2,
+            ACCENT_GREEN,
+            FontSize::Badge,
+            UiMsg::CommitQueuedPatterns,
+        );
+        b.button(
+            RectI16::new(724, BODY_Y + 4, 72, 40),
+            "DONE",
+            BG_CARD,
+            BORDER_STRONG,
+            1,
+            TEXT_PRIMARY,
+            FontSize::Badge,
+            UiMsg::SetPatternHold(false),
+        );
+    } else {
+        b.fill(RectI16::new(0, BODY_Y, SCREEN_W, 48), BG_PANEL);
+        b.button(
+            RectI16::new(4, BODY_Y + 2, 68, 44),
+            if let Some(q) = rack.queued_pattern {
+                format!("P{:02}*", q + 1)
+            } else {
+                format!("P{pat_num:02}")
+            },
+            BG_CARD_ACTIVE,
+            ACCENT_BLUE,
+            2,
+            TEXT_PRIMARY,
+            FontSize::Body,
+            UiMsg::SetPatternHold(true),
+        );
+        for bar in 0..4u8 {
+            let active = bar == page;
+            let bar_start = bar * 16 + 1;
+            let in_len = bar_start <= track_len;
+            b.button(
+                RectI16::new(76 + (bar as i16) * 52, BODY_Y + 2, 50, 44),
+                format!("B{}", bar + 1),
+                if active { BG_CARD_ACTIVE } else { BG_CARD },
+                if active {
+                    ACCENT_BLUE
+                } else if in_len {
+                    BORDER_STRONG
+                } else {
+                    BORDER_SUBTLE
+                },
+                if active { 2 } else { 1 },
+                if active || in_len {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_MUTED
+                },
+                FontSize::Badge,
+                UiMsg::SetSequencerPage(bar),
+            );
+        }
+        b.button(
+            RectI16::new(288, BODY_Y + 2, 104, 44),
+            format!("LEN: {:02}", track_len),
+            BG_CARD,
+            ACCENT_AMBER,
+            1,
+            TEXT_PRIMARY,
+            FontSize::Badge,
+            UiMsg::TogglePolymeterBanner,
+        );
+        b.button(
+            RectI16::new(396, BODY_Y + 2, 128, 44),
+            format!("SCP: {}", pattern_scope_label(snap.pattern_launch_scope)),
+            BG_CARD,
+            ACCENT_CYAN,
+            1,
+            TEXT_PRIMARY,
+            FontSize::Badge,
+            UiMsg::CyclePatternLaunchScope,
+        );
+        b.button(
+            RectI16::new(528, BODY_Y + 2, 132, 44),
+            format!("SWING: {}%", snap.swing_pct),
+            BG_CARD,
+            BORDER_STRONG,
             1,
             TEXT_PRIMARY,
             FontSize::Badge,
             UiMsg::NoOp,
         );
+        b.button(
+            RectI16::new(664, BODY_Y + 2, 132, 44),
+            "POLYMETER",
+            BG_CARD,
+            BORDER_STRONG,
+            1,
+            TEXT_SECONDARY,
+            FontSize::Badge,
+            UiMsg::TogglePolymeterBanner,
+        );
     }
-    b.button(
-        RectI16::new(288, BODY_Y + 2, 100, 44),
-        "LEN: 16",
-        BG_CARD,
-        BORDER_STRONG,
-        1,
-        TEXT_PRIMARY,
-        FontSize::Badge,
-        UiMsg::NoOp,
-    );
-    b.button(
-        RectI16::new(392, BODY_Y + 2, 112, 44),
-        "DIV: 1/16",
-        BG_CARD,
-        BORDER_STRONG,
-        1,
-        TEXT_PRIMARY,
-        FontSize::Badge,
-        UiMsg::NoOp,
-    );
-    b.button(
-        RectI16::new(508, BODY_Y + 2, 132, 44),
-        format!("SWING: {}%", snap.swing_pct),
-        BG_CARD,
-        BORDER_STRONG,
-        1,
-        TEXT_PRIMARY,
-        FontSize::Badge,
-        UiMsg::NoOp,
-    );
-    b.button(
-        RectI16::new(644, BODY_Y + 2, 152, 44),
-        "MOTION",
-        BG_CARD,
-        BORDER_SUBTLE,
-        1,
-        TEXT_SECONDARY,
-        FontSize::Badge,
-        UiMsg::NoOp,
-    );
 
-    // 2 x 8 Step Grid (Steps 1..16, grouped 4+4 with 8 px center gap, 94 x 96 px tiles)
+    // 2 x 8 Step Grid (Steps 1..16 of active page 1..64, grouped 4+4 with 8 px center gap, 94 x 96 px tiles)
     for step in 0..16usize {
+        let global_step = page_base + step + 1; // 1..=64
+        let within_len = global_step <= (track_len as usize);
+        let is_end_step = global_step == (track_len as usize);
         let row = (step / 8) as i16;
         let col = (step % 8) as i16;
         let x = if col < 4 {
@@ -1256,36 +2716,80 @@ fn render_sequencer_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
         let y = BODY_Y + 54 + row * 100;
         let rect = RectI16::new(x, y, 94, 96);
         let beat_head = step % 4 == 0;
-        b.fill(rect, if beat_head { BG_CARD_ACTIVE } else { BG_CARD });
+
+        b.fill(
+            rect,
+            if !within_len {
+                BG_PANEL
+            } else if beat_head {
+                BG_CARD_ACTIVE
+            } else {
+                BG_CARD
+            },
+        );
         b.stroke(
             rect,
-            if beat_head {
+            if is_end_step {
+                ACCENT_AMBER
+            } else if pattern_hold_active && step == (rack.active_pattern as usize) {
+                ACCENT_CYAN
+            } else if beat_head && within_len {
                 ACCENT_AMBER
             } else {
                 BORDER_SUBTLE
             },
-            1,
+            if is_end_step { 2 } else { 1 },
         );
         b.label(
             RectI16::new(x + 8, y + 8, 78, 20),
-            format!("{:02}", step + 1),
-            TEXT_PRIMARY,
+            if pattern_hold_active {
+                format!("P{:02}", step + 1)
+            } else {
+                format!("{global_step:02}")
+            },
+            if within_len || pattern_hold_active {
+                TEXT_PRIMARY
+            } else {
+                TEXT_MUTED
+            },
             FontSize::Body,
         );
         b.fill(RectI16::new(x + 8, y + 66, 78, 8), BG_METER_TRACK);
-        if beat_head {
+        if within_len && beat_head {
             b.fill(RectI16::new(x + 8, y + 66, 62, 8), ACCENT_AMBER);
         }
         b.label(
             RectI16::new(x + 8, y + 76, 78, 16),
-            "100%",
-            TEXT_SECONDARY,
+            if is_end_step {
+                "END"
+            } else if within_len {
+                "100%"
+            } else {
+                "OFF"
+            },
+            if is_end_step {
+                ACCENT_AMBER
+            } else if within_len {
+                TEXT_SECONDARY
+            } else {
+                TEXT_MUTED
+            },
             FontSize::Badge,
         );
-        b.add_target(rect, UiMsg::NoOp);
+
+        let action = if polymeter_active {
+            UiMsg::SetTrackPatternLength(global_step as u8)
+        } else if pattern_hold_active {
+            UiMsg::QueuePattern(step as u8)
+        } else {
+            UiMsg::Surface(SurfaceAction::ToggleStep {
+                step: StepIdx::clamped((global_step - 1) as u8),
+            })
+        };
+        b.add_target(rect, action);
     }
 
-    // Bottom Parameter / Motion Lane (y = 312..411)
+    // Bottom Parameter / Page Range Lane (y = 312..411)
     let lane_y = BODY_Y + 260;
     b.button(
         RectI16::new(4, lane_y + 4, 104, 44),
@@ -1310,12 +2814,34 @@ fn render_sequencer_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
     let hist = RectI16::new(116, lane_y + 4, 680, 92);
     b.fill(hist, BG_METER_TRACK);
     b.stroke(hist, BORDER_SUBTLE, 1);
+    b.label(
+        RectI16::new(hist.x + 8, hist.y + 4, 660, 16),
+        format!(
+            "PAGE {}/4 · STEPS {:02}-{:02}/64 · LEN {:02}",
+            page + 1,
+            page_base + 1,
+            page_base + 16,
+            track_len
+        ),
+        TEXT_SECONDARY,
+        FontSize::Badge,
+    );
     for s in 0..16i16 {
+        let global_step = page_base + (s as usize) + 1;
+        let active_step = global_step <= (track_len as usize);
         let bx = hist.x + 8 + s * 42;
-        let bh: u16 = if s % 4 == 0 { 68 } else { 28 };
+        let bh: u16 = if !active_step {
+            8
+        } else if s % 4 == 0 {
+            58
+        } else {
+            28
+        };
         b.fill(
             RectI16::new(bx, hist.y + 84 - bh as i16, 30, bh),
-            if s % 4 == 0 {
+            if !active_step {
+                BG_PANEL
+            } else if s % 4 == 0 {
                 ACCENT_AMBER
             } else {
                 BORDER_STRONG
@@ -1410,7 +2936,6 @@ fn render_arranger_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
             TEXT_PRIMARY,
             FontSize::Body,
         );
-        // Visual 4x4 micro-pip preview (pure geometry, zero raw mask strings)
         for pip in 0..16usize {
             let pc = (pip % 4) as i16;
             let pr = 3 - (pip / 4) as i16;
@@ -1432,7 +2957,6 @@ fn render_arranger_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
     }
 
     // Right Visual 4x4 Rack Mask Pad Picker (85 x 58 px tiles, hardware pad order)
-    let pat_num = snap.focus.selected_pattern.get() + 1;
     for r in 0..RACK_COUNT {
         let col = (r % 4) as i16;
         let hw_row = (r / 4) as i16;
@@ -1440,7 +2964,8 @@ fn render_arranger_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
         let x = 442 + col * 89;
         let y = BODY_Y + 52 + screen_row * 62;
         let tile = RectI16::new(x, y, 85, 58);
-        let enabled = r == focused_r || r == 0;
+        let enabled = !snap.racks[r].mute;
+        let pat_num = snap.racks[r].active_pattern + 1;
         b.fill(tile, if enabled { BG_CARD_ACTIVE } else { BG_CARD });
         if enabled {
             b.fill(RectI16::new(x + 2, y + 2, 81, 6), rack_color(r));
@@ -1479,9 +3004,10 @@ fn render_arranger_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
 
     // Bottom Row Parameter Strip (y = 360..408)
     let strip_y = BODY_Y + 308;
+    let focused_pat = snap.racks[focused_r].active_pattern + 1;
     b.button(
         RectI16::new(442, strip_y, 112, 48),
-        format!("PAT: P{pat_num:02}"),
+        format!("PAT: P{focused_pat:02}"),
         BG_CARD,
         BORDER_STRONG,
         1,
@@ -1672,28 +3198,29 @@ fn render_sampling_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
     );
 }
 
-/// Screen 8: Unified `SampleBrowser` (`PRD §7.4`).
+/// Screen 8: Unified Live Kit-Build `SampleBrowser` (`PRD §7.4`, `WF-04`, `WF-06`, `INV-V3-09/10`).
 fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
-    let r_num = snap.focus.focused_rack.get() + 1;
-    let t_num = snap.focus.selected_track.get() + 1;
+    let browser = &snap.sample_browser;
+    let target = browser.target;
+    let r_num = target.rack.get() + 1;
+    let t_num = target.track.get() + 1;
+    let target_track = &snap.racks[target.rack.index()].tracks[target.track.index()];
+
+    // Top Immutable SoundTarget & Action Bar (y = 52..99, h = 48 px)
     b.fill(RectI16::new(0, BODY_Y, SCREEN_W, 48), BG_PANEL);
 
-    let target_rect = RectI16::new(4, BODY_Y + 2, 240, 44);
+    let target_rect = RectI16::new(4, BODY_Y + 2, 248, 44);
     b.fill(target_rect, BG_CARD_ACTIVE);
-    b.stroke(
-        target_rect,
-        rack_color(snap.focus.selected_track.index()),
-        2,
-    );
+    b.stroke(target_rect, rack_color(target.track.index()), 2);
     b.label(
-        RectI16::new(12, BODY_Y + 14, 224, 20),
+        RectI16::new(12, BODY_Y + 14, 232, 20),
         format!("TARGET: R{r_num:02} · T{t_num:02}"),
         TEXT_PRIMARY,
         FontSize::Body,
     );
 
     b.button(
-        RectI16::new(250, BODY_Y + 2, 76, 44),
+        RectI16::new(256, BODY_Y + 2, 72, 44),
         "EMMC",
         BG_CARD_ACTIVE,
         ACCENT_BLUE,
@@ -1703,7 +3230,7 @@ fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
         UiMsg::NoOp,
     );
     b.button(
-        RectI16::new(330, BODY_Y + 2, 72, 44),
+        RectI16::new(332, BODY_Y + 2, 64, 44),
         "USB",
         BG_CARD,
         BORDER_SUBTLE,
@@ -1713,37 +3240,43 @@ fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
         UiMsg::NoOp,
     );
     b.button(
-        RectI16::new(406, BODY_Y + 2, 100, 44),
-        "RECENTS",
-        BG_CARD,
-        BORDER_SUBTLE,
-        1,
-        TEXT_SECONDARY,
+        RectI16::new(400, BODY_Y + 2, 112, 44),
+        if browser.preview_active {
+            "PREVIEW ON"
+        } else {
+            "PREVIEW"
+        },
+        if browser.preview_active {
+            BG_CARD_ACTIVE
+        } else {
+            BG_CARD
+        },
+        if browser.preview_active {
+            ACCENT_GREEN
+        } else {
+            BORDER_STRONG
+        },
+        if browser.preview_active { 2 } else { 1 },
+        if browser.preview_active {
+            ACCENT_GREEN
+        } else {
+            TEXT_PRIMARY
+        },
         FontSize::Badge,
-        UiMsg::NoOp,
+        UiMsg::ToggleBrowserPreview,
     );
     b.button(
-        RectI16::new(510, BODY_Y + 2, 96, 44),
-        "AUTO: ON",
-        BG_CARD,
-        ACCENT_GREEN,
-        1,
-        ACCENT_GREEN,
-        FontSize::Badge,
-        UiMsg::NoOp,
-    );
-    b.button(
-        RectI16::new(612, BODY_Y + 2, 90, 44),
+        RectI16::new(516, BODY_Y + 2, 136, 44),
         "LOAD",
         BG_CARD_ACTIVE,
         ACCENT_BLUE,
         2,
         TEXT_PRIMARY,
-        FontSize::Badge,
-        UiMsg::NoOp,
+        FontSize::Body,
+        UiMsg::BrowserLoadSelected,
     );
     b.button(
-        RectI16::new(706, BODY_Y + 2, 90, 44),
+        RectI16::new(656, BODY_Y + 2, 140, 44),
         "DONE",
         BG_CARD,
         BORDER_STRONG,
@@ -1753,17 +3286,27 @@ fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
         UiMsg::NavigateBack,
     );
 
-    // Left Folder Pane (x = 4..236)
-    b.button(
-        RectI16::new(4, BODY_Y + 54, 232, 44),
-        "UP FOLDER",
-        BG_CARD,
-        BORDER_STRONG,
-        1,
-        TEXT_PRIMARY,
+    // Left Target Info & Folder Pane (x = 4..236, y = 104..358)
+    let cur_card = RectI16::new(4, BODY_Y + 52, 232, 46);
+    b.fill(cur_card, BG_PANEL);
+    b.stroke(cur_card, BORDER_STRONG, 1);
+    b.label(
+        RectI16::new(12, BODY_Y + 58, 216, 16),
+        format!("LOADED ON R{r_num:02}·T{t_num:02}"),
+        TEXT_SECONDARY,
         FontSize::Badge,
-        UiMsg::NoOp,
     );
+    b.label(
+        RectI16::new(12, BODY_Y + 76, 216, 18),
+        short_sample_label(target_track.sample_id.as_deref(), "EMPTY", 16),
+        if target_track.sample_id.is_some() {
+            ACCENT_GREEN
+        } else {
+            TEXT_MUTED
+        },
+        FontSize::Badge,
+    );
+
     let folders = ["DRUMS", "BASS", "SYNTHS", "LOOPS"];
     for (idx, &folder) in folders.iter().enumerate() {
         let fy = BODY_Y + 102 + (idx as i16) * 52;
@@ -1779,71 +3322,124 @@ fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
         );
     }
 
-    // Right File List (x = 244..740)
-    let files = [
-        "BD_909_PUNCH.WAV     0.42S",
-        "SD_ANALOG_CRISP.WAV  0.35S",
-        "CH_CLOSED_TIGHT.WAV  0.12S",
-        "OH_BRIGHT_TAIL.WAV   0.78S",
-        "CP_VINTAGE_SNAP.WAV  0.29S",
-    ];
-    for (idx, &file) in files.iter().enumerate() {
-        let fy = BODY_Y + 54 + (idx as i16) * 51;
-        b.button(
-            RectI16::new(244, fy, 496, 48),
-            file,
-            if idx == 0 { BG_CARD_ACTIVE } else { BG_CARD },
-            if idx == 0 { ACCENT_BLUE } else { BORDER_SUBTLE },
-            if idx == 0 { 2 } else { 1 },
-            TEXT_PRIMARY,
-            FontSize::Body,
-            UiMsg::NoOp,
+    // Right File List from AppSnapshot::sample_browser (x = 244..740, 5 visible rows x 496x48)
+    let entries = &browser.entries;
+    let cursor = if entries.is_empty() {
+        0
+    } else {
+        browser.cursor.min(entries.len() - 1)
+    };
+    let page = cursor / 5;
+    let start = page * 5;
+
+    if entries.is_empty() {
+        let empty = RectI16::new(244, BODY_Y + 52, 496, 100);
+        b.fill(empty, BG_CARD);
+        b.stroke(empty, BORDER_SUBTLE, 1);
+        b.label(
+            RectI16::new(260, BODY_Y + 90, 464, 22),
+            "NO SAMPLES LOADED — PRESS PAD 1..16 TO CHANGE TARGET",
+            TEXT_SECONDARY,
+            FontSize::Badge,
         );
+    } else {
+        let visible_end = (start + 5).min(entries.len());
+        for (row_idx, entry) in entries[start..visible_end].iter().enumerate() {
+            let abs_idx = start + row_idx;
+            let fy = BODY_Y + 52 + (row_idx as i16) * 51;
+            let selected = abs_idx == cursor;
+            let row_text = if entry.is_dir {
+                format!("[DIR] {}", entry.name)
+            } else {
+                let secs = entry.duration_ms / 1000;
+                let centis = (entry.duration_ms % 1000) / 10;
+                let ch = if entry.channels <= 1 { "MO" } else { "ST" };
+                format!("{}  {secs}.{centis:02}S  {ch}", entry.name)
+            };
+            b.button(
+                RectI16::new(244, fy, 496, 48),
+                row_text,
+                if selected { BG_CARD_ACTIVE } else { BG_CARD },
+                if selected { ACCENT_BLUE } else { BORDER_SUBTLE },
+                if selected { 2 } else { 1 },
+                TEXT_PRIMARY,
+                FontSize::Body,
+                UiMsg::SelectBrowserCursor(abs_idx),
+            );
+        }
     }
 
     // Right Scroll Rail (x = 746..794)
     b.button(
-        RectI16::new(746, BODY_Y + 54, 48, 64),
+        RectI16::new(746, BODY_Y + 52, 48, 64),
         "UP",
         BG_CARD,
         BORDER_STRONG,
         1,
         TEXT_PRIMARY,
         FontSize::Badge,
-        UiMsg::NoOp,
+        UiMsg::ScrollBrowser(-1),
     );
-    b.fill(RectI16::new(766, BODY_Y + 124, 8, 114), BG_METER_TRACK);
-    b.fill(RectI16::new(766, BODY_Y + 124, 8, 42), ACCENT_BLUE);
+    b.fill(RectI16::new(766, BODY_Y + 122, 8, 114), BG_METER_TRACK);
+    let total_pages = entries.len().div_ceil(5).max(1);
+    let thumb_h = (114 / total_pages).clamp(20, 114) as u16;
+    let thumb_y = BODY_Y + 122 + (((114 - thumb_h as usize) * page) / total_pages.max(1)) as i16;
+    b.fill(RectI16::new(766, thumb_y, 8, thumb_h), ACCENT_BLUE);
     b.button(
-        RectI16::new(746, BODY_Y + 244, 48, 64),
+        RectI16::new(746, BODY_Y + 242, 48, 64),
         "DN",
         BG_CARD,
         BORDER_STRONG,
         1,
         TEXT_PRIMARY,
         FontSize::Badge,
-        UiMsg::NoOp,
+        UiMsg::ScrollBrowser(1),
     );
 
-    // Bottom Preview Strip (y = 368..412)
+    // Bottom Preview Strip (y = 366..410, h = 44 px)
     let prev_y = BODY_Y + 314;
-    b.fill(RectI16::new(4, prev_y, 692, 44), BG_METER_TRACK);
-    b.stroke(RectI16::new(4, prev_y, 692, 44), BORDER_SUBTLE, 1);
+    b.fill(RectI16::new(4, prev_y, 684, 44), BG_METER_TRACK);
+    b.stroke(RectI16::new(4, prev_y, 684, 44), BORDER_SUBTLE, 1);
+    let preview_info = match browser.selected_entry() {
+        Some(entry) if !entry.is_dir => format!(
+            "{} · {}HZ · {} · LIVE KIT-BUILD",
+            entry.name,
+            entry.sample_rate_hz,
+            if browser.preview_active {
+                "AUDITIONING"
+            } else {
+                "READY"
+            }
+        ),
+        _ => "PAD 1..16 = SWITCH TARGET · HOLD SCENE+PAD = SWITCH RACK".to_owned(),
+    };
     b.label(
-        RectI16::new(14, prev_y + 14, 420, 18),
-        "PREVIEW · 44.1KHZ 24B ST · LIVE KIT-BUILD READY",
-        TEXT_SECONDARY,
+        RectI16::new(14, prev_y + 14, 664, 18),
+        preview_info,
+        if browser.preview_active {
+            ACCENT_GREEN
+        } else {
+            TEXT_SECONDARY
+        },
         FontSize::Badge,
     );
     b.button(
-        RectI16::new(702, prev_y, 92, 44),
-        "PLAY",
-        BG_CARD_ACTIVE,
+        RectI16::new(694, prev_y, 102, 44),
+        if browser.preview_active {
+            "STOP"
+        } else {
+            "PREVIEW"
+        },
+        if browser.preview_active {
+            BG_CARD_ACTIVE
+        } else {
+            BG_CARD
+        },
         ACCENT_GREEN,
         1,
         ACCENT_GREEN,
         FontSize::Badge,
-        UiMsg::TogglePlay,
+        UiMsg::ToggleBrowserPreview,
     );
 }
 
@@ -2188,7 +3784,6 @@ fn render_touch_cal_fullscreen(b: &mut PlanBuilder, snap: &AppSnapshot) {
                 2,
             );
 
-            // Cancel button centered bottom, clear of all 5 targets
             b.button(
                 RectI16::new(320, 412, 160, 48),
                 "CANCEL",
@@ -2202,7 +3797,6 @@ fn render_touch_cal_fullscreen(b: &mut PlanBuilder, snap: &AppSnapshot) {
             return;
         }
 
-        // Step 5: Solved candidate ready for live accuracy test + Save/Reset/Cancel
         b.label(
             RectI16::new(120, 24, 560, 26),
             "TOUCH CALIBRATION SOLVED — TEST & SAVE",
@@ -2216,7 +3810,6 @@ fn render_touch_cal_fullscreen(b: &mut PlanBuilder, snap: &AppSnapshot) {
             FontSize::Body,
         );
 
-        // Reference center reticle
         b.crosshair(400, 220, 16, BORDER_STRONG);
         if let Some(pt) = cal.test_point {
             b.crosshair(pt.x as i16, pt.y as i16, 18, ACCENT_GREEN);
@@ -2283,7 +3876,6 @@ fn render_touch_cal_fullscreen(b: &mut PlanBuilder, snap: &AppSnapshot) {
 fn render_power_sheet_modal(b: &mut PlanBuilder) {
     let body_rect = RectI16::new(0, BODY_Y, SCREEN_W, BODY_H);
     b.fill(body_rect, BG_MODAL_SCRIM);
-    // Absorb underlying body taps cleanly without stealing header visibility.
     b.add_target(body_rect, UiMsg::NoOp);
 
     let dialog = RectI16::new(190, BODY_Y + 32, 420, 300);
@@ -2361,25 +3953,56 @@ fn build_lamp_frame(snap: &AppSnapshot) -> LampFrame {
 
     let focused_r = snap.focus.focused_rack.index();
     let sel_t = snap.focus.selected_track.index();
+    let rack = &snap.racks[focused_r];
 
     for (idx, pad_rgb) in frame.pads_rgb.iter_mut().enumerate() {
-        let is_active = if snap.rack_layer_view {
-            idx == focused_r
-        } else {
-            idx == sel_t
-        };
-        if !snap.rack_layer_view && is_active && snap.selected_track_muted {
-            *pad_rgb = [SPI_LED_RGB_MAX, 0, 0];
-        } else {
-            let dim_shift = if is_active { 0 } else { 2 };
+        if snap.active_screen == ScreenId::SampleBrowser {
+            let is_target = idx == snap.sample_browser.target.track.index();
+            let dim_shift = if is_target { 0 } else { 2 };
             *pad_rgb = swatch_to_led(theme::rack_color(idx), dim_shift);
+        } else if snap.rack_layer_view {
+            let r_id = RackId::clamped(idx as u8);
+            let r = &snap.racks[idx];
+            if snap.arm_mute_latch.is_rack_staged(r_id) {
+                *pad_rgb = [SPI_LED_RGB_MAX, 48, 0];
+            } else if r.mute {
+                *pad_rgb = [48, 0, 0];
+            } else if r.solo {
+                *pad_rgb = [SPI_LED_RGB_MAX, 52, 0];
+            } else {
+                let dim_shift = if idx == focused_r { 0 } else { 2 };
+                *pad_rgb = swatch_to_led(theme::rack_color(idx), dim_shift);
+            }
+        } else {
+            let t_id = TrackId::clamped(idx as u8);
+            let t = &rack.tracks[idx];
+            if snap
+                .arm_mute_latch
+                .is_track_staged(snap.focus.focused_rack, t_id)
+            {
+                *pad_rgb = [SPI_LED_RGB_MAX, 48, 0];
+            } else if t.mute {
+                *pad_rgb = if idx == sel_t {
+                    [SPI_LED_RGB_MAX, 0, 0]
+                } else {
+                    [36, 0, 0]
+                };
+            } else if t.solo {
+                *pad_rgb = [SPI_LED_RGB_MAX, 52, 0];
+            } else {
+                let dim_shift = if idx == sel_t { 0 } else { 2 };
+                *pad_rgb = swatch_to_led(theme::rack_color(idx), dim_shift);
+            }
         }
     }
 
-    // Step LEDs reflect pattern & transport status
-    let pat = snap.focus.selected_pattern.index();
+    // Step LEDs reflect active pattern, queued pattern, & transport status
+    let pat = rack.active_pattern as usize;
+    let queued = rack.queued_pattern.map(|p| p as usize);
     for (step, step_rgb) in frame.step_rgb.iter_mut().enumerate() {
-        if step == pat {
+        if queued == Some(step) {
+            *step_rgb = [SPI_LED_RGB_MAX, 48, 0];
+        } else if step == pat {
             *step_rgb = if snap.playing {
                 [0, SPI_LED_RGB_MAX, 18]
             } else {
@@ -2399,10 +4022,15 @@ fn build_lamp_frame(snap: &AppSnapshot) -> LampFrame {
     if snap.focus.pads_silent {
         frame.button_leds |= 1 << 2;
     }
-    if snap.shift_held {
+    if snap.arm_mute_latch.armed {
         frame.button_leds |= 1 << 3;
     }
+    if snap.fx_picker.open {
+        frame.button_leds |= 1 << 4;
+    }
+    if snap.power_sheet_open {
+        frame.button_leds |= 1 << 5;
+    }
 
-    frame.clamp_in_place();
     frame
 }

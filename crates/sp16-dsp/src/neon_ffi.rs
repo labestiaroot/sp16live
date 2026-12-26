@@ -35,6 +35,7 @@ extern "C" {
         len: usize,
     );
     fn sp16_neon_biquad_block_f32(st: *mut NeonBiquad, buf: *mut f32, len: usize);
+    fn sp16_neon_hermite_interp_f32(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32;
     fn sp16_neon_resample_hermite_f32(
         src: *const f32,
         src_len: usize,
@@ -130,6 +131,11 @@ pub(crate) fn dsf_condition_return_f32(input: &[f32], output: &mut [f32]) {
 pub(crate) fn biquad_block_f32(state: &mut NeonBiquad, buf: &mut [f32]) {
     // SAFETY: state points to an initialized NeonBiquad and buf has buf.len() elements.
     unsafe { sp16_neon_biquad_block_f32(state, buf.as_mut_ptr(), buf.len()) }
+}
+
+pub(crate) fn hermite_interp_f32(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    // SAFETY: Pure scalar/value C11 math routine with zero pointers or shared state.
+    unsafe { sp16_neon_hermite_interp_f32(y0, y1, y2, y3, t) }
 }
 
 pub(crate) fn resample_hermite_f32(

@@ -1,4 +1,10 @@
-use sp16_audio::run_dsp_neon_self_check;
+use std::f32::consts::TAU;
+use std::sync::Arc;
+
+use sp16_audio::{
+    run_dsp_neon_self_check, AudioEngine, CodecGroup, RecordingCodecBackend, RtCommand,
+    RED_09_TEARDOWN_ORDER, TRIPLE_SSI_OPEN_ORDER,
+};
 use sp16_core::{
     crc16_x25 as core_crc16_x25, modifier, unswab32_rx, validate_gesture_rules,
     validate_no_home_timers, BudgetPool, ControlId, Dac7811Code, Dsx1128Debouncer, FocusContext,
@@ -10,11 +16,12 @@ use sp16_core::{
 };
 use sp16_hal_sys::{
     ad7147_decode_pos, ad7147_encode_read, ad7147_encode_write, ad7147_is_forbidden_ioctl,
-    alsa_teardown_order, backlight_step_to_pwm, clamp_dimmer, clamp_led_rgb,
-    crash_guard_build_hard_mute_frame, crash_guard_format_summary, crc16_x25 as hal_crc16_x25,
-    dac7811_encode_be, dac7811_encode_word_and_be, dac7811_lut_code, dac7811_slew_step,
-    gpio_line_is_forbidden, gpio_sel_dsf_thru_allowed_value, is_forbidden_device_path,
-    is_valid_backlight_path, is_valid_next_target, swab32_inplace, validate_device_path,
+    alsa_teardown_order, backlight_step_to_pwm, backlight_step_to_sysfs_value, clamp_dimmer,
+    clamp_led_rgb, crash_guard_build_hard_mute_frame, crash_guard_format_summary,
+    crc16_x25 as hal_crc16_x25, dac7811_encode_be, dac7811_encode_word_and_be, dac7811_lut_code,
+    dac7811_slew_step, gpio_line_is_forbidden, gpio_sel_dsf_thru_allowed_value,
+    is_forbidden_device_path, is_safe_rt_sleep_us, is_valid_backlight_path, is_valid_next_target,
+    swab32_inplace, validate_device_path,
 };
 use sp16_model::{
     AlsaBufferFrames, AppModel, Command, HeaderTelemetryMode, PlatformConfig, UtilityTab,
@@ -88,6 +95,37 @@ fn verify_zero_flash_and_backlight_guards() -> Result<(), &'static str> {
         if backlight_step_to_pwm(step as u8) != want {
             return Err("backlight_step_to_pwm calibrated LUT mismatch");
         }
+    }
+
+    // Mainline 6.12 adaptive sysfs backlight scaling (INV-MS-BL):
+    // - newkernel DT table (max_brightness=5): steps 1..=5 map 1:1 to 1..=5.
+    // - raw 0..255 PWM scale (max_brightness=255): steps 1..=5 map to {0x13, 0x2c, 0x5b, 0x9e, 0xf8}.
+    let expected_255 = [0x13u8, 0x2C, 0x5B, 0x9E, 0xF8];
+    for (idx, &want_255) in expected_255.iter().enumerate() {
+        let step = (idx + 1) as u8;
+        if backlight_step_to_sysfs_value(step, 5) != step {
+            return Err("backlight_step_to_sysfs_value(1..=5, 5) INV-MS-BL mismatch");
+        }
+        if backlight_step_to_sysfs_value(step, 255) != want_255 {
+            return Err("backlight_step_to_sysfs_value(1..=5, 255) INV-MS-BL mismatch");
+        }
+    }
+    if backlight_step_to_sysfs_value(0, 5) != 1
+        || backlight_step_to_sysfs_value(6, 5) != 5
+        || backlight_step_to_sysfs_value(3, 0) != 0
+    {
+        return Err("backlight_step_to_sysfs_value boundary clamp mismatch");
+    }
+
+    // SP16_WDOG_CPU_SILENT bounded RT sleep window [500, 10_000] us.
+    if !is_safe_rt_sleep_us(3_000)
+        || !is_safe_rt_sleep_us(500)
+        || !is_safe_rt_sleep_us(10_000)
+        || is_safe_rt_sleep_us(0)
+        || is_safe_rt_sleep_us(499)
+        || is_safe_rt_sleep_us(10_001)
+    {
+        return Err("is_safe_rt_sleep_us SP16_WDOG_CPU_SILENT window mismatch");
     }
 
     Ok(())
@@ -187,6 +225,23 @@ fn verify_dac7811_and_ad7147() -> Result<(), &'static str> {
 fn verify_red09_boot_contract_and_crash_guard() -> Result<(), &'static str> {
     if alsa_teardown_order() != EXPECTED_RED_09_TEARDOWN_ORDER {
         return Err("RED-09 slave-first ALSA teardown order mismatch");
+    }
+
+    // Exercise live CodecGroup structural Drop order (ak4452,1c -> 1p -> 0c -> 0p -> ak4458,0p).
+    let codec_backend = RecordingCodecBackend::new();
+    {
+        let Ok(_group) = CodecGroup::open(Arc::clone(&codec_backend), 64) else {
+            return Err("CodecGroup failed to open Triple-SSI ALSA streams");
+        };
+        if codec_backend.opened_sequence().as_slice() != TRIPLE_SSI_OPEN_ORDER.as_slice() {
+            return Err("CodecGroup master-first open sequence mismatch");
+        }
+    }
+    let closed_seq = codec_backend.closed_sequence();
+    if closed_seq.as_slice() != RED_09_TEARDOWN_ORDER.as_slice()
+        || closed_seq.as_slice() != EXPECTED_RED_09_TEARDOWN_ORDER.as_slice()
+    {
+        return Err("CodecGroup RED-09 slave-first close order mismatch");
     }
 
     if !is_valid_next_target("menu")
@@ -610,6 +665,85 @@ fn verify_ui_render_pipeline() -> Result<(), &'static str> {
     Ok(())
 }
 
+fn is_strictly_finite_normal_or_zero(sample: f32) -> bool {
+    let bits = sample.to_bits();
+    let exp = bits & 0x7F80_0000;
+    if exp == 0x7F80_0000 {
+        return false; // NaN or Inf
+    }
+    if exp == 0 && (bits & 0x007F_FFFF) != 0 {
+        return false; // subnormal
+    }
+    true
+}
+
+fn verify_dsp_neon_and_audio_engine_m1() -> Result<(), &'static str> {
+    if !run_dsp_neon_self_check() {
+        return Err("sp16-neon NaN-clamp / DSF / sequencer self-check failed");
+    }
+
+    let mut engine = AudioEngine::new();
+    let r0 = RackId::from_const(0);
+    let t0 = TrackId::from_const(0);
+
+    let mut tone = [0.0f32; 512];
+    for (i, slot) in tone.iter_mut().enumerate() {
+        *slot = 0.65 * (TAU * 440.0 * (i as f32) / 44_100.0).sin();
+    }
+    if engine.load_track_sample_mono(r0, t0, &tone).is_err() {
+        return Err("AudioEngine failed to load M1 self-check tone sample");
+    }
+    if engine
+        .push_command(RtCommand::TriggerTrack {
+            rack: r0,
+            track: t0,
+            velocity: 120,
+            pitch_semitones: 0,
+            sample_offset: 0,
+        })
+        .is_err()
+    {
+        return Err("AudioEngine failed to enqueue M1 TriggerTrack command");
+    }
+
+    let out = engine.process_block();
+    if out.main_l.len() != 64 || out.main_r.len() != 64 {
+        return Err("AudioEngine M1 RT block frame length != 64");
+    }
+
+    let mut peak_l = 0.0f32;
+    let mut peak_r = 0.0f32;
+    for &s in &out.main_l {
+        if !is_strictly_finite_normal_or_zero(s) {
+            return Err("AudioEngine M1 main_l produced non-finite or subnormal output");
+        }
+        peak_l = peak_l.max(s.abs());
+    }
+    for &s in &out.main_r {
+        if !is_strictly_finite_normal_or_zero(s) {
+            return Err("AudioEngine M1 main_r produced non-finite or subnormal output");
+        }
+        peak_r = peak_r.max(s.abs());
+    }
+    for &s in out.cue_l.iter().chain(out.cue_r.iter()) {
+        if !is_strictly_finite_normal_or_zero(s) {
+            return Err("AudioEngine M1 cue produced non-finite or subnormal output");
+        }
+    }
+    for ch in &out.tdm {
+        for &s in ch {
+            if !is_strictly_finite_normal_or_zero(s) {
+                return Err("AudioEngine M1 TDM channel produced non-finite or subnormal output");
+            }
+        }
+    }
+    if peak_l <= 0.05 || peak_r <= 0.05 || peak_l > 1.0 || peak_r > 1.0 {
+        return Err("AudioEngine M1 64-frame RT block amplitude out of expected (0.05, 1.0] range");
+    }
+
+    Ok(())
+}
+
 pub fn run_self_check() -> Result<(), &'static str> {
     verify_zero_flash_and_backlight_guards()?;
     verify_gpio_h05_and_err11()?;
@@ -621,9 +755,20 @@ pub fn run_self_check() -> Result<(), &'static str> {
     verify_platform_config_cbor()?;
     verify_rt_focus_word()?;
     verify_memory_budget()?;
-    if !run_dsp_neon_self_check() {
-        return Err("sp16-neon NaN-clamp / DSF / sequencer self-check failed");
-    }
+    verify_dsp_neon_and_audio_engine_m1()?;
     verify_ui_render_pipeline()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_check_verifies_612_backlight_rt_sleep_codec_group_and_audio_engine_m1() {
+        assert_eq!(verify_zero_flash_and_backlight_guards(), Ok(()));
+        assert_eq!(verify_red09_boot_contract_and_crash_guard(), Ok(()));
+        assert_eq!(verify_dsp_neon_and_audio_engine_m1(), Ok(()));
+        assert_eq!(run_self_check(), Ok(()));
+    }
 }

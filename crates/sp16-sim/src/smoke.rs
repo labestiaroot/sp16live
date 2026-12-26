@@ -22,6 +22,10 @@ use sp16_ui::{
     update, view, DrawCmd, RectI16, RenderPlan, UiMsg, HEADER_H, MIN_FONT_PX, SCREEN_H, SCREEN_W,
 };
 
+use crate::m1::{
+    run_m1_workflows, write_w2g_report_json, WavArtifactReport, WorkflowRecord, WorkflowScope,
+    REQUIRED_M1_PNGS,
+};
 use crate::wav::{verify_wav_stereo_pcm16, write_wav_stereo_f32, WavStats, WAV_SAMPLE_RATE_HZ};
 
 const SMOKE_AUDIO_FRAMES: usize = 22_050; // 0.5 s @ 44.1 kHz
@@ -43,15 +47,20 @@ pub const REQUIRED_SCREEN_PNGS: [&str; 10] = [
 
 #[derive(Clone, Debug)]
 pub struct SmokeReport {
+    pub scope: WorkflowScope,
     pub out_dir: PathBuf,
     pub png_files: Vec<String>,
     pub wav_path: PathBuf,
     pub wav_stats: WavStats,
-    pub config_path: PathBuf,
+    pub wav_artifacts: Vec<WavArtifactReport>,
+    pub config_path: Option<PathBuf>,
+    pub bundle_path: Option<PathBuf>,
+    pub report_json_path: PathBuf,
+    pub workflows: Vec<WorkflowRecord>,
 }
 
 pub fn default_out_dir() -> PathBuf {
-    std::env::temp_dir().join("sp16live-sim-m0")
+    std::env::temp_dir().join("sp16live-sim-m1")
 }
 
 fn make_valid_rx(power_pressed: bool, hard_mute_echo: bool) -> [u8; PANEL_FRAME_LEN] {
@@ -68,7 +77,7 @@ fn make_valid_rx(power_pressed: bool, hard_mute_echo: bool) -> [u8; PANEL_FRAME_
     raw
 }
 
-fn verify_plan_invariants(plan: &RenderPlan, expect_header: bool) -> Result<(), String> {
+pub(crate) fn verify_plan_invariants(plan: &RenderPlan, expect_header: bool) -> Result<(), String> {
     if plan.touch_targets.len() != plan.hit_targets.len() || plan.hit_targets.is_empty() {
         return Err(format!(
             "invalid touch/hit targets on {:?}",
@@ -145,7 +154,7 @@ fn verify_plan_invariants(plan: &RenderPlan, expect_header: bool) -> Result<(), 
     Ok(())
 }
 
-fn verify_png_bytes(bytes: &[u8], label: &str) -> Result<(), String> {
+pub(crate) fn verify_png_bytes(bytes: &[u8], label: &str) -> Result<(), String> {
     if bytes.len() < 45 {
         return Err(format!("{label}: PNG too short ({} bytes)", bytes.len()));
     }
@@ -799,18 +808,30 @@ fn run_audio_verification(out_dir: &Path) -> Result<(PathBuf, WavStats), String>
     Ok((wav_path, write_stats))
 }
 
-fn verify_distinct_pngs(captured: &[(String, Vec<u8>)]) -> Result<Vec<String>, String> {
-    if captured.len() != REQUIRED_SCREEN_PNGS.len() {
+fn verify_distinct_pngs(
+    captured: &[(String, Vec<u8>)],
+    scope: WorkflowScope,
+) -> Result<Vec<String>, String> {
+    let mut required: Vec<&str> = Vec::new();
+    if scope.includes_m0() {
+        required.extend_from_slice(&REQUIRED_SCREEN_PNGS);
+    }
+    if scope.includes_m1() {
+        required.extend_from_slice(&REQUIRED_M1_PNGS);
+    }
+
+    if captured.len() != required.len() {
         return Err(format!(
-            "expected {} screen PNGs, captured {}",
-            REQUIRED_SCREEN_PNGS.len(),
+            "expected {} screen PNGs for scope '{}', captured {}",
+            required.len(),
+            scope.as_str(),
             captured.len()
         ));
     }
 
-    for required in REQUIRED_SCREEN_PNGS {
-        if !captured.iter().any(|(name, _)| name == required) {
-            return Err(format!("missing required screen PNG '{required}'"));
+    for req in &required {
+        if !captured.iter().any(|(name, _)| name == req) {
+            return Err(format!("missing required screen PNG '{req}'"));
         }
     }
 
@@ -829,22 +850,106 @@ fn verify_distinct_pngs(captured: &[(String, Vec<u8>)]) -> Result<Vec<String>, S
 }
 
 pub fn run_headless_smoke(out_dir: &Path) -> Result<SmokeReport, String> {
+    run_headless_smoke_with_scope(out_dir, WorkflowScope::All)
+}
+
+pub fn run_headless_smoke_with_scope(
+    out_dir: &Path,
+    scope: WorkflowScope,
+) -> Result<SmokeReport, String> {
     fs::create_dir_all(out_dir)
         .map_err(|err| format!("failed to create out_dir '{}': {err}", out_dir.display()))?;
 
-    let mut captured: Vec<(String, Vec<u8>)> = Vec::with_capacity(REQUIRED_SCREEN_PNGS.len());
+    let expected_png_cap = REQUIRED_SCREEN_PNGS.len() + REQUIRED_M1_PNGS.len();
+    let mut captured: Vec<(String, Vec<u8>)> = Vec::with_capacity(expected_png_cap);
+    let mut workflows: Vec<WorkflowRecord> = Vec::with_capacity(12);
+    let mut wav_artifacts: Vec<WavArtifactReport> = Vec::with_capacity(5);
+    let mut config_path: Option<PathBuf> = None;
+    let mut bundle_path: Option<PathBuf> = None;
 
-    run_wf01(out_dir, &mut captured)?;
-    let config_path = run_wf02(out_dir, &mut captured)?;
-    run_wf03(out_dir, &mut captured)?;
-    let (wav_path, wav_stats) = run_audio_verification(out_dir)?;
-    let png_files = verify_distinct_pngs(&captured)?;
+    if scope.includes_m0() {
+        run_wf01(out_dir, &mut captured)?;
+        workflows.push(WorkflowRecord {
+            id: "WF-01",
+            milestone: "M0",
+            name: "Zero-Flash Boot & Clean sp16boot Round-Trip",
+            pngs: vec!["home.png".to_owned(), "power_sheet.png".to_owned()],
+            wavs: Vec::new(),
+            summary: "Home boot, 1500 ms PowerKeyDebouncer, PowerSheet [RETURN TO SP16BOOT], sealed HardMute PanelTxFrame CRC verified".to_owned(),
+        });
+
+        let cfg = run_wf02(out_dir, &mut captured)?;
+        workflows.push(WorkflowRecord {
+            id: "WF-02",
+            milestone: "M0",
+            name: "5-Point DSX1128 Resistive Touch Calibration",
+            pngs: vec!["utility.png".to_owned(), "touch_cal.png".to_owned()],
+            wavs: Vec::new(),
+            summary: "Collinear singular rejected, 5-pt affine solved (<=4 px), PlatformConfig CBOR atomic save/reload & BACK abort verified".to_owned(),
+        });
+        config_path = Some(cfg);
+
+        run_wf03(out_dir, &mut captured)?;
+        let (m0_wav_path, m0_wav_stats) = run_audio_verification(out_dir)?;
+        workflows.push(WorkflowRecord {
+            id: "WF-03",
+            milestone: "M0",
+            name: "1-Hand Persistent Chrome & Modifier Constitution",
+            pngs: vec![
+                "track_view.png".to_owned(),
+                "mixer.png".to_owned(),
+                "fx_buses.png".to_owned(),
+                "arranger.png".to_owned(),
+                "sequencer.png".to_owned(),
+                "sampling.png".to_owned(),
+            ],
+            wavs: vec!["m0-smoke.wav".to_owned()],
+            summary: format!(
+                "All 6 header pills, 0 ms HOME return, SHIFT+Tap K1..K6 reset, chord rejection, UndoLog, DamageTracker & m0-smoke.wav rms={:.3}",
+                m0_wav_stats.rms
+            ),
+        });
+        wav_artifacts.push(WavArtifactReport {
+            filename: "m0-smoke.wav".to_owned(),
+            path: m0_wav_path,
+            stats: m0_wav_stats,
+        });
+    }
+
+    if scope.includes_m1() {
+        let m1_res = run_m1_workflows(out_dir, &mut captured)?;
+        workflows.extend(m1_res.workflows);
+        wav_artifacts.extend(m1_res.wav_artifacts);
+        bundle_path = Some(m1_res.bundle_path);
+    }
+
+    let png_files = verify_distinct_pngs(&captured, scope)?;
+    let primary_wav = wav_artifacts
+        .first()
+        .ok_or_else(|| "no WAV artifacts produced by workflow run".to_owned())?;
+    let wav_path = primary_wav.path.clone();
+    let wav_stats = primary_wav.stats;
+
+    let report_json_path = write_w2g_report_json(
+        out_dir,
+        scope,
+        &workflows,
+        &png_files,
+        &wav_artifacts,
+        config_path.as_deref(),
+        bundle_path.as_deref(),
+    )?;
 
     Ok(SmokeReport {
+        scope,
         out_dir: out_dir.to_path_buf(),
         png_files,
         wav_path,
         wav_stats,
+        wav_artifacts,
         config_path,
+        bundle_path,
+        report_json_path,
+        workflows,
     })
 }

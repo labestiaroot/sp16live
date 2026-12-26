@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Milestone M1 — Live MVP, 6.12 HAL Audit Refinements, RT Zero-Alloc Audio & .sixteen CBOR v2 WAL
+
+#### Added
+- Empirical Stock `3.0.101` vs Mainline `6.12 LTS` (`labestiaroot/newkernel` `v1.0.0`) hardware invariants audit ([`docs/reference/HARDWARE-INVARIANTS-612-AUDIT.md`](./docs/reference/HARDWARE-INVARIANTS-612-AUDIT.md)), plus adaptive `pwm-backlight` `max_brightness` sysfs mapping (`1..=5` vs `{0x13, 0x2c, 0x5b, 0x9e, 0xf8}`) and `SP16_WDOG_CPU_SILENT` RT sleep guard (`500..=10_000 µs`) in `native/sp16-hal-612` & `sp16-hal-sys`.
+- `#![no_std]` M1 DSP library (`sp16-dsp` + `native/sp16-neon`): `SvfFilter`, `AhdsrEnvelope`, `Lfo`, `SelectorFade` (`64`-smp), `EqualPowerCrossfade` (`441`-smp), `HermiteSamplerVoice` (`sp16_neon_hermite_interp_f32`), `TailState` auto-sleep, and `7` Stock FX (`Filter`, `Delay`, `Reverb`, `Drive`, `Bitcrusher`, `Chorus`, `StereoWidth`) with `0x7F80_0000` NaN/Inf/subnormal scrub.
+- `#![no_std]` `#![forbid(unsafe_code)]` `16×16` `960`-PPQ polymetric sequencer (`sp16-seq`): `1..=64` per-track polymeter, 3-scope quantized Pattern Launch (`All | Rack | Track`), ratchets, probability, micro-timing, swing, P-locks, motion lanes, muted-rack phase-lock, and atomic `ArmMuteLatch` (`INV-V3-14`).
+- `16×16×16` `AppModel` + `.sixteen` CBOR v2 `AtomicFs` WAL (`sp16-model`): `3` independent Track FX slots (`FX1..3`), unified `FxPickerSheet`, live kit-build `SampleBrowser`, 2-level Mixer, pure-Rust CRC-32C Castagnoli + SHA-256 `manifest.cbor`, 6-phase `B.commit` WAL with `B.orphan-*` preservation, `>= 256 MiB` `FreeSpaceGuard`, and `SchemaConflict` rejection of `rack-*.cbor`.
+- Lock-free `16×16` real-time `AudioEngine` (`sp16-audio`): `64`-voice `GlobalVoicePool` with 4-tier stealing & per-rack isolated `ChokeGroup 1..8`, Muted-Rack Zero-Cost Gate (`< -90 dBFS` × `4` blocks), `64`-slot `ActiveTrackFxPool` with clickless `441`-smp FX reorder swap, `OutputRouter` (`16`-ch TDM256), `DspBudgetGovernor` (`80%/85%`), `spawn_rt_thread` (`FPSCR.FZ|DN`, `mlockall(MCL_CURRENT)`), `CodecGroup` `RED-09` slave-first drop, and `--features rt-audit` `CountingRtAllocator` (`0` RT allocs across `512` RT blocks).
+- Full M1 interactive `sp16-ui` surfaces (`52+364+64 px`, `>= 44×40 px` non-overlapping targets) and `sp16-sim` Wire-to-Glass E2E (`WF-01..WF-12`: `12/12` PASS, `16` distinct `800×480` PNGs, `5` WAVs, `.sixteen` WAL recovery).
+- Strict-SoD M1 forensic QA & chaos suite (`crates/*/tests/m1_*.rs`, `87.06%` workspace LLVM region coverage, QEMU ARMv7 NEON + `rt-audit` verified).
+
 ### Added
 - **Milestone M0 — Foundation, Hardware HAL, `BOOT-CONTRACT v0.2` & Native `800×480` Chrome (`WF-01..WF-03`):**
   - `sp16-core`: canonical `10`-surface `ScreenId`, 1-hand `InputRouter` & `GESTURE_RULES` (`<= 1` modifier, zero `HOME` timers), `DSX1128` 5-point affine calibration & 4-sample debouncer, and `PanelTxFrame`/`PanelRxFrame` CRC-16/X-25 + `swab32` + `PowerKeyDebouncer` (`RX[5] bit 4`).

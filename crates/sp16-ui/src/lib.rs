@@ -10,8 +10,8 @@ pub mod view;
 
 use sp16_core::{LampFrame, ScreenId, TouchPoint};
 
-pub use msg::{update, UiEffects, UiMsg};
-pub use view::view;
+pub use msg::{update, TrackChainNode, UiEffects, UiMsg};
+pub use view::{view, view_with_telemetry, TelemetrySnapshot};
 
 pub const SCREEN_W: u16 = 800;
 pub const SCREEN_H: u16 = 480;
@@ -572,5 +572,473 @@ mod tests {
         let fx_panic = update(&mut model, UiMsg::Surface(sp16_core::SurfaceAction::Panic));
         assert!(fx_panic.request_panic);
         assert!(!model.is_playing());
+    }
+
+    /// Verifies zero-overlap geometry inside Header (`y: 0..52`), Body (`y: 52..416`),
+    /// and Footer (`y: 416..480`), respecting modal scrim Z-order separation.
+    fn assert_strict_band_and_zero_overlap(plan: &RenderPlan) {
+        assert_plan_invariants(plan);
+        if plan.active_screen == ScreenId::TouchCal {
+            for (i, a) in plan.hit_targets.iter().enumerate() {
+                for b in &plan.hit_targets[(i + 1)..] {
+                    assert!(
+                        !a.rect.intersects(b.rect),
+                        "TouchCal targets overlap: {:?} vs {:?}",
+                        a.rect,
+                        b.rect
+                    );
+                }
+            }
+            return;
+        }
+
+        let scrim = RectI16::new(0, HEADER_H as i16, SCREEN_W, BODY_H);
+        let scrim_pos = plan.hit_targets.iter().position(|t| t.rect == scrim);
+
+        let mut header_rects = Vec::new();
+        let mut body_rects = Vec::new();
+        let mut modal_rects = Vec::new();
+        let mut footer_rects = Vec::new();
+
+        for (idx, target) in plan.hit_targets.iter().enumerate() {
+            let r = target.rect;
+            if let Some(sp) = scrim_pos {
+                if idx == sp {
+                    continue;
+                }
+                if idx > sp {
+                    assert!(
+                        r.y >= HEADER_H as i16 && r.bottom() <= (HEADER_H + BODY_H) as i32,
+                        "modal target {:?} escaped body band on {:?}",
+                        r,
+                        plan.active_screen
+                    );
+                    modal_rects.push(r);
+                    continue;
+                }
+            }
+
+            if r.bottom() <= HEADER_H as i32 {
+                header_rects.push(r);
+            } else if r.y >= HEADER_H as i16 && r.bottom() <= (HEADER_H + BODY_H) as i32 {
+                body_rects.push(r);
+            } else {
+                assert!(
+                    r.y >= (HEADER_H + BODY_H) as i16 && r.bottom() <= SCREEN_H as i32,
+                    "target {:?} crossed chrome band boundary on {:?}",
+                    r,
+                    plan.active_screen
+                );
+                footer_rects.push(r);
+            }
+        }
+
+        for (layer_name, rects) in [
+            ("header", &header_rects),
+            ("body", &body_rects),
+            ("modal", &modal_rects),
+            ("footer", &footer_rects),
+        ] {
+            for (i, a) in rects.iter().enumerate() {
+                for b in &rects[(i + 1)..] {
+                    assert!(
+                        !a.intersects(*b),
+                        "overlapping {layer_name} targets {:?} and {:?} on {:?}",
+                        a,
+                        b,
+                        plan.active_screen
+                    );
+                }
+            }
+        }
+    }
+
+    fn plan_contains_text(plan: &RenderPlan, needle: &str) -> bool {
+        plan.commands.iter().any(|cmd| match cmd {
+            DrawCmd::TextLabel { text, .. } => text.contains(needle),
+            _ => false,
+        })
+    }
+
+    fn require_target_center(plan: &RenderPlan, expected: UiMsg, label: &str) -> TouchPoint {
+        let found = plan.hit_targets.iter().rev().find_map(|t| {
+            if t.action == expected {
+                let cx = (t.rect.x + (t.rect.w as i16) / 2) as u16;
+                let cy = (t.rect.y + (t.rect.h as i16) / 2) as u16;
+                Some(TouchPoint::new_clamped(cx, cy))
+            } else {
+                None
+            }
+        });
+        assert!(
+            found.is_some(),
+            "missing touch target {label} ({expected:?}) on {:?}",
+            plan.active_screen
+        );
+        found.unwrap_or(TouchPoint::new_clamped(0, 0))
+    }
+
+    #[test]
+    fn m1_all_screens_modes_and_modals_enforce_zero_overlap_and_touch_bounds() {
+        let mut model = AppModel::new();
+        model.dispatch(Command::SetBrowserEntries(vec![
+            sp16_model::BrowserEntry::sample("bd_909.wav", "BD_909.WAV", 420, 44100, 2),
+            sp16_model::BrowserEntry::sample("sd_808.wav", "SD_808.WAV", 350, 44100, 2),
+            sp16_model::BrowserEntry::sample("ch_hat.wav", "CH_HAT.WAV", 120, 44100, 1),
+        ]));
+
+        // Home: Tracks, Racks, Arm Mute Latch
+        for rack_layer in [false, true] {
+            let _ = update(&mut model, UiMsg::SetRackLayerView(rack_layer));
+            assert_strict_band_and_zero_overlap(&view(&model.snapshot()));
+        }
+        let _ = update(&mut model, UiMsg::ToggleArmMuteLatch);
+        assert_strict_band_and_zero_overlap(&view(&model.snapshot()));
+        let _ = update(&mut model, UiMsg::ArmMuteCancel);
+
+        // TrackView: SRC & FX2 focused + FxPickerSheet open
+        let _ = update(&mut model, UiMsg::NavScreen(ScreenId::TrackView));
+        assert_strict_band_and_zero_overlap(&view(&model.snapshot()));
+        let _ = update(&mut model, UiMsg::SelectTrackFxSlot(1));
+        assert_strict_band_and_zero_overlap(&view(&model.snapshot()));
+        let _ = update(&mut model, UiMsg::SelectorPush);
+        assert!(model.fx_picker().open);
+        assert_strict_band_and_zero_overlap(&view(&model.snapshot()));
+        let _ = update(&mut model, UiMsg::CloseFxPicker);
+
+        // Mixer: Racks, RackTracks, Arm Mute Latch
+        let _ = update(&mut model, UiMsg::NavScreen(ScreenId::Mixer));
+        let _ = update(
+            &mut model,
+            UiMsg::SetMixerLevel(sp16_model::MixerLevel::Racks1To16),
+        );
+        assert_strict_band_and_zero_overlap(&view(&model.snapshot()));
+        let _ = update(
+            &mut model,
+            UiMsg::SetMixerLevel(sp16_model::MixerLevel::RackTracks(RackId::from_const(1))),
+        );
+        assert_strict_band_and_zero_overlap(&view(&model.snapshot()));
+        let _ = update(&mut model, UiMsg::ToggleArmMuteLatch);
+        assert_strict_band_and_zero_overlap(&view(&model.snapshot()));
+        let _ = update(&mut model, UiMsg::ArmMuteCancel);
+
+        // Sequencer: Normal, Polymeter banner, Pattern Scope banner
+        let _ = update(&mut model, UiMsg::NavScreen(ScreenId::Sequencer));
+        assert_strict_band_and_zero_overlap(&view(&model.snapshot()));
+        let _ = update(&mut model, UiMsg::TogglePolymeterBanner);
+        assert_strict_band_and_zero_overlap(&view(&model.snapshot()));
+        let _ = update(&mut model, UiMsg::TogglePolymeterBanner);
+        let _ = update(&mut model, UiMsg::SetPatternHold(true));
+        assert_strict_band_and_zero_overlap(&view(&model.snapshot()));
+        let _ = update(&mut model, UiMsg::SetPatternHold(false));
+
+        // SampleBrowser, FxBuses (both views), Arranger, Sampling, Utility tabs, PowerSheet
+        for screen in [
+            ScreenId::SampleBrowser,
+            ScreenId::FxBuses,
+            ScreenId::Arranger,
+            ScreenId::Sampling,
+            ScreenId::Utility,
+        ] {
+            let _ = update(&mut model, UiMsg::NavScreen(screen));
+            assert_strict_band_and_zero_overlap(&view(&model.snapshot()));
+        }
+        let _ = update(&mut model, UiMsg::OpenPowerSheet);
+        assert_strict_band_and_zero_overlap(&view(&model.snapshot()));
+        let _ = update(&mut model, UiMsg::PowerCancel);
+    }
+
+    #[test]
+    fn m1_home_renders_real_samples_active_pattern_and_muted_zero_cost() {
+        let mut model = AppModel::new();
+        let r0 = RackId::from_const(0);
+        let r2 = RackId::from_const(2);
+        let t0 = sp16_core::TrackId::from_const(0);
+
+        model.dispatch(Command::SetTrackSample {
+            rack: r0,
+            track: t0,
+            sample_id: Some("drums/kick_909.wav".to_owned()),
+        });
+        model.dispatch(Command::SetRackActivePattern {
+            rack: r0,
+            pattern: 3,
+        });
+        model.dispatch(Command::RackMute {
+            rack: r2,
+            muted: true,
+        });
+        model.dispatch(Command::TogglePlay);
+
+        let snap = model.snapshot();
+        let tel = TelemetrySnapshot::from_snapshot(&snap);
+        assert!(tel.is_rack_zero_cost(2));
+        assert_eq!(tel.rack_vu[2], 0);
+        assert!(tel.rack_vu[0] > 0);
+        assert!(tel.track_vu[0] > 0);
+
+        let plan_tracks = view(&snap);
+        assert!(plan_contains_text(&plan_tracks, "KICK_909"));
+        assert!(plan_contains_text(&plan_tracks, "P04"));
+        assert!(plan_contains_text(&plan_tracks, "R03Z"));
+
+        let _ = update(&mut model, UiMsg::SetRackLayerView(true));
+        let plan_racks = view(&model.snapshot());
+        assert!(plan_contains_text(&plan_racks, "MUTED 0% CPU"));
+    }
+
+    #[test]
+    fn m1_track_view_6_node_chain_fx2_picker_binding_and_swap() {
+        use sp16_model::{FxCategoryChip, FxDescriptorId, FxPickerTab, FxSlotTarget};
+
+        let mut model = AppModel::new();
+        let r1 = RackId::from_const(1);
+        let t3 = sp16_core::TrackId::from_const(3);
+        model.dispatch(Command::SelectRack(r1));
+        model.dispatch(Command::SelectTrack(t3));
+        let _ = update(&mut model, UiMsg::NavScreen(ScreenId::TrackView));
+
+        // Step rotary selector from SRC(0) -> ADSR(1) -> LFO(2) -> FX1(3) -> FX2(4).
+        for _ in 0..4 {
+            let _ = update(&mut model, UiMsg::SelectorStep(1));
+        }
+        assert_eq!(model.track(r1, t3).selected_fx_slot, 1);
+
+        // Pressing SelectorPush on FX2 opens FxPickerSheet bound strictly to slot 1 (NEVER slot 0!).
+        let _ = update(&mut model, UiMsg::SelectorPush);
+        assert!(model.fx_picker().open);
+        assert_eq!(
+            model.fx_picker().target,
+            FxSlotTarget::Track {
+                rack: r1,
+                track: t3,
+                slot: 1,
+            }
+        );
+
+        let picker_plan = view(&model.snapshot());
+        assert!(plan_contains_text(&picker_plan, "R02·T04·FX2"));
+        assert!(plan_contains_text(&picker_plan, "ALL"));
+        assert!(plan_contains_text(&picker_plan, "STOCK"));
+        assert!(plan_contains_text(&picker_plan, "STUDIO"));
+        assert!(plan_contains_text(&picker_plan, "PLUGIN"));
+
+        // Filter STUDIO + DELAY and tap [ASSIGN] -> assigns STUDIO_MULTI_DELAY strictly to FX2!
+        let _ = update(&mut model, UiMsg::SetFxPickerTab(FxPickerTab::Studio));
+        let _ = update(
+            &mut model,
+            UiMsg::SetFxPickerCategory(FxCategoryChip::Delay),
+        );
+        let picker_filtered = view(&model.snapshot());
+        let assign_pt = require_target_center(
+            &picker_filtered,
+            UiMsg::AssignSelectedFxFromPicker,
+            "ASSIGN button",
+        );
+        let _ = update(&mut model, UiMsg::TouchDown(assign_pt));
+
+        assert!(!model.fx_picker().open);
+        assert_eq!(model.track(r1, t3).fx_slots[0].descriptor, None);
+        assert_eq!(
+            model.track(r1, t3).fx_slots[1].descriptor,
+            Some(FxDescriptorId::STUDIO_MULTI_DELAY)
+        );
+        assert_eq!(model.track(r1, t3).fx_slots[2].descriptor, None);
+
+        // Verify TrackView renders actual loaded FX name on FX2 and EMPTY on FX1/FX3.
+        let trk_plan = view(&model.snapshot());
+        assert!(plan_contains_text(&trk_plan, "MULTI DELAY"));
+        assert!(plan_contains_text(&trk_plan, "EMPTY"));
+
+        // Tap [< SWAP] to swap FX2 (slot 1) -> FX1 (slot 0).
+        let swap_left_pt = require_target_center(
+            &trk_plan,
+            UiMsg::SwapTrackFxSlots {
+                slot_a: 0,
+                slot_b: 1,
+            },
+            "< SWAP button",
+        );
+        let _ = update(&mut model, UiMsg::TouchDown(swap_left_pt));
+        assert_eq!(
+            model.track(r1, t3).fx_slots[0].descriptor,
+            Some(FxDescriptorId::STUDIO_MULTI_DELAY)
+        );
+        assert_eq!(model.track(r1, t3).fx_slots[1].descriptor, None);
+
+        // Direct tap on [FX3] card opens FxPickerSheet bound strictly to slot 2.
+        let trk_after = view(&model.snapshot());
+        let fx3_pt = require_target_center(
+            &trk_after,
+            UiMsg::OpenFxPicker(FxSlotTarget::Track {
+                rack: r1,
+                track: t3,
+                slot: 2,
+            }),
+            "FX3 card",
+        );
+        let _ = update(&mut model, UiMsg::TouchDown(fx3_pt));
+        assert!(model.fx_picker().open);
+        assert_eq!(
+            model.fx_picker().target,
+            FxSlotTarget::Track {
+                rack: r1,
+                track: t3,
+                slot: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn m1_live_kit_build_sample_browser_stays_open_across_pad_rack_and_load() {
+        let mut model = AppModel::new();
+        model.dispatch(Command::SetBrowserEntries(vec![
+            sp16_model::BrowserEntry::sample("bd_909.wav", "BD_909.WAV", 420, 44100, 2),
+            sp16_model::BrowserEntry::sample("sd_808.wav", "SD_808.WAV", 350, 44100, 2),
+        ]));
+
+        let _ = update(&mut model, UiMsg::OpenSampleBrowser);
+        assert_eq!(model.active_screen(), ScreenId::SampleBrowser);
+
+        // Press PAD 2 (track idx 1) -> updates SoundTarget WITHOUT closing SampleBrowser.
+        let _ = update(
+            &mut model,
+            UiMsg::Surface(sp16_core::SurfaceAction::TriggerPad {
+                index: 1,
+                velocity: 110,
+            }),
+        );
+        assert_eq!(model.active_screen(), ScreenId::SampleBrowser);
+        assert_eq!(model.sample_browser().target.rack.get(), 0);
+        assert_eq!(model.sample_browser().target.track.get(), 1);
+
+        // HOLD SCENE + Pad R4 (rack idx 3) -> updates SoundTarget.rack WITHOUT closing SampleBrowser.
+        let _ = update(
+            &mut model,
+            UiMsg::Surface(sp16_core::SurfaceAction::SetRack {
+                rack: RackId::from_const(3),
+            }),
+        );
+        assert_eq!(model.active_screen(), ScreenId::SampleBrowser);
+        assert_eq!(model.sample_browser().target.rack.get(), 3);
+        assert_eq!(model.sample_browser().target.track.get(), 1);
+
+        let browser_plan = view(&model.snapshot());
+        assert!(plan_contains_text(&browser_plan, "TARGET: R04 · T02"));
+
+        // Tap [PREVIEW] then [LOAD] -> loads sample into R04·T02 AND stays open!
+        let prev_pt =
+            require_target_center(&browser_plan, UiMsg::ToggleBrowserPreview, "PREVIEW button");
+        let _ = update(&mut model, UiMsg::TouchDown(prev_pt));
+        assert!(model.sample_browser().preview_active);
+
+        let load_pt =
+            require_target_center(&browser_plan, UiMsg::BrowserLoadSelected, "LOAD button");
+        let _ = update(&mut model, UiMsg::TouchDown(load_pt));
+        assert_eq!(model.active_screen(), ScreenId::SampleBrowser);
+        assert_eq!(
+            model
+                .track(RackId::from_const(3), sp16_core::TrackId::from_const(1))
+                .sample_id
+                .as_deref(),
+            Some("bd_909.wav")
+        );
+    }
+
+    #[test]
+    fn m1_mixer_two_levels_routes_and_arm_mute_latch_banner() {
+        use sp16_model::{MixerLevel, OutputRoute};
+
+        let mut model = AppModel::new();
+        let _ = update(&mut model, UiMsg::NavScreen(ScreenId::Mixer));
+
+        // Switch to [R01 TRACKS] and cycle T01 output route MAIN -> 1-2.
+        let r0 = RackId::from_const(0);
+        let t0 = sp16_core::TrackId::from_const(0);
+        let _ = update(&mut model, UiMsg::SetMixerLevel(MixerLevel::RackTracks(r0)));
+        let mix_plan = view(&model.snapshot());
+        assert!(plan_contains_text(&mix_plan, "MAIN"));
+
+        let route_pt =
+            require_target_center(&mix_plan, UiMsg::CycleTrackOutputRoute(t0), "route pill");
+        let _ = update(&mut model, UiMsg::TouchDown(route_pt));
+        assert_eq!(model.track(r0, t0).output_route, OutputRoute::Out12);
+        assert!(plan_contains_text(&view(&model.snapshot()), "1-2"));
+
+        // Enter ARM MUTE latch via SHIFT + MUTE -> stages T01 & R02 without muting yet -> COMMIT flips both atomically!
+        let _ = update(
+            &mut model,
+            UiMsg::Surface(sp16_core::SurfaceAction::ToggleArmMuteLatch),
+        );
+        assert!(model.arm_mute_latch().armed);
+        let armed_plan = view(&model.snapshot());
+        assert!(plan_contains_text(&armed_plan, "ARM MUTE"));
+
+        let mute_t0_pt =
+            require_target_center(&armed_plan, UiMsg::ToggleTrackMute(t0), "[M] button");
+        let _ = update(&mut model, UiMsg::TouchDown(mute_t0_pt));
+        assert!(!model.track(r0, t0).mute); // Staged only!
+        assert!(model.arm_mute_latch().is_track_staged(r0, t0));
+
+        let _ = update(&mut model, UiMsg::SetMixerLevel(MixerLevel::Racks1To16));
+        let r1 = RackId::from_const(1);
+        let _ = update(&mut model, UiMsg::ToggleRackMute(r1));
+        assert!(!model.rack(r1).mute); // Staged only!
+        assert!(model.arm_mute_latch().is_rack_staged(r1));
+
+        let commit_pt = require_target_center(
+            &view(&model.snapshot()),
+            UiMsg::ArmMuteCommit,
+            "COMMIT button",
+        );
+        let _ = update(&mut model, UiMsg::TouchDown(commit_pt));
+        assert!(!model.arm_mute_latch().armed);
+        assert!(model.track(r0, t0).mute);
+        assert!(model.rack(r1).mute);
+    }
+
+    #[test]
+    fn m1_sequencer_polymeter_and_pattern_scope_banners() {
+        use sp16_model::PatternLaunchScope;
+
+        let mut model = AppModel::new();
+        let _ = update(&mut model, UiMsg::NavScreen(ScreenId::Sequencer));
+
+        // SHIFT + PATTERN -> amber POLYMETER banner; tapping step 12 sets track length to 12.
+        let _ = update(
+            &mut model,
+            UiMsg::Surface(sp16_core::SurfaceAction::TogglePolymeterMode),
+        );
+        let poly_plan = view(&model.snapshot());
+        assert!(plan_contains_text(&poly_plan, "POLYMETER"));
+        let step12_pt =
+            require_target_center(&poly_plan, UiMsg::SetTrackPatternLength(12), "step 12 tile");
+        let _ = update(&mut model, UiMsg::TouchDown(step12_pt));
+        assert_eq!(
+            model
+                .track(RackId::from_const(0), sp16_core::TrackId::from_const(0))
+                .pattern_length,
+            12
+        );
+        let _ = update(&mut model, UiMsg::TogglePolymeterBanner);
+        assert!(plan_contains_text(&view(&model.snapshot()), "LEN: 12"));
+
+        // HOLD PATTERN -> PATTERN SCOPE banner; select RACK scope & queue P03.
+        let _ = update(&mut model, UiMsg::SetPatternHold(true));
+        let scope_plan = view(&model.snapshot());
+        assert!(plan_contains_text(&scope_plan, "PATTERN SCOPE:"));
+        let rack_scope_pt = require_target_center(
+            &scope_plan,
+            UiMsg::SetPatternLaunchScope(PatternLaunchScope::Rack),
+            "RACK scope button",
+        );
+        let _ = update(&mut model, UiMsg::TouchDown(rack_scope_pt));
+        assert_eq!(model.pattern_launch_scope(), PatternLaunchScope::Rack);
+
+        let pat3_pt =
+            require_target_center(&view(&model.snapshot()), UiMsg::QueuePattern(2), "P03 tile");
+        let _ = update(&mut model, UiMsg::TouchDown(pat3_pt));
+        assert_eq!(model.rack(RackId::from_const(0)).queued_pattern, Some(2));
+        assert_eq!(model.rack(RackId::from_const(1)).queued_pattern, None);
     }
 }

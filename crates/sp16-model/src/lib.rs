@@ -1,15 +1,26 @@
 #![forbid(unsafe_code)]
 
+pub mod bundle;
 pub mod cbor;
 pub mod config;
+pub mod hash;
+pub mod project;
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use sp16_core::{
     FocusContext, PadMode, RackId, RackLayer, RawTouchSample, ScreenId, TouchCalError,
-    TouchCalibration, TouchPoint, TrackId, RACK_COUNT, TRACK_COUNT,
+    TouchCalibration, TouchPoint, TrackId, RACK_COUNT,
 };
 
+pub use bundle::{
+    check_no_legacy_rack_files, check_not_readonly_mount, is_safe_rel_asset_path, scene_filename,
+    validate_bundle_path, AtomicFs, BundleError, BundleManifest, ChunkDigest, FaultHook,
+    FixedFreeSpaceChecker, FreeSpaceChecker, FreeSpaceGuard, LoadedBundle, RecoveryOutcome,
+    RecoveryReport, SystemFreeSpaceChecker, BUNDLE_FORMAT_VERSION, BUNDLE_MAGIC,
+    EMMC_MIN_FREE_BYTES, MAX_CHUNK_BYTES, MAX_COMMIT_MARKER_BYTES, MAX_MANIFEST_BYTES,
+};
 pub use cbor::{
     decode_cbor, decode_cbor_with_limits, encode_cbor, CborError, CborLimits, CborValue,
     DEFAULT_MAX_ARRAY_ENTRIES, DEFAULT_MAX_DEPTH, DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_MAP_ENTRIES,
@@ -20,6 +31,17 @@ pub use config::{
     UtilityTab, BACKLIGHT_PWM_STEPS, CONFIG_SCHEMA_VERSION, DEFAULT_BACKLIGHT_LEVEL,
     DEFAULT_LED_DIMMER, MAX_BACKLIGHT_LEVEL, MAX_CONFIG_FILE_BYTES, MAX_LED_DIMMER,
     MIN_BACKLIGHT_LEVEL, MIN_LED_DIMMER,
+};
+pub use hash::{crc32c, format_hex_32, sha256, sha256_hex};
+pub use project::{
+    filter_builtin_fx_catalog, finite_clamp, ArmMuteLatchState, BrowserEntry, FxCatalogEntry,
+    FxCategoryChip, FxDescriptorId, FxPickerSheetState, FxPickerTab, FxSlotState, FxSlotTarget,
+    FxSlotUndoBits, GlobalBusesModel, MixerLevel, OutputRoute, PatternLaunchScope, RackModel,
+    SampleBrowserState, SoundTarget, TrackModel, BUILTIN_FX_CATALOG, DEFAULT_FX_PARAM, DEFAULT_PAN,
+    DEFAULT_PATTERN_LENGTH, DEFAULT_PROJECT_NAME, DEFAULT_SEND, DEFAULT_VOLUME, FX_PARAM_COUNT,
+    MASTER_FX_SLOT_COUNT, MAX_CHOKE_GROUP, MAX_PAN, MAX_PATTERN_INDEX, MAX_PATTERN_LENGTH,
+    MAX_SEND, MAX_VOLUME, MIN_PAN, MIN_PATTERN_LENGTH, MIN_SEND, MIN_VOLUME, RACK_FX_SLOT_COUNT,
+    SEND_FX_SLOT_COUNT, TRACK_FX_SLOT_COUNT,
 };
 
 pub const MAX_UNDO_GROUPS: usize = 256;
@@ -32,6 +54,8 @@ pub const DEFAULT_SWING_PCT: u8 = 50;
 pub const MAX_SWING_PCT: u8 = 75;
 pub const KNOB_COUNT: usize = 6;
 pub const SWING_KNOB_COL: usize = 5;
+
+const TX_LABEL_ARM_MUTE_COMMIT: u16 = 11;
 
 /// Canonical 5-point `DSX1128` calibration crosshair targets on the native `800 x 480` LCD.
 pub const TOUCH_CAL_TARGETS: [(u16, u16); 5] =
@@ -235,12 +259,14 @@ impl Default for TouchCalState {
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub enum ModalSnapshot {
     PowerSheet,
+    FxPicker,
     ContextSheet,
     Toast(String),
 }
 
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum Command {
+    // --- M0 Core & Platform Commands ---
     SetFocus(FocusContext),
     SelectRack(RackId),
     SelectTrack(TrackId),
@@ -289,6 +315,146 @@ pub enum Command {
     SetShiftHeld(bool),
     ClearToast,
     NavigateBack,
+
+    // --- M1 Unified FxPickerSheet & 3-Slot FX Commands (INV-V3-08, INV-V3-09, WF-06/WF-07) ---
+    OpenFxPicker(FxSlotTarget),
+    CloseFxPicker,
+    SetFxPickerTab(FxPickerTab),
+    SetFxPickerCategory(FxCategoryChip),
+    SetFxPickerSelectedIndex(usize),
+    AssignFxFromPicker(FxDescriptorId),
+    AssignFxSlot {
+        target: FxSlotTarget,
+        descriptor: FxDescriptorId,
+    },
+    BypassFxSlot(FxSlotTarget),
+    SetFxSlotBypass {
+        target: FxSlotTarget,
+        bypassed: bool,
+    },
+    SetFxSlotParam {
+        target: FxSlotTarget,
+        param_idx: u8,
+        value: f32,
+    },
+    RemoveFxSlot(FxSlotTarget),
+    SwapTrackFxSlots {
+        rack: RackId,
+        track: TrackId,
+        slot_a: u8,
+        slot_b: u8,
+    },
+    SelectTrackFxSlot {
+        rack: RackId,
+        track: TrackId,
+        slot: u8,
+    },
+
+    // --- M1 Live Kit-Build SampleBrowser Commands (INV-V3-10, WF-04/WF-06) ---
+    OpenSampleBrowser {
+        rack: RackId,
+        track: TrackId,
+    },
+    SelectBrowserSoundTarget {
+        rack: RackId,
+        track: TrackId,
+    },
+    SetBrowserEntries(Vec<BrowserEntry>),
+    SetBrowserCursor(usize),
+    SetBrowserPreviewActive(bool),
+    BrowserLoadSelected,
+    SetTrackSample {
+        rack: RackId,
+        track: TrackId,
+        sample_id: Option<String>,
+    },
+
+    // --- M1 2-Level Mixer & 16x16 Rack/Track Edits (WF-05/WF-12) ---
+    SetMixerLevel(MixerLevel),
+    RackMute {
+        rack: RackId,
+        muted: bool,
+    },
+    RackSolo {
+        rack: RackId,
+        solo: bool,
+    },
+    RackVolume {
+        rack: RackId,
+        volume: f32,
+    },
+    TrackMute {
+        rack: RackId,
+        track: TrackId,
+        muted: bool,
+    },
+    TrackSolo {
+        rack: RackId,
+        track: TrackId,
+        solo: bool,
+    },
+    TrackVolume {
+        rack: RackId,
+        track: TrackId,
+        volume: f32,
+    },
+    TrackPan {
+        rack: RackId,
+        track: TrackId,
+        pan: f32,
+    },
+    TrackSendA {
+        rack: RackId,
+        track: TrackId,
+        send_a: f32,
+    },
+    TrackSendB {
+        rack: RackId,
+        track: TrackId,
+        send_b: f32,
+    },
+    TrackOutputRoute {
+        rack: RackId,
+        track: TrackId,
+        route: OutputRoute,
+    },
+    SetTrackChokeGroup {
+        rack: RackId,
+        track: TrackId,
+        choke_group: u8,
+    },
+    SetTrackName {
+        rack: RackId,
+        track: TrackId,
+        name: String,
+    },
+    SetRackName {
+        rack: RackId,
+        name: String,
+    },
+    SetProjectName(String),
+
+    // --- M1 Polymeter, Pattern Launch Scope & Arm Mute Latch (WF-08/WF-10/WF-11, INV-V3-14) ---
+    SetPatternLaunchScope(PatternLaunchScope),
+    QueuePattern {
+        rack: RackId,
+        pattern: u8,
+    },
+    SetRackActivePattern {
+        rack: RackId,
+        pattern: u8,
+    },
+    CommitQueuedPatterns,
+    SetTrackPatternLength {
+        rack: RackId,
+        track: TrackId,
+        len: u8,
+    },
+    ArmMuteEnter,
+    ArmMuteToggleRack(RackId),
+    ArmMuteToggleTrack(RackId, TrackId),
+    ArmMuteCommit,
+    ArmMuteCancel,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -312,6 +478,106 @@ pub enum ReversibleOp {
         track: TrackId,
         before: bool,
         after: bool,
+    },
+    TrackSolo {
+        rack: RackId,
+        track: TrackId,
+        before: bool,
+        after: bool,
+    },
+    TrackVolumeBits {
+        rack: RackId,
+        track: TrackId,
+        before: u32,
+        after: u32,
+    },
+    TrackPanBits {
+        rack: RackId,
+        track: TrackId,
+        before: u32,
+        after: u32,
+    },
+    TrackSendABits {
+        rack: RackId,
+        track: TrackId,
+        before: u32,
+        after: u32,
+    },
+    TrackSendBBits {
+        rack: RackId,
+        track: TrackId,
+        before: u32,
+        after: u32,
+    },
+    TrackOutputRoute {
+        rack: RackId,
+        track: TrackId,
+        before: OutputRoute,
+        after: OutputRoute,
+    },
+    TrackChokeGroup {
+        rack: RackId,
+        track: TrackId,
+        before: u8,
+        after: u8,
+    },
+    TrackPatternLength {
+        rack: RackId,
+        track: TrackId,
+        before: u8,
+        after: u8,
+    },
+    TrackSample {
+        rack: RackId,
+        track: TrackId,
+        before_intern_id: Option<u32>,
+        after_intern_id: Option<u32>,
+    },
+    TrackName {
+        rack: RackId,
+        track: TrackId,
+        before_intern_id: u32,
+        after_intern_id: u32,
+    },
+    RackMute {
+        rack: RackId,
+        before: bool,
+        after: bool,
+    },
+    RackSolo {
+        rack: RackId,
+        before: bool,
+        after: bool,
+    },
+    RackVolumeBits {
+        rack: RackId,
+        before: u32,
+        after: u32,
+    },
+    RackActivePattern {
+        rack: RackId,
+        before: u8,
+        after: u8,
+    },
+    RackName {
+        rack: RackId,
+        before_intern_id: u32,
+        after_intern_id: u32,
+    },
+    ProjectName {
+        before_intern_id: u32,
+        after_intern_id: u32,
+    },
+    FxSlot {
+        target: FxSlotTarget,
+        before: FxSlotUndoBits,
+        after: FxSlotUndoBits,
+    },
+    SwapTrackFxSlots {
+        rack: RackId,
+        track: TrackId,
+        slot_a: u8,
+        slot_b: u8,
     },
     BpmX100 {
         before: u16,
@@ -459,6 +725,7 @@ impl Default for UndoLog {
 #[derive(Clone, PartialEq, Debug)]
 pub struct AppSnapshot {
     pub revision: u64,
+    pub project_name: String,
     pub focus: FocusContext,
     pub active_screen: ScreenId,
     pub previous_screen: ScreenId,
@@ -478,6 +745,13 @@ pub struct AppSnapshot {
     pub toast: Option<String>,
     pub undo_depth: usize,
     pub redo_depth: usize,
+    pub racks: Arc<[RackModel; RACK_COUNT]>,
+    pub global_buses: GlobalBusesModel,
+    pub fx_picker: FxPickerSheetState,
+    pub sample_browser: SampleBrowserState,
+    pub mixer_level: MixerLevel,
+    pub pattern_launch_scope: PatternLaunchScope,
+    pub arm_mute_latch: ArmMuteLatchState,
 }
 
 impl AppSnapshot {
@@ -485,6 +759,8 @@ impl AppSnapshot {
     pub fn active_modal(&self) -> Option<ModalSnapshot> {
         if self.power_sheet_open {
             Some(ModalSnapshot::PowerSheet)
+        } else if self.fx_picker.open {
+            Some(ModalSnapshot::FxPicker)
         } else {
             self.toast
                 .as_ref()
@@ -493,8 +769,20 @@ impl AppSnapshot {
     }
 }
 
+fn default_racks_arc() -> Arc<[RackModel; RACK_COUNT]> {
+    let vec: Vec<RackModel> = (0..RACK_COUNT).map(RackModel::new).collect();
+    let boxed: Result<Box<[RackModel; RACK_COUNT]>, _> = vec.into_boxed_slice().try_into();
+    match boxed {
+        Ok(b) => Arc::from(b),
+        Err(_) => Arc::new(core::array::from_fn(RackModel::new)),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AppModel {
+    project_name: String,
+    created_unix_ms: u64,
+    saved_unix_ms: u64,
     focus: FocusContext,
     active_screen: ScreenId,
     previous_screen: ScreenId,
@@ -502,8 +790,13 @@ pub struct AppModel {
     playing: bool,
     bpm_x100: u16,
     swing_pct: u8,
-    track_gain_milli: [[u16; TRACK_COUNT]; RACK_COUNT],
-    track_muted: [[bool; TRACK_COUNT]; RACK_COUNT],
+    racks: Arc<[RackModel; RACK_COUNT]>,
+    global_buses: GlobalBusesModel,
+    fx_picker: FxPickerSheetState,
+    sample_browser: SampleBrowserState,
+    mixer_level: MixerLevel,
+    pattern_launch_scope: PatternLaunchScope,
+    arm_mute_latch: ArmMuteLatchState,
     rack_layer_view: bool,
     shift_held: bool,
     knobs: [KnobParam; KNOB_COUNT],
@@ -513,6 +806,7 @@ pub struct AppModel {
     toast: Option<String>,
     revision: u64,
     undo_log: UndoLog,
+    string_pool: Vec<String>,
 }
 
 impl AppModel {
@@ -526,6 +820,9 @@ impl AppModel {
             .clamp(MIN_BACKLIGHT_LEVEL, MAX_BACKLIGHT_LEVEL);
         config.led_dimmer = config.led_dimmer.clamp(MIN_LED_DIMMER, MAX_LED_DIMMER);
         Self {
+            project_name: DEFAULT_PROJECT_NAME.to_owned(),
+            created_unix_ms: 0,
+            saved_unix_ms: 0,
             focus: FocusContext::default(),
             active_screen: ScreenId::Home,
             previous_screen: ScreenId::Home,
@@ -533,8 +830,13 @@ impl AppModel {
             playing: false,
             bpm_x100: DEFAULT_BPM_X100,
             swing_pct: DEFAULT_SWING_PCT,
-            track_gain_milli: [[DEFAULT_TRACK_GAIN_MILLI; TRACK_COUNT]; RACK_COUNT],
-            track_muted: [[false; TRACK_COUNT]; RACK_COUNT],
+            racks: default_racks_arc(),
+            global_buses: GlobalBusesModel::new(),
+            fx_picker: FxPickerSheetState::default(),
+            sample_browser: SampleBrowserState::default(),
+            mixer_level: MixerLevel::Racks1To16,
+            pattern_launch_scope: PatternLaunchScope::All,
+            arm_mute_latch: ArmMuteLatchState::default(),
             rack_layer_view: false,
             shift_held: false,
             knobs: DEFAULT_HOME_KNOBS,
@@ -544,7 +846,54 @@ impl AppModel {
             toast: None,
             revision: 0,
             undo_log: UndoLog::new(),
+            string_pool: Vec::new(),
         }
+    }
+
+    pub(crate) fn from_loaded_bundle(
+        project_name: String,
+        created_unix_ms: u64,
+        saved_unix_ms: u64,
+        project: bundle::DecodedProjectData,
+        racks_vec: Vec<RackModel>,
+    ) -> Self {
+        let boxed: Result<Box<[RackModel; RACK_COUNT]>, _> =
+            racks_vec.into_boxed_slice().try_into();
+        let racks_arc = match boxed {
+            Ok(b) => Arc::from(b),
+            Err(_) => default_racks_arc(),
+        };
+        let mut model = Self::new();
+        model.project_name = project_name;
+        model.created_unix_ms = created_unix_ms;
+        model.saved_unix_ms = saved_unix_ms;
+        model.bpm_x100 = project.bpm_x100.clamp(MIN_BPM_X100, MAX_BPM_X100);
+        model.swing_pct = project.swing_pct.min(MAX_SWING_PCT);
+        model.knobs[SWING_KNOB_COL].value = model.swing_pct as i32;
+        model.focus.focused_rack = project.focused_rack;
+        model.focus.selected_track = project.selected_track;
+        model.sample_browser.target =
+            SoundTarget::new(project.focused_rack, project.selected_track);
+        model.pattern_launch_scope = project.pattern_launch_scope;
+        model.mixer_level = project.mixer_level;
+        model.global_buses = project.global_buses;
+        model.racks = racks_arc;
+        model
+    }
+
+    #[inline]
+    pub fn project_name(&self) -> &str {
+        &self.project_name
+    }
+
+    #[inline]
+    pub fn created_unix_ms(&self) -> u64 {
+        self.created_unix_ms
+    }
+
+    #[inline]
+    pub fn saved_unix_ms(&self) -> u64 {
+        self.saved_unix_ms
     }
 
     #[inline]
@@ -583,13 +932,73 @@ impl AppModel {
     }
 
     #[inline]
+    pub fn racks(&self) -> &[RackModel; RACK_COUNT] {
+        &self.racks
+    }
+
+    #[inline]
+    pub fn rack(&self, rack: RackId) -> &RackModel {
+        &self.racks[rack.index()]
+    }
+
+    #[inline]
+    pub fn track(&self, rack: RackId, track: TrackId) -> &TrackModel {
+        &self.racks[rack.index()].tracks[track.index()]
+    }
+
+    #[inline]
+    pub fn global_buses(&self) -> &GlobalBusesModel {
+        &self.global_buses
+    }
+
+    pub fn fx_slot(&self, target: FxSlotTarget) -> Option<&FxSlotState> {
+        match target {
+            FxSlotTarget::Track { rack, track, slot } => self.racks[rack.index()].tracks
+                [track.index()]
+            .fx_slots
+            .get(slot as usize),
+            FxSlotTarget::Rack { rack, slot } => {
+                self.racks[rack.index()].fx_slots.get(slot as usize)
+            }
+            FxSlotTarget::SendA { slot } => self.global_buses.send_a_fx.get(slot as usize),
+            FxSlotTarget::SendB { slot } => self.global_buses.send_b_fx.get(slot as usize),
+            FxSlotTarget::Master { slot } => self.global_buses.master_fx.get(slot as usize),
+        }
+    }
+
+    #[inline]
+    pub fn fx_picker(&self) -> &FxPickerSheetState {
+        &self.fx_picker
+    }
+
+    #[inline]
+    pub fn sample_browser(&self) -> &SampleBrowserState {
+        &self.sample_browser
+    }
+
+    #[inline]
+    pub fn mixer_level(&self) -> MixerLevel {
+        self.mixer_level
+    }
+
+    #[inline]
+    pub fn pattern_launch_scope(&self) -> PatternLaunchScope {
+        self.pattern_launch_scope
+    }
+
+    #[inline]
+    pub fn arm_mute_latch(&self) -> &ArmMuteLatchState {
+        &self.arm_mute_latch
+    }
+
+    #[inline]
     pub fn track_gain_milli(&self, rack: RackId, track: TrackId) -> u16 {
-        self.track_gain_milli[rack.index()][track.index()]
+        self.racks[rack.index()].tracks[track.index()].gain_milli()
     }
 
     #[inline]
     pub fn track_muted(&self, rack: RackId, track: TrackId) -> bool {
-        self.track_muted[rack.index()][track.index()]
+        self.racks[rack.index()].tracks[track.index()].mute
     }
 
     #[inline]
@@ -808,6 +1217,239 @@ impl AppModel {
             Command::NavigateBack => {
                 self.navigate_back();
             }
+
+            // --- M1 Unified FxPickerSheet ---
+            Command::OpenFxPicker(target) => {
+                if !target.is_valid_slot() {
+                    return;
+                }
+                self.fx_picker.open = true;
+                self.fx_picker.target = target;
+                self.fx_picker.selected_index = 0;
+                if let FxSlotTarget::Track { rack, track, slot } = target {
+                    let racks = Arc::make_mut(&mut self.racks);
+                    racks[rack.index()].tracks[track.index()].selected_fx_slot = slot;
+                }
+                self.revision = self.revision.wrapping_add(1);
+            }
+            Command::CloseFxPicker => {
+                if self.fx_picker.open {
+                    self.fx_picker.open = false;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::SetFxPickerTab(tab) => {
+                if self.fx_picker.tab != tab || self.fx_picker.selected_index != 0 {
+                    self.fx_picker.tab = tab;
+                    self.fx_picker.selected_index = 0;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::SetFxPickerCategory(category) => {
+                if self.fx_picker.category != category || self.fx_picker.selected_index != 0 {
+                    self.fx_picker.category = category;
+                    self.fx_picker.selected_index = 0;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::SetFxPickerSelectedIndex(idx) => {
+                if self.fx_picker.selected_index != idx {
+                    self.fx_picker.selected_index = idx;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::AssignFxFromPicker(descriptor) => {
+                if !self.fx_picker.open {
+                    return;
+                }
+                let target = self.fx_picker.target;
+                if !target.is_valid_slot() {
+                    return;
+                }
+                if let Some(op) = self.build_fx_assign_op(target, descriptor) {
+                    self.apply_op_after(op);
+                    self.record_op(op);
+                }
+                self.fx_picker.open = false;
+                self.revision = self.revision.wrapping_add(1);
+            }
+            Command::RemoveFxSlot(target) => {
+                let mut changed = false;
+                if let Some(op) = self.build_fx_remove_op(target) {
+                    self.apply_op_after(op);
+                    self.record_op(op);
+                    changed = true;
+                }
+                if self.fx_picker.open && self.fx_picker.target == target {
+                    self.fx_picker.open = false;
+                    changed = true;
+                }
+                if changed {
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::SelectTrackFxSlot { rack, track, slot } => {
+                let clamped = (slot as usize).min(TRACK_FX_SLOT_COUNT - 1) as u8;
+                let current = self.racks[rack.index()].tracks[track.index()].selected_fx_slot;
+                if current != clamped {
+                    let racks = Arc::make_mut(&mut self.racks);
+                    racks[rack.index()].tracks[track.index()].selected_fx_slot = clamped;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+
+            // --- M1 Live Kit-Build SampleBrowser ---
+            Command::OpenSampleBrowser { rack, track } => {
+                self.sample_browser.target = SoundTarget::new(rack, track);
+                self.focus.focused_rack = rack;
+                self.focus.selected_track = track;
+                self.focus.epoch = self.focus.epoch.wrapping_add(1);
+                if self.active_screen != ScreenId::SampleBrowser {
+                    if self.active_screen != ScreenId::TouchCal {
+                        self.previous_screen = self.active_screen;
+                    }
+                    self.active_screen = ScreenId::SampleBrowser;
+                }
+                self.revision = self.revision.wrapping_add(1);
+            }
+            Command::SelectBrowserSoundTarget { rack, track } => {
+                // INV-V3-10: Update SoundTarget live WITHOUT closing ScreenId::SampleBrowser.
+                let new_target = SoundTarget::new(rack, track);
+                let mut changed = false;
+                if self.sample_browser.target != new_target {
+                    self.sample_browser.target = new_target;
+                    changed = true;
+                }
+                if self.focus.focused_rack != rack || self.focus.selected_track != track {
+                    self.focus.focused_rack = rack;
+                    self.focus.selected_track = track;
+                    self.focus.epoch = self.focus.epoch.wrapping_add(1);
+                    changed = true;
+                }
+                if changed {
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::SetBrowserEntries(entries) => {
+                self.sample_browser.entries = entries;
+                if self.sample_browser.entries.is_empty() {
+                    self.sample_browser.cursor = 0;
+                } else if self.sample_browser.cursor >= self.sample_browser.entries.len() {
+                    self.sample_browser.cursor = self.sample_browser.entries.len() - 1;
+                }
+                self.revision = self.revision.wrapping_add(1);
+            }
+            Command::SetBrowserCursor(cursor) => {
+                let clamped = if self.sample_browser.entries.is_empty() {
+                    0
+                } else {
+                    cursor.min(self.sample_browser.entries.len() - 1)
+                };
+                if self.sample_browser.cursor != clamped {
+                    self.sample_browser.cursor = clamped;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::SetBrowserPreviewActive(active) => {
+                if self.sample_browser.preview_active != active {
+                    self.sample_browser.preview_active = active;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::BrowserLoadSelected => {
+                // INV-V3-10 / WF-04: Assign selected sample to `sample_browser.target` AND keep
+                // `ScreenId::SampleBrowser` open for uninterrupted 16-pad kit building.
+                let selected_id = self
+                    .sample_browser
+                    .selected_entry()
+                    .filter(|e| !e.is_dir)
+                    .map(|e| e.id.clone());
+                if let Some(sample_id) = selected_id {
+                    let target = self.sample_browser.target;
+                    if let Some(op) =
+                        self.build_track_sample_op(target.rack, target.track, Some(sample_id))
+                    {
+                        self.apply_op_after(op);
+                        self.record_op(op);
+                        self.revision = self.revision.wrapping_add(1);
+                    }
+                }
+            }
+
+            // --- M1 2-Level Mixer & Pattern Launch Scope ---
+            Command::SetMixerLevel(level) => {
+                if self.mixer_level != level {
+                    self.mixer_level = level;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::SetPatternLaunchScope(scope) => {
+                if self.pattern_launch_scope != scope {
+                    self.pattern_launch_scope = scope;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::QueuePattern { rack, pattern } => {
+                let pat = pattern.min(MAX_PATTERN_INDEX);
+                let racks = Arc::make_mut(&mut self.racks);
+                match self.pattern_launch_scope {
+                    PatternLaunchScope::All => {
+                        for r in racks.iter_mut() {
+                            r.queued_pattern = Some(pat);
+                        }
+                    }
+                    PatternLaunchScope::Rack | PatternLaunchScope::Track => {
+                        racks[rack.index()].queued_pattern = Some(pat);
+                    }
+                }
+                self.revision = self.revision.wrapping_add(1);
+            }
+            Command::CommitQueuedPatterns => {
+                let mut any_changed = false;
+                let racks = Arc::make_mut(&mut self.racks);
+                for r in racks.iter_mut() {
+                    if let Some(queued) = r.queued_pattern.take() {
+                        r.active_pattern = queued.min(MAX_PATTERN_INDEX);
+                        any_changed = true;
+                    }
+                }
+                if any_changed {
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+
+            // --- M1 Arm Mute Latch (WF-11, INV-V3-14) ---
+            Command::ArmMuteEnter => {
+                if !self.arm_mute_latch.armed {
+                    self.arm_mute_latch.armed = true;
+                    self.arm_mute_latch.staged_rack_toggle_mask = 0;
+                    self.arm_mute_latch.staged_track_toggle_masks = [0; RACK_COUNT];
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::ArmMuteToggleRack(rack) => {
+                if self.arm_mute_latch.armed {
+                    self.arm_mute_latch.staged_rack_toggle_mask ^= 1u16 << rack.index();
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::ArmMuteToggleTrack(rack, track) => {
+                if self.arm_mute_latch.armed {
+                    self.arm_mute_latch.staged_track_toggle_masks[rack.index()] ^=
+                        1u16 << track.index();
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::ArmMuteCommit => {
+                self.commit_arm_mute_latch();
+            }
+            Command::ArmMuteCancel => {
+                if self.arm_mute_latch.armed || self.arm_mute_latch.has_staged() {
+                    self.arm_mute_latch.clear();
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+
             reversible => {
                 if let Some(op) = self.build_reversible_op(reversible) {
                     self.apply_op_after(op);
@@ -821,8 +1463,10 @@ impl AppModel {
     pub fn snapshot(&self) -> AppSnapshot {
         let r = self.focus.focused_rack.index();
         let t = self.focus.selected_track.index();
+        let selected_track = &self.racks[r].tracks[t];
         AppSnapshot {
             revision: self.revision,
+            project_name: self.project_name.clone(),
             focus: self.focus,
             active_screen: self.active_screen,
             previous_screen: self.previous_screen,
@@ -830,8 +1474,8 @@ impl AppModel {
             playing: self.playing,
             bpm_x100: self.bpm_x100,
             swing_pct: self.swing_pct,
-            selected_track_gain_milli: self.track_gain_milli[r][t],
-            selected_track_muted: self.track_muted[r][t],
+            selected_track_gain_milli: selected_track.gain_milli(),
+            selected_track_muted: selected_track.mute,
             rack_layer_view: self.rack_layer_view,
             shift_held: self.shift_held,
             knobs: self.knobs,
@@ -842,7 +1486,88 @@ impl AppModel {
             toast: self.toast.clone(),
             undo_depth: self.undo_log.undo_len(),
             redo_depth: self.undo_log.redo_len(),
+            racks: Arc::clone(&self.racks),
+            global_buses: self.global_buses.clone(),
+            fx_picker: self.fx_picker,
+            sample_browser: self.sample_browser.clone(),
+            mixer_level: self.mixer_level,
+            pattern_launch_scope: self.pattern_launch_scope,
+            arm_mute_latch: self.arm_mute_latch,
         }
+    }
+
+    fn intern_string(&mut self, value: &str) -> u32 {
+        if let Some(pos) = self.string_pool.iter().position(|s| s == value) {
+            return pos as u32;
+        }
+        let id = self.string_pool.len() as u32;
+        self.string_pool.push(value.to_owned());
+        id
+    }
+
+    fn resolve_interned(&self, id: u32) -> String {
+        self.string_pool
+            .get(id as usize)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn commit_arm_mute_latch(&mut self) {
+        if !self.arm_mute_latch.armed {
+            return;
+        }
+        let staged_racks = self.arm_mute_latch.staged_rack_toggle_mask;
+        let staged_tracks = self.arm_mute_latch.staged_track_toggle_masks;
+        self.arm_mute_latch.clear();
+
+        let mut ops: Vec<ReversibleOp> = Vec::new();
+        for r_idx in 0..RACK_COUNT {
+            if (staged_racks & (1u16 << r_idx)) != 0 {
+                if let Some(rack) = RackId::new(r_idx as u8) {
+                    let before = self.racks[r_idx].mute;
+                    ops.push(ReversibleOp::RackMute {
+                        rack,
+                        before,
+                        after: !before,
+                    });
+                }
+            }
+            let t_mask = staged_tracks[r_idx];
+            if t_mask != 0 {
+                if let Some(rack) = RackId::new(r_idx as u8) {
+                    for (t_idx, trk) in self.racks[r_idx].tracks.iter().enumerate() {
+                        if (t_mask & (1u16 << t_idx)) != 0 {
+                            if let Some(track) = TrackId::new(t_idx as u8) {
+                                let before = trk.mute;
+                                ops.push(ReversibleOp::TrackMute {
+                                    rack,
+                                    track,
+                                    before,
+                                    after: !before,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !ops.is_empty() {
+            let opened_local_tx = if self.undo_log.has_active_tx() {
+                false
+            } else {
+                self.undo_log.begin_tx(TX_LABEL_ARM_MUTE_COMMIT).is_ok()
+            };
+            for op in ops {
+                self.apply_op_after(op);
+                let _ = self.undo_log.record(op);
+            }
+            if opened_local_tx {
+                let _ = self.undo_log.commit_tx();
+            }
+        }
+
+        self.revision = self.revision.wrapping_add(1);
     }
 
     fn abort_touch_cal(&mut self) {
@@ -857,6 +1582,11 @@ impl AppModel {
     fn navigate_back(&mut self) {
         if self.power_sheet.visible {
             self.power_sheet.visible = false;
+            self.revision = self.revision.wrapping_add(1);
+            return;
+        }
+        if self.fx_picker.open {
+            self.fx_picker.open = false;
             self.revision = self.revision.wrapping_add(1);
             return;
         }
@@ -883,7 +1613,63 @@ impl AppModel {
         }
     }
 
-    fn build_reversible_op(&self, cmd: Command) -> Option<ReversibleOp> {
+    fn build_fx_assign_op(
+        &self,
+        target: FxSlotTarget,
+        descriptor: FxDescriptorId,
+    ) -> Option<ReversibleOp> {
+        let current = *self.fx_slot(target)?;
+        let before = current.to_undo_bits();
+        let after = FxSlotState::with_descriptor(descriptor).to_undo_bits();
+        if before == after {
+            None
+        } else {
+            Some(ReversibleOp::FxSlot {
+                target,
+                before,
+                after,
+            })
+        }
+    }
+
+    fn build_fx_remove_op(&self, target: FxSlotTarget) -> Option<ReversibleOp> {
+        let current = *self.fx_slot(target)?;
+        let before = current.to_undo_bits();
+        let after = FxSlotState::empty().to_undo_bits();
+        if before == after {
+            None
+        } else {
+            Some(ReversibleOp::FxSlot {
+                target,
+                before,
+                after,
+            })
+        }
+    }
+
+    fn build_track_sample_op(
+        &mut self,
+        rack: RackId,
+        track: TrackId,
+        sample_id: Option<String>,
+    ) -> Option<ReversibleOp> {
+        let before_str = self.racks[rack.index()].tracks[track.index()]
+            .sample_id
+            .clone();
+        if before_str == sample_id {
+            return None;
+        }
+        let before_intern_id = before_str.as_deref().map(|s| self.intern_string(s));
+        let after_intern_id = sample_id.as_deref().map(|s| self.intern_string(s));
+        Some(ReversibleOp::TrackSample {
+            rack,
+            track,
+            before_intern_id,
+            after_intern_id,
+        })
+    }
+
+    fn build_reversible_op(&mut self, cmd: Command) -> Option<ReversibleOp> {
         match cmd {
             Command::SetFocus(after) => {
                 if after == self.focus {
@@ -963,7 +1749,7 @@ impl AppModel {
                 gain_milli,
             } => {
                 let after = gain_milli.min(MAX_TRACK_GAIN_MILLI);
-                let before = self.track_gain_milli[rack.index()][track.index()];
+                let before = self.racks[rack.index()].tracks[track.index()].gain_milli();
                 if after == before {
                     None
                 } else {
@@ -975,8 +1761,9 @@ impl AppModel {
                     })
                 }
             }
-            Command::SetTrackMute { rack, track, muted } => {
-                let before = self.track_muted[rack.index()][track.index()];
+            Command::SetTrackMute { rack, track, muted }
+            | Command::TrackMute { rack, track, muted } => {
+                let before = self.racks[rack.index()].tracks[track.index()].mute;
                 if muted == before {
                     None
                 } else {
@@ -987,6 +1774,314 @@ impl AppModel {
                         after: muted,
                     })
                 }
+            }
+            Command::TrackSolo { rack, track, solo } => {
+                let before = self.racks[rack.index()].tracks[track.index()].solo;
+                if solo == before {
+                    None
+                } else {
+                    Some(ReversibleOp::TrackSolo {
+                        rack,
+                        track,
+                        before,
+                        after: solo,
+                    })
+                }
+            }
+            Command::TrackVolume {
+                rack,
+                track,
+                volume,
+            } => {
+                let clamped = finite_clamp(volume, MIN_VOLUME, MAX_VOLUME, DEFAULT_VOLUME);
+                let before = self.racks[rack.index()].tracks[track.index()]
+                    .volume
+                    .to_bits();
+                let after = clamped.to_bits();
+                if before == after {
+                    None
+                } else {
+                    Some(ReversibleOp::TrackVolumeBits {
+                        rack,
+                        track,
+                        before,
+                        after,
+                    })
+                }
+            }
+            Command::TrackPan { rack, track, pan } => {
+                let clamped = finite_clamp(pan, MIN_PAN, MAX_PAN, DEFAULT_PAN);
+                let before = self.racks[rack.index()].tracks[track.index()].pan.to_bits();
+                let after = clamped.to_bits();
+                if before == after {
+                    None
+                } else {
+                    Some(ReversibleOp::TrackPanBits {
+                        rack,
+                        track,
+                        before,
+                        after,
+                    })
+                }
+            }
+            Command::TrackSendA {
+                rack,
+                track,
+                send_a,
+            } => {
+                let clamped = finite_clamp(send_a, MIN_SEND, MAX_SEND, DEFAULT_SEND);
+                let before = self.racks[rack.index()].tracks[track.index()]
+                    .send_a
+                    .to_bits();
+                let after = clamped.to_bits();
+                if before == after {
+                    None
+                } else {
+                    Some(ReversibleOp::TrackSendABits {
+                        rack,
+                        track,
+                        before,
+                        after,
+                    })
+                }
+            }
+            Command::TrackSendB {
+                rack,
+                track,
+                send_b,
+            } => {
+                let clamped = finite_clamp(send_b, MIN_SEND, MAX_SEND, DEFAULT_SEND);
+                let before = self.racks[rack.index()].tracks[track.index()]
+                    .send_b
+                    .to_bits();
+                let after = clamped.to_bits();
+                if before == after {
+                    None
+                } else {
+                    Some(ReversibleOp::TrackSendBBits {
+                        rack,
+                        track,
+                        before,
+                        after,
+                    })
+                }
+            }
+            Command::TrackOutputRoute { rack, track, route } => {
+                let before = self.racks[rack.index()].tracks[track.index()].output_route;
+                if before == route {
+                    None
+                } else {
+                    Some(ReversibleOp::TrackOutputRoute {
+                        rack,
+                        track,
+                        before,
+                        after: route,
+                    })
+                }
+            }
+            Command::SetTrackChokeGroup {
+                rack,
+                track,
+                choke_group,
+            } => {
+                let after = choke_group.min(MAX_CHOKE_GROUP);
+                let before = self.racks[rack.index()].tracks[track.index()].choke_group;
+                if before == after {
+                    None
+                } else {
+                    Some(ReversibleOp::TrackChokeGroup {
+                        rack,
+                        track,
+                        before,
+                        after,
+                    })
+                }
+            }
+            Command::SetTrackPatternLength { rack, track, len } => {
+                let after = len.clamp(MIN_PATTERN_LENGTH, MAX_PATTERN_LENGTH);
+                let before = self.racks[rack.index()].tracks[track.index()].pattern_length;
+                if before == after {
+                    None
+                } else {
+                    Some(ReversibleOp::TrackPatternLength {
+                        rack,
+                        track,
+                        before,
+                        after,
+                    })
+                }
+            }
+            Command::SetTrackSample {
+                rack,
+                track,
+                sample_id,
+            } => self.build_track_sample_op(rack, track, sample_id),
+            Command::SetTrackName { rack, track, name } => {
+                let before_str = self.racks[rack.index()].tracks[track.index()].name.clone();
+                if before_str == name || name.is_empty() || name.len() > 64 || name.contains('\0') {
+                    return None;
+                }
+                let before_intern_id = self.intern_string(&before_str);
+                let after_intern_id = self.intern_string(&name);
+                Some(ReversibleOp::TrackName {
+                    rack,
+                    track,
+                    before_intern_id,
+                    after_intern_id,
+                })
+            }
+            Command::RackMute { rack, muted } => {
+                let before = self.racks[rack.index()].mute;
+                if before == muted {
+                    None
+                } else {
+                    Some(ReversibleOp::RackMute {
+                        rack,
+                        before,
+                        after: muted,
+                    })
+                }
+            }
+            Command::RackSolo { rack, solo } => {
+                let before = self.racks[rack.index()].solo;
+                if before == solo {
+                    None
+                } else {
+                    Some(ReversibleOp::RackSolo {
+                        rack,
+                        before,
+                        after: solo,
+                    })
+                }
+            }
+            Command::RackVolume { rack, volume } => {
+                let clamped = finite_clamp(volume, MIN_VOLUME, MAX_VOLUME, DEFAULT_VOLUME);
+                let before = self.racks[rack.index()].volume.to_bits();
+                let after = clamped.to_bits();
+                if before == after {
+                    None
+                } else {
+                    Some(ReversibleOp::RackVolumeBits {
+                        rack,
+                        before,
+                        after,
+                    })
+                }
+            }
+            Command::SetRackActivePattern { rack, pattern } => {
+                let after = pattern.min(MAX_PATTERN_INDEX);
+                let before = self.racks[rack.index()].active_pattern;
+                if before == after {
+                    None
+                } else {
+                    Some(ReversibleOp::RackActivePattern {
+                        rack,
+                        before,
+                        after,
+                    })
+                }
+            }
+            Command::SetRackName { rack, name } => {
+                let before_str = self.racks[rack.index()].name.clone();
+                if before_str == name || name.is_empty() || name.len() > 64 || name.contains('\0') {
+                    return None;
+                }
+                let before_intern_id = self.intern_string(&before_str);
+                let after_intern_id = self.intern_string(&name);
+                Some(ReversibleOp::RackName {
+                    rack,
+                    before_intern_id,
+                    after_intern_id,
+                })
+            }
+            Command::SetProjectName(name) => {
+                if self.project_name == name
+                    || name.is_empty()
+                    || name.len() > 128
+                    || name.contains('\0')
+                {
+                    return None;
+                }
+                let before_str = self.project_name.clone();
+                let before_intern_id = self.intern_string(&before_str);
+                let after_intern_id = self.intern_string(&name);
+                Some(ReversibleOp::ProjectName {
+                    before_intern_id,
+                    after_intern_id,
+                })
+            }
+            Command::AssignFxSlot { target, descriptor } => {
+                self.build_fx_assign_op(target, descriptor)
+            }
+            Command::BypassFxSlot(target) => {
+                let current = *self.fx_slot(target)?;
+                let before = current.to_undo_bits();
+                let mut next = current;
+                next.bypassed = !next.bypassed;
+                let after = next.to_undo_bits();
+                Some(ReversibleOp::FxSlot {
+                    target,
+                    before,
+                    after,
+                })
+            }
+            Command::SetFxSlotBypass { target, bypassed } => {
+                let current = *self.fx_slot(target)?;
+                if current.bypassed == bypassed {
+                    return None;
+                }
+                let before = current.to_undo_bits();
+                let mut next = current;
+                next.bypassed = bypassed;
+                let after = next.to_undo_bits();
+                Some(ReversibleOp::FxSlot {
+                    target,
+                    before,
+                    after,
+                })
+            }
+            Command::SetFxSlotParam {
+                target,
+                param_idx,
+                value,
+            } => {
+                let idx = param_idx as usize;
+                if idx >= FX_PARAM_COUNT {
+                    return None;
+                }
+                let current = *self.fx_slot(target)?;
+                let clamped = finite_clamp(value, 0.0, 1.0, DEFAULT_FX_PARAM);
+                if current.params[idx].to_bits() == clamped.to_bits() {
+                    return None;
+                }
+                let before = current.to_undo_bits();
+                let mut next = current;
+                next.params[idx] = clamped;
+                let after = next.to_undo_bits();
+                Some(ReversibleOp::FxSlot {
+                    target,
+                    before,
+                    after,
+                })
+            }
+            Command::SwapTrackFxSlots {
+                rack,
+                track,
+                slot_a,
+                slot_b,
+            } => {
+                if (slot_a as usize) >= TRACK_FX_SLOT_COUNT
+                    || (slot_b as usize) >= TRACK_FX_SLOT_COUNT
+                    || slot_a == slot_b
+                {
+                    return None;
+                }
+                Some(ReversibleOp::SwapTrackFxSlots {
+                    rack,
+                    track,
+                    slot_a,
+                    slot_b,
+                })
             }
             Command::SetBpmX100(raw) => {
                 let after = raw.clamp(MIN_BPM_X100, MAX_BPM_X100);
@@ -1051,6 +2146,52 @@ impl AppModel {
         }
     }
 
+    fn set_fx_slot_state(&mut self, target: FxSlotTarget, state: FxSlotState) {
+        match target {
+            FxSlotTarget::Track { rack, track, slot } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                if let Some(dst) = racks[rack.index()].tracks[track.index()]
+                    .fx_slots
+                    .get_mut(slot as usize)
+                {
+                    *dst = state;
+                }
+            }
+            FxSlotTarget::Rack { rack, slot } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                if let Some(dst) = racks[rack.index()].fx_slots.get_mut(slot as usize) {
+                    *dst = state;
+                }
+            }
+            FxSlotTarget::SendA { slot } => {
+                if let Some(dst) = self.global_buses.send_a_fx.get_mut(slot as usize) {
+                    *dst = state;
+                }
+            }
+            FxSlotTarget::SendB { slot } => {
+                if let Some(dst) = self.global_buses.send_b_fx.get_mut(slot as usize) {
+                    *dst = state;
+                }
+            }
+            FxSlotTarget::Master { slot } => {
+                if let Some(dst) = self.global_buses.master_fx.get_mut(slot as usize) {
+                    *dst = state;
+                }
+            }
+        }
+    }
+
+    fn swap_track_fx_slots(&mut self, rack: RackId, track: TrackId, slot_a: u8, slot_b: u8) {
+        let a = slot_a as usize;
+        let b = slot_b as usize;
+        if a < TRACK_FX_SLOT_COUNT && b < TRACK_FX_SLOT_COUNT && a != b {
+            let racks = Arc::make_mut(&mut self.racks);
+            racks[rack.index()].tracks[track.index()]
+                .fx_slots
+                .swap(a, b);
+        }
+    }
+
     fn apply_op_after(&mut self, op: ReversibleOp) {
         match op {
             ReversibleOp::Focus { after, .. } => self.focus = after,
@@ -1063,12 +2204,124 @@ impl AppModel {
             ReversibleOp::TrackGainMilli {
                 rack, track, after, ..
             } => {
-                self.track_gain_milli[rack.index()][track.index()] = after;
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].tracks[track.index()].set_gain_milli(after);
             }
             ReversibleOp::TrackMute {
                 rack, track, after, ..
             } => {
-                self.track_muted[rack.index()][track.index()] = after;
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].tracks[track.index()].mute = after;
+            }
+            ReversibleOp::TrackSolo {
+                rack, track, after, ..
+            } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].tracks[track.index()].solo = after;
+            }
+            ReversibleOp::TrackVolumeBits {
+                rack, track, after, ..
+            } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].tracks[track.index()].volume = f32::from_bits(after);
+            }
+            ReversibleOp::TrackPanBits {
+                rack, track, after, ..
+            } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].tracks[track.index()].pan = f32::from_bits(after);
+            }
+            ReversibleOp::TrackSendABits {
+                rack, track, after, ..
+            } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].tracks[track.index()].send_a = f32::from_bits(after);
+            }
+            ReversibleOp::TrackSendBBits {
+                rack, track, after, ..
+            } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].tracks[track.index()].send_b = f32::from_bits(after);
+            }
+            ReversibleOp::TrackOutputRoute {
+                rack, track, after, ..
+            } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].tracks[track.index()].output_route = after;
+            }
+            ReversibleOp::TrackChokeGroup {
+                rack, track, after, ..
+            } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].tracks[track.index()].choke_group = after;
+            }
+            ReversibleOp::TrackPatternLength {
+                rack, track, after, ..
+            } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].tracks[track.index()].pattern_length = after;
+            }
+            ReversibleOp::TrackSample {
+                rack,
+                track,
+                after_intern_id,
+                ..
+            } => {
+                let resolved = after_intern_id.map(|id| self.resolve_interned(id));
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].tracks[track.index()].sample_id = resolved;
+            }
+            ReversibleOp::TrackName {
+                rack,
+                track,
+                after_intern_id,
+                ..
+            } => {
+                let resolved = self.resolve_interned(after_intern_id);
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].tracks[track.index()].name = resolved;
+            }
+            ReversibleOp::RackMute { rack, after, .. } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].mute = after;
+            }
+            ReversibleOp::RackSolo { rack, after, .. } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].solo = after;
+            }
+            ReversibleOp::RackVolumeBits { rack, after, .. } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].volume = f32::from_bits(after);
+            }
+            ReversibleOp::RackActivePattern { rack, after, .. } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].active_pattern = after;
+                racks[rack.index()].queued_pattern = None;
+            }
+            ReversibleOp::RackName {
+                rack,
+                after_intern_id,
+                ..
+            } => {
+                let resolved = self.resolve_interned(after_intern_id);
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].name = resolved;
+            }
+            ReversibleOp::ProjectName {
+                after_intern_id, ..
+            } => {
+                self.project_name = self.resolve_interned(after_intern_id);
+            }
+            ReversibleOp::FxSlot { target, after, .. } => {
+                self.set_fx_slot_state(target, FxSlotState::from_undo_bits(after));
+            }
+            ReversibleOp::SwapTrackFxSlots {
+                rack,
+                track,
+                slot_a,
+                slot_b,
+            } => {
+                self.swap_track_fx_slots(rack, track, slot_a, slot_b);
             }
             ReversibleOp::BpmX100 { after, .. } => self.bpm_x100 = after,
             ReversibleOp::KnobValue { col, after, .. } => self.set_knob_value(col, after),
@@ -1090,7 +2343,8 @@ impl AppModel {
                 before,
                 ..
             } => {
-                self.track_gain_milli[rack.index()][track.index()] = before;
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].tracks[track.index()].set_gain_milli(before);
             }
             ReversibleOp::TrackMute {
                 rack,
@@ -1098,7 +2352,141 @@ impl AppModel {
                 before,
                 ..
             } => {
-                self.track_muted[rack.index()][track.index()] = before;
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].tracks[track.index()].mute = before;
+            }
+            ReversibleOp::TrackSolo {
+                rack,
+                track,
+                before,
+                ..
+            } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].tracks[track.index()].solo = before;
+            }
+            ReversibleOp::TrackVolumeBits {
+                rack,
+                track,
+                before,
+                ..
+            } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].tracks[track.index()].volume = f32::from_bits(before);
+            }
+            ReversibleOp::TrackPanBits {
+                rack,
+                track,
+                before,
+                ..
+            } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].tracks[track.index()].pan = f32::from_bits(before);
+            }
+            ReversibleOp::TrackSendABits {
+                rack,
+                track,
+                before,
+                ..
+            } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].tracks[track.index()].send_a = f32::from_bits(before);
+            }
+            ReversibleOp::TrackSendBBits {
+                rack,
+                track,
+                before,
+                ..
+            } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].tracks[track.index()].send_b = f32::from_bits(before);
+            }
+            ReversibleOp::TrackOutputRoute {
+                rack,
+                track,
+                before,
+                ..
+            } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].tracks[track.index()].output_route = before;
+            }
+            ReversibleOp::TrackChokeGroup {
+                rack,
+                track,
+                before,
+                ..
+            } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].tracks[track.index()].choke_group = before;
+            }
+            ReversibleOp::TrackPatternLength {
+                rack,
+                track,
+                before,
+                ..
+            } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].tracks[track.index()].pattern_length = before;
+            }
+            ReversibleOp::TrackSample {
+                rack,
+                track,
+                before_intern_id,
+                ..
+            } => {
+                let resolved = before_intern_id.map(|id| self.resolve_interned(id));
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].tracks[track.index()].sample_id = resolved;
+            }
+            ReversibleOp::TrackName {
+                rack,
+                track,
+                before_intern_id,
+                ..
+            } => {
+                let resolved = self.resolve_interned(before_intern_id);
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].tracks[track.index()].name = resolved;
+            }
+            ReversibleOp::RackMute { rack, before, .. } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].mute = before;
+            }
+            ReversibleOp::RackSolo { rack, before, .. } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].solo = before;
+            }
+            ReversibleOp::RackVolumeBits { rack, before, .. } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].volume = f32::from_bits(before);
+            }
+            ReversibleOp::RackActivePattern { rack, before, .. } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].active_pattern = before;
+            }
+            ReversibleOp::RackName {
+                rack,
+                before_intern_id,
+                ..
+            } => {
+                let resolved = self.resolve_interned(before_intern_id);
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].name = resolved;
+            }
+            ReversibleOp::ProjectName {
+                before_intern_id, ..
+            } => {
+                self.project_name = self.resolve_interned(before_intern_id);
+            }
+            ReversibleOp::FxSlot { target, before, .. } => {
+                self.set_fx_slot_state(target, FxSlotState::from_undo_bits(before));
+            }
+            ReversibleOp::SwapTrackFxSlots {
+                rack,
+                track,
+                slot_a,
+                slot_b,
+            } => {
+                self.swap_track_fx_slots(rack, track, slot_a, slot_b);
             }
             ReversibleOp::BpmX100 { before, .. } => self.bpm_x100 = before,
             ReversibleOp::KnobValue { col, before, .. } => self.set_knob_value(col, before),
@@ -1343,5 +2731,282 @@ mod tests {
         assert_eq!(model.active_screen(), ScreenId::Mixer);
         model.dispatch(Command::NavigateBack);
         assert_eq!(model.active_screen(), ScreenId::Home);
+    }
+
+    #[test]
+    fn fx_picker_assigns_exact_target_slot_never_overwriting_slot_0_and_supports_swap_undo() {
+        let mut model = AppModel::new();
+        let r2 = RackId::from_const(2);
+        let t4 = TrackId::from_const(4);
+
+        // Populate FX1 first.
+        let slot0 = FxSlotTarget::Track {
+            rack: r2,
+            track: t4,
+            slot: 0,
+        };
+        let slot1 = FxSlotTarget::Track {
+            rack: r2,
+            track: t4,
+            slot: 1,
+        };
+        let slot2 = FxSlotTarget::Track {
+            rack: r2,
+            track: t4,
+            slot: 2,
+        };
+
+        model.dispatch(Command::OpenFxPicker(slot0));
+        assert!(model.fx_picker().open);
+        assert_eq!(
+            model.snapshot().active_modal(),
+            Some(ModalSnapshot::FxPicker)
+        );
+        model.dispatch(Command::AssignFxFromPicker(FxDescriptorId::STOCK_FILTER));
+        assert!(!model.fx_picker().open);
+
+        // Assign FX3 via picker -> MUST NOT overwrite FX1 (slot 0) or FX2 (slot 1)!
+        model.dispatch(Command::OpenFxPicker(slot2));
+        model.dispatch(Command::SetFxPickerTab(FxPickerTab::Stock));
+        model.dispatch(Command::SetFxPickerCategory(FxCategoryChip::Reverb));
+        model.dispatch(Command::AssignFxFromPicker(FxDescriptorId::STOCK_REVERB));
+
+        let trk = model.track(r2, t4);
+        assert_eq!(
+            trk.fx_slots[0].descriptor,
+            Some(FxDescriptorId::STOCK_FILTER)
+        );
+        assert_eq!(trk.fx_slots[1].descriptor, None);
+        assert_eq!(
+            trk.fx_slots[2].descriptor,
+            Some(FxDescriptorId::STOCK_REVERB)
+        );
+        assert_eq!(trk.selected_fx_slot, 2);
+
+        // Assign Rack, SendA, SendB, Master slots independently.
+        let rack_fx = FxSlotTarget::Rack { rack: r2, slot: 1 };
+        let send_a = FxSlotTarget::SendA { slot: 2 };
+        let send_b = FxSlotTarget::SendB { slot: 1 };
+        let master = FxSlotTarget::Master { slot: 3 };
+        for (tgt, desc) in [
+            (rack_fx, FxDescriptorId::STUDIO_COMP),
+            (send_a, FxDescriptorId::STOCK_DELAY),
+            (send_b, FxDescriptorId::STOCK_CHORUS),
+            (master, FxDescriptorId::STUDIO_LIMITER),
+        ] {
+            model.dispatch(Command::OpenFxPicker(tgt));
+            model.dispatch(Command::AssignFxFromPicker(desc));
+            assert_eq!(model.fx_slot(tgt).and_then(|s| s.descriptor), Some(desc));
+        }
+
+        // Bypass & Undo/Redo on FX3.
+        model.dispatch(Command::BypassFxSlot(slot2));
+        assert!(model.track(r2, t4).fx_slots[2].bypassed);
+        model.dispatch(Command::Undo);
+        assert!(!model.track(r2, t4).fx_slots[2].bypassed);
+
+        // Swap FX1 (slot 0) and FX3 (slot 2) + Undo/Redo (WF-07).
+        model.dispatch(Command::SwapTrackFxSlots {
+            rack: r2,
+            track: t4,
+            slot_a: 0,
+            slot_b: 2,
+        });
+        assert_eq!(
+            model.track(r2, t4).fx_slots[0].descriptor,
+            Some(FxDescriptorId::STOCK_REVERB)
+        );
+        assert_eq!(
+            model.track(r2, t4).fx_slots[2].descriptor,
+            Some(FxDescriptorId::STOCK_FILTER)
+        );
+        model.dispatch(Command::Undo);
+        assert_eq!(
+            model.track(r2, t4).fx_slots[0].descriptor,
+            Some(FxDescriptorId::STOCK_FILTER)
+        );
+        assert_eq!(
+            model.track(r2, t4).fx_slots[2].descriptor,
+            Some(FxDescriptorId::STOCK_REVERB)
+        );
+
+        // Remove FX3 + Undo restores it cleanly.
+        model.dispatch(Command::RemoveFxSlot(slot2));
+        assert_eq!(model.track(r2, t4).fx_slots[2].descriptor, None);
+        model.dispatch(Command::Undo);
+        assert_eq!(
+            model.track(r2, t4).fx_slots[2].descriptor,
+            Some(FxDescriptorId::STOCK_REVERB)
+        );
+
+        // slot1 stays untouched throughout.
+        assert_eq!(model.fx_slot(slot1).and_then(|s| s.descriptor), None);
+    }
+
+    #[test]
+    fn sample_browser_live_kit_build_keeps_screen_open_and_supports_undo() {
+        let mut model = AppModel::new();
+        let r1 = RackId::from_const(1);
+        let t0 = TrackId::from_const(0);
+        let t1 = TrackId::from_const(1);
+        let r4 = RackId::from_const(4);
+        let t2 = TrackId::from_const(2);
+
+        model.dispatch(Command::OpenSampleBrowser {
+            rack: r1,
+            track: t0,
+        });
+        assert_eq!(model.active_screen(), ScreenId::SampleBrowser);
+        model.dispatch(Command::SetBrowserEntries(vec![
+            BrowserEntry::sample("kit/kick.wav", "kick.wav", 420, 44_100, 2),
+            BrowserEntry::sample("kit/snare.wav", "snare.wav", 310, 44_100, 2),
+            BrowserEntry::sample("kit/hat.wav", "hat.wav", 150, 44_100, 2),
+        ]));
+
+        // Load kick into R02·T01 -> SampleBrowser MUST remain open!
+        model.dispatch(Command::BrowserLoadSelected);
+        assert_eq!(model.active_screen(), ScreenId::SampleBrowser);
+        assert_eq!(
+            model.track(r1, t0).sample_id.as_deref(),
+            Some("kit/kick.wav")
+        );
+
+        // Tap PAD 2 (SelectBrowserSoundTarget R02·T02) & load snare -> STILL open!
+        model.dispatch(Command::SelectBrowserSoundTarget {
+            rack: r1,
+            track: t1,
+        });
+        model.dispatch(Command::SetBrowserCursor(1));
+        model.dispatch(Command::BrowserLoadSelected);
+        assert_eq!(model.active_screen(), ScreenId::SampleBrowser);
+        assert_eq!(
+            model.track(r1, t1).sample_id.as_deref(),
+            Some("kit/snare.wav")
+        );
+
+        // HOLD SCENE + Pad 5 -> switch target Rack live without closing browser.
+        model.dispatch(Command::SelectBrowserSoundTarget {
+            rack: r4,
+            track: t2,
+        });
+        model.dispatch(Command::SetBrowserCursor(2));
+        model.dispatch(Command::BrowserLoadSelected);
+        assert_eq!(model.active_screen(), ScreenId::SampleBrowser);
+        assert_eq!(
+            model.track(r4, t2).sample_id.as_deref(),
+            Some("kit/hat.wav")
+        );
+
+        // Undo reverts hat load cleanly.
+        model.dispatch(Command::Undo);
+        assert_eq!(model.track(r4, t2).sample_id, None);
+    }
+
+    #[test]
+    fn mixer_polymeter_pattern_launch_scope_and_atomic_arm_mute_latch() {
+        let mut model = AppModel::new();
+        let r0 = RackId::from_const(0);
+        let r1 = RackId::from_const(1);
+        let r2 = RackId::from_const(2);
+        let t3 = TrackId::from_const(3);
+
+        // 2-Level Mixer commands + Undo.
+        model.dispatch(Command::SetMixerLevel(MixerLevel::RackTracks(r1)));
+        assert_eq!(model.mixer_level(), MixerLevel::RackTracks(r1));
+        model.dispatch(Command::RackSolo {
+            rack: r1,
+            solo: true,
+        });
+        model.dispatch(Command::TrackSolo {
+            rack: r1,
+            track: t3,
+            solo: true,
+        });
+        model.dispatch(Command::TrackVolume {
+            rack: r1,
+            track: t3,
+            volume: 1.5,
+        });
+        model.dispatch(Command::TrackPan {
+            rack: r1,
+            track: t3,
+            pan: -0.5,
+        });
+        model.dispatch(Command::TrackOutputRoute {
+            rack: r1,
+            track: t3,
+            route: OutputRoute::Out56,
+        });
+        assert!(model.rack(r1).solo);
+        assert!(model.track(r1, t3).solo);
+        assert_eq!(model.track(r1, t3).volume, 1.5);
+        assert_eq!(model.track(r1, t3).pan, -0.5);
+        assert_eq!(model.track(r1, t3).output_route, OutputRoute::Out56);
+
+        // Polymeter length clamping (1..=64) + Undo.
+        model.dispatch(Command::SetTrackPatternLength {
+            rack: r1,
+            track: t3,
+            len: 0,
+        });
+        assert_eq!(model.track(r1, t3).pattern_length, 1);
+        model.dispatch(Command::SetTrackPatternLength {
+            rack: r1,
+            track: t3,
+            len: 99,
+        });
+        assert_eq!(model.track(r1, t3).pattern_length, 64);
+        model.dispatch(Command::Undo);
+        assert_eq!(model.track(r1, t3).pattern_length, 1);
+
+        // Pattern Launch Scope: Rack vs All.
+        model.dispatch(Command::SetPatternLaunchScope(PatternLaunchScope::Rack));
+        model.dispatch(Command::QueuePattern {
+            rack: r1,
+            pattern: 5,
+        });
+        assert_eq!(model.rack(r1).queued_pattern, Some(5));
+        assert_eq!(model.rack(r0).queued_pattern, None);
+
+        model.dispatch(Command::SetPatternLaunchScope(PatternLaunchScope::All));
+        model.dispatch(Command::QueuePattern {
+            rack: r1,
+            pattern: 9,
+        });
+        assert!(model.racks().iter().all(|r| r.queued_pattern == Some(9)));
+        model.dispatch(Command::CommitQueuedPatterns);
+        assert!(model
+            .racks()
+            .iter()
+            .all(|r| r.active_pattern == 9 && r.queued_pattern.is_none()));
+
+        // Arm Mute Latch (INV-V3-14): staging does NOT alter mutes until commit; cancel discards.
+        model.dispatch(Command::ArmMuteEnter);
+        assert!(model.arm_mute_latch().is_armed());
+        model.dispatch(Command::ArmMuteToggleRack(r0));
+        model.dispatch(Command::ArmMuteToggleTrack(r1, t3));
+        assert!(!model.rack(r0).mute);
+        assert!(!model.track(r1, t3).mute);
+        model.dispatch(Command::ArmMuteCancel);
+        assert!(!model.arm_mute_latch().is_armed());
+        assert!(!model.rack(r0).mute);
+        assert!(!model.track(r1, t3).mute);
+
+        // Re-arm, stage R00 + R02 + (R01,T03), commit atomically in 1 Undo group!
+        model.dispatch(Command::ArmMuteEnter);
+        model.dispatch(Command::ArmMuteToggleRack(r0));
+        model.dispatch(Command::ArmMuteToggleRack(r2));
+        model.dispatch(Command::ArmMuteToggleTrack(r1, t3));
+        model.dispatch(Command::ArmMuteCommit);
+        assert!(!model.arm_mute_latch().is_armed());
+        assert!(model.rack(r0).mute);
+        assert!(model.rack(r2).mute);
+        assert!(model.track(r1, t3).mute);
+
+        // Single Undo reverts ALL 3 mutes atomically!
+        model.dispatch(Command::Undo);
+        assert!(!model.rack(r0).mute);
+        assert!(!model.rack(r2).mute);
+        assert!(!model.track(r1, t3).mute);
     }
 }

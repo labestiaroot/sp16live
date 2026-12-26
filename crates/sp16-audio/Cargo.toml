@@ -10,7 +10,11 @@ description = "Real-time audio engine primitives, AudioIoSink trait, TailState, 
 [dependencies]
 sp16-core = { workspace = true }
 sp16-dsp = { workspace = true }
+sp16-hal-sys = { workspace = true }
 sp16-seq = { workspace = true }
+
+[features]
+rt-audit = []
 
 [lints]
 workspace = true
