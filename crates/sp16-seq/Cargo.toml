@@ -1,0 +1,14 @@
+[package]
+name = "sp16-seq"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-allocation no_std 16x16 polymetric 960-PPQ sequencer grid for SP16:LIVE v3"
+
+[dependencies]
+sp16-core = { workspace = true }
+
+[lints]
+workspace = true

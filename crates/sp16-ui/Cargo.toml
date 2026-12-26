@@ -1,0 +1,15 @@
+[package]
+name = "sp16-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure Elm/TEA 800x480 native chrome view planner for SP16:LIVE v3 (zero GL/ALSA/IO)"
+
+[dependencies]
+sp16-core = { workspace = true }
+sp16-model = { workspace = true }
+
+[lints]
+workspace = true

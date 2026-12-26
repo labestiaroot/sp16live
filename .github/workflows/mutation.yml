@@ -1,0 +1,67 @@
+name: Mutation Testing
+
+on:
+  schedule:
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      diff_base:
+        description: "Optional git ref for --in-diff (leave empty for full crate sweep)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutation-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  mutants:
+    name: Isolated Mutation Testing (sp16-core, sp16-seq, sp16-model)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: taiki-e/install-action@cargo-mutants
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run cargo-mutants in isolated scratch workspace
+        env:
+          DIFF_BASE: ${{ inputs.diff_base }}
+        run: |
+          set -euo pipefail
+          ARGS=(
+            mutants
+            --no-shuffle
+            -p sp16-core
+            -p sp16-seq
+            -p sp16-model
+            --output mutants.out
+          )
+          if [ -n "${DIFF_BASE}" ]; then
+            DIFF_FILE="$(mktemp)"
+            trap 'rm -f "${DIFF_FILE}"' EXIT
+            git diff "${DIFF_BASE}...HEAD" > "${DIFF_FILE}"
+            if [ -s "${DIFF_FILE}" ]; then
+              ARGS+=(--in-diff "${DIFF_FILE}")
+            fi
+          fi
+          cargo "${ARGS[@]}"
+
+      - name: Upload mutation testing report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-report
+          path: mutants.out
+          if-no-files-found: warn
+          retention-days: 14

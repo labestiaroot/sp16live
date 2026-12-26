@@ -1,0 +1,14 @@
+[package]
+name = "sp16-model"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Authoritative application state model, Command, transactional UndoLog, and immutable AppSnapshot for SP16:LIVE v3"
+
+[dependencies]
+sp16-core = { workspace = true }
+
+[lints]
+workspace = true

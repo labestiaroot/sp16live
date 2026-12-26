@@ -1,0 +1,23 @@
+[package]
+name = "sp16-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "SP16:LIVE v3 Mainline Linux 6.12 LTS standalone groovebox binary"
+
+[[bin]]
+name = "sp16live"
+path = "src/main.rs"
+
+[dependencies]
+sp16-core = { workspace = true }
+sp16-model = { workspace = true }
+sp16-ui = { workspace = true }
+sp16-render = { workspace = true }
+sp16-audio = { workspace = true }
+sp16-hal-sys = { workspace = true }
+
+[lints]
+workspace = true

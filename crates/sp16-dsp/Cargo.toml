@@ -1,0 +1,17 @@
+[package]
+name = "sp16-dsp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-allocation no_std DSP kernels wrapping ARMv7 NEON and portable C11 scalar routines"
+
+[dependencies]
+sp16-core = { workspace = true }
+
+[build-dependencies]
+cc = { workspace = true }
+
+[lints]
+workspace = true

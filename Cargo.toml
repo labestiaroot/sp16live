@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sp16-core",
+    "crates/sp16-hal-sys",
+    "crates/sp16-dsp",
+    "crates/sp16-seq",
+    "crates/sp16-model",
+    "crates/sp16-ui",
+    "crates/sp16-audio",
+    "crates/sp16-render",
+    "crates/sp16-app",
+    "crates/sp16-sim",
+]
+
+[workspace.package]
+version = "0.1.0-alpha.0"
+edition = "2021"
+rust-version = "1.80.0"
+license = "AGPL-3.0-only"
+repository = "https://github.com/labestiaroot/sp16live"
+
+[workspace.dependencies]
+sp16-core = { path = "crates/sp16-core" }
+sp16-hal-sys = { path = "crates/sp16-hal-sys" }
+sp16-dsp = { path = "crates/sp16-dsp" }
+sp16-seq = { path = "crates/sp16-seq" }
+sp16-model = { path = "crates/sp16-model" }
+sp16-ui = { path = "crates/sp16-ui" }
+sp16-audio = { path = "crates/sp16-audio" }
+sp16-render = { path = "crates/sp16-render" }
+cc = "1"
+
+[workspace.lints.rust]
+warnings = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

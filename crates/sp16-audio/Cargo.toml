@@ -1,0 +1,16 @@
+[package]
+name = "sp16-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Real-time audio engine primitives, AudioIoSink trait, TailState, and consumer-acked StreamRing for SP16:LIVE v3"
+
+[dependencies]
+sp16-core = { workspace = true }
+sp16-dsp = { workspace = true }
+sp16-seq = { workspace = true }
+
+[lints]
+workspace = true

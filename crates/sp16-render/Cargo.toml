@@ -1,0 +1,15 @@
+[package]
+name = "sp16-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Damage-tracked 800x480 renderer abstraction and coalescing DamageTracker for SP16:LIVE v3"
+
+[dependencies]
+sp16-core = { workspace = true }
+sp16-ui = { workspace = true }
+
+[lints]
+workspace = true

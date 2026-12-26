@@ -1,0 +1,11 @@
+[package]
+name = "sp16-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-allocation no_std core IDs, focus atomics, hardware bounds, gestures, and memory budget for SP16:LIVE v3"
+
+[lints]
+workspace = true

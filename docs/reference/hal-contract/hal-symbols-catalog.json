@@ -1,0 +1,3626 @@
+{
+  "schemaVersion": "1.0.0",
+  "library": "sp16_hal",
+  "version": "0.1.0",
+  "abi": {
+    "cStandard": "C11",
+    "cppWrapperStandard": "C++20",
+    "targetArch": "armel-softfp",
+    "eFlags": "0x05000002",
+    "eFlagsStock": "0x05000002",
+    "eFlagsToolchainGcc13": "0x5000200",
+    "eFlagsNote": "Stock EP085_Main_R and lib.sfs ELFs use ARM EABI5 soft-float (0x05000002, PT_INTERP=/lib/ld-linux.so.3, <= GLIBC_2.13); GCC 13 arm-linux-gnueabi cross-builds emit EABI5 soft-float ABI (0x5000200). Both are armel softfp without EF_ARM_ABI_FLOAT_HARD (0x00000400).",
+    "minThreadStackBytes": 1048576,
+    "time32AlsaAware": true
+  },
+  "statusCodes": {
+    "SP16_HAL_OK": 0,
+    "SP16_HAL_ERR_INVALID_ARG": -1,
+    "SP16_HAL_ERR_FORBIDDEN_PIN": -2,
+    "SP16_HAL_ERR_SAFETY_BLOCK": -3,
+    "SP16_HAL_ERR_BUSY_LOCK": -4,
+    "SP16_HAL_ERR_UNSUPPORTED": -5,
+    "SP16_HAL_ERR_IO": -6,
+    "SP16_HAL_ERR_OVERFLOW": -7,
+    "SP16_HAL_ERR_NO_DEVICE": -8,
+    "SP16_HAL_ERR_TIMEOUT": -9,
+    "SP16_HAL_ERR_CRC": -10,
+    "SP16_HAL_ERR_INVALID_FRAME": -11,
+    "SP16_HAL_ERR_ABI_MISMATCH": -12,
+    "SP16_HAL_ERR_POWER_INHIBITED": -13,
+    "SP16_HAL_ERR_READ_ONLY_FS": -14,
+    "SP16_HAL_ERR_FACTORY_TEST_LOCKED": -15,
+    "SP16_HAL_ERR_UNSAFE_BACKLIGHT_PATH": -16,
+    "SP16_HAL_ERR_ERR12_MCL_FUTURE": -17,
+    "SP16_HAL_ERR_FORBIDDEN_IOCTL": -18,
+    "SP16_HAL_ERR_KEXEC_PREFLIGHT": -19,
+    "SP16_HAL_ERR_ZERO_FLASH_FORBIDDEN": -20,
+    "SP16_HAL_ERR_SYNC_GUARD_REJECTED": -21
+  },
+  "statusCodeAliases": {
+    "SP16_HAL_ERR_FORBIDDEN_GPIO_READ": {
+      "value": -2,
+      "aliasOf": "SP16_HAL_ERR_FORBIDDEN_PIN",
+      "header": "include/sp16_hal/sp16_hal_types.h"
+    },
+    "SP16_HAL_ERR_SAFETY_VIOLATION": {
+      "value": -3,
+      "aliasOf": "SP16_HAL_ERR_SAFETY_BLOCK",
+      "header": "include/sp16_hal/sp16_hal_types.h"
+    },
+    "SP16_HAL_ERR_BUSY": {
+      "value": -4,
+      "aliasOf": "SP16_HAL_ERR_BUSY_LOCK",
+      "header": "include/sp16_hal/sp16_hal_types.h"
+    },
+    "SP16_HAL_ERR_CRC_MISMATCH": {
+      "value": -10,
+      "aliasOf": "SP16_HAL_ERR_CRC",
+      "header": "include/sp16_hal/sp16_hal_types.h"
+    }
+  },
+  "abletonLink": "future_roadmap",
+  "invariants": {
+    "H-05": {
+      "device": "/dev/gpiodrv",
+      "openFlags": "O_WRONLY | O_CLOEXEC",
+      "forbiddenReadPins": [
+        5,
+        93,
+        126,
+        133,
+        134,
+        159
+      ],
+      "passiveInspectionPath": "/sys/kernel/debug/gpio"
+    },
+    "ERR-11": {
+      "pin": 133,
+      "normalLevel": 0,
+      "unlockFlag": "SP16_HAL_DSF_FACTORY_TEST"
+    },
+    "ERR-12": {
+      "allowed": "MCL_CURRENT",
+      "forbidden": "MCL_FUTURE",
+      "galcoreDevice": "/dev/galcore"
+    },
+    "INV-MS-BL": {
+      "canonicalDevice": "/dev/backlight",
+      "majorMinor": "156:0",
+      "ioctl": "0x40047000",
+      "calibratedSteps": [
+        "0x13",
+        "0x2c",
+        "0x5b",
+        "0x9e",
+        "0xf8"
+      ],
+      "forbiddenPath": "/sys/class/backlight/backlight",
+      "legacyFallback": "/sys/class/backlight/pwm-backlight.1/brightness",
+      "legacyMaxBrightness": 248
+    },
+    "INV-MS-WDG": {
+      "forbiddenDevice": "/dev/watchdog",
+      "reason": "CONFIG_WATCHDOG_NOWAYOUT=y"
+    },
+    "CDC-SPI-32": {
+      "device": "/dev/cdc_spi2.0",
+      "majorMinor": "152:0",
+      "forbiddenIoctl": "0x40017006",
+      "reason": "2000 ms blocking kernel msleep stall"
+    },
+    "RED-09": {
+      "teardownOrder": [
+        "pcmC1D1c",
+        "pcmC1D1p",
+        "pcmC1D0c",
+        "pcmC1D0p",
+        "pcmC0D0p"
+      ],
+      "forbidSndPcmLink": true
+    },
+    "ZERO-FLASH": {
+      "forbiddenPrefixes": [
+        "/dev/mtd",
+        "/dev/mtdblock",
+        "/dev/ubi",
+        "/dev/mmcblk0"
+      ],
+      "forbiddenExact": [
+        "/dev/subucom_spi0.0",
+        "/dev/ttymxc1"
+      ]
+    },
+    "SPI-LED-CLAMP": {
+      "device": "/dev/subucom_spi0.1",
+      "rgbByteRange": "TX[1..96]",
+      "rgbMax": 74,
+      "brightnessRange": [
+        1,
+        4
+      ],
+      "syncMarkerByte": 119,
+      "syncMarkerValue": "0xAA"
+    },
+    "DAC7811-CLAMP": {
+      "device": "/dev/dac_spi4.0",
+      "majorMinor": "150:0",
+      "minCode": 4,
+      "maxCode": 3276
+    },
+    "DIN-MIDI-ORDER": {
+      "openFirst": "hw:3,0 (/dev/snd/midiC3D0)",
+      "openSecond": "/dev/din_midi (155:0)",
+      "closeFirst": "/dev/din_midi",
+      "closeSecond": "hw:3,0",
+      "ioctlCollision": "0x40047000 disambiguated via fstat major:minor (155:0 vs /dev/backlight 156:0)"
+    }
+  },
+  "subsystems": [
+    {
+      "id": "01-soc-cpu-abi-rt-smp",
+      "subsystemIndex": 1,
+      "title": "SoC, Cortex-A9 ABI, RT Scheduling, Memory Locking & SMP Pinning",
+      "header": "include/sp16_hal/sp16_hal_rt.h",
+      "companionHeaders": [
+        "include/sp16_hal/sp16_hal_abi_check.h",
+        "include/sp16_hal/sp16_hal_types.h"
+      ],
+      "factIds": [
+        "FACT-01-01",
+        "FACT-01-02",
+        "FACT-01-03",
+        "FACT-01-04",
+        "FACT-06-07"
+      ],
+      "halIds": [
+        "HAL-01",
+        "HAL-02",
+        "HAL-03",
+        "HAL-04",
+        "HAL-05",
+        "HAL-25",
+        "HAL-43"
+      ],
+      "devices": [
+        "/proc/self/auxv",
+        "/proc/self/maps",
+        "/proc/interrupts",
+        "/proc/irq/<n>/smp_affinity",
+        "/proc/<pid>/stat",
+        "/proc/stat",
+        "/proc/sys/kernel/sched_rt_runtime_us"
+      ],
+      "ioctls": [],
+      "constants": [
+        "SP16_HAL_PTHREAD_MIN_STACK",
+        "SP16_HAL_MIN_THREAD_STACK_BYTES",
+        "SP16_FPSCR_FZ",
+        "SP16_FPSCR_DN",
+        "SP16_FPSCR_FZ_DN",
+        "SP16_HAL_WALL_TRUSTED_MIN_NS",
+        "SP16_HAL_MCL_CURRENT",
+        "SP16_HAL_MCL_FUTURE"
+      ],
+      "guardrails": [
+        "ERR-12",
+        "MUSL-TRAP-01",
+        "MUSL-TRAP-02",
+        "MUSL-TRAP-03",
+        "RED-08"
+      ],
+      "primitiveIds": [
+        "P-01",
+        "P-02",
+        "P-03",
+        "P-04",
+        "P-05"
+      ],
+      "functionNames": [
+        "sp16_hal_strerror",
+        "sp16_last_errno",
+        "sp16_set_last_errno",
+        "sp16_default_io_ops",
+        "sp16_flock_acquire",
+        "sp16_flock_release",
+        "sp16_rt_enable_fpu_ftz_dn",
+        "sp16_rt_fpu_enable_ftz_dn",
+        "sp16_fpu_enable_ftz_dn",
+        "sp16_fpu_guard_enter",
+        "sp16_fpu_guard_leave",
+        "sp16_rt_lock_memory",
+        "sp16_mem_lock_rt",
+        "sp16_rt_lock_memory_surgical",
+        "sp16_rt_set_thread_affinity",
+        "sp16_rt_set_fifo",
+        "sp16_rt_pthread_attr_init_safe",
+        "sp16_rt_thread_create",
+        "sp16_rt_apply_current_thread",
+        "sp16_smp_apply_irq_and_kthread_plan",
+        "sp16_smp_restore_irqs",
+        "sp16_clock_monotonic_ns",
+        "sp16_clock_wall_is_trusted"
+      ],
+      "crossrefs": {
+        "stock": "EP085_Main_R (12,000,396 B, glibc 2.13 softfp e_flags=0x05000002, 32 chrt FIFO threads, FPSCR=0x63000010, /root/pdj/set_affinity_arm, AudioWorkerSC3/SC4, LoadMeter)",
+        "livesp16": "Thread.cpp:60-245; Cpu.cpp:58-87; Spawn.cpp:7-43; Fpu.cpp:10-23; Fpu.h:10-23; Memory.cpp:19-40; ThreadMap.cpp:152-175; IrqPlan.h:1-46; Imx6Tuning.cpp:39-129; Clock.cpp:7-11",
+        "bootmenu": "bootmenu/src/unit.c:17-60; bootmenu/src/main.c:50-56; bootmenu/tools/test-arm.sh"
+      }
+    },
+    {
+      "id": "02-power-pmic-standby-bootmenu-handoff",
+      "subsystemIndex": 2,
+      "title": "Power, PMIC PFUZE100, Dual-Mode Standby & Bootmenu Handoff",
+      "header": "include/sp16_hal/sp16_hal_power.h",
+      "companionHeaders": [
+        "include/sp16_hal/sp16_hal_panel.h",
+        "include/sp16_hal/sp16_hal_storage.h"
+      ],
+      "factIds": [
+        "FACT-01-05",
+        "FACT-01-06",
+        "FACT-01-07",
+        "FACT-06-09"
+      ],
+      "halIds": [
+        "HAL-06",
+        "HAL-07",
+        "HAL-08",
+        "HAL-09",
+        "HAL-15",
+        "HAL-41",
+        "HAL-42"
+      ],
+      "devices": [
+        "/dev/subucom_spi0.1",
+        "/dev/fb0",
+        "/dev/watchdog",
+        "/media/*",
+        "/mnt/emmc",
+        "/proc/self/mountinfo"
+      ],
+      "ioctls": [
+        "0x40107000",
+        "0x40017001",
+        "0x4606",
+        "0x40044620"
+      ],
+      "constants": [
+        "SP16_WATCHDOG_DEV_PATH",
+        "SP16_POWER_BOOTMENU_EXIT_RC",
+        "SP16_POWER_STANDBY_FLUSH_MIN_NS",
+        "SP16_POWER_STANDBY_RESEND_NS",
+        "SP16_POWER_STANDBY_TIMEOUT_NS"
+      ],
+      "guardrails": [
+        "INV-HW-06",
+        "RED-09",
+        "INV-MS-WDG",
+        "ZERO-FLASH",
+        "ERR-05"
+      ],
+      "primitiveIds": [
+        "P-06",
+        "P-07",
+        "P-08"
+      ],
+      "functionNames": [
+        "sp16_power_enter_standby",
+        "sp16_emergency_signal_safe_reset"
+      ],
+      "crossrefs": {
+        "stock": "EP085_Main_R PowerManager::onButtonChanged @ 0x005631b4, 0x0056388c, 0x00567730; M1 IC8005 P1_7 / P7_5 HardMute / V+12SW_CONT; PMIC IC800 MMPF0100F0AEP; /root/pdj/decrypt_autoexec.sh",
+        "livesp16": "Imx6Power.h:1-33; Imx6Power.cpp:10-31; PanelLink.cpp:56-102; PanelCodec.cpp:186-213; Bootstrap.cpp:421-449,615-636; Imx6Storage.cpp:24-110; Imx6Display.cpp:252-275",
+        "bootmenu": "BOOTMENU_STANDBY_READY; BOOTMENU_UNIT; rc=76; bootmenu/src/main.c:422-541; bootmenu/src/panel.c:250-267,331-447; bootmenu/image/launcher.sh:774-809,967-982,1188-1210"
+      }
+    },
+    {
+      "id": "03-gpio-gpiodrv-watchdog-backlight-safety",
+      "subsystemIndex": 3,
+      "title": "GPIO (/dev/gpiodrv H-05), Watchdog (NOWAYOUT) & Backlight Safety",
+      "header": "include/sp16_hal/sp16_hal_gpio.h",
+      "companionHeaders": [
+        "include/sp16_hal/sp16_hal_backlight.h",
+        "include/sp16_hal/sp16_hal_power.h"
+      ],
+      "factIds": [
+        "FACT-02-01",
+        "FACT-02-02",
+        "FACT-02-03",
+        "FACT-02-04",
+        "FACT-02-05",
+        "FACT-02-06",
+        "FACT-02-12"
+      ],
+      "halIds": [
+        "HAL-06",
+        "HAL-10",
+        "HAL-11",
+        "HAL-12",
+        "HAL-20",
+        "HAL-26"
+      ],
+      "devices": [
+        "/dev/gpiodrv",
+        "/sys/kernel/debug/gpio",
+        "/proc/midi_through",
+        "/dev/watchdog",
+        "/dev/backlight",
+        "/sys/class/backlight/backlight",
+        "/sys/class/backlight/pwm-backlight.1"
+      ],
+      "ioctls": [
+        "0x40047000"
+      ],
+      "constants": [
+        "SP16_GPIO_DEV_PATH",
+        "SP16_GPIO_DEBUGFS_PATH",
+        "SP16_GPIO_MIDI_THRU_PROC",
+        "SP16_GPIO_PIN_MIDI_PASS",
+        "SP16_GPIO_PIN_POWER_OFF",
+        "SP16_GPIO_PIN_ADDA_XRST",
+        "SP16_GPIO_PIN_SEL_XDSF",
+        "SP16_GPIO_PIN_LMT_XOFF",
+        "SP16_GPIO_PIN_XREADY2",
+        "SP16_GPIO_MAX_SHADOW_PIN",
+        "SP16_BACKLIGHT_DEV_PATH",
+        "SP16_BACKLIGHT_PWM_SYSFS_PATH",
+        "SP16_BACKLIGHT_UNSAFE_SYSFS",
+        "SP16_BACKLIGHT_IOCTL_SET",
+        "SP16_BACKLIGHT_PWM_MAX",
+        "SP16_BACKLIGHT_STEPS_COUNT",
+        "SP16_BACKLIGHT_DAT_MAGIC",
+        "SP16_BACKLIGHT_DAT_SETTING_ID"
+      ],
+      "guardrails": [
+        "H-05",
+        "ERR-11",
+        "INV-MS-WDG",
+        "INV-MS-BL"
+      ],
+      "primitiveIds": [
+        "P-09",
+        "P-10",
+        "P-11"
+      ],
+      "functionNames": [
+        "sp16_watchdog_forbid_open",
+        "sp16_liveness_heartbeat_tick",
+        "sp16_gpio_is_protected_pin",
+        "sp16_gpio_read_forbidden",
+        "sp16_gpio_read",
+        "sp16_gpio_open_wo",
+        "sp16_gpio_close",
+        "sp16_gpio_write_shadowed",
+        "sp16_gpio_write",
+        "sp16_gpio_get_shadow",
+        "sp16_gpio_set_policy_flags",
+        "sp16_gpio_inspect_debugfs",
+        "sp16_backlight_is_unsafe_path",
+        "sp16_backlight_is_pwm_legacy_path",
+        "sp16_backlight_validate_path",
+        "sp16_backlight_step_to_raw",
+        "sp16_backlight_clamp_raw",
+        "sp16_backlight_open",
+        "sp16_backlight_set_step",
+        "sp16_backlight_set_raw",
+        "sp16_backlight_close",
+        "sp16_backlight_parse_stock_dat",
+        "sp16_backlight_restore_user_pref"
+      ],
+      "crossrefs": {
+        "stock": "EP085_Main_R GpioDrvImpl::ioAndSetIsr @ 0x0037db48 & 0x005361a4; gpiodrv.c:151-178; linux-3.0.101/.config:1163-1164 (CONFIG_WATCHDOG_NOWAYOUT=y); FUN_00562be8 / 00563e9c / 00566b80 / 0056824c; Toraiz_SP16.dat magic 0x2a7b9e8f",
+        "livesp16": "AnalogLoop.cpp:23-57; CodecMap.h:42-45; UnitMidi.cpp:54-63; ThreadMap.cpp:172; DeviceManager.h:14,120-122; Imx6Display.cpp:41-46,112,133-139,231-250; ScreenMath.h:20-30",
+        "bootmenu": "bootmenu/src/backlight.c:1-69 (/dev/backlight ioctl 0x40047000); bootmenu/src/main.c:284-293,386 (zero /dev/gpiodrv and zero /dev/watchdog)"
+      }
+    },
+    {
+      "id": "04-front-panel-mcus-subucom-spi",
+      "subsystemIndex": 4,
+      "title": "Front Panel MCUs M1 & M2 (/dev/subucom_spi0.1)",
+      "header": "include/sp16_hal/sp16_hal_panel.h",
+      "companionHeaders": [
+        "include/sp16_hal/sp16_hal_abi_check.h"
+      ],
+      "factIds": [
+        "FACT-02-07",
+        "FACT-02-08",
+        "FACT-02-09",
+        "FACT-02-10",
+        "FACT-02-11"
+      ],
+      "halIds": [
+        "HAL-13",
+        "HAL-14",
+        "HAL-15"
+      ],
+      "devices": [
+        "/dev/subucom_spi0.1",
+        "/dev/subucom_spi0.0"
+      ],
+      "ioctls": [
+        "0x40107000",
+        "0x80017001",
+        "0x40017001",
+        "0x80047002",
+        "0x40047002",
+        "0x80027003",
+        "0x40027003",
+        "0x80047004",
+        "0x40047004",
+        "0x40017009"
+      ],
+      "constants": [
+        "SP16_PANEL_DEV_PATH",
+        "SP16_PANEL_FORBIDDEN_UPDATER_DEV",
+        "SP16_PANEL_FRAME_SIZE",
+        "SP16_PANEL_CRC_OFFSET",
+        "SP16_PANEL_RX_MAGIC",
+        "SP16_PANEL_TX_MAGIC",
+        "SP16_PANEL_SYNC_MARKER",
+        "SP16_PANEL_RGB_COUNT",
+        "SP16_PANEL_RGB_BYTES",
+        "SP16_PANEL_RGB_MAX",
+        "SP16_PANEL_BRIGHTNESS_MIN",
+        "SP16_PANEL_BRIGHTNESS_MAX",
+        "SP16_PANEL_POWER_DEBOUNCE_FRAMES",
+        "SP16_PANEL_FLUSH_MIN_NS"
+      ],
+      "guardrails": [
+        "TRAP-A",
+        "TRAP-B",
+        "TRAP-C",
+        "SPI-LED-CLAMP",
+        "ZERO-FLASH"
+      ],
+      "primitiveIds": [
+        "P-12",
+        "P-13"
+      ],
+      "functionNames": [
+        "sp16_crc16_x25",
+        "sp16_panel_crc16_x25",
+        "sp16_panel_clamp_rgb",
+        "sp16_panel_clamp_brightness",
+        "sp16_panel_is_power_pressed",
+        "sp16_panel_is_hard_mute_echo",
+        "sp16_panel_rx_state_init",
+        "sp16_panel_decode_rx",
+        "sp16_panel_encode_tx",
+        "sp16_panel_open",
+        "sp16_panel_exchange",
+        "sp16_panel_close",
+        "sp16_panel_fd"
+      ],
+      "crossrefs": {
+        "stock": "EP085_Main_R PanelMiconSpiImpl @ 0x00384c00, pollLoop128B @ 0x0056d66c, 0x00508a08, 0x00508d0c, 0x0056d1b8, 0x0055767c, 0x0055f888, 0x0055d7b4; subucom_spi.h:25-76; PANELCOM1.mot / PANELCOM2.mot",
+        "livesp16": "SpiDevice.cpp:16-99; PanelLink.cpp:22-160; PanelMap.h:30-169; PanelCodec.cpp:12-282; LampSchedule.cpp:28-81; IrqPlan.cpp:78-86",
+        "bootmenu": "bootmenu/src/panel.c:132-139,172-215,228-294,303-322,360-447 (configure_device, panel_poll, panel_close, panel_standby_ack, panel_standby_now)"
+      }
+    },
+    {
+      "id": "05-touch-dsx1128-strip-ad7147",
+      "subsystemIndex": 5,
+      "title": "Resistive Touch DSX1128 & Capacitive Strip AD7147 (/dev/cdc_spi2.0)",
+      "header": "include/sp16_hal/sp16_hal_touch.h",
+      "companionHeaders": [
+        "include/sp16_hal/sp16_hal_strip.h",
+        "include/sp16_hal/sp16_hal_panel.h"
+      ],
+      "factIds": [
+        "HW-TOUCH-01",
+        "HW-TOUCH-02",
+        "HW-STRIP-01",
+        "HW-STRIP-02"
+      ],
+      "halIds": [
+        "HAL-14",
+        "HAL-16",
+        "HAL-17"
+      ],
+      "devices": [
+        "/dev/subucom_spi0.1",
+        "/dev/cdc_spi2.0",
+        "/root/data/*touchcalibration"
+      ],
+      "ioctls": [
+        "0x40017006",
+        "0x40017001",
+        "0x40047002",
+        "0x40027003",
+        "0x40047004"
+      ],
+      "constants": [
+        "SP16_TOUCH_SCREEN_W",
+        "SP16_TOUCH_SCREEN_H",
+        "SP16_TOUCH_ACTIVE_W",
+        "SP16_TOUCH_ACTIVE_H",
+        "SP16_TOUCH_ACTIVE_OFF_X",
+        "SP16_TOUCH_ACTIVE_OFF_Y",
+        "SP16_TOUCH_FACTORY_LEFT",
+        "SP16_TOUCH_FACTORY_RIGHT",
+        "SP16_TOUCH_FACTORY_TOP",
+        "SP16_TOUCH_FACTORY_BOTTOM",
+        "SP16_TOUCH_RAW_MIN_X",
+        "SP16_TOUCH_RAW_MAX_X",
+        "SP16_TOUCH_RAW_MIN_Y",
+        "SP16_TOUCH_RAW_MAX_Y",
+        "SP16_TOUCH_JUMP_MAX",
+        "SP16_TOUCH_PRESS_SAMPLES",
+        "SP16_STRIP_DEV_PATH",
+        "SP16_STRIP_IOC_WR_RESET",
+        "SP16_STRIP_FRAME_BYTES",
+        "SP16_STRIP_BPW",
+        "SP16_STRIP_INTERVAL_MS"
+      ],
+      "guardrails": [
+        "ERR-01",
+        "CDC-SPI-32",
+        "TRAP-A"
+      ],
+      "primitiveIds": [
+        "P-14",
+        "P-15"
+      ],
+      "functionNames": [
+        "sp16_touch_factory_cal",
+        "sp16_touch_cal_from_corners",
+        "sp16_touch_cal_is_valid",
+        "sp16_touch_apply_cal",
+        "sp16_touch_parse_stock_cal",
+        "sp16_touch_load_calibration",
+        "sp16_touch_init",
+        "sp16_touch_decode",
+        "sp16_strip_decode",
+        "sp16_strip_validate_ioctl",
+        "sp16_strip_open",
+        "sp16_strip_read",
+        "sp16_strip_close"
+      ],
+      "crossrefs": {
+        "stock": "EP085_Main_R 0x0055d7b4, CdcImpl_initSpi @ 0x00384364 & fn_003848c8.c:35; panelcom2_mcu FUN_0c097e (M2 IC8008); QRT1001 DWX3873 CDC ASSY IC7700 AD7147ACPZ500RL7; /root/data/*touchcalibration",
+        "livesp16": "TouchDecoder.cpp:14-104; TouchCalibrationFile.{h,cpp}; PanelMap.h:34; CdcStrip.{h,cpp}; StripCodec.h; SpiDevice.{h,cpp}:25-56; IrqPlan.{h,cpp}:30,82; ThreadMap.cpp:168",
+        "bootmenu": "bootmenu/src/panel.c:78,269-294,303-322; bootmenu/src/bm.h:65,167-175 (zero /dev/cdc_spi2.0 calls)"
+      }
+    },
+    {
+      "id": "06-display-cwx4352-gpu-backlight",
+      "subsystemIndex": 6,
+      "title": "Display CWX4352 (/dev/fb0, /dev/fb1), Vivante GC2000 GPU & Backlight",
+      "header": "include/sp16_hal/sp16_hal_display.h",
+      "companionHeaders": [
+        "include/sp16_hal/sp16_hal_backlight.h"
+      ],
+      "factIds": [
+        "HW-DISP-01",
+        "HW-GPU-01",
+        "HW-GPU-02",
+        "HW-BL-01"
+      ],
+      "halIds": [
+        "HAL-18",
+        "HAL-19",
+        "HAL-20"
+      ],
+      "devices": [
+        "/dev/fb0",
+        "/dev/fb1",
+        "/dev/galcore",
+        "/dev/backlight",
+        "/sys/class/backlight/backlight",
+        "/sys/class/backlight/pwm-backlight.1"
+      ],
+      "ioctls": [
+        "0x4600",
+        "0x4602",
+        "0x4606",
+        "0x40044620",
+        "0x40047000"
+      ],
+      "constants": [
+        "SP16_FB0_DEV_PATH",
+        "SP16_FB1_DEV_PATH",
+        "SP16_FB_WIDTH",
+        "SP16_FB_HEIGHT",
+        "SP16_FB_BPP",
+        "SP16_GPU_VRAM_CEILING_BYTES",
+        "SP16_GPU_VRAM_SAFE_BUDGET_BYTES",
+        "SP16_GPU_VBO_RING_MAX_BYTES",
+        "SP16_FBIOPAN_DISPLAY_IOCTL",
+        "SP16_FBIO_WAITFORVSYNC_IOCTL"
+      ],
+      "guardrails": [
+        "ERR-12",
+        "INV-MS-BL",
+        "VIVANTE-FB-SOFTFP"
+      ],
+      "primitiveIds": [
+        "P-16",
+        "P-17"
+      ],
+      "functionNames": [
+        "sp16_fb_select_multi_buffer",
+        "sp16_gpu_vram_budget_check",
+        "sp16_display_emergency_pan_reset_async_safe",
+        "sp16_fb_open",
+        "sp16_fb_get_info",
+        "sp16_fb_pan_and_vsync",
+        "sp16_fb_close_restore",
+        "sp16_fb_fd",
+        "sp16_gpu_load_vivante_fb"
+      ],
+      "crossrefs": {
+        "stock": "QRT1001 DWX3867 LCD ASSY (IC7000 BU90R104 LVDS0, IC7100 R1290K103A, IC7101 BD81A04EFV-M, CWX4352); galcore.ko SZ_16M (board-mx6q_sabresd.c:2018); libGAL-fb.so -> libEGL-fb.so -> libGLESv2-fb.so.2.0.0; EP085 FUN_00562be8 / 00563e9c / 00566b80 / 0056824c",
+        "livesp16": "Imx6Display.cpp:30,41-46,110-147,168-275; EglSurface.cpp:34-61,117-197; GlesRenderer.cpp:26-28,72-146,204-245; ScreenMath.h:11-30; Imx6Tuning.cpp:81-85",
+        "bootmenu": "bootmenu/src/gfx.c:188-240,257-352,585-609; bootmenu/src/backlight.c:1-69; bootmenu/src/main.c:284-293,386"
+      }
+    },
+    {
+      "id": "07-triple-ssi-alsa-akm-codecs",
+      "subsystemIndex": 7,
+      "title": "Triple-SSI ALSA Audio & AKM Codecs (AK4458VN / AK4452VN / AK5386VT)",
+      "header": "include/sp16_hal/sp16_hal_audio.h",
+      "companionHeaders": [
+        "include/sp16_hal/sp16_hal_abi_check.h",
+        "include/sp16_hal/sp16_hal_rt.h"
+      ],
+      "factIds": [
+        "HW-04-01",
+        "HW-04-02",
+        "HW-04-03",
+        "HW-04-04",
+        "HW-04-05"
+      ],
+      "halIds": [
+        "HAL-21",
+        "HAL-22",
+        "HAL-23",
+        "HAL-24",
+        "HAL-25"
+      ],
+      "devices": [
+        "hw:ak4458audio,0",
+        "hw:ak4452audio,0",
+        "hw:ak4452audio,1",
+        "/dev/snd/pcmC0D0p",
+        "/dev/snd/pcmC1D0p",
+        "/dev/snd/pcmC1D0c",
+        "/dev/snd/pcmC1D1p",
+        "/dev/snd/pcmC1D1c"
+      ],
+      "ioctls": [],
+      "constants": [
+        "SP16_AUDIO_SAMPLE_RATE",
+        "SP16_AUDIO_DEFAULT_PERIOD",
+        "SP16_AUDIO_MIN_PERIOD",
+        "SP16_AUDIO_MAX_PERIOD",
+        "SP16_AUDIO_PERIODS",
+        "SP16_AUDIO_TDM_CHANNELS",
+        "SP16_AUDIO_PHONES_HALF_GAIN",
+        "SP16_AUDIO_DECLICK_FADE_SAMPLES"
+      ],
+      "guardrails": [
+        "RED-09",
+        "ERR-02",
+        "ERR-12",
+        "MUSL-TRAP-02",
+        "MUSL-TRAP-03",
+        "MUSL-TRAP-04"
+      ],
+      "primitiveIds": [
+        "P-18",
+        "P-19"
+      ],
+      "functionNames": [
+        "sp16_audio_clamp_period",
+        "sp16_audio_stream_pcm_name",
+        "sp16_audio_pack_tdm256",
+        "sp16_audio_pack_s24_le",
+        "sp16_audio_unpack_s24_le",
+        "sp16_audio_apply_declick_fade",
+        "sp16_audio_close_ordered",
+        "sp16_audio_open",
+        "sp16_audio_start",
+        "sp16_audio_close"
+      ],
+      "crossrefs": {
+        "stock": "EP085_Main_R ALSAAudioIODevice @ 0x0058c224, silence handling @ 0x0058eea0, AudioProcessorGraph @ 0x005712cc, FPSCR=0x63000010; ak4458.c:157; imx-ssi.c:371-392 (:384); imx-ak4452.c:58-84; IC3502 CY2302SXI-1",
+        "livesp16": "CodecGroup.cpp:19-31,40-281,314-412; CodecMap.cpp:10-174; CodecMap.h:18-37; Imx6AudioSystem.cpp:38-58,94-120; Sp16Board.h:31-46; Fpu.cpp:10-23; Bootstrap.cpp:629-636",
+        "bootmenu": "bootmenu stops EP085_Main_R and releases ALSA PCM devices prior to app launch; zero snd_pcm_link in launcher"
+      }
+    },
+    {
+      "id": "08-prophet6-analog-filter-dsf",
+      "subsystemIndex": 8,
+      "title": "Dave Smith Prophet-6 Analog Filter DSF (Relays, DAC7811, Phase & Loop)",
+      "header": "include/sp16_hal/sp16_hal_dsf.h",
+      "companionHeaders": [
+        "include/sp16_hal/sp16_hal_gpio.h",
+        "include/sp16_hal/sp16_hal_audio.h"
+      ],
+      "factIds": [
+        "HW-04-06",
+        "HW-04-07",
+        "HW-04-08",
+        "HW-04-09"
+      ],
+      "halIds": [
+        "HAL-26",
+        "HAL-27",
+        "HAL-28"
+      ],
+      "devices": [
+        "/dev/dac_spi4.0",
+        "/dev/gpiodrv",
+        "hw:ak4452audio,1"
+      ],
+      "ioctls": [],
+      "constants": [
+        "SP16_DAC7811_DEV_PATH",
+        "SP16_DAC7811_MIN_CODE",
+        "SP16_DAC7811_MAX_CODE",
+        "SP16_DAC7811_IIR_TAU_MS",
+        "SP16_DAC7811_TICK_MS",
+        "SP16_DAC7811_IIR_ALPHA",
+        "SP16_DAC7811_SNAP_THRESHOLD",
+        "SP16_HAL_DSF_SEND_GAIN",
+        "SP16_HAL_DSF_RETURN_GAIN",
+        "SP16_HAL_DSF_NET_LAG_SAMPLES",
+        "SP16_HAL_DSF_PHASE_INVERTED"
+      ],
+      "guardrails": [
+        "H-05",
+        "ERR-11",
+        "DAC7811-CLAMP"
+      ],
+      "primitiveIds": [
+        "P-20",
+        "P-21",
+        "P-22"
+      ],
+      "functionNames": [
+        "sp16_dac7811_clamp_code",
+        "sp16_dac7811_clamp_float",
+        "sp16_dac7811_encode_frame",
+        "sp16_dac7811_eval_curve",
+        "sp16_dac7811_init_state",
+        "sp16_dac7811_open",
+        "sp16_dac7811_set_target_norm",
+        "sp16_dac7811_set_target_pot",
+        "sp16_dac7811_tick_3ms",
+        "sp16_dac7811_close",
+        "sp16_dsf_set_factory_test_mode",
+        "sp16_dsf_set_limiter",
+        "sp16_dsf_get_calibration",
+        "sp16_dsf_compensate_send",
+        "sp16_dsf_compensate_return",
+        "sp16_dsf_process_compensation",
+        "sp16_dsf_correlate_ping_signed"
+      ],
+      "crossrefs": {
+        "stock": "EP085_Main_R DsfHipassDacImpl::writeCv12Bit @ 0x00384a38 + LUT 0x0085d450 + FilterHandler FUN_001cf29c/001cf5cc + GpioDrvImpl @ 0x0037db48/0x005361a4; dac_spi.c:53,155-156; QRT1001 IC6400 DAC7811IDGS, RY5400/RY6200, IC5202",
+        "livesp16": "AnalogLoop.h:22-47; AnalogLoop.cpp:23-85; CodecMap.cpp:176-181; CodecMap.h:38-47; AnalogFilterSlot.cpp:95-108,170-185,308-382; CodecGroup.h:44-45; EngineHost.cpp:40-44; Mixer.cpp:162-180",
+        "bootmenu": "bootmenu --reset-hw / standby avoids reading protected /dev/gpiodrv pins 133/134"
+      }
+    },
+    {
+      "id": "09-din-midi-uart2-usbb-gadget",
+      "subsystemIndex": 9,
+      "title": "DIN MIDI (UART2), /dev/din_midi & USB-B MIDI/Mass-Storage Gadget",
+      "header": "include/sp16_hal/sp16_hal_midi.h",
+      "companionHeaders": [
+        "include/sp16_hal/sp16_hal_gpio.h"
+      ],
+      "factIds": [
+        "FACT-05-01",
+        "FACT-05-02",
+        "FACT-05-03",
+        "FACT-05-04"
+      ],
+      "halIds": [
+        "HAL-29",
+        "HAL-30",
+        "HAL-31",
+        "HAL-32",
+        "HAL-33",
+        "HAL-34"
+      ],
+      "devices": [
+        "/dev/din_midi",
+        "/dev/snd/midiC3D0",
+        "hw:3,0",
+        "/proc/midi_through",
+        "/sys/module/g_midi2",
+        "/sys/module/g_mass_storage2",
+        "/sys/class/udc/s1r72v27/state",
+        "/dev/ttymxc1"
+      ],
+      "ioctls": [
+        "0x40047000"
+      ],
+      "constants": [
+        "SP16_DIN_MIDI_DEV_PATH",
+        "SP16_DIN_MIDI_RAWMIDI_DEV",
+        "SP16_DIN_MIDI_RAWMIDI_PATH",
+        "SP16_DIN_MIDI_IOCTL_RT",
+        "SP16_DIN_MIDI_BAUD",
+        "SP16_DIN_MIDI_US_PER_BYTE",
+        "SP16_DIN_MIDI_STALE_CLOCK_NS",
+        "SP16_DIN_MIDI_EINTR_RETRIES"
+      ],
+      "guardrails": [
+        "DIN-MIDI-ORDER",
+        "H-05",
+        "ZERO-FLASH"
+      ],
+      "primitiveIds": [
+        "P-23",
+        "P-24",
+        "P-25"
+      ],
+      "functionNames": [
+        "sp16_din_midi_encode_realtime",
+        "sp16_din_midi_encode_spp",
+        "sp16_din_midi_open",
+        "sp16_din_midi_send_realtime",
+        "sp16_din_midi_send_spp",
+        "sp16_din_midi_set_thru",
+        "sp16_din_midi_budget_tick",
+        "sp16_din_midi_close",
+        "sp16_usbb_get_mode",
+        "sp16_usbb_set_mode",
+        "sp16_usbb_is_power_inhibited",
+        "sp16_usb_midi_enumerate",
+        "sp16_usb_midi_watch_uevent"
+      ],
+      "crossrefs": {
+        "stock": "EP085_Main_R DinMidi_openPort @ 0x00149128, DinMidi_ioDispatch @ 0x0014b648, MidiSender::onTimerCallback @ 0x001493f0, ui::UsbStorageManager @ 0x00380888; din-midi.c:820; midi_thru.ko; /root/pdj/usb_gadget.sh; g_midi2.ko (VID 0x2B73/PID 0x0015); g_mass_storage2.ko",
+        "livesp16": "Imx6MidiSystem.cpp:35-147; UnitMidi.cpp:21-63; UsbGadget.cpp:23-122; RawMidi.cpp:149-205; DinBudget.h:12-43; Writer.cpp:166-225; PortManager.cpp:369-382; Uevent.h:19-74",
+        "bootmenu": "bootmenu/image/launcher.sh:10-12; bootmenu/USAGE.md:147-156 (non-blocking shutdown/teardown)"
+      }
+    },
+    {
+      "id": "10-ethernet-pdjl-ableton-usba-host",
+      "subsystemIndex": 10,
+      "title": "Ethernet LAN8720A, Pro DJ Link, Ableton Link (Future) & USB-A Host",
+      "header": "include/sp16_hal/sp16_hal_network.h",
+      "companionHeaders": [
+        "include/sp16_hal/sp16_hal_storage.h"
+      ],
+      "factIds": [
+        "FACT-05-05",
+        "FACT-05-06",
+        "FACT-05-07",
+        "FACT-05-08"
+      ],
+      "halIds": [
+        "HAL-35",
+        "HAL-36",
+        "HAL-37"
+      ],
+      "devices": [
+        "/sys/class/net/eth0/carrier",
+        "/proc/udev_usb1",
+        "/media/*"
+      ],
+      "ioctls": [],
+      "constants": [
+        "SP16_NET_PHY_SPEED_100M",
+        "SP16_NET_GIGABIT_CAPABLE",
+        "SP16_NET_PHYAD",
+        "SP16_PDJL_PORT_ANNOUNCE",
+        "SP16_PDJL_PORT_BEAT",
+        "SP16_PDJL_PORT_STATUS",
+        "SP16_PDJL_MAGIC",
+        "SP16_PDJL_MAGIC_LEN",
+        "SP16_PDJL_MAX_PEERS",
+        "SP16_SYNC_BPM_MIN",
+        "SP16_SYNC_BPM_MAX",
+        "SP16_SYNC_MAX_STEP_RATIO",
+        "SP16_SYNC_FLOOD_WINDOW_NS",
+        "SP16_SYNC_FLOOD_MAX_PKTS"
+      ],
+      "abletonLink": "future_roadmap",
+      "guardrails": [
+        "SYNC_GUARD",
+        "STAGE_LOCK",
+        "IPV4-ONLY"
+      ],
+      "primitiveIds": [
+        "P-26",
+        "P-27"
+      ],
+      "functionNames": [
+        "sp16_sync_guard_init",
+        "sp16_sync_guard_check",
+        "sp16_net_probe_eth0",
+        "sp16_net_bind_pdjl_udp",
+        "sp16_pdjl_validate_packet",
+        "sp16_ableton_link_init",
+        "sp16_ableton_link_poll"
+      ],
+      "crossrefs": {
+        "stock": "EP085_Main_R NetworkAutoIp @ 0x0051d454, NetworkManager @ 0x00522aa0, UdpServer::handleProDjLinkPacket @ 0x0050c330, ProDjLink @ 0x00511210, UsbStorageManager_openUdevUsb1 @ 0x00382da8; IC2602 LAN8720A-CP; IC502 TPS2557DRB",
+        "livesp16": "Socket.cpp:48-160; PdjlPackets.{h,cpp}:1-91; ProDjLink.{h,cpp}:44-271; Imx6Storage.cpp:43-110; LinuxStorage.cpp:111-219",
+        "bootmenu": "eth0:16 (169.254.16.16/16) watcher every 5s in bootmenu/USAGE.md:113-120,137; bootmenu/image/launcher.sh:740-800"
+      }
+    },
+    {
+      "id": "11-storage-boot-kexec",
+      "subsystemIndex": 11,
+      "title": "Storage (eMMC / FAT32), Bootmenu Contract & Volatile kexec_ram.ko",
+      "header": "include/sp16_hal/sp16_hal_storage.h",
+      "companionHeaders": [
+        "include/sp16_hal/sp16_hal_power.h"
+      ],
+      "factIds": [
+        "FACT-06-01",
+        "FACT-06-02",
+        "FACT-06-03",
+        "FACT-06-04",
+        "FACT-06-05",
+        "FACT-06-06",
+        "FACT-06-07"
+      ],
+      "halIds": [
+        "HAL-37",
+        "HAL-38",
+        "HAL-39",
+        "HAL-40",
+        "HAL-41",
+        "HAL-42",
+        "HAL-43",
+        "HAL-44"
+      ],
+      "devices": [
+        "/mnt/emmc",
+        "/media/*",
+        "/root/data",
+        "/proc/self/mountinfo",
+        "/proc/mounts",
+        "/dev/console",
+        "/dev/mtd*",
+        "/dev/ubi*",
+        "/dev/mmcblk0*"
+      ],
+      "ioctls": [],
+      "constants": [
+        "SP16_EXPECTED_KEXEC_VERMAGIC"
+      ],
+      "guardrails": [
+        "ZERO-FLASH",
+        "INV-HW-01",
+        "FAT32-ATOMIC-COMMIT",
+        "KEXEC-VERMAGIC"
+      ],
+      "primitiveIds": [
+        "P-28",
+        "P-29",
+        "P-30"
+      ],
+      "functionNames": [
+        "sp16_storage_is_forbidden_device",
+        "sp16_storage_validate_device_path",
+        "sp16_boot_detect_env",
+        "sp16_storage_safe_eject",
+        "sp16_storage_remount_ro_all",
+        "sp16_atomic_commit_file",
+        "sp16_kexec_preflight"
+      ],
+      "crossrefs": {
+        "stock": "12-usb-memory-auto-mount.rules -> /media/usb1/sda1; /root/pdj/decrypt_autoexec.sh; /etc/rc.d/rcS; Linux 3.0.101-2790-gc248ed7 #4 SMP PREEMPT (CONFIG_MODVERSIONS=y, VMSPLIT_2G=y, U-Boot loadaddr=0x10007fc0); EP085 UsbCautionMng & atomic project save",
+        "livesp16": "Imx6Storage.cpp:24-110; LinuxStorage.cpp:111-219; AtomicWriter.{h,cpp}:1-248; Imx6Platform.cpp:142-150; Bootstrap.cpp:124-128,421-427",
+        "bootmenu": "BOOTMENU_UNIT, BOOTMENU_STICK, BOOTMENU_APP_ID, BOOTMENU_STANDBY_READY, tmpfs 128m, bootmenu/image/autoexec.sh:1-22, bootmenu/image/launcher.sh:738-867,934-1015, bootmenu/src/main.c:74-97, bootmenu/src/crypt.c:1-100"
+      }
+    },
+    {
+      "id": "12-pcb-bom-connectors-diagnostics",
+      "subsystemIndex": 12,
+      "title": "PCB Topology (14 PCBs), QRT1001 BOM, Board Probe & Safety Guardrails",
+      "header": "include/sp16_hal/sp16_hal_board.h",
+      "companionHeaders": [
+        "include/sp16_hal/sp16_hal.h"
+      ],
+      "factIds": [
+        "FACT-06-08",
+        "FACT-06-09",
+        "FACT-06-10",
+        "FACT-06-11"
+      ],
+      "halIds": [
+        "HAL-45"
+      ],
+      "devices": [
+        "/proc/device-tree/model",
+        "/sys/kernel/debug/gpio",
+        "/dev/gpiodrv",
+        "/dev/backlight",
+        "/dev/subucom_spi0.1",
+        "/dev/cdc_spi2.0",
+        "/dev/dac_spi4.0"
+      ],
+      "ioctls": [
+        "0x40047000",
+        "0x40017006"
+      ],
+      "constants": [
+        "SP16_QRT1001_PCB_COUNT",
+        "SP16_QRT1001_AUDIO_MCLK_HZ",
+        "SP16_QRT1001_FAULT_DET_RAILS",
+        "SP16_QRT1001_FAULT_DET_TIMEOUT_MS",
+        "SP16_QRT1001_UNSPECIFIED_TAG"
+      ],
+      "guardrails": [
+        "H-05",
+        "ERR-11",
+        "ERR-12",
+        "INV-MS-BL",
+        "INV-MS-WDG",
+        "CDC-SPI-32",
+        "ZERO-FLASH",
+        "SPI-LED-CLAMP",
+        "DAC7811-CLAMP"
+      ],
+      "primitiveIds": [
+        "P-31",
+        "P-32"
+      ],
+      "functionNames": [
+        "sp16_hal_is_safety_error",
+        "sp16_board_probe",
+        "sp16_board_model_name",
+        "sp16_board_query_qrt1001_metadata",
+        "sp16_board_is_part_unspecified_in_qrt1001",
+        "sp16_safety_validate_path",
+        "sp16_safety_validate_ioctl"
+      ],
+      "crossrefs": {
+        "stock": "QRT1001 Service Manual DWX3864..DWX3878 (14 PCBs, 97 BOM components, 20 CN* connectors, FAULT_DET 8 rails/400 ms, Test Mode PAGE 0..12, Update Mode MODE+HOLD); Megasonda v4.0.0 D1..D8; --dsi-probe v2",
+        "livesp16": "AnalogLoop.cpp:23-85; Imx6Display.cpp:41-46,133-139; SpiDevice.h:25-55; Sp16Board.h",
+        "bootmenu": "bootmenu/src/unit.c; bootmenu/src/backlight.c:52-69; bootmenu/src/panel.c"
+      }
+    }
+  ],
+  "exports": {
+    "headers": [
+      "include/sp16_hal/sp16_hal.h",
+      "include/sp16_hal/sp16_hal_abi_check.h",
+      "include/sp16_hal/sp16_hal_types.h",
+      "include/sp16_hal/sp16_hal_rt.h",
+      "include/sp16_hal/sp16_hal_power.h",
+      "include/sp16_hal/sp16_hal_gpio.h",
+      "include/sp16_hal/sp16_hal_backlight.h",
+      "include/sp16_hal/sp16_hal_panel.h",
+      "include/sp16_hal/sp16_hal_touch.h",
+      "include/sp16_hal/sp16_hal_strip.h",
+      "include/sp16_hal/sp16_hal_display.h",
+      "include/sp16_hal/sp16_hal_audio.h",
+      "include/sp16_hal/sp16_hal_dsf.h",
+      "include/sp16_hal/sp16_hal_midi.h",
+      "include/sp16_hal/sp16_hal_network.h",
+      "include/sp16_hal/sp16_hal_storage.h",
+      "include/sp16_hal/sp16_hal_board.h",
+      "include/sp16_hal/cpp/sp16_hal.hpp"
+    ],
+    "c11Functions": [
+      {
+        "name": "sp16_hal_strerror",
+        "header": "sp16_hal_types.h",
+        "subsystem": "01-soc-cpu-abi-rt-smp",
+        "signature": "const char *sp16_hal_strerror(sp16_status_t status)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_hal_is_safety_error",
+        "header": "sp16_hal_types.h",
+        "subsystem": "12-pcb-bom-connectors-diagnostics",
+        "signature": "bool sp16_hal_is_safety_error(sp16_status_t status)",
+        "guardrailIds": [
+          "H-05",
+          "ERR-11",
+          "ERR-12",
+          "INV-MS-BL",
+          "INV-MS-WDG",
+          "CDC-SPI-32",
+          "ZERO-FLASH"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_last_errno",
+        "header": "sp16_hal_types.h",
+        "subsystem": "01-soc-cpu-abi-rt-smp",
+        "signature": "int sp16_last_errno(void)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_set_last_errno",
+        "header": "sp16_hal_types.h",
+        "subsystem": "01-soc-cpu-abi-rt-smp",
+        "signature": "void sp16_set_last_errno(int err)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_default_io_ops",
+        "header": "sp16_hal_types.h",
+        "subsystem": "01-soc-cpu-abi-rt-smp",
+        "signature": "const sp16_io_ops_t *sp16_default_io_ops(void)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_flock_acquire",
+        "header": "sp16_hal_types.h",
+        "subsystem": "01-soc-cpu-abi-rt-smp",
+        "signature": "sp16_status_t sp16_flock_acquire(const char *subsys, const sp16_io_ops_t *ops, int *out_lock_fd)",
+        "guardrailIds": [
+          "HW-OWNERSHIP-FLOCK"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_flock_release",
+        "header": "sp16_hal_types.h",
+        "subsystem": "01-soc-cpu-abi-rt-smp",
+        "signature": "void sp16_flock_release(int *lock_fd, const sp16_io_ops_t *ops)",
+        "guardrailIds": [
+          "HW-OWNERSHIP-FLOCK"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_rt_enable_fpu_ftz_dn",
+        "header": "sp16_hal_rt.h",
+        "subsystem": "01-soc-cpu-abi-rt-smp",
+        "signature": "uint32_t sp16_rt_enable_fpu_ftz_dn(void)",
+        "guardrailIds": [
+          "RED-08"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_rt_fpu_enable_ftz_dn",
+        "header": "sp16_hal_rt.h",
+        "subsystem": "01-soc-cpu-abi-rt-smp",
+        "signature": "uint32_t sp16_rt_fpu_enable_ftz_dn(void)",
+        "guardrailIds": [
+          "RED-08"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_fpu_enable_ftz_dn",
+        "header": "sp16_hal_rt.h",
+        "subsystem": "01-soc-cpu-abi-rt-smp",
+        "signature": "uint32_t sp16_fpu_enable_ftz_dn(void)",
+        "guardrailIds": [
+          "RED-08"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_fpu_guard_enter",
+        "header": "sp16_hal_rt.h",
+        "subsystem": "01-soc-cpu-abi-rt-smp",
+        "signature": "sp16_fpu_guard_t sp16_fpu_guard_enter(void)",
+        "guardrailIds": [
+          "RED-08"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_fpu_guard_leave",
+        "header": "sp16_hal_rt.h",
+        "subsystem": "01-soc-cpu-abi-rt-smp",
+        "signature": "void sp16_fpu_guard_leave(sp16_fpu_guard_t *guard)",
+        "guardrailIds": [
+          "RED-08"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_rt_lock_memory",
+        "header": "sp16_hal_rt.h",
+        "subsystem": "01-soc-cpu-abi-rt-smp",
+        "signature": "sp16_status_t sp16_rt_lock_memory(int mlock_flags, const sp16_io_ops_t *ops)",
+        "guardrailIds": [
+          "ERR-12"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_mem_lock_rt",
+        "header": "sp16_hal_rt.h",
+        "subsystem": "01-soc-cpu-abi-rt-smp",
+        "signature": "sp16_status_t sp16_mem_lock_rt(int mlock_flags, const sp16_io_ops_t *ops)",
+        "guardrailIds": [
+          "ERR-12"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_rt_lock_memory_surgical",
+        "header": "sp16_hal_rt.h",
+        "subsystem": "01-soc-cpu-abi-rt-smp",
+        "signature": "sp16_status_t sp16_rt_lock_memory_surgical(const sp16_io_ops_t *ops)",
+        "guardrailIds": [
+          "ERR-12"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_rt_set_thread_affinity",
+        "header": "sp16_hal_rt.h",
+        "subsystem": "01-soc-cpu-abi-rt-smp",
+        "signature": "sp16_status_t sp16_rt_set_thread_affinity(int cpu_core)",
+        "guardrailIds": [
+          "SMP-PINNING"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_rt_set_fifo",
+        "header": "sp16_hal_rt.h",
+        "subsystem": "01-soc-cpu-abi-rt-smp",
+        "signature": "sp16_status_t sp16_rt_set_fifo(int priority)",
+        "guardrailIds": [
+          "MUSL-TRAP-01"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_rt_pthread_attr_init_safe",
+        "header": "sp16_hal_rt.h",
+        "subsystem": "01-soc-cpu-abi-rt-smp",
+        "signature": "sp16_status_t sp16_rt_pthread_attr_init_safe(pthread_attr_t *attr, size_t stack_bytes)",
+        "guardrailIds": [
+          "MUSL-TRAP-02"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_rt_thread_create",
+        "header": "sp16_hal_rt.h",
+        "subsystem": "01-soc-cpu-abi-rt-smp",
+        "signature": "sp16_status_t sp16_rt_thread_create(pthread_t *out_thread, size_t stack_bytes, int cpu_core, int fifo_prio, sp16_rt_thread_fn fn, void *arg)",
+        "guardrailIds": [
+          "MUSL-TRAP-01",
+          "MUSL-TRAP-02",
+          "RED-08"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_rt_apply_current_thread",
+        "header": "sp16_hal_rt.h",
+        "subsystem": "01-soc-cpu-abi-rt-smp",
+        "signature": "sp16_status_t sp16_rt_apply_current_thread(int cpu_core, int fifo_prio)",
+        "guardrailIds": [
+          "MUSL-TRAP-01",
+          "RED-08"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_smp_apply_irq_and_kthread_plan",
+        "header": "sp16_hal_rt.h",
+        "subsystem": "01-soc-cpu-abi-rt-smp",
+        "signature": "sp16_status_t sp16_smp_apply_irq_and_kthread_plan(const sp16_io_ops_t *ops)",
+        "guardrailIds": [
+          "SMP-PINNING"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_smp_restore_irqs",
+        "header": "sp16_hal_rt.h",
+        "subsystem": "01-soc-cpu-abi-rt-smp",
+        "signature": "sp16_status_t sp16_smp_restore_irqs(const sp16_io_ops_t *ops)",
+        "guardrailIds": [
+          "SMP-PINNING"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_clock_monotonic_ns",
+        "header": "sp16_hal_rt.h",
+        "subsystem": "01-soc-cpu-abi-rt-smp",
+        "signature": "uint64_t sp16_clock_monotonic_ns(const sp16_io_ops_t *ops)",
+        "guardrailIds": [
+          "NO-ARM-VDSO"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_clock_wall_is_trusted",
+        "header": "sp16_hal_rt.h",
+        "subsystem": "01-soc-cpu-abi-rt-smp",
+        "signature": "bool sp16_clock_wall_is_trusted(uint64_t unix_ns)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_power_enter_standby",
+        "header": "sp16_hal_power.h",
+        "subsystem": "02-power-pmic-standby-bootmenu-handoff",
+        "signature": "sp16_status_t sp16_power_enter_standby(const sp16_power_standby_config_t *cfg, sp16_power_standby_result_t *out_res, const sp16_io_ops_t *ops)",
+        "guardrailIds": [
+          "INV-HW-06",
+          "RED-09",
+          "TRAP-C"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_emergency_signal_safe_reset",
+        "header": "sp16_hal_power.h",
+        "subsystem": "02-power-pmic-standby-bootmenu-handoff",
+        "signature": "sp16_status_t sp16_emergency_signal_safe_reset(int panel_fd, int fb_fd)",
+        "guardrailIds": [
+          "ASYNC-SIGNAL-SAFE"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_watchdog_forbid_open",
+        "header": "sp16_hal_power.h",
+        "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+        "signature": "sp16_status_t sp16_watchdog_forbid_open(const char *path, bool supervised_explicit)",
+        "guardrailIds": [
+          "INV-MS-WDG"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_liveness_heartbeat_tick",
+        "header": "sp16_hal_power.h",
+        "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+        "signature": "sp16_status_t sp16_liveness_heartbeat_tick(uint32_t cpu_pct_x10, uint64_t voluntary_ctxt_switches)",
+        "guardrailIds": [
+          "INV-MS-WDG"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_gpio_is_protected_pin",
+        "header": "sp16_hal_gpio.h",
+        "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+        "signature": "bool sp16_gpio_is_protected_pin(uint32_t pin)",
+        "guardrailIds": [
+          "H-05"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_gpio_read_forbidden",
+        "header": "sp16_hal_gpio.h",
+        "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+        "signature": "sp16_status_t sp16_gpio_read_forbidden(uint32_t pin, uint8_t *out_val)",
+        "guardrailIds": [
+          "H-05"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_gpio_read",
+        "header": "sp16_hal_gpio.h",
+        "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+        "signature": "sp16_status_t sp16_gpio_read(uint32_t pin, uint8_t *out_val)",
+        "guardrailIds": [
+          "H-05"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_gpio_open_wo",
+        "header": "sp16_hal_gpio.h",
+        "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+        "signature": "sp16_status_t sp16_gpio_open_wo(uint32_t policy_flags, const sp16_io_ops_t *ops)",
+        "guardrailIds": [
+          "H-05",
+          "ERR-11"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_gpio_close",
+        "header": "sp16_hal_gpio.h",
+        "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+        "signature": "sp16_status_t sp16_gpio_close(void)",
+        "guardrailIds": [
+          "H-05"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_gpio_write_shadowed",
+        "header": "sp16_hal_gpio.h",
+        "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+        "signature": "sp16_status_t sp16_gpio_write_shadowed(uint32_t pin, uint8_t value)",
+        "guardrailIds": [
+          "H-05",
+          "ERR-11"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_gpio_write",
+        "header": "sp16_hal_gpio.h",
+        "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+        "signature": "sp16_status_t sp16_gpio_write(uint32_t pin, uint8_t value)",
+        "guardrailIds": [
+          "H-05",
+          "ERR-11"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_gpio_get_shadow",
+        "header": "sp16_hal_gpio.h",
+        "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+        "signature": "sp16_status_t sp16_gpio_get_shadow(uint32_t pin, uint8_t *out_val)",
+        "guardrailIds": [
+          "H-05"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_gpio_set_policy_flags",
+        "header": "sp16_hal_gpio.h",
+        "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+        "signature": "sp16_status_t sp16_gpio_set_policy_flags(uint32_t policy_flags)",
+        "guardrailIds": [
+          "ERR-11"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_gpio_inspect_debugfs",
+        "header": "sp16_hal_gpio.h",
+        "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+        "signature": "sp16_status_t sp16_gpio_inspect_debugfs(char *out_buf, size_t buf_len, size_t *out_bytes, const sp16_io_ops_t *ops)",
+        "guardrailIds": [
+          "H-05"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_backlight_is_unsafe_path",
+        "header": "sp16_hal_backlight.h",
+        "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+        "signature": "bool sp16_backlight_is_unsafe_path(const char *path)",
+        "guardrailIds": [
+          "INV-MS-BL"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_backlight_is_pwm_legacy_path",
+        "header": "sp16_hal_backlight.h",
+        "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+        "signature": "bool sp16_backlight_is_pwm_legacy_path(const char *path)",
+        "guardrailIds": [
+          "INV-MS-BL"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_backlight_validate_path",
+        "header": "sp16_hal_backlight.h",
+        "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+        "signature": "sp16_status_t sp16_backlight_validate_path(const char *path, bool allow_pwm_sysfs)",
+        "guardrailIds": [
+          "INV-MS-BL"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_backlight_step_to_raw",
+        "header": "sp16_hal_backlight.h",
+        "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+        "signature": "sp16_status_t sp16_backlight_step_to_raw(int step_1_to_5, uint32_t *out_raw)",
+        "guardrailIds": [
+          "INV-MS-BL"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_backlight_clamp_raw",
+        "header": "sp16_hal_backlight.h",
+        "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+        "signature": "uint32_t sp16_backlight_clamp_raw(int raw_value)",
+        "guardrailIds": [
+          "INV-MS-BL"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_backlight_open",
+        "header": "sp16_hal_backlight.h",
+        "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+        "signature": "sp16_status_t sp16_backlight_open(sp16_backlight_t **out_bl, bool allow_pwm_sysfs, const sp16_io_ops_t *ops)",
+        "guardrailIds": [
+          "INV-MS-BL"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_backlight_set_step",
+        "header": "sp16_hal_backlight.h",
+        "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+        "signature": "sp16_status_t sp16_backlight_set_step(sp16_backlight_t *bl, int step_1_to_5)",
+        "guardrailIds": [
+          "INV-MS-BL"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_backlight_set_raw",
+        "header": "sp16_hal_backlight.h",
+        "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+        "signature": "sp16_status_t sp16_backlight_set_raw(sp16_backlight_t *bl, uint32_t raw_value)",
+        "guardrailIds": [
+          "INV-MS-BL"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_backlight_close",
+        "header": "sp16_hal_backlight.h",
+        "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+        "signature": "sp16_status_t sp16_backlight_close(sp16_backlight_t *bl)",
+        "guardrailIds": [
+          "INV-MS-BL"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_backlight_parse_stock_dat",
+        "header": "sp16_hal_backlight.h",
+        "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+        "signature": "sp16_status_t sp16_backlight_parse_stock_dat(const uint8_t *buf, size_t len, int *out_step_1_to_5)",
+        "guardrailIds": [
+          "INV-MS-BL"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_backlight_restore_user_pref",
+        "header": "sp16_hal_backlight.h",
+        "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+        "signature": "sp16_status_t sp16_backlight_restore_user_pref(sp16_backlight_t *bl, const char *dat_path, int fallback_step)",
+        "guardrailIds": [
+          "INV-MS-BL"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_crc16_x25",
+        "header": "sp16_hal_panel.h",
+        "subsystem": "04-front-panel-mcus-subucom-spi",
+        "signature": "uint16_t sp16_crc16_x25(const uint8_t *buf, size_t len)",
+        "guardrailIds": [
+          "CRC-16-X25"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_panel_crc16_x25",
+        "header": "sp16_hal_panel.h",
+        "subsystem": "04-front-panel-mcus-subucom-spi",
+        "signature": "uint16_t sp16_panel_crc16_x25(const uint8_t *buf, size_t len)",
+        "guardrailIds": [
+          "CRC-16-X25"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_panel_clamp_rgb",
+        "header": "sp16_hal_panel.h",
+        "subsystem": "04-front-panel-mcus-subucom-spi",
+        "signature": "uint8_t sp16_panel_clamp_rgb(int value)",
+        "guardrailIds": [
+          "SPI-LED-CLAMP"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_panel_clamp_brightness",
+        "header": "sp16_hal_panel.h",
+        "subsystem": "04-front-panel-mcus-subucom-spi",
+        "signature": "uint8_t sp16_panel_clamp_brightness(int value)",
+        "guardrailIds": [
+          "SPI-LED-CLAMP"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_panel_is_power_pressed",
+        "header": "sp16_hal_panel.h",
+        "subsystem": "04-front-panel-mcus-subucom-spi",
+        "signature": "bool sp16_panel_is_power_pressed(const uint8_t rx[128])",
+        "guardrailIds": [
+          "RX5-BIT4-POWER"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_panel_is_hard_mute_echo",
+        "header": "sp16_hal_panel.h",
+        "subsystem": "04-front-panel-mcus-subucom-spi",
+        "signature": "bool sp16_panel_is_hard_mute_echo(const uint8_t rx[128])",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_panel_rx_state_init",
+        "header": "sp16_hal_panel.h",
+        "subsystem": "04-front-panel-mcus-subucom-spi",
+        "signature": "void sp16_panel_rx_state_init(sp16_panel_rx_state_t *state)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_panel_decode_rx",
+        "header": "sp16_hal_panel.h",
+        "subsystem": "04-front-panel-mcus-subucom-spi",
+        "signature": "sp16_status_t sp16_panel_decode_rx(sp16_panel_rx_state_t *state, const uint8_t rx[128], sp16_panel_decoded_t *out)",
+        "guardrailIds": [
+          "CRC-16-X25",
+          "RX5-BIT4-POWER"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_panel_encode_tx",
+        "header": "sp16_hal_panel.h",
+        "subsystem": "04-front-panel-mcus-subucom-spi",
+        "signature": "sp16_status_t sp16_panel_encode_tx(const sp16_panel_tx_cmd_t *cmd, uint8_t tx[128])",
+        "guardrailIds": [
+          "SPI-LED-CLAMP",
+          "CRC-16-X25"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_panel_open",
+        "header": "sp16_hal_panel.h",
+        "subsystem": "04-front-panel-mcus-subucom-spi",
+        "signature": "sp16_status_t sp16_panel_open(sp16_panel_t **out_panel, const sp16_io_ops_t *ops)",
+        "guardrailIds": [
+          "TRAP-A",
+          "TRAP-B",
+          "ZERO-FLASH"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_panel_exchange",
+        "header": "sp16_hal_panel.h",
+        "subsystem": "04-front-panel-mcus-subucom-spi",
+        "signature": "sp16_status_t sp16_panel_exchange(sp16_panel_t *panel, const uint8_t tx[128], uint8_t rx[128], int timeout_ms)",
+        "guardrailIds": [
+          "TRAP-B",
+          "SPI-LED-CLAMP"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_panel_close",
+        "header": "sp16_hal_panel.h",
+        "subsystem": "04-front-panel-mcus-subucom-spi",
+        "signature": "sp16_status_t sp16_panel_close(sp16_panel_t *panel, bool enforce_trap_c_flush)",
+        "guardrailIds": [
+          "TRAP-A",
+          "TRAP-C"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_panel_fd",
+        "header": "sp16_hal_panel.h",
+        "subsystem": "04-front-panel-mcus-subucom-spi",
+        "signature": "int sp16_panel_fd(const sp16_panel_t *panel)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_touch_factory_cal",
+        "header": "sp16_hal_touch.h",
+        "subsystem": "05-touch-dsx1128-strip-ad7147",
+        "signature": "void sp16_touch_factory_cal(sp16_touch_cal_t *out_cal)",
+        "guardrailIds": [
+          "ERR-01"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_touch_cal_from_corners",
+        "header": "sp16_hal_touch.h",
+        "subsystem": "05-touch-dsx1128-strip-ad7147",
+        "signature": "void sp16_touch_cal_from_corners(float raw_left, float raw_right, float raw_top, float raw_bottom, sp16_touch_cal_t *out_cal)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_touch_cal_is_valid",
+        "header": "sp16_hal_touch.h",
+        "subsystem": "05-touch-dsx1128-strip-ad7147",
+        "signature": "bool sp16_touch_cal_is_valid(const sp16_touch_cal_t *cal)",
+        "guardrailIds": [
+          "DET-MATRIX-GUARD"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_touch_apply_cal",
+        "header": "sp16_hal_touch.h",
+        "subsystem": "05-touch-dsx1128-strip-ad7147",
+        "signature": "void sp16_touch_apply_cal(const sp16_touch_cal_t *cal, uint16_t raw_x, uint16_t raw_y, float *out_x, float *out_y)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_touch_parse_stock_cal",
+        "header": "sp16_hal_touch.h",
+        "subsystem": "05-touch-dsx1128-strip-ad7147",
+        "signature": "sp16_status_t sp16_touch_parse_stock_cal(const char *text, size_t len, sp16_touch_cal_t *out_cal)",
+        "guardrailIds": [
+          "DET-MATRIX-GUARD"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_touch_load_calibration",
+        "header": "sp16_hal_touch.h",
+        "subsystem": "05-touch-dsx1128-strip-ad7147",
+        "signature": "sp16_status_t sp16_touch_load_calibration(const char *path, sp16_touch_cal_t *out_cal, const sp16_io_ops_t *ops)",
+        "guardrailIds": [
+          "DET-MATRIX-GUARD"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_touch_init",
+        "header": "sp16_hal_touch.h",
+        "subsystem": "05-touch-dsx1128-strip-ad7147",
+        "signature": "sp16_status_t sp16_touch_init(sp16_touch_state_t *state, uint8_t release_samples)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_touch_decode",
+        "header": "sp16_hal_touch.h",
+        "subsystem": "05-touch-dsx1128-strip-ad7147",
+        "signature": "sp16_status_t sp16_touch_decode(sp16_touch_state_t *state, const sp16_touch_cal_t *cal, const uint8_t rx[128], sp16_touch_event_t *out_evt)",
+        "guardrailIds": [
+          "ERR-01",
+          "JUMP-MAX-48"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_strip_decode",
+        "header": "sp16_hal_strip.h",
+        "subsystem": "05-touch-dsx1128-strip-ad7147",
+        "signature": "sp16_status_t sp16_strip_decode(const uint8_t raw4[4], sp16_strip_sample_t *out_sample)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_strip_validate_ioctl",
+        "header": "sp16_hal_strip.h",
+        "subsystem": "05-touch-dsx1128-strip-ad7147",
+        "signature": "sp16_status_t sp16_strip_validate_ioctl(unsigned long request)",
+        "guardrailIds": [
+          "CDC-SPI-32"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_strip_open",
+        "header": "sp16_hal_strip.h",
+        "subsystem": "05-touch-dsx1128-strip-ad7147",
+        "signature": "sp16_status_t sp16_strip_open(sp16_strip_t **out_strip, const sp16_io_ops_t *ops)",
+        "guardrailIds": [
+          "CDC-SPI-32",
+          "TRAP-A"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_strip_read",
+        "header": "sp16_hal_strip.h",
+        "subsystem": "05-touch-dsx1128-strip-ad7147",
+        "signature": "sp16_status_t sp16_strip_read(sp16_strip_t *strip, sp16_strip_sample_t *out_sample, int timeout_ms)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_strip_close",
+        "header": "sp16_hal_strip.h",
+        "subsystem": "05-touch-dsx1128-strip-ad7147",
+        "signature": "sp16_status_t sp16_strip_close(sp16_strip_t *strip)",
+        "guardrailIds": [
+          "TRAP-A"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_fb_select_multi_buffer",
+        "header": "sp16_hal_display.h",
+        "subsystem": "06-display-cwx4352-gpu-backlight",
+        "signature": "uint32_t sp16_fb_select_multi_buffer(uint32_t yres, uint32_t yres_virtual, uint32_t line_length, uint32_t smem_len)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_gpu_vram_budget_check",
+        "header": "sp16_hal_display.h",
+        "subsystem": "06-display-cwx4352-gpu-backlight",
+        "signature": "sp16_status_t sp16_gpu_vram_budget_check(size_t total_vram_bytes, size_t vbo_ring_bytes)",
+        "guardrailIds": [
+          "GPU-VRAM-SZ16M"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_display_emergency_pan_reset_async_safe",
+        "header": "sp16_hal_display.h",
+        "subsystem": "06-display-cwx4352-gpu-backlight",
+        "signature": "sp16_status_t sp16_display_emergency_pan_reset_async_safe(int fb_fd)",
+        "guardrailIds": [
+          "ASYNC-SIGNAL-SAFE"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_fb_open",
+        "header": "sp16_hal_display.h",
+        "subsystem": "06-display-cwx4352-gpu-backlight",
+        "signature": "sp16_status_t sp16_fb_open(sp16_fb_t **out_fb, bool enable_fb1_overlay_800x480, const sp16_io_ops_t *ops)",
+        "guardrailIds": [],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_fb_get_info",
+        "header": "sp16_hal_display.h",
+        "subsystem": "06-display-cwx4352-gpu-backlight",
+        "signature": "sp16_status_t sp16_fb_get_info(const sp16_fb_t *fb, sp16_fb_info_t *out_info)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_fb_pan_and_vsync",
+        "header": "sp16_hal_display.h",
+        "subsystem": "06-display-cwx4352-gpu-backlight",
+        "signature": "sp16_status_t sp16_fb_pan_and_vsync(sp16_fb_t *fb, uint32_t xoffset, uint32_t yoffset)",
+        "guardrailIds": [],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_fb_close_restore",
+        "header": "sp16_hal_display.h",
+        "subsystem": "06-display-cwx4352-gpu-backlight",
+        "signature": "sp16_status_t sp16_fb_close_restore(sp16_fb_t *fb, sp16_fb_restore_mode_t mode)",
+        "guardrailIds": [],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_fb_fd",
+        "header": "sp16_hal_display.h",
+        "subsystem": "06-display-cwx4352-gpu-backlight",
+        "signature": "int sp16_fb_fd(const sp16_fb_t *fb)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_gpu_load_vivante_fb",
+        "header": "sp16_hal_display.h",
+        "subsystem": "06-display-cwx4352-gpu-backlight",
+        "signature": "sp16_status_t sp16_gpu_load_vivante_fb(void)",
+        "guardrailIds": [
+          "VIVANTE-FB-SOFTFP",
+          "ERR-12"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_audio_clamp_period",
+        "header": "sp16_hal_audio.h",
+        "subsystem": "07-triple-ssi-alsa-akm-codecs",
+        "signature": "uint32_t sp16_audio_clamp_period(uint32_t period_frames)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_audio_stream_pcm_name",
+        "header": "sp16_hal_audio.h",
+        "subsystem": "07-triple-ssi-alsa-akm-codecs",
+        "signature": "const char *sp16_audio_stream_pcm_name(sp16_audio_stream_id_t stream_id)",
+        "guardrailIds": [
+          "RED-09"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_audio_pack_tdm256",
+        "header": "sp16_hal_audio.h",
+        "subsystem": "07-triple-ssi-alsa-akm-codecs",
+        "signature": "sp16_status_t sp16_audio_pack_tdm256(const float *main_l, const float *main_r, const float *out34_l, const float *out34_r, const float *out56_l, const float *out56_r, const float *out78_l, const float *out78_r, float main_gain, size_t frames, int16_t *tdm_out_16ch)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_audio_pack_s24_le",
+        "header": "sp16_hal_audio.h",
+        "subsystem": "07-triple-ssi-alsa-akm-codecs",
+        "signature": "sp16_status_t sp16_audio_pack_s24_le(const float *in_l, const float *in_r, float gain, size_t frames, int32_t *out_interleaved)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_audio_unpack_s24_le",
+        "header": "sp16_hal_audio.h",
+        "subsystem": "07-triple-ssi-alsa-akm-codecs",
+        "signature": "sp16_status_t sp16_audio_unpack_s24_le(const int32_t *in_interleaved, size_t frames, float *out_l, float *out_r)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_audio_apply_declick_fade",
+        "header": "sp16_hal_audio.h",
+        "subsystem": "07-triple-ssi-alsa-akm-codecs",
+        "signature": "sp16_status_t sp16_audio_apply_declick_fade(float *left, float *right, size_t frames)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_audio_close_ordered",
+        "header": "sp16_hal_audio.h",
+        "subsystem": "07-triple-ssi-alsa-akm-codecs",
+        "signature": "sp16_status_t sp16_audio_close_ordered(const bool active_mask[5], sp16_audio_teardown_cb_t cb, void *user_ctx)",
+        "guardrailIds": [
+          "RED-09"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_audio_open",
+        "header": "sp16_hal_audio.h",
+        "subsystem": "07-triple-ssi-alsa-akm-codecs",
+        "signature": "sp16_status_t sp16_audio_open(const sp16_audio_open_config_t *cfg, sp16_audio_t **out_audio, const sp16_io_ops_t *ops)",
+        "guardrailIds": [
+          "RED-09",
+          "MUSL-TRAP-03"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_audio_start",
+        "header": "sp16_hal_audio.h",
+        "subsystem": "07-triple-ssi-alsa-akm-codecs",
+        "signature": "sp16_status_t sp16_audio_start(sp16_audio_t *audio)",
+        "guardrailIds": [
+          "RED-09"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_audio_close",
+        "header": "sp16_hal_audio.h",
+        "subsystem": "07-triple-ssi-alsa-akm-codecs",
+        "signature": "sp16_status_t sp16_audio_close(sp16_audio_t *audio)",
+        "guardrailIds": [
+          "RED-09"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_dac7811_clamp_code",
+        "header": "sp16_hal_dsf.h",
+        "subsystem": "08-prophet6-analog-filter-dsf",
+        "signature": "uint16_t sp16_dac7811_clamp_code(int32_t code)",
+        "guardrailIds": [
+          "DAC7811-CLAMP"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_dac7811_clamp_float",
+        "header": "sp16_hal_dsf.h",
+        "subsystem": "08-prophet6-analog-filter-dsf",
+        "signature": "sp16_status_t sp16_dac7811_clamp_float(float code_f, uint16_t *out_code)",
+        "guardrailIds": [
+          "DAC7811-CLAMP"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_dac7811_encode_frame",
+        "header": "sp16_hal_dsf.h",
+        "subsystem": "08-prophet6-analog-filter-dsf",
+        "signature": "sp16_status_t sp16_dac7811_encode_frame(int32_t code, uint8_t out_tx[2])",
+        "guardrailIds": [
+          "DAC7811-CLAMP"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_dac7811_eval_curve",
+        "header": "sp16_hal_dsf.h",
+        "subsystem": "08-prophet6-analog-filter-dsf",
+        "signature": "uint16_t sp16_dac7811_eval_curve(uint16_t pot_0_to_1023, sp16_dac_curve_t curve)",
+        "guardrailIds": [
+          "DAC7811-CLAMP"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_dac7811_init_state",
+        "header": "sp16_hal_dsf.h",
+        "subsystem": "08-prophet6-analog-filter-dsf",
+        "signature": "sp16_status_t sp16_dac7811_init_state(sp16_dac7811_t *dac, sp16_dac_curve_t curve)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_dac7811_open",
+        "header": "sp16_hal_dsf.h",
+        "subsystem": "08-prophet6-analog-filter-dsf",
+        "signature": "sp16_status_t sp16_dac7811_open(sp16_dac7811_t *dac, sp16_dac_curve_t curve, const sp16_io_ops_t *ops)",
+        "guardrailIds": [
+          "DAC7811-CLAMP"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_dac7811_set_target_norm",
+        "header": "sp16_hal_dsf.h",
+        "subsystem": "08-prophet6-analog-filter-dsf",
+        "signature": "sp16_status_t sp16_dac7811_set_target_norm(sp16_dac7811_t *dac, float norm_0_to_1)",
+        "guardrailIds": [
+          "DAC7811-CLAMP"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_dac7811_set_target_pot",
+        "header": "sp16_hal_dsf.h",
+        "subsystem": "08-prophet6-analog-filter-dsf",
+        "signature": "sp16_status_t sp16_dac7811_set_target_pot(sp16_dac7811_t *dac, uint16_t pot_0_to_1023)",
+        "guardrailIds": [
+          "DAC7811-CLAMP"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_dac7811_tick_3ms",
+        "header": "sp16_hal_dsf.h",
+        "subsystem": "08-prophet6-analog-filter-dsf",
+        "signature": "sp16_status_t sp16_dac7811_tick_3ms(sp16_dac7811_t *dac, float dt_ms, bool *out_wrote, uint16_t *out_code)",
+        "guardrailIds": [
+          "DAC7811-CLAMP"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_dac7811_close",
+        "header": "sp16_hal_dsf.h",
+        "subsystem": "08-prophet6-analog-filter-dsf",
+        "signature": "sp16_status_t sp16_dac7811_close(sp16_dac7811_t *dac)",
+        "guardrailIds": [],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_dsf_set_factory_test_mode",
+        "header": "sp16_hal_dsf.h",
+        "subsystem": "08-prophet6-analog-filter-dsf",
+        "signature": "sp16_status_t sp16_dsf_set_factory_test_mode(bool enable)",
+        "guardrailIds": [
+          "H-05",
+          "ERR-11"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_dsf_set_limiter",
+        "header": "sp16_hal_dsf.h",
+        "subsystem": "08-prophet6-analog-filter-dsf",
+        "signature": "sp16_status_t sp16_dsf_set_limiter(bool enable)",
+        "guardrailIds": [
+          "H-05"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_dsf_get_calibration",
+        "header": "sp16_hal_dsf.h",
+        "subsystem": "08-prophet6-analog-filter-dsf",
+        "signature": "sp16_dsf_calibration_t sp16_dsf_get_calibration(void)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_dsf_compensate_send",
+        "header": "sp16_hal_dsf.h",
+        "subsystem": "08-prophet6-analog-filter-dsf",
+        "signature": "sp16_status_t sp16_dsf_compensate_send(const float *in, float *out, size_t samples)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_dsf_compensate_return",
+        "header": "sp16_hal_dsf.h",
+        "subsystem": "08-prophet6-analog-filter-dsf",
+        "signature": "sp16_status_t sp16_dsf_compensate_return(const float *in, float *out, size_t samples)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_dsf_process_compensation",
+        "header": "sp16_hal_dsf.h",
+        "subsystem": "08-prophet6-analog-filter-dsf",
+        "signature": "sp16_status_t sp16_dsf_process_compensation(const float *send_in, float *send_out, const float *ret_in, float *ret_out, size_t samples)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_dsf_correlate_ping_signed",
+        "header": "sp16_hal_dsf.h",
+        "subsystem": "08-prophet6-analog-filter-dsf",
+        "signature": "sp16_status_t sp16_dsf_correlate_ping_signed(const float *ref, const float *cap, size_t samples, double *out_corr)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_din_midi_encode_realtime",
+        "header": "sp16_hal_midi.h",
+        "subsystem": "09-din-midi-uart2-usbb-gadget",
+        "signature": "sp16_status_t sp16_din_midi_encode_realtime(uint8_t status_byte, uint32_t *out_ioctl_arg)",
+        "guardrailIds": [
+          "DIN-MIDI-ORDER"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_din_midi_encode_spp",
+        "header": "sp16_hal_midi.h",
+        "subsystem": "09-din-midi-uart2-usbb-gadget",
+        "signature": "sp16_status_t sp16_din_midi_encode_spp(uint16_t song_pos_14bit, uint32_t *out_ioctl_arg)",
+        "guardrailIds": [
+          "DIN-MIDI-ORDER"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_din_midi_open",
+        "header": "sp16_hal_midi.h",
+        "subsystem": "09-din-midi-uart2-usbb-gadget",
+        "signature": "sp16_status_t sp16_din_midi_open(sp16_din_midi_t **out_midi, const sp16_io_ops_t *ops)",
+        "guardrailIds": [
+          "DIN-MIDI-ORDER"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_din_midi_send_realtime",
+        "header": "sp16_hal_midi.h",
+        "subsystem": "09-din-midi-uart2-usbb-gadget",
+        "signature": "sp16_status_t sp16_din_midi_send_realtime(sp16_din_midi_t *midi, uint8_t status_byte, uint64_t age_ns)",
+        "guardrailIds": [
+          "DIN-MIDI-ORDER"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_din_midi_send_spp",
+        "header": "sp16_hal_midi.h",
+        "subsystem": "09-din-midi-uart2-usbb-gadget",
+        "signature": "sp16_status_t sp16_din_midi_send_spp(sp16_din_midi_t *midi, uint16_t song_pos_14bit)",
+        "guardrailIds": [
+          "DIN-MIDI-ORDER"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_din_midi_set_thru",
+        "header": "sp16_hal_midi.h",
+        "subsystem": "09-din-midi-uart2-usbb-gadget",
+        "signature": "sp16_status_t sp16_din_midi_set_thru(sp16_din_midi_t *midi, bool enable, bool tx_queue_drained)",
+        "guardrailIds": [
+          "H-05"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_din_midi_budget_tick",
+        "header": "sp16_hal_midi.h",
+        "subsystem": "09-din-midi-uart2-usbb-gadget",
+        "signature": "sp16_status_t sp16_din_midi_budget_tick(sp16_din_midi_t *midi, uint64_t elapsed_us, uint32_t *out_byte_budget)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_din_midi_close",
+        "header": "sp16_hal_midi.h",
+        "subsystem": "09-din-midi-uart2-usbb-gadget",
+        "signature": "sp16_status_t sp16_din_midi_close(sp16_din_midi_t *midi)",
+        "guardrailIds": [
+          "DIN-MIDI-ORDER"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_usbb_get_mode",
+        "header": "sp16_hal_midi.h",
+        "subsystem": "09-din-midi-uart2-usbb-gadget",
+        "signature": "sp16_status_t sp16_usbb_get_mode(sp16_usbb_mode_t *out_mode, const sp16_io_ops_t *ops)",
+        "guardrailIds": [],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_usbb_set_mode",
+        "header": "sp16_hal_midi.h",
+        "subsystem": "09-din-midi-uart2-usbb-gadget",
+        "signature": "sp16_status_t sp16_usbb_set_mode(sp16_usbb_mode_t mode, uint32_t timeout_ms, const sp16_io_ops_t *ops)",
+        "guardrailIds": [],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_usbb_is_power_inhibited",
+        "header": "sp16_hal_midi.h",
+        "subsystem": "09-din-midi-uart2-usbb-gadget",
+        "signature": "sp16_status_t sp16_usbb_is_power_inhibited(bool *out_inhibited, const sp16_io_ops_t *ops)",
+        "guardrailIds": [],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_usb_midi_enumerate",
+        "header": "sp16_hal_midi.h",
+        "subsystem": "09-din-midi-uart2-usbb-gadget",
+        "signature": "sp16_status_t sp16_usb_midi_enumerate(sp16_usb_midi_port_t *out_ports, size_t max_ports, size_t *out_count)",
+        "guardrailIds": [],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_usb_midi_watch_uevent",
+        "header": "sp16_hal_midi.h",
+        "subsystem": "09-din-midi-uart2-usbb-gadget",
+        "signature": "sp16_status_t sp16_usb_midi_watch_uevent(int timeout_ms, bool *out_changed)",
+        "guardrailIds": [],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_sync_guard_init",
+        "header": "sp16_hal_network.h",
+        "subsystem": "10-ethernet-pdjl-ableton-usba-host",
+        "signature": "void sp16_sync_guard_init(sp16_sync_guard_t *guard)",
+        "guardrailIds": [
+          "SYNC_GUARD"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_sync_guard_check",
+        "header": "sp16_hal_network.h",
+        "subsystem": "10-ethernet-pdjl-ableton-usba-host",
+        "signature": "sp16_status_t sp16_sync_guard_check(sp16_sync_guard_t *guard, float bpm, uint64_t now_ns)",
+        "guardrailIds": [
+          "SYNC_GUARD"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_net_probe_eth0",
+        "header": "sp16_hal_network.h",
+        "subsystem": "10-ethernet-pdjl-ableton-usba-host",
+        "signature": "sp16_status_t sp16_net_probe_eth0(sp16_net_info_t *out_info, const sp16_io_ops_t *ops)",
+        "guardrailIds": [
+          "IPV4-ONLY"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_net_bind_pdjl_udp",
+        "header": "sp16_hal_network.h",
+        "subsystem": "10-ethernet-pdjl-ableton-usba-host",
+        "signature": "sp16_status_t sp16_net_bind_pdjl_udp(uint16_t port, uint32_t bind_ipv4_host_order, bool stage_lock, int *out_sock)",
+        "guardrailIds": [
+          "STAGE_LOCK",
+          "IPV4-ONLY"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_pdjl_validate_packet",
+        "header": "sp16_hal_network.h",
+        "subsystem": "10-ethernet-pdjl-ableton-usba-host",
+        "signature": "sp16_status_t sp16_pdjl_validate_packet(const uint8_t *pkt, size_t len, sp16_pdjl_packet_info_t *out_info)",
+        "guardrailIds": [
+          "SYNC_GUARD"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_ableton_link_init",
+        "header": "sp16_hal_network.h",
+        "subsystem": "10-ethernet-pdjl-ableton-usba-host",
+        "signature": "sp16_status_t sp16_ableton_link_init(void)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_ableton_link_poll",
+        "header": "sp16_hal_network.h",
+        "subsystem": "10-ethernet-pdjl-ableton-usba-host",
+        "signature": "sp16_status_t sp16_ableton_link_poll(void)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_storage_is_forbidden_device",
+        "header": "sp16_hal_storage.h",
+        "subsystem": "11-storage-boot-kexec",
+        "signature": "bool sp16_storage_is_forbidden_device(const char *path)",
+        "guardrailIds": [
+          "ZERO-FLASH"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_storage_validate_device_path",
+        "header": "sp16_hal_storage.h",
+        "subsystem": "11-storage-boot-kexec",
+        "signature": "sp16_status_t sp16_storage_validate_device_path(const char *path)",
+        "guardrailIds": [
+          "ZERO-FLASH"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_boot_detect_env",
+        "header": "sp16_hal_storage.h",
+        "subsystem": "11-storage-boot-kexec",
+        "signature": "sp16_status_t sp16_boot_detect_env(sp16_boot_env_t *out_env, const sp16_io_ops_t *ops)",
+        "guardrailIds": [],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_storage_safe_eject",
+        "header": "sp16_hal_storage.h",
+        "subsystem": "11-storage-boot-kexec",
+        "signature": "sp16_status_t sp16_storage_safe_eject(const char *mount_path, const sp16_boot_env_t *env, const sp16_io_ops_t *ops)",
+        "guardrailIds": [
+          "ZERO-FLASH",
+          "INV-HW-01"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_storage_remount_ro_all",
+        "header": "sp16_hal_storage.h",
+        "subsystem": "11-storage-boot-kexec",
+        "signature": "sp16_status_t sp16_storage_remount_ro_all(const char *const *mounts, size_t count, const sp16_io_ops_t *ops)",
+        "guardrailIds": [
+          "ZERO-FLASH"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_atomic_commit_file",
+        "header": "sp16_hal_storage.h",
+        "subsystem": "11-storage-boot-kexec",
+        "signature": "sp16_status_t sp16_atomic_commit_file(const char *target_path, const void *data, size_t len, const sp16_io_ops_t *ops)",
+        "guardrailIds": [
+          "FAT32-ATOMIC-COMMIT"
+        ],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_kexec_preflight",
+        "header": "sp16_hal_storage.h",
+        "subsystem": "11-storage-boot-kexec",
+        "signature": "sp16_status_t sp16_kexec_preflight(const sp16_kexec_preflight_snapshot_t *snapshot)",
+        "guardrailIds": [
+          "KEXEC-VERMAGIC"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_board_probe",
+        "header": "sp16_hal_board.h",
+        "subsystem": "12-pcb-bom-connectors-diagnostics",
+        "signature": "sp16_status_t sp16_board_probe(sp16_board_info_t *out_info, const sp16_io_ops_t *ops)",
+        "guardrailIds": [],
+        "isRtSafe": false,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_board_model_name",
+        "header": "sp16_hal_board.h",
+        "subsystem": "12-pcb-bom-connectors-diagnostics",
+        "signature": "const char *sp16_board_model_name(sp16_unit_model_t model)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": true
+      },
+      {
+        "name": "sp16_board_query_qrt1001_metadata",
+        "header": "sp16_hal_board.h",
+        "subsystem": "12-pcb-bom-connectors-diagnostics",
+        "signature": "const char *sp16_board_query_qrt1001_metadata(const char *symbol_or_refdes)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_board_is_part_unspecified_in_qrt1001",
+        "header": "sp16_hal_board.h",
+        "subsystem": "12-pcb-bom-connectors-diagnostics",
+        "signature": "bool sp16_board_is_part_unspecified_in_qrt1001(const char *refdes)",
+        "guardrailIds": [],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_safety_validate_path",
+        "header": "sp16_hal_board.h",
+        "subsystem": "12-pcb-bom-connectors-diagnostics",
+        "signature": "sp16_status_t sp16_safety_validate_path(const char *path)",
+        "guardrailIds": [
+          "INV-MS-BL",
+          "INV-MS-WDG",
+          "ZERO-FLASH"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": false
+      },
+      {
+        "name": "sp16_safety_validate_ioctl",
+        "header": "sp16_hal_board.h",
+        "subsystem": "12-pcb-bom-connectors-diagnostics",
+        "signature": "sp16_status_t sp16_safety_validate_ioctl(const char *dev_path, unsigned long request, uint32_t arg_u32)",
+        "guardrailIds": [
+          "CDC-SPI-32",
+          "INV-MS-BL",
+          "INV-MS-WDG",
+          "ZERO-FLASH"
+        ],
+        "isRtSafe": true,
+        "isAsyncSignalSafe": false
+      }
+    ],
+    "cppWrappers": [
+      {
+        "name": "Result<T>",
+        "qualifiedName": "sp16::hal::Result<T>",
+        "header": "include/sp16_hal/cpp/sp16_hal.hpp",
+        "kind": "template_struct",
+        "moveOnly": false,
+        "noexceptDestructor": true,
+        "methods": [
+          "ok",
+          "operator bool"
+        ],
+        "wraps": []
+      },
+      {
+        "name": "FpuFtzDnGuard",
+        "qualifiedName": "sp16::hal::FpuFtzDnGuard",
+        "header": "include/sp16_hal/cpp/sp16_hal.hpp",
+        "kind": "raii_class",
+        "subsystem": "01-soc-cpu-abi-rt-smp",
+        "moveOnly": false,
+        "nonCopyable": true,
+        "nonMovable": true,
+        "noexceptDestructor": true,
+        "methods": [
+          "FpuFtzDnGuard",
+          "~FpuFtzDnGuard"
+        ],
+        "wraps": [
+          "sp16_fpu_guard_enter",
+          "sp16_fpu_guard_leave"
+        ]
+      },
+      {
+        "name": "GpioGuard",
+        "qualifiedName": "sp16::hal::GpioGuard",
+        "header": "include/sp16_hal/cpp/sp16_hal.hpp",
+        "kind": "raii_class",
+        "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+        "moveOnly": true,
+        "noexceptDestructor": true,
+        "deletedMethods": [
+          "read(uint32_t, uint8_t*) const = delete"
+        ],
+        "methods": [
+          "open",
+          "write",
+          "shadow",
+          "reset"
+        ],
+        "wraps": [
+          "sp16_gpio_open_wo",
+          "sp16_gpio_write_shadowed",
+          "sp16_gpio_get_shadow",
+          "sp16_gpio_close"
+        ]
+      },
+      {
+        "name": "PanelLink",
+        "qualifiedName": "sp16::hal::PanelLink",
+        "header": "include/sp16_hal/cpp/sp16_hal.hpp",
+        "kind": "raii_class",
+        "subsystem": "04-front-panel-mcus-subucom-spi",
+        "moveOnly": true,
+        "noexceptDestructor": true,
+        "methods": [
+          "open",
+          "exchange",
+          "close",
+          "raw"
+        ],
+        "wraps": [
+          "sp16_panel_open",
+          "sp16_panel_exchange",
+          "sp16_panel_close"
+        ]
+      },
+      {
+        "name": "StripReader",
+        "qualifiedName": "sp16::hal::StripReader",
+        "header": "include/sp16_hal/cpp/sp16_hal.hpp",
+        "kind": "raii_class",
+        "subsystem": "05-touch-dsx1128-strip-ad7147",
+        "moveOnly": true,
+        "noexceptDestructor": true,
+        "methods": [
+          "open",
+          "read",
+          "close"
+        ],
+        "wraps": [
+          "sp16_strip_open",
+          "sp16_strip_read",
+          "sp16_strip_close"
+        ]
+      },
+      {
+        "name": "Backlight",
+        "qualifiedName": "sp16::hal::Backlight",
+        "header": "include/sp16_hal/cpp/sp16_hal.hpp",
+        "kind": "raii_class",
+        "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+        "moveOnly": true,
+        "noexceptDestructor": true,
+        "methods": [
+          "open",
+          "setStep",
+          "setRaw",
+          "close"
+        ],
+        "wraps": [
+          "sp16_backlight_open",
+          "sp16_backlight_set_step",
+          "sp16_backlight_set_raw",
+          "sp16_backlight_close"
+        ]
+      },
+      {
+        "name": "Display",
+        "qualifiedName": "sp16::hal::Display",
+        "header": "include/sp16_hal/cpp/sp16_hal.hpp",
+        "kind": "raii_class",
+        "subsystem": "06-display-cwx4352-gpu-backlight",
+        "moveOnly": true,
+        "noexceptDestructor": true,
+        "methods": [
+          "open",
+          "panAndVsync",
+          "close"
+        ],
+        "wraps": [
+          "sp16_fb_open",
+          "sp16_fb_pan_and_vsync",
+          "sp16_fb_close_restore"
+        ]
+      },
+      {
+        "name": "Dac7811",
+        "qualifiedName": "sp16::hal::Dac7811",
+        "header": "include/sp16_hal/cpp/sp16_hal.hpp",
+        "kind": "raii_class",
+        "subsystem": "08-prophet6-analog-filter-dsf",
+        "moveOnly": true,
+        "noexceptDestructor": true,
+        "methods": [
+          "open",
+          "setTargetNorm",
+          "tick3ms",
+          "close"
+        ],
+        "wraps": [
+          "sp16_dac7811_open",
+          "sp16_dac7811_set_target_norm",
+          "sp16_dac7811_tick_3ms",
+          "sp16_dac7811_close"
+        ]
+      },
+      {
+        "name": "AudioEngine",
+        "qualifiedName": "sp16::hal::AudioEngine",
+        "header": "include/sp16_hal/cpp/sp16_hal.hpp",
+        "kind": "raii_class",
+        "subsystem": "07-triple-ssi-alsa-akm-codecs",
+        "moveOnly": true,
+        "noexceptDestructor": true,
+        "methods": [
+          "open",
+          "start",
+          "close"
+        ],
+        "wraps": [
+          "sp16_audio_open",
+          "sp16_audio_start",
+          "sp16_audio_close"
+        ]
+      },
+      {
+        "name": "DinMidi",
+        "qualifiedName": "sp16::hal::DinMidi",
+        "header": "include/sp16_hal/cpp/sp16_hal.hpp",
+        "kind": "raii_class",
+        "subsystem": "09-din-midi-uart2-usbb-gadget",
+        "moveOnly": true,
+        "noexceptDestructor": true,
+        "methods": [
+          "open",
+          "sendRealtime",
+          "sendSpp",
+          "setThru",
+          "close"
+        ],
+        "wraps": [
+          "sp16_din_midi_open",
+          "sp16_din_midi_send_realtime",
+          "sp16_din_midi_send_spp",
+          "sp16_din_midi_set_thru",
+          "sp16_din_midi_close"
+        ]
+      }
+    ],
+    "structs": [
+      {
+        "name": "sp16_time32_timespec_t",
+        "header": "sp16_hal_abi_check.h",
+        "sizeBytes": 8
+      },
+      {
+        "name": "sp16_subucom_ioc_transfer_t",
+        "header": "sp16_hal_abi_check.h",
+        "sizeBytes": 16
+      },
+      {
+        "name": "sp16_panel_frame_t",
+        "header": "sp16_hal_abi_check.h",
+        "sizeBytes": 128
+      },
+      {
+        "name": "sp16_io_ops_t",
+        "header": "sp16_hal_types.h"
+      },
+      {
+        "name": "sp16_fpu_guard_t",
+        "header": "sp16_hal_rt.h"
+      },
+      {
+        "name": "sp16_power_standby_config_t",
+        "header": "sp16_hal_power.h"
+      },
+      {
+        "name": "sp16_power_standby_result_t",
+        "header": "sp16_hal_power.h"
+      },
+      {
+        "name": "sp16_backlight_t",
+        "header": "sp16_hal_backlight.h",
+        "opaque": true
+      },
+      {
+        "name": "sp16_panel_t",
+        "header": "sp16_hal_panel.h",
+        "opaque": true
+      },
+      {
+        "name": "sp16_panel_rx_state_t",
+        "header": "sp16_hal_panel.h"
+      },
+      {
+        "name": "sp16_panel_decoded_t",
+        "header": "sp16_hal_panel.h"
+      },
+      {
+        "name": "sp16_panel_tx_cmd_t",
+        "header": "sp16_hal_panel.h"
+      },
+      {
+        "name": "sp16_touch_cal_t",
+        "header": "sp16_hal_touch.h"
+      },
+      {
+        "name": "sp16_touch_event_t",
+        "header": "sp16_hal_touch.h"
+      },
+      {
+        "name": "sp16_touch_state_t",
+        "header": "sp16_hal_touch.h"
+      },
+      {
+        "name": "sp16_strip_t",
+        "header": "sp16_hal_strip.h",
+        "opaque": true
+      },
+      {
+        "name": "sp16_strip_sample_t",
+        "header": "sp16_hal_strip.h"
+      },
+      {
+        "name": "sp16_fb_info_t",
+        "header": "sp16_hal_display.h"
+      },
+      {
+        "name": "sp16_fb_t",
+        "header": "sp16_hal_display.h",
+        "opaque": true
+      },
+      {
+        "name": "sp16_audio_open_config_t",
+        "header": "sp16_hal_audio.h"
+      },
+      {
+        "name": "sp16_audio_t",
+        "header": "sp16_hal_audio.h",
+        "opaque": true
+      },
+      {
+        "name": "sp16_dsf_calibration_t",
+        "header": "sp16_hal_dsf.h"
+      },
+      {
+        "name": "sp16_dac7811_t",
+        "header": "sp16_hal_dsf.h"
+      },
+      {
+        "name": "sp16_din_midi_t",
+        "header": "sp16_hal_midi.h",
+        "opaque": true
+      },
+      {
+        "name": "sp16_usb_midi_port_t",
+        "header": "sp16_hal_midi.h"
+      },
+      {
+        "name": "sp16_sync_guard_t",
+        "header": "sp16_hal_network.h"
+      },
+      {
+        "name": "sp16_net_info_t",
+        "header": "sp16_hal_network.h"
+      },
+      {
+        "name": "sp16_pdjl_packet_info_t",
+        "header": "sp16_hal_network.h"
+      },
+      {
+        "name": "sp16_boot_env_t",
+        "header": "sp16_hal_storage.h"
+      },
+      {
+        "name": "sp16_kexec_preflight_snapshot_t",
+        "header": "sp16_hal_storage.h"
+      },
+      {
+        "name": "sp16_board_info_t",
+        "header": "sp16_hal_board.h"
+      }
+    ],
+    "enums": [
+      {
+        "name": "sp16_status_t",
+        "header": "sp16_hal_types.h",
+        "aliasesIncluded": [
+          "SP16_HAL_ERR_FORBIDDEN_GPIO_READ",
+          "SP16_HAL_ERR_SAFETY_VIOLATION",
+          "SP16_HAL_ERR_BUSY",
+          "SP16_HAL_ERR_CRC_MISMATCH"
+        ]
+      },
+      {
+        "name": "sp16_mem_lock_mode_t",
+        "header": "sp16_hal_rt.h",
+        "values": [
+          "SP16_MEM_LOCK_CURRENT",
+          "SP16_MEM_LOCK_SURGICAL"
+        ]
+      },
+      {
+        "name": "sp16_power_mode_t",
+        "header": "sp16_hal_power.h",
+        "values": [
+          "SP16_POWER_MODE_STANDALONE",
+          "SP16_POWER_MODE_BOOTMENU_130"
+        ]
+      },
+      {
+        "name": "sp16_gpio_policy_flags_t",
+        "header": "sp16_hal_gpio.h",
+        "values": [
+          "SP16_HAL_GPIO_DEFAULT",
+          "SP16_HAL_DSF_FACTORY_TEST"
+        ]
+      },
+      {
+        "name": "sp16_touch_event_type_t",
+        "header": "sp16_hal_touch.h",
+        "values": [
+          "SP16_TOUCH_NONE",
+          "SP16_TOUCH_DOWN",
+          "SP16_TOUCH_MOVE",
+          "SP16_TOUCH_UP"
+        ]
+      },
+      {
+        "name": "sp16_fb_restore_mode_t",
+        "header": "sp16_hal_display.h",
+        "values": [
+          "SP16_FB_RESTORE_CLEAR",
+          "SP16_FB_RESTORE_KEEP"
+        ]
+      },
+      {
+        "name": "sp16_audio_stream_id_t",
+        "header": "sp16_hal_audio.h",
+        "values": [
+          "SP16_AUDIO_STREAM_RETURN_SSI3",
+          "SP16_AUDIO_STREAM_SEND_SSI3",
+          "SP16_AUDIO_STREAM_LINEIN_SSI2",
+          "SP16_AUDIO_STREAM_PHONES_SSI2",
+          "SP16_AUDIO_STREAM_MAIN_SSI1"
+        ]
+      },
+      {
+        "name": "sp16_dac_curve_t",
+        "header": "sp16_hal_dsf.h",
+        "values": [
+          "SP16_DAC_CURVE_STOCK_LUT",
+          "SP16_DAC_CURVE_CUBIC"
+        ]
+      },
+      {
+        "name": "sp16_usbb_mode_t",
+        "header": "sp16_hal_midi.h",
+        "values": [
+          "SP16_USBB_MODE_NONE",
+          "SP16_USBB_MODE_MIDI",
+          "SP16_USBB_MODE_MASS_STORAGE"
+        ]
+      },
+      {
+        "name": "sp16_unit_model_t",
+        "header": "sp16_hal_board.h",
+        "values": [
+          "SP16_UNIT_UNKNOWN",
+          "SP16_UNIT_SP16",
+          "SP16_UNIT_DJS1000"
+        ]
+      }
+    ]
+  },
+  "ioctls": [
+    {
+      "name": "SP16_BACKLIGHT_IOCTL_SET",
+      "kernelName": "_IOW('p', 0, int)",
+      "hex": "0x40047000",
+      "device": "/dev/backlight",
+      "majorMinor": "156:0",
+      "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+      "direction": "write",
+      "argType": "int*",
+      "allowedValues": [
+        "0x13",
+        "0x2c",
+        "0x5b",
+        "0x9e",
+        "0xf8"
+      ],
+      "forbidden": false,
+      "disambiguation": "Shares numeric value 0x40047000 with /dev/din_midi; sp16_backlight_open verifies via fstat() that st_rdev major != 155 (expects 156:0)."
+    },
+    {
+      "name": "SP16_DIN_MIDI_IOCTL_RT",
+      "kernelName": "DIN_MIDI_IOC_WD_SYS_RT_MES",
+      "hex": "0x40047000",
+      "device": "/dev/din_midi",
+      "majorMinor": "155:0",
+      "subsystem": "09-din-midi-uart2-usbb-gadget",
+      "direction": "write",
+      "argType": "uint32_t*",
+      "allowedValues": [
+        "0 (0xF8 Clock)",
+        "1 (0xFA Start)",
+        "2 (0xFB Continue)",
+        "3 (0xFC Stop)",
+        "4 (0xFE ActiveSense)",
+        "5 (0xFF Reset)",
+        "(0xF2<<24)|(lsb<<16)|(msb<<8)|0xFF (SPP)"
+      ],
+      "forbidden": false,
+      "disambiguation": "Shares numeric value 0x40047000 with /dev/backlight; sp16_din_midi_open verifies via fstat() that st_rdev major != 156 (expects 155:0) and requires hw:3,0 open first."
+    },
+    {
+      "name": "SP16_STRIP_IOC_WR_RESET",
+      "kernelName": "CDC_IOC_WR_RESET",
+      "hex": "0x40017006",
+      "device": "/dev/cdc_spi2.0",
+      "majorMinor": "152:0",
+      "subsystem": "05-touch-dsx1128-strip-ad7147",
+      "direction": "write",
+      "argType": "uint8_t*",
+      "forbidden": true,
+      "guardrail": "CDC-SPI-32",
+      "reason": "Triggers 2000 ms blocking kernel msleep() stall; hard-rejected with SP16_HAL_ERR_FORBIDDEN_IOCTL."
+    },
+    {
+      "name": "SP16_SUBUCOM_IOC_MESSAGE",
+      "kernelName": "SUBUCOM_IOC_MESSAGE(1)",
+      "hex": "0x40107000",
+      "device": "/dev/subucom_spi0.1",
+      "majorMinor": "153:1",
+      "subsystem": "04-front-panel-mcus-subucom-spi",
+      "direction": "write",
+      "argType": "sp16_subucom_ioc_transfer_t[1] (16 bytes)",
+      "forbidden": false,
+      "guardrail": "TRAP-B (timer must be 1 before REQ_MESSAGE)"
+    },
+    {
+      "name": "SP16_SUBUCOM_IOC_RD_TIMER_STATUS",
+      "kernelName": "SUBUCOM_IOC_RD_TIMER_STATUS",
+      "hex": "0x80017001",
+      "device": "/dev/subucom_spi0.1",
+      "majorMinor": "153:1",
+      "subsystem": "04-front-panel-mcus-subucom-spi",
+      "direction": "read",
+      "argType": "uint8_t*",
+      "forbidden": false
+    },
+    {
+      "name": "SP16_SUBUCOM_IOC_WR_TIMER_STATUS",
+      "kernelName": "SUBUCOM_IOC_WR_TIMER_STATUS",
+      "hex": "0x40017001",
+      "device": "/dev/subucom_spi0.1",
+      "alsoUsedBy": [
+        "/dev/cdc_spi2.0"
+      ],
+      "majorMinor": "153:1",
+      "subsystem": "04-front-panel-mcus-subucom-spi",
+      "direction": "write",
+      "argType": "uint8_t*",
+      "forbidden": false,
+      "guardrail": "TRAP-A (0 before config/close) & TRAP-B (1 before REQ_MESSAGE)"
+    },
+    {
+      "name": "SP16_SUBUCOM_IOC_RD_TIMER_INT",
+      "kernelName": "SUBUCOM_IOC_RD_TIMER_INT",
+      "hex": "0x80047002",
+      "device": "/dev/subucom_spi0.1",
+      "majorMinor": "153:1",
+      "subsystem": "04-front-panel-mcus-subucom-spi",
+      "direction": "read",
+      "argType": "uint32_t*",
+      "forbidden": false
+    },
+    {
+      "name": "SP16_SUBUCOM_IOC_WR_TIMER_INT",
+      "kernelName": "SUBUCOM_IOC_WR_TIMER_INT",
+      "hex": "0x40047002",
+      "device": "/dev/subucom_spi0.1",
+      "alsoUsedBy": [
+        "/dev/cdc_spi2.0"
+      ],
+      "majorMinor": "153:1",
+      "subsystem": "04-front-panel-mcus-subucom-spi",
+      "direction": "write",
+      "argType": "uint32_t* (3 ms)",
+      "forbidden": false
+    },
+    {
+      "name": "SP16_SUBUCOM_IOC_RD_BPW",
+      "kernelName": "SUBUCOM_IOC_RD_BPW",
+      "hex": "0x80027003",
+      "device": "/dev/subucom_spi0.1",
+      "majorMinor": "153:1",
+      "subsystem": "04-front-panel-mcus-subucom-spi",
+      "direction": "read",
+      "argType": "uint16_t*",
+      "forbidden": false
+    },
+    {
+      "name": "SP16_SUBUCOM_IOC_WR_BPW",
+      "kernelName": "SUBUCOM_IOC_WR_BPW",
+      "hex": "0x40027003",
+      "device": "/dev/subucom_spi0.1",
+      "alsoUsedBy": [
+        "/dev/cdc_spi2.0"
+      ],
+      "majorMinor": "153:1",
+      "subsystem": "04-front-panel-mcus-subucom-spi",
+      "direction": "write",
+      "argType": "uint16_t* (32)",
+      "forbidden": false
+    },
+    {
+      "name": "SP16_SUBUCOM_IOC_RD_RX_BYTES",
+      "kernelName": "SUBUCOM_IOC_RD_RX_BYTES",
+      "hex": "0x80047004",
+      "device": "/dev/subucom_spi0.1",
+      "majorMinor": "153:1",
+      "subsystem": "04-front-panel-mcus-subucom-spi",
+      "direction": "read",
+      "argType": "uint32_t*",
+      "forbidden": false
+    },
+    {
+      "name": "SP16_SUBUCOM_IOC_WR_RX_BYTES",
+      "kernelName": "SUBUCOM_IOC_WR_RX_BYTES",
+      "hex": "0x40047004",
+      "device": "/dev/subucom_spi0.1",
+      "alsoUsedBy": [
+        "/dev/cdc_spi2.0"
+      ],
+      "majorMinor": "153:1",
+      "subsystem": "04-front-panel-mcus-subucom-spi",
+      "direction": "write",
+      "argType": "uint32_t* (128 for subucom, 4 for cdc_spi2.0)",
+      "forbidden": false
+    },
+    {
+      "name": "SP16_SUBUCOM_IOC_WR_ENDIAN",
+      "kernelName": "SUBUCOM_IOC_WR_ENDIAN",
+      "hex": "0x40017009",
+      "device": "/dev/subucom_spi0.1",
+      "majorMinor": "153:1",
+      "subsystem": "04-front-panel-mcus-subucom-spi",
+      "direction": "write",
+      "argType": "uint8_t* (1)",
+      "forbidden": false
+    },
+    {
+      "name": "FBIOGET_VSCREENINFO",
+      "kernelName": "FBIOGET_VSCREENINFO",
+      "hex": "0x4600",
+      "device": "/dev/fb0",
+      "subsystem": "06-display-cwx4352-gpu-backlight",
+      "direction": "read",
+      "argType": "struct fb_var_screeninfo*",
+      "forbidden": false
+    },
+    {
+      "name": "FBIOGET_FSCREENINFO",
+      "kernelName": "FBIOGET_FSCREENINFO",
+      "hex": "0x4602",
+      "device": "/dev/fb0",
+      "subsystem": "06-display-cwx4352-gpu-backlight",
+      "direction": "read",
+      "argType": "struct fb_fix_screeninfo*",
+      "forbidden": false
+    },
+    {
+      "name": "SP16_FBIOPAN_DISPLAY_IOCTL",
+      "kernelName": "FBIOPAN_DISPLAY",
+      "hex": "0x4606",
+      "device": "/dev/fb0",
+      "subsystem": "06-display-cwx4352-gpu-backlight",
+      "direction": "write",
+      "argType": "struct fb_var_screeninfo*",
+      "forbidden": false
+    },
+    {
+      "name": "SP16_FBIO_WAITFORVSYNC_IOCTL",
+      "kernelName": "FBIO_WAITFORVSYNC",
+      "hex": "0x40044620",
+      "device": "/dev/fb0",
+      "subsystem": "06-display-cwx4352-gpu-backlight",
+      "direction": "write",
+      "argType": "uint32_t*",
+      "forbidden": false
+    }
+  ],
+  "devices": [
+    {
+      "path": "/dev/subucom_spi0.1",
+      "kind": "chardev",
+      "majorMinor": "153:1",
+      "bus": "ECSPI1 CS1",
+      "subsystem": "04-front-panel-mcus-subucom-spi",
+      "access": "O_RDWR | O_CLOEXEC",
+      "flockKey": "panel",
+      "status": "canonical"
+    },
+    {
+      "path": "/dev/subucom_spi0.0",
+      "kind": "chardev",
+      "bus": "ECSPI1 CS0",
+      "subsystem": "04-front-panel-mcus-subucom-spi",
+      "status": "forbidden",
+      "guardrail": "ZERO-FLASH (MCU firmware updater only)"
+    },
+    {
+      "path": "/dev/cdc_spi2.0",
+      "kind": "chardev",
+      "majorMinor": "152:0",
+      "bus": "ECSPI3 CS0",
+      "subsystem": "05-touch-dsx1128-strip-ad7147",
+      "access": "O_RDWR | O_CLOEXEC",
+      "flockKey": "cdc_strip",
+      "status": "canonical"
+    },
+    {
+      "path": "/dev/dac_spi4.0",
+      "kind": "chardev",
+      "majorMinor": "150:0",
+      "bus": "ECSPI5 CS0",
+      "subsystem": "08-prophet6-analog-filter-dsf",
+      "access": "O_WRONLY | O_CLOEXEC",
+      "flockKey": "dac_spi",
+      "status": "canonical"
+    },
+    {
+      "path": "/dev/fb0",
+      "kind": "chardev",
+      "bus": "IPU DISP3 BG",
+      "subsystem": "06-display-cwx4352-gpu-backlight",
+      "access": "O_RDWR | O_CLOEXEC",
+      "flockKey": "fb0",
+      "status": "canonical"
+    },
+    {
+      "path": "/dev/fb1",
+      "kind": "chardev",
+      "bus": "IPU DISP3 FG",
+      "subsystem": "06-display-cwx4352-gpu-backlight",
+      "access": "O_RDWR | O_CLOEXEC",
+      "status": "optional_overlay_800x480"
+    },
+    {
+      "path": "/dev/galcore",
+      "kind": "chardev",
+      "bus": "Vivante GC2000",
+      "subsystem": "06-display-cwx4352-gpu-backlight",
+      "status": "kernel_managed",
+      "guardrail": "ERR-12"
+    },
+    {
+      "path": "/dev/backlight",
+      "kind": "chardev",
+      "majorMinor": "156:0",
+      "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+      "access": "O_RDWR | O_CLOEXEC",
+      "flockKey": "backlight",
+      "status": "canonical"
+    },
+    {
+      "path": "/sys/class/backlight/backlight",
+      "kind": "sysfs",
+      "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+      "status": "forbidden",
+      "guardrail": "INV-MS-BL (do_DataAbort Kernel Oops)"
+    },
+    {
+      "path": "/sys/class/backlight/pwm-backlight.1",
+      "kind": "sysfs",
+      "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+      "status": "legacy_opt_in_fallback",
+      "notes": "Requires allow_pwm_sysfs=true and /dev/backlight ENOENT; max_brightness=248."
+    },
+    {
+      "path": "/dev/din_midi",
+      "kind": "chardev",
+      "majorMinor": "155:0",
+      "bus": "UART2 0x021E8000",
+      "subsystem": "09-din-midi-uart2-usbb-gadget",
+      "access": "O_WRONLY | O_CLOEXEC",
+      "flockKey": "din_midi",
+      "status": "canonical"
+    },
+    {
+      "path": "/dev/snd/midiC3D0",
+      "kind": "alsa_rawmidi",
+      "alsaName": "hw:3,0",
+      "subsystem": "09-din-midi-uart2-usbb-gadget",
+      "access": "O_RDWR | O_NONBLOCK | O_CLOEXEC",
+      "status": "canonical"
+    },
+    {
+      "path": "hw:3,0",
+      "kind": "alsa_id",
+      "deviceNode": "/dev/snd/midiC3D0",
+      "subsystem": "09-din-midi-uart2-usbb-gadget",
+      "status": "canonical"
+    },
+    {
+      "path": "/dev/gpiodrv",
+      "kind": "chardev",
+      "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+      "access": "O_WRONLY | O_CLOEXEC",
+      "flockKey": "gpiodrv",
+      "status": "canonical_write_only_singleton"
+    },
+    {
+      "path": "/dev/watchdog",
+      "kind": "chardev",
+      "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+      "status": "forbidden",
+      "guardrail": "INV-MS-WDG (CONFIG_WATCHDOG_NOWAYOUT=y)"
+    },
+    {
+      "path": "/sys/kernel/debug/gpio",
+      "kind": "debugfs",
+      "subsystem": "03-gpio-gpiodrv-watchdog-backlight-safety",
+      "access": "O_RDONLY | O_CLOEXEC",
+      "status": "canonical_passive_inspection"
+    },
+    {
+      "path": "/proc/midi_through",
+      "kind": "procfs",
+      "subsystem": "09-din-midi-uart2-usbb-gadget",
+      "access": "O_WRONLY | O_CLOEXEC",
+      "status": "canonical"
+    },
+    {
+      "path": "/root/data/*touchcalibration",
+      "kind": "file",
+      "subsystem": "05-touch-dsx1128-strip-ad7147",
+      "access": "O_RDONLY | O_CLOEXEC",
+      "status": "canonical_read_only"
+    },
+    {
+      "path": "hw:ak4458audio,0",
+      "kind": "alsa_pcm",
+      "deviceNode": "/dev/snd/pcmC0D0p",
+      "bus": "SSI1",
+      "subsystem": "07-triple-ssi-alsa-akm-codecs",
+      "format": "S16_LE 16ch TDM256 @ 44100 Hz",
+      "flockKey": "audio",
+      "status": "canonical"
+    },
+    {
+      "path": "hw:ak4452audio,0",
+      "kind": "alsa_pcm",
+      "deviceNodes": [
+        "/dev/snd/pcmC1D0p",
+        "/dev/snd/pcmC1D0c"
+      ],
+      "bus": "SSI2 (clock master)",
+      "subsystem": "07-triple-ssi-alsa-akm-codecs",
+      "format": "S24_LE 2ch @ 44100 Hz",
+      "flockKey": "audio",
+      "status": "canonical"
+    },
+    {
+      "path": "hw:ak4452audio,1",
+      "kind": "alsa_pcm",
+      "deviceNodes": [
+        "/dev/snd/pcmC1D1p",
+        "/dev/snd/pcmC1D1c"
+      ],
+      "bus": "SSI3 (slave / Prophet-6 DSF)",
+      "subsystem": "07-triple-ssi-alsa-akm-codecs",
+      "format": "S24_LE 2ch @ 44100 Hz",
+      "flockKey": "audio",
+      "status": "canonical"
+    },
+    {
+      "path": "/dev/ttymxc1",
+      "kind": "chardev",
+      "bus": "UART2 raw TTY",
+      "subsystem": "09-din-midi-uart2-usbb-gadget",
+      "status": "forbidden",
+      "guardrail": "ZERO-FLASH / FactoryUartSync conflict"
+    },
+    {
+      "path": "/dev/mtd*",
+      "kind": "flash_block",
+      "subsystem": "11-storage-boot-kexec",
+      "status": "forbidden",
+      "guardrail": "ZERO-FLASH"
+    },
+    {
+      "path": "/dev/ubi*",
+      "kind": "flash_block",
+      "subsystem": "11-storage-boot-kexec",
+      "status": "forbidden",
+      "guardrail": "ZERO-FLASH"
+    },
+    {
+      "path": "/dev/mmcblk0*",
+      "kind": "emmc_raw_block",
+      "subsystem": "11-storage-boot-kexec",
+      "status": "forbidden",
+      "guardrail": "ZERO-FLASH"
+    },
+    {
+      "path": "/mnt/emmc",
+      "kind": "mountpoint",
+      "subsystem": "11-storage-boot-kexec",
+      "status": "canonical_internal_storage"
+    },
+    {
+      "path": "/media/*",
+      "kind": "mountpoint",
+      "subsystem": "11-storage-boot-kexec",
+      "status": "canonical_removable_usb"
+    }
+  ],
+  "constants": {
+    "SP16_HAL_VERSION_MAJOR": 0,
+    "SP16_HAL_VERSION_MINOR": 1,
+    "SP16_HAL_VERSION_PATCH": 0,
+    "SP16_HAL_VERSION_STRING": "0.1.0",
+    "SP16_HAL_PTHREAD_MIN_STACK": 1048576,
+    "SP16_HAL_MIN_THREAD_STACK_BYTES": 1048576,
+    "SP16_FPSCR_FZ": "0x01000000",
+    "SP16_FPSCR_DN": "0x02000000",
+    "SP16_FPSCR_FZ_DN": "0x03000000",
+    "SP16_STOCK_FPSCR": "0x63000010",
+    "SP16_HAL_WALL_TRUSTED_MIN_NS": 1577836800000000000,
+    "SP16_HAL_MCL_CURRENT": 1,
+    "SP16_HAL_MCL_FUTURE": 2,
+    "SP16_POWER_BOOTMENU_EXIT_RC": 76,
+    "SP16_POWER_STANDBY_FLUSH_MIN_NS": 12000000,
+    "SP16_POWER_STANDBY_RESEND_NS": 250000000,
+    "SP16_POWER_STANDBY_TIMEOUT_NS": 20000000000,
+    "SP16_GPIO_PIN_MIDI_PASS": 5,
+    "SP16_GPIO_PIN_POWER_OFF": 93,
+    "SP16_GPIO_PIN_ADDA_XRST": 126,
+    "SP16_GPIO_PIN_SEL_XDSF": 133,
+    "SP16_GPIO_PIN_LMT_XOFF": 134,
+    "SP16_GPIO_PIN_XREADY2": 159,
+    "SP16_GPIO_MAX_SHADOW_PIN": 256,
+    "SP16_BACKLIGHT_PWM_MAX": 248,
+    "SP16_BACKLIGHT_STEPS_COUNT": 5,
+    "SP16_BACKLIGHT_CALIBRATED_STEPS": [
+      19,
+      44,
+      91,
+      158,
+      248
+    ],
+    "SP16_BACKLIGHT_DAT_MAGIC": "0x2a7b9e8f",
+    "SP16_BACKLIGHT_DAT_SETTING_ID": 5,
+    "SP16_PANEL_FRAME_SIZE": 128,
+    "SP16_PANEL_CRC_OFFSET": 124,
+    "SP16_PANEL_RX_MAGIC": "0x01",
+    "SP16_PANEL_TX_MAGIC": "0x02",
+    "SP16_PANEL_SYNC_MARKER": "0xAA",
+    "SP16_PANEL_RGB_COUNT": 32,
+    "SP16_PANEL_RGB_BYTES": 96,
+    "SP16_PANEL_RGB_MAX": 74,
+    "SP16_PANEL_BRIGHTNESS_MIN": 1,
+    "SP16_PANEL_BRIGHTNESS_MAX": 4,
+    "SP16_PANEL_POWER_DEBOUNCE_FRAMES": 17,
+    "SP16_PANEL_FLUSH_MIN_NS": 12000000,
+    "SP16_TOUCH_SCREEN_W": 800,
+    "SP16_TOUCH_SCREEN_H": 480,
+    "SP16_TOUCH_ACTIVE_W": 720,
+    "SP16_TOUCH_ACTIVE_H": 405,
+    "SP16_TOUCH_ACTIVE_OFF_X": 40,
+    "SP16_TOUCH_ACTIVE_OFF_Y": 29,
+    "SP16_TOUCH_FACTORY_LEFT": 940,
+    "SP16_TOUCH_FACTORY_RIGHT": 72,
+    "SP16_TOUCH_FACTORY_TOP": 87,
+    "SP16_TOUCH_FACTORY_BOTTOM": 866,
+    "SP16_TOUCH_RAW_MIN_X": 45,
+    "SP16_TOUCH_RAW_MAX_X": 967,
+    "SP16_TOUCH_RAW_MIN_Y": 45,
+    "SP16_TOUCH_RAW_MAX_Y": 908,
+    "SP16_TOUCH_JUMP_MAX": 48,
+    "SP16_TOUCH_PRESS_SAMPLES": 4,
+    "SP16_STRIP_FRAME_BYTES": 4,
+    "SP16_STRIP_BPW": 32,
+    "SP16_STRIP_INTERVAL_MS": 3,
+    "SP16_FB_WIDTH": 800,
+    "SP16_FB_HEIGHT": 480,
+    "SP16_FB_BPP": 16,
+    "SP16_GPU_VRAM_CEILING_BYTES": 16777216,
+    "SP16_GPU_VRAM_SAFE_BUDGET_BYTES": 10108272,
+    "SP16_GPU_VBO_RING_MAX_BYTES": 786432,
+    "SP16_AUDIO_SAMPLE_RATE": 44100,
+    "SP16_AUDIO_DEFAULT_PERIOD": 128,
+    "SP16_AUDIO_MIN_PERIOD": 32,
+    "SP16_AUDIO_MAX_PERIOD": 2048,
+    "SP16_AUDIO_PERIODS": 3,
+    "SP16_AUDIO_TDM_CHANNELS": 16,
+    "SP16_AUDIO_PHONES_HALF_GAIN": 0.5,
+    "SP16_AUDIO_DECLICK_FADE_SAMPLES": 32,
+    "SP16_DAC7811_MIN_CODE": 4,
+    "SP16_DAC7811_MAX_CODE": 3276,
+    "SP16_DAC7811_IIR_TAU_MS": 50,
+    "SP16_DAC7811_TICK_MS": 3,
+    "SP16_DAC7811_IIR_ALPHA": 0.06,
+    "SP16_DAC7811_SNAP_THRESHOLD": 71,
+    "SP16_DAC7811_STOCK_LUT_ADDR": "0x0085d450",
+    "SP16_HAL_DSF_SEND_GAIN": 0.5,
+    "SP16_HAL_DSF_RETURN_GAIN": 2.1672,
+    "SP16_HAL_DSF_NET_LAG_SAMPLES": 36,
+    "SP16_HAL_DSF_NET_LAG_FRAMES": 36,
+    "SP16_HAL_DSF_PHASE_INVERTED": true,
+    "SP16_DIN_MIDI_BAUD": 31250,
+    "SP16_DIN_MIDI_US_PER_BYTE": 320,
+    "SP16_DIN_MIDI_STALE_CLOCK_NS": 50000000,
+    "SP16_DIN_MIDI_EINTR_RETRIES": 8,
+    "SP16_NET_PHY_SPEED_100M": 100,
+    "SP16_NET_GIGABIT_CAPABLE": false,
+    "SP16_NET_PHYAD": 1,
+    "SP16_PDJL_PORT_ANNOUNCE": 50000,
+    "SP16_PDJL_PORT_BEAT": 50001,
+    "SP16_PDJL_PORT_STATUS": 50002,
+    "SP16_PDJL_MAGIC": "Qspt1WmJOL",
+    "SP16_PDJL_MAGIC_LEN": 10,
+    "SP16_PDJL_MAX_PEERS": 8,
+    "SP16_SYNC_BPM_MIN": 40,
+    "SP16_SYNC_BPM_MAX": 220,
+    "SP16_SYNC_MAX_STEP_RATIO": 0.15,
+    "SP16_SYNC_FLOOD_WINDOW_NS": 5000000,
+    "SP16_SYNC_FLOOD_MAX_PKTS": 200,
+    "abletonLink": "future_roadmap",
+    "SP16_EXPECTED_KEXEC_VERMAGIC": "3.0.101-2790-gc248ed7 SMP preempt mod_unload modversions ARMv7",
+    "SP16_QRT1001_PCB_COUNT": 14,
+    "SP16_QRT1001_AUDIO_MCLK_HZ": 22579200,
+    "SP16_QRT1001_FAULT_DET_RAILS": 8,
+    "SP16_QRT1001_FAULT_DET_TIMEOUT_MS": 400,
+    "SP16_QRT1001_UNSPECIFIED_TAG": "UNSPECIFIED_IN_QRT1001"
+  }
+}

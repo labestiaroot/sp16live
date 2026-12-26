@@ -1,0 +1,7 @@
+{
+  "install": "bash scripts/env-setup.sh",
+  "env": {
+    "CARGO_TERM_COLOR": "always",
+    "RUST_BACKTRACE": "1"
+  }
+}

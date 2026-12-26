@@ -1,0 +1,252 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  lint-and-policy:
+    name: Lint, Format, no_std & Hygiene
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run static hygiene & hardware safety checks
+        run: bash scripts/check-hygiene.sh
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check no_std core crates
+        run: cargo check -p sp16-core -p sp16-dsp -p sp16-seq -p sp16-hal-sys --no-default-features
+
+      - name: Run Clippy across workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  host-test-and-coverage:
+    name: Host Tests, Coverage & Smoke
+    needs: lint-and-policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - uses: taiki-e/install-action@cargo-llvm-cov
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests with LLVM coverage
+        run: cargo llvm-cov --workspace --lcov --output-path lcov.info --summary-only
+
+      - name: Build host binaries
+        run: cargo build -p sp16-app --bin sp16live -p sp16-sim --bin sp16-sim
+
+      - name: Run sp16live --self-check
+        run: ./target/debug/sp16live --self-check
+
+      - name: Run sp16-sim --headless-smoke
+        run: ./target/debug/sp16-sim --headless-smoke
+
+      - name: Upload LCOV coverage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-lcov
+          path: lcov.info
+          if-no-files-found: error
+          retention-days: 7
+
+  armhf-cross-and-qemu:
+    name: ARMv7 armhf Cross-Build & QEMU Parity
+    needs: lint-and-policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+      CC_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-gcc
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER: qemu-arm -L /usr/arm-linux-gnueabihf
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install armhf cross toolchain and QEMU user emulator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-arm-linux-gnueabihf \
+            libc6-dev-armhf-cross \
+            qemu-user \
+            binutils-arm-linux-gnueabihf
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-gnueabihf
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: armhf
+
+      - name: Cross-build sp16live release (armv7-unknown-linux-gnueabihf)
+        run: cargo build --release --target armv7-unknown-linux-gnueabihf -p sp16-app
+
+      - name: Verify armhf ELF ABI & Cortex-A9 constraints
+        run: bash scripts/verify-armhf-elf.sh target/armv7-unknown-linux-gnueabihf/release/sp16live
+
+      - name: Execute sp16live --self-check under QEMU
+        run: qemu-arm -L /usr/arm-linux-gnueabihf target/armv7-unknown-linux-gnueabihf/release/sp16live --self-check
+
+      - name: Run ARMv7 NEON & no_std crate tests under QEMU
+        run: cargo test --target armv7-unknown-linux-gnueabihf -p sp16-core -p sp16-dsp -p sp16-hal-sys -p sp16-seq
+
+      - name: Upload sp16live-armhf binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sp16live-armhf
+          path: target/armv7-unknown-linux-gnueabihf/release/sp16live
+          if-no-files-found: error
+          retention-days: 7
+
+  package-and-nightly:
+    name: Package BOOT-CONTRACT v0.2 Bundle & Nightly
+    needs:
+      - host-test-and-coverage
+      - armhf-cross-and-qemu
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download sp16live-armhf binary
+        uses: actions/download-artifact@v4
+        with:
+          name: sp16live-armhf
+          path: dist/staging/apps/sp16live
+
+      - name: Stage apps/sp16live bundle and build archives
+        run: |
+          set -euo pipefail
+          STAGE_ROOT="dist/staging"
+          APP_DIR="${STAGE_ROOT}/apps/sp16live"
+          mkdir -p "${APP_DIR}/share/alsa" dist/out
+          cp packaging/sp16live-bundle/app.ini "${APP_DIR}/app.ini"
+          cp packaging/sp16live-bundle/launch.sh "${APP_DIR}/launch.sh"
+          cp packaging/sp16live-bundle/alsa.conf "${APP_DIR}/share/alsa/alsa.conf"
+          chmod 0644 "${APP_DIR}/app.ini" "${APP_DIR}/share/alsa/alsa.conf"
+          chmod 0755 "${APP_DIR}/launch.sh" "${APP_DIR}/sp16live"
+          (
+            cd "${APP_DIR}"
+            find . -type f ! -name SHA256SUMS.txt -print0 \
+              | LC_ALL=C sort -z \
+              | xargs -0 sha256sum > SHA256SUMS.txt
+          )
+          (
+            cd "${STAGE_ROOT}"
+            tar -czf "../out/sp16live-nightly-v3-612-armhf.tar.gz" apps/sp16live
+            if command -v zip >/dev/null 2>&1; then
+              zip -qr "../out/sp16live-nightly-v3-612-armhf.zip" apps/sp16live
+            else
+              python3 -m zipfile -c "../out/sp16live-nightly-v3-612-armhf.zip" apps/sp16live
+            fi
+          )
+
+      - name: Upload bundle artifact for PR / manual runs
+        if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sp16live-nightly-v3-612-armhf
+          path: dist/out/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish nightly-v3-612 GitHub Pre-Release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="nightly-v3-612"
+          NOTES_FILE="dist/nightly-notes.md"
+          {
+            echo "Automated nightly build of **SP16:LIVE v3** targeting Mainline Linux 6.12 LTS (\`armhf\`, \`BOOT-CONTRACT v0.2\`)."
+            echo ""
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Bundle layout: \`apps/sp16live/\` (\`app.ini\`, \`launch.sh\`, \`sp16live\`, \`share/alsa/alsa.conf\`, \`SHA256SUMS.txt\`)"
+            echo ""
+            echo "### \`apps/sp16live/SHA256SUMS.txt\`"
+            echo '```text'
+            cat dist/staging/apps/sp16live/SHA256SUMS.txt
+            echo '```'
+          } > "${NOTES_FILE}"
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              dist/out/sp16live-nightly-v3-612-armhf.zip \
+              dist/out/sp16live-nightly-v3-612-armhf.tar.gz \
+              --clobber
+            gh release edit "${TAG}" \
+              --prerelease \
+              --title "SP16:LIVE v3 Nightly (Linux 6.12 armhf)" \
+              --target "${GITHUB_SHA}" \
+              --notes-file "${NOTES_FILE}"
+          else
+            gh release create "${TAG}" \
+              dist/out/sp16live-nightly-v3-612-armhf.zip \
+              dist/out/sp16live-nightly-v3-612-armhf.tar.gz \
+              --prerelease \
+              --title "SP16:LIVE v3 Nightly (Linux 6.12 armhf)" \
+              --target "${GITHUB_SHA}" \
+              --notes-file "${NOTES_FILE}"
+          fi
+
+  ci-gate:
+    name: CI Gate
+    needs:
+      - lint-and-policy
+      - host-test-and-coverage
+      - armhf-cross-and-qemu
+      - package-and-nightly
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify all required jobs succeeded
+        run: |
+          set -euo pipefail
+          for result in \
+            "${{ needs.lint-and-policy.result }}" \
+            "${{ needs.host-test-and-coverage.result }}" \
+            "${{ needs.armhf-cross-and-qemu.result }}" \
+            "${{ needs.package-and-nightly.result }}"; do
+            if [ "${result}" != "success" ]; then
+              echo "CI gate failed: required job status=${result}" >&2
+              exit 1
+            fi
+          done
+          echo "CI gate passed: all required jobs succeeded."

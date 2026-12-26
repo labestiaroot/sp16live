@@ -1,0 +1,14 @@
+[package]
+name = "sp16-hal-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Safe no_std FFI boundary to pure-C11 Mainline Linux 6.12 SP-16 HAL safety primitives"
+
+[build-dependencies]
+cc = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,116 @@
+{
+  "schemaVersion": "1.0.0",
+  "library": "sp16_hal",
+  "version": "0.1.0",
+  "abi": {
+    "cStandard": "C11",
+    "cppWrapperStandard": "C++20",
+    "targetArch": "armel-softfp",
+    "eFlags": "0x05000002",
+    "minThreadStackBytes": 1048576,
+    "time32AlsaAware": true
+  },
+  "statusCodes": {
+    "SP16_HAL_OK": 0,
+    "SP16_HAL_ERR_INVALID_ARG": -1,
+    "SP16_HAL_ERR_FORBIDDEN_PIN": -2,
+    "SP16_HAL_ERR_SAFETY_BLOCK": -3,
+    "SP16_HAL_ERR_BUSY_LOCK": -4,
+    "SP16_HAL_ERR_UNSUPPORTED": -5,
+    "SP16_HAL_ERR_IO": -6,
+    "SP16_HAL_ERR_OVERFLOW": -7,
+    "SP16_HAL_ERR_NO_DEVICE": -8,
+    "SP16_HAL_ERR_TIMEOUT": -9,
+    "SP16_HAL_ERR_CRC": -10,
+    "SP16_HAL_ERR_INVALID_FRAME": -11,
+    "SP16_HAL_ERR_ABI_MISMATCH": -12,
+    "SP16_HAL_ERR_POWER_INHIBITED": -13,
+    "SP16_HAL_ERR_READ_ONLY_FS": -14,
+    "SP16_HAL_ERR_FACTORY_TEST_LOCKED": -15,
+    "SP16_HAL_ERR_UNSAFE_BACKLIGHT_PATH": -16,
+    "SP16_HAL_ERR_ERR12_MCL_FUTURE": -17,
+    "SP16_HAL_ERR_FORBIDDEN_IOCTL": -18,
+    "SP16_HAL_ERR_KEXEC_PREFLIGHT": -19,
+    "SP16_HAL_ERR_ZERO_FLASH_FORBIDDEN": -20,
+    "SP16_HAL_ERR_SYNC_GUARD_REJECTED": -21
+  },
+  "invariants": {
+    "H-05": {
+      "device": "/dev/gpiodrv",
+      "openFlags": "O_WRONLY | O_CLOEXEC",
+      "forbiddenReadPins": [
+        5,
+        93,
+        126,
+        133,
+        134,
+        159
+      ]
+    },
+    "ERR-11": {
+      "pin": 133,
+      "normalLevel": 0,
+      "unlockFlag": "SP16_HAL_DSF_FACTORY_TEST"
+    },
+    "ERR-12": {
+      "allowed": "MCL_CURRENT",
+      "forbidden": "MCL_FUTURE"
+    },
+    "INV-MS-BL": {
+      "canonicalDevice": "/dev/backlight",
+      "ioctl": "0x40047000",
+      "calibratedSteps": [
+        "0x13",
+        "0x2c",
+        "0x5b",
+        "0x9e",
+        "0xf8"
+      ],
+      "forbiddenPath": "/sys/class/backlight/backlight",
+      "legacyFallback": "/sys/class/backlight/pwm-backlight.1/brightness"
+    },
+    "INV-MS-WDG": {
+      "forbiddenDevice": "/dev/watchdog",
+      "reason": "CONFIG_WATCHDOG_NOWAYOUT=y"
+    },
+    "CDC-SPI-32": {
+      "device": "/dev/cdc_spi2.0",
+      "forbiddenIoctl": "0x40017006"
+    },
+    "RED-09": {
+      "teardownOrder": [
+        "pcmC1D1c",
+        "pcmC1D1p",
+        "pcmC1D0c",
+        "pcmC1D0p",
+        "pcmC0D0p"
+      ],
+      "forbidSndPcmLink": true
+    },
+    "ZERO-FLASH": {
+      "forbiddenPrefixes": [
+        "/dev/mtd",
+        "/dev/ubi",
+        "/dev/mmcblk0"
+      ],
+      "forbiddenExact": [
+        "/dev/subucom_spi0.0",
+        "/dev/ttymxc1"
+      ]
+    }
+  },
+  "subsystems": [
+    "01-soc-cpu-abi-rt-smp",
+    "02-power-pmic-standby-bootmenu-handoff",
+    "03-gpio-gpiodrv-watchdog-backlight-safety",
+    "04-front-panel-mcus-subucom-spi",
+    "05-touch-dsx1128-strip-ad7147",
+    "06-display-cwx4352-gpu-backlight",
+    "07-triple-ssi-alsa-akm-codecs",
+    "08-prophet6-analog-filter-dsf",
+    "09-din-midi-uart2-usbb-gadget",
+    "10-ethernet-pdjl-ableton-usba-host",
+    "11-storage-boot-kexec",
+    "12-pcb-bom-connectors-diagnostics"
+  ]
+}

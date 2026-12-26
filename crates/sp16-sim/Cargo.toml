@@ -1,0 +1,22 @@
+[package]
+name = "sp16-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Desktop simulator and headless Elm/TEA E2E smoke harness for SP16:LIVE v3 (zero sp16-hal-sys)"
+
+[[bin]]
+name = "sp16-sim"
+path = "src/main.rs"
+
+[dependencies]
+sp16-core = { workspace = true }
+sp16-model = { workspace = true }
+sp16-ui = { workspace = true }
+sp16-render = { workspace = true }
+sp16-audio = { workspace = true }
+
+[lints]
+workspace = true
