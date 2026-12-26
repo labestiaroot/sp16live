@@ -4,6 +4,16 @@ set -eu
 
 APP_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 
+if [ -z "${LIBGL_DRIVERS_PATH:-}" ]; then
+  LIBGL_DRIVERS_PATH="${APP_DIR}/lib/dri"
+  export LIBGL_DRIVERS_PATH
+fi
+
+if [ -z "${EGL_PLATFORM:-}" ]; then
+  EGL_PLATFORM="gbm"
+  export EGL_PLATFORM
+fi
+
 if [ -z "${ALSA_CONFIG_PATH:-}" ] && [ -f "${APP_DIR}/share/alsa/alsa.conf" ]; then
   ALSA_CONFIG_PATH="${APP_DIR}/share/alsa/alsa.conf"
   export ALSA_CONFIG_PATH

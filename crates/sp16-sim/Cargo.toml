@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 sp16-core = { workspace = true }
+sp16-dsp = { workspace = true }
 sp16-model = { workspace = true }
 sp16-ui = { workspace = true }
 sp16-render = { workspace = true }

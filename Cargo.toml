@@ -21,14 +21,14 @@ license = "AGPL-3.0-only"
 repository = "https://github.com/labestiaroot/sp16live"
 
 [workspace.dependencies]
-sp16-core = { path = "crates/sp16-core" }
-sp16-hal-sys = { path = "crates/sp16-hal-sys" }
-sp16-dsp = { path = "crates/sp16-dsp" }
-sp16-seq = { path = "crates/sp16-seq" }
-sp16-model = { path = "crates/sp16-model" }
-sp16-ui = { path = "crates/sp16-ui" }
-sp16-audio = { path = "crates/sp16-audio" }
-sp16-render = { path = "crates/sp16-render" }
+sp16-core = { path = "crates/sp16-core", version = "0.1.0-alpha.0" }
+sp16-hal-sys = { path = "crates/sp16-hal-sys", version = "0.1.0-alpha.0" }
+sp16-dsp = { path = "crates/sp16-dsp", version = "0.1.0-alpha.0" }
+sp16-seq = { path = "crates/sp16-seq", version = "0.1.0-alpha.0" }
+sp16-model = { path = "crates/sp16-model", version = "0.1.0-alpha.0" }
+sp16-ui = { path = "crates/sp16-ui", version = "0.1.0-alpha.0" }
+sp16-audio = { path = "crates/sp16-audio", version = "0.1.0-alpha.0" }
+sp16-render = { path = "crates/sp16-render", version = "0.1.0-alpha.0" }
 cc = "1"
 
 [workspace.lints.rust]

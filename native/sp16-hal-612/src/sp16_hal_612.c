@@ -11,20 +11,85 @@
 
 #include "sp16_hal_612.h"
 
+#include <stdatomic.h>
 #include <string.h>
 
 #if defined(__linux__)
+#include <errno.h>
+#include <fcntl.h>
 #include <sched.h>
+#include <signal.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 #define SP16_PATH_MAX_BYTES (511u)
 #define SP16_PATH_MAX_SEGS (32u)
+#define SP16_NEXT_TARGET_MAX_LEN (32u)
+#define SP16_CRASH_ALTSTACK_BYTES (65536u)
+#define SP16_DEFAULT_CRASH_LOG_PATH "/run/sp16-crash.log"
+
+/* Linux kernel ABI-stable ioctl numbers (identical on x86_64 and ARMv7). */
+#define SP16_SPI_IOC_MESSAGE_1 (0x40206B00UL)
+#define SP16_DRM_IOCTL_DROP_MASTER (0x0000641FUL)
+
+typedef struct sp16_spi_ioc_transfer {
+    uint64_t tx_buf;
+    uint64_t rx_buf;
+    uint32_t len;
+    uint32_t speed_hz;
+    uint16_t delay_usecs;
+    uint8_t bits_per_word;
+    uint8_t cs_change;
+    uint8_t tx_nbits;
+    uint8_t rx_nbits;
+    uint8_t word_delay_usecs;
+    uint8_t pad;
+} sp16_spi_ioc_transfer_t;
+
+_Static_assert(sizeof(sp16_spi_ioc_transfer_t) == 32u,
+               "sp16_spi_ioc_transfer_t must match 32-byte Linux spi_ioc_transfer ABI");
 
 typedef struct sp16_path_seg {
     const char *ptr;
     size_t len;
 } sp16_path_seg_t;
+
+static const uint8_t SP16_BACKLIGHT_PWM_STEPS[5] = {
+    0x13u, 0x2cu, 0x5bu, 0x9eu, 0xf8u
+};
+
+/*
+ * 33-knot calibrated exponential curve for DAC7811 (4 * 819^(k/32), k = 0..32).
+ * Pure integer interpolation over raw_pot_10bit in [56..1023] requires zero -lm.
+ */
+static const uint16_t SP16_DAC7811_LUT_KNOTS[33] = {
+    4u, 5u, 6u, 8u, 9u, 11u, 14u, 17u,
+    21u, 26u, 33u, 40u, 49u, 61u, 75u, 93u,
+    114u, 141u, 174u, 215u, 265u, 327u, 403u, 497u,
+    612u, 755u, 931u, 1149u, 1416u, 1747u, 2154u, 2656u,
+    3276u
+};
+
+static const char *const SP16_ALSA_TEARDOWN_ORDER[SP16_HAL_ALSA_STREAM_COUNT] = {
+    "hw:ak4452audio,1c",
+    "hw:ak4452audio,1p",
+    "hw:ak4452audio,0c",
+    "hw:ak4452audio,0p",
+    "hw:ak4458audio,0p"
+};
+
+#if defined(__linux__)
+static volatile sig_atomic_t g_crash_panel_spi_fd = -1;
+static volatile sig_atomic_t g_crash_drm_card_fd = -1;
+static volatile sig_atomic_t g_crash_phase = 0;
+static atomic_flag g_crash_entered = ATOMIC_FLAG_INIT;
+static uint8_t g_crash_hard_mute_frame[SP16_HAL_PANEL_FRAME_BYTES];
+static unsigned char g_crash_altstack[SP16_CRASH_ALTSTACK_BYTES];
+static char g_crash_log_path[SP16_PATH_MAX_BYTES + 1u] = SP16_DEFAULT_CRASH_LOG_PATH;
+#endif
 
 static bool sp16_seg_eq(sp16_path_seg_t seg, const char *lit)
 {
@@ -50,6 +115,47 @@ static bool sp16_seg_is_emmc_special_part(sp16_path_seg_t seg)
     return sp16_seg_ends_with(seg, "boot0") ||
            sp16_seg_ends_with(seg, "boot1") ||
            sp16_seg_ends_with(seg, "rpmb");
+}
+
+static char sp16_ascii_upper(char ch)
+{
+    if (ch >= 'a' && ch <= 'z') {
+        return (char)(ch - ('a' - 'A'));
+    }
+    return ch;
+}
+
+static bool sp16_str_eq_ascii_ci(const char *a, const char *b)
+{
+    if (a == NULL || b == NULL) {
+        return false;
+    }
+    while (*a != '\0' && *b != '\0') {
+        if (sp16_ascii_upper(*a) != sp16_ascii_upper(*b)) {
+            return false;
+        }
+        ++a;
+        ++b;
+    }
+    return (*a == '\0' && *b == '\0');
+}
+
+static bool sp16_is_finite_f32(float x)
+{
+    uint32_t bits = 0u;
+    memcpy(&bits, &x, sizeof(bits));
+    return (bits & 0x7F800000u) != 0x7F800000u;
+}
+
+static float sp16_clamp_dac_f32(float v)
+{
+    if (!sp16_is_finite_f32(v) || v <= (float)SP16_HAL_DAC7811_MIN) {
+        return (float)SP16_HAL_DAC7811_MIN;
+    }
+    if (v >= (float)SP16_HAL_DAC7811_MAX) {
+        return (float)SP16_HAL_DAC7811_MAX;
+    }
+    return v;
 }
 
 bool sp16_hal_is_forbidden_device_path(const char *path)
@@ -112,7 +218,9 @@ bool sp16_hal_is_forbidden_device_path(const char *path)
             sp16_seg_eq(node, "ttymxc1") ||
             sp16_seg_starts_with(node, "watchdog") ||
             sp16_seg_eq(node, "mem") ||
-            sp16_seg_eq(node, "kmem")) {
+            sp16_seg_eq(node, "kmem") ||
+            sp16_seg_eq(node, "port") ||
+            sp16_seg_eq(node, "gpiodrv")) {
             return true;
         }
     }
@@ -167,6 +275,117 @@ uint8_t sp16_hal_clamp_dimmer(int32_t level)
     return (uint8_t)level;
 }
 
+uint8_t sp16_hal_backlight_step_to_pwm(uint8_t step)
+{
+    if (step <= (uint8_t)SP16_HAL_BACKLIGHT_STEP_MIN) {
+        return SP16_BACKLIGHT_PWM_STEPS[0];
+    }
+    if (step >= (uint8_t)SP16_HAL_BACKLIGHT_STEP_MAX) {
+        return SP16_BACKLIGHT_PWM_STEPS[4];
+    }
+    return SP16_BACKLIGHT_PWM_STEPS[step - 1u];
+}
+
+static bool sp16_str_eq_ascii_ci_pair(const char *s, const char *prefix, const char *suffix)
+{
+    if (s == NULL || prefix == NULL || suffix == NULL) {
+        return false;
+    }
+    while (*prefix != '\0') {
+        if (*s == '\0' || sp16_ascii_upper(*s) != sp16_ascii_upper(*prefix)) {
+            return false;
+        }
+        ++s;
+        ++prefix;
+    }
+    return sp16_str_eq_ascii_ci(s, suffix);
+}
+
+bool sp16_hal_is_valid_backlight_path(const char *path)
+{
+    if (path == NULL || path[0] != '/') {
+        return false;
+    }
+
+    const size_t total_len = strlen(path);
+    if (total_len > SP16_PATH_MAX_BYTES || strstr(path, "..") != NULL) {
+        return false;
+    }
+
+    if (sp16_hal_is_forbidden_device_path(path)) {
+        return false;
+    }
+
+    sp16_path_seg_t segs[5];
+    size_t count = 0u;
+    size_t i = 0u;
+
+    while (i < total_len) {
+        if (path[i] != '/') {
+            return false;
+        }
+        ++i;
+        if (i >= total_len || path[i] == '/') {
+            return false;
+        }
+        const size_t start = i;
+        while (i < total_len && path[i] != '/') {
+            ++i;
+        }
+        if (count >= 5u) {
+            return false;
+        }
+        segs[count].ptr = path + start;
+        segs[count].len = i - start;
+        ++count;
+    }
+
+    if (count != 5u) {
+        return false;
+    }
+
+    if (!sp16_seg_eq(segs[0], "sys") ||
+        !sp16_seg_eq(segs[1], "class") ||
+        !sp16_seg_eq(segs[2], "backlight") ||
+        !sp16_seg_starts_with(segs[3], "pwm-backlight") ||
+        !sp16_seg_eq(segs[4], "brightness")) {
+        return false;
+    }
+
+    const size_t dev_prefix_len = strlen("pwm-backlight");
+    for (size_t k = dev_prefix_len; k < segs[3].len; ++k) {
+        const char ch = segs[3].ptr[k];
+        const bool ok_char =
+            (ch >= 'a' && ch <= 'z') ||
+            (ch >= 'A' && ch <= 'Z') ||
+            (ch >= '0' && ch <= '9') ||
+            ch == '.' || ch == '_' || ch == '-';
+        if (!ok_char) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool sp16_hal_gpio_line_is_forbidden(const char *line_name, int32_t pin_num)
+{
+    if (pin_num == 93) {
+        return true;
+    }
+    if (line_name != NULL &&
+        (sp16_str_eq_ascii_ci_pair(line_name, "GPIO3_", "IO29") ||
+         sp16_str_eq_ascii_ci_pair(line_name, "SABRESD_", "POWER_OFF"))) {
+        return true;
+    }
+    return false;
+}
+
+bool sp16_hal_gpio_sel_dsf_thru_allowed_value(uint8_t val)
+{
+    return val == 0u;
+}
+
 uint16_t sp16_hal_dac7811_encode_be(int32_t code, uint8_t out_be[2])
 {
     uint16_t clamped = 0u;
@@ -184,6 +403,531 @@ uint16_t sp16_hal_dac7811_encode_be(int32_t code, uint8_t out_be[2])
         out_be[1] = (uint8_t)(wire & 0xFFu);
     }
     return wire;
+}
+
+uint16_t sp16_hal_dac7811_lut_code(uint16_t raw_pot_10bit)
+{
+    if (raw_pot_10bit <= 56u) {
+        return (uint16_t)SP16_HAL_DAC7811_MIN;
+    }
+    if (raw_pot_10bit >= 1023u) {
+        return (uint16_t)SP16_HAL_DAC7811_MAX;
+    }
+
+    const uint32_t x = (uint32_t)(raw_pot_10bit - 56u);
+    const uint32_t scaled = x * 32u;
+    const uint32_t idx = scaled / 967u;
+    const uint32_t rem = scaled % 967u;
+    if (idx >= 32u) {
+        return (uint16_t)SP16_HAL_DAC7811_MAX;
+    }
+
+    const uint32_t k0 = (uint32_t)SP16_DAC7811_LUT_KNOTS[idx];
+    const uint32_t k1 = (uint32_t)SP16_DAC7811_LUT_KNOTS[idx + 1u];
+    const uint32_t val = k0 + ((k1 - k0) * rem + 483u) / 967u;
+
+    if (val <= SP16_HAL_DAC7811_MIN) {
+        return (uint16_t)SP16_HAL_DAC7811_MIN;
+    }
+    if (val >= SP16_HAL_DAC7811_MAX) {
+        return (uint16_t)SP16_HAL_DAC7811_MAX;
+    }
+    return (uint16_t)val;
+}
+
+float sp16_hal_dac7811_slew_step(float current, float target, float dt_ms, float slew_ms)
+{
+    const float cur = sp16_clamp_dac_f32(current);
+    const float tgt = sp16_is_finite_f32(target) ? sp16_clamp_dac_f32(target) : cur;
+
+    if (!sp16_is_finite_f32(dt_ms) || dt_ms <= 0.0f) {
+        return cur;
+    }
+
+    float eff_slew = slew_ms;
+    if (!sp16_is_finite_f32(eff_slew) || eff_slew < SP16_HAL_DAC7811_SLEW_MIN_MS) {
+        eff_slew = SP16_HAL_DAC7811_SLEW_MIN_MS;
+    }
+
+    float alpha = dt_ms / eff_slew;
+    if (!sp16_is_finite_f32(alpha) || alpha <= 0.0f) {
+        return cur;
+    }
+    if (alpha > 1.0f) {
+        alpha = 1.0f;
+    }
+
+    const float next = cur + alpha * (tgt - cur);
+    return sp16_clamp_dac_f32(next);
+}
+
+uint32_t sp16_hal_ad7147_encode_write(uint16_t addr, uint16_t data)
+{
+    const uint32_t cmd = 0xE000u | ((uint32_t)addr & 0x03FFu);
+    return (cmd << 16) | (uint32_t)data;
+}
+
+uint32_t sp16_hal_ad7147_encode_read(uint16_t addr)
+{
+    const uint32_t cmd = 0xE400u | ((uint32_t)addr & 0x03FFu);
+    return cmd << 16;
+}
+
+bool sp16_hal_ad7147_is_forbidden_ioctl(uint32_t req)
+{
+    const uint32_t forbidden_reset = (0x40017000u | 0x6u);
+    return req == forbidden_reset;
+}
+
+uint8_t sp16_hal_ad7147_decode_pos(uint8_t b0, uint8_t b1, bool *out_contact)
+{
+    if (out_contact != NULL) {
+        *out_contact = (((b1 >> 7) & 1u) != 0u);
+    }
+    return (uint8_t)((0x7Fu - (uint32_t)b0) & 0x7Fu);
+}
+
+void sp16_hal_swab32_inplace(uint8_t *buf, size_t len_bytes)
+{
+    if (buf == NULL) {
+        return;
+    }
+    for (size_t i = 0u; i + 4u <= len_bytes; i += 4u) {
+        const uint8_t b0 = buf[i];
+        const uint8_t b1 = buf[i + 1u];
+        buf[i] = buf[i + 3u];
+        buf[i + 1u] = buf[i + 2u];
+        buf[i + 2u] = b1;
+        buf[i + 3u] = b0;
+    }
+}
+
+bool sp16_hal_is_valid_next_target(const char *target)
+{
+    if (target == NULL) {
+        return false;
+    }
+
+    size_t len = 0u;
+    while (target[len] != '\0') {
+        if (len >= SP16_NEXT_TARGET_MAX_LEN) {
+            return false;
+        }
+        const char ch = target[len];
+        const bool valid_ch =
+            (ch >= 'a' && ch <= 'z') ||
+            (ch >= '0' && ch <= '9') ||
+            ch == '_' || ch == '-';
+        if (!valid_ch) {
+            return false;
+        }
+        ++len;
+    }
+
+    return len >= 1u;
+}
+
+sp16_hal_status_t sp16_hal_write_next_target(const char *path, const char *target)
+{
+    if (path == NULL || path[0] == '\0' || target == NULL) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+    if (!sp16_hal_is_valid_next_target(target)) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+    if (sp16_hal_is_forbidden_device_path(path)) {
+        return SP16_HAL_ERR_FORBIDDEN_PATH;
+    }
+
+    const size_t path_len = strlen(path);
+    if (path_len == 0u || path_len > SP16_PATH_MAX_BYTES - 4u || path[path_len - 1u] == '/') {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+
+#if defined(__linux__)
+    char tmp_path[SP16_PATH_MAX_BYTES + 1u];
+    memcpy(tmp_path, path, path_len);
+    memcpy(tmp_path + path_len, ".tmp", 5u);
+
+    if (sp16_hal_is_forbidden_device_path(tmp_path)) {
+        return SP16_HAL_ERR_FORBIDDEN_PATH;
+    }
+
+    char payload[SP16_NEXT_TARGET_MAX_LEN + 2u];
+    const size_t target_len = strlen(target);
+    memcpy(payload, target, target_len);
+    payload[target_len] = '\n';
+    const size_t payload_len = target_len + 1u;
+
+    const int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        return SP16_HAL_ERR_SYS;
+    }
+
+    size_t written = 0u;
+    int retries = 0;
+    while (written < payload_len) {
+        const ssize_t n = write(fd, payload + written, payload_len - written);
+        if (n > 0) {
+            written += (size_t)n;
+        } else if (n < 0 && errno == EINTR && retries < 8) {
+            ++retries;
+        } else {
+            (void)close(fd);
+            (void)unlink(tmp_path);
+            return SP16_HAL_ERR_SYS;
+        }
+    }
+
+    if (fsync(fd) != 0) {
+        (void)close(fd);
+        (void)unlink(tmp_path);
+        return SP16_HAL_ERR_SYS;
+    }
+
+    if (close(fd) != 0) {
+        (void)unlink(tmp_path);
+        return SP16_HAL_ERR_SYS;
+    }
+
+    if (rename(tmp_path, path) != 0) {
+        (void)unlink(tmp_path);
+        return SP16_HAL_ERR_SYS;
+    }
+
+    char parent_dir[SP16_PATH_MAX_BYTES + 1u];
+    const char *last_slash = strrchr(path, '/');
+    if (last_slash == NULL) {
+        parent_dir[0] = '.';
+        parent_dir[1] = '\0';
+    } else if (last_slash == path) {
+        parent_dir[0] = '/';
+        parent_dir[1] = '\0';
+    } else {
+        const size_t dir_len = (size_t)(last_slash - path);
+        memcpy(parent_dir, path, dir_len);
+        parent_dir[dir_len] = '\0';
+    }
+
+    const int dir_fd = open(parent_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd < 0) {
+        return SP16_HAL_ERR_SYS;
+    }
+
+    const int dir_sync_rc = fsync(dir_fd);
+    const int dir_close_rc = close(dir_fd);
+    if (dir_sync_rc != 0 || dir_close_rc != 0) {
+        return SP16_HAL_ERR_SYS;
+    }
+
+    return SP16_HAL_OK;
+#else
+    return SP16_HAL_ERR_UNSUPPORTED;
+#endif
+}
+
+size_t sp16_hal_alsa_teardown_order(const char *out_names[5])
+{
+    if (out_names != NULL) {
+        for (size_t i = 0u; i < SP16_HAL_ALSA_STREAM_COUNT; ++i) {
+            out_names[i] = SP16_ALSA_TEARDOWN_ORDER[i];
+        }
+    }
+    return SP16_HAL_ALSA_STREAM_COUNT;
+}
+
+void sp16_hal_crash_guard_build_hard_mute_frame(uint8_t out_128[128], bool swab32)
+{
+    if (out_128 == NULL) {
+        return;
+    }
+    memset(out_128, 0, SP16_HAL_PANEL_FRAME_BYTES);
+    out_128[0] = 0x02u;
+    out_128[102] = 0x01u; /* HardMute asserted */
+    out_128[103] = 0x00u; /* Standby ACK strictly 0 (never power-cut on crash) */
+    out_128[110] = (uint8_t)SP16_HAL_DIMMER_MIN;
+    out_128[119] = 0xAAu; /* Sync marker */
+
+    const uint16_t crc = sp16_hal_crc16_x25(out_128, 124u);
+    out_128[124] = (uint8_t)(crc & 0xFFu);
+    out_128[125] = (uint8_t)((crc >> 8) & 0xFFu);
+
+    if (swab32) {
+        sp16_hal_swab32_inplace(out_128, SP16_HAL_PANEL_FRAME_BYTES);
+    }
+}
+
+static void sp16_buf_append_ch(char *buf, size_t cap, size_t *pos, char ch)
+{
+    if (*pos + 1u < cap) {
+        buf[*pos] = ch;
+        *pos += 1u;
+    }
+}
+
+static void sp16_buf_append_str(char *buf, size_t cap, size_t *pos, const char *s)
+{
+    while (*s != '\0' && *pos + 1u < cap) {
+        buf[*pos] = *s;
+        *pos += 1u;
+        ++s;
+    }
+}
+
+static void sp16_buf_append_u64_dec(char *buf, size_t cap, size_t *pos, uint64_t val)
+{
+    char digits[24];
+    size_t n = 0u;
+    if (val == 0u) {
+        digits[n++] = '0';
+    } else {
+        while (val > 0u && n < sizeof(digits)) {
+            digits[n++] = (char)('0' + (char)(val % 10u));
+            val /= 10u;
+        }
+    }
+    while (n > 0u) {
+        --n;
+        sp16_buf_append_ch(buf, cap, pos, digits[n]);
+    }
+}
+
+static void sp16_buf_append_i32_dec(char *buf, size_t cap, size_t *pos, int32_t val)
+{
+    uint64_t mag = 0u;
+    if (val < 0) {
+        sp16_buf_append_ch(buf, cap, pos, '-');
+        mag = (uint64_t)(-(int64_t)val);
+    } else {
+        mag = (uint64_t)val;
+    }
+    sp16_buf_append_u64_dec(buf, cap, pos, mag);
+}
+
+static void sp16_buf_append_u64_hex16(char *buf, size_t cap, size_t *pos, uint64_t val)
+{
+    static const char hex_chars[16] = "0123456789abcdef";
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        const uint8_t nib = (uint8_t)((val >> (unsigned)shift) & 0xFu);
+        sp16_buf_append_ch(buf, cap, pos, hex_chars[nib]);
+    }
+}
+
+void sp16_hal_crash_guard_format_summary(
+    int32_t sig,
+    uint32_t phase,
+    uint64_t clap_hash,
+    uint64_t budget_bytes,
+    char *out_buf,
+    size_t out_cap)
+{
+    if (out_buf == NULL || out_cap == 0u) {
+        return;
+    }
+
+    size_t pos = 0u;
+    sp16_buf_append_str(out_buf, out_cap, &pos, "SP16_CRASH sig=");
+    sp16_buf_append_i32_dec(out_buf, out_cap, &pos, sig);
+    sp16_buf_append_str(out_buf, out_cap, &pos, " phase=");
+    sp16_buf_append_u64_dec(out_buf, out_cap, &pos, (uint64_t)phase);
+    sp16_buf_append_str(out_buf, out_cap, &pos, " clap=0x");
+    sp16_buf_append_u64_hex16(out_buf, out_cap, &pos, clap_hash);
+    sp16_buf_append_str(out_buf, out_cap, &pos, " budget=");
+    sp16_buf_append_u64_dec(out_buf, out_cap, &pos, budget_bytes);
+    sp16_buf_append_ch(out_buf, out_cap, &pos, '\n');
+    out_buf[pos] = '\0';
+}
+
+void sp16_hal_crash_guard_register_fds(
+    int32_t panel_spi_fd,
+    int32_t drm_card_fd,
+    const char *crash_log_path)
+{
+#if defined(__linux__)
+    g_crash_panel_spi_fd = (sig_atomic_t)panel_spi_fd;
+    g_crash_drm_card_fd = (sig_atomic_t)drm_card_fd;
+
+    if (crash_log_path == NULL || crash_log_path[0] == '\0') {
+        const size_t def_len = sizeof(SP16_DEFAULT_CRASH_LOG_PATH);
+        memcpy(g_crash_log_path, SP16_DEFAULT_CRASH_LOG_PATH, def_len);
+        return;
+    }
+
+    const size_t path_len = strlen(crash_log_path);
+    if (path_len <= SP16_PATH_MAX_BYTES && !sp16_hal_is_forbidden_device_path(crash_log_path)) {
+        memcpy(g_crash_log_path, crash_log_path, path_len + 1u);
+    } else {
+        const size_t def_len = sizeof(SP16_DEFAULT_CRASH_LOG_PATH);
+        memcpy(g_crash_log_path, SP16_DEFAULT_CRASH_LOG_PATH, def_len);
+    }
+#else
+    (void)panel_spi_fd;
+    (void)drm_card_fd;
+    (void)crash_log_path;
+#endif
+}
+
+#if defined(__linux__)
+static void sp16_write_all_bounded_async(int fd, const char *buf, size_t len)
+{
+    if (fd < 0 || buf == NULL || len == 0u) {
+        return;
+    }
+    const size_t cap =
+        (len > SP16_HAL_CRASH_LOG_MAX_BYTES) ? SP16_HAL_CRASH_LOG_MAX_BYTES : len;
+    size_t off = 0u;
+    int retries = 0;
+    while (off < cap && retries < 8) {
+        const ssize_t n = write(fd, buf + off, cap - off);
+        if (n > 0) {
+            off += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            ++retries;
+        } else {
+            break;
+        }
+    }
+}
+
+static size_t sp16_strnlen_async(const char *s, size_t max_len)
+{
+    size_t n = 0u;
+    while (n < max_len && s[n] != '\0') {
+        ++n;
+    }
+    return n;
+}
+
+static void sp16_crash_signal_handler(int sig, siginfo_t *info, void *ucontext)
+{
+    (void)ucontext;
+    const int exit_code = 128 + (sig & 0x7F);
+
+    if (atomic_flag_test_and_set_explicit(&g_crash_entered, memory_order_acq_rel)) {
+        _exit(exit_code);
+    }
+
+    /* 1. Speaker-pop protection FIRST: hard-mute front panel via spidev ioctl (or raw write). */
+    const int panel_fd = (int)g_crash_panel_spi_fd;
+    if (panel_fd >= 0) {
+        sp16_spi_ioc_transfer_t xfer;
+        memset(&xfer, 0, sizeof(xfer));
+        xfer.tx_buf = (uint64_t)(uintptr_t)g_crash_hard_mute_frame;
+        xfer.rx_buf = 0u;
+        xfer.len = SP16_HAL_PANEL_FRAME_BYTES;
+        xfer.speed_hz = 1500000u;
+        xfer.bits_per_word = 32u;
+        xfer.cs_change = 0u;
+
+        int sent = 0;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (ioctl(panel_fd, SP16_SPI_IOC_MESSAGE_1, &xfer) >= 0) {
+                sent = 1;
+                break;
+            }
+            if (errno == ENOTTY) {
+                sp16_write_all_bounded_async(
+                    panel_fd,
+                    (const char *)g_crash_hard_mute_frame,
+                    SP16_HAL_PANEL_FRAME_BYTES);
+                sent = 1;
+                break;
+            }
+            if (errno != EINTR && errno != EAGAIN) {
+                break;
+            }
+        }
+        (void)sent;
+    }
+
+    /* 2. Release DRM master immediately so imx-drm / fb0 tears down cleanly. */
+    const int drm_fd = (int)g_crash_drm_card_fd;
+    if (drm_fd >= 0) {
+        const int drm_rc = ioctl(drm_fd, SP16_DRM_IOCTL_DROP_MASTER, 0);
+        (void)drm_rc;
+    }
+
+    /* 3. Format bounded summary line (<= 512 B) + optional siginfo metadata (< 64 KiB). */
+    char summary[SP16_HAL_CRASH_STDERR_MAX_BYTES];
+    sp16_hal_crash_guard_format_summary(
+        (int32_t)sig,
+        (uint32_t)g_crash_phase,
+        0u,
+        0u,
+        summary,
+        sizeof(summary));
+    const size_t summary_len = sp16_strnlen_async(summary, sizeof(summary));
+
+    char log_buf[1024];
+    size_t log_pos = 0u;
+    sp16_buf_append_str(log_buf, sizeof(log_buf), &log_pos, summary);
+    if (info != NULL) {
+        sp16_buf_append_str(log_buf, sizeof(log_buf), &log_pos, "si_code=");
+        sp16_buf_append_i32_dec(log_buf, sizeof(log_buf), &log_pos, (int32_t)info->si_code);
+        sp16_buf_append_str(log_buf, sizeof(log_buf), &log_pos, " si_addr=0x");
+        sp16_buf_append_u64_hex16(
+            log_buf,
+            sizeof(log_buf),
+            &log_pos,
+            (uint64_t)(uintptr_t)info->si_addr);
+        sp16_buf_append_ch(log_buf, sizeof(log_buf), &log_pos, '\n');
+    }
+    log_buf[log_pos] = '\0';
+
+    const int log_fd = open(
+        g_crash_log_path,
+        O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
+        0600);
+    if (log_fd >= 0) {
+        sp16_write_all_bounded_async(log_fd, log_buf, log_pos);
+        const int sync_rc = fsync(log_fd);
+        (void)sync_rc;
+        const int close_rc = close(log_fd);
+        (void)close_rc;
+    }
+
+    /* 4. Emit compact <= 512 B summary to STDERR_FILENO for k612-init.log capture. */
+    sp16_write_all_bounded_async(STDERR_FILENO, summary, summary_len);
+
+    _exit(exit_code);
+}
+#endif
+
+sp16_hal_status_t sp16_hal_crash_guard_install(void)
+{
+#if defined(__linux__)
+    sp16_hal_crash_guard_build_hard_mute_frame(g_crash_hard_mute_frame, true);
+    atomic_flag_clear_explicit(&g_crash_entered, memory_order_release);
+
+    stack_t alt;
+    memset(&alt, 0, sizeof(alt));
+    alt.ss_sp = g_crash_altstack;
+    alt.ss_size = sizeof(g_crash_altstack);
+    alt.ss_flags = 0;
+    if (sigaltstack(&alt, NULL) != 0) {
+        return SP16_HAL_ERR_SYS;
+    }
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = sp16_crash_signal_handler;
+    if (sigemptyset(&sa.sa_mask) != 0) {
+        return SP16_HAL_ERR_SYS;
+    }
+    sa.sa_flags = SA_ONSTACK | SA_SIGINFO | SA_RESETHAND;
+
+    static const int fatal_sigs[6] = {
+        SIGSEGV, SIGABRT, SIGFPE, SIGBUS, SIGTERM, SIGILL
+    };
+    for (size_t i = 0u; i < 6u; ++i) {
+        if (sigaction(fatal_sigs[i], &sa, NULL) != 0) {
+            return SP16_HAL_ERR_SYS;
+        }
+    }
+    return SP16_HAL_OK;
+#else
+    return SP16_HAL_ERR_UNSUPPORTED;
+#endif
 }
 
 sp16_hal_status_t sp16_hal_mlock_current_only(void)
