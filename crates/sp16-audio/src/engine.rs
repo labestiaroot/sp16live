@@ -5,27 +5,36 @@
 //! - Phase-locked `sp16_seq::SequencerGrid` (`960 PPQ` across all `16x16` cells)
 //! - 64-voice [`GlobalVoicePool`] (per-rack ChokeGroup `1..=8`, 4-tier anti-click stealing)
 //! - Muted-Rack Zero-Cost Gate (`active_racks_mask`, `4` silent blocks `< -90 dBFS`)
-//! - 64-slot [`ActiveTrackFxPool`] (`16x16x3` + 441-sample clickless swap)
-//! - Rack FX (`3`/rack), Send A (`3`), Send B (`3`), Master (`4`) buses
+//! - Core 1 lazy-wake [`ForkJoinPool`] (`FORK_THRESHOLD = 4`, `100 us` bounded inline fallback)
+//! - 64-slot [`ActiveTrackFxPool`] (`16x16x3`, Stock + M2 Studio FX, 441-sample clickless swap)
+//! - Rack FX (`3`/rack), Send A (`3`), Send B (`3`), Master (`4`) buses + `StudioEqFx` 32-bin FFT
+//! - Cycle-guarded [`SidechainGraph`] (`INV-V3-15`) & sparse 2D [`ModMatrixGrid`] (`16x16x16`)
+//! - Exclusive [`Prophet6Arbiter`] (`maxActive = 1`, `pin133_locked_zero = true`, `256`-sample handoff)
 //! - 2D [`OutputRouter`] (`[[OutputRoute; 16]; 16]` + `SelectorFade`) -> 16ch TDM + Stereo Main/Cue
 //! - [`DspBudgetGovernor`] (80% Warn, 85% Guard shedding, <75% Nominal hysteresis)
+//! - `RtCommand::GlobalPanic` (`SHIFT + STOP`) 16-sample anti-click silence + trigger/launch reset
 //! - Zero heap allocations in `process_block*` (enforced under `--features rt-audit`).
 
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use sp16_core::{FxSlotId, FxSlotTarget, RackId, SendBusId, TrackId, RACK_COUNT, TRACK_COUNT};
 use sp16_dsp::{
     equal_power_gains, mix_add_gain, peak_abs, scrub_f32, scrub_stereo_block, AhdsrParams,
-    FxParams, PlaybackMode, StockFxKind, SvfMode, BLOCK_FRAMES, SAMPLE_RATE_HZ,
+    Block64Stereo, FxParams, ModDest, ModEvalOutput, ModMatrixGrid, ModSource, ModSourcesInput,
+    PlaybackMode, SidechainCycleError, SidechainGraph, SidechainNode, StockFxKind, StudioFxKind,
+    SvfMode, BLOCK_FRAMES, SAMPLE_RATE_HZ, SIDECHAIN_NODE_COUNT,
 };
 use sp16_seq::{SeqTrigger, SequencerGrid};
 
 use crate::commands::{RtCommand, RtTelemetry, VuMeter};
+use crate::fork_join::{ForkJoinPool, ForkJoinStats, ForkJoinTask};
 use crate::fx_pool::{
-    alloc_bus_fx_slots, ActiveTrackFxPool, BusFxSlot, FxPoolError, MASTER_FX_SLOTS, RACK_FX_SLOTS,
-    SEND_FX_SLOTS,
+    alloc_bus_fx_slots, ActiveTrackFxPool, BusFxSlot, FxPoolError, FxSlotKind, MASTER_FX_SLOTS,
+    RACK_FX_SLOTS, SEND_FX_SLOTS, TRACK_FX_SLOTS,
 };
 use crate::governor::{BudgetGovernorState, DspBudgetGovernor};
+use crate::prophet6::{Prophet6Arbiter, Prophet6Owner, Prophet6PingReport};
 use crate::router::{BlockOutput, OutputRouter, TDM_SLOT_MAIN_L, TDM_SLOT_MAIN_R};
 use crate::rt_ring::RtRing;
 use crate::stream_ring::AudioIoSink;
@@ -46,6 +55,7 @@ pub const CMD_RING_CAPACITY: usize = 256;
 pub const TELEMETRY_RING_CAPACITY: usize = 64;
 
 const MAX_TRIGGERS_PER_BLOCK: usize = 128;
+const MAX_SIDECHAIN_SOURCES_PER_NODE: usize = 16;
 
 /// Errors returned by direct engine configuration calls.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -55,11 +65,18 @@ pub enum AudioEngineError {
     InvalidSendBus,
     InvalidSampleSlot,
     DspBudgetGuard,
+    SidechainCycle(SidechainCycleError),
 }
 
 impl From<FxPoolError> for AudioEngineError {
     fn from(err: FxPoolError) -> Self {
         Self::FxPool(err)
+    }
+}
+
+impl From<SidechainCycleError> for AudioEngineError {
+    fn from(err: SidechainCycleError) -> Self {
+        Self::SidechainCycle(err)
     }
 }
 
@@ -153,7 +170,100 @@ fn stereo_peak(left: &[f32; BLOCK_FRAMES], right: &[f32; BLOCK_FRAMES]) -> f32 {
     }
 }
 
-/// Complete lock-free `16x16` Real-Time Audio Engine (`SP16:LIVE v3` M1).
+/// Disjoint per-rack DSP unit executed across Core 3 & Core 1 `ForkJoin` worker.
+struct RackDspUnit {
+    fx: Box<[BusFxSlot]>,
+    buf_l: [f32; BLOCK_FRAMES],
+    buf_r: [f32; BLOCK_FRAMES],
+    sc_l: [f32; BLOCK_FRAMES],
+    sc_r: [f32; BLOCK_FRAMES],
+    has_sidechain: bool,
+    gain: f32,
+    pan: f32,
+    vu: VuMeter,
+    last_eq_spectrum: Option<[f32; 32]>,
+}
+
+impl RackDspUnit {
+    fn new() -> Self {
+        Self {
+            fx: alloc_bus_fx_slots(RACK_FX_SLOTS),
+            buf_l: [0.0; BLOCK_FRAMES],
+            buf_r: [0.0; BLOCK_FRAMES],
+            sc_l: [0.0; BLOCK_FRAMES],
+            sc_r: [0.0; BLOCK_FRAMES],
+            has_sidechain: false,
+            gain: 1.0,
+            pan: 0.0,
+            vu: VuMeter::SILENT,
+            last_eq_spectrum: None,
+        }
+    }
+}
+
+struct RackParallelTask {
+    units: Box<[Mutex<RackDspUnit>]>,
+}
+
+impl RackParallelTask {
+    fn new() -> Self {
+        let mut units = Vec::with_capacity(RACK_COUNT);
+        for _ in 0..RACK_COUNT {
+            units.push(Mutex::new(RackDspUnit::new()));
+        }
+        Self {
+            units: units.into_boxed_slice(),
+        }
+    }
+}
+
+impl ForkJoinTask for RackParallelTask {
+    fn execute_rack(&self, rack_index: u8, _on_worker: bool) {
+        let r = usize::from(rack_index);
+        if r >= self.units.len() {
+            return;
+        }
+        let mut unit = match self.units[r].lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        let RackDspUnit {
+            fx,
+            buf_l,
+            buf_r,
+            sc_l,
+            sc_r,
+            has_sidechain,
+            gain,
+            pan,
+            vu,
+            last_eq_spectrum,
+        } = &mut *unit;
+
+        *last_eq_spectrum = None;
+        for slot in fx.iter_mut() {
+            if *has_sidechain {
+                slot.process_block_sidechain(buf_l, buf_r, sc_l, sc_r);
+            } else {
+                slot.process_block(buf_l, buf_r);
+            }
+            if let Some(spec) = slot.eq_spectrum() {
+                *last_eq_spectrum = Some(*spec);
+            }
+        }
+
+        let (rgl, rgr) = stereo_pan_gains(*gain, *pan);
+        for i in 0..BLOCK_FRAMES {
+            buf_l[i] = scrub_f32(buf_l[i] * rgl);
+            buf_r[i] = scrub_f32(buf_r[i] * rgr);
+        }
+        let _ = scrub_stereo_block(buf_l, buf_r);
+        *vu = VuMeter::from_stereo_block(buf_l, buf_r);
+    }
+}
+
+/// Complete lock-free `16x16` Real-Time Audio Engine (`SP16:LIVE v3` M1 + M2).
 pub struct AudioEngine {
     pub cmd_ring: RtRing<RtCommand, CMD_RING_CAPACITY>,
     pub telemetry_ring: RtRing<RtTelemetry, TELEMETRY_RING_CAPACITY>,
@@ -161,15 +271,22 @@ pub struct AudioEngine {
     pub samples: SampleBank,
     pub voices: GlobalVoicePool,
     pub track_fx: ActiveTrackFxPool,
-    rack_fx: Box<[BusFxSlot]>,
+    rack_parallel: Arc<RackParallelTask>,
+    fork_join: ForkJoinPool<RackParallelTask>,
     send_a_fx: Box<[BusFxSlot]>,
     send_b_fx: Box<[BusFxSlot]>,
     master_fx: Box<[BusFxSlot]>,
+    pub sidechain: Box<SidechainGraph>,
+    pub mod_matrix: Box<ModMatrixGrid>,
+    pub prophet6: Prophet6Arbiter,
     pub router: OutputRouter,
     pub governor: DspBudgetGovernor,
 
     tracks: [[TrackAudioConfig; TRACK_COUNT]; RACK_COUNT],
     racks: [RackAudioConfig; RACK_COUNT],
+    mod_sources: Box<[[ModSourcesInput; TRACK_COUNT]; RACK_COUNT]>,
+    last_mod_eval: Box<[[ModEvalOutput; TRACK_COUNT]; RACK_COUNT]>,
+    sidechain_taps: Box<[Block64Stereo]>,
     send_a_return_gain: f32,
     send_b_return_gain: f32,
     master_gain: f32,
@@ -180,13 +297,20 @@ pub struct AudioEngine {
     silent_blocks: [u8; RACK_COUNT],
     blocks_processed: u64,
     racks_processed_blocks: u64,
+    mod_eval_count: u64,
+    global_panic_count: u64,
+    suppress_triggers_this_block: bool,
+    last_eq_spectrum: [f32; 32],
 
     // Pre-allocated RT scratch buffers (zero heap allocations inside process_block).
     trigger_scratch: [SeqTrigger; MAX_TRIGGERS_PER_BLOCK],
+    sc_sources_scratch: [SidechainNode; MAX_SIDECHAIN_SOURCES_PER_NODE],
     track_l: [f32; BLOCK_FRAMES],
     track_r: [f32; BLOCK_FRAMES],
     rack_l: [f32; BLOCK_FRAMES],
     rack_r: [f32; BLOCK_FRAMES],
+    sc_l: [f32; BLOCK_FRAMES],
+    sc_r: [f32; BLOCK_FRAMES],
     send_a_l: [f32; BLOCK_FRAMES],
     send_a_r: [f32; BLOCK_FRAMES],
     send_b_l: [f32; BLOCK_FRAMES],
@@ -208,6 +332,14 @@ impl AudioEngine {
             })
         });
 
+        let rack_parallel = Arc::new(RackParallelTask::new());
+        let fork_join = ForkJoinPool::new(Arc::clone(&rack_parallel));
+
+        let mut sc_taps = Vec::with_capacity(SIDECHAIN_NODE_COUNT);
+        for _ in 0..SIDECHAIN_NODE_COUNT {
+            sc_taps.push(Block64Stereo::silent());
+        }
+
         Self {
             cmd_ring: RtRing::new(),
             telemetry_ring: RtRing::new(),
@@ -215,15 +347,22 @@ impl AudioEngine {
             samples: SampleBank::new(),
             voices: GlobalVoicePool::new(),
             track_fx: ActiveTrackFxPool::new(),
-            rack_fx: alloc_bus_fx_slots(RACK_COUNT * RACK_FX_SLOTS),
+            rack_parallel,
+            fork_join,
             send_a_fx: alloc_bus_fx_slots(SEND_FX_SLOTS),
             send_b_fx: alloc_bus_fx_slots(SEND_FX_SLOTS),
             master_fx: alloc_bus_fx_slots(MASTER_FX_SLOTS),
+            sidechain: Box::new(SidechainGraph::new()),
+            mod_matrix: Box::new(ModMatrixGrid::new()),
+            prophet6: Prophet6Arbiter::new(),
             router: OutputRouter::new(),
             governor: DspBudgetGovernor::new(),
 
             tracks,
             racks: [RackAudioConfig::default(); RACK_COUNT],
+            mod_sources: Box::new([[ModSourcesInput::ZERO; TRACK_COUNT]; RACK_COUNT]),
+            last_mod_eval: Box::new([[ModEvalOutput::ZERO; TRACK_COUNT]; RACK_COUNT]),
+            sidechain_taps: sc_taps.into_boxed_slice(),
             send_a_return_gain: 1.0,
             send_b_return_gain: 1.0,
             master_gain: 1.0,
@@ -234,12 +373,19 @@ impl AudioEngine {
             silent_blocks: [0; RACK_COUNT],
             blocks_processed: 0,
             racks_processed_blocks: 0,
+            mod_eval_count: 0,
+            global_panic_count: 0,
+            suppress_triggers_this_block: false,
+            last_eq_spectrum: [0.0; 32],
 
             trigger_scratch: [SeqTrigger::empty(); MAX_TRIGGERS_PER_BLOCK],
+            sc_sources_scratch: [SidechainNode::Master; MAX_SIDECHAIN_SOURCES_PER_NODE],
             track_l: [0.0; BLOCK_FRAMES],
             track_r: [0.0; BLOCK_FRAMES],
             rack_l: [0.0; BLOCK_FRAMES],
             rack_r: [0.0; BLOCK_FRAMES],
+            sc_l: [0.0; BLOCK_FRAMES],
+            sc_r: [0.0; BLOCK_FRAMES],
             send_a_l: [0.0; BLOCK_FRAMES],
             send_a_r: [0.0; BLOCK_FRAMES],
             send_b_l: [0.0; BLOCK_FRAMES],
@@ -276,6 +422,11 @@ impl AudioEngine {
     }
 
     #[inline]
+    pub const fn last_eq_spectrum(&self) -> &[f32; 32] {
+        &self.last_eq_spectrum
+    }
+
+    #[inline]
     pub const fn active_racks_mask(&self) -> u16 {
         self.active_racks_mask
     }
@@ -296,6 +447,37 @@ impl AudioEngine {
     }
 
     #[inline]
+    pub const fn mod_eval_count(&self) -> u64 {
+        self.mod_eval_count
+    }
+
+    #[inline]
+    pub const fn global_panic_count(&self) -> u64 {
+        self.global_panic_count
+    }
+
+    /// Deterministic Chaos Domain 5 test hook: inject a stall into the engine's Core 1 ForkJoin worker.
+    #[inline]
+    pub fn inject_fork_join_stall_us(&self, stall_us: u64) {
+        self.fork_join.inject_worker_stall_us(stall_us);
+    }
+
+    #[inline]
+    pub fn fork_join_stats(&self) -> ForkJoinStats {
+        self.fork_join.stats()
+    }
+
+    #[inline]
+    pub fn fork_join_worker_wakes(&self) -> u64 {
+        self.fork_join.worker_wakes()
+    }
+
+    #[inline]
+    pub fn fork_join_fallback_count(&self) -> u64 {
+        self.fork_join.fallback_count()
+    }
+
+    #[inline]
     pub fn track_config(&self, rack: RackId, track: TrackId) -> &TrackAudioConfig {
         &self.tracks[rack.index()][track.index()]
     }
@@ -313,6 +495,90 @@ impl AudioEngine {
     #[inline]
     pub fn rack_config_mut(&mut self, rack: RackId) -> &mut RackAudioConfig {
         &mut self.racks[rack.index()]
+    }
+
+    /// Connect a directed sidechain route `src -> dst` validated by [`SidechainGraph`] (`INV-V3-15`).
+    ///
+    /// Rejects self-loops and multi-hop cycles cleanly without mutating the graph.
+    pub fn connect_sidechain(
+        &mut self,
+        src: SidechainNode,
+        dst: SidechainNode,
+    ) -> Result<(), AudioEngineError> {
+        self.sidechain.connect(src, dst)?;
+        Ok(())
+    }
+
+    /// Remove a directed sidechain route `src -> dst`.
+    pub fn disconnect_sidechain(&mut self, src: SidechainNode, dst: SidechainNode) -> bool {
+        self.sidechain.disconnect(src, dst)
+    }
+
+    #[inline]
+    pub fn sidechain_graph(&self) -> &SidechainGraph {
+        &self.sidechain
+    }
+
+    /// Configure one slot (`0..16`) of `(rack, track)`'s sparse 2D `ModMatrixGrid`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_mod_slot(
+        &mut self,
+        rack: RackId,
+        track: TrackId,
+        slot_idx: usize,
+        source: ModSource,
+        dest: ModDest,
+        depth: f32,
+        enabled: bool,
+    ) -> bool {
+        self.mod_matrix
+            .set_slot(rack, track, slot_idx, source, dest, depth, enabled)
+    }
+
+    /// Clear one slot (`0..16`) of `(rack, track)`'s `ModMatrixGrid`.
+    pub fn clear_mod_slot(&mut self, rack: RackId, track: TrackId, slot_idx: usize) {
+        self.mod_matrix.clear_slot(rack, track, slot_idx);
+    }
+
+    /// Set the real-time modulation source sample values for `(rack, track)`.
+    #[inline]
+    pub fn set_track_mod_sources(&mut self, rack: RackId, track: TrackId, inputs: ModSourcesInput) {
+        self.mod_sources[rack.index()][track.index()] = inputs;
+    }
+
+    /// Inspect the last evaluated modulation deltas for `(rack, track)`.
+    #[inline]
+    pub fn last_mod_eval(&self, rack: RackId, track: TrackId) -> ModEvalOutput {
+        self.last_mod_eval[rack.index()][track.index()]
+    }
+
+    /// Claim exclusive Prophet-6 AFS ownership (`maxActive = 1`, `256`-sample handoff fade).
+    pub fn claim_prophet6(&mut self, owner: Prophet6Owner) {
+        self.prophet6.claim(owner);
+        match owner {
+            Prophet6Owner::Rack(r) | Prophet6Owner::Track(r, _) => self.wake_rack(r),
+            Prophet6Owner::Master | Prophet6Owner::None => {}
+        }
+    }
+
+    /// Release exclusive Prophet-6 AFS ownership back to [`Prophet6Owner::None`].
+    pub fn release_prophet6(&mut self) {
+        self.prophet6.release();
+    }
+
+    /// Toggle digital bypass on Prophet-6 AFS (never touches `GPIO5_IO05` pin `133`, `ERR-11`).
+    pub fn set_prophet6_bypass(&mut self, bypassed: bool) {
+        self.prophet6.set_bypass(bypassed);
+    }
+
+    /// Run strictly signed Prophet-6 ping calibration (`RED-01`: NEVER `abs()`).
+    pub fn calibrate_prophet6_ping(
+        &mut self,
+        send: &[f32],
+        ret: &[f32],
+        max_lag: usize,
+    ) -> Prophet6PingReport {
+        self.prophet6.apply_ping_calibration(send, ret, max_lag)
     }
 
     /// Load a mono PCM buffer into `slot` (off-RT setup).
@@ -357,17 +623,26 @@ impl AudioEngine {
 
     /// Count total instantiated FX slots across Track, Rack, Send A/B, and Master buses.
     pub fn active_fx_count(&self) -> u16 {
-        let bus_count = self.rack_fx.iter().filter(|s| s.is_occupied()).count()
+        let mut rack_count = 0usize;
+        for unit_mtx in self.rack_parallel.units.iter() {
+            let unit = match unit_mtx.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            rack_count += unit.fx.iter().filter(|s| s.is_occupied()).count();
+        }
+        let bus_count = rack_count
             + self.send_a_fx.iter().filter(|s| s.is_occupied()).count()
             + self.send_b_fx.iter().filter(|s| s.is_occupied()).count()
             + self.master_fx.iter().filter(|s| s.is_occupied()).count();
         (self.track_fx.active_count() + bus_count).min(u16::MAX as usize) as u16
     }
 
-    fn bus_fx_slot_mut(
+    fn with_bus_fx_slot_mut<R>(
         &mut self,
         target: FxSlotTarget,
-    ) -> Result<&mut BusFxSlot, AudioEngineError> {
+        f: impl FnOnce(&mut BusFxSlot) -> R,
+    ) -> Result<R, AudioEngineError> {
         match target {
             FxSlotTarget::Track { .. } => Err(AudioEngineError::InvalidFxSlot),
             FxSlotTarget::RackBus { rack, slot } => {
@@ -375,7 +650,11 @@ impl AudioEngine {
                 if s >= RACK_FX_SLOTS {
                     return Err(AudioEngineError::InvalidFxSlot);
                 }
-                Ok(&mut self.rack_fx[rack.index() * RACK_FX_SLOTS + s])
+                let mut unit = match self.rack_parallel.units[rack.index()].lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                Ok(f(&mut unit.fx[s]))
             }
             FxSlotTarget::SendBus { bus, slot } => {
                 let s = slot.index();
@@ -383,8 +662,8 @@ impl AudioEngine {
                     return Err(AudioEngineError::InvalidFxSlot);
                 }
                 match bus.get() {
-                    0 => Ok(&mut self.send_a_fx[s]),
-                    1 => Ok(&mut self.send_b_fx[s]),
+                    0 => Ok(f(&mut self.send_a_fx[s])),
+                    1 => Ok(f(&mut self.send_b_fx[s])),
                     _ => Err(AudioEngineError::InvalidSendBus),
                 }
             }
@@ -393,7 +672,7 @@ impl AudioEngine {
                 if s >= MASTER_FX_SLOTS {
                     return Err(AudioEngineError::InvalidFxSlot);
                 }
-                Ok(&mut self.master_fx[s])
+                Ok(f(&mut self.master_fx[s]))
             }
         }
     }
@@ -414,8 +693,34 @@ impl AudioEngine {
                 Ok(())
             }
             other => {
-                let slot_ref = self.bus_fx_slot_mut(other)?;
-                slot_ref.assign(kind);
+                self.with_bus_fx_slot_mut(other, |slot_ref| slot_ref.assign(kind))?;
+                if let FxSlotTarget::RackBus { rack, .. } = other {
+                    self.wake_rack(rack);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Assign an M2 Studio FX processor (`Eq`, `Compressor`, `Ducker`, `MultiDelay`, `MultiReverb`,
+    /// `Saturator`) to any Track/Rack/Send/Master slot without disturbing siblings.
+    pub fn assign_studio_fx(
+        &mut self,
+        target: FxSlotTarget,
+        kind: StudioFxKind,
+    ) -> Result<(), AudioEngineError> {
+        if !self.governor.allows_new_heavy_fx() {
+            return Err(AudioEngineError::DspBudgetGuard);
+        }
+        match target {
+            FxSlotTarget::Track { rack, track, slot } => {
+                self.track_fx
+                    .assign_studio_slot(rack, track, slot.get(), kind)?;
+                self.wake_rack(rack);
+                Ok(())
+            }
+            other => {
+                self.with_bus_fx_slot_mut(other, |slot_ref| slot_ref.assign_studio(kind))?;
                 if let FxSlotTarget::RackBus { rack, .. } = other {
                     self.wake_rack(rack);
                 }
@@ -431,10 +736,9 @@ impl AudioEngine {
                 self.track_fx
                     .set_slot_params(rack, track, slot.get(), params)
             }
-            other => match self.bus_fx_slot_mut(other) {
-                Ok(slot_ref) => slot_ref.set_params(params),
-                Err(_) => false,
-            },
+            other => self
+                .with_bus_fx_slot_mut(other, |slot_ref| slot_ref.set_params(params))
+                .unwrap_or(false),
         }
     }
 
@@ -445,10 +749,9 @@ impl AudioEngine {
                 self.track_fx
                     .set_slot_bypass(rack, track, slot.get(), bypassed)
             }
-            other => match self.bus_fx_slot_mut(other) {
-                Ok(slot_ref) => slot_ref.set_bypass(bypassed),
-                Err(_) => false,
-            },
+            other => self
+                .with_bus_fx_slot_mut(other, |slot_ref| slot_ref.set_bypass(bypassed))
+                .unwrap_or(false),
         }
     }
 
@@ -458,10 +761,9 @@ impl AudioEngine {
             FxSlotTarget::Track { rack, track, slot } => {
                 self.track_fx.remove_slot(rack, track, slot.get())
             }
-            other => match self.bus_fx_slot_mut(other) {
-                Ok(slot_ref) => slot_ref.remove(),
-                Err(_) => false,
-            },
+            other => self
+                .with_bus_fx_slot_mut(other, BusFxSlot::remove)
+                .unwrap_or(false),
         }
     }
 
@@ -479,19 +781,38 @@ impl AudioEngine {
         Ok(())
     }
 
-    /// Query the `StockFxKind` bound to a bus FX slot (`RackBus`, `SendBus`, `Master`).
+    /// Query the `StockFxKind` bound to any FX slot (`Track`, `RackBus`, `SendBus`, `Master`).
     pub fn bus_fx_kind(&self, target: FxSlotTarget) -> Option<StockFxKind> {
+        match self.fx_slot_kind(target) {
+            Some(FxSlotKind::Stock(k)) => Some(k),
+            _ => None,
+        }
+    }
+
+    /// Query the `StudioFxKind` bound to any FX slot (`Track`, `RackBus`, `SendBus`, `Master`).
+    pub fn bus_studio_fx_kind(&self, target: FxSlotTarget) -> Option<StudioFxKind> {
+        match self.fx_slot_kind(target) {
+            Some(FxSlotKind::Studio(k)) => Some(k),
+            _ => None,
+        }
+    }
+
+    /// Query the unified [`FxSlotKind`] (`Stock` or `Studio`) bound to any FX slot.
+    pub fn fx_slot_kind(&self, target: FxSlotTarget) -> Option<FxSlotKind> {
         match target {
             FxSlotTarget::Track { rack, track, slot } => {
-                self.track_fx.slot_kind(rack, track, slot.get())
+                self.track_fx.slot_processor_kind(rack, track, slot.get())
             }
             FxSlotTarget::RackBus { rack, slot } => {
                 let s = slot.index();
-                if s < RACK_FX_SLOTS {
-                    self.rack_fx[rack.index() * RACK_FX_SLOTS + s].kind()
-                } else {
-                    None
+                if s >= RACK_FX_SLOTS {
+                    return None;
                 }
+                let unit = match self.rack_parallel.units[rack.index()].lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                unit.fx[s].processor_kind()
             }
             FxSlotTarget::SendBus { bus, slot } => {
                 let s = slot.index();
@@ -499,15 +820,15 @@ impl AudioEngine {
                     return None;
                 }
                 match bus.get() {
-                    0 => self.send_a_fx[s].kind(),
-                    1 => self.send_b_fx[s].kind(),
+                    0 => self.send_a_fx[s].processor_kind(),
+                    1 => self.send_b_fx[s].processor_kind(),
                     _ => None,
                 }
             }
             FxSlotTarget::Master { slot } => {
                 let s = slot.index();
                 if s < MASTER_FX_SLOTS {
-                    self.master_fx[s].kind()
+                    self.master_fx[s].processor_kind()
                 } else {
                     None
                 }
@@ -524,9 +845,12 @@ impl AudioEngine {
 
     #[inline]
     fn all_rack_bus_fx_sleeping(&self, r: usize) -> bool {
-        let base = r * RACK_FX_SLOTS;
+        let unit = match self.rack_parallel.units[r].lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         for s in 0..RACK_FX_SLOTS {
-            if !self.rack_fx[base + s].tail_state().is_sleeping() {
+            if !unit.fx[s].tail_state().is_sleeping() {
                 return false;
             }
         }
@@ -556,6 +880,71 @@ impl AudioEngine {
                 self.voices.fade_out_rack(rack);
             }
         }
+    }
+
+    fn reset_all_fx_and_tails(&mut self) {
+        self.track_fx.reset_all_tails();
+        for unit_mtx in self.rack_parallel.units.iter() {
+            let mut unit = match unit_mtx.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            for slot in unit.fx.iter_mut() {
+                slot.reset();
+            }
+            unit.last_eq_spectrum = None;
+        }
+        for s in &mut self.send_a_fx {
+            s.reset();
+        }
+        for s in &mut self.send_b_fx {
+            s.reset();
+        }
+        for s in &mut self.master_fx {
+            s.reset();
+        }
+        self.last_eq_spectrum.fill(0.0);
+    }
+
+    fn execute_global_panic(&mut self) {
+        self.seq.stop();
+        self.seq.arm_mute.cancel();
+        for r in 0..RACK_COUNT {
+            let rack = RackId::clamped(r as u8);
+            for t in 0..TRACK_COUNT {
+                let track = TrackId::clamped(t as u8);
+                self.seq.track_mut(rack, track).queued_pattern = None;
+            }
+        }
+        self.voices.panic_fade_all();
+        self.reset_all_fx_and_tails();
+        self.trigger_scratch.fill(SeqTrigger::empty());
+        self.suppress_triggers_this_block = true;
+        self.global_panic_count = self.global_panic_count.saturating_add(1);
+    }
+
+    /// Collect summed external sidechain taps for `dst` into `(self.sc_l, self.sc_r)`.
+    /// Returns `true` if `dst` has at least one incoming sidechain edge.
+    fn fill_sidechain_key(&mut self, dst: SidechainNode) -> bool {
+        if self.sidechain.edge_count() == 0 {
+            return false;
+        }
+        let n = self
+            .sidechain
+            .sources_for(dst, &mut self.sc_sources_scratch);
+        if n == 0 {
+            return false;
+        }
+        self.sc_l.fill(0.0);
+        self.sc_r.fill(0.0);
+        for i in 0..n {
+            let src = self.sc_sources_scratch[i];
+            let tap = &self.sidechain_taps[src.index()];
+            mix_add_gain(&mut self.sc_l, &tap.left, 1.0);
+            mix_add_gain(&mut self.sc_r, &tap.right, 1.0);
+        }
+        let _ = scrub_stereo_block(&mut self.sc_l, &mut self.sc_r);
+        true
     }
 
     /// Trigger a voice on `(rack, track)` immediately using its current `TrackAudioConfig`.
@@ -611,19 +1000,10 @@ impl AudioEngine {
             RtCommand::Panic => {
                 self.seq.stop();
                 self.voices.panic_fade_all();
-                self.track_fx.reset_all_tails();
-                for s in &mut self.rack_fx {
-                    s.reset();
-                }
-                for s in &mut self.send_a_fx {
-                    s.reset();
-                }
-                for s in &mut self.send_b_fx {
-                    s.reset();
-                }
-                for s in &mut self.master_fx {
-                    s.reset();
-                }
+                self.reset_all_fx_and_tails();
+            }
+            RtCommand::GlobalPanic => {
+                self.execute_global_panic();
             }
             RtCommand::SetFocusedRack(rack) => {
                 self.focused_rack = rack;
@@ -635,8 +1015,15 @@ impl AudioEngine {
                 pitch_semitones,
                 sample_offset,
             } => {
-                let _ =
-                    self.trigger_track_voice(rack, track, velocity, pitch_semitones, sample_offset);
+                if !self.suppress_triggers_this_block {
+                    let _ = self.trigger_track_voice(
+                        rack,
+                        track,
+                        velocity,
+                        pitch_semitones,
+                        sample_offset,
+                    );
+                }
             }
             RtCommand::ReleaseTrack { rack, track } => {
                 self.voices.release_track(rack, track);
@@ -743,6 +1130,9 @@ impl AudioEngine {
             RtCommand::AssignFx { target, kind } => {
                 let _ = self.assign_fx(target, kind);
             }
+            RtCommand::AssignStudioFx { target, kind } => {
+                let _ = self.assign_studio_fx(target, kind);
+            }
             RtCommand::SetFxParams { target, params } => {
                 let _ = self.set_fx_params(target, params);
             }
@@ -759,6 +1149,54 @@ impl AudioEngine {
                 slot_b,
             } => {
                 let _ = self.swap_track_fx_slots(rack, track, slot_a, slot_b);
+            }
+            RtCommand::ConnectSidechain { src, dst } => {
+                let _ = self.connect_sidechain(src, dst);
+            }
+            RtCommand::DisconnectSidechain { src, dst } => {
+                let _ = self.disconnect_sidechain(src, dst);
+            }
+            RtCommand::SetModSlot {
+                rack,
+                track,
+                slot_idx,
+                source,
+                dest,
+                depth,
+                enabled,
+            } => {
+                let _ = self.set_mod_slot(
+                    rack,
+                    track,
+                    usize::from(slot_idx),
+                    source,
+                    dest,
+                    depth,
+                    enabled,
+                );
+            }
+            RtCommand::ClearModSlot {
+                rack,
+                track,
+                slot_idx,
+            } => {
+                self.clear_mod_slot(rack, track, usize::from(slot_idx));
+            }
+            RtCommand::SetTrackModSources {
+                rack,
+                track,
+                inputs,
+            } => {
+                self.set_track_mod_sources(rack, track, inputs);
+            }
+            RtCommand::ClaimProphet6(owner) => {
+                self.claim_prophet6(owner);
+            }
+            RtCommand::ReleaseProphet6 => {
+                self.release_prophet6();
+            }
+            RtCommand::SetProphet6Bypass(bypassed) => {
+                self.set_prophet6_bypass(bypassed);
             }
             RtCommand::SetSendReturnGain { bus, gain } => match bus.get() {
                 0 => self.send_a_return_gain = clean_gain(gain, 2.0),
@@ -856,6 +1294,8 @@ impl AudioEngine {
         #[cfg(feature = "rt-audit")]
         let _rt_guard = crate::rt_audit::RtScopeGuard::enter();
 
+        self.suppress_triggers_this_block = false;
+
         // 1. Drain lock-free UI/Model -> Audio RT command ring.
         self.drain_command_ring();
 
@@ -869,19 +1309,21 @@ impl AudioEngine {
         let audible_after = self.rack_audibility_mask();
         self.sync_rack_audibility_transitions(audible_before, audible_after);
 
-        // 3. Dispatch sample-accurate sequencer triggers into GlobalVoicePool.
-        for idx in 0..trigger_count {
-            let trig = self.trigger_scratch[idx];
-            if !trig.audible {
-                continue;
+        // 3. Dispatch sample-accurate sequencer triggers into GlobalVoicePool (unless GlobalPanic).
+        if !self.suppress_triggers_this_block {
+            for idx in 0..trigger_count {
+                let trig = self.trigger_scratch[idx];
+                if !trig.audible {
+                    continue;
+                }
+                let _ = self.trigger_track_voice(
+                    trig.rack,
+                    trig.track,
+                    trig.velocity,
+                    trig.pitch_semitones,
+                    trig.sample_offset,
+                );
             }
-            let _ = self.trigger_track_voice(
-                trig.rack,
-                trig.track,
-                trig.velocity,
-                trig.pitch_semitones,
-                trig.sample_offset,
-            );
         }
 
         // 4. Clear pre-allocated bus and output buffers.
@@ -895,12 +1337,16 @@ impl AudioEngine {
 
         let mut rack_vus = [VuMeter::SILENT; RACK_COUNT];
         let mut active_rack_track_vus = [VuMeter::SILENT; TRACK_COUNT];
+        let mut max_track_peaks = [0.0f32; RACK_COUNT];
+        let has_sidechain_edges = self.sidechain.edge_count() > 0;
+        let dispatch_mask = self.active_racks_mask;
+        let mut eq_spectrum_updated = false;
 
-        // 5. Render each Rack (skipping muted racks cleared by the Zero-Cost Gate!).
-        for r in 0..RACK_COUNT {
+        // 5A. Render active Racks' Tracks on Core 3 (skipping zero-cost muted racks!).
+        for (r, max_track_peak_slot) in max_track_peaks.iter_mut().enumerate() {
             let rack_bit = 1u16 << r;
-            if (self.active_racks_mask & rack_bit) == 0 {
-                // Muted-Rack Zero-Cost Gate: 0% voice/track/FX DSP work!
+            if (dispatch_mask & rack_bit) == 0 {
+                // Muted-Rack Zero-Cost Gate: 0% voice/track/FX/ModMatrix DSP work!
                 continue;
             }
 
@@ -914,7 +1360,60 @@ impl AudioEngine {
             for t in 0..TRACK_COUNT {
                 let track_id = TrackId::clamped(t as u8);
                 let tcfg = self.tracks[r][t];
-                let (tgl, tgr) = stereo_pan_gains(tcfg.gain, tcfg.pan);
+
+                // Sparse 2D ModMatrix evaluation: iterate ONLY active_mask bits (`O(1)` skip when 0!).
+                let mod_mask = self.mod_matrix.active_mask(rack_id, track_id);
+                let (eff_gain, eff_pan, eff_send_a, eff_send_b) = if mod_mask != 0 {
+                    let mods =
+                        self.mod_matrix
+                            .evaluate_track(rack_id, track_id, &self.mod_sources[r][t]);
+                    self.last_mod_eval[r][t] = mods;
+                    self.mod_eval_count = self.mod_eval_count.saturating_add(1);
+
+                    if mods.cutoff != 0.0 || mods.resonance != 0.0 || mods.pitch != 0.0 {
+                        self.voices.apply_track_modulation(
+                            rack_id,
+                            track_id,
+                            tcfg.filter_mode,
+                            tcfg.filter_cutoff_hz,
+                            tcfg.filter_resonance,
+                            tcfg.pitch_semitones,
+                            tcfg.fine_cents,
+                            mods.cutoff,
+                            mods.resonance,
+                            mods.pitch,
+                        );
+                    }
+
+                    // Apply FX parameter modulation deltas (slots 0..3, knobs 0..6) when non-zero.
+                    for slot in 0..TRACK_FX_SLOTS {
+                        let base = slot * 6;
+                        let deltas = [
+                            mods.fx_params[base],
+                            mods.fx_params[base + 1],
+                            mods.fx_params[base + 2],
+                            mods.fx_params[base + 3],
+                            mods.fx_params[base + 4],
+                            mods.fx_params[base + 5],
+                        ];
+                        if deltas.iter().any(|&d| d != 0.0) {
+                            self.track_fx
+                                .apply_modulated_params(rack_id, track_id, slot as u8, &deltas);
+                        }
+                    }
+
+                    (
+                        clean_gain(tcfg.gain + mods.level, 2.0),
+                        clean_pan(tcfg.pan + mods.pan),
+                        clean_gain(tcfg.send_a + mods.send_a, 1.0),
+                        clean_gain(tcfg.send_b + mods.send_b, 1.0),
+                    )
+                } else {
+                    self.last_mod_eval[r][t] = ModEvalOutput::ZERO;
+                    (tcfg.gain, tcfg.pan, tcfg.send_a, tcfg.send_b)
+                };
+
+                let (tgl, tgr) = stereo_pan_gains(eff_gain, eff_pan);
 
                 self.track_l.fill(0.0);
                 self.track_r.fill(0.0);
@@ -927,14 +1426,60 @@ impl AudioEngine {
                     (tgl, tgr),
                 );
 
-                // Track FX1 -> FX2 -> FX3 (with 441-sample clickless reorder crossfade).
-                self.track_fx.process_track_block(
-                    rack_id,
-                    track_id,
-                    &mut self.track_l,
-                    &mut self.track_r,
-                );
+                // Resolve external sidechain key for this track if any edge targets it.
+                let track_node = SidechainNode::Track {
+                    rack: rack_id,
+                    track: track_id,
+                };
+                let track_has_sc = has_sidechain_edges && self.fill_sidechain_key(track_node);
+
+                // Track FX1 -> FX2 -> FX3 (Stock + Studio FX + 441-sample clickless swap).
+                if track_has_sc {
+                    self.track_fx.process_track_block_with_sidechain(
+                        rack_id,
+                        track_id,
+                        &mut self.track_l,
+                        &mut self.track_r,
+                        Some((&self.sc_l, &self.sc_r)),
+                    );
+                } else {
+                    self.track_fx.process_track_block(
+                        rack_id,
+                        track_id,
+                        &mut self.track_l,
+                        &mut self.track_r,
+                    );
+                }
+
+                // Capture StudioEqFx 32-bin FFT spectrum from track slots if present.
+                for s in 0..TRACK_FX_SLOTS as u8 {
+                    if let Some(spec) = self.track_fx.slot_eq_spectrum(rack_id, track_id, s) {
+                        if rack_id == self.focused_rack || !eq_spectrum_updated {
+                            self.last_eq_spectrum = spec;
+                            eq_spectrum_updated = true;
+                        }
+                    }
+                }
+
+                // Exclusive Prophet-6 AFS processing when owned by this Track.
+                let track_p6 = Prophet6Owner::Track(rack_id, track_id);
+                if self.prophet6.owner() == track_p6 {
+                    self.prophet6.process_owner_block_in_place(
+                        track_p6,
+                        &mut self.track_l,
+                        &mut self.track_r,
+                    );
+                }
+
                 let _ = scrub_stereo_block(&mut self.track_l, &mut self.track_r);
+
+                // Publish track post-FX tap to SidechainGraph tap pool when sidechain links exist.
+                if has_sidechain_edges {
+                    self.sidechain_taps[track_node.index()] = Block64Stereo {
+                        left: self.track_l,
+                        right: self.track_r,
+                    };
+                }
 
                 let t_peak = stereo_peak(&self.track_l, &self.track_r);
                 if t_peak > max_track_peak {
@@ -947,13 +1492,13 @@ impl AudioEngine {
                 }
 
                 // Track post-FX sends -> Send A / Send B.
-                if tcfg.send_a > 0.0 && t_peak > 0.0 {
-                    mix_add_gain(&mut self.send_a_l, &self.track_l, tcfg.send_a);
-                    mix_add_gain(&mut self.send_a_r, &self.track_r, tcfg.send_a);
+                if eff_send_a > 0.0 && t_peak > 0.0 {
+                    mix_add_gain(&mut self.send_a_l, &self.track_l, eff_send_a);
+                    mix_add_gain(&mut self.send_a_r, &self.track_r, eff_send_a);
                 }
-                if tcfg.send_b > 0.0 && t_peak > 0.0 {
-                    mix_add_gain(&mut self.send_b_l, &self.track_l, tcfg.send_b);
-                    mix_add_gain(&mut self.send_b_r, &self.track_r, tcfg.send_b);
+                if eff_send_b > 0.0 && t_peak > 0.0 {
+                    mix_add_gain(&mut self.send_b_l, &self.track_l, eff_send_b);
+                    mix_add_gain(&mut self.send_b_r, &self.track_r, eff_send_b);
                 }
 
                 // Route through 2D OutputRouter (with 64-sample SelectorFade on route switches).
@@ -966,38 +1511,86 @@ impl AudioEngine {
                 );
             }
 
-            // Process Rack Bus FX1..FX3.
-            let rack_fx_base = r * RACK_FX_SLOTS;
-            for s in 0..RACK_FX_SLOTS {
-                self.rack_fx[rack_fx_base + s].process_block(&mut self.rack_l, &mut self.rack_r);
-            }
+            *max_track_peak_slot = max_track_peak;
 
-            // Apply Rack gain & pan.
+            // Stage per-rack bus buffer & sidechain key for Core 3 / Core 1 ForkJoin execution.
+            let rack_node = SidechainNode::Rack(rack_id);
+            let rack_has_sc = has_sidechain_edges && self.fill_sidechain_key(rack_node);
             let rcfg = self.racks[r];
-            let (rgl, rgr) = stereo_pan_gains(rcfg.gain, rcfg.pan);
-            for i in 0..BLOCK_FRAMES {
-                self.rack_l[i] = scrub_f32(self.rack_l[i] * rgl);
-                self.rack_r[i] = scrub_f32(self.rack_r[i] * rgr);
+            let mut unit = match self.rack_parallel.units[r].lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            unit.buf_l = self.rack_l;
+            unit.buf_r = self.rack_r;
+            unit.has_sidechain = rack_has_sc;
+            if rack_has_sc {
+                unit.sc_l = self.sc_l;
+                unit.sc_r = self.sc_r;
             }
-            let _ = scrub_stereo_block(&mut self.rack_l, &mut self.rack_r);
+            unit.gain = rcfg.gain;
+            unit.pan = rcfg.pan;
+        }
 
-            let rack_vu = VuMeter::from_stereo_block(&self.rack_l, &self.rack_r);
+        // 5B. Execute active Rack Bus FX1..FX3 + Gain/Pan + VU via Core 1 lazy-wake ForkJoin:
+        //     - `< 4` active racks: 100% inline on Core 3 (`worker_wakes` unchanged!).
+        //     - `>= 4` active racks: splits across Core 3 + Core 1 with 100 us bounded fallback.
+        let _fj_report = self.fork_join.dispatch_mask(dispatch_mask);
+
+        // 5C. Deterministically collect active Rack outputs in order `0..16` on Core 3.
+        for (r, &max_track_peak) in max_track_peaks.iter().enumerate() {
+            let rack_bit = 1u16 << r;
+            if (dispatch_mask & rack_bit) == 0 {
+                continue;
+            }
+            let rack_id = RackId::clamped(r as u8);
+            let (mut buf_l, mut buf_r, mut rack_vu, rack_eq_spec) = {
+                let unit = match self.rack_parallel.units[r].lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                (unit.buf_l, unit.buf_r, unit.vu, unit.last_eq_spectrum)
+            };
+
+            if let Some(spec) = rack_eq_spec {
+                if rack_id == self.focused_rack || !eq_spectrum_updated {
+                    self.last_eq_spectrum = spec;
+                    eq_spectrum_updated = true;
+                }
+            }
+
+            // Exclusive Prophet-6 AFS processing when owned by this Rack bus.
+            let rack_p6 = Prophet6Owner::Rack(rack_id);
+            if self.prophet6.owner() == rack_p6 {
+                self.prophet6
+                    .process_owner_block_in_place(rack_p6, &mut buf_l, &mut buf_r);
+                rack_vu = VuMeter::from_stereo_block(&buf_l, &buf_r);
+            }
+
+            if has_sidechain_edges {
+                self.sidechain_taps[SidechainNode::Rack(rack_id).index()] = Block64Stereo {
+                    left: buf_l,
+                    right: buf_r,
+                };
+            }
+
             rack_vus[r] = rack_vu;
             let rack_energy_peak = rack_vu.max_peak().max(max_track_peak);
 
             // Rack sends -> Send A / Send B.
+            let rcfg = self.racks[r];
             if rcfg.send_a > 0.0 && rack_vu.max_peak() > 0.0 {
-                mix_add_gain(&mut self.send_a_l, &self.rack_l, rcfg.send_a);
-                mix_add_gain(&mut self.send_a_r, &self.rack_r, rcfg.send_a);
+                mix_add_gain(&mut self.send_a_l, &buf_l, rcfg.send_a);
+                mix_add_gain(&mut self.send_a_r, &buf_r, rcfg.send_a);
             }
             if rcfg.send_b > 0.0 && rack_vu.max_peak() > 0.0 {
-                mix_add_gain(&mut self.send_b_l, &self.rack_l, rcfg.send_b);
-                mix_add_gain(&mut self.send_b_r, &self.rack_r, rcfg.send_b);
+                mix_add_gain(&mut self.send_b_l, &buf_l, rcfg.send_b);
+                mix_add_gain(&mut self.send_b_r, &buf_r, rcfg.send_b);
             }
 
             // Sum Rack bus into Master bus.
-            mix_add_gain(&mut self.master_l, &self.rack_l, 1.0);
-            mix_add_gain(&mut self.master_r, &self.rack_r, 1.0);
+            mix_add_gain(&mut self.master_l, &buf_l, 1.0);
+            mix_add_gain(&mut self.master_r, &buf_r, 1.0);
 
             // Muted-Rack Zero-Cost Gate state update (INV-V3-02 / WF-05 / WF-10).
             if !self.seq.is_rack_audible(rack_id) {
@@ -1020,12 +1613,62 @@ impl AudioEngine {
         }
 
         // 6. Process Send A (3 slots) & Send B (3 slots) and return into Master bus.
+        let send_a_sc = has_sidechain_edges
+            && self.fill_sidechain_key(SidechainNode::Send(SendBusId::from_const(0)));
         for s in 0..SEND_FX_SLOTS {
-            self.send_a_fx[s].process_block(&mut self.send_a_l, &mut self.send_a_r);
-            self.send_b_fx[s].process_block(&mut self.send_b_l, &mut self.send_b_r);
+            if send_a_sc {
+                self.send_a_fx[s].process_block_sidechain(
+                    &mut self.send_a_l,
+                    &mut self.send_a_r,
+                    &self.sc_l,
+                    &self.sc_r,
+                );
+            } else {
+                self.send_a_fx[s].process_block(&mut self.send_a_l, &mut self.send_a_r);
+            }
+            if let Some(spec) = self.send_a_fx[s].eq_spectrum() {
+                if !eq_spectrum_updated {
+                    self.last_eq_spectrum = *spec;
+                    eq_spectrum_updated = true;
+                }
+            }
+        }
+
+        let send_b_sc = has_sidechain_edges
+            && self.fill_sidechain_key(SidechainNode::Send(SendBusId::from_const(1)));
+        for s in 0..SEND_FX_SLOTS {
+            if send_b_sc {
+                self.send_b_fx[s].process_block_sidechain(
+                    &mut self.send_b_l,
+                    &mut self.send_b_r,
+                    &self.sc_l,
+                    &self.sc_r,
+                );
+            } else {
+                self.send_b_fx[s].process_block(&mut self.send_b_l, &mut self.send_b_r);
+            }
+            if let Some(spec) = self.send_b_fx[s].eq_spectrum() {
+                if !eq_spectrum_updated {
+                    self.last_eq_spectrum = *spec;
+                    eq_spectrum_updated = true;
+                }
+            }
         }
         let _ = scrub_stereo_block(&mut self.send_a_l, &mut self.send_a_r);
         let _ = scrub_stereo_block(&mut self.send_b_l, &mut self.send_b_r);
+
+        if has_sidechain_edges {
+            self.sidechain_taps[SidechainNode::Send(SendBusId::from_const(0)).index()] =
+                Block64Stereo {
+                    left: self.send_a_l,
+                    right: self.send_a_r,
+                };
+            self.sidechain_taps[SidechainNode::Send(SendBusId::from_const(1)).index()] =
+                Block64Stereo {
+                    left: self.send_b_l,
+                    right: self.send_b_r,
+                };
+        }
 
         if self.send_a_return_gain > 0.0 {
             mix_add_gain(&mut self.master_l, &self.send_a_l, self.send_a_return_gain);
@@ -1036,13 +1679,43 @@ impl AudioEngine {
             mix_add_gain(&mut self.master_r, &self.send_b_r, self.send_b_return_gain);
         }
 
-        // 7. Process Master FX (4 slots) & Master gain.
+        // 7. Process Master FX (4 slots), exclusive Prophet-6 (when Master-owned), & Master gain.
+        let master_sc = has_sidechain_edges && self.fill_sidechain_key(SidechainNode::Master);
         for s in 0..MASTER_FX_SLOTS {
-            self.master_fx[s].process_block(&mut self.master_l, &mut self.master_r);
+            if master_sc {
+                self.master_fx[s].process_block_sidechain(
+                    &mut self.master_l,
+                    &mut self.master_r,
+                    &self.sc_l,
+                    &self.sc_r,
+                );
+            } else {
+                self.master_fx[s].process_block(&mut self.master_l, &mut self.master_r);
+            }
+            if let Some(spec) = self.master_fx[s].eq_spectrum() {
+                if !eq_spectrum_updated {
+                    self.last_eq_spectrum = *spec;
+                    eq_spectrum_updated = true;
+                }
+            }
+        }
+        if self.prophet6.owner() == Prophet6Owner::Master {
+            self.prophet6.process_owner_block_in_place(
+                Prophet6Owner::Master,
+                &mut self.master_l,
+                &mut self.master_r,
+            );
         }
         for i in 0..BLOCK_FRAMES {
             self.master_l[i] = scrub_f32(self.master_l[i] * self.master_gain);
             self.master_r[i] = scrub_f32(self.master_r[i] * self.master_gain);
+        }
+
+        if has_sidechain_edges {
+            self.sidechain_taps[SidechainNode::Master.index()] = Block64Stereo {
+                left: self.master_l,
+                right: self.master_r,
+            };
         }
 
         // 8. Mix Master bus into TDM 12/14 & Main monitor L/R, scale Cue bus, and scrub ALL outputs.
@@ -1096,6 +1769,7 @@ impl AudioEngine {
             budget_state: self.governor.state(),
             blocks_processed: self.blocks_processed,
             racks_processed_blocks: self.racks_processed_blocks,
+            last_eq_spectrum: self.last_eq_spectrum,
         };
         self.last_telemetry = telemetry;
         if self.telemetry_ring.try_push(telemetry).is_err() {

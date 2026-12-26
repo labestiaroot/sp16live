@@ -1,10 +1,13 @@
 #![deny(unsafe_code)]
 
+pub mod clap;
 pub mod codec;
 pub mod commands;
 pub mod engine;
+pub mod fork_join;
 pub mod fx_pool;
 pub mod governor;
+pub mod prophet6;
 pub mod router;
 pub mod rt;
 pub mod rt_audit;
@@ -36,8 +39,8 @@ pub use engine::{
     MUTED_RACK_SILENT_BLOCKS_REQUIRED, TELEMETRY_RING_CAPACITY,
 };
 pub use fx_pool::{
-    ActiveTrackFxPool, BusFxSlot, FxPoolError, PoolIdx, MASTER_FX_SLOTS, RACK_FX_SLOTS,
-    SEND_FX_SLOTS, TRACK_FX_POOL_CAPACITY, TRACK_FX_SLOTS,
+    ActiveTrackFxPool, BusFxSlot, FxPoolError, FxSlotKind, FxSlotProcessor, PoolIdx,
+    MASTER_FX_SLOTS, RACK_FX_SLOTS, SEND_FX_SLOTS, TRACK_FX_POOL_CAPACITY, TRACK_FX_SLOTS,
 };
 pub use governor::{
     BudgetGovernorState, DspBudgetGovernor, BLOCK_BUDGET_US, DEFAULT_EMA_ALPHA,
@@ -57,6 +60,24 @@ pub use rt_ring::{RtRing, RtRingConsumer, RtRingProducer};
 pub use voice::{
     GlobalVoicePool, SampleBank, SampleBuffer, StealTier, VoiceAllocation, VoiceSlot,
     VoiceTriggerParams, DYING_TAIL_COUNT, GLOBAL_VOICE_COUNT, MAX_CHOKE_GROUP, MAX_SAMPLE_SLOTS,
+};
+
+// Re-export M2 ForkJoin, CLAP sandbox/host, and Prophet-6 AFS contracts.
+pub use clap::{
+    build_test_clap_elf, validate_armhf_clap_elf, ClapBlockOutcome, ClapFaultMode,
+    ClapFaultyPlugin, ClapGainFx, ClapPluginKind, ClapPreflightError, ClapProcessor,
+    ClapQuarantineEntry, ClapQuarantineLedger, ClapQuarantineReason, ClapSlotRuntime, ClapSynthOsc,
+    ElfPreflightInfo, KeepDenormalMode, CLAP_BLOCK_OVERRUN_US, CLAP_CONSECUTIVE_OVERRUN_LIMIT,
+    CLAP_MAX_BINARY_BYTES, CLAP_NAN_INF_EVENT_LIMIT, CLAP_SINGLE_BLOCK_TIMEOUT_US,
+    EF_ARM_ABI_FLOAT_HARD, EF_ARM_ABI_FLOAT_SOFT, EF_ARM_EABI_VER5, ELF_CLASS_32, ELF_DATA_LSB,
+    EM_ARM, ET_DYN,
+};
+pub use fork_join::{
+    FnForkJoinTask, ForkJoinDispatchReport, ForkJoinPool, ForkJoinStats, ForkJoinTask,
+    FORK_FALLBACK_TIMEOUT_US, FORK_THRESHOLD,
+};
+pub use prophet6::{
+    Prophet6Arbiter, Prophet6Owner, Prophet6PingReport, PIN133_LOCKED_ZERO, PROPHET6_MAX_ACTIVE,
 };
 
 /// Deterministic self-check exercising `sp16-dsp` (`sp16-neon` C11) and `sp16-seq`.
@@ -831,5 +852,533 @@ mod tests {
             );
             rt_audit::reset_rt_alloc_count();
         }
+    }
+
+    #[test]
+    fn m2_fork_join_threshold_lazy_wake_and_100us_fallback_zero_double_process() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::time::Duration;
+
+        struct RackCounterTask {
+            hits: [AtomicU32; 16],
+        }
+        impl RackCounterTask {
+            fn new() -> Self {
+                Self {
+                    hits: core::array::from_fn(|_| AtomicU32::new(0)),
+                }
+            }
+            fn reset(&self) {
+                for h in &self.hits {
+                    h.store(0, Ordering::Release);
+                }
+            }
+            fn hit(&self, r: usize) -> u32 {
+                self.hits[r].load(Ordering::Acquire)
+            }
+        }
+        impl ForkJoinTask for RackCounterTask {
+            fn execute_rack(&self, rack_index: u8, _on_worker: bool) {
+                if (rack_index as usize) < 16 {
+                    self.hits[rack_index as usize].fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        }
+
+        let task = Arc::new(RackCounterTask::new());
+        let pool = ForkJoinPool::new(Arc::clone(&task));
+        assert!(pool.has_worker());
+        assert!(pool.worker_fpscr_verified());
+        assert!(pool.worker_stack_bytes() >= MIN_RT_STACK_BYTES);
+        assert_eq!(FORK_THRESHOLD, 4);
+        assert_eq!(FORK_FALLBACK_TIMEOUT_US, 100);
+
+        // 1. Active racks < 4 (3 racks: 0, 1, 2): strictly inline on Core 3, worker_wakes == 0!
+        let r3 = pool.dispatch_mask(0b0000_0000_0000_0111);
+        assert_eq!(r3.active_racks, 3);
+        assert!(!r3.woke_worker);
+        assert!(!r3.fallback_triggered);
+        assert_eq!(pool.worker_wakes(), 0);
+        assert_eq!(pool.fallback_count(), 0);
+        for r in 0..3 {
+            assert_eq!(task.hit(r), 1);
+        }
+        for r in 3..16 {
+            assert_eq!(task.hit(r), 0);
+        }
+
+        // 2. Active racks >= 4 (8 racks: 0..8): wakes Core 1 worker, every rack hit ONCE!
+        task.reset();
+        let r8 = pool.dispatch_mask(0x00FF);
+        assert_eq!(r8.active_racks, 8);
+        assert!(r8.woke_worker);
+        assert_eq!(pool.worker_wakes(), 1);
+        for r in 0..8 {
+            assert_eq!(task.hit(r), 1, "rack {r} must be processed exactly once");
+        }
+        for r in 8..16 {
+            assert_eq!(task.hit(r), 0);
+        }
+
+        // Wait until worker returns idle before injecting stall.
+        while pool.is_worker_busy() {
+            std::thread::sleep(Duration::from_micros(50));
+        }
+
+        // 3. Chaos Domain 5: inject deterministic 2,500 us stall (> 100 us bound) -> Core 3 takes over
+        //    inline fallback cleanly, fallback_count increments, ZERO double-processing!
+        task.reset();
+        let fb_before = pool.fallback_count();
+        pool.inject_worker_stall_us(2_500);
+        let r_stall = pool.dispatch_mask(0x00FF);
+        assert!(r_stall.fallback_triggered);
+        assert!(pool.fallback_count() > fb_before);
+        for r in 0..8 {
+            assert_eq!(
+                task.hit(r),
+                1,
+                "rack {r} hit count after fallback before worker wakeup"
+            );
+        }
+
+        // Wait until stalled worker wakes up and finishes checking item states: STILL hit == 1!
+        while pool.is_worker_busy() {
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        for r in 0..8 {
+            assert_eq!(
+                task.hit(r),
+                1,
+                "rack {r} MUST NOT be double-processed when stalled worker finishes"
+            );
+        }
+        pool.inject_worker_stall_us(0);
+    }
+
+    #[test]
+    fn m2_clap_elf32_armhf_preflight_quarantine_and_slot_runtime() {
+        use sp16_core::budget::CLAP_POOL_MAX_BYTES;
+        use sp16_core::{BudgetError, BudgetPool, MemoryBudget, MIB};
+
+        // 1. Valid ELF32 armhf hard-float ET_DYN exporting `clap_entry`.
+        let valid_elf = build_test_clap_elf(
+            ELF_CLASS_32,
+            ET_DYN,
+            EM_ARM,
+            EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_HARD,
+            &["clap_entry"],
+        );
+        let info = validate_armhf_clap_elf(&valid_elf);
+        assert!(info.is_ok(), "valid armhf ELF rejected: {info:?}");
+        if let Ok(parsed) = info {
+            assert_eq!(parsed.e_type, ET_DYN);
+            assert_eq!(parsed.e_machine, EM_ARM);
+            assert!(parsed.has_hard_float_abi);
+            assert!(parsed.has_clap_entry);
+            assert_eq!(parsed.dynsym_count, 2);
+        }
+
+        // 2. Reject x86_64 (ELFCLASS64 and EM_X86_64).
+        let x64_elf = build_test_clap_elf(
+            2, // ELFCLASS64
+            ET_DYN,
+            62, // EM_X86_64
+            0,
+            &["clap_entry"],
+        );
+        assert_eq!(
+            validate_armhf_clap_elf(&x64_elf),
+            Err(ClapPreflightError::UnsupportedClass(2))
+        );
+
+        let x86_32_elf = build_test_clap_elf(
+            ELF_CLASS_32,
+            ET_DYN,
+            3, // EM_386
+            EF_ARM_ABI_FLOAT_HARD,
+            &["clap_entry"],
+        );
+        assert_eq!(
+            validate_armhf_clap_elf(&x86_32_elf),
+            Err(ClapPreflightError::UnsupportedMachine(3))
+        );
+
+        // 3. Reject soft-float ARM EABI5 (missing EF_ARM_ABI_FLOAT_HARD).
+        let softfp_elf = build_test_clap_elf(
+            ELF_CLASS_32,
+            ET_DYN,
+            EM_ARM,
+            EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_SOFT,
+            &["clap_entry"],
+        );
+        assert_eq!(
+            validate_armhf_clap_elf(&softfp_elf),
+            Err(ClapPreflightError::MissingHardFloatAbi(
+                EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_SOFT
+            ))
+        );
+
+        // 4. Reject missing `clap_entry`, forbidden `malloc` interposition, and truncated ELFs.
+        let no_entry = build_test_clap_elf(
+            ELF_CLASS_32,
+            ET_DYN,
+            EM_ARM,
+            EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_HARD,
+            &["some_other_symbol"],
+        );
+        assert_eq!(
+            validate_armhf_clap_elf(&no_entry),
+            Err(ClapPreflightError::MissingClapEntry)
+        );
+
+        let hijack = build_test_clap_elf(
+            ELF_CLASS_32,
+            ET_DYN,
+            EM_ARM,
+            EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_HARD,
+            &["clap_entry", "malloc"],
+        );
+        assert_eq!(
+            validate_armhf_clap_elf(&hijack),
+            Err(ClapPreflightError::ForbiddenExportSymbol)
+        );
+
+        assert_eq!(
+            validate_armhf_clap_elf(&valid_elf[..20]),
+            Err(ClapPreflightError::TruncatedHeader)
+        );
+        assert_eq!(
+            validate_armhf_clap_elf(&valid_elf[..valid_elf.len() - 10]),
+            Err(ClapPreflightError::MalformedSectionTable)
+        );
+
+        // 5. Instrument (`ClapSynthOsc`) + Effect (`ClapGainFx`) + Opaque State + Missing Placeholder.
+        let mut synth_slot = ClapSlotRuntime::new(Box::new(ClapSynthOsc::default()));
+        synth_slot.note_on(69, 0.9); // A4 = 440 Hz
+        synth_slot.set_remote_controls([0.5, 0.25, 0.0, 0.5, 0.5, 1.0]);
+        let mut sl = [0.0f32; BLOCK_FRAMES];
+        let mut sr = [0.0f32; BLOCK_FRAMES];
+        rt_audit::reset_rt_alloc_count();
+        rt_audit::enter_rt_scope();
+        let synth_res = synth_slot.process_block_with_elapsed_us(&mut sl, &mut sr, 80);
+        rt_audit::exit_rt_scope();
+        assert_eq!(
+            rt_audit::rt_alloc_count(),
+            0,
+            "ClapSlotRuntime::process_block allocated on RT thread!"
+        );
+        assert!(synth_res.processed && !synth_res.dry_passthrough);
+        assert!(peak_abs(&sl) > 0.01 && peak_abs(&sr) > 0.01);
+        assert!(synth_slot.fpscr_restores() >= 1);
+
+        let saved = synth_slot.snapshot_state().to_vec();
+        assert!(saved.starts_with(b"CSYN"));
+        let mut placeholder = ClapSlotRuntime::missing_placeholder(
+            synth_slot.plugin_id(),
+            ClapPluginKind::Instrument,
+            synth_slot.remote_controls,
+            saved.clone(),
+        );
+        assert!(placeholder.is_missing());
+        assert_eq!(placeholder.state_bytes(), saved.as_slice());
+        let mut dry_l = [0.42f32; BLOCK_FRAMES];
+        let mut dry_r = [-0.25f32; BLOCK_FRAMES];
+        let p_out = placeholder.process_block_with_elapsed_us(&mut dry_l, &mut dry_r, 10);
+        assert!(p_out.dry_passthrough);
+        assert!((dry_l[0] - 0.42).abs() < 1e-6);
+
+        let mut gain_slot = ClapSlotRuntime::new(Box::new(ClapGainFx::default()));
+        gain_slot.set_remote_control(0, 1.0); // K1 = 2.0x gain
+        let mut gl = [0.25f32; BLOCK_FRAMES];
+        let mut gr = [0.25f32; BLOCK_FRAMES];
+        let _ = gain_slot.process_block_with_elapsed_us(&mut gl, &mut gr, 50);
+        assert!(
+            (gl[0] - 0.5).abs() < 1e-4,
+            "expected gain_slot 2x output 0.5, got {}",
+            gl[0]
+        );
+
+        // 6. Auto-bypass & Quarantine Policies:
+        //    (a) 3 consecutive block overruns -> quarantine + dry passthrough!
+        let mut overrun_slot = ClapSlotRuntime::new(Box::new(ClapFaultyPlugin::new(
+            "org.test.overrun3",
+            ClapFaultMode::BlockOverrunUs(2_000),
+        )));
+        for blk in 0..3u32 {
+            let mut l = [0.6f32; BLOCK_FRAMES];
+            let mut r = [0.6f32; BLOCK_FRAMES];
+            let res = overrun_slot.process_block(&mut l, &mut r);
+            if blk < 2 {
+                assert!(!overrun_slot.is_quarantined());
+                assert!((l[0] - 0.3).abs() < 1e-5);
+            } else {
+                assert!(res.newly_quarantined);
+                assert!(overrun_slot.is_auto_bypassed());
+                assert!(overrun_slot.is_quarantined());
+                assert_eq!(
+                    overrun_slot.quarantine_reason(),
+                    Some(ClapQuarantineReason::ConsecutiveOverruns { count: 3 })
+                );
+                assert!((l[0] - 0.6).abs() < 1e-5, "must fall back cleanly to dry!");
+            }
+        }
+
+        //    (b) >= 10,000 us single block call -> immediate quarantine + dry passthrough!
+        let mut timeout_slot = ClapSlotRuntime::new(Box::new(ClapFaultyPlugin::new(
+            "org.test.timeout10ms",
+            ClapFaultMode::BlockOverrunUs(CLAP_SINGLE_BLOCK_TIMEOUT_US),
+        )));
+        let mut tl = [0.75f32; BLOCK_FRAMES];
+        let mut tr = [0.75f32; BLOCK_FRAMES];
+        let t_res = timeout_slot.process_block(&mut tl, &mut tr);
+        assert!(t_res.newly_quarantined);
+        assert!(timeout_slot.is_quarantined());
+        assert_eq!(
+            timeout_slot.quarantine_reason(),
+            Some(ClapQuarantineReason::SingleBlockTimeout {
+                elapsed_us: CLAP_SINGLE_BLOCK_TIMEOUT_US
+            })
+        );
+        assert!((tl[0] - 0.75).abs() < 1e-5);
+
+        //    (c) 5 NaN/Inf events -> auto-bypass + quarantine + clean scrubbed output every block!
+        let mut nan_slot = ClapSlotRuntime::new(Box::new(ClapFaultyPlugin::new(
+            "org.test.nan5",
+            ClapFaultMode::EmitNanEveryBlock,
+        )));
+        for blk in 0..5u32 {
+            let mut nl = [0.5f32; BLOCK_FRAMES];
+            let mut nr = [0.5f32; BLOCK_FRAMES];
+            let n_res = nan_slot.process_block_with_elapsed_us(&mut nl, &mut nr, 50);
+            for &s in nl.iter().chain(nr.iter()) {
+                assert!(is_strictly_clean(s), "NaN escaped ClapSlotRuntime!");
+            }
+            if blk < 4 {
+                assert!(!nan_slot.is_quarantined());
+            } else {
+                assert!(n_res.newly_quarantined);
+                assert!(nan_slot.is_quarantined());
+                assert_eq!(
+                    nan_slot.quarantine_reason(),
+                    Some(ClapQuarantineReason::NanInfLimit { events: 5 })
+                );
+                assert!((nl[0] - 0.5).abs() < 1e-5);
+            }
+        }
+
+        // 7. ClapQuarantineLedger charges MemoryBudget permanently via ManuallyDrop & enforces 128 MiB cap.
+        let budget = MemoryBudget::new();
+        let mut ledger = ClapQuarantineLedger::new();
+        assert!(nan_slot
+            .transfer_to_quarantine(&mut ledger, &budget, 16 * MIB)
+            .is_ok());
+        assert!(ledger.is_quarantined("org.test.nan5"));
+        assert_eq!(ledger.immortal_handle_count(), 1);
+        assert_eq!(budget.used(BudgetPool::Clap), 16 * MIB);
+
+        // Exceeding 128 MiB CLAP ceiling is refused cleanly without corrupting budget.
+        let over = ledger.quarantine_plugin(
+            &budget,
+            "org.test.huge",
+            ClapQuarantineReason::ProbeCrash,
+            CLAP_POOL_MAX_BYTES,
+        );
+        assert_eq!(
+            over,
+            Err(BudgetError::PoolCeilingExceeded {
+                pool: BudgetPool::Clap,
+                requested: CLAP_POOL_MAX_BYTES,
+                available: CLAP_POOL_MAX_BYTES - 16 * MIB,
+            })
+        );
+        assert_eq!(budget.used(BudgetPool::Clap), 16 * MIB);
+    }
+
+    #[test]
+    fn m2_studio_fx_eq_spectrum_sidechain_modmatrix_prophet6_and_global_panic() {
+        use sp16_dsp::{
+            ModDest, ModSource, ModSourcesInput, SidechainCycleError, SidechainNode, StudioFxKind,
+            P6_HANDOFF_SAMPLES, P6_LAG_SAMPLES, P6_RETURN_GAIN, P6_SEND_GAIN,
+        };
+
+        let mut engine = AudioEngine::new();
+        let r0 = RackId::from_const(0);
+        let r1 = RackId::from_const(1);
+        let t0 = TrackId::from_const(0);
+        let t1 = TrackId::from_const(1);
+
+        // 1. Studio FX (`StudioEq` + `StudioComp`) on Track slots & 32-bin FFT spectrum telemetry.
+        let sine = make_sine_sample(1_378.125, 2048, 0.7); // bin 2 @ 44.1kHz / 64
+        assert!(engine.load_track_sample_mono(r0, t0, &sine).is_ok());
+        assert!(engine.load_track_sample_mono(r0, t1, &sine).is_ok());
+
+        let eq_target = FxSlotTarget::Track {
+            rack: r0,
+            track: t0,
+            slot: FxSlotId::from_const(0),
+        };
+        let comp_target = FxSlotTarget::Track {
+            rack: r0,
+            track: t1,
+            slot: FxSlotId::from_const(0),
+        };
+        assert!(engine.assign_studio_fx(eq_target, StudioFxKind::Eq).is_ok());
+        assert!(engine
+            .assign_studio_fx(comp_target, StudioFxKind::Compressor)
+            .is_ok());
+        assert_eq!(engine.bus_studio_fx_kind(eq_target), Some(StudioFxKind::Eq));
+        assert_eq!(
+            engine.bus_studio_fx_kind(comp_target),
+            Some(StudioFxKind::Compressor)
+        );
+
+        // 2. SidechainGraph cycle rejection (`INV-V3-15`): R0.T0 -> R0.T1 OK; R0.T1 -> R0.T0 REJECTED!
+        let n0 = SidechainNode::Track {
+            rack: r0,
+            track: t0,
+        };
+        let n1 = SidechainNode::Track {
+            rack: r0,
+            track: t1,
+        };
+        assert!(engine.connect_sidechain(n0, n1).is_ok());
+        assert_eq!(
+            engine.connect_sidechain(n1, n0),
+            Err(AudioEngineError::SidechainCycle(
+                SidechainCycleError::CycleDetected { src: n1, dst: n0 }
+            ))
+        );
+        assert_eq!(
+            engine.connect_sidechain(n0, n0),
+            Err(AudioEngineError::SidechainCycle(
+                SidechainCycleError::SelfLoop(n0)
+            ))
+        );
+        assert!(engine.sidechain_graph().is_acyclic());
+
+        // 3. Sparse 2D ModMatrix evaluation: ONLY tracks with `active_mask != 0` increment `mod_eval_count`.
+        assert!(engine.set_mod_slot(r0, t0, 0, ModSource::Lfo1, ModDest::Level, -0.5, true));
+        engine.set_track_mod_sources(
+            r0,
+            t0,
+            ModSourcesInput {
+                lfo1: 0.8,
+                ..ModSourcesInput::ZERO
+            },
+        );
+
+        // 4. Prophet-6 Arbiter: `maxActive = 1`, `pin133_locked_zero = true`, `256`-sample handoff,
+        //    `36`-sample lag, signed ping calibration (`RED-01`).
+        const {
+            assert!(PIN133_LOCKED_ZERO);
+        }
+        assert!(engine.prophet6.pin133_locked_zero());
+        assert_eq!(PROPHET6_MAX_ACTIVE, 1);
+        assert_eq!(engine.prophet6.active_count(), 0);
+        assert_eq!(engine.prophet6.lag_samples(), P6_LAG_SAMPLES);
+        assert!((engine.prophet6.send_gain() - P6_SEND_GAIN).abs() < 1e-6);
+        assert!((engine.prophet6.return_gain_inverted() - (-P6_RETURN_GAIN)).abs() < 1e-5);
+
+        engine.claim_prophet6(Prophet6Owner::Master);
+        assert_eq!(engine.prophet6.owner(), Prophet6Owner::Master);
+        assert_eq!(engine.prophet6.active_count(), 1);
+        assert!(engine.prophet6.is_handoff_active());
+        assert_eq!(
+            engine.prophet6.handoff_remaining_samples(),
+            P6_HANDOFF_SAMPLES
+        );
+
+        // Switching ownership from Master -> R0.T0 keeps `active_count == 1` and re-arms 256-smp fade.
+        engine.claim_prophet6(Prophet6Owner::Track(r0, t0));
+        assert_eq!(engine.prophet6.owner(), Prophet6Owner::Track(r0, t0));
+        assert_eq!(engine.prophet6.previous_owner(), Prophet6Owner::Master);
+        assert_eq!(engine.prophet6.active_count(), 1);
+        assert_eq!(
+            engine.prophet6.handoff_remaining_samples(),
+            P6_HANDOFF_SAMPLES
+        );
+
+        // Signed ping calibration test: inverted return delayed by 36 samples yields corr ~= -1.0.
+        let mut ping_send = [0.0f32; 128];
+        let mut ping_ret = [0.0f32; 128];
+        for (i, sample) in ping_send.iter_mut().enumerate().take(32) {
+            *sample = (TAU * 4.0 * (i as f32) / 32.0).sin();
+        }
+        for i in 0..32 {
+            ping_ret[i + P6_LAG_SAMPLES] = -0.95 * ping_send[i];
+        }
+        let ping_rep = engine.calibrate_prophet6_ping(&ping_send, &ping_ret, 64);
+        assert_eq!(ping_rep.measured_lag_samples, P6_LAG_SAMPLES);
+        assert!(ping_rep.signed_correlation < -0.95);
+        assert!(ping_rep.inverted_return_valid);
+
+        // Trigger both tracks and run 6 blocks (completing 256-sample Prophet-6 handoff & populating FFT).
+        engine.apply_command(RtCommand::TriggerTrack {
+            rack: r0,
+            track: t0,
+            velocity: 127,
+            pitch_semitones: 0,
+            sample_offset: 0,
+        });
+        engine.apply_command(RtCommand::TriggerTrack {
+            rack: r0,
+            track: t1,
+            velocity: 127,
+            pitch_semitones: 0,
+            sample_offset: 0,
+        });
+
+        let eval_before = engine.mod_eval_count();
+        for _ in 0..6 {
+            let out = engine.process_block_with_elapsed_us(300.0);
+            assert_output_clean(out);
+        }
+        // Only 1 track has active_mask != 0 -> exactly 1 eval per block (6 total)!
+        assert_eq!(engine.mod_eval_count() - eval_before, 6);
+        assert!((engine.last_mod_eval(r0, t0).level - (-0.4)).abs() < 1e-5);
+        assert!(!engine.prophet6.is_handoff_active());
+
+        // StudioEqFx 32-bin FFT spectrum populated in both getter and RtTelemetry!
+        let spec_peak = engine
+            .last_eq_spectrum()
+            .iter()
+            .copied()
+            .fold(0.0f32, f32::max);
+        assert!(
+            spec_peak > 0.1,
+            "expected non-zero StudioEq FFT spectrum, got spec_peak={spec_peak} track0_vu={:?} voices={}",
+            engine.last_telemetry().active_rack_track_vu[0],
+            engine.voices.active_voice_count()
+        );
+        assert_eq!(
+            engine.last_telemetry().last_eq_spectrum,
+            *engine.last_eq_spectrum()
+        );
+
+        // 5. RtCommand::GlobalPanic (`SHIFT + STOP`) + RT zero-alloc audit across full M2 path!
+        engine.seq.play();
+        engine.seq.arm_mute.arm();
+        engine.seq.arm_mute.stage_rack_toggle(r1);
+        assert!(engine.voices.active_voice_count() >= 1);
+
+        rt_audit::reset_rt_alloc_count();
+        rt_audit::enter_rt_scope();
+        let _ = engine.push_command(RtCommand::GlobalPanic);
+        let out_panic = engine.process_block_with_elapsed_us(300.0).clone();
+        assert_output_clean(&out_panic);
+        let out_after = engine.process_block_with_elapsed_us(300.0).clone();
+        assert_output_clean(&out_after);
+        rt_audit::exit_rt_scope();
+
+        assert_eq!(
+            rt_audit::rt_alloc_count(),
+            0,
+            "M2 RT block + GlobalPanic allocated on heap!"
+        );
+        assert!(!engine.seq.playing);
+        assert!(!engine.seq.arm_mute.armed);
+        assert_eq!(engine.voices.active_voice_count(), 0);
+        assert_eq!(engine.global_panic_count(), 1);
+        assert!(peak_abs(&out_after.main_l) < 1e-6);
     }
 }

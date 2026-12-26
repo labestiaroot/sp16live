@@ -7,6 +7,7 @@
 //!   `>= 256 MiB` `FreeSpaceGuard`, read-only mount check, symlink & traversal jail).
 //! - `Threat Model §3.3` (bounded CBOR parser limits, finite-checked floats, strict bounds).
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -17,16 +18,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sp16_core::{RackId, TrackId, RACK_COUNT, TRACK_COUNT};
 
+use crate::arranger::{
+    ArrangerSection, ArrangerState, MAX_ARRANGER_SECTIONS, MAX_SECTION_BARS, MIN_SECTION_BARS,
+};
 use crate::cbor::{
     decode_cbor_with_limits, encode_cbor, CborError, CborLimits, CborValue, DEFAULT_MAX_INPUT_BYTES,
 };
+use crate::clap::{ClapSlotRecord, CLAP_REMOTE_CONTROL_COUNT, MAX_CLAP_INLINE_CBOR_STATE_BYTES};
 use crate::hash::{crc32c, sha256_hex};
 use crate::project::{
-    finite_clamp, FxDescriptorId, FxSlotState, GlobalBusesModel, MixerLevel, OutputRoute,
-    PatternLaunchScope, RackModel, TrackModel, DEFAULT_FX_PARAM, DEFAULT_PAN, DEFAULT_SEND,
-    DEFAULT_VOLUME, FX_PARAM_COUNT, MASTER_FX_SLOT_COUNT, MAX_CHOKE_GROUP, MAX_PAN,
-    MAX_PATTERN_INDEX, MAX_PATTERN_LENGTH, MAX_SEND, MAX_VOLUME, MIN_PAN, MIN_PATTERN_LENGTH,
-    MIN_SEND, MIN_VOLUME, RACK_FX_SLOT_COUNT, SEND_FX_SLOT_COUNT, TRACK_FX_SLOT_COUNT,
+    finite_clamp, FxDescriptorId, FxSlotState, FxSlotTarget, GlobalBusesModel, MixerLevel,
+    OutputRoute, PatternLaunchScope, RackModel, TrackModel, DEFAULT_FX_PARAM, DEFAULT_PAN,
+    DEFAULT_PATTERN_LENGTH, DEFAULT_PROJECT_NAME, DEFAULT_SEND, DEFAULT_VOLUME, FX_PARAM_COUNT,
+    MASTER_FX_SLOT_COUNT, MAX_CHOKE_GROUP, MAX_PAN, MAX_PATTERN_INDEX, MAX_PATTERN_LENGTH,
+    MAX_SEND, MAX_VOLUME, MIN_PAN, MIN_PATTERN_LENGTH, MIN_SEND, MIN_VOLUME, RACK_FX_SLOT_COUNT,
+    SEND_FX_SLOT_COUNT, TRACK_FX_SLOT_COUNT,
+};
+use crate::prophet6::{
+    Prophet6Owner, Prophet6State, DEFAULT_PROPHET6_CUTOFF, DEFAULT_PROPHET6_DRIVE,
+    DEFAULT_PROPHET6_HPF, DEFAULT_PROPHET6_RESONANCE,
 };
 use crate::{
     AppModel, DEFAULT_BPM_X100, DEFAULT_SWING_PCT, MAX_BPM_X100, MAX_SWING_PCT, MIN_BPM_X100,
@@ -76,6 +86,7 @@ pub enum BundleError {
     FileTooLarge(String),
     InsufficientSpace { available: u64, required: u64 },
     ReadOnlyFilesystem,
+    StageLockActive,
     InvalidCommitMarker,
     InjectedFault(FaultHook),
     Cbor(CborError),
@@ -112,6 +123,9 @@ impl fmt::Display for BundleError {
                 "insufficient free space: available={available} B < required={required} B"
             ),
             Self::ReadOnlyFilesystem => write!(f, "target filesystem is mounted read-only"),
+            Self::StageLockActive => {
+                write!(f, "stage_lock is active: project load/overwrite blocked")
+            }
             Self::InvalidCommitMarker => write!(f, "corrupted or unsafe B.commit WAL marker"),
             Self::InjectedFault(hook) => write!(f, "injected WAL fault hook triggered: {hook:?}"),
             Self::Cbor(err) => write!(f, "CBOR error: {err}"),
@@ -740,6 +754,9 @@ impl AtomicFs {
         bundle_path: &Path,
         fault: FaultHook,
     ) -> Result<BundleManifest, BundleError> {
+        if model.pro_dj_link().stage_lock {
+            return Err(BundleError::StageLockActive);
+        }
         let paths = BundlePaths::from_live(bundle_path)?;
 
         // Check parent dir exists and is not read-only.
@@ -1007,6 +1024,133 @@ impl AtomicFs {
             recovery,
         })
     }
+
+    /// Loads a `.sixteen` CBOR v2 bundle into `model`, refusing with `BundleError::StageLockActive`
+    /// if `model.pro_dj_link().stage_lock == true` before touching disk or mutating `model`.
+    pub fn load_bundle_into(
+        model: &mut AppModel,
+        bundle_path: &Path,
+    ) -> Result<LoadedBundle, BundleError> {
+        if model.pro_dj_link().stage_lock {
+            return Err(BundleError::StageLockActive);
+        }
+        let loaded = Self::load_bundle(bundle_path)?;
+        model
+            .try_replace_project(loaded.model.clone())
+            .map_err(|_| BundleError::StageLockActive)?;
+        Ok(loaded)
+    }
+
+    /// Strictly read-only migration import of a legacy `.sixteen` CBOR v1 bundle (`format_version == 1`).
+    pub fn import_v1_bundle_readonly(dir: &Path) -> Result<AppModel, BundleError> {
+        import_v1_bundle_readonly(dir)
+    }
+}
+
+/// Strictly read-only `.sixteen` CBOR v1 (`format_version == 1`) migration import (`PRD §8.2`, `INV-V3-16`).
+///
+/// Detects `format_version == 1`, migrates racks, tracks, patterns, and legacy 2-slot FX (`FX1`/`FX2`)
+/// into a v2 `AppModel` WITHOUT writing, renaming, creating, or deleting any file inside `dir`.
+/// Meanwhile v2 `AtomicFs::load_bundle()` continues to strictly reject `rack-*.cbor` with `SchemaConflict`.
+pub fn import_v1_bundle_readonly(dir: &Path) -> Result<AppModel, BundleError> {
+    validate_bundle_path(dir)?;
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(err) => return Err(BundleError::from(err)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(BundleError::SymlinkNotAllowed);
+    }
+    if !meta.file_type().is_dir() {
+        return Err(BundleError::NotADirectory);
+    }
+
+    // Read manifest.cbor strictly read-only and verify format_version == 1.
+    let manifest_bytes = read_regular_file_capped(&dir.join("manifest.cbor"), MAX_MANIFEST_BYTES)?;
+    let v1_manifest = decode_v1_manifest_cbor(&manifest_bytes, dir)?;
+
+    // Verify any chunk digests declared in the v1 manifest (read-only).
+    for digest in &v1_manifest.chunks {
+        let chunk_path = dir.join(&digest.path);
+        let raw = read_regular_file_capped(&chunk_path, MAX_CHUNK_BYTES)?;
+        if let Some(expected_len) = digest.bytes {
+            if raw.len() as u64 != expected_len {
+                return Err(BundleError::ChecksumMismatch {
+                    path: digest.path.clone(),
+                });
+            }
+        }
+        if let Some(expected_crc) = digest.crc32c {
+            if crc32c(&raw) != expected_crc {
+                return Err(BundleError::ChecksumMismatch {
+                    path: digest.path.clone(),
+                });
+            }
+        }
+        if let Some(ref expected_sha) = digest.sha256 {
+            if sha256_hex(&raw) != *expected_sha {
+                return Err(BundleError::ChecksumMismatch {
+                    path: digest.path.clone(),
+                });
+            }
+        }
+    }
+
+    // Decode project.cbor (if present; required in standard v1 bundles).
+    let project_bytes = read_regular_file_capped(&dir.join("project.cbor"), MAX_CHUNK_BYTES)?;
+    let project_data = decode_v1_project_cbor(&project_bytes)?;
+
+    // Determine whether this v1 bundle uses scene-01..16.cbor or legacy rack-01..16.cbor.
+    // Reject ambiguous mixed bundles containing BOTH conventions simultaneously.
+    let mut has_scene_files = false;
+    let mut has_rack_files = false;
+    let mut first_rack_name: Option<String> = None;
+    for entry_res in fs::read_dir(dir)? {
+        let entry = entry_res?;
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        let lower = fname.to_ascii_lowercase();
+        if lower.starts_with("scene-") && lower.ends_with(".cbor") {
+            has_scene_files = true;
+        } else if lower.starts_with("rack-") && lower.ends_with(".cbor") {
+            has_rack_files = true;
+            if first_rack_name.is_none() {
+                first_rack_name = Some(fname);
+            }
+        }
+    }
+    if has_scene_files && has_rack_files {
+        return Err(BundleError::SchemaConflict(
+            first_rack_name.unwrap_or_else(|| "rack-01.cbor".to_owned()),
+        ));
+    }
+    if !has_scene_files && !has_rack_files {
+        return Err(BundleError::MissingFile("scene-01.cbor".to_owned()));
+    }
+
+    let mut racks_vec: Vec<RackModel> = Vec::with_capacity(RACK_COUNT);
+    for rack_idx in 0..RACK_COUNT {
+        let fname = if has_scene_files {
+            scene_filename(rack_idx)
+        } else {
+            format!("rack-{:02}.cbor", rack_idx + 1)
+        };
+        let path = dir.join(&fname);
+        if path_exists_no_symlink(&path)? {
+            let raw = read_regular_file_capped(&path, MAX_CHUNK_BYTES)?;
+            let rack = decode_v1_scene_cbor(rack_idx, &raw)?;
+            racks_vec.push(rack);
+        } else {
+            racks_vec.push(RackModel::new(rack_idx));
+        }
+    }
+
+    Ok(AppModel::from_loaded_bundle(
+        v1_manifest.project_name,
+        v1_manifest.created_unix_ms,
+        v1_manifest.saved_unix_ms,
+        project_data,
+        racks_vec,
+    ))
 }
 
 #[inline]
@@ -1701,6 +1845,565 @@ pub(crate) struct DecodedProjectData {
     pub pattern_launch_scope: PatternLaunchScope,
     pub mixer_level: MixerLevel,
     pub global_buses: GlobalBusesModel,
+    pub arranger: ArrangerState,
+    pub prophet6: Prophet6State,
+    pub clap_slots: BTreeMap<FxSlotTarget, ClapSlotRecord>,
+}
+
+fn encode_arranger_cbor(arranger: &ArrangerState) -> CborValue {
+    let sections_arr = CborValue::Array(
+        arranger
+            .sections
+            .iter()
+            .map(|sec| {
+                let tempo_val = match sec.tempo_override_x100 {
+                    Some(bpm) => CborValue::Unsigned(bpm as u64),
+                    None => CborValue::Null,
+                };
+                let patterns_arr = CborValue::Array(
+                    sec.rack_patterns
+                        .iter()
+                        .map(|&p| CborValue::Unsigned(p.min(MAX_PATTERN_INDEX) as u64))
+                        .collect(),
+                );
+                CborValue::Map(vec![
+                    (
+                        CborValue::Text("name".to_owned()),
+                        CborValue::Text(sec.name.clone()),
+                    ),
+                    (
+                        CborValue::Text("bars".to_owned()),
+                        CborValue::Unsigned(ArrangerSection::clamp_bars(sec.bars) as u64),
+                    ),
+                    (
+                        CborValue::Text("rack_mask".to_owned()),
+                        CborValue::Unsigned(sec.rack_mask as u64),
+                    ),
+                    (CborValue::Text("rack_patterns".to_owned()), patterns_arr),
+                    (CborValue::Text("tempo_override_x100".to_owned()), tempo_val),
+                ])
+            })
+            .collect(),
+    );
+    CborValue::Map(vec![
+        (CborValue::Text("sections".to_owned()), sections_arr),
+        (
+            CborValue::Text("active_section".to_owned()),
+            CborValue::Unsigned(arranger.active_section as u64),
+        ),
+        (
+            CborValue::Text("playing_song".to_owned()),
+            CborValue::Bool(arranger.playing_song),
+        ),
+    ])
+}
+
+fn decode_arranger_cbor(val: &CborValue) -> Result<ArrangerState, BundleError> {
+    let Some(entries) = val.as_map() else {
+        return Err(BundleError::InvalidFieldType("arranger"));
+    };
+    let mut sections: Vec<ArrangerSection> = Vec::new();
+    let mut active_section: usize = 0;
+    let mut playing_song = false;
+    let mut unknown = 0usize;
+
+    for (k, v) in entries {
+        let Some(key) = k.as_text() else {
+            return Err(BundleError::InvalidFieldType("arranger_key"));
+        };
+        match key {
+            "sections" => {
+                let Some(items) = v.as_array() else {
+                    return Err(BundleError::InvalidFieldType("arranger.sections"));
+                };
+                if items.len() > MAX_ARRANGER_SECTIONS {
+                    return Err(BundleError::InvalidFieldValue("arranger.sections"));
+                }
+                for item in items {
+                    let Some(m) = item.as_map() else {
+                        return Err(BundleError::InvalidFieldType("arranger.section"));
+                    };
+                    let mut name = String::new();
+                    let mut bars = MIN_SECTION_BARS;
+                    let mut rack_mask: u16 = 0;
+                    let mut rack_patterns = [0u8; RACK_COUNT];
+                    let mut tempo_override_x100: Option<u32> = None;
+                    for (sk, sv) in m {
+                        let Some(skey) = sk.as_text() else {
+                            return Err(BundleError::InvalidFieldType("arranger.section_key"));
+                        };
+                        match skey {
+                            "name" => {
+                                let Some(s) = sv.as_text() else {
+                                    return Err(BundleError::InvalidFieldType("arranger.name"));
+                                };
+                                if s.len() > 64 || s.contains('\0') {
+                                    return Err(BundleError::InvalidFieldValue("arranger.name"));
+                                }
+                                name = s.to_owned();
+                            }
+                            "bars" => {
+                                let Some(raw) = sv.as_u64() else {
+                                    return Err(BundleError::InvalidFieldType("arranger.bars"));
+                                };
+                                let Ok(b) = u8::try_from(raw) else {
+                                    return Err(BundleError::InvalidFieldValue("arranger.bars"));
+                                };
+                                if !(MIN_SECTION_BARS..=MAX_SECTION_BARS).contains(&b) {
+                                    return Err(BundleError::InvalidFieldValue("arranger.bars"));
+                                }
+                                bars = b;
+                            }
+                            "rack_mask" => {
+                                let Some(raw) = sv.as_u64() else {
+                                    return Err(BundleError::InvalidFieldType(
+                                        "arranger.rack_mask",
+                                    ));
+                                };
+                                let Ok(mask) = u16::try_from(raw) else {
+                                    return Err(BundleError::InvalidFieldValue(
+                                        "arranger.rack_mask",
+                                    ));
+                                };
+                                rack_mask = mask;
+                            }
+                            "rack_patterns" => {
+                                let Some(arr) = sv.as_array() else {
+                                    return Err(BundleError::InvalidFieldType(
+                                        "arranger.rack_patterns",
+                                    ));
+                                };
+                                if arr.len() != RACK_COUNT {
+                                    return Err(BundleError::InvalidFieldValue(
+                                        "arranger.rack_patterns",
+                                    ));
+                                }
+                                for (i, pv) in arr.iter().enumerate() {
+                                    let Some(raw) = pv.as_u64() else {
+                                        return Err(BundleError::InvalidFieldType(
+                                            "arranger.rack_patterns",
+                                        ));
+                                    };
+                                    let Ok(p) = u8::try_from(raw) else {
+                                        return Err(BundleError::InvalidFieldValue(
+                                            "arranger.rack_patterns",
+                                        ));
+                                    };
+                                    if p > MAX_PATTERN_INDEX {
+                                        return Err(BundleError::InvalidFieldValue(
+                                            "arranger.rack_patterns",
+                                        ));
+                                    }
+                                    rack_patterns[i] = p;
+                                }
+                            }
+                            "tempo_override_x100" => match sv {
+                                CborValue::Null => tempo_override_x100 = None,
+                                CborValue::Unsigned(raw) => {
+                                    let Ok(bpm) = u32::try_from(*raw) else {
+                                        return Err(BundleError::InvalidFieldValue(
+                                            "arranger.tempo_override_x100",
+                                        ));
+                                    };
+                                    tempo_override_x100 =
+                                        Some(ArrangerSection::clamp_tempo_override(bpm));
+                                }
+                                _ => {
+                                    return Err(BundleError::InvalidFieldType(
+                                        "arranger.tempo_override_x100",
+                                    ));
+                                }
+                            },
+                            _ => {}
+                        }
+                    }
+                    sections.push(ArrangerSection {
+                        name,
+                        bars,
+                        rack_mask,
+                        rack_patterns,
+                        tempo_override_x100,
+                    });
+                }
+            }
+            "active_section" => {
+                let Some(raw) = v.as_u64() else {
+                    return Err(BundleError::InvalidFieldType("arranger.active_section"));
+                };
+                active_section = raw as usize;
+            }
+            "playing_song" => {
+                playing_song = v
+                    .as_bool()
+                    .ok_or(BundleError::InvalidFieldType("arranger.playing_song"))?;
+            }
+            _ => {
+                unknown = unknown.saturating_add(1);
+                if unknown > MAX_UNKNOWN_BUNDLE_FIELDS {
+                    return Err(BundleError::TooManyUnknownFields);
+                }
+            }
+        }
+    }
+
+    if !sections.is_empty() {
+        active_section = active_section.min(sections.len() - 1);
+    } else {
+        active_section = 0;
+    }
+
+    Ok(ArrangerState {
+        sections,
+        active_section,
+        playing_song,
+    })
+}
+
+fn encode_prophet6_cbor(p6: &Prophet6State) -> CborValue {
+    let (owner_kind, owner_rack, owner_track) = match p6.owner {
+        Prophet6Owner::None => ("none", 0u64, 0u64),
+        Prophet6Owner::Master => ("master", 0u64, 0u64),
+        Prophet6Owner::Rack(r) => ("rack", r.get() as u64, 0u64),
+        Prophet6Owner::Track(r, t) => ("track", r.get() as u64, t.get() as u64),
+    };
+    CborValue::Map(vec![
+        (
+            CborValue::Text("owner_kind".to_owned()),
+            CborValue::Text(owner_kind.to_owned()),
+        ),
+        (
+            CborValue::Text("owner_rack".to_owned()),
+            CborValue::Unsigned(owner_rack),
+        ),
+        (
+            CborValue::Text("owner_track".to_owned()),
+            CborValue::Unsigned(owner_track),
+        ),
+        (
+            CborValue::Text("cutoff".to_owned()),
+            CborValue::Float64(finite_clamp(p6.cutoff, 0.0, 1.0, DEFAULT_PROPHET6_CUTOFF) as f64),
+        ),
+        (
+            CborValue::Text("resonance".to_owned()),
+            CborValue::Float64(
+                finite_clamp(p6.resonance, 0.0, 1.0, DEFAULT_PROPHET6_RESONANCE) as f64,
+            ),
+        ),
+        (
+            CborValue::Text("drive".to_owned()),
+            CborValue::Float64(finite_clamp(p6.drive, 0.0, 1.0, DEFAULT_PROPHET6_DRIVE) as f64),
+        ),
+        (
+            CborValue::Text("hpf".to_owned()),
+            CborValue::Float64(finite_clamp(p6.hpf, 0.0, 1.0, DEFAULT_PROPHET6_HPF) as f64),
+        ),
+        (
+            CborValue::Text("bypassed".to_owned()),
+            CborValue::Bool(p6.bypassed),
+        ),
+        (
+            CborValue::Text("pin133_locked_zero".to_owned()),
+            CborValue::Bool(true),
+        ),
+    ])
+}
+
+fn decode_prophet6_cbor(val: &CborValue) -> Result<Prophet6State, BundleError> {
+    let Some(entries) = val.as_map() else {
+        return Err(BundleError::InvalidFieldType("prophet6"));
+    };
+    let mut owner_kind = "none";
+    let mut owner_rack = RackId::ZERO;
+    let mut owner_track = TrackId::ZERO;
+    let mut cutoff = DEFAULT_PROPHET6_CUTOFF;
+    let mut resonance = DEFAULT_PROPHET6_RESONANCE;
+    let mut drive = DEFAULT_PROPHET6_DRIVE;
+    let mut hpf = DEFAULT_PROPHET6_HPF;
+    let mut bypassed = false;
+    let mut unknown = 0usize;
+
+    for (k, v) in entries {
+        let Some(key) = k.as_text() else {
+            return Err(BundleError::InvalidFieldType("prophet6_key"));
+        };
+        match key {
+            "owner_kind" => {
+                let Some(s) = v.as_text() else {
+                    return Err(BundleError::InvalidFieldType("prophet6.owner_kind"));
+                };
+                owner_kind = match s {
+                    "none" => "none",
+                    "master" => "master",
+                    "rack" => "rack",
+                    "track" => "track",
+                    _ => return Err(BundleError::InvalidFieldValue("prophet6.owner_kind")),
+                };
+            }
+            "owner_rack" => {
+                let Some(raw) = v.as_u64() else {
+                    return Err(BundleError::InvalidFieldType("prophet6.owner_rack"));
+                };
+                owner_rack = u8::try_from(raw)
+                    .ok()
+                    .and_then(RackId::new)
+                    .ok_or(BundleError::InvalidFieldValue("prophet6.owner_rack"))?;
+            }
+            "owner_track" => {
+                let Some(raw) = v.as_u64() else {
+                    return Err(BundleError::InvalidFieldType("prophet6.owner_track"));
+                };
+                owner_track = u8::try_from(raw)
+                    .ok()
+                    .and_then(TrackId::new)
+                    .ok_or(BundleError::InvalidFieldValue("prophet6.owner_track"))?;
+            }
+            "cutoff" => cutoff = decode_finite_f32(v, 0.0, 1.0, "prophet6.cutoff")?,
+            "resonance" => resonance = decode_finite_f32(v, 0.0, 1.0, "prophet6.resonance")?,
+            "drive" => drive = decode_finite_f32(v, 0.0, 1.0, "prophet6.drive")?,
+            "hpf" => hpf = decode_finite_f32(v, 0.0, 1.0, "prophet6.hpf")?,
+            "bypassed" => {
+                bypassed = v
+                    .as_bool()
+                    .ok_or(BundleError::InvalidFieldType("prophet6.bypassed"))?;
+            }
+            "pin133_locked_zero" => {
+                // ERR-11: pin133_locked_zero MUST always remain true regardless of untrusted input.
+                let _ = v
+                    .as_bool()
+                    .ok_or(BundleError::InvalidFieldType("prophet6.pin133_locked_zero"))?;
+            }
+            _ => {
+                unknown = unknown.saturating_add(1);
+                if unknown > MAX_UNKNOWN_BUNDLE_FIELDS {
+                    return Err(BundleError::TooManyUnknownFields);
+                }
+            }
+        }
+    }
+
+    let owner = match owner_kind {
+        "master" => Prophet6Owner::Master,
+        "rack" => Prophet6Owner::Rack(owner_rack),
+        "track" => Prophet6Owner::Track(owner_rack, owner_track),
+        _ => Prophet6Owner::None,
+    };
+
+    Ok(Prophet6State {
+        owner,
+        cutoff,
+        resonance,
+        drive,
+        hpf,
+        bypassed,
+        pin133_locked_zero: true,
+    })
+}
+
+fn encode_clap_slots_cbor(slots: &BTreeMap<FxSlotTarget, ClapSlotRecord>) -> CborValue {
+    let mut items = Vec::with_capacity(slots.len());
+    for (&target, rec) in slots {
+        if rec.opaque_state.len() > MAX_CLAP_INLINE_CBOR_STATE_BYTES {
+            continue;
+        }
+        let (scope, rack, track, slot) = match target {
+            FxSlotTarget::Track { rack, track, slot } => {
+                ("track", rack.get() as u64, track.get() as u64, slot as u64)
+            }
+            FxSlotTarget::Rack { rack, slot } => ("rack", rack.get() as u64, 0u64, slot as u64),
+            FxSlotTarget::SendA { slot } => ("send_a", 0u64, 0u64, slot as u64),
+            FxSlotTarget::SendB { slot } => ("send_b", 0u64, 0u64, slot as u64),
+            FxSlotTarget::Master { slot } => ("master", 0u64, 0u64, slot as u64),
+        };
+        let remote_arr = CborValue::Array(
+            rec.remote_values
+                .iter()
+                .map(|&v| CborValue::Float64(finite_clamp(v, 0.0, 1.0, DEFAULT_FX_PARAM) as f64))
+                .collect(),
+        );
+        items.push(CborValue::Map(vec![
+            (
+                CborValue::Text("scope".to_owned()),
+                CborValue::Text(scope.to_owned()),
+            ),
+            (
+                CborValue::Text("rack".to_owned()),
+                CborValue::Unsigned(rack),
+            ),
+            (
+                CborValue::Text("track".to_owned()),
+                CborValue::Unsigned(track),
+            ),
+            (
+                CborValue::Text("slot".to_owned()),
+                CborValue::Unsigned(slot),
+            ),
+            (
+                CborValue::Text("plugin_id".to_owned()),
+                CborValue::Text(rec.plugin_id.clone()),
+            ),
+            (
+                CborValue::Text("opaque_state".to_owned()),
+                CborValue::Bytes(rec.opaque_state.clone()),
+            ),
+            (
+                CborValue::Text("missing".to_owned()),
+                CborValue::Bool(rec.missing),
+            ),
+            (
+                CborValue::Text("quarantined".to_owned()),
+                CborValue::Bool(rec.quarantined),
+            ),
+            (
+                CborValue::Text("auto_bypassed".to_owned()),
+                CborValue::Bool(rec.auto_bypassed),
+            ),
+            (CborValue::Text("remote_values".to_owned()), remote_arr),
+        ]));
+    }
+    CborValue::Array(items)
+}
+
+fn decode_clap_slots_cbor(
+    val: &CborValue,
+) -> Result<BTreeMap<FxSlotTarget, ClapSlotRecord>, BundleError> {
+    let Some(items) = val.as_array() else {
+        return Err(BundleError::InvalidFieldType("clap_slots"));
+    };
+    let mut out = BTreeMap::new();
+    for item in items {
+        let Some(entries) = item.as_map() else {
+            return Err(BundleError::InvalidFieldType("clap_slot"));
+        };
+        let mut scope: Option<&str> = None;
+        let mut rack = RackId::ZERO;
+        let mut track = TrackId::ZERO;
+        let mut slot: u8 = 0;
+        let mut plugin_id: Option<String> = None;
+        let mut opaque_state: Vec<u8> = Vec::new();
+        let mut missing = false;
+        let mut quarantined = false;
+        let mut auto_bypassed = false;
+        let mut remote_values = [DEFAULT_FX_PARAM; CLAP_REMOTE_CONTROL_COUNT];
+
+        for (k, v) in entries {
+            let Some(key) = k.as_text() else {
+                return Err(BundleError::InvalidFieldType("clap_slot_key"));
+            };
+            match key {
+                "scope" => {
+                    let Some(s) = v.as_text() else {
+                        return Err(BundleError::InvalidFieldType("clap_slot.scope"));
+                    };
+                    scope = Some(match s {
+                        "track" => "track",
+                        "rack" => "rack",
+                        "send_a" => "send_a",
+                        "send_b" => "send_b",
+                        "master" => "master",
+                        _ => return Err(BundleError::InvalidFieldValue("clap_slot.scope")),
+                    });
+                }
+                "rack" => {
+                    let Some(raw) = v.as_u64() else {
+                        return Err(BundleError::InvalidFieldType("clap_slot.rack"));
+                    };
+                    rack = u8::try_from(raw)
+                        .ok()
+                        .and_then(RackId::new)
+                        .ok_or(BundleError::InvalidFieldValue("clap_slot.rack"))?;
+                }
+                "track" => {
+                    let Some(raw) = v.as_u64() else {
+                        return Err(BundleError::InvalidFieldType("clap_slot.track"));
+                    };
+                    track = u8::try_from(raw)
+                        .ok()
+                        .and_then(TrackId::new)
+                        .ok_or(BundleError::InvalidFieldValue("clap_slot.track"))?;
+                }
+                "slot" => {
+                    let Some(raw) = v.as_u64() else {
+                        return Err(BundleError::InvalidFieldType("clap_slot.slot"));
+                    };
+                    let Ok(s) = u8::try_from(raw) else {
+                        return Err(BundleError::InvalidFieldValue("clap_slot.slot"));
+                    };
+                    slot = s;
+                }
+                "plugin_id" => {
+                    let Some(s) = v.as_text() else {
+                        return Err(BundleError::InvalidFieldType("clap_slot.plugin_id"));
+                    };
+                    if s.is_empty() || s.len() > 128 || s.contains('\0') {
+                        return Err(BundleError::InvalidFieldValue("clap_slot.plugin_id"));
+                    }
+                    plugin_id = Some(s.to_owned());
+                }
+                "opaque_state" => {
+                    let Some(bytes) = v.as_bytes() else {
+                        return Err(BundleError::InvalidFieldType("clap_slot.opaque_state"));
+                    };
+                    if bytes.len() > MAX_CLAP_INLINE_CBOR_STATE_BYTES {
+                        return Err(BundleError::InvalidFieldValue("clap_slot.opaque_state"));
+                    }
+                    opaque_state = bytes.to_vec();
+                }
+                "missing" => {
+                    missing = v
+                        .as_bool()
+                        .ok_or(BundleError::InvalidFieldType("clap_slot.missing"))?;
+                }
+                "quarantined" => {
+                    quarantined = v
+                        .as_bool()
+                        .ok_or(BundleError::InvalidFieldType("clap_slot.quarantined"))?;
+                }
+                "auto_bypassed" => {
+                    auto_bypassed = v
+                        .as_bool()
+                        .ok_or(BundleError::InvalidFieldType("clap_slot.auto_bypassed"))?;
+                }
+                "remote_values" => {
+                    let Some(arr) = v.as_array() else {
+                        return Err(BundleError::InvalidFieldType("clap_slot.remote_values"));
+                    };
+                    if arr.len() != CLAP_REMOTE_CONTROL_COUNT {
+                        return Err(BundleError::InvalidFieldValue("clap_slot.remote_values"));
+                    }
+                    for (i, rv) in arr.iter().enumerate() {
+                        remote_values[i] =
+                            decode_finite_f32(rv, 0.0, 1.0, "clap_slot.remote_values")?;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let target = match scope.ok_or(BundleError::MissingField("clap_slot.scope"))? {
+            "track" => FxSlotTarget::Track { rack, track, slot },
+            "rack" => FxSlotTarget::Rack { rack, slot },
+            "send_a" => FxSlotTarget::SendA { slot },
+            "send_b" => FxSlotTarget::SendB { slot },
+            "master" => FxSlotTarget::Master { slot },
+            _ => return Err(BundleError::InvalidFieldValue("clap_slot.scope")),
+        };
+        if !target.is_valid_slot() {
+            return Err(BundleError::InvalidFieldValue("clap_slot.slot"));
+        }
+        let pid = plugin_id.ok_or(BundleError::MissingField("clap_slot.plugin_id"))?;
+        out.insert(
+            target,
+            ClapSlotRecord {
+                plugin_id: pid,
+                opaque_state,
+                missing,
+                quarantined,
+                auto_bypassed: auto_bypassed || missing || quarantined,
+                remote_values,
+            },
+        );
+    }
+    Ok(out)
 }
 
 fn encode_project_cbor(model: &AppModel) -> Result<Vec<u8>, BundleError> {
@@ -1710,7 +2413,7 @@ fn encode_project_cbor(model: &AppModel) -> Result<Vec<u8>, BundleError> {
         MixerLevel::RackTracks(r) => ("rack_tracks", r.get() as u64),
     };
 
-    let root = CborValue::Map(vec![
+    let mut fields = vec![
         (
             CborValue::Text("schema_version".to_owned()),
             CborValue::Unsigned(BUNDLE_FORMAT_VERSION),
@@ -1782,7 +2485,28 @@ fn encode_project_cbor(model: &AppModel) -> Result<Vec<u8>, BundleError> {
             CborValue::Text("master_fx".to_owned()),
             CborValue::Array(buses.master_fx.iter().map(encode_fx_slot_cbor).collect()),
         ),
-    ]);
+    ];
+
+    if !model.arranger().sections.is_empty() || model.arranger().playing_song {
+        fields.push((
+            CborValue::Text("arranger".to_owned()),
+            encode_arranger_cbor(model.arranger()),
+        ));
+    }
+    if *model.prophet6() != Prophet6State::new() {
+        fields.push((
+            CborValue::Text("prophet6".to_owned()),
+            encode_prophet6_cbor(model.prophet6()),
+        ));
+    }
+    if !model.clap_slots().is_empty() {
+        fields.push((
+            CborValue::Text("clap_slots".to_owned()),
+            encode_clap_slots_cbor(model.clap_slots()),
+        ));
+    }
+
+    let root = CborValue::Map(fields);
     Ok(encode_cbor(&root)?)
 }
 
@@ -1806,6 +2530,9 @@ fn decode_project_cbor(bytes: &[u8]) -> Result<DecodedProjectData, BundleError> 
     let mut send_b_fx: Option<[FxSlotState; SEND_FX_SLOT_COUNT]> = None;
     let mut master_volume: Option<f32> = None;
     let mut master_fx: Option<[FxSlotState; MASTER_FX_SLOT_COUNT]> = None;
+    let mut arranger = ArrangerState::new();
+    let mut prophet6 = Prophet6State::new();
+    let mut clap_slots: BTreeMap<FxSlotTarget, ClapSlotRecord> = BTreeMap::new();
     let mut unknown = 0usize;
 
     for (k, v) in entries {
@@ -1929,6 +2656,15 @@ fn decode_project_cbor(bytes: &[u8]) -> Result<DecodedProjectData, BundleError> 
                     "master_fx",
                 )?);
             }
+            "arranger" => {
+                arranger = decode_arranger_cbor(v)?;
+            }
+            "prophet6" => {
+                prophet6 = decode_prophet6_cbor(v)?;
+            }
+            "clap_slots" => {
+                clap_slots = decode_clap_slots_cbor(v)?;
+            }
             _ => {
                 unknown = unknown.saturating_add(1);
                 if unknown > MAX_UNKNOWN_BUNDLE_FIELDS {
@@ -1959,6 +2695,9 @@ fn decode_project_cbor(bytes: &[u8]) -> Result<DecodedProjectData, BundleError> 
             master_volume: master_volume.ok_or(BundleError::MissingField("master_volume"))?,
             master_fx: master_fx.ok_or(BundleError::MissingField("master_fx"))?,
         },
+        arranger,
+        prophet6,
+        clap_slots,
     })
 }
 
@@ -2388,6 +3127,601 @@ fn decode_scene_cbor(expected_rack_idx: usize, bytes: &[u8]) -> Result<RackModel
     })
 }
 
+// ---------------------------------------------------------------------------
+// Read-Only `.sixteen` CBOR v1 Migration Decoders (`PRD §8.2`, `INV-V3-16`)
+// ---------------------------------------------------------------------------
+
+const V1_BUNDLE_FORMAT_VERSION: u64 = 1;
+
+struct V1ChunkDigest {
+    path: String,
+    bytes: Option<u64>,
+    crc32c: Option<u32>,
+    sha256: Option<String>,
+}
+
+struct V1Manifest {
+    project_name: String,
+    created_unix_ms: u64,
+    saved_unix_ms: u64,
+    chunks: Vec<V1ChunkDigest>,
+}
+
+fn decode_v1_manifest_cbor(bytes: &[u8], dir: &Path) -> Result<V1Manifest, BundleError> {
+    let root = decode_cbor_with_limits(bytes, CborLimits::default())?;
+    let Some(entries) = root.as_map() else {
+        return Err(BundleError::InvalidFieldType("v1.manifest"));
+    };
+
+    let mut format_version: Option<u64> = None;
+    let mut project_name: Option<String> = None;
+    let mut created_unix_ms: u64 = 0;
+    let mut saved_unix_ms: u64 = 0;
+    let mut chunks: Vec<V1ChunkDigest> = Vec::new();
+    let mut unknown = 0usize;
+
+    for (k, v) in entries {
+        let Some(key) = k.as_text() else {
+            return Err(BundleError::InvalidFieldType("v1.manifest_key"));
+        };
+        match key {
+            "format_version" | "bundleSchema" => {
+                let Some(ver) = v.as_u64() else {
+                    return Err(BundleError::InvalidFieldType("format_version"));
+                };
+                if ver != V1_BUNDLE_FORMAT_VERSION {
+                    return Err(BundleError::UnsupportedFormatVersion(ver));
+                }
+                format_version = Some(ver);
+            }
+            "magic" => {
+                let Some(s) = v.as_text() else {
+                    return Err(BundleError::InvalidFieldType("magic"));
+                };
+                if s.is_empty() || s.len() > 32 || s.contains('\0') {
+                    return Err(BundleError::InvalidMagic);
+                }
+            }
+            "project_name" | "name" => {
+                let Some(s) = v.as_text() else {
+                    return Err(BundleError::InvalidFieldType("project_name"));
+                };
+                if s.len() > 128 || s.contains('\0') {
+                    return Err(BundleError::InvalidFieldValue("project_name"));
+                }
+                project_name = Some(s.to_owned());
+            }
+            "created_unix_ms" => {
+                created_unix_ms = v
+                    .as_u64()
+                    .ok_or(BundleError::InvalidFieldType("created_unix_ms"))?;
+            }
+            "saved_unix_ms" => {
+                saved_unix_ms = v
+                    .as_u64()
+                    .ok_or(BundleError::InvalidFieldType("saved_unix_ms"))?;
+            }
+            "chunks" => {
+                let Some(items) = v.as_array() else {
+                    return Err(BundleError::InvalidFieldType("chunks"));
+                };
+                for item in items {
+                    chunks.push(decode_v1_chunk_digest_cbor(item)?);
+                }
+            }
+            _ => {
+                unknown = unknown.saturating_add(1);
+                if unknown > MAX_UNKNOWN_BUNDLE_FIELDS {
+                    return Err(BundleError::TooManyUnknownFields);
+                }
+            }
+        }
+    }
+
+    let _ = format_version.ok_or(BundleError::MissingField("format_version"))?;
+    let fallback_name = dir
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty() && s.len() <= 128 && !s.contains('\0'))
+        .unwrap_or_else(|| DEFAULT_PROJECT_NAME.to_owned());
+
+    Ok(V1Manifest {
+        project_name: project_name.unwrap_or(fallback_name),
+        created_unix_ms,
+        saved_unix_ms,
+        chunks,
+    })
+}
+
+fn decode_v1_chunk_digest_cbor(val: &CborValue) -> Result<V1ChunkDigest, BundleError> {
+    let Some(entries) = val.as_map() else {
+        return Err(BundleError::InvalidFieldType("v1.chunk"));
+    };
+    let mut path: Option<String> = None;
+    let mut bytes: Option<u64> = None;
+    let mut crc: Option<u32> = None;
+    let mut sha: Option<String> = None;
+    let mut unknown = 0usize;
+
+    for (k, v) in entries {
+        let Some(key) = k.as_text() else {
+            return Err(BundleError::InvalidFieldType("v1.chunk_key"));
+        };
+        match key {
+            "path" => {
+                let Some(p) = v.as_text() else {
+                    return Err(BundleError::InvalidFieldType("v1.chunk.path"));
+                };
+                if !is_plain_segment(p) {
+                    return Err(BundleError::InvalidFieldValue("v1.chunk.path"));
+                }
+                path = Some(p.to_owned());
+            }
+            "bytes" => {
+                bytes = Some(
+                    v.as_u64()
+                        .ok_or(BundleError::InvalidFieldType("v1.chunk.bytes"))?,
+                );
+            }
+            "crc32c" => {
+                let raw = v
+                    .as_u64()
+                    .ok_or(BundleError::InvalidFieldType("v1.chunk.crc32c"))?;
+                let Ok(val) = u32::try_from(raw) else {
+                    return Err(BundleError::InvalidFieldValue("v1.chunk.crc32c"));
+                };
+                crc = Some(val);
+            }
+            "sha256" => {
+                let Some(hex) = v.as_text() else {
+                    return Err(BundleError::InvalidFieldType("v1.chunk.sha256"));
+                };
+                if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(BundleError::InvalidFieldValue("v1.chunk.sha256"));
+                }
+                sha = Some(hex.to_ascii_lowercase());
+            }
+            _ => {
+                unknown = unknown.saturating_add(1);
+                if unknown > MAX_UNKNOWN_BUNDLE_FIELDS {
+                    return Err(BundleError::TooManyUnknownFields);
+                }
+            }
+        }
+    }
+
+    Ok(V1ChunkDigest {
+        path: path.ok_or(BundleError::MissingField("v1.chunk.path"))?,
+        bytes,
+        crc32c: crc,
+        sha256: sha,
+    })
+}
+
+fn decode_v1_fx_slot_cbor(val: &CborValue) -> Result<FxSlotState, BundleError> {
+    if matches!(val, CborValue::Null) {
+        return Ok(FxSlotState::empty());
+    }
+    let Some(entries) = val.as_map() else {
+        return Err(BundleError::InvalidFieldType("v1.fx_slot"));
+    };
+    let mut descriptor: Option<FxDescriptorId> = None;
+    let mut bypassed = false;
+    let mut params = [DEFAULT_FX_PARAM; FX_PARAM_COUNT];
+    let mut unknown = 0usize;
+
+    for (k, v) in entries {
+        let Some(key) = k.as_text() else {
+            return Err(BundleError::InvalidFieldType("v1.fx_slot_key"));
+        };
+        match key {
+            "descriptor" => match v {
+                CborValue::Null => descriptor = None,
+                CborValue::Unsigned(raw) => {
+                    let Ok(id) = u32::try_from(*raw) else {
+                        return Err(BundleError::InvalidFieldValue("v1.fx_slot.descriptor"));
+                    };
+                    descriptor = Some(FxDescriptorId::new(id));
+                }
+                _ => return Err(BundleError::InvalidFieldType("v1.fx_slot.descriptor")),
+            },
+            "bypassed" => {
+                bypassed = v
+                    .as_bool()
+                    .ok_or(BundleError::InvalidFieldType("v1.fx_slot.bypassed"))?;
+            }
+            "params" => {
+                let Some(arr) = v.as_array() else {
+                    return Err(BundleError::InvalidFieldType("v1.fx_slot.params"));
+                };
+                if arr.len() > FX_PARAM_COUNT {
+                    return Err(BundleError::InvalidFieldValue("v1.fx_slot.params"));
+                }
+                for (i, item) in arr.iter().enumerate() {
+                    params[i] = decode_finite_f32(item, 0.0, 1.0, "v1.fx_slot.params")?;
+                }
+            }
+            _ => {
+                unknown = unknown.saturating_add(1);
+                if unknown > MAX_UNKNOWN_BUNDLE_FIELDS {
+                    return Err(BundleError::TooManyUnknownFields);
+                }
+            }
+        }
+    }
+
+    Ok(FxSlotState {
+        descriptor,
+        bypassed,
+        params,
+    })
+}
+
+fn decode_v1_fx_slots_padded<const N: usize>(
+    val: &CborValue,
+    field: &'static str,
+) -> Result<[FxSlotState; N], BundleError> {
+    let Some(items) = val.as_array() else {
+        return Err(BundleError::InvalidFieldType(field));
+    };
+    if items.len() > N {
+        return Err(BundleError::InvalidFieldValue(field));
+    }
+    let mut out = [FxSlotState::empty(); N];
+    for (idx, item) in items.iter().enumerate() {
+        out[idx] = decode_v1_fx_slot_cbor(item)?;
+    }
+    Ok(out)
+}
+
+fn decode_v1_project_cbor(bytes: &[u8]) -> Result<DecodedProjectData, BundleError> {
+    let root = decode_cbor_with_limits(bytes, CborLimits::default())?;
+    let Some(entries) = root.as_map() else {
+        return Err(BundleError::InvalidFieldType("v1.project"));
+    };
+
+    let mut bpm_x100 = DEFAULT_BPM_X100;
+    let mut swing_pct = DEFAULT_SWING_PCT;
+    let mut focused_rack = RackId::ZERO;
+    let mut selected_track = TrackId::ZERO;
+    let mut scope = PatternLaunchScope::All;
+    let mut mixer_level = MixerLevel::Racks1To16;
+    let mut global_buses = GlobalBusesModel::new();
+    let mut unknown = 0usize;
+
+    for (k, v) in entries {
+        let Some(key) = k.as_text() else {
+            return Err(BundleError::InvalidFieldType("v1.project_key"));
+        };
+        match key {
+            "schema_version" | "projectSchema" => {
+                let Some(ver) = v.as_u64() else {
+                    return Err(BundleError::InvalidFieldType("v1.schema_version"));
+                };
+                if ver != V1_BUNDLE_FORMAT_VERSION {
+                    return Err(BundleError::UnsupportedFormatVersion(ver));
+                }
+            }
+            "bpm_x100" => {
+                let Some(raw) = v.as_u64() else {
+                    return Err(BundleError::InvalidFieldType("v1.bpm_x100"));
+                };
+                let Ok(val) = u16::try_from(raw) else {
+                    return Err(BundleError::InvalidFieldValue("v1.bpm_x100"));
+                };
+                bpm_x100 = val.clamp(MIN_BPM_X100, MAX_BPM_X100);
+            }
+            "bpm" => {
+                let raw = decode_finite_f32(v, 20.0, 300.0, "v1.bpm")?;
+                bpm_x100 = ((raw * 100.0).round() as u16).clamp(MIN_BPM_X100, MAX_BPM_X100);
+            }
+            "swing_pct" | "swing" => {
+                let Some(raw) = v.as_u64() else {
+                    return Err(BundleError::InvalidFieldType("v1.swing_pct"));
+                };
+                let Ok(val) = u8::try_from(raw) else {
+                    return Err(BundleError::InvalidFieldValue("v1.swing_pct"));
+                };
+                swing_pct = val.min(MAX_SWING_PCT);
+            }
+            "focused_rack" | "active_rack" => {
+                let Some(raw) = v.as_u64() else {
+                    return Err(BundleError::InvalidFieldType("v1.focused_rack"));
+                };
+                focused_rack = u8::try_from(raw)
+                    .ok()
+                    .and_then(RackId::new)
+                    .ok_or(BundleError::InvalidFieldValue("v1.focused_rack"))?;
+            }
+            "selected_track" | "active_track" => {
+                let Some(raw) = v.as_u64() else {
+                    return Err(BundleError::InvalidFieldType("v1.selected_track"));
+                };
+                selected_track = u8::try_from(raw)
+                    .ok()
+                    .and_then(TrackId::new)
+                    .ok_or(BundleError::InvalidFieldValue("v1.selected_track"))?;
+            }
+            "pattern_launch_scope" => {
+                if let Some(tok) = v.as_text() {
+                    if let Some(parsed) = PatternLaunchScope::from_token(tok) {
+                        scope = parsed;
+                    }
+                }
+            }
+            "mixer_mode" => {
+                if let Some(tok) = v.as_text() {
+                    if tok == "rack_tracks" {
+                        mixer_level = MixerLevel::RackTracks(focused_rack);
+                    }
+                }
+            }
+            "send_a_return" => {
+                global_buses.send_a_return =
+                    decode_finite_f32(v, MIN_VOLUME, MAX_VOLUME, "v1.send_a_return")?;
+            }
+            "send_a_fx" => {
+                global_buses.send_a_fx =
+                    decode_v1_fx_slots_padded::<SEND_FX_SLOT_COUNT>(v, "v1.send_a_fx")?;
+            }
+            "send_b_return" => {
+                global_buses.send_b_return =
+                    decode_finite_f32(v, MIN_VOLUME, MAX_VOLUME, "v1.send_b_return")?;
+            }
+            "send_b_fx" => {
+                global_buses.send_b_fx =
+                    decode_v1_fx_slots_padded::<SEND_FX_SLOT_COUNT>(v, "v1.send_b_fx")?;
+            }
+            "master_volume" => {
+                global_buses.master_volume =
+                    decode_finite_f32(v, MIN_VOLUME, MAX_VOLUME, "v1.master_volume")?;
+            }
+            "master_fx" => {
+                global_buses.master_fx =
+                    decode_v1_fx_slots_padded::<MASTER_FX_SLOT_COUNT>(v, "v1.master_fx")?;
+            }
+            _ => {
+                unknown = unknown.saturating_add(1);
+                if unknown > MAX_UNKNOWN_BUNDLE_FIELDS {
+                    return Err(BundleError::TooManyUnknownFields);
+                }
+            }
+        }
+    }
+
+    Ok(DecodedProjectData {
+        bpm_x100,
+        swing_pct,
+        focused_rack,
+        selected_track,
+        pattern_launch_scope: scope,
+        mixer_level,
+        global_buses,
+        arranger: ArrangerState::new(),
+        prophet6: Prophet6State::new(),
+        clap_slots: BTreeMap::new(),
+    })
+}
+
+fn decode_v1_track_cbor(track_idx: usize, val: &CborValue) -> Result<TrackModel, BundleError> {
+    let Some(entries) = val.as_map() else {
+        return Err(BundleError::InvalidFieldType("v1.track"));
+    };
+    let mut track = TrackModel::new(track_idx);
+    let mut unknown = 0usize;
+
+    for (k, v) in entries {
+        let Some(key) = k.as_text() else {
+            return Err(BundleError::InvalidFieldType("v1.track_key"));
+        };
+        match key {
+            "track_index" => {
+                let raw = v
+                    .as_u64()
+                    .ok_or(BundleError::InvalidFieldType("v1.track.track_index"))?;
+                if raw != track_idx as u64 {
+                    return Err(BundleError::InvalidFieldValue("v1.track.track_index"));
+                }
+            }
+            "name" => {
+                let Some(s) = v.as_text() else {
+                    return Err(BundleError::InvalidFieldType("v1.track.name"));
+                };
+                if s.len() > 64 || s.contains('\0') {
+                    return Err(BundleError::InvalidFieldValue("v1.track.name"));
+                }
+                track.name = s.to_owned();
+            }
+            "sample_id" => match v {
+                CborValue::Null => track.sample_id = None,
+                CborValue::Text(s) => {
+                    if !is_safe_rel_asset_path(s) {
+                        return Err(BundleError::InvalidFieldValue("v1.track.sample_id"));
+                    }
+                    track.sample_id = Some(s.clone());
+                }
+                _ => return Err(BundleError::InvalidFieldType("v1.track.sample_id")),
+            },
+            "volume" => {
+                track.volume = decode_finite_f32(v, MIN_VOLUME, MAX_VOLUME, "v1.track.volume")?;
+            }
+            "pan" => {
+                track.pan = decode_finite_f32(v, MIN_PAN, MAX_PAN, "v1.track.pan")?;
+            }
+            "send_a" => {
+                track.send_a = decode_finite_f32(v, MIN_SEND, MAX_SEND, "v1.track.send_a")?;
+            }
+            "send_b" => {
+                track.send_b = decode_finite_f32(v, MIN_SEND, MAX_SEND, "v1.track.send_b")?;
+            }
+            "output_route" => {
+                let Some(tok) = v.as_text() else {
+                    return Err(BundleError::InvalidFieldType("v1.track.output_route"));
+                };
+                track.output_route = OutputRoute::from_token(tok)
+                    .ok_or(BundleError::InvalidFieldValue("v1.track.output_route"))?;
+            }
+            "mute" => {
+                track.mute = v
+                    .as_bool()
+                    .ok_or(BundleError::InvalidFieldType("v1.track.mute"))?;
+            }
+            "solo" => {
+                track.solo = v
+                    .as_bool()
+                    .ok_or(BundleError::InvalidFieldType("v1.track.solo"))?;
+            }
+            "choke_group" => {
+                let raw = v
+                    .as_u64()
+                    .ok_or(BundleError::InvalidFieldType("v1.track.choke_group"))?;
+                let Ok(cg) = u8::try_from(raw) else {
+                    return Err(BundleError::InvalidFieldValue("v1.track.choke_group"));
+                };
+                track.choke_group = cg.min(MAX_CHOKE_GROUP);
+            }
+            "pattern_length" => {
+                let raw = v
+                    .as_u64()
+                    .ok_or(BundleError::InvalidFieldType("v1.track.pattern_length"))?;
+                let Ok(len) = u8::try_from(raw) else {
+                    return Err(BundleError::InvalidFieldValue("v1.track.pattern_length"));
+                };
+                track.pattern_length = len.clamp(MIN_PATTERN_LENGTH, MAX_PATTERN_LENGTH);
+            }
+            "selected_fx_slot" => {
+                let raw = v
+                    .as_u64()
+                    .ok_or(BundleError::InvalidFieldType("v1.track.selected_fx_slot"))?;
+                let Ok(slot) = u8::try_from(raw) else {
+                    return Err(BundleError::InvalidFieldValue("v1.track.selected_fx_slot"));
+                };
+                track.selected_fx_slot = (slot as usize).min(TRACK_FX_SLOT_COUNT - 1) as u8;
+            }
+            "fx_slots" => {
+                // PRD §8.2: legacy v1 may store 1..=3 slots (FX1/FX2); trailing FX3 defaults empty.
+                track.fx_slots =
+                    decode_v1_fx_slots_padded::<TRACK_FX_SLOT_COUNT>(v, "v1.track.fx_slots")?;
+            }
+            "fx1" => {
+                track.fx_slots[0] = decode_v1_fx_slot_cbor(v)?;
+            }
+            "fx2" => {
+                track.fx_slots[1] = decode_v1_fx_slot_cbor(v)?;
+            }
+            _ => {
+                unknown = unknown.saturating_add(1);
+                if unknown > MAX_UNKNOWN_BUNDLE_FIELDS {
+                    return Err(BundleError::TooManyUnknownFields);
+                }
+            }
+        }
+    }
+
+    if track.pattern_length == 0 {
+        track.pattern_length = DEFAULT_PATTERN_LENGTH;
+    }
+    Ok(track)
+}
+
+fn decode_v1_scene_cbor(rack_idx: usize, bytes: &[u8]) -> Result<RackModel, BundleError> {
+    let root = decode_cbor_with_limits(bytes, CborLimits::default())?;
+    let Some(entries) = root.as_map() else {
+        return Err(BundleError::InvalidFieldType("v1.scene"));
+    };
+
+    let mut rack = RackModel::new(rack_idx);
+    let mut unknown = 0usize;
+
+    for (k, v) in entries {
+        let Some(key) = k.as_text() else {
+            return Err(BundleError::InvalidFieldType("v1.scene_key"));
+        };
+        match key {
+            "schema_version" | "sceneSchema" => {
+                let Some(ver) = v.as_u64() else {
+                    return Err(BundleError::InvalidFieldType("v1.scene.schema_version"));
+                };
+                if ver != V1_BUNDLE_FORMAT_VERSION {
+                    return Err(BundleError::UnsupportedFormatVersion(ver));
+                }
+            }
+            "rack_index" | "scene_index" => {
+                let raw = v
+                    .as_u64()
+                    .ok_or(BundleError::InvalidFieldType("v1.scene.rack_index"))?;
+                if raw != rack_idx as u64 {
+                    return Err(BundleError::InvalidFieldValue("v1.scene.rack_index"));
+                }
+            }
+            "name" => {
+                let Some(s) = v.as_text() else {
+                    return Err(BundleError::InvalidFieldType("v1.scene.name"));
+                };
+                if s.len() > 64 || s.contains('\0') {
+                    return Err(BundleError::InvalidFieldValue("v1.scene.name"));
+                }
+                rack.name = s.to_owned();
+            }
+            "volume" => {
+                rack.volume = decode_finite_f32(v, MIN_VOLUME, MAX_VOLUME, "v1.scene.volume")?;
+            }
+            "mute" => {
+                rack.mute = v
+                    .as_bool()
+                    .ok_or(BundleError::InvalidFieldType("v1.scene.mute"))?;
+            }
+            "solo" => {
+                rack.solo = v
+                    .as_bool()
+                    .ok_or(BundleError::InvalidFieldType("v1.scene.solo"))?;
+            }
+            "active_pattern" => {
+                let raw = v
+                    .as_u64()
+                    .ok_or(BundleError::InvalidFieldType("v1.scene.active_pattern"))?;
+                let Ok(p) = u8::try_from(raw) else {
+                    return Err(BundleError::InvalidFieldValue("v1.scene.active_pattern"));
+                };
+                rack.active_pattern = p.min(MAX_PATTERN_INDEX);
+            }
+            "queued_pattern" => match v {
+                CborValue::Null => rack.queued_pattern = None,
+                CborValue::Unsigned(raw) => {
+                    let Ok(p) = u8::try_from(*raw) else {
+                        return Err(BundleError::InvalidFieldValue("v1.scene.queued_pattern"));
+                    };
+                    rack.queued_pattern = Some(p.min(MAX_PATTERN_INDEX));
+                }
+                _ => return Err(BundleError::InvalidFieldType("v1.scene.queued_pattern")),
+            },
+            "fx_slots" => {
+                rack.fx_slots =
+                    decode_v1_fx_slots_padded::<RACK_FX_SLOT_COUNT>(v, "v1.scene.fx_slots")?;
+            }
+            "tracks" => {
+                let Some(items) = v.as_array() else {
+                    return Err(BundleError::InvalidFieldType("v1.scene.tracks"));
+                };
+                if items.len() > TRACK_COUNT {
+                    return Err(BundleError::InvalidFieldValue("v1.scene.tracks"));
+                }
+                for (t_idx, item) in items.iter().enumerate() {
+                    rack.tracks[t_idx] = decode_v1_track_cbor(t_idx, item)?;
+                }
+            }
+            _ => {
+                unknown = unknown.saturating_add(1);
+                if unknown > MAX_UNKNOWN_BUNDLE_FIELDS {
+                    return Err(BundleError::TooManyUnknownFields);
+                }
+            }
+        }
+    }
+
+    Ok(rack)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2714,6 +4048,331 @@ mod tests {
                 Some(BundleError::SymlinkNotAllowed)
             );
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn snapshot_dir_digests(dir: &Path) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry_res in entries.flatten() {
+                let name = entry_res.file_name().to_string_lossy().into_owned();
+                let path = entry_res.path();
+                if let Ok(bytes) = fs::read(&path) {
+                    out.push((name, sha256_hex(&bytes)));
+                } else {
+                    out.push((name, "<dir>".to_owned()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn import_v1_bundle_readonly_migrates_cleanly_without_modifying_v1_dir() {
+        let Ok(root) = make_temp_dir("v1_import") else {
+            return;
+        };
+        let v1_dir = root.join("legacy_live.sixteen");
+        assert!(fs::create_dir_all(&v1_dir).is_ok());
+
+        // Construct a canonical v1 manifest + project + scene-01 (with 2-slot FX1/FX2) + scene-02.
+        let project_cbor = CborValue::Map(vec![
+            (
+                CborValue::Text("schema_version".to_owned()),
+                CborValue::Unsigned(1),
+            ),
+            (
+                CborValue::Text("bpm_x100".to_owned()),
+                CborValue::Unsigned(12_650),
+            ),
+            (
+                CborValue::Text("swing_pct".to_owned()),
+                CborValue::Unsigned(56),
+            ),
+            (
+                CborValue::Text("focused_rack".to_owned()),
+                CborValue::Unsigned(1),
+            ),
+            (
+                CborValue::Text("selected_track".to_owned()),
+                CborValue::Unsigned(2),
+            ),
+        ]);
+        let Ok(project_bytes) = encode_cbor(&project_cbor) else {
+            return;
+        };
+
+        let track0_cbor = CborValue::Map(vec![
+            (
+                CborValue::Text("track_index".to_owned()),
+                CborValue::Unsigned(0),
+            ),
+            (
+                CborValue::Text("name".to_owned()),
+                CborValue::Text("V1_KICK".to_owned()),
+            ),
+            (
+                CborValue::Text("sample_id".to_owned()),
+                CborValue::Text("samples/v1_kick.wav".to_owned()),
+            ),
+            (
+                CborValue::Text("pattern_length".to_owned()),
+                CborValue::Unsigned(12),
+            ),
+            (
+                CborValue::Text("fx_slots".to_owned()),
+                CborValue::Array(vec![
+                    encode_fx_slot_cbor(&FxSlotState::with_descriptor(
+                        FxDescriptorId::STOCK_FILTER,
+                    )),
+                    encode_fx_slot_cbor(&FxSlotState::with_descriptor(FxDescriptorId::STOCK_DELAY)),
+                ]),
+            ),
+        ]);
+        let scene01_cbor = CborValue::Map(vec![
+            (
+                CborValue::Text("schema_version".to_owned()),
+                CborValue::Unsigned(1),
+            ),
+            (
+                CborValue::Text("rack_index".to_owned()),
+                CborValue::Unsigned(0),
+            ),
+            (
+                CborValue::Text("name".to_owned()),
+                CborValue::Text("DRUMS_V1".to_owned()),
+            ),
+            (
+                CborValue::Text("active_pattern".to_owned()),
+                CborValue::Unsigned(4),
+            ),
+            (
+                CborValue::Text("tracks".to_owned()),
+                CborValue::Array(vec![track0_cbor]),
+            ),
+        ]);
+        let Ok(scene01_bytes) = encode_cbor(&scene01_cbor) else {
+            return;
+        };
+
+        let manifest_cbor = CborValue::Map(vec![
+            (
+                CborValue::Text("magic".to_owned()),
+                CborValue::Text("SP16V1".to_owned()),
+            ),
+            (
+                CborValue::Text("format_version".to_owned()),
+                CborValue::Unsigned(1),
+            ),
+            (
+                CborValue::Text("project_name".to_owned()),
+                CborValue::Text("LegacyV1Set".to_owned()),
+            ),
+            (
+                CborValue::Text("chunks".to_owned()),
+                CborValue::Array(vec![
+                    CborValue::Map(vec![
+                        (
+                            CborValue::Text("path".to_owned()),
+                            CborValue::Text("project.cbor".to_owned()),
+                        ),
+                        (
+                            CborValue::Text("bytes".to_owned()),
+                            CborValue::Unsigned(project_bytes.len() as u64),
+                        ),
+                        (
+                            CborValue::Text("crc32c".to_owned()),
+                            CborValue::Unsigned(crc32c(&project_bytes) as u64),
+                        ),
+                        (
+                            CborValue::Text("sha256".to_owned()),
+                            CborValue::Text(sha256_hex(&project_bytes)),
+                        ),
+                    ]),
+                    CborValue::Map(vec![
+                        (
+                            CborValue::Text("path".to_owned()),
+                            CborValue::Text("scene-01.cbor".to_owned()),
+                        ),
+                        (
+                            CborValue::Text("bytes".to_owned()),
+                            CborValue::Unsigned(scene01_bytes.len() as u64),
+                        ),
+                        (
+                            CborValue::Text("crc32c".to_owned()),
+                            CborValue::Unsigned(crc32c(&scene01_bytes) as u64),
+                        ),
+                        (
+                            CborValue::Text("sha256".to_owned()),
+                            CborValue::Text(sha256_hex(&scene01_bytes)),
+                        ),
+                    ]),
+                ]),
+            ),
+        ]);
+        let Ok(manifest_bytes) = encode_cbor(&manifest_cbor) else {
+            return;
+        };
+
+        assert!(fs::write(v1_dir.join("manifest.cbor"), &manifest_bytes).is_ok());
+        assert!(fs::write(v1_dir.join("project.cbor"), &project_bytes).is_ok());
+        assert!(fs::write(v1_dir.join("scene-01.cbor"), &scene01_bytes).is_ok());
+
+        let before_digests = snapshot_dir_digests(&v1_dir);
+        let imported = import_v1_bundle_readonly(&v1_dir);
+        assert!(imported.is_ok());
+        if let Ok(model) = imported {
+            assert_eq!(model.project_name(), "LegacyV1Set");
+            assert_eq!(model.bpm_x100(), 12_650);
+            assert_eq!(model.swing_pct(), 56);
+            assert_eq!(model.focus().focused_rack, RackId::from_const(1));
+            assert_eq!(model.focus().selected_track, TrackId::from_const(2));
+            let r0 = RackId::from_const(0);
+            let t0 = TrackId::from_const(0);
+            assert_eq!(model.rack(r0).name, "DRUMS_V1");
+            assert_eq!(model.rack(r0).active_pattern, 4);
+            assert_eq!(model.track(r0, t0).name, "V1_KICK");
+            assert_eq!(
+                model.track(r0, t0).sample_id.as_deref(),
+                Some("samples/v1_kick.wav")
+            );
+            assert_eq!(model.track(r0, t0).pattern_length, 12);
+            assert_eq!(
+                model.track(r0, t0).fx_slots[0].descriptor,
+                Some(FxDescriptorId::STOCK_FILTER)
+            );
+            assert_eq!(
+                model.track(r0, t0).fx_slots[1].descriptor,
+                Some(FxDescriptorId::STOCK_DELAY)
+            );
+            assert_eq!(model.track(r0, t0).fx_slots[2].descriptor, None);
+        }
+
+        // Strict read-only invariant: every file and digest inside v1_dir is byte-identical!
+        let after_digests = snapshot_dir_digests(&v1_dir);
+        assert_eq!(before_digests, after_digests);
+
+        // v2 AtomicFs::load_bundle MUST still reject v1 bundles!
+        assert_eq!(
+            AtomicFs::load_bundle(&v1_dir).err(),
+            Some(BundleError::InvalidMagic)
+        );
+
+        // Also test a legacy rack-01.cbor v1 bundle: v1 import succeeds read-only, while v2 rejects with SchemaConflict!
+        let v1_rack_dir = root.join("legacy_rack.sixteen");
+        assert!(fs::create_dir_all(&v1_rack_dir).is_ok());
+        let rack_manifest = CborValue::Map(vec![
+            (
+                CborValue::Text("format_version".to_owned()),
+                CborValue::Unsigned(1),
+            ),
+            (
+                CborValue::Text("project_name".to_owned()),
+                CborValue::Text("RackV1".to_owned()),
+            ),
+        ]);
+        if let Ok(rm_bytes) = encode_cbor(&rack_manifest) {
+            assert!(fs::write(v1_rack_dir.join("manifest.cbor"), &rm_bytes).is_ok());
+            assert!(fs::write(v1_rack_dir.join("project.cbor"), &project_bytes).is_ok());
+            assert!(fs::write(v1_rack_dir.join("rack-01.cbor"), &scene01_bytes).is_ok());
+            let before_rack = snapshot_dir_digests(&v1_rack_dir);
+            let res = import_v1_bundle_readonly(&v1_rack_dir);
+            assert!(res.is_ok());
+            if let Ok(m) = res {
+                assert_eq!(m.project_name(), "RackV1");
+                assert_eq!(m.rack(RackId::from_const(0)).name, "DRUMS_V1");
+            }
+            assert_eq!(before_rack, snapshot_dir_digests(&v1_rack_dir));
+            assert_eq!(
+                AtomicFs::load_bundle(&v1_rack_dir).err(),
+                Some(BundleError::SchemaConflict("rack-01.cbor".to_owned()))
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m2_v2_bundle_roundtrips_arranger_prophet6_clap_slots_and_enforces_stage_lock() {
+        let Ok(root) = make_temp_dir("m2_roundtrip") else {
+            return;
+        };
+        let bundle_path = root.join("m2_stage.sixteen");
+        let afs = AtomicFs::with_checker(
+            FreeSpaceGuard::default(),
+            Box::new(FixedFreeSpaceChecker::new(512 * 1024 * 1024)),
+        );
+
+        let mut model = AppModel::new();
+        let r2 = RackId::from_const(2);
+        let t3 = TrackId::from_const(3);
+        let target = FxSlotTarget::Track {
+            rack: r2,
+            track: t3,
+            slot: 1,
+        };
+        model.dispatch(Command::SetProjectName("M2Stage".to_owned()));
+        model.dispatch(Command::ArrangerAddSection);
+        model.dispatch(Command::ArrangerToggleRackMask {
+            section: 0,
+            rack: r2,
+        });
+        model.dispatch(Command::ArrangerSetSectionBars {
+            section: 0,
+            bars: 8,
+        });
+        model.dispatch(Command::Prophet6Claim(Prophet6Owner::Rack(r2)));
+        model.dispatch(Command::Prophet6SetParam {
+            index: crate::PROPHET6_PARAM_CUTOFF,
+            value: 0.42,
+        });
+        model.dispatch(Command::SetClapSlotOpaqueState {
+            target,
+            plugin_id: "org.sp16.fx.cloud".to_owned(),
+            state: vec![10, 20, 30, 40],
+            missing: true,
+        });
+
+        assert!(afs.save_bundle(&model, &bundle_path).is_ok());
+
+        // Passing a v2 bundle to import_v1_bundle_readonly returns UnsupportedFormatVersion(2).
+        assert_eq!(
+            import_v1_bundle_readonly(&bundle_path).err(),
+            Some(BundleError::UnsupportedFormatVersion(2))
+        );
+
+        // Reload v2 bundle and verify all M2 state survived byte-for-byte.
+        let loaded = AtomicFs::load_bundle(&bundle_path);
+        assert!(loaded.is_ok());
+        if let Ok(b) = loaded {
+            assert_eq!(b.model.arranger().sections.len(), 1);
+            assert!(b.model.arranger().sections[0].is_rack_enabled(r2));
+            assert_eq!(b.model.arranger().sections[0].bars, 8);
+            assert_eq!(b.model.prophet6().owner, Prophet6Owner::Rack(r2));
+            assert!((b.model.prophet6().cutoff - 0.42).abs() < 1e-6);
+            assert!(b.model.prophet6().pin133_locked_zero);
+            let rec = b.model.clap_slot(target);
+            assert!(rec.is_some());
+            if let Some(r) = rec {
+                assert_eq!(r.plugin_id, "org.sp16.fx.cloud");
+                assert_eq!(r.opaque_state, vec![10, 20, 30, 40]);
+                assert!(r.missing);
+                assert!(r.auto_bypassed);
+            }
+        }
+
+        // Enabling stage_lock blocks both save_bundle and load_bundle_into with StageLockActive!
+        model.dispatch(Command::SetStageLock(true));
+        assert_eq!(
+            afs.save_bundle(&model, &bundle_path).err(),
+            Some(BundleError::StageLockActive)
+        );
+        assert_eq!(
+            AtomicFs::load_bundle_into(&mut model, &bundle_path).err(),
+            Some(BundleError::StageLockActive)
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

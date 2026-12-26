@@ -2,17 +2,24 @@ use std::f32::consts::TAU;
 use std::sync::Arc;
 
 use sp16_audio::{
-    run_dsp_neon_self_check, AudioEngine, CodecGroup, RecordingCodecBackend, RtCommand,
-    RED_09_TEARDOWN_ORDER, TRIPLE_SSI_OPEN_ORDER,
+    build_test_clap_elf, run_dsp_neon_self_check, validate_armhf_clap_elf, AudioEngine,
+    ClapPreflightError, CodecGroup, Prophet6Arbiter, Prophet6Owner, RecordingCodecBackend,
+    RtCommand, EF_ARM_ABI_FLOAT_HARD, EF_ARM_ABI_FLOAT_SOFT, EF_ARM_EABI_VER5, ELF_CLASS_32,
+    EM_ARM, ET_DYN, PIN133_LOCKED_ZERO, PROPHET6_MAX_ACTIVE, RED_09_TEARDOWN_ORDER,
+    TRIPLE_SSI_OPEN_ORDER,
 };
 use sp16_core::{
-    crc16_x25 as core_crc16_x25, modifier, unswab32_rx, validate_gesture_rules,
-    validate_no_home_timers, BudgetPool, ControlId, Dac7811Code, Dsx1128Debouncer, FocusContext,
-    GestureTrigger, InputRouter, LampFrame, MemoryBudget, PadMode, PanelRxError, PanelRxFrame,
-    PanelTxFrame, PowerKeyDebouncer, PowerKeyEvent, RackId, RackLayer, RawTouchSample, RtFocusWord,
-    ScreenId, SurfaceAction, TouchCalError, TouchCalibration, TouchEvent, TrackId, GESTURE_RULES,
-    MIB, MIN_CAL_DET, PANEL_CRC_LEN, PANEL_FRAME_LEN, PANEL_RX_HEADER, SPI_LED_RGB_MAX,
-    TX_HARD_MUTE_FRAME, TX_HARD_MUTE_FRAME_SWAB32,
+    crc16_x25 as core_crc16_x25, encode_beat_packet, encode_keepalive_packet, encode_status_packet,
+    modifier, parse_packet, unswab32_rx, validate_gesture_rules, validate_no_home_timers,
+    BudgetPool, ControlId, Dac7811Code, Dsx1128Debouncer, FocusContext, GestureTrigger,
+    InputRouter, LampFrame, MemoryBudget, MidiMessage, PadMode, PanelRxError, PanelRxFrame,
+    PanelTxFrame, PowerKeyDebouncer, PowerKeyEvent, ProDjLinkPacket, RackId, RackLayer,
+    RawMidiParser, RawTouchSample, RtFocusWord, ScreenId, StaleMidiFilter, SurfaceAction,
+    SyncGuard, SyncGuardError, TouchCalError, TouchCalibration, TouchEvent, TrackId, GESTURE_RULES,
+    MIB, MIDI_STALE_DROP_US, MIN_CAL_DET, PANEL_CRC_LEN, PANEL_FRAME_LEN, PANEL_RX_HEADER,
+    PRO_DJ_LINK_BEAT_LEN, PRO_DJ_LINK_BEAT_PORT, PRO_DJ_LINK_KEEPALIVE_LEN,
+    PRO_DJ_LINK_KEEPALIVE_PORT, PRO_DJ_LINK_NEUTRAL_PITCH, PRO_DJ_LINK_STATUS_MIN_LEN,
+    PRO_DJ_LINK_STATUS_PORT, SPI_LED_RGB_MAX, TX_HARD_MUTE_FRAME, TX_HARD_MUTE_FRAME_SWAB32,
 };
 use sp16_hal_sys::{
     ad7147_decode_pos, ad7147_encode_read, ad7147_encode_write, ad7147_is_forbidden_ioctl,
@@ -516,6 +523,175 @@ fn verify_input_router() -> Result<(), &'static str> {
         return Err("InputRouter failed to reject multi-modifier chord (INV-V3-03)");
     }
 
+    if router.resolve(
+        ControlId::SelectorPush,
+        GestureTrigger::Tap,
+        modifier::SHIFT,
+        mode,
+    ) != Some(SurfaceAction::OPEN_CONTEXT_SHEET)
+        || router.resolve(
+            ControlId::BackBtn,
+            GestureTrigger::Tap,
+            modifier::SHIFT,
+            mode,
+        ) != Some(SurfaceAction::GLOBAL_UNDO)
+        || router.resolve(
+            ControlId::TransportStop,
+            GestureTrigger::Tap,
+            modifier::SHIFT,
+            mode,
+        ) != Some(SurfaceAction::GLOBAL_PANIC)
+    {
+        return Err("InputRouter M2 SHIFT+SelectorPush/BACK/STOP bindings mismatch");
+    }
+
+    verify_m2_prodjlink_and_rawmidi()?;
+
+    Ok(())
+}
+
+fn verify_m2_prodjlink_and_rawmidi() -> Result<(), &'static str> {
+    // 1. Pro DJ Link KeepAlive / Beat / Status wire round-trip + SyncGuard STAGE_LOCK (`TM-V3-12`).
+    let mut ka_buf = [0u8; PRO_DJ_LINK_BEAT_LEN];
+    let ip = [169, 254, 16, 16];
+    if encode_keepalive_packet(&mut ka_buf, 2, ip, b"TORAIZ SP-16") != Ok(PRO_DJ_LINK_KEEPALIVE_LEN)
+    {
+        return Err("ProDjLink KeepAlive packet encoding failed");
+    }
+    let Ok(ka_pkt) = parse_packet(
+        PRO_DJ_LINK_KEEPALIVE_PORT,
+        &ka_buf[..PRO_DJ_LINK_KEEPALIVE_LEN],
+    ) else {
+        return Err("ProDjLink KeepAlive packet parsing failed");
+    };
+    if !matches!(
+        ka_pkt,
+        ProDjLinkPacket::KeepAlive {
+            device_num: 2,
+            ip_v4,
+            ..
+        } if ip_v4 == ip
+    ) {
+        return Err("ProDjLink KeepAlive round-trip mismatch");
+    }
+
+    let mut beat_buf = [0u8; PRO_DJ_LINK_BEAT_LEN];
+    if encode_beat_packet(&mut beat_buf, 1, b"CDJ-3000", 12_800, 1, 468) != Ok(PRO_DJ_LINK_BEAT_LEN)
+    {
+        return Err("ProDjLink Beat packet encoding failed");
+    }
+    let Ok(beat_pkt) = parse_packet(PRO_DJ_LINK_BEAT_PORT, &beat_buf) else {
+        return Err("ProDjLink Beat packet parsing failed");
+    };
+    if !matches!(
+        beat_pkt,
+        ProDjLinkPacket::Beat {
+            device_num: 1,
+            bpm_x100: 12_800,
+            beat_in_bar: 1,
+            ..
+        }
+    ) {
+        return Err("ProDjLink Beat round-trip mismatch");
+    }
+
+    let mut status_buf = [0u8; PRO_DJ_LINK_STATUS_MIN_LEN];
+    if encode_status_packet(
+        &mut status_buf,
+        1,
+        b"CDJ-3000",
+        true,
+        true,
+        12_800,
+        PRO_DJ_LINK_NEUTRAL_PITCH,
+    ) != Ok(PRO_DJ_LINK_STATUS_MIN_LEN)
+    {
+        return Err("ProDjLink Status packet encoding failed");
+    }
+    let Ok(status_pkt) = parse_packet(PRO_DJ_LINK_STATUS_PORT, &status_buf) else {
+        return Err("ProDjLink Status packet parsing failed");
+    };
+
+    let mut guard = SyncGuard::new(12_000);
+    if !guard.is_stage_locked() || !guard.is_sync_guard_enabled() {
+        return Err("SyncGuard did not default to STAGE_LOCK + SYNC_GUARD enabled");
+    }
+    // Under STAGE_LOCK: passive KeepAlive succeeds; Beat/Status tempo/transport hijacks are blocked.
+    if guard.evaluate_packet(&ka_pkt, 1_000) != Ok(None)
+        || guard.evaluate_packet(&beat_pkt, 2_000) != Err(SyncGuardError::StageLocked)
+        || guard.evaluate_packet(&status_pkt, 3_000) != Err(SyncGuardError::StageLocked)
+        || guard.allow_transport_change() != Err(SyncGuardError::StageLocked)
+        || guard.current_bpm_x100() != 12_000
+    {
+        return Err("ProDjLink SyncGuard STAGE_LOCK failed to block external tempo/transport");
+    }
+    // Unlock STAGE_LOCK: bounded delta (+8 BPM) succeeds; >15 BPM spike & out-of-range fail.
+    guard.set_stage_lock(false);
+    if guard.evaluate_packet(&beat_pkt, 10_000) != Ok(Some(12_800))
+        || guard.current_bpm_x100() != 12_800
+        || !matches!(
+            guard.evaluate_bpm(15_500),
+            Err(SyncGuardError::BpmJumpRejected { .. })
+        )
+        || !matches!(
+            guard.evaluate_bpm(1_000),
+            Err(SyncGuardError::BpmOutOfRange { .. })
+        )
+    {
+        return Err("ProDjLink SyncGuard BPM delta/range enforcement mismatch");
+    }
+
+    // 2. RawMidiParser (running status + interleaved realtime + SysEx) + 50 ms StaleMidiFilter.
+    let mut parser = RawMidiParser::new();
+    let stream: [u8; 10] = [0x92, 60, 110, 0xF8, 64, 96, 0xF0, 0x7E, 0x7F, 0xF7];
+    let mut decoded = [None; 3];
+    let mut count = 0usize;
+    for byte in stream {
+        if let Some(msg) = parser.feed(byte) {
+            if count >= decoded.len() {
+                return Err("RawMidiParser emitted unexpected extra message");
+            }
+            decoded[count] = Some(msg);
+            count += 1;
+        }
+    }
+    if count != 3
+        || decoded[0]
+            != Some(MidiMessage::NoteOn {
+                ch: 2,
+                note: 60,
+                vel: 110,
+            })
+        || decoded[1] != Some(MidiMessage::Clock)
+        || decoded[2]
+            != Some(MidiMessage::NoteOn {
+                ch: 2,
+                note: 64,
+                vel: 96,
+            })
+        || parser.in_sysex()
+    {
+        return Err("RawMidiParser running-status / realtime / SysEx decode mismatch");
+    }
+
+    let mut stale_filter = StaleMidiFilter::new();
+    if stale_filter.max_age_us() != MIDI_STALE_DROP_US || MIDI_STALE_DROP_US != 50_000 {
+        return Err("StaleMidiFilter max_age_us != 50 ms");
+    }
+    let note_msg = MidiMessage::NoteOn {
+        ch: 0,
+        note: 60,
+        vel: 100,
+    };
+    if stale_filter.filter(note_msg, 100_000, 110_000) != Some(note_msg)
+        || stale_filter.filter(note_msg, 100_000, 150_000) != Some(note_msg)
+        || stale_filter.filter(note_msg, 100_000, 150_001).is_some()
+        || stale_filter.dropped_count() != 1
+        || stale_filter.filter(MidiMessage::Clock, 100_000, 200_000) != Some(MidiMessage::Clock)
+    {
+        return Err("StaleMidiFilter 50 ms stale-drop / realtime passthrough invariant failed");
+    }
+
     Ok(())
 }
 
@@ -741,6 +917,149 @@ fn verify_dsp_neon_and_audio_engine_m1() -> Result<(), &'static str> {
         return Err("AudioEngine M1 64-frame RT block amplitude out of expected (0.05, 1.0] range");
     }
 
+    verify_m2_clap_elf_preflight()?;
+    verify_m2_prophet6_arbiter()?;
+
+    Ok(())
+}
+
+fn verify_m2_clap_elf_preflight() -> Result<(), &'static str> {
+    // 1. Accept valid synthetic ELF32 armhf hard-float ET_DYN exporting `clap_entry`.
+    let valid_elf = build_test_clap_elf(
+        ELF_CLASS_32,
+        ET_DYN,
+        EM_ARM,
+        EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_HARD,
+        &["clap_entry"],
+    );
+    let Ok(info) = validate_armhf_clap_elf(&valid_elf) else {
+        return Err("validate_armhf_clap_elf rejected valid synthetic armhf CLAP ELF");
+    };
+    if info.e_type != ET_DYN
+        || info.e_machine != EM_ARM
+        || !info.has_hard_float_abi
+        || !info.has_clap_entry
+    {
+        return Err("validate_armhf_clap_elf extracted invalid metadata for valid armhf ELF");
+    }
+
+    // 2. Reject non-armhf ELFs (x86_64, x86_32, soft-float ARM, missing clap_entry, malloc hijack).
+    let x64_elf = build_test_clap_elf(2, ET_DYN, 62, 0, &["clap_entry"]);
+    if validate_armhf_clap_elf(&x64_elf) != Err(ClapPreflightError::UnsupportedClass(2)) {
+        return Err("validate_armhf_clap_elf failed to reject ELFCLASS64 x86_64 binary");
+    }
+
+    let x86_32_elf = build_test_clap_elf(
+        ELF_CLASS_32,
+        ET_DYN,
+        3,
+        EF_ARM_ABI_FLOAT_HARD,
+        &["clap_entry"],
+    );
+    if validate_armhf_clap_elf(&x86_32_elf) != Err(ClapPreflightError::UnsupportedMachine(3)) {
+        return Err("validate_armhf_clap_elf failed to reject EM_386 binary");
+    }
+
+    let softfp_elf = build_test_clap_elf(
+        ELF_CLASS_32,
+        ET_DYN,
+        EM_ARM,
+        EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_SOFT,
+        &["clap_entry"],
+    );
+    if !matches!(
+        validate_armhf_clap_elf(&softfp_elf),
+        Err(ClapPreflightError::MissingHardFloatAbi(_))
+    ) {
+        return Err("validate_armhf_clap_elf failed to reject soft-float ARM EABI5 binary");
+    }
+
+    let missing_entry = build_test_clap_elf(
+        ELF_CLASS_32,
+        ET_DYN,
+        EM_ARM,
+        EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_HARD,
+        &["other_symbol"],
+    );
+    if validate_armhf_clap_elf(&missing_entry) != Err(ClapPreflightError::MissingClapEntry) {
+        return Err("validate_armhf_clap_elf failed to reject ELF missing clap_entry");
+    }
+
+    let hijack = build_test_clap_elf(
+        ELF_CLASS_32,
+        ET_DYN,
+        EM_ARM,
+        EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_HARD,
+        &["clap_entry", "malloc"],
+    );
+    if validate_armhf_clap_elf(&hijack) != Err(ClapPreflightError::ForbiddenExportSymbol) {
+        return Err("validate_armhf_clap_elf failed to reject forbidden malloc export");
+    }
+
+    Ok(())
+}
+
+fn verify_m2_prophet6_arbiter() -> Result<(), &'static str> {
+    if !PIN133_LOCKED_ZERO || PROPHET6_MAX_ACTIVE != 1 {
+        return Err("Prophet-6 compile-time ERR-11 / maxActive invariant violated");
+    }
+
+    let mut arbiter = Prophet6Arbiter::new();
+    if !arbiter.pin133_locked_zero()
+        || arbiter.active_count() != 0
+        || arbiter.lag_samples() != 36
+        || arbiter.handoff_length_samples() != 256
+    {
+        return Err("Prophet6Arbiter initial ERR-11 / lag / handoff invariant mismatch");
+    }
+
+    arbiter.claim(Prophet6Owner::Master);
+    if arbiter.owner() != Prophet6Owner::Master
+        || arbiter.active_count() != 1
+        || !arbiter.pin133_locked_zero()
+        || !arbiter.is_handoff_active()
+        || arbiter.handoff_remaining_samples() != 256
+    {
+        return Err("Prophet6Arbiter Master claim invariant mismatch");
+    }
+
+    let target = Prophet6Owner::Track(RackId::from_const(0), TrackId::from_const(0));
+    arbiter.claim(target);
+    if arbiter.owner() != target
+        || arbiter.previous_owner() != Prophet6Owner::Master
+        || arbiter.active_count() != 1
+        || !arbiter.pin133_locked_zero()
+        || arbiter.handoff_remaining_samples() != 256
+    {
+        return Err("Prophet6Arbiter exclusive handoff invariant mismatch");
+    }
+
+    // Strictly signed ping calibration (`RED-01`: 36-sample lag, 180-deg inverted polarity, no abs()).
+    let mut ping_send = [0.0f32; 128];
+    let mut ping_ret_inv = [0.0f32; 128];
+    let mut ping_ret_pos = [0.0f32; 128];
+    for (i, sample) in ping_send.iter_mut().enumerate().take(32) {
+        *sample = (TAU * 4.0 * (i as f32) / 32.0).sin();
+    }
+    for i in 0..32 {
+        ping_ret_inv[i + 36] = -0.95 * ping_send[i];
+        ping_ret_pos[i + 36] = 0.95 * ping_send[i];
+    }
+
+    let rep_inv = arbiter.apply_ping_calibration(&ping_send, &ping_ret_inv, 64);
+    if rep_inv.measured_lag_samples != 36
+        || rep_inv.signed_correlation >= -0.95
+        || !rep_inv.inverted_return_valid
+        || arbiter.last_ping() != Some(rep_inv)
+    {
+        return Err("Prophet6Arbiter 36-sample signed ping calibration failed");
+    }
+
+    let rep_pos = Prophet6Arbiter::calibrate_signed_ping(&ping_send, &ping_ret_pos, 64);
+    if rep_pos.inverted_return_valid {
+        return Err("Prophet6Arbiter signed ping accepted non-inverted positive return");
+    }
+
     Ok(())
 }
 
@@ -766,8 +1085,13 @@ mod tests {
 
     #[test]
     fn self_check_verifies_612_backlight_rt_sleep_codec_group_and_audio_engine_m1() {
+        assert_eq!(SELF_CHECK_COUNT, 12);
         assert_eq!(verify_zero_flash_and_backlight_guards(), Ok(()));
         assert_eq!(verify_red09_boot_contract_and_crash_guard(), Ok(()));
+        assert_eq!(verify_input_router(), Ok(()));
+        assert_eq!(verify_m2_prodjlink_and_rawmidi(), Ok(()));
+        assert_eq!(verify_m2_clap_elf_preflight(), Ok(()));
+        assert_eq!(verify_m2_prophet6_arbiter(), Ok(()));
         assert_eq!(verify_dsp_neon_and_audio_engine_m1(), Ok(()));
         assert_eq!(run_self_check(), Ok(()));
     }

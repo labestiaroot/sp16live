@@ -1,0 +1,1280 @@
+//! CLAP Plugin Host Sandbox, Zero-`unsafe` ELF32 `armhf` Preflight Parser,
+//! `ManuallyDrop` Quarantine Ledger, and RT-Hardened `ClapSlotRuntime` (`WF-13`, `TM-V3-07..10`).
+//!
+//! Safety invariants enforced:
+//! 1. **Pure-Rust Zero-`unsafe` ELF32 `armhf` Preflight** ([`validate_armhf_clap_elf`]):
+//!    validates `\x7FELF`, `EI_CLASS == 1` (ELF32), `EI_DATA == 1` (LE), `e_type == 3` (`ET_DYN`),
+//!    `e_machine == 40` (`EM_ARM`), `e_flags & 0x0000_0400 != 0` (`EF_ARM_ABI_FLOAT_HARD`),
+//!    size `<= 32 MiB`, exported defined `clap_entry` symbol, and rejects forbidden host
+//!    allocator interposition exports (`malloc`, `free`, `calloc`, `realloc`, `dlopen`, `main`).
+//! 2. **Immortal `ManuallyDrop` Quarantine** ([`ClapQuarantineLedger`]):
+//!    faulted plugin handles are NEVER unloaded (`ManuallyDrop`) and their footprint is
+//!    permanently charged against `sp16_core::MemoryBudget` (`BudgetPool::Clap <= 128 MiB`).
+//! 3. **`KeepDenormalMode` + Output Scrub + Auto-Bypass** ([`ClapSlotRuntime`]):
+//!    calls `sp16_dsp::set_fpscr_fz_dn()` immediately after EVERY plugin block and scrubs
+//!    outputs via `sp16_dsp::scrub_stereo_block`; triggers auto-bypass + quarantine on
+//!    `3` consecutive overruns, OR `>= 10_000 us` (`10 ms`) single block call, OR `5` NaN/Inf
+//!    events — emitting clean dry signal with zero RT heap allocations.
+
+use core::f32::consts::TAU;
+use core::mem::ManuallyDrop;
+use std::time::Instant;
+
+use sp16_core::{BudgetError, BudgetPool, MemoryBudget};
+use sp16_dsp::{
+    equal_power_gains, scrub_f32, scrub_stereo_block, set_fpscr_fz_dn, BLOCK_FRAMES,
+    SAMPLE_RATE_F32,
+};
+
+/// Maximum permitted `.clap` binary size (`32 MiB`, `TM-V3-09`).
+pub const CLAP_MAX_BINARY_BYTES: usize = 32 * 1024 * 1024;
+
+/// ELF32 header size in bytes.
+pub const ELF32_HEADER_SIZE: usize = 52;
+/// ELF32 section header size in bytes.
+pub const ELF32_SHDR_SIZE: usize = 40;
+/// ELF32 symbol entry size in bytes.
+pub const ELF32_SYM_SIZE: usize = 16;
+
+/// ELF constants for Linux `armhf` shared objects (`ET_DYN` + `EM_ARM` + hard-float).
+pub const ELF_CLASS_32: u8 = 1;
+pub const ELF_DATA_LSB: u8 = 1;
+pub const ELF_VERSION_CURRENT: u8 = 1;
+pub const ET_DYN: u16 = 3;
+pub const EM_ARM: u16 = 40;
+pub const EF_ARM_ABI_FLOAT_HARD: u32 = 0x0000_0400;
+pub const EF_ARM_ABI_FLOAT_SOFT: u32 = 0x0000_0200;
+pub const EF_ARM_EABI_VER5: u32 = 0x0500_0000;
+
+const SHT_SYMTAB: u32 = 2;
+const SHT_STRTAB: u32 = 3;
+const SHT_DYNSYM: u32 = 11;
+
+const STB_GLOBAL: u8 = 1;
+const STB_WEAK: u8 = 2;
+const SHN_UNDEF: u16 = 0;
+
+/// Consecutive block overruns triggering automatic CLAP bypass + quarantine (`TM-V3-10`).
+pub const CLAP_CONSECUTIVE_OVERRUN_LIMIT: u32 = 3;
+
+/// Single block call duration (`10 ms` = `10_000 us`) triggering immediate auto-bypass + quarantine.
+pub const CLAP_SINGLE_BLOCK_TIMEOUT_US: u64 = 10_000;
+
+/// Non-finite (`NaN`/`Inf`) block events triggering automatic CLAP bypass + quarantine (`TM-V3-10`).
+pub const CLAP_NAN_INF_EVENT_LIMIT: u32 = 5;
+
+/// Default single-block RT overrun budget (`1,451 us` for 64 frames @ `44.1 kHz`).
+pub const CLAP_BLOCK_OVERRUN_US: u64 = 1_451;
+
+const FORBIDDEN_EXPORTS: [&[u8]; 6] = [
+    b"malloc", b"free", b"calloc", b"realloc", b"dlopen", b"main",
+];
+
+/// Verified metadata extracted by [`validate_armhf_clap_elf`].
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct ElfPreflightInfo {
+    pub file_size: usize,
+    pub e_type: u16,
+    pub e_machine: u16,
+    pub e_flags: u32,
+    pub has_hard_float_abi: bool,
+    pub has_clap_entry: bool,
+    pub clap_entry_value: u32,
+    pub section_count: u16,
+    pub dynsym_count: u32,
+}
+
+/// Deterministic failure reasons returned by [`validate_armhf_clap_elf`].
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum ClapPreflightError {
+    FileTooLarge { size: usize, max: usize },
+    TruncatedHeader,
+    InvalidMagic,
+    UnsupportedClass(u8),
+    UnsupportedEndianness(u8),
+    InvalidVersion(u8),
+    UnsupportedType(u16),
+    UnsupportedMachine(u16),
+    MissingHardFloatAbi(u32),
+    MalformedSectionTable,
+    MalformedSymbolTable,
+    MissingClapEntry,
+    ForbiddenExportSymbol,
+}
+
+#[inline]
+fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
+    let end = off.checked_add(2)?;
+    let slice = bytes.get(off..end)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+#[inline]
+fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+    let end = off.checked_add(4)?;
+    let slice = bytes.get(off..end)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_cstr(table: &[u8], offset: usize) -> Option<&[u8]> {
+    if offset >= table.len() {
+        return None;
+    }
+    let tail = &table[offset..];
+    let nul_pos = tail.iter().position(|&b| b == 0)?;
+    Some(&tail[..nul_pos])
+}
+
+/// Pure-Rust zero-`unsafe` **ELF32 `armhf` CLAP Preflight Parser** (`TM-V3-09`).
+///
+/// Validates header geometry, `ELFCLASS32`, `ELFDATA2LSB`, `ET_DYN`, `EM_ARM`,
+/// hard-float ABI flag (`EF_ARM_ABI_FLOAT_HARD = 0x0000_0400`), `<= 32 MiB` ceiling,
+/// defined global/weak `clap_entry` export in `.dynsym`/`.dynstr` (with `.symtab` fallback
+/// if present), and rejects forbidden allocator/loader interposition exports.
+pub fn validate_armhf_clap_elf(bytes: &[u8]) -> Result<ElfPreflightInfo, ClapPreflightError> {
+    if bytes.len() > CLAP_MAX_BINARY_BYTES {
+        return Err(ClapPreflightError::FileTooLarge {
+            size: bytes.len(),
+            max: CLAP_MAX_BINARY_BYTES,
+        });
+    }
+    if bytes.len() < ELF32_HEADER_SIZE {
+        return Err(ClapPreflightError::TruncatedHeader);
+    }
+
+    if bytes[0..4] != [0x7F, b'E', b'L', b'F'] {
+        return Err(ClapPreflightError::InvalidMagic);
+    }
+    let ei_class = bytes[4];
+    if ei_class != ELF_CLASS_32 {
+        return Err(ClapPreflightError::UnsupportedClass(ei_class));
+    }
+    let ei_data = bytes[5];
+    if ei_data != ELF_DATA_LSB {
+        return Err(ClapPreflightError::UnsupportedEndianness(ei_data));
+    }
+    let ei_version = bytes[6];
+    if ei_version != ELF_VERSION_CURRENT {
+        return Err(ClapPreflightError::InvalidVersion(ei_version));
+    }
+
+    let e_type = read_u16_le(bytes, 16).ok_or(ClapPreflightError::TruncatedHeader)?;
+    if e_type != ET_DYN {
+        return Err(ClapPreflightError::UnsupportedType(e_type));
+    }
+
+    let e_machine = read_u16_le(bytes, 18).ok_or(ClapPreflightError::TruncatedHeader)?;
+    if e_machine != EM_ARM {
+        return Err(ClapPreflightError::UnsupportedMachine(e_machine));
+    }
+
+    let e_version = read_u32_le(bytes, 20).ok_or(ClapPreflightError::TruncatedHeader)?;
+    if e_version != u32::from(ELF_VERSION_CURRENT) {
+        return Err(ClapPreflightError::InvalidVersion((e_version & 0xFF) as u8));
+    }
+
+    let e_shoff = read_u32_le(bytes, 32).ok_or(ClapPreflightError::TruncatedHeader)? as usize;
+    let e_flags = read_u32_le(bytes, 36).ok_or(ClapPreflightError::TruncatedHeader)?;
+    let e_ehsize = read_u16_le(bytes, 40).ok_or(ClapPreflightError::TruncatedHeader)? as usize;
+    let e_shentsize = read_u16_le(bytes, 46).ok_or(ClapPreflightError::TruncatedHeader)? as usize;
+    let e_shnum = read_u16_le(bytes, 48).ok_or(ClapPreflightError::TruncatedHeader)?;
+
+    if e_ehsize < ELF32_HEADER_SIZE {
+        return Err(ClapPreflightError::TruncatedHeader);
+    }
+
+    if (e_flags & EF_ARM_ABI_FLOAT_HARD) == 0 {
+        return Err(ClapPreflightError::MissingHardFloatAbi(e_flags));
+    }
+
+    if e_shoff == 0 || e_shnum == 0 || e_shentsize < ELF32_SHDR_SIZE {
+        return Err(ClapPreflightError::MalformedSectionTable);
+    }
+
+    let sh_table_bytes = usize::from(e_shnum)
+        .checked_mul(e_shentsize)
+        .ok_or(ClapPreflightError::MalformedSectionTable)?;
+    let sh_table_end = e_shoff
+        .checked_add(sh_table_bytes)
+        .ok_or(ClapPreflightError::MalformedSectionTable)?;
+    if sh_table_end > bytes.len() {
+        return Err(ClapPreflightError::MalformedSectionTable);
+    }
+
+    let read_shdr = |idx: usize| -> Result<(u32, usize, usize, usize, usize), ClapPreflightError> {
+        let base = idx
+            .checked_mul(e_shentsize)
+            .and_then(|o| e_shoff.checked_add(o))
+            .ok_or(ClapPreflightError::MalformedSectionTable)?;
+        let sh_type =
+            read_u32_le(bytes, base + 4).ok_or(ClapPreflightError::MalformedSectionTable)?;
+        let sh_offset = read_u32_le(bytes, base + 16)
+            .ok_or(ClapPreflightError::MalformedSectionTable)? as usize;
+        let sh_size = read_u32_le(bytes, base + 20)
+            .ok_or(ClapPreflightError::MalformedSectionTable)? as usize;
+        let sh_link = read_u32_le(bytes, base + 24)
+            .ok_or(ClapPreflightError::MalformedSectionTable)? as usize;
+        let sh_entsize = read_u32_le(bytes, base + 36)
+            .ok_or(ClapPreflightError::MalformedSectionTable)? as usize;
+        Ok((sh_type, sh_offset, sh_size, sh_link, sh_entsize))
+    };
+
+    let mut has_clap_entry = false;
+    let mut clap_entry_value = 0u32;
+    let mut dynsym_count = 0u32;
+    let mut found_symbol_table = false;
+
+    for idx in 0..usize::from(e_shnum) {
+        let (sh_type, sh_offset, sh_size, sh_link, sh_entsize) = read_shdr(idx)?;
+        if sh_type != SHT_DYNSYM && sh_type != SHT_SYMTAB {
+            continue;
+        }
+        found_symbol_table = true;
+
+        let entsize = if sh_entsize == 0 {
+            ELF32_SYM_SIZE
+        } else {
+            sh_entsize
+        };
+        if entsize < ELF32_SYM_SIZE || sh_size % entsize != 0 {
+            return Err(ClapPreflightError::MalformedSymbolTable);
+        }
+        let sym_end = sh_offset
+            .checked_add(sh_size)
+            .ok_or(ClapPreflightError::MalformedSymbolTable)?;
+        if sym_end > bytes.len() {
+            return Err(ClapPreflightError::MalformedSymbolTable);
+        }
+
+        if sh_link >= usize::from(e_shnum) {
+            return Err(ClapPreflightError::MalformedSymbolTable);
+        }
+        let (str_type, str_off, str_size, _, _) = read_shdr(sh_link)?;
+        if str_type != SHT_STRTAB {
+            return Err(ClapPreflightError::MalformedSymbolTable);
+        }
+        let str_end = str_off
+            .checked_add(str_size)
+            .ok_or(ClapPreflightError::MalformedSymbolTable)?;
+        let strtab = bytes
+            .get(str_off..str_end)
+            .ok_or(ClapPreflightError::MalformedSymbolTable)?;
+
+        let count = sh_size / entsize;
+        if sh_type == SHT_DYNSYM {
+            dynsym_count = count.min(u32::MAX as usize) as u32;
+        }
+
+        for s_idx in 0..count {
+            let sym_off = sh_offset
+                .checked_add(s_idx * entsize)
+                .ok_or(ClapPreflightError::MalformedSymbolTable)?;
+            let st_name = read_u32_le(bytes, sym_off)
+                .ok_or(ClapPreflightError::MalformedSymbolTable)?
+                as usize;
+            let st_value =
+                read_u32_le(bytes, sym_off + 4).ok_or(ClapPreflightError::MalformedSymbolTable)?;
+            let st_info = *bytes
+                .get(sym_off + 12)
+                .ok_or(ClapPreflightError::MalformedSymbolTable)?;
+            let st_shndx =
+                read_u16_le(bytes, sym_off + 14).ok_or(ClapPreflightError::MalformedSymbolTable)?;
+
+            let bind = st_info >> 4;
+            let is_exported = (bind == STB_GLOBAL || bind == STB_WEAK) && st_shndx != SHN_UNDEF;
+            if !is_exported {
+                continue;
+            }
+
+            let name =
+                read_cstr(strtab, st_name).ok_or(ClapPreflightError::MalformedSymbolTable)?;
+
+            if FORBIDDEN_EXPORTS.contains(&name) {
+                return Err(ClapPreflightError::ForbiddenExportSymbol);
+            }
+            if name == b"clap_entry" {
+                has_clap_entry = true;
+                clap_entry_value = st_value;
+            }
+        }
+    }
+
+    if !found_symbol_table || !has_clap_entry {
+        return Err(ClapPreflightError::MissingClapEntry);
+    }
+
+    Ok(ElfPreflightInfo {
+        file_size: bytes.len(),
+        e_type,
+        e_machine,
+        e_flags,
+        has_hard_float_abi: true,
+        has_clap_entry: true,
+        clap_entry_value,
+        section_count: e_shnum,
+        dynsym_count,
+    })
+}
+
+/// Deterministic helper constructing a valid minimal ELF32 binary with `.dynsym` and `.dynstr`
+/// for real parser & negative-path verification (zero hardcoded brittle blobs).
+pub fn build_test_clap_elf(
+    ei_class: u8,
+    e_type: u16,
+    e_machine: u16,
+    e_flags: u32,
+    exported_symbols: &[&str],
+) -> Vec<u8> {
+    // Layout:
+    // [0..52]       ELF32 Header
+    // [52..dynstr]  .dynstr (leading NUL + NUL-terminated symbol names)
+    // [dynsym..]    .dynsym (index 0 = STN_UNDEF + 1 entry per exported symbol)
+    // [shoff..]     3 section headers: [0] SHT_NULL, [1] SHT_STRTAB (.dynstr), [2] SHT_DYNSYM (.dynsym)
+    let mut dynstr = Vec::new();
+    dynstr.push(0u8);
+    let mut name_offsets = Vec::with_capacity(exported_symbols.len());
+    for sym in exported_symbols {
+        name_offsets.push(dynstr.len() as u32);
+        dynstr.extend_from_slice(sym.as_bytes());
+        dynstr.push(0u8);
+    }
+    while dynstr.len() % 4 != 0 {
+        dynstr.push(0u8);
+    }
+
+    let dynstr_off = ELF32_HEADER_SIZE;
+    let dynstr_size = dynstr.len();
+
+    let mut dynsym = Vec::with_capacity((exported_symbols.len() + 1) * ELF32_SYM_SIZE);
+    // Entry 0: STN_UNDEF
+    dynsym.extend_from_slice(&[0u8; ELF32_SYM_SIZE]);
+    for (idx, &name_off) in name_offsets.iter().enumerate() {
+        let mut entry = [0u8; ELF32_SYM_SIZE];
+        entry[0..4].copy_from_slice(&name_off.to_le_bytes());
+        let st_value = 0x1000u32.wrapping_add((idx as u32) * 16);
+        entry[4..8].copy_from_slice(&st_value.to_le_bytes());
+        entry[8..12].copy_from_slice(&64u32.to_le_bytes()); // st_size
+        entry[12] = (STB_GLOBAL << 4) | 1; // STB_GLOBAL | STT_OBJECT
+        entry[13] = 0; // STV_DEFAULT
+        entry[14..16].copy_from_slice(&1u16.to_le_bytes()); // defined section index != SHN_UNDEF
+        dynsym.extend_from_slice(&entry);
+    }
+
+    let dynsym_off = dynstr_off + dynstr_size;
+    let dynsym_size = dynsym.len();
+    let shoff = dynsym_off + dynsym_size;
+
+    let mut out = Vec::with_capacity(shoff + 3 * ELF32_SHDR_SIZE);
+    let mut ehdr = [0u8; ELF32_HEADER_SIZE];
+    ehdr[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+    ehdr[4] = ei_class;
+    ehdr[5] = ELF_DATA_LSB;
+    ehdr[6] = ELF_VERSION_CURRENT;
+    ehdr[16..18].copy_from_slice(&e_type.to_le_bytes());
+    ehdr[18..20].copy_from_slice(&e_machine.to_le_bytes());
+    ehdr[20..24].copy_from_slice(&1u32.to_le_bytes());
+    ehdr[32..36].copy_from_slice(&(shoff as u32).to_le_bytes());
+    ehdr[36..40].copy_from_slice(&e_flags.to_le_bytes());
+    ehdr[40..42].copy_from_slice(&(ELF32_HEADER_SIZE as u16).to_le_bytes());
+    ehdr[46..48].copy_from_slice(&(ELF32_SHDR_SIZE as u16).to_le_bytes());
+    ehdr[48..50].copy_from_slice(&3u16.to_le_bytes());
+    ehdr[50..52].copy_from_slice(&1u16.to_le_bytes());
+
+    out.extend_from_slice(&ehdr);
+    out.extend_from_slice(&dynstr);
+    out.extend_from_slice(&dynsym);
+
+    // Section 0: SHT_NULL
+    out.extend_from_slice(&[0u8; ELF32_SHDR_SIZE]);
+
+    // Section 1: SHT_STRTAB (.dynstr)
+    let mut sh_str = [0u8; ELF32_SHDR_SIZE];
+    sh_str[4..8].copy_from_slice(&SHT_STRTAB.to_le_bytes());
+    sh_str[16..20].copy_from_slice(&(dynstr_off as u32).to_le_bytes());
+    sh_str[20..24].copy_from_slice(&(dynstr_size as u32).to_le_bytes());
+    sh_str[32..36].copy_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&sh_str);
+
+    // Section 2: SHT_DYNSYM (.dynsym), sh_link = 1 (.dynstr)
+    let mut sh_sym = [0u8; ELF32_SHDR_SIZE];
+    sh_sym[4..8].copy_from_slice(&SHT_DYNSYM.to_le_bytes());
+    sh_sym[16..20].copy_from_slice(&(dynsym_off as u32).to_le_bytes());
+    sh_sym[20..24].copy_from_slice(&(dynsym_size as u32).to_le_bytes());
+    sh_sym[24..28].copy_from_slice(&1u32.to_le_bytes()); // sh_link -> section 1
+    sh_sym[32..36].copy_from_slice(&4u32.to_le_bytes());
+    sh_sym[36..40].copy_from_slice(&(ELF32_SYM_SIZE as u32).to_le_bytes());
+    out.extend_from_slice(&sh_sym);
+
+    out
+}
+
+/// RAII guard enforcing ARMv7 `FPSCR.FZ | FPSCR.DN` (`0x0300_0000`) around every foreign
+/// CLAP plugin call (`TM-V3-10`).
+pub struct KeepDenormalMode {
+    _private: (),
+}
+
+impl KeepDenormalMode {
+    #[inline]
+    pub fn enter() -> Self {
+        let _ = set_fpscr_fz_dn();
+        Self { _private: () }
+    }
+}
+
+impl Drop for KeepDenormalMode {
+    #[inline]
+    fn drop(&mut self) {
+        let _ = set_fpscr_fz_dn();
+    }
+}
+
+/// Plugin role inside SP16:LIVE (`WF-13`).
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum ClapPluginKind {
+    Instrument = 0,
+    Effect = 1,
+}
+
+/// Reason a CLAP plugin entered quarantine / automatic bypass (`TM-V3-09`, `TM-V3-10`).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum ClapQuarantineReason {
+    PreflightRejected(ClapPreflightError),
+    ConsecutiveOverruns { count: u32 },
+    SingleBlockTimeout { elapsed_us: u64 },
+    NanInfLimit { events: u32 },
+    ProbeCrash,
+}
+
+/// Quarantine ledger entry recording one permanently quarantined plugin binary/instance.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct ClapQuarantineEntry {
+    pub plugin_id: String,
+    pub reason: ClapQuarantineReason,
+    pub footprint_bytes: usize,
+    pub fault_count: u32,
+}
+
+/// Immortal `ManuallyDrop` CLAP quarantine ledger charged against `MemoryBudget` (`<= 128 MiB`).
+///
+/// Faulted plugin handles are NEVER unloaded (`ManuallyDrop`) to prevent UAF on rogue plugin
+/// worker threads (`TM-V3-09`), and their memory footprint remains permanently charged against
+/// `BudgetPool::Clap`.
+pub struct ClapQuarantineLedger {
+    entries: Vec<ClapQuarantineEntry>,
+    immortal_handles: Vec<ManuallyDrop<Box<dyn ClapProcessor>>>,
+    total_charged_bytes: usize,
+}
+
+impl ClapQuarantineLedger {
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            immortal_handles: Vec::new(),
+            total_charged_bytes: 0,
+        }
+    }
+
+    /// Quarantine `plugin_id`, permanently charging `footprint_bytes` against `budget`'s
+    /// `BudgetPool::Clap` (`128 MiB` hard ceiling) using `ManuallyDrop` so the charge is
+    /// never released back to the allocator pool during the session.
+    pub fn quarantine_plugin(
+        &mut self,
+        budget: &MemoryBudget,
+        plugin_id: impl Into<String>,
+        reason: ClapQuarantineReason,
+        footprint_bytes: usize,
+    ) -> Result<(), BudgetError> {
+        let id = plugin_id.into();
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.plugin_id == id) {
+            existing.reason = reason;
+            existing.fault_count = existing.fault_count.saturating_add(1);
+            return Ok(());
+        }
+
+        let guard = budget.try_reserve(BudgetPool::Clap, footprint_bytes)?;
+        // Immortal charge: `ManuallyDrop` intentionally suppresses `BudgetGuard::drop`
+        // so quarantined DSOs stay permanently accounted inside the 128 MiB CLAP cap.
+        let _immortal_charge = ManuallyDrop::new(guard);
+
+        self.total_charged_bytes = self.total_charged_bytes.saturating_add(footprint_bytes);
+        self.entries.push(ClapQuarantineEntry {
+            plugin_id: id,
+            reason,
+            footprint_bytes,
+            fault_count: 1,
+        });
+        Ok(())
+    }
+
+    /// Quarantine a live faulted [`ClapProcessor`] handle inside `ManuallyDrop` (never dropped
+    /// or unloaded) while charging its footprint against `MemoryBudget` (`BudgetPool::Clap`).
+    pub fn quarantine_processor(
+        &mut self,
+        budget: &MemoryBudget,
+        plugin_id: impl Into<String>,
+        reason: ClapQuarantineReason,
+        footprint_bytes: usize,
+        processor: Box<dyn ClapProcessor>,
+    ) -> Result<(), BudgetError> {
+        self.quarantine_plugin(budget, plugin_id, reason, footprint_bytes)?;
+        self.immortal_handles.push(ManuallyDrop::new(processor));
+        Ok(())
+    }
+
+    #[inline]
+    pub fn is_quarantined(&self, plugin_id: &str) -> bool {
+        self.entries.iter().any(|e| e.plugin_id == plugin_id)
+    }
+
+    #[inline]
+    pub fn entry(&self, plugin_id: &str) -> Option<&ClapQuarantineEntry> {
+        self.entries.iter().find(|e| e.plugin_id == plugin_id)
+    }
+
+    #[inline]
+    pub fn entries(&self) -> &[ClapQuarantineEntry] {
+        &self.entries
+    }
+
+    #[inline]
+    pub fn quarantined_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn immortal_handle_count(&self) -> usize {
+        self.immortal_handles.len()
+    }
+
+    #[inline]
+    pub const fn total_charged_bytes(&self) -> usize {
+        self.total_charged_bytes
+    }
+}
+
+impl Default for ClapQuarantineLedger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Real-time CLAP plugin processor interface (`Instrument` & `Effect`) hosted by [`ClapSlotRuntime`].
+pub trait ClapProcessor: Send {
+    /// Plugin reverse-DNS identifier (e.g. `"org.sp16live.synth.osc"`).
+    fn plugin_id(&self) -> &str;
+
+    /// Whether this processor behaves as an `Instrument` or inline `Effect`.
+    fn kind(&self) -> ClapPluginKind;
+
+    /// Process one 64-frame stereo block in place with normalized `K1..K6` remote controls.
+    fn process(
+        &mut self,
+        left: &mut [f32; BLOCK_FRAMES],
+        right: &mut [f32; BLOCK_FRAMES],
+        remote_controls: &[f32; 6],
+    );
+
+    /// Trigger a MIDI note on (`Instrument` plugins).
+    fn note_on(&mut self, _note: u8, _velocity: f32) {}
+
+    /// Release a MIDI note (`Instrument` plugins).
+    fn note_off(&mut self, _note: u8) {}
+
+    /// Reset internal DSP state without allocating.
+    fn reset(&mut self) {}
+
+    /// Serialize opaque plugin state bytes (off-RT).
+    fn save_state(&self, _out: &mut Vec<u8>) {}
+
+    /// Restore opaque plugin state bytes (off-RT).
+    fn load_state(&mut self, _bytes: &[u8]) -> bool {
+        true
+    }
+
+    /// Optional deterministic synthetic block duration hook (microseconds) for fault/overrun tests.
+    fn simulated_block_us(&self) -> Option<u64> {
+        None
+    }
+}
+
+/// Per-block outcome returned by [`ClapSlotRuntime::process_block`].
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct ClapBlockOutcome {
+    pub processed: bool,
+    pub dry_passthrough: bool,
+    pub scrubbed_samples: usize,
+    pub elapsed_us: u64,
+    pub newly_quarantined: bool,
+}
+
+/// RT-hardened CLAP host slot supporting both Instruments & Effects, `K1..K6` remote controls,
+/// opaque state preservation, missing-plugin dry passthrough, `KeepDenormalMode`, and
+/// automatic bypass/quarantine (`3` consecutive overruns, `>= 10 ms` single call, or `5` NaN/Inf).
+pub struct ClapSlotRuntime {
+    plugin_id: String,
+    kind: ClapPluginKind,
+    processor: Option<Box<dyn ClapProcessor>>,
+    pub remote_controls: [f32; 6],
+    state_bytes: Vec<u8>,
+    bypassed: bool,
+    auto_bypassed: bool,
+    quarantined: bool,
+    quarantine_reason: Option<ClapQuarantineReason>,
+    consecutive_overruns: u32,
+    total_overruns: u32,
+    nan_inf_events: u32,
+    overrun_threshold_us: u64,
+    fpscr_restores: u64,
+}
+
+impl ClapSlotRuntime {
+    /// Construct a live hosted CLAP slot around `processor` (off-RT).
+    pub fn new(processor: Box<dyn ClapProcessor>) -> Self {
+        let plugin_id = processor.plugin_id().to_owned();
+        let kind = processor.kind();
+        Self {
+            plugin_id,
+            kind,
+            processor: Some(processor),
+            remote_controls: [0.5, 0.5, 0.5, 0.5, 0.5, 1.0],
+            state_bytes: Vec::new(),
+            bypassed: false,
+            auto_bypassed: false,
+            quarantined: false,
+            quarantine_reason: None,
+            consecutive_overruns: 0,
+            total_overruns: 0,
+            nan_inf_events: 0,
+            overrun_threshold_us: CLAP_BLOCK_OVERRUN_US,
+            fpscr_restores: 0,
+        }
+    }
+
+    /// Construct a bypassed missing-plugin placeholder that preserves `plugin_id`,
+    /// `remote_controls`, and opaque `state_bytes` (`INV-V3-17`, `WF-13`).
+    pub fn missing_placeholder(
+        plugin_id: impl Into<String>,
+        kind: ClapPluginKind,
+        remote_controls: [f32; 6],
+        state_bytes: Vec<u8>,
+    ) -> Self {
+        let mut clean = [0.0f32; 6];
+        for (i, &v) in remote_controls.iter().enumerate() {
+            clean[i] = scrub_f32(v).clamp(0.0, 1.0);
+        }
+        Self {
+            plugin_id: plugin_id.into(),
+            kind,
+            processor: None,
+            remote_controls: clean,
+            state_bytes,
+            bypassed: true,
+            auto_bypassed: false,
+            quarantined: false,
+            quarantine_reason: None,
+            consecutive_overruns: 0,
+            total_overruns: 0,
+            nan_inf_events: 0,
+            overrun_threshold_us: CLAP_BLOCK_OVERRUN_US,
+            fpscr_restores: 0,
+        }
+    }
+
+    #[inline]
+    pub fn plugin_id(&self) -> &str {
+        &self.plugin_id
+    }
+
+    #[inline]
+    pub const fn kind(&self) -> ClapPluginKind {
+        self.kind
+    }
+
+    #[inline]
+    pub fn is_missing(&self) -> bool {
+        self.processor.is_none()
+    }
+
+    #[inline]
+    pub const fn is_bypassed(&self) -> bool {
+        self.bypassed
+    }
+
+    #[inline]
+    pub const fn is_auto_bypassed(&self) -> bool {
+        self.auto_bypassed
+    }
+
+    #[inline]
+    pub const fn is_quarantined(&self) -> bool {
+        self.quarantined
+    }
+
+    #[inline]
+    pub const fn quarantine_reason(&self) -> Option<ClapQuarantineReason> {
+        self.quarantine_reason
+    }
+
+    #[inline]
+    pub const fn consecutive_overruns(&self) -> u32 {
+        self.consecutive_overruns
+    }
+
+    #[inline]
+    pub const fn total_overruns(&self) -> u32 {
+        self.total_overruns
+    }
+
+    #[inline]
+    pub const fn nan_inf_events(&self) -> u32 {
+        self.nan_inf_events
+    }
+
+    #[inline]
+    pub const fn fpscr_restores(&self) -> u64 {
+        self.fpscr_restores
+    }
+
+    #[inline]
+    pub fn set_bypass(&mut self, bypassed: bool) {
+        self.bypassed = bypassed;
+    }
+
+    #[inline]
+    pub fn set_remote_control(&mut self, knob_index: usize, value: f32) -> bool {
+        if knob_index >= 6 {
+            return false;
+        }
+        self.remote_controls[knob_index] = scrub_f32(value).clamp(0.0, 1.0);
+        true
+    }
+
+    #[inline]
+    pub fn set_remote_controls(&mut self, values: [f32; 6]) {
+        for (i, &v) in values.iter().enumerate() {
+            self.remote_controls[i] = scrub_f32(v).clamp(0.0, 1.0);
+        }
+    }
+
+    #[inline]
+    pub fn set_overrun_threshold_us(&mut self, threshold_us: u64) {
+        self.overrun_threshold_us = threshold_us.max(1);
+    }
+
+    /// Snapshot opaque `clap.state` bytes (off-RT). Returns preserved placeholder bytes if missing.
+    pub fn snapshot_state(&mut self) -> &[u8] {
+        if let Some(proc_box) = self.processor.as_ref() {
+            self.state_bytes.clear();
+            proc_box.save_state(&mut self.state_bytes);
+        }
+        &self.state_bytes
+    }
+
+    /// Inspect stored opaque `clap.state` bytes without re-serializing.
+    #[inline]
+    pub fn state_bytes(&self) -> &[u8] {
+        &self.state_bytes
+    }
+
+    /// Load opaque `clap.state` bytes into the live plugin or preserve them in the placeholder (off-RT).
+    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        self.state_bytes.clear();
+        self.state_bytes.extend_from_slice(bytes);
+        if let Some(proc_box) = self.processor.as_mut() {
+            proc_box.load_state(bytes)
+        } else {
+            true
+        }
+    }
+
+    /// Forward a note-on event to an active, non-bypassed CLAP Instrument.
+    #[inline]
+    pub fn note_on(&mut self, note: u8, velocity: f32) {
+        if self.bypassed || self.auto_bypassed || self.quarantined {
+            return;
+        }
+        if let Some(proc_box) = self.processor.as_mut() {
+            let _guard = KeepDenormalMode::enter();
+            proc_box.note_on(note, scrub_f32(velocity).clamp(0.0, 1.0));
+        }
+    }
+
+    /// Forward a note-off event to an active, non-bypassed CLAP Instrument.
+    #[inline]
+    pub fn note_off(&mut self, note: u8) {
+        if self.bypassed || self.auto_bypassed || self.quarantined {
+            return;
+        }
+        if let Some(proc_box) = self.processor.as_mut() {
+            let _guard = KeepDenormalMode::enter();
+            proc_box.note_off(note);
+        }
+    }
+
+    /// Reset internal plugin DSP state (zero heap allocations).
+    #[inline]
+    pub fn reset(&mut self) {
+        if let Some(proc_box) = self.processor.as_mut() {
+            let _guard = KeepDenormalMode::enter();
+            proc_box.reset();
+        }
+    }
+
+    /// Move a faulted processor out of this slot and into [`ClapQuarantineLedger`]'s immortal
+    /// `ManuallyDrop` store (off-RT), leaving this slot safely bypassed.
+    pub fn transfer_to_quarantine(
+        &mut self,
+        ledger: &mut ClapQuarantineLedger,
+        budget: &MemoryBudget,
+        footprint_bytes: usize,
+    ) -> Result<bool, BudgetError> {
+        let Some(reason) = self.quarantine_reason else {
+            return Ok(false);
+        };
+        if let Some(proc_box) = self.processor.take() {
+            ledger.quarantine_processor(
+                budget,
+                self.plugin_id.clone(),
+                reason,
+                footprint_bytes,
+                proc_box,
+            )?;
+            self.auto_bypassed = true;
+            self.quarantined = true;
+            Ok(true)
+        } else {
+            ledger.quarantine_plugin(budget, self.plugin_id.clone(), reason, footprint_bytes)?;
+            Ok(false)
+        }
+    }
+
+    /// Process one 64-frame stereo block with real wall-clock timing, `KeepDenormalMode`,
+    /// `scrub_stereo_block`, and automatic bypass/quarantine enforcement (zero RT heap allocs).
+    pub fn process_block(
+        &mut self,
+        left: &mut [f32; BLOCK_FRAMES],
+        right: &mut [f32; BLOCK_FRAMES],
+    ) -> ClapBlockOutcome {
+        self.process_block_internal(left, right, None)
+    }
+
+    /// Deterministic timing variant allowing tests to supply an explicit `elapsed_us` measurement
+    /// (zero RT heap allocations).
+    pub fn process_block_with_elapsed_us(
+        &mut self,
+        left: &mut [f32; BLOCK_FRAMES],
+        right: &mut [f32; BLOCK_FRAMES],
+        explicit_elapsed_us: u64,
+    ) -> ClapBlockOutcome {
+        self.process_block_internal(left, right, Some(explicit_elapsed_us))
+    }
+
+    fn process_block_internal(
+        &mut self,
+        left: &mut [f32; BLOCK_FRAMES],
+        right: &mut [f32; BLOCK_FRAMES],
+        explicit_elapsed_us: Option<u64>,
+    ) -> ClapBlockOutcome {
+        // Missing, bypassed, or quarantined plugin: safe clean dry passthrough.
+        if self.bypassed || self.auto_bypassed || self.quarantined || self.processor.is_none() {
+            let scrubbed = scrub_stereo_block(left, right);
+            return ClapBlockOutcome {
+                processed: false,
+                dry_passthrough: true,
+                scrubbed_samples: scrubbed,
+                elapsed_us: 0,
+                newly_quarantined: false,
+            };
+        }
+
+        // Preserve clean dry buffer on stack (512 bytes, 0 heap allocs) for safe fault fallback.
+        let mut dry_l = *left;
+        let mut dry_r = *right;
+        let _ = scrub_stereo_block(&mut dry_l, &mut dry_r);
+
+        let wall_start = Instant::now();
+        let sim_us = {
+            let _keep_denorm = KeepDenormalMode::enter();
+            if let Some(proc_box) = self.processor.as_mut() {
+                proc_box.process(left, right, &self.remote_controls);
+                proc_box.simulated_block_us()
+            } else {
+                None
+            }
+        };
+        // KeepDenormalMode::drop already restored FPSCR.FZ|DN immediately on plugin return.
+        self.fpscr_restores = self.fpscr_restores.saturating_add(1);
+
+        let wall_us = wall_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        let elapsed_us = match explicit_elapsed_us {
+            Some(us) => us,
+            None => sim_us.unwrap_or(wall_us),
+        };
+
+        // Immediately scrub NaN/Inf/subnormals on every plugin output block.
+        let scrubbed = scrub_stereo_block(left, right);
+        let mut newly_quarantined = false;
+
+        // Rule 1: >= 10,000 us (10 ms) single block call -> immediate auto-bypass + quarantine.
+        if elapsed_us >= CLAP_SINGLE_BLOCK_TIMEOUT_US {
+            self.auto_bypassed = true;
+            self.quarantined = true;
+            self.quarantine_reason = Some(ClapQuarantineReason::SingleBlockTimeout { elapsed_us });
+            self.total_overruns = self.total_overruns.saturating_add(1);
+            self.consecutive_overruns = self.consecutive_overruns.saturating_add(1);
+            newly_quarantined = true;
+        } else if elapsed_us > self.overrun_threshold_us {
+            // Rule 2: 3 consecutive block overruns -> auto-bypass + quarantine.
+            self.total_overruns = self.total_overruns.saturating_add(1);
+            self.consecutive_overruns = self.consecutive_overruns.saturating_add(1);
+            if self.consecutive_overruns >= CLAP_CONSECUTIVE_OVERRUN_LIMIT {
+                self.auto_bypassed = true;
+                self.quarantined = true;
+                self.quarantine_reason = Some(ClapQuarantineReason::ConsecutiveOverruns {
+                    count: self.consecutive_overruns,
+                });
+                newly_quarantined = true;
+            }
+        } else {
+            self.consecutive_overruns = 0;
+        }
+
+        // Rule 3: 5 NaN/Inf block events -> auto-bypass + quarantine.
+        if scrubbed > 0 {
+            self.nan_inf_events = self.nan_inf_events.saturating_add(1);
+            if !self.quarantined && self.nan_inf_events >= CLAP_NAN_INF_EVENT_LIMIT {
+                self.auto_bypassed = true;
+                self.quarantined = true;
+                self.quarantine_reason = Some(ClapQuarantineReason::NanInfLimit {
+                    events: self.nan_inf_events,
+                });
+                newly_quarantined = true;
+            }
+        }
+
+        if newly_quarantined {
+            *left = dry_l;
+            *right = dry_r;
+            return ClapBlockOutcome {
+                processed: true,
+                dry_passthrough: true,
+                scrubbed_samples: scrubbed,
+                elapsed_us,
+                newly_quarantined: true,
+            };
+        }
+
+        ClapBlockOutcome {
+            processed: true,
+            dry_passthrough: false,
+            scrubbed_samples: scrubbed,
+            elapsed_us,
+            newly_quarantined: false,
+        }
+    }
+}
+
+// ============================================================================
+// Concrete Reference / Test CLAP Processors (Real DSP, Zero Mocks)
+// ============================================================================
+
+/// Reference CLAP Instrument (`ClapPluginKind::Instrument`): stereo sine/saw morph oscillator
+/// with MIDI note pitch, AR envelope, and opaque state save/restore.
+#[derive(Clone, Debug)]
+pub struct ClapSynthOsc {
+    id: String,
+    phase: f32,
+    base_freq_hz: f32,
+    gate: bool,
+    velocity: f32,
+    env: f32,
+    sample_rate: f32,
+}
+
+impl ClapSynthOsc {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            phase: 0.0,
+            base_freq_hz: 440.0,
+            gate: false,
+            velocity: 0.0,
+            env: 0.0,
+            sample_rate: SAMPLE_RATE_F32,
+        }
+    }
+
+    #[inline]
+    pub const fn is_gated(&self) -> bool {
+        self.gate
+    }
+
+    #[inline]
+    pub const fn base_freq_hz(&self) -> f32 {
+        self.base_freq_hz
+    }
+}
+
+impl Default for ClapSynthOsc {
+    fn default() -> Self {
+        Self::new("org.sp16live.ref.synth_osc")
+    }
+}
+
+impl ClapProcessor for ClapSynthOsc {
+    fn plugin_id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> ClapPluginKind {
+        ClapPluginKind::Instrument
+    }
+
+    fn process(
+        &mut self,
+        left: &mut [f32; BLOCK_FRAMES],
+        right: &mut [f32; BLOCK_FRAMES],
+        remote_controls: &[f32; 6],
+    ) {
+        // K1: fine pitch multiplier (0.5x..2.0x), K2: sine->saw morph, K3: attack speed,
+        // K4: release speed, K5: stereo pan, K6: output level.
+        let detune = 2.0_f32.powf((scrub_f32(remote_controls[0]) - 0.5) * 2.0);
+        let morph = scrub_f32(remote_controls[1]).clamp(0.0, 1.0);
+        let atk_step = 0.002 + (1.0 - scrub_f32(remote_controls[2]).clamp(0.0, 1.0)) * 0.08;
+        let rel_step = 0.0005 + (1.0 - scrub_f32(remote_controls[3]).clamp(0.0, 1.0)) * 0.02;
+        let pan = scrub_f32(remote_controls[4]).clamp(0.0, 1.0);
+        let level = scrub_f32(remote_controls[5]).clamp(0.0, 1.0);
+        let (gl, gr) = equal_power_gains(pan);
+
+        let freq = (self.base_freq_hz * detune).clamp(20.0, 16_000.0);
+        let phase_inc = freq / self.sample_rate;
+
+        for i in 0..BLOCK_FRAMES {
+            if self.gate {
+                self.env = (self.env + atk_step).min(self.velocity);
+            } else {
+                self.env = (self.env - rel_step).max(0.0);
+            }
+            if self.env <= 1e-6 {
+                continue;
+            }
+            let sine = (self.phase * TAU).sin();
+            let saw = 2.0 * self.phase - 1.0;
+            let osc = sine * (1.0 - morph) + saw * morph;
+            let s = scrub_f32(osc * self.env * level);
+            left[i] = scrub_f32(left[i] + s * gl);
+            right[i] = scrub_f32(right[i] + s * gr);
+
+            self.phase += phase_inc;
+            if self.phase >= 1.0 {
+                self.phase -= 1.0;
+            }
+        }
+    }
+
+    fn note_on(&mut self, note: u8, velocity: f32) {
+        let semitones = f32::from(note) - 69.0;
+        self.base_freq_hz = (440.0 * 2.0_f32.powf(semitones / 12.0)).clamp(20.0, 16_000.0);
+        self.velocity = scrub_f32(velocity).clamp(0.0, 1.0);
+        self.gate = self.velocity > 0.0;
+    }
+
+    fn note_off(&mut self, _note: u8) {
+        self.gate = false;
+    }
+
+    fn reset(&mut self) {
+        self.phase = 0.0;
+        self.gate = false;
+        self.env = 0.0;
+    }
+
+    fn save_state(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(b"CSYN");
+        out.extend_from_slice(&self.base_freq_hz.to_le_bytes());
+        out.extend_from_slice(&self.phase.to_le_bytes());
+        out.extend_from_slice(&self.velocity.to_le_bytes());
+        out.push(u8::from(self.gate));
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() < 17 || &bytes[0..4] != b"CSYN" {
+            return false;
+        }
+        let freq = f32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let phase = f32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        let vel = f32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        self.base_freq_hz = scrub_f32(freq).clamp(20.0, 16_000.0);
+        self.phase = scrub_f32(phase).clamp(0.0, 0.9999);
+        self.velocity = scrub_f32(vel).clamp(0.0, 1.0);
+        self.gate = bytes[16] != 0;
+        true
+    }
+}
+
+/// Reference CLAP Effect (`ClapPluginKind::Effect`): stereo gain/pan/mix processor with
+/// opaque state persistence.
+#[derive(Clone, Debug)]
+pub struct ClapGainFx {
+    id: String,
+    trim_gain: f32,
+}
+
+impl ClapGainFx {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            trim_gain: 1.0,
+        }
+    }
+
+    #[inline]
+    pub fn set_trim_gain(&mut self, gain: f32) {
+        self.trim_gain = scrub_f32(gain).clamp(0.0, 4.0);
+    }
+
+    #[inline]
+    pub const fn trim_gain(&self) -> f32 {
+        self.trim_gain
+    }
+}
+
+impl Default for ClapGainFx {
+    fn default() -> Self {
+        Self::new("org.sp16live.ref.gain_fx")
+    }
+}
+
+impl ClapProcessor for ClapGainFx {
+    fn plugin_id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> ClapPluginKind {
+        ClapPluginKind::Effect
+    }
+
+    fn process(
+        &mut self,
+        left: &mut [f32; BLOCK_FRAMES],
+        right: &mut [f32; BLOCK_FRAMES],
+        remote_controls: &[f32; 6],
+    ) {
+        // K1: gain (0.0..=2.0), K2: pan (0..1), K6: wet mix.
+        let gain = scrub_f32(remote_controls[0]).clamp(0.0, 1.0) * 2.0 * self.trim_gain;
+        let pan = scrub_f32(remote_controls[1]).clamp(0.0, 1.0);
+        let wet = scrub_f32(remote_controls[5]).clamp(0.0, 1.0);
+        let dry = 1.0 - wet;
+        let (pl, pr) = equal_power_gains(pan);
+        let gl = gain * pl * core::f32::consts::SQRT_2;
+        let gr = gain * pr * core::f32::consts::SQRT_2;
+
+        for i in 0..BLOCK_FRAMES {
+            let dl = scrub_f32(left[i]);
+            let dr = scrub_f32(right[i]);
+            left[i] = scrub_f32(dl * dry + (dl * gl) * wet);
+            right[i] = scrub_f32(dr * dry + (dr * gr) * wet);
+        }
+    }
+
+    fn save_state(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(b"CGFX");
+        out.extend_from_slice(&self.trim_gain.to_le_bytes());
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() < 8 || &bytes[0..4] != b"CGFX" {
+            return false;
+        }
+        let g = f32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        self.trim_gain = scrub_f32(g).clamp(0.0, 4.0);
+        true
+    }
+}
+
+/// Deterministic fault injection modes for [`ClapFaultyPlugin`].
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum ClapFaultMode {
+    Clean,
+    EmitNanEveryBlock,
+    EmitInfEveryBlock,
+    BlockOverrunUs(u64),
+}
+
+/// Deterministic fault-simulating CLAP Effect for verifying `TM-V3-10` auto-bypass & quarantine.
+#[derive(Clone, Debug)]
+pub struct ClapFaultyPlugin {
+    id: String,
+    mode: ClapFaultMode,
+    calls: u64,
+}
+
+impl ClapFaultyPlugin {
+    pub fn new(id: impl Into<String>, mode: ClapFaultMode) -> Self {
+        Self {
+            id: id.into(),
+            mode,
+            calls: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn mode(&self) -> ClapFaultMode {
+        self.mode
+    }
+
+    #[inline]
+    pub fn set_mode(&mut self, mode: ClapFaultMode) {
+        self.mode = mode;
+    }
+
+    #[inline]
+    pub const fn call_count(&self) -> u64 {
+        self.calls
+    }
+}
+
+impl ClapProcessor for ClapFaultyPlugin {
+    fn plugin_id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> ClapPluginKind {
+        ClapPluginKind::Effect
+    }
+
+    fn process(
+        &mut self,
+        left: &mut [f32; BLOCK_FRAMES],
+        right: &mut [f32; BLOCK_FRAMES],
+        _remote_controls: &[f32; 6],
+    ) {
+        self.calls = self.calls.saturating_add(1);
+        match self.mode {
+            ClapFaultMode::Clean | ClapFaultMode::BlockOverrunUs(_) => {
+                // Mild deterministic 0.5x scaling so wet differs observably from dry fallback.
+                for i in 0..BLOCK_FRAMES {
+                    left[i] = scrub_f32(left[i]) * 0.5;
+                    right[i] = scrub_f32(right[i]) * 0.5;
+                }
+            }
+            ClapFaultMode::EmitNanEveryBlock => {
+                left[0] = f32::NAN;
+                right[0] = f32::from_bits(0x7FC0_0001);
+            }
+            ClapFaultMode::EmitInfEveryBlock => {
+                left[0] = f32::INFINITY;
+                right[0] = f32::NEG_INFINITY;
+            }
+        }
+    }
+
+    fn simulated_block_us(&self) -> Option<u64> {
+        match self.mode {
+            ClapFaultMode::BlockOverrunUs(us) => Some(us),
+            _ => None,
+        }
+    }
+}

@@ -6,10 +6,11 @@ use sp16_core::{
     TrackId,
 };
 use sp16_model::{
-    filter_builtin_fx_catalog, AlsaBufferFrames, AppModel, Command, FxCategoryChip, FxDescriptorId,
+    AlsaBufferFrames, AppModel, Command, ContextAction, FxCategoryChip, FxDescriptorId,
     FxPickerTab, FxSlotTarget, HeaderTelemetryMode, MixerLevel, OutputRoute, PatternLaunchScope,
-    TouchCalState, UtilityTab, MAX_PATTERN_INDEX, MAX_PATTERN_LENGTH, MAX_VOLUME,
-    MIN_PATTERN_LENGTH, MIN_VOLUME, TRACK_FX_SLOT_COUNT,
+    Prophet6Owner, Prophet6State, TouchCalState, UtilityTab, MAX_PATTERN_INDEX, MAX_PATTERN_LENGTH,
+    MAX_SECTION_BARS, MAX_VOLUME, MIN_PATTERN_LENGTH, MIN_SECTION_BARS, MIN_VOLUME,
+    PROPHET6_PARAM_COUNT, TRACK_FX_SLOT_COUNT,
 };
 
 /// Declarative host side effects returned by pure `update()`.
@@ -130,7 +131,10 @@ pub enum UiMsg {
     PowerSafeOff,
     PowerCancel,
     TapKnobCol(u8),
-    TurnKnob { col: u8, delta: i16 },
+    TurnKnob {
+        col: u8,
+        delta: i16,
+    },
     SetShift(bool),
     NavigateBack,
     ClearToast,
@@ -151,11 +155,17 @@ pub enum UiMsg {
     AssignSelectedFxFromPicker,
     BypassFxSlot(FxSlotTarget),
     RemoveFxSlot(FxSlotTarget),
-    SwapTrackFxSlots { slot_a: u8, slot_b: u8 },
+    SwapTrackFxSlots {
+        slot_a: u8,
+        slot_b: u8,
+    },
 
     // --- M1 Live Kit-Build SampleBrowser (WF-04, WF-06, INV-V3-09/10) ---
     OpenSampleBrowser,
-    SelectBrowserTarget { rack: RackId, track: TrackId },
+    SelectBrowserTarget {
+        rack: RackId,
+        track: TrackId,
+    },
     SelectBrowserCursor(usize),
     ScrollBrowser(i8),
     ToggleBrowserPreview,
@@ -166,8 +176,14 @@ pub enum UiMsg {
     ToggleRackMute(RackId),
     ToggleRackSolo(RackId),
     ToggleTrackSolo(TrackId),
-    AdjustRackVolume { rack: RackId, delta_pct: i8 },
-    AdjustTrackVolume { track: TrackId, delta_pct: i8 },
+    AdjustRackVolume {
+        rack: RackId,
+        delta_pct: i8,
+    },
+    AdjustTrackVolume {
+        track: TrackId,
+        delta_pct: i8,
+    },
     CycleTrackOutputRoute(TrackId),
     ToggleArmMuteLatch,
     ArmMuteCommit,
@@ -183,6 +199,75 @@ pub enum UiMsg {
     AdjustTrackPatternLength(i8),
     TogglePolymeterBanner,
     SetPatternHold(bool),
+
+    // --- M2 Arranger 4x4 Visual Rack Mask (WF-14, INV-V3-11) ---
+    ArrangerAddSection,
+    ArrangerRemoveSection(usize),
+    ArrangerSelectSection(usize),
+    ArrangerToggleRackMask {
+        section: usize,
+        rack: RackId,
+    },
+    ArrangerSetSectionBars {
+        section: usize,
+        bars: u8,
+    },
+    ArrangerAdjustSectionBars {
+        section: usize,
+        delta: i8,
+    },
+    ArrangerCycleRackPattern {
+        section: usize,
+        rack: RackId,
+    },
+    ArrangerTogglePlayingSong,
+
+    // --- M2 Live Sampling & Wave Edit (WF-15) ---
+    WaveEditToggleRecord,
+    WaveEditStopRecord,
+    WaveEditToggleResample,
+    WaveEditTrim {
+        start: usize,
+        end: usize,
+    },
+    WaveEditNormalize,
+    WaveEditFade {
+        fade_in_frames: usize,
+        fade_out_frames: usize,
+    },
+    WaveEditReverse,
+    WaveEditAutoSlice,
+    WaveEditScale(u16),
+    WaveEditScaleStep(i16),
+
+    // --- M2 Prophet-6 AFS Exclusive Arbitration (WF-16, ERR-11) ---
+    Prophet6Claim(Prophet6Owner),
+    Prophet6Release,
+    Prophet6ToggleBypass,
+    Prophet6AdjustParam {
+        index: u8,
+        delta: i16,
+    },
+
+    // --- M2 1-Hand Context Action Sheet & Global Undo/Panic (WF-17) ---
+    OpenContextSheet,
+    CloseContextSheet,
+    SelectContextAction(usize),
+    ExecuteContextAction(ContextAction),
+    GlobalUndo,
+    GlobalRedo,
+    GlobalPanic,
+
+    // --- M2 Pro DJ Link & MIDI Settings (WF-17) ---
+    SetProDjLinkEnabled(bool),
+    SetSyncGuard(bool),
+    SetStageLock(bool),
+    SetMidiDinIn(bool),
+    SetMidiDinOut(bool),
+    SetMidiUsbBIn(bool),
+    SetMidiUsbBOut(bool),
+    SetMidiClockTx(bool),
+    SetMidiClockRx(bool),
 }
 
 /// Pure Elm/TEA reducer transforming `AppModel` in response to `UiMsg`.
@@ -282,6 +367,9 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
             }
             if model.fx_picker().open {
                 model.dispatch(Command::CloseFxPicker);
+            }
+            if model.context_sheet().open {
+                model.dispatch(Command::CloseContextSheet);
             }
             if screen == ScreenId::SampleBrowser {
                 let rack = model.focus().focused_rack;
@@ -395,6 +483,9 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
             if model.fx_picker().open {
                 model.dispatch(Command::CloseFxPicker);
             }
+            if model.context_sheet().open {
+                model.dispatch(Command::CloseContextSheet);
+            }
             model.dispatch(Command::StartTouchCal);
         }
         UiMsg::TouchCalRawSample(sample) => {
@@ -442,12 +533,34 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
         }
         UiMsg::TapKnobCol(col) => {
             if model.shift_held() {
-                model.dispatch(Command::ResetKnobToDefault(col));
+                if model.active_screen() == ScreenId::FxBuses
+                    && (col as usize) < PROPHET6_PARAM_COUNT
+                {
+                    if let Some(def) = Prophet6State::default_param(col) {
+                        model.dispatch(Command::Prophet6SetParam {
+                            index: col,
+                            value: def,
+                        });
+                    }
+                } else {
+                    model.dispatch(Command::ResetKnobToDefault(col));
+                }
             }
         }
         UiMsg::TurnKnob { col, delta } => {
             let fine = model.shift_held();
-            model.dispatch(Command::AdjustKnob { col, delta, fine });
+            if model.active_screen() == ScreenId::FxBuses && (col as usize) < PROPHET6_PARAM_COUNT {
+                if let Some(cur) = model.prophet6().param(col) {
+                    let step = if fine { 0.005 } else { 0.02 };
+                    let next = (cur + (delta as f32) * step).clamp(0.0, 1.0);
+                    model.dispatch(Command::Prophet6SetParam {
+                        index: col,
+                        value: next,
+                    });
+                }
+            } else {
+                model.dispatch(Command::AdjustKnob { col, delta, fine });
+            }
         }
         UiMsg::SetShift(held) => {
             model.dispatch(Command::SetShiftHeld(held));
@@ -497,8 +610,7 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
             model.dispatch(Command::SetFxPickerCategory(category));
         }
         UiMsg::SelectFxPickerIndex(index) => {
-            let picker = *model.fx_picker();
-            let entries = filter_builtin_fx_catalog(picker.tab, picker.category);
+            let entries = model.active_fx_picker_entries();
             if !entries.is_empty() {
                 let clamped = index.min(entries.len() - 1);
                 model.dispatch(Command::SetFxPickerSelectedIndex(clamped));
@@ -506,7 +618,7 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
         }
         UiMsg::ScrollFxPicker(delta_pages) => {
             let picker = *model.fx_picker();
-            let entries = filter_builtin_fx_catalog(picker.tab, picker.category);
+            let entries = model.active_fx_picker_entries();
             if !entries.is_empty() {
                 let max_idx = entries.len() - 1;
                 let step = (delta_pages as isize) * 8;
@@ -520,7 +632,7 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
         UiMsg::AssignSelectedFxFromPicker => {
             let picker = *model.fx_picker();
             if picker.open {
-                let entries = filter_builtin_fx_catalog(picker.tab, picker.category);
+                let entries = model.active_fx_picker_entries();
                 if let Some(entry) = entries.get(picker.selected_index) {
                     model.dispatch(Command::AssignFxFromPicker(entry.id));
                 }
@@ -693,6 +805,199 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
                 model.dispatch(Command::SetPadMode(PadMode::TrackTrigger));
             }
         }
+
+        // --- M2 Arranger 4x4 Visual Rack Mask (WF-14, INV-V3-11) ---
+        UiMsg::ArrangerAddSection => {
+            model.dispatch(Command::ArrangerAddSection);
+        }
+        UiMsg::ArrangerRemoveSection(section) => {
+            model.dispatch(Command::ArrangerRemoveSection(section));
+        }
+        UiMsg::ArrangerSelectSection(section) => {
+            model.dispatch(Command::ArrangerSelectSection(section));
+        }
+        UiMsg::ArrangerToggleRackMask { section, rack } => {
+            if model.arranger().sections.is_empty() && section == 0 {
+                model.dispatch(Command::ArrangerAddSection);
+            }
+            model.dispatch(Command::ArrangerToggleRackMask { section, rack });
+        }
+        UiMsg::ArrangerSetSectionBars { section, bars } => {
+            model.dispatch(Command::ArrangerSetSectionBars { section, bars });
+        }
+        UiMsg::ArrangerAdjustSectionBars { section, delta } => {
+            if let Some(sec) = model.arranger().sections.get(section) {
+                let next = (sec.bars as i16 + delta as i16)
+                    .clamp(MIN_SECTION_BARS as i16, MAX_SECTION_BARS as i16)
+                    as u8;
+                model.dispatch(Command::ArrangerSetSectionBars {
+                    section,
+                    bars: next,
+                });
+            }
+        }
+        UiMsg::ArrangerCycleRackPattern { section, rack } => {
+            if let Some(sec) = model.arranger().sections.get(section) {
+                let cur = sec.rack_pattern(rack);
+                let next = (cur.wrapping_add(1)) % (MAX_PATTERN_INDEX + 1);
+                model.dispatch(Command::ArrangerSetRackPattern {
+                    section,
+                    rack,
+                    pattern: next,
+                });
+            }
+        }
+        UiMsg::ArrangerTogglePlayingSong => {
+            let next = !model.arranger().playing_song;
+            model.dispatch(Command::ArrangerSetPlayingSong(next));
+        }
+
+        // --- M2 Live Sampling & Wave Edit (WF-15) ---
+        UiMsg::WaveEditToggleRecord => {
+            if model.wave_edit().recording {
+                model.dispatch(Command::WaveEditStopRecord);
+            } else {
+                model.dispatch(Command::WaveEditStartRecord);
+            }
+        }
+        UiMsg::WaveEditStopRecord => {
+            model.dispatch(Command::WaveEditStopRecord);
+        }
+        UiMsg::WaveEditToggleResample => {
+            let next = !model.wave_edit().resample_armed;
+            model.dispatch(Command::WaveEditSetResampleArmed(next));
+        }
+        UiMsg::WaveEditTrim { start, end } => {
+            model.dispatch(Command::WaveEditTrim { start, end });
+        }
+        UiMsg::WaveEditNormalize => {
+            model.dispatch(Command::WaveEditNormalize);
+        }
+        UiMsg::WaveEditFade {
+            fade_in_frames,
+            fade_out_frames,
+        } => {
+            model.dispatch(Command::WaveEditFade {
+                fade_in_frames,
+                fade_out_frames,
+            });
+        }
+        UiMsg::WaveEditReverse => {
+            model.dispatch(Command::WaveEditReverse);
+        }
+        UiMsg::WaveEditAutoSlice => {
+            let we = model.wave_edit();
+            let total = if we.total_frames > 0 {
+                we.total_frames
+            } else {
+                44_100
+            };
+            let start = we.trim_start.min(total);
+            let end = if we.trim_end > start && we.trim_end <= total {
+                we.trim_end
+            } else {
+                total
+            };
+            let span = end.saturating_sub(start).max(8);
+            let markers: Vec<usize> = (0..8usize).map(|i| start + (span * i) / 8).collect();
+            model.dispatch(Command::WaveEditAutoSlice(markers));
+        }
+        UiMsg::WaveEditScale(pct) => {
+            model.dispatch(Command::WaveEditScale(pct));
+        }
+        UiMsg::WaveEditScaleStep(delta) => {
+            let cur = model.wave_edit().scale_pct as i32;
+            let raw = cur + (delta as i32);
+            let wrapped = if raw > 200 {
+                50
+            } else if raw < 25 {
+                200
+            } else {
+                raw
+            } as u16;
+            model.dispatch(Command::WaveEditScale(wrapped));
+        }
+
+        // --- M2 Prophet-6 AFS Exclusive Arbitration (WF-16, ERR-11) ---
+        UiMsg::Prophet6Claim(owner) => {
+            model.dispatch(Command::Prophet6Claim(owner));
+        }
+        UiMsg::Prophet6Release => {
+            model.dispatch(Command::Prophet6Release);
+        }
+        UiMsg::Prophet6ToggleBypass => {
+            let next = !model.prophet6().bypassed;
+            model.dispatch(Command::Prophet6SetBypass(next));
+        }
+        UiMsg::Prophet6AdjustParam { index, delta } => {
+            if let Some(cur) = model.prophet6().param(index) {
+                let step = if model.shift_held() { 0.005 } else { 0.02 };
+                let next = (cur + (delta as f32) * step).clamp(0.0, 1.0);
+                model.dispatch(Command::Prophet6SetParam { index, value: next });
+            }
+        }
+
+        // --- M2 1-Hand Context Action Sheet & Global Undo/Panic (WF-17) ---
+        UiMsg::OpenContextSheet => {
+            model.dispatch(Command::OpenContextSheet);
+        }
+        UiMsg::CloseContextSheet => {
+            model.dispatch(Command::CloseContextSheet);
+        }
+        UiMsg::SelectContextAction(idx) => {
+            model.dispatch(Command::SelectContextAction(idx));
+        }
+        UiMsg::ExecuteContextAction(action) => {
+            model.dispatch(Command::ExecuteContextAction(action));
+        }
+        UiMsg::GlobalUndo => {
+            model.dispatch(Command::Undo);
+        }
+        UiMsg::GlobalRedo => {
+            model.dispatch(Command::Redo);
+        }
+        UiMsg::GlobalPanic => {
+            model.dispatch(Command::GlobalPanic);
+            effects.request_panic = true;
+        }
+
+        // --- M2 Pro DJ Link & MIDI Settings (WF-17) ---
+        UiMsg::SetProDjLinkEnabled(enabled) => {
+            model.dispatch(Command::SetProDjLinkEnabled(enabled));
+            effects.save_config = true;
+        }
+        UiMsg::SetSyncGuard(sync_guard) => {
+            model.dispatch(Command::SetSyncGuard(sync_guard));
+            effects.save_config = true;
+        }
+        UiMsg::SetStageLock(stage_lock) => {
+            model.dispatch(Command::SetStageLock(stage_lock));
+            effects.save_config = true;
+        }
+        UiMsg::SetMidiDinIn(v) => {
+            model.dispatch(Command::SetMidiDinIn(v));
+            effects.save_config = true;
+        }
+        UiMsg::SetMidiDinOut(v) => {
+            model.dispatch(Command::SetMidiDinOut(v));
+            effects.save_config = true;
+        }
+        UiMsg::SetMidiUsbBIn(v) => {
+            model.dispatch(Command::SetMidiUsbBIn(v));
+            effects.save_config = true;
+        }
+        UiMsg::SetMidiUsbBOut(v) => {
+            model.dispatch(Command::SetMidiUsbBOut(v));
+            effects.save_config = true;
+        }
+        UiMsg::SetMidiClockTx(v) => {
+            model.dispatch(Command::SetMidiClockTx(v));
+            effects.save_config = true;
+        }
+        UiMsg::SetMidiClockRx(v) => {
+            model.dispatch(Command::SetMidiClockRx(v));
+            effects.save_config = true;
+        }
     }
 
     effects
@@ -742,9 +1047,16 @@ fn apply_selector_step(model: &mut AppModel, delta: i8) {
     if delta == 0 {
         return;
     }
+    if model.context_sheet().open {
+        let max_idx = (ContextAction::ALL.len() - 1) as isize;
+        let next =
+            (model.context_sheet().selected as isize + delta as isize).clamp(0, max_idx) as usize;
+        model.dispatch(Command::SelectContextAction(next));
+        return;
+    }
     if model.fx_picker().open {
         let picker = *model.fx_picker();
-        let entries = filter_builtin_fx_catalog(picker.tab, picker.category);
+        let entries = model.active_fx_picker_entries();
         if !entries.is_empty() {
             let max_idx = (entries.len() - 1) as isize;
             let next = (picker.selected_index as isize + delta as isize).clamp(0, max_idx) as usize;
@@ -784,6 +1096,14 @@ fn apply_selector_step(model: &mut AppModel, delta: i8) {
                 model.dispatch(Command::SetBrowserCursor(next));
             }
         }
+        ScreenId::Arranger => {
+            let len = model.arranger().sections.len();
+            if len > 0 {
+                let next = (model.arranger().active_section as isize + delta as isize)
+                    .clamp(0, (len - 1) as isize) as usize;
+                model.dispatch(Command::ArrangerSelectSection(next));
+            }
+        }
         ScreenId::Mixer => match model.mixer_level() {
             MixerLevel::Racks1To16 => {
                 let next = (model.focus().focused_rack.get() as i16 + delta as i16).clamp(0, 15);
@@ -807,9 +1127,14 @@ fn apply_selector_step(model: &mut AppModel, delta: i8) {
 }
 
 fn apply_selector_push(model: &mut AppModel) {
+    if model.context_sheet().open {
+        let action = model.context_sheet().selected_action();
+        model.dispatch(Command::ExecuteContextAction(action));
+        return;
+    }
     if model.fx_picker().open {
         let picker = *model.fx_picker();
-        let entries = filter_builtin_fx_catalog(picker.tab, picker.category);
+        let entries = model.active_fx_picker_entries();
         if let Some(entry) = entries.get(picker.selected_index) {
             model.dispatch(Command::AssignFxFromPicker(entry.id));
         }
@@ -861,6 +1186,9 @@ fn apply_surface_action(model: &mut AppModel, action: SurfaceAction, effects: &m
             }
             if model.fx_picker().open {
                 model.dispatch(Command::CloseFxPicker);
+            }
+            if model.context_sheet().open {
+                model.dispatch(Command::CloseContextSheet);
             }
             if screen == ScreenId::SampleBrowser {
                 let rack = model.focus().focused_rack;
@@ -1043,18 +1371,43 @@ fn apply_surface_action(model: &mut AppModel, action: SurfaceAction, effects: &m
         SurfaceAction::TransportStop => {
             model.dispatch(Command::Stop);
         }
-        SurfaceAction::Panic => {
-            model.dispatch(Command::Stop);
+        SurfaceAction::GLOBAL_PANIC => {
+            model.dispatch(Command::GlobalPanic);
             effects.request_panic = true;
         }
-        SurfaceAction::Undo => {
+        SurfaceAction::GLOBAL_UNDO => {
             model.dispatch(Command::Undo);
         }
         SurfaceAction::Redo => {
             model.dispatch(Command::Redo);
         }
+        SurfaceAction::OPEN_CONTEXT_SHEET => {
+            model.dispatch(Command::OpenContextSheet);
+        }
+        SurfaceAction::ToggleAfsActive => {
+            if model.prophet6().owner.is_claimed() {
+                let next = !model.prophet6().bypassed;
+                model.dispatch(Command::Prophet6SetBypass(next));
+            } else {
+                let rack = model.focus().focused_rack;
+                let track = model.focus().selected_track;
+                model.dispatch(Command::Prophet6Claim(Prophet6Owner::Track(rack, track)));
+            }
+        }
+        SurfaceAction::OpenAfsRoutingSheet => {
+            model.dispatch(Command::SetScreen(ScreenId::FxBuses));
+        }
         SurfaceAction::ResetBoundParam(col) => {
-            model.dispatch(Command::ResetKnobToDefault(col));
+            if model.active_screen() == ScreenId::FxBuses && (col as usize) < PROPHET6_PARAM_COUNT {
+                if let Some(def) = Prophet6State::default_param(col) {
+                    model.dispatch(Command::Prophet6SetParam {
+                        index: col,
+                        value: def,
+                    });
+                }
+            } else {
+                model.dispatch(Command::ResetKnobToDefault(col));
+            }
         }
         SurfaceAction::NavigateBack => {
             apply_navigate_back(model);
@@ -1072,13 +1425,10 @@ fn apply_surface_action(model: &mut AppModel, action: SurfaceAction, effects: &m
         | SurfaceAction::MotionRecordArmToggle
         | SurfaceAction::SaveProject
         | SurfaceAction::StripModulate { .. }
-        | SurfaceAction::OpenContextActionSheet
         | SurfaceAction::CycleStripMode
         | SurfaceAction::OpenStripAssignSheet
         | SurfaceAction::ToggleStripHold
         | SurfaceAction::ResetStripHold
-        | SurfaceAction::ToggleAfsActive
-        | SurfaceAction::OpenAfsRoutingSheet
         | SurfaceAction::UsbSafeEject
         | SurfaceAction::UsbRescan => {}
     }

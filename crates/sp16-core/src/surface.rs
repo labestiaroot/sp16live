@@ -189,6 +189,15 @@ pub enum SurfaceAction {
     RequestStandby,
 }
 
+impl SurfaceAction {
+    /// M2 semantic alias for `SHIFT + SelectorPush` (`OpenContextActionSheet`).
+    pub const OPEN_CONTEXT_SHEET: Self = Self::OpenContextActionSheet;
+    /// M2 semantic alias for `SHIFT + BACK` (`Undo`).
+    pub const GLOBAL_UNDO: Self = Self::Undo;
+    /// M2 semantic alias for `SHIFT + STOP` (`Panic`).
+    pub const GLOBAL_PANIC: Self = Self::Panic;
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct GestureRule {
     pub control: ControlId,
@@ -992,5 +1001,91 @@ mod tests {
     #[test]
     fn screen_id_default_is_home() {
         assert_eq!(ScreenId::default(), ScreenId::Home);
+    }
+
+    #[test]
+    fn m2_one_hand_gestures_and_invariants_verified() {
+        assert!(validate_gesture_rules(GESTURE_RULES));
+        assert!(validate_no_home_timers(GESTURE_RULES));
+
+        let router = InputRouter::new();
+        let all_modes = [
+            PadMode::TrackTrigger,
+            PadMode::Mute,
+            PadMode::Chromatic,
+            PadMode::Slice,
+            PadMode::StepSelect,
+            PadMode::Scene,
+            PadMode::Pattern,
+            PadMode::RackSelect,
+        ];
+
+        for mode in all_modes {
+            // SHIFT + SelectorPush -> OpenContextActionSheet (OPEN_CONTEXT_SHEET)
+            assert_eq!(
+                router.resolve(
+                    ControlId::SelectorPush,
+                    GestureTrigger::Tap,
+                    modifier::SHIFT,
+                    mode
+                ),
+                Some(SurfaceAction::OPEN_CONTEXT_SHEET)
+            );
+            // SHIFT + BACK -> Undo (GLOBAL_UNDO), plain BACK -> NavigateBack
+            assert_eq!(
+                router.resolve(
+                    ControlId::BackBtn,
+                    GestureTrigger::Tap,
+                    modifier::SHIFT,
+                    mode
+                ),
+                Some(SurfaceAction::GLOBAL_UNDO)
+            );
+            assert_eq!(
+                router.resolve(
+                    ControlId::BackBtn,
+                    GestureTrigger::Tap,
+                    modifier::NONE,
+                    mode
+                ),
+                Some(SurfaceAction::NavigateBack)
+            );
+            // SHIFT + STOP -> Panic (GLOBAL_PANIC), plain STOP -> TransportStop
+            assert_eq!(
+                router.resolve(
+                    ControlId::TransportStop,
+                    GestureTrigger::Tap,
+                    modifier::SHIFT,
+                    mode
+                ),
+                Some(SurfaceAction::GLOBAL_PANIC)
+            );
+            assert_eq!(
+                router.resolve(
+                    ControlId::TransportStop,
+                    GestureTrigger::Tap,
+                    modifier::NONE,
+                    mode
+                ),
+                Some(SurfaceAction::TransportStop)
+            );
+
+            // Multi-modifier chords on M2 global shortcuts MUST be rejected (INV-V3-03).
+            for ctrl in [
+                ControlId::SelectorPush,
+                ControlId::BackBtn,
+                ControlId::TransportStop,
+            ] {
+                assert_eq!(
+                    router.resolve(
+                        ctrl,
+                        GestureTrigger::Tap,
+                        modifier::SHIFT | modifier::FUNC,
+                        mode
+                    ),
+                    None
+                );
+            }
+        }
     }
 }

@@ -5,7 +5,9 @@ pub mod budget;
 pub mod focus;
 pub mod hardware;
 pub mod ids;
+pub mod midi;
 pub mod panel;
+pub mod prodjlink;
 pub mod surface;
 pub mod touch;
 
@@ -25,12 +27,27 @@ pub use ids::{
     FxSlotId, PatternId, RackId, SendBusId, StepIdx, TrackId, FX_SLOT_COUNT, PATTERN_COUNT,
     PPQ_PER_QUARTER, RACK_COUNT, SEND_BUS_COUNT, STEP_COUNT, TRACK_COUNT,
 };
+pub use midi::{
+    elapsed_us_wrap_safe, MidiMessage, RawMidiParser, StaleMidiFilter, DIN_MIDI_BAUD,
+    DIN_MIDI_US_PER_BYTE, MIDI_STALE_DROP_US,
+};
 pub use panel::{
     crc16_x25, unswab32_rx, PanelRxError, PanelRxFrame, PanelTxFrame, PowerKeyDebouncer,
     PowerKeyEvent, PANEL_CRC_LEN, PANEL_FRAME_LEN, PANEL_FRAME_WORDS, PANEL_LED_COUNT,
     PANEL_RX_HEADER, PANEL_TICK_MS, PANEL_TX_DIMMER_IDX, PANEL_TX_HARD_MUTE_IDX, PANEL_TX_HEADER,
     PANEL_TX_HEARTBEAT_IDX, PANEL_TX_STANDBY_ACK_IDX, PANEL_TX_SYNC_IDX, PANEL_TX_SYNC_MARKER,
     POWER_DEBOUNCE_FRAMES, TX_HARD_MUTE_FRAME, TX_HARD_MUTE_FRAME_SWAB32,
+};
+pub use prodjlink::{
+    encode_beat_packet, encode_keepalive_packet, encode_status_packet, parse_packet,
+    ProDjLinkError, ProDjLinkPacket, SyncGuard, SyncGuardError, PRO_DJ_LINK_BEAT_LEN,
+    PRO_DJ_LINK_BEAT_PORT, PRO_DJ_LINK_FLOOD_MAX_PKTS, PRO_DJ_LINK_FLOOD_WINDOW_US,
+    PRO_DJ_LINK_KEEPALIVE_LEN, PRO_DJ_LINK_KEEPALIVE_PORT, PRO_DJ_LINK_MAGIC,
+    PRO_DJ_LINK_MAGIC_LEN, PRO_DJ_LINK_MAX_PACKET_LEN, PRO_DJ_LINK_NAME_LEN,
+    PRO_DJ_LINK_NEUTRAL_PITCH, PRO_DJ_LINK_STATUS_FLAG_MASTER, PRO_DJ_LINK_STATUS_FLAG_PLAYING,
+    PRO_DJ_LINK_STATUS_MIN_LEN, PRO_DJ_LINK_STATUS_PORT, PRO_DJ_LINK_SUBTYPE_BEAT,
+    PRO_DJ_LINK_SUBTYPE_KEEPALIVE, PRO_DJ_LINK_SUBTYPE_STATUS, PRO_DJ_LINK_UNKNOWN_BPM_X100,
+    SYNC_GUARD_MAX_BPM_X100, SYNC_GUARD_MAX_STEP_BPM_X100, SYNC_GUARD_MIN_BPM_X100,
 };
 pub use surface::{
     modifier, validate_gesture_rules, validate_no_home_timers, ControlId, FxSlotTarget,

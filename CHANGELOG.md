@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Milestone M2 — Studio DSP, 2D ModMatrix, Lazy-Wake ForkJoin, CLAP ELF32 Sandbox & Performance Features
+
+#### Added
+- `#![no_std]` Pro DJ Link (`UDP 50000..=50002`, `Qspt1WmJOL`, `SyncGuard` `±15 BPM` & `STAGE_LOCK`) and DIN/USB-B RawMIDI (`31,250` baud running status + `50 ms` stale drop) in `sp16-core`.
+- `#![no_std]` Studio DSP suite (`StudioEqFx` + 32-bin Hann radix-2 FFT, `StudioCompFx` + cycle-guarded `SidechainGraph`, `StudioDuckerFx`, `StudioMultiDelayFx`, `StudioMultiReverbFx`, `StudioSaturatorFx`), sparse `active_mask` 2D `ModMatrixGrid`, Prophet-6 AFS DSP (`0.5f`/`-2.1672f` 180° invert, signed ping correlation at `36`-smp lag, `256`-smp handoff), and `6` Wave Edit kernels in `sp16-dsp`.
+- Core 1 lazy-wake `ForkJoinPool` (`FORK_THRESHOLD = 4`, `100 µs` inline fallback), CLAP `armhf` ELF32 preflight parser + immortal `ManuallyDrop` `ClapQuarantineLedger` (`<= 128 MiB`) + `KeepDenormalMode` + auto-bypass/quarantine (`3` overruns / `10 ms` / `5` NaNs), `Prophet6Arbiter` (`maxActive = 1`, `pin133_locked_zero = true`), and zero-alloc `GlobalPanic` in `sp16-audio` (`0` RT allocs under `--features rt-audit`).
+- Arranger visual `4×4` Rack Mask (`INV-V3-11`, zero hex), Live Sampling / Wave Edit state, Context Action Sheet (`SHIFT+SelectorPush`), Global Undo (`SHIFT+BACK`), Stage-Lock guard, CLAP Instrument/Effect registry + missing-plugin opaque state, and read-only `.sixteen` CBOR v1 migration import (`import_v1_bundle_readonly`) in `sp16-model` & `sp16-ui`.
+- Expanded `sp16-sim` Wire-to-Glass E2E (`WF-01..WF-17`) and strict-SoD M2 forensic QA (`crates/*/tests/m2_*.rs`) & all `10/10` chaos domains verified on host, `rt-audit`, and QEMU ARMv7.
+
 ### Milestone M1 — Live MVP, 6.12 HAL Audit Refinements, RT Zero-Alloc Audio & .sixteen CBOR v2 WAL
 
 #### Added

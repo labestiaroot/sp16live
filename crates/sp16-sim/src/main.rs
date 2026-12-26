@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod m1;
+mod m2;
 mod smoke;
 mod wav;
 
@@ -11,6 +12,7 @@ use std::process::ExitCode;
 pub use m1::{
     WavArtifactReport, WorkflowRecord, WorkflowScope, REQUIRED_M1_PNGS, REQUIRED_M1_WAVS,
 };
+pub use m2::{REQUIRED_M2_PNGS, REQUIRED_M2_WAVS};
 pub use smoke::{
     default_out_dir, run_headless_smoke, run_headless_smoke_with_scope, SmokeReport,
     REQUIRED_SCREEN_PNGS,
@@ -72,18 +74,20 @@ where
         } else if let Some(val) = arg.strip_prefix("--wf=") {
             let Some(parsed) = WorkflowScope::parse(val) else {
                 return Err(format!(
-                    "unsupported --wf scope '{val}' (expected 'all', 'm0', or 'm1')"
+                    "unsupported --wf scope '{val}' (expected 'all', 'm0', 'm1', or 'm2')"
                 ));
             };
             scope = parsed;
             idx += 1;
         } else if arg == "--wf" {
             let Some(val) = items.get(idx + 1) else {
-                return Err("missing value for --wf (expected 'all', 'm0', or 'm1')".to_owned());
+                return Err(
+                    "missing value for --wf (expected 'all', 'm0', 'm1', or 'm2')".to_owned(),
+                );
             };
             let Some(parsed) = WorkflowScope::parse(val) else {
                 return Err(format!(
-                    "unsupported --wf scope '{val}' (expected 'all', 'm0', or 'm1')"
+                    "unsupported --wf scope '{val}' (expected 'all', 'm0', 'm1', or 'm2')"
                 ));
             };
             scope = parsed;
@@ -107,7 +111,7 @@ fn print_usage() {
     println!("sp16-sim {VERSION} - SP16:LIVE v3 Desktop & Headless Simulator");
     println!("Usage:");
     println!("  sp16-sim [--version | -V]");
-    println!("  sp16-sim --headless-smoke [--out-dir <dir>] [--wf all|m0|m1]");
+    println!("  sp16-sim --headless-smoke [--out-dir <dir>] [--wf all|m0|m1|m2]");
     println!("  sp16-sim [--help | -h]");
 }
 
@@ -203,17 +207,29 @@ mod tests {
                 scope: WorkflowScope::M0,
             })
         );
+        assert_eq!(
+            parse_cli_args([
+                "--headless-smoke".to_owned(),
+                "--wf".to_owned(),
+                "m2".to_owned(),
+                "--out-dir=/tmp/custom-sim-m2".to_owned(),
+            ]),
+            Ok(CliAction::HeadlessSmoke {
+                out_dir: PathBuf::from("/tmp/custom-sim-m2"),
+                scope: WorkflowScope::M2,
+            })
+        );
         assert!(parse_cli_args([
             "--headless-smoke".to_owned(),
             "--wf".to_owned(),
-            "m2".to_owned(),
+            "m3".to_owned(),
         ])
         .is_err());
         assert!(parse_cli_args(["--out-dir".to_owned(), "/tmp/only".to_owned()]).is_err());
     }
 
     #[test]
-    fn headless_smoke_wf01_to_wf12_generates_verified_artifacts() {
+    fn headless_smoke_wf01_to_wf17_generates_verified_artifacts() {
         let pid = std::process::id();
         let seq = SMOKE_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = env::temp_dir().join(format!("sp16_sim_unit_smoke_all_{pid}_{seq}"));
@@ -222,29 +238,39 @@ mod tests {
         assert!(res.is_ok(), "run_headless_smoke failed: {:?}", res.err());
         if let Ok(report) = res {
             assert_eq!(report.scope, WorkflowScope::All);
-            assert_eq!(report.workflows.len(), 12);
+            assert_eq!(report.workflows.len(), 17);
             assert_eq!(
                 report.png_files.len(),
-                REQUIRED_SCREEN_PNGS.len() + REQUIRED_M1_PNGS.len()
+                REQUIRED_SCREEN_PNGS.len() + REQUIRED_M1_PNGS.len() + REQUIRED_M2_PNGS.len()
             );
-            assert_eq!(report.wav_artifacts.len(), 1 + REQUIRED_M1_WAVS.len());
+            assert_eq!(
+                report.wav_artifacts.len(),
+                1 + REQUIRED_M1_WAVS.len() + REQUIRED_M2_WAVS.len()
+            );
             assert!(report.wav_path.is_file());
             assert!(report.config_path.as_ref().is_some_and(|p| p.is_file()));
             assert!(report.bundle_path.as_ref().is_some_and(|p| p.is_dir()));
             assert!(report.report_json_path.is_file());
+            assert!(dir.join("w2g-m1-report.json").is_file());
+            assert!(dir.join("w2g-m2-report.json").is_file());
 
-            for name in REQUIRED_SCREEN_PNGS.iter().chain(REQUIRED_M1_PNGS.iter()) {
+            for name in REQUIRED_SCREEN_PNGS
+                .iter()
+                .chain(REQUIRED_M1_PNGS.iter())
+                .chain(REQUIRED_M2_PNGS.iter())
+            {
                 assert!(dir.join(name).is_file(), "missing PNG {name}");
             }
-            for name in REQUIRED_M1_WAVS {
+            for name in REQUIRED_M1_WAVS.iter().chain(REQUIRED_M2_WAVS.iter()) {
                 assert!(dir.join(name).is_file(), "missing WAV {name}");
             }
             let report_text = fs::read_to_string(&report.report_json_path);
             assert!(report_text.is_ok());
             if let Ok(json) = report_text {
-                assert!(json.contains("\"passed_workflows\": 12"));
+                assert!(json.contains("\"passed_workflows\": 17"));
                 assert!(json.contains("\"id\": \"WF-01\""));
                 assert!(json.contains("\"id\": \"WF-12\""));
+                assert!(json.contains("\"id\": \"WF-17\""));
             }
         }
 
@@ -252,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn headless_smoke_supports_m0_and_m1_scoped_runs() {
+    fn headless_smoke_supports_m0_m1_and_m2_scoped_runs() {
         let pid = std::process::id();
         let seq_m0 = SMOKE_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir_m0 = env::temp_dir().join(format!("sp16_sim_unit_m0_{pid}_{seq_m0}"));
@@ -278,5 +304,18 @@ mod tests {
             assert!(rep.report_json_path.is_file());
         }
         let _ = fs::remove_dir_all(&dir_m1);
+
+        let seq_m2 = SMOKE_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir_m2 = env::temp_dir().join(format!("sp16_sim_unit_m2_{pid}_{seq_m2}"));
+        let m2 = run_headless_smoke_with_scope(&dir_m2, WorkflowScope::M2);
+        assert!(m2.is_ok(), "m2 scope failed: {:?}", m2.err());
+        if let Ok(rep) = m2 {
+            assert_eq!(rep.workflows.len(), 5);
+            assert_eq!(rep.png_files.len(), REQUIRED_M2_PNGS.len());
+            assert_eq!(rep.wav_artifacts.len(), REQUIRED_M2_WAVS.len());
+            assert!(rep.report_json_path.is_file());
+            assert!(dir_m2.join("w2g-m2-report.json").is_file());
+        }
+        let _ = fs::remove_dir_all(&dir_m2);
     }
 }

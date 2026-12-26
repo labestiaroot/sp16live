@@ -1,12 +1,18 @@
 #![forbid(unsafe_code)]
 
+pub mod arranger;
 pub mod bundle;
 pub mod cbor;
+pub mod clap;
 pub mod config;
+pub mod context_sheet;
 pub mod hash;
 pub mod project;
+pub mod prophet6;
+pub mod sync;
+pub mod wave_edit;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use sp16_core::{
@@ -14,17 +20,27 @@ use sp16_core::{
     TouchCalibration, TouchPoint, TrackId, RACK_COUNT,
 };
 
+pub use arranger::{
+    ArrangerSection, ArrangerState, DEFAULT_SECTION_BARS, MAX_ARRANGER_SECTIONS, MAX_SECTION_BARS,
+    MIN_SECTION_BARS,
+};
 pub use bundle::{
-    check_no_legacy_rack_files, check_not_readonly_mount, is_safe_rel_asset_path, scene_filename,
-    validate_bundle_path, AtomicFs, BundleError, BundleManifest, ChunkDigest, FaultHook,
-    FixedFreeSpaceChecker, FreeSpaceChecker, FreeSpaceGuard, LoadedBundle, RecoveryOutcome,
-    RecoveryReport, SystemFreeSpaceChecker, BUNDLE_FORMAT_VERSION, BUNDLE_MAGIC,
-    EMMC_MIN_FREE_BYTES, MAX_CHUNK_BYTES, MAX_COMMIT_MARKER_BYTES, MAX_MANIFEST_BYTES,
+    check_no_legacy_rack_files, check_not_readonly_mount, import_v1_bundle_readonly,
+    is_safe_rel_asset_path, scene_filename, validate_bundle_path, AtomicFs, BundleError,
+    BundleManifest, ChunkDigest, FaultHook, FixedFreeSpaceChecker, FreeSpaceChecker,
+    FreeSpaceGuard, LoadedBundle, RecoveryOutcome, RecoveryReport, SystemFreeSpaceChecker,
+    BUNDLE_FORMAT_VERSION, BUNDLE_MAGIC, EMMC_MIN_FREE_BYTES, MAX_CHUNK_BYTES,
+    MAX_COMMIT_MARKER_BYTES, MAX_MANIFEST_BYTES,
 };
 pub use cbor::{
     decode_cbor, decode_cbor_with_limits, encode_cbor, CborError, CborLimits, CborValue,
     DEFAULT_MAX_ARRAY_ENTRIES, DEFAULT_MAX_DEPTH, DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_MAP_ENTRIES,
     DEFAULT_MAX_TOTAL_VALUES,
+};
+pub use clap::{
+    clap_descriptor_id, ClapPluginDescriptor, ClapPluginKind, ClapSlotRecord, FxPickerCatalogEntry,
+    CLAP_REMOTE_CONTROL_COUNT, MAX_CLAP_CATALOG_ENTRIES, MAX_CLAP_INLINE_CBOR_STATE_BYTES,
+    MAX_CLAP_OPAQUE_STATE_BYTES,
 };
 pub use config::{
     validate_config_path, AlsaBufferFrames, ConfigError, HeaderTelemetryMode, PlatformConfig,
@@ -32,6 +48,7 @@ pub use config::{
     DEFAULT_LED_DIMMER, MAX_BACKLIGHT_LEVEL, MAX_CONFIG_FILE_BYTES, MAX_LED_DIMMER,
     MIN_BACKLIGHT_LEVEL, MIN_LED_DIMMER,
 };
+pub use context_sheet::{ContextAction, ContextSheetState};
 pub use hash::{crc32c, format_hex_32, sha256, sha256_hex};
 pub use project::{
     filter_builtin_fx_catalog, finite_clamp, ArmMuteLatchState, BrowserEntry, FxCatalogEntry,
@@ -42,6 +59,18 @@ pub use project::{
     MASTER_FX_SLOT_COUNT, MAX_CHOKE_GROUP, MAX_PAN, MAX_PATTERN_INDEX, MAX_PATTERN_LENGTH,
     MAX_SEND, MAX_VOLUME, MIN_PAN, MIN_PATTERN_LENGTH, MIN_SEND, MIN_VOLUME, RACK_FX_SLOT_COUNT,
     SEND_FX_SLOT_COUNT, TRACK_FX_SLOT_COUNT,
+};
+pub use prophet6::{
+    Prophet6Owner, Prophet6State, DEFAULT_PROPHET6_CUTOFF, DEFAULT_PROPHET6_DRIVE,
+    DEFAULT_PROPHET6_HPF, DEFAULT_PROPHET6_RESONANCE, PROPHET6_PARAM_COUNT, PROPHET6_PARAM_CUTOFF,
+    PROPHET6_PARAM_DRIVE, PROPHET6_PARAM_HPF, PROPHET6_PARAM_RESONANCE,
+};
+pub use sync::{
+    MidiConfig, ModelError, ProDjLinkConfig, DEFAULT_PRO_DJ_LINK_BPM_X100, MAX_BEAT_PHASE,
+};
+pub use wave_edit::{
+    WaveEditState, DEFAULT_WAVE_SCALE_PCT, MAX_SLICE_MARKERS, MAX_WAVE_SCALE_PCT,
+    MIN_WAVE_SCALE_PCT,
 };
 
 pub const MAX_UNDO_GROUPS: usize = 256;
@@ -455,6 +484,106 @@ pub enum Command {
     ArmMuteToggleTrack(RackId, TrackId),
     ArmMuteCommit,
     ArmMuteCancel,
+
+    // --- M2 Arranger 4x4 Visual Rack Mask (INV-V3-11, WF-14) ---
+    ArrangerAddSection,
+    ArrangerRemoveSection(usize),
+    ArrangerToggleRackMask {
+        section: usize,
+        rack: RackId,
+    },
+    ArrangerSetSectionBars {
+        section: usize,
+        bars: u8,
+    },
+    ArrangerSetRackPattern {
+        section: usize,
+        rack: RackId,
+        pattern: u8,
+    },
+    ArrangerSetTempoOverride {
+        section: usize,
+        tempo_override_x100: Option<u32>,
+    },
+    ArrangerSelectSection(usize),
+    ArrangerSetPlayingSong(bool),
+
+    // --- M2 Live Sampling & Wave Edit (WF-15) ---
+    WaveEditLoadBuffer {
+        rack: RackId,
+        track: TrackId,
+        total_frames: usize,
+    },
+    WaveEditStartRecord,
+    WaveEditStopRecord,
+    WaveEditSetResampleArmed(bool),
+    WaveEditTrim {
+        start: usize,
+        end: usize,
+    },
+    WaveEditNormalize,
+    WaveEditFade {
+        fade_in_frames: usize,
+        fade_out_frames: usize,
+    },
+    WaveEditReverse,
+    WaveEditAutoSlice(Vec<usize>),
+    WaveEditScale(u16),
+
+    // --- M2 Prophet-6 AFS Exclusive Arbitration (WF-16, ERR-11) ---
+    Prophet6Claim(Prophet6Owner),
+    Prophet6Release,
+    Prophet6SetParam {
+        index: u8,
+        value: f32,
+    },
+    Prophet6SetBypass(bool),
+
+    // --- M2 CLAP Plugin Catalog, Opaque State & Quarantine (WF-13, INV-V3-17) ---
+    RegisterClapPlugin(ClapPluginDescriptor),
+    SetClapSlotOpaqueState {
+        target: FxSlotTarget,
+        plugin_id: String,
+        state: Vec<u8>,
+        missing: bool,
+    },
+    SetClapSlotQuarantined {
+        target: FxSlotTarget,
+        reason: String,
+    },
+
+    // --- M2 1-Hand Context Action Sheet (SHIFT + SelectorPush, WF-15/WF-17) ---
+    OpenContextSheet,
+    CloseContextSheet,
+    SelectContextAction(usize),
+    ExecuteContextAction(ContextAction),
+
+    // --- M2 Global Panic (SHIFT + STOP) ---
+    GlobalPanic,
+
+    // --- M2 Pro DJ Link, MIDI & Stage-Lock (WF-17) ---
+    SetProDjLinkConfig(ProDjLinkConfig),
+    SetProDjLinkEnabled(bool),
+    SetSyncGuard(bool),
+    SetStageLock(bool),
+    UpdateProDjLinkTelemetry {
+        peer_count: u8,
+        master_bpm_x100: u32,
+        beat_phase: u8,
+    },
+    SetMidiConfig(MidiConfig),
+    SetMidiDinIn(bool),
+    SetMidiDinOut(bool),
+    SetMidiUsbBIn(bool),
+    SetMidiUsbBOut(bool),
+    SetMidiClockTx(bool),
+    SetMidiClockRx(bool),
+    /// Destructive project reset — blocked with `ModelError::StageLockActive` when `stage_lock == true`.
+    ResetProject,
+    /// Destructive project load/overwrite by name — blocked when `stage_lock == true`.
+    LoadProject {
+        project_name: String,
+    },
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -587,6 +716,106 @@ pub enum ReversibleOp {
         col: u8,
         before: i32,
         after: i32,
+    },
+    // --- M2 Reversible Ops ---
+    ArrangerAddSection {
+        index: usize,
+        section_pool_id: u32,
+        before_active: usize,
+        after_active: usize,
+    },
+    ArrangerRemoveSection {
+        index: usize,
+        section_pool_id: u32,
+        before_active: usize,
+        after_active: usize,
+    },
+    ArrangerSectionRackMask {
+        section: usize,
+        before: u16,
+        after: u16,
+    },
+    ArrangerSectionBars {
+        section: usize,
+        before: u8,
+        after: u8,
+    },
+    ArrangerSectionRackPattern {
+        section: usize,
+        rack: RackId,
+        before: u8,
+        after: u8,
+    },
+    ArrangerSectionTempoOverride {
+        section: usize,
+        before: Option<u32>,
+        after: Option<u32>,
+    },
+    ArrangerActiveSection {
+        before: usize,
+        after: usize,
+    },
+    WaveEditTrim {
+        before_total: usize,
+        after_total: usize,
+        before_start: usize,
+        after_start: usize,
+        before_end: usize,
+        after_end: usize,
+    },
+    WaveEditNormalized {
+        before: bool,
+        after: bool,
+    },
+    WaveEditFade {
+        before_in: usize,
+        after_in: usize,
+        before_out: usize,
+        after_out: usize,
+    },
+    WaveEditReversed {
+        before: bool,
+        after: bool,
+    },
+    WaveEditSlices {
+        before_pool_id: u32,
+        after_pool_id: u32,
+    },
+    WaveEditScale {
+        before: u16,
+        after: u16,
+    },
+    Prophet6Owner {
+        before: Prophet6Owner,
+        after: Prophet6Owner,
+    },
+    Prophet6ParamBits {
+        index: u8,
+        before: u32,
+        after: u32,
+    },
+    Prophet6Bypass {
+        before: bool,
+        after: bool,
+    },
+    TrackReplace {
+        rack: RackId,
+        track: TrackId,
+        before_pool_id: u32,
+        after_pool_id: u32,
+    },
+    RackReplace {
+        rack: RackId,
+        before_pool_id: u32,
+        after_pool_id: u32,
+    },
+    ClearPattern {
+        rack: RackId,
+        track: TrackId,
+        before_len: u8,
+        after_len: u8,
+        before_epoch: u64,
+        after_epoch: u64,
     },
 }
 
@@ -752,6 +981,39 @@ pub struct AppSnapshot {
     pub mixer_level: MixerLevel,
     pub pattern_launch_scope: PatternLaunchScope,
     pub arm_mute_latch: ArmMuteLatchState,
+    pub arranger: ArrangerState,
+    pub wave_edit: WaveEditState,
+    pub prophet6: Prophet6State,
+    pub clap_catalog: Vec<ClapPluginDescriptor>,
+    pub clap_slots: BTreeMap<FxSlotTarget, ClapSlotRecord>,
+    pub context_sheet: ContextSheetState,
+    pub panic_epoch: u64,
+    pub pro_dj_link: ProDjLinkConfig,
+    pub midi: MidiConfig,
+    pub last_error: Option<ModelError>,
+}
+
+/// Builds the combined `FxPickerSheet` catalog across `[ALL | STOCK | STUDIO | PLUGIN]`,
+/// including the 6 Studio FX and all registered CLAP Instruments & Effects.
+pub fn filter_fx_picker_catalog(
+    clap_catalog: &[ClapPluginDescriptor],
+    tab: FxPickerTab,
+    category: FxCategoryChip,
+) -> Vec<FxPickerCatalogEntry> {
+    let mut out: Vec<FxPickerCatalogEntry> = Vec::new();
+    if tab != FxPickerTab::Plugin {
+        for entry in filter_builtin_fx_catalog(tab, category) {
+            out.push(FxPickerCatalogEntry::from(entry));
+        }
+    }
+    if (tab == FxPickerTab::All || tab == FxPickerTab::Plugin)
+        && (category == FxCategoryChip::All || category == FxCategoryChip::Utility)
+    {
+        for desc in clap_catalog {
+            out.push(FxPickerCatalogEntry::from(desc));
+        }
+    }
+    out
 }
 
 impl AppSnapshot {
@@ -761,11 +1023,32 @@ impl AppSnapshot {
             Some(ModalSnapshot::PowerSheet)
         } else if self.fx_picker.open {
             Some(ModalSnapshot::FxPicker)
+        } else if self.context_sheet.open {
+            Some(ModalSnapshot::ContextSheet)
         } else {
             self.toast
                 .as_ref()
                 .map(|msg| ModalSnapshot::Toast(msg.clone()))
         }
+    }
+
+    /// Returns the filtered `FxPickerSheet` catalog including built-in Stock/Studio FX
+    /// and registered CLAP Instruments & Effects.
+    pub fn fx_picker_catalog(
+        &self,
+        tab: FxPickerTab,
+        category: FxCategoryChip,
+    ) -> Vec<FxPickerCatalogEntry> {
+        filter_fx_picker_catalog(&self.clap_catalog, tab, category)
+    }
+
+    /// Returns entries for the currently active `fx_picker.(tab, category)` filter.
+    pub fn active_fx_picker_entries(&self) -> Vec<FxPickerCatalogEntry> {
+        filter_fx_picker_catalog(
+            &self.clap_catalog,
+            self.fx_picker.tab,
+            self.fx_picker.category,
+        )
     }
 }
 
@@ -797,6 +1080,18 @@ pub struct AppModel {
     mixer_level: MixerLevel,
     pattern_launch_scope: PatternLaunchScope,
     arm_mute_latch: ArmMuteLatchState,
+    arranger: ArrangerState,
+    wave_edit: WaveEditState,
+    prophet6: Prophet6State,
+    clap_catalog: Vec<ClapPluginDescriptor>,
+    clap_slots: BTreeMap<FxSlotTarget, ClapSlotRecord>,
+    clap_quarantine_reasons: BTreeMap<FxSlotTarget, String>,
+    context_sheet: ContextSheetState,
+    panic_epoch: u64,
+    pattern_clear_epoch: u64,
+    pro_dj_link: ProDjLinkConfig,
+    midi: MidiConfig,
+    last_error: Option<ModelError>,
     rack_layer_view: bool,
     shift_held: bool,
     knobs: [KnobParam; KNOB_COUNT],
@@ -807,6 +1102,10 @@ pub struct AppModel {
     revision: u64,
     undo_log: UndoLog,
     string_pool: Vec<String>,
+    arranger_undo_pool: Vec<ArrangerSection>,
+    slices_undo_pool: Vec<Vec<usize>>,
+    track_undo_pool: Vec<TrackModel>,
+    rack_undo_pool: Vec<RackModel>,
 }
 
 impl AppModel {
@@ -837,6 +1136,18 @@ impl AppModel {
             mixer_level: MixerLevel::Racks1To16,
             pattern_launch_scope: PatternLaunchScope::All,
             arm_mute_latch: ArmMuteLatchState::default(),
+            arranger: ArrangerState::new(),
+            wave_edit: WaveEditState::default(),
+            prophet6: Prophet6State::new(),
+            clap_catalog: Vec::new(),
+            clap_slots: BTreeMap::new(),
+            clap_quarantine_reasons: BTreeMap::new(),
+            context_sheet: ContextSheetState::new(),
+            panic_epoch: 0,
+            pattern_clear_epoch: 0,
+            pro_dj_link: ProDjLinkConfig::new(),
+            midi: MidiConfig::new(),
+            last_error: None,
             rack_layer_view: false,
             shift_held: false,
             knobs: DEFAULT_HOME_KNOBS,
@@ -847,6 +1158,10 @@ impl AppModel {
             revision: 0,
             undo_log: UndoLog::new(),
             string_pool: Vec::new(),
+            arranger_undo_pool: Vec::new(),
+            slices_undo_pool: Vec::new(),
+            track_undo_pool: Vec::new(),
+            rack_undo_pool: Vec::new(),
         }
     }
 
@@ -877,6 +1192,10 @@ impl AppModel {
         model.pattern_launch_scope = project.pattern_launch_scope;
         model.mixer_level = project.mixer_level;
         model.global_buses = project.global_buses;
+        model.arranger = project.arranger;
+        model.prophet6 = project.prophet6;
+        model.prophet6.pin133_locked_zero = true;
+        model.clap_slots = project.clap_slots;
         model.racks = racks_arc;
         model
     }
@@ -1041,6 +1360,92 @@ impl AppModel {
         &self.undo_log
     }
 
+    #[inline]
+    pub fn arranger(&self) -> &ArrangerState {
+        &self.arranger
+    }
+
+    #[inline]
+    pub fn wave_edit(&self) -> &WaveEditState {
+        &self.wave_edit
+    }
+
+    #[inline]
+    pub fn prophet6(&self) -> &Prophet6State {
+        &self.prophet6
+    }
+
+    #[inline]
+    pub fn clap_catalog(&self) -> &[ClapPluginDescriptor] {
+        &self.clap_catalog
+    }
+
+    #[inline]
+    pub fn clap_slots(&self) -> &BTreeMap<FxSlotTarget, ClapSlotRecord> {
+        &self.clap_slots
+    }
+
+    #[inline]
+    pub fn clap_slot(&self, target: FxSlotTarget) -> Option<&ClapSlotRecord> {
+        self.clap_slots.get(&target)
+    }
+
+    #[inline]
+    pub fn clap_quarantine_reason(&self, target: FxSlotTarget) -> Option<&str> {
+        self.clap_quarantine_reasons
+            .get(&target)
+            .map(String::as_str)
+    }
+
+    #[inline]
+    pub fn context_sheet(&self) -> &ContextSheetState {
+        &self.context_sheet
+    }
+
+    #[inline]
+    pub fn panic_epoch(&self) -> u64 {
+        self.panic_epoch
+    }
+
+    #[inline]
+    pub fn pattern_clear_epoch(&self) -> u64 {
+        self.pattern_clear_epoch
+    }
+
+    #[inline]
+    pub fn pro_dj_link(&self) -> &ProDjLinkConfig {
+        &self.pro_dj_link
+    }
+
+    #[inline]
+    pub fn midi(&self) -> &MidiConfig {
+        &self.midi
+    }
+
+    #[inline]
+    pub fn last_error(&self) -> Option<ModelError> {
+        self.last_error
+    }
+
+    /// Returns the combined `FxPickerSheet` catalog for `(tab, category)`,
+    /// including all 6 Studio FX and registered CLAP Instruments & Effects.
+    pub fn fx_picker_catalog(
+        &self,
+        tab: FxPickerTab,
+        category: FxCategoryChip,
+    ) -> Vec<FxPickerCatalogEntry> {
+        filter_fx_picker_catalog(&self.clap_catalog, tab, category)
+    }
+
+    /// Returns the entries for the currently active `fx_picker.(tab, category)` filter.
+    pub fn active_fx_picker_entries(&self) -> Vec<FxPickerCatalogEntry> {
+        filter_fx_picker_catalog(
+            &self.clap_catalog,
+            self.fx_picker.tab,
+            self.fx_picker.category,
+        )
+    }
+
     pub fn begin_tx(&mut self, label_id: u16) -> Result<u64, UndoError> {
         self.undo_log.begin_tx(label_id)
     }
@@ -1060,7 +1465,60 @@ impl AppModel {
         Ok(())
     }
 
+    #[inline]
+    fn is_stage_locked_destructive(cmd: &Command) -> bool {
+        matches!(cmd, Command::ResetProject | Command::LoadProject { .. })
+    }
+
+    /// Replaces the entire active project with `next`, refusing with `ModelError::StageLockActive`
+    /// when `pro_dj_link.stage_lock == true`.
+    pub fn try_replace_project(&mut self, next: AppModel) -> Result<(), ModelError> {
+        if self.pro_dj_link.stage_lock {
+            self.last_error = Some(ModelError::StageLockActive);
+            self.toast = Some("STAGE LOCK ACTIVE — PROJECT LOAD BLOCKED".to_owned());
+            self.revision = self.revision.wrapping_add(1);
+            return Err(ModelError::StageLockActive);
+        }
+        let saved_config = self.config;
+        let saved_pro_dj_link = self.pro_dj_link;
+        let saved_midi = self.midi;
+        let saved_catalog = self.clap_catalog.clone();
+        let next_rev = self.revision.wrapping_add(1);
+        *self = next;
+        self.config = saved_config;
+        self.pro_dj_link = saved_pro_dj_link;
+        self.midi = saved_midi;
+        if self.clap_catalog.is_empty() {
+            self.clap_catalog = saved_catalog;
+        }
+        self.prophet6.pin133_locked_zero = true;
+        self.last_error = None;
+        self.revision = next_rev;
+        Ok(())
+    }
+
+    /// Checked command dispatch returning `Err(ModelError::StageLockActive)` when
+    /// `pro_dj_link.stage_lock == true` and `cmd` is a destructive project-load/overwrite command.
+    pub fn try_dispatch(&mut self, cmd: Command) -> Result<(), ModelError> {
+        if self.pro_dj_link.stage_lock && Self::is_stage_locked_destructive(&cmd) {
+            self.last_error = Some(ModelError::StageLockActive);
+            self.toast = Some("STAGE LOCK ACTIVE — PROJECT LOAD BLOCKED".to_owned());
+            self.revision = self.revision.wrapping_add(1);
+            return Err(ModelError::StageLockActive);
+        }
+        self.last_error = None;
+        self.dispatch(cmd);
+        Ok(())
+    }
+
     pub fn dispatch(&mut self, cmd: Command) {
+        if self.pro_dj_link.stage_lock && Self::is_stage_locked_destructive(&cmd) {
+            self.last_error = Some(ModelError::StageLockActive);
+            self.toast = Some("STAGE LOCK ACTIVE — PROJECT LOAD BLOCKED".to_owned());
+            self.revision = self.revision.wrapping_add(1);
+            return;
+        }
+        self.last_error = None;
         match cmd {
             Command::Undo => {
                 if let Some(ops) = self.undo_log.undo() {
@@ -1450,10 +1908,329 @@ impl AppModel {
                 }
             }
 
+            // --- M2 Arranger non-reversible playback toggle ---
+            Command::ArrangerSetPlayingSong(playing) => {
+                if self.arranger.playing_song != playing {
+                    self.arranger.playing_song = playing;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+
+            // --- M2 Live Sampling & Wave Edit transport/target commands ---
+            Command::WaveEditLoadBuffer {
+                rack,
+                track,
+                total_frames,
+            } => {
+                self.wave_edit.source_rack = rack;
+                self.wave_edit.source_track = track;
+                self.wave_edit.total_frames = total_frames;
+                self.wave_edit.trim_start = 0;
+                self.wave_edit.trim_end = total_frames;
+                self.wave_edit.fade_in_frames = 0;
+                self.wave_edit.fade_out_frames = 0;
+                self.wave_edit.slice_markers.clear();
+                self.wave_edit.normalized = false;
+                self.wave_edit.reversed = false;
+                self.wave_edit.scale_pct = DEFAULT_WAVE_SCALE_PCT;
+                self.revision = self.revision.wrapping_add(1);
+            }
+            Command::WaveEditStartRecord => {
+                self.wave_edit.source_rack = self.focus.focused_rack;
+                self.wave_edit.source_track = self.focus.selected_track;
+                self.wave_edit.recording = true;
+                self.revision = self.revision.wrapping_add(1);
+            }
+            Command::WaveEditStopRecord => {
+                if self.wave_edit.recording || self.wave_edit.resample_armed {
+                    self.wave_edit.recording = false;
+                    self.wave_edit.resample_armed = false;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::WaveEditSetResampleArmed(armed) => {
+                if self.wave_edit.resample_armed != armed {
+                    self.wave_edit.resample_armed = armed;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+
+            // --- M2 CLAP Plugin Catalog, Opaque State & Quarantine (WF-13, INV-V3-17) ---
+            Command::RegisterClapPlugin(desc) => {
+                if !desc.is_valid() {
+                    return;
+                }
+                let plugin_id = desc.id.clone();
+                let abi_ok = desc.abi_verified;
+                if let Some(existing) = self.clap_catalog.iter_mut().find(|d| d.id == plugin_id) {
+                    *existing = desc;
+                } else if self.clap_catalog.len() < MAX_CLAP_CATALOG_ENTRIES {
+                    self.clap_catalog.push(desc);
+                } else {
+                    return;
+                }
+                // If an existing missing placeholder matches this now-verified plugin, restore it.
+                if abi_ok {
+                    let mut restored_targets: Vec<FxSlotTarget> = Vec::new();
+                    for (&target, rec) in self.clap_slots.iter_mut() {
+                        if rec.plugin_id == plugin_id && rec.missing && !rec.quarantined {
+                            rec.missing = false;
+                            rec.auto_bypassed = false;
+                            restored_targets.push(target);
+                        }
+                    }
+                    for target in restored_targets {
+                        if let Some(&cur) = self.fx_slot(target) {
+                            let mut next = cur;
+                            next.bypassed = false;
+                            self.set_fx_slot_state(target, next);
+                        }
+                    }
+                }
+                self.revision = self.revision.wrapping_add(1);
+            }
+            Command::SetClapSlotOpaqueState {
+                target,
+                plugin_id,
+                state,
+                missing,
+            } => {
+                if !target.is_valid_slot()
+                    || plugin_id.is_empty()
+                    || plugin_id.len() > 128
+                    || plugin_id.contains('\0')
+                    || state.len() > MAX_CLAP_OPAQUE_STATE_BYTES
+                {
+                    return;
+                }
+                let prev = self.clap_slots.get(&target);
+                let same_plugin = prev.is_some_and(|p| p.plugin_id == plugin_id);
+                let quarantined = same_plugin && prev.is_some_and(|p| p.quarantined);
+                let remote_values = if same_plugin {
+                    prev.map(|p| p.remote_values)
+                        .unwrap_or([DEFAULT_FX_PARAM; CLAP_REMOTE_CONTROL_COUNT])
+                } else {
+                    [DEFAULT_FX_PARAM; CLAP_REMOTE_CONTROL_COUNT]
+                };
+                let auto_bypassed = missing || quarantined;
+                let desc_id = clap_descriptor_id(&plugin_id);
+                self.clap_slots.insert(
+                    target,
+                    ClapSlotRecord {
+                        plugin_id,
+                        opaque_state: state,
+                        missing,
+                        quarantined,
+                        auto_bypassed,
+                        remote_values,
+                    },
+                );
+                let mut slot_state = self
+                    .fx_slot(target)
+                    .copied()
+                    .unwrap_or_else(FxSlotState::empty);
+                slot_state.descriptor = Some(desc_id);
+                if auto_bypassed {
+                    slot_state.bypassed = true;
+                }
+                self.set_fx_slot_state(target, slot_state);
+                self.revision = self.revision.wrapping_add(1);
+            }
+            Command::SetClapSlotQuarantined { target, reason } => {
+                if !target.is_valid_slot() {
+                    return;
+                }
+                let clean_reason: String =
+                    reason.chars().filter(|&c| c != '\0').take(256).collect();
+                let entry = self
+                    .clap_slots
+                    .entry(target)
+                    .or_insert_with(|| ClapSlotRecord::new("quarantined.clap", Vec::new(), false));
+                entry.quarantined = true;
+                entry.auto_bypassed = true;
+                if let Some(&cur) = self.fx_slot(target) {
+                    let mut next = cur;
+                    next.bypassed = true;
+                    self.set_fx_slot_state(target, next);
+                }
+                self.clap_quarantine_reasons
+                    .insert(target, clean_reason.clone());
+                self.toast = Some(if clean_reason.is_empty() {
+                    "CLAP PLUGIN QUARANTINED".to_owned()
+                } else {
+                    format!("CLAP QUARANTINED: {clean_reason}")
+                });
+                self.revision = self.revision.wrapping_add(1);
+            }
+
+            // --- M2 1-Hand Context Action Sheet (SHIFT + SelectorPush) ---
+            Command::OpenContextSheet => {
+                self.context_sheet.open = true;
+                self.context_sheet.selected = 0;
+                self.revision = self.revision.wrapping_add(1);
+            }
+            Command::CloseContextSheet => {
+                if self.context_sheet.open {
+                    self.context_sheet.open = false;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::SelectContextAction(idx) => {
+                let clamped = idx.min(ContextAction::ALL.len() - 1);
+                if self.context_sheet.selected != clamped {
+                    self.context_sheet.selected = clamped;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::ExecuteContextAction(ContextAction::CopyTrack) => {
+                let rack = self.focus.focused_rack;
+                let track = self.focus.selected_track;
+                self.context_sheet.clipboard_track = Some(self.track(rack, track).clone());
+                self.context_sheet.open = false;
+                self.toast = Some("TRACK COPIED".to_owned());
+                self.revision = self.revision.wrapping_add(1);
+            }
+
+            // --- M2 Global Panic (SHIFT + STOP) ---
+            Command::GlobalPanic => {
+                self.panic_epoch = self.panic_epoch.wrapping_add(1);
+                self.playing = false;
+                self.arranger.playing_song = false;
+                self.arm_mute_latch.clear();
+                {
+                    let racks = Arc::make_mut(&mut self.racks);
+                    for r in racks.iter_mut() {
+                        r.queued_pattern = None;
+                    }
+                }
+                self.wave_edit.recording = false;
+                self.wave_edit.resample_armed = false;
+                self.sample_browser.preview_active = false;
+                self.toast = Some("PANIC — ALL SOUND OFF".to_owned());
+                self.revision = self.revision.wrapping_add(1);
+            }
+
+            // --- M2 Pro DJ Link & MIDI State (WF-17) ---
+            Command::SetProDjLinkConfig(cfg) => {
+                let clean = cfg.sanitized();
+                if self.pro_dj_link != clean {
+                    self.pro_dj_link = clean;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::SetProDjLinkEnabled(enabled) => {
+                if self.pro_dj_link.enabled != enabled {
+                    self.pro_dj_link.enabled = enabled;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::SetSyncGuard(sync_guard) => {
+                if self.pro_dj_link.sync_guard != sync_guard {
+                    self.pro_dj_link.sync_guard = sync_guard;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::SetStageLock(stage_lock) => {
+                if self.pro_dj_link.stage_lock != stage_lock {
+                    self.pro_dj_link.stage_lock = stage_lock;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::UpdateProDjLinkTelemetry {
+                peer_count,
+                master_bpm_x100,
+                beat_phase,
+            } => {
+                let mut next = self.pro_dj_link;
+                next.peer_count = peer_count;
+                next.master_bpm_x100 = master_bpm_x100;
+                next.beat_phase = beat_phase;
+                let clean = next.sanitized();
+                if self.pro_dj_link != clean {
+                    self.pro_dj_link = clean;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::SetMidiConfig(cfg) => {
+                if self.midi != cfg {
+                    self.midi = cfg;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::SetMidiDinIn(v) => {
+                if self.midi.din_in != v {
+                    self.midi.din_in = v;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::SetMidiDinOut(v) => {
+                if self.midi.din_out != v {
+                    self.midi.din_out = v;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::SetMidiUsbBIn(v) => {
+                if self.midi.usb_b_in != v {
+                    self.midi.usb_b_in = v;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::SetMidiUsbBOut(v) => {
+                if self.midi.usb_b_out != v {
+                    self.midi.usb_b_out = v;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::SetMidiClockTx(v) => {
+                if self.midi.clock_tx != v {
+                    self.midi.clock_tx = v;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::SetMidiClockRx(v) => {
+                if self.midi.clock_rx != v {
+                    self.midi.clock_rx = v;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::ResetProject => {
+                let fresh = Self::with_config(self.config);
+                let _ = self.try_replace_project(fresh);
+            }
+            Command::LoadProject { project_name } => {
+                if project_name.is_empty()
+                    || project_name.len() > 128
+                    || project_name.contains('\0')
+                {
+                    return;
+                }
+                let mut fresh = Self::with_config(self.config);
+                fresh.project_name = project_name;
+                let _ = self.try_replace_project(fresh);
+            }
+
             reversible => {
+                let context_toast = match &reversible {
+                    Command::ExecuteContextAction(action) => Some(*action),
+                    _ => None,
+                };
                 if let Some(op) = self.build_reversible_op(reversible) {
                     self.apply_op_after(op);
                     self.record_op(op);
+                    if let Some(action) = context_toast {
+                        self.context_sheet.open = false;
+                        self.toast = Some(match action {
+                            ContextAction::CopyTrack => "TRACK COPIED".to_owned(),
+                            ContextAction::PasteTrack => "TRACK PASTED".to_owned(),
+                            ContextAction::ClearTrack => "TRACK CLEARED".to_owned(),
+                            ContextAction::DuplicateRack => "RACK DUPLICATED".to_owned(),
+                            ContextAction::ClearPattern => "PATTERN CLEARED".to_owned(),
+                            ContextAction::AssignProphet6 => "PROPHET-6 ASSIGNED".to_owned(),
+                        });
+                    }
+                    self.revision = self.revision.wrapping_add(1);
+                } else if context_toast.is_some() && self.context_sheet.open {
+                    self.context_sheet.open = false;
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -1493,6 +2270,16 @@ impl AppModel {
             mixer_level: self.mixer_level,
             pattern_launch_scope: self.pattern_launch_scope,
             arm_mute_latch: self.arm_mute_latch,
+            arranger: self.arranger.clone(),
+            wave_edit: self.wave_edit.clone(),
+            prophet6: self.prophet6,
+            clap_catalog: self.clap_catalog.clone(),
+            clap_slots: self.clap_slots.clone(),
+            context_sheet: self.context_sheet.clone(),
+            panic_epoch: self.panic_epoch,
+            pro_dj_link: self.pro_dj_link,
+            midi: self.midi,
+            last_error: self.last_error,
         }
     }
 
@@ -1510,6 +2297,49 @@ impl AppModel {
             .get(id as usize)
             .cloned()
             .unwrap_or_default()
+    }
+
+    fn push_arranger_undo(&mut self, section: ArrangerSection) -> u32 {
+        let id = self.arranger_undo_pool.len() as u32;
+        self.arranger_undo_pool.push(section);
+        id
+    }
+
+    fn resolve_arranger_undo(&self, id: u32) -> Option<ArrangerSection> {
+        self.arranger_undo_pool.get(id as usize).cloned()
+    }
+
+    fn push_slices_undo(&mut self, slices: Vec<usize>) -> u32 {
+        let id = self.slices_undo_pool.len() as u32;
+        self.slices_undo_pool.push(slices);
+        id
+    }
+
+    fn resolve_slices_undo(&self, id: u32) -> Vec<usize> {
+        self.slices_undo_pool
+            .get(id as usize)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn push_track_undo(&mut self, track: TrackModel) -> u32 {
+        let id = self.track_undo_pool.len() as u32;
+        self.track_undo_pool.push(track);
+        id
+    }
+
+    fn resolve_track_undo(&self, id: u32) -> Option<TrackModel> {
+        self.track_undo_pool.get(id as usize).cloned()
+    }
+
+    fn push_rack_undo(&mut self, rack: RackModel) -> u32 {
+        let id = self.rack_undo_pool.len() as u32;
+        self.rack_undo_pool.push(rack);
+        id
+    }
+
+    fn resolve_rack_undo(&self, id: u32) -> Option<RackModel> {
+        self.rack_undo_pool.get(id as usize).cloned()
     }
 
     fn commit_arm_mute_latch(&mut self) {
@@ -1587,6 +2417,11 @@ impl AppModel {
         }
         if self.fx_picker.open {
             self.fx_picker.open = false;
+            self.revision = self.revision.wrapping_add(1);
+            return;
+        }
+        if self.context_sheet.open {
+            self.context_sheet.open = false;
             self.revision = self.revision.wrapping_add(1);
             return;
         }
@@ -2122,6 +2957,322 @@ impl AppModel {
                     })
                 }
             }
+
+            // --- M2 Arranger 4x4 Visual Rack Mask (all undoable!) ---
+            Command::ArrangerAddSection => {
+                if self.arranger.sections.len() >= MAX_ARRANGER_SECTIONS {
+                    return None;
+                }
+                let index = self.arranger.sections.len();
+                let sec = ArrangerSection::new(format!("SEC {:02}", index + 1));
+                let section_pool_id = self.push_arranger_undo(sec);
+                Some(ReversibleOp::ArrangerAddSection {
+                    index,
+                    section_pool_id,
+                    before_active: self.arranger.active_section,
+                    after_active: index,
+                })
+            }
+            Command::ArrangerRemoveSection(index) => {
+                let existing = self.arranger.sections.get(index)?.clone();
+                let section_pool_id = self.push_arranger_undo(existing);
+                let remaining = self.arranger.sections.len().saturating_sub(1);
+                let after_active = if remaining == 0 {
+                    0
+                } else {
+                    self.arranger.active_section.min(remaining - 1)
+                };
+                Some(ReversibleOp::ArrangerRemoveSection {
+                    index,
+                    section_pool_id,
+                    before_active: self.arranger.active_section,
+                    after_active,
+                })
+            }
+            Command::ArrangerToggleRackMask { section, rack } => {
+                let before = self.arranger.sections.get(section)?.rack_mask;
+                let after = before ^ (1u16 << rack.index());
+                Some(ReversibleOp::ArrangerSectionRackMask {
+                    section,
+                    before,
+                    after,
+                })
+            }
+            Command::ArrangerSetSectionBars { section, bars } => {
+                let before = self.arranger.sections.get(section)?.bars;
+                let after = ArrangerSection::clamp_bars(bars);
+                if before == after {
+                    None
+                } else {
+                    Some(ReversibleOp::ArrangerSectionBars {
+                        section,
+                        before,
+                        after,
+                    })
+                }
+            }
+            Command::ArrangerSetRackPattern {
+                section,
+                rack,
+                pattern,
+            } => {
+                let before = self.arranger.sections.get(section)?.rack_pattern(rack);
+                let after = pattern.min(MAX_PATTERN_INDEX);
+                if before == after {
+                    None
+                } else {
+                    Some(ReversibleOp::ArrangerSectionRackPattern {
+                        section,
+                        rack,
+                        before,
+                        after,
+                    })
+                }
+            }
+            Command::ArrangerSetTempoOverride {
+                section,
+                tempo_override_x100,
+            } => {
+                let before = self.arranger.sections.get(section)?.tempo_override_x100;
+                let after = tempo_override_x100.map(ArrangerSection::clamp_tempo_override);
+                if before == after {
+                    None
+                } else {
+                    Some(ReversibleOp::ArrangerSectionTempoOverride {
+                        section,
+                        before,
+                        after,
+                    })
+                }
+            }
+            Command::ArrangerSelectSection(idx) => {
+                if idx >= self.arranger.sections.len() || idx == self.arranger.active_section {
+                    None
+                } else {
+                    Some(ReversibleOp::ArrangerActiveSection {
+                        before: self.arranger.active_section,
+                        after: idx,
+                    })
+                }
+            }
+
+            // --- M2 Wave Edit reversible operations ---
+            Command::WaveEditTrim { start, end } => {
+                let before_total = self.wave_edit.total_frames;
+                let before_start = self.wave_edit.trim_start;
+                let before_end = self.wave_edit.trim_end;
+                let (after_total, after_start, after_end) = if before_total > 0 {
+                    let clamped_end = end.min(before_total);
+                    let clamped_start = start.min(clamped_end);
+                    (before_total, clamped_start, clamped_end)
+                } else {
+                    let clamped_start = start.min(end);
+                    (end, clamped_start, end)
+                };
+                if before_total == after_total
+                    && before_start == after_start
+                    && before_end == after_end
+                {
+                    None
+                } else {
+                    Some(ReversibleOp::WaveEditTrim {
+                        before_total,
+                        after_total,
+                        before_start,
+                        after_start,
+                        before_end,
+                        after_end,
+                    })
+                }
+            }
+            Command::WaveEditNormalize => {
+                if self.wave_edit.normalized {
+                    None
+                } else {
+                    Some(ReversibleOp::WaveEditNormalized {
+                        before: false,
+                        after: true,
+                    })
+                }
+            }
+            Command::WaveEditFade {
+                fade_in_frames,
+                fade_out_frames,
+            } => {
+                let max_len = if self.wave_edit.active_frames() > 0 {
+                    self.wave_edit.active_frames()
+                } else {
+                    self.wave_edit.total_frames
+                };
+                let (after_in, after_out) = if max_len > 0 {
+                    (fade_in_frames.min(max_len), fade_out_frames.min(max_len))
+                } else {
+                    (fade_in_frames, fade_out_frames)
+                };
+                if after_in == self.wave_edit.fade_in_frames
+                    && after_out == self.wave_edit.fade_out_frames
+                {
+                    None
+                } else {
+                    Some(ReversibleOp::WaveEditFade {
+                        before_in: self.wave_edit.fade_in_frames,
+                        after_in,
+                        before_out: self.wave_edit.fade_out_frames,
+                        after_out,
+                    })
+                }
+            }
+            Command::WaveEditReverse => Some(ReversibleOp::WaveEditReversed {
+                before: self.wave_edit.reversed,
+                after: !self.wave_edit.reversed,
+            }),
+            Command::WaveEditAutoSlice(markers) => {
+                let sanitized =
+                    WaveEditState::sanitize_slice_markers(markers, self.wave_edit.total_frames);
+                if sanitized == self.wave_edit.slice_markers {
+                    None
+                } else {
+                    let before_slices = self.wave_edit.slice_markers.clone();
+                    let before_pool_id = self.push_slices_undo(before_slices);
+                    let after_pool_id = self.push_slices_undo(sanitized);
+                    Some(ReversibleOp::WaveEditSlices {
+                        before_pool_id,
+                        after_pool_id,
+                    })
+                }
+            }
+            Command::WaveEditScale(pct) => {
+                let after = WaveEditState::clamp_scale_pct(pct);
+                if after == self.wave_edit.scale_pct {
+                    None
+                } else {
+                    Some(ReversibleOp::WaveEditScale {
+                        before: self.wave_edit.scale_pct,
+                        after,
+                    })
+                }
+            }
+
+            // --- M2 Prophet-6 AFS Exclusive Arbitration ---
+            Command::Prophet6Claim(owner) => {
+                if owner == self.prophet6.owner {
+                    None
+                } else {
+                    Some(ReversibleOp::Prophet6Owner {
+                        before: self.prophet6.owner,
+                        after: owner,
+                    })
+                }
+            }
+            Command::Prophet6Release => {
+                if self.prophet6.owner == Prophet6Owner::None {
+                    None
+                } else {
+                    Some(ReversibleOp::Prophet6Owner {
+                        before: self.prophet6.owner,
+                        after: Prophet6Owner::None,
+                    })
+                }
+            }
+            Command::Prophet6SetParam { index, value } => {
+                let before_val = self.prophet6.param(index)?;
+                let after_val = Prophet6State::sanitize_param(index, value)?;
+                if before_val.to_bits() == after_val.to_bits() {
+                    None
+                } else {
+                    Some(ReversibleOp::Prophet6ParamBits {
+                        index,
+                        before: before_val.to_bits(),
+                        after: after_val.to_bits(),
+                    })
+                }
+            }
+            Command::Prophet6SetBypass(bypassed) => {
+                if self.prophet6.bypassed == bypassed {
+                    None
+                } else {
+                    Some(ReversibleOp::Prophet6Bypass {
+                        before: self.prophet6.bypassed,
+                        after: bypassed,
+                    })
+                }
+            }
+
+            // --- M2 Context Action Sheet undoable actions ---
+            Command::ExecuteContextAction(action) => {
+                let rack = self.focus.focused_rack;
+                let track = self.focus.selected_track;
+                match action {
+                    ContextAction::CopyTrack => None,
+                    ContextAction::PasteTrack => {
+                        let pasted = self.context_sheet.clipboard_track.clone()?;
+                        let before_trk = self.track(rack, track).clone();
+                        if before_trk == pasted {
+                            return None;
+                        }
+                        let before_pool_id = self.push_track_undo(before_trk);
+                        let after_pool_id = self.push_track_undo(pasted);
+                        Some(ReversibleOp::TrackReplace {
+                            rack,
+                            track,
+                            before_pool_id,
+                            after_pool_id,
+                        })
+                    }
+                    ContextAction::ClearTrack => {
+                        let before_trk = self.track(rack, track).clone();
+                        let cleared = TrackModel::new(track.index());
+                        if before_trk == cleared {
+                            return None;
+                        }
+                        let before_pool_id = self.push_track_undo(before_trk);
+                        let after_pool_id = self.push_track_undo(cleared);
+                        Some(ReversibleOp::TrackReplace {
+                            rack,
+                            track,
+                            before_pool_id,
+                            after_pool_id,
+                        })
+                    }
+                    ContextAction::DuplicateRack => {
+                        let dst_idx = (rack.index() + 1) % RACK_COUNT;
+                        let dst_rack = RackId::clamped(dst_idx as u8);
+                        let before_rack = self.rack(dst_rack).clone();
+                        let duplicated = self.rack(rack).clone();
+                        let before_pool_id = self.push_rack_undo(before_rack);
+                        let after_pool_id = self.push_rack_undo(duplicated);
+                        Some(ReversibleOp::RackReplace {
+                            rack: dst_rack,
+                            before_pool_id,
+                            after_pool_id,
+                        })
+                    }
+                    ContextAction::ClearPattern => {
+                        let before_len = self.track(rack, track).pattern_length;
+                        let before_epoch = self.pattern_clear_epoch;
+                        let after_epoch = before_epoch.wrapping_add(1);
+                        Some(ReversibleOp::ClearPattern {
+                            rack,
+                            track,
+                            before_len,
+                            after_len: DEFAULT_PATTERN_LENGTH,
+                            before_epoch,
+                            after_epoch,
+                        })
+                    }
+                    ContextAction::AssignProphet6 => {
+                        let target_owner = Prophet6Owner::Track(rack, track);
+                        if self.prophet6.owner == target_owner {
+                            None
+                        } else {
+                            Some(ReversibleOp::Prophet6Owner {
+                                before: self.prophet6.owner,
+                                after: target_owner,
+                            })
+                        }
+                    }
+                }
+            }
             _ => None,
         }
     }
@@ -2325,6 +3476,139 @@ impl AppModel {
             }
             ReversibleOp::BpmX100 { after, .. } => self.bpm_x100 = after,
             ReversibleOp::KnobValue { col, after, .. } => self.set_knob_value(col, after),
+            ReversibleOp::ArrangerAddSection {
+                index,
+                section_pool_id,
+                after_active,
+                ..
+            } => {
+                if let Some(sec) = self.resolve_arranger_undo(section_pool_id) {
+                    let pos = index.min(self.arranger.sections.len());
+                    self.arranger.sections.insert(pos, sec);
+                    self.arranger.active_section =
+                        after_active.min(self.arranger.sections.len().saturating_sub(1));
+                }
+            }
+            ReversibleOp::ArrangerRemoveSection {
+                index,
+                after_active,
+                ..
+            } => {
+                if index < self.arranger.sections.len() {
+                    let _ = self.arranger.sections.remove(index);
+                }
+                if self.arranger.sections.is_empty() {
+                    self.arranger.active_section = 0;
+                } else {
+                    self.arranger.active_section =
+                        after_active.min(self.arranger.sections.len() - 1);
+                }
+            }
+            ReversibleOp::ArrangerSectionRackMask { section, after, .. } => {
+                if let Some(sec) = self.arranger.sections.get_mut(section) {
+                    sec.rack_mask = after;
+                }
+            }
+            ReversibleOp::ArrangerSectionBars { section, after, .. } => {
+                if let Some(sec) = self.arranger.sections.get_mut(section) {
+                    sec.bars = after;
+                }
+            }
+            ReversibleOp::ArrangerSectionRackPattern {
+                section,
+                rack,
+                after,
+                ..
+            } => {
+                if let Some(sec) = self.arranger.sections.get_mut(section) {
+                    sec.set_rack_pattern(rack, after);
+                }
+            }
+            ReversibleOp::ArrangerSectionTempoOverride { section, after, .. } => {
+                if let Some(sec) = self.arranger.sections.get_mut(section) {
+                    sec.tempo_override_x100 = after;
+                }
+            }
+            ReversibleOp::ArrangerActiveSection { after, .. } => {
+                if after < self.arranger.sections.len() {
+                    self.arranger.active_section = after;
+                }
+            }
+            ReversibleOp::WaveEditTrim {
+                after_total,
+                after_start,
+                after_end,
+                ..
+            } => {
+                self.wave_edit.total_frames = after_total;
+                self.wave_edit.trim_start = after_start;
+                self.wave_edit.trim_end = after_end;
+            }
+            ReversibleOp::WaveEditNormalized { after, .. } => {
+                self.wave_edit.normalized = after;
+            }
+            ReversibleOp::WaveEditFade {
+                after_in,
+                after_out,
+                ..
+            } => {
+                self.wave_edit.fade_in_frames = after_in;
+                self.wave_edit.fade_out_frames = after_out;
+            }
+            ReversibleOp::WaveEditReversed { after, .. } => {
+                self.wave_edit.reversed = after;
+            }
+            ReversibleOp::WaveEditSlices { after_pool_id, .. } => {
+                self.wave_edit.slice_markers = self.resolve_slices_undo(after_pool_id);
+            }
+            ReversibleOp::WaveEditScale { after, .. } => {
+                self.wave_edit.scale_pct = after;
+            }
+            ReversibleOp::Prophet6Owner { after, .. } => {
+                self.prophet6.owner = after;
+                self.prophet6.pin133_locked_zero = true;
+            }
+            ReversibleOp::Prophet6ParamBits { index, after, .. } => {
+                let _ = self.prophet6.set_param(index, f32::from_bits(after));
+                self.prophet6.pin133_locked_zero = true;
+            }
+            ReversibleOp::Prophet6Bypass { after, .. } => {
+                self.prophet6.bypassed = after;
+                self.prophet6.pin133_locked_zero = true;
+            }
+            ReversibleOp::TrackReplace {
+                rack,
+                track,
+                after_pool_id,
+                ..
+            } => {
+                if let Some(next_trk) = self.resolve_track_undo(after_pool_id) {
+                    let racks = Arc::make_mut(&mut self.racks);
+                    racks[rack.index()].tracks[track.index()] = next_trk;
+                }
+            }
+            ReversibleOp::RackReplace {
+                rack,
+                after_pool_id,
+                ..
+            } => {
+                if let Some(next_rack) = self.resolve_rack_undo(after_pool_id) {
+                    let racks = Arc::make_mut(&mut self.racks);
+                    racks[rack.index()] = next_rack;
+                }
+            }
+            ReversibleOp::ClearPattern {
+                rack,
+                track,
+                after_len,
+                after_epoch,
+                ..
+            } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].queued_pattern = None;
+                racks[rack.index()].tracks[track.index()].pattern_length = after_len;
+                self.pattern_clear_epoch = after_epoch;
+            }
         }
     }
 
@@ -2490,6 +3774,144 @@ impl AppModel {
             }
             ReversibleOp::BpmX100 { before, .. } => self.bpm_x100 = before,
             ReversibleOp::KnobValue { col, before, .. } => self.set_knob_value(col, before),
+            ReversibleOp::ArrangerAddSection {
+                index,
+                before_active,
+                ..
+            } => {
+                if index < self.arranger.sections.len() {
+                    let _ = self.arranger.sections.remove(index);
+                }
+                if self.arranger.sections.is_empty() {
+                    self.arranger.active_section = 0;
+                } else {
+                    self.arranger.active_section =
+                        before_active.min(self.arranger.sections.len() - 1);
+                }
+            }
+            ReversibleOp::ArrangerRemoveSection {
+                index,
+                section_pool_id,
+                before_active,
+                ..
+            } => {
+                if let Some(sec) = self.resolve_arranger_undo(section_pool_id) {
+                    let pos = index.min(self.arranger.sections.len());
+                    self.arranger.sections.insert(pos, sec);
+                    self.arranger.active_section =
+                        before_active.min(self.arranger.sections.len().saturating_sub(1));
+                }
+            }
+            ReversibleOp::ArrangerSectionRackMask {
+                section, before, ..
+            } => {
+                if let Some(sec) = self.arranger.sections.get_mut(section) {
+                    sec.rack_mask = before;
+                }
+            }
+            ReversibleOp::ArrangerSectionBars {
+                section, before, ..
+            } => {
+                if let Some(sec) = self.arranger.sections.get_mut(section) {
+                    sec.bars = before;
+                }
+            }
+            ReversibleOp::ArrangerSectionRackPattern {
+                section,
+                rack,
+                before,
+                ..
+            } => {
+                if let Some(sec) = self.arranger.sections.get_mut(section) {
+                    sec.set_rack_pattern(rack, before);
+                }
+            }
+            ReversibleOp::ArrangerSectionTempoOverride {
+                section, before, ..
+            } => {
+                if let Some(sec) = self.arranger.sections.get_mut(section) {
+                    sec.tempo_override_x100 = before;
+                }
+            }
+            ReversibleOp::ArrangerActiveSection { before, .. } => {
+                if before < self.arranger.sections.len() {
+                    self.arranger.active_section = before;
+                }
+            }
+            ReversibleOp::WaveEditTrim {
+                before_total,
+                before_start,
+                before_end,
+                ..
+            } => {
+                self.wave_edit.total_frames = before_total;
+                self.wave_edit.trim_start = before_start;
+                self.wave_edit.trim_end = before_end;
+            }
+            ReversibleOp::WaveEditNormalized { before, .. } => {
+                self.wave_edit.normalized = before;
+            }
+            ReversibleOp::WaveEditFade {
+                before_in,
+                before_out,
+                ..
+            } => {
+                self.wave_edit.fade_in_frames = before_in;
+                self.wave_edit.fade_out_frames = before_out;
+            }
+            ReversibleOp::WaveEditReversed { before, .. } => {
+                self.wave_edit.reversed = before;
+            }
+            ReversibleOp::WaveEditSlices { before_pool_id, .. } => {
+                self.wave_edit.slice_markers = self.resolve_slices_undo(before_pool_id);
+            }
+            ReversibleOp::WaveEditScale { before, .. } => {
+                self.wave_edit.scale_pct = before;
+            }
+            ReversibleOp::Prophet6Owner { before, .. } => {
+                self.prophet6.owner = before;
+                self.prophet6.pin133_locked_zero = true;
+            }
+            ReversibleOp::Prophet6ParamBits { index, before, .. } => {
+                let _ = self.prophet6.set_param(index, f32::from_bits(before));
+                self.prophet6.pin133_locked_zero = true;
+            }
+            ReversibleOp::Prophet6Bypass { before, .. } => {
+                self.prophet6.bypassed = before;
+                self.prophet6.pin133_locked_zero = true;
+            }
+            ReversibleOp::TrackReplace {
+                rack,
+                track,
+                before_pool_id,
+                ..
+            } => {
+                if let Some(prev_trk) = self.resolve_track_undo(before_pool_id) {
+                    let racks = Arc::make_mut(&mut self.racks);
+                    racks[rack.index()].tracks[track.index()] = prev_trk;
+                }
+            }
+            ReversibleOp::RackReplace {
+                rack,
+                before_pool_id,
+                ..
+            } => {
+                if let Some(prev_rack) = self.resolve_rack_undo(before_pool_id) {
+                    let racks = Arc::make_mut(&mut self.racks);
+                    racks[rack.index()] = prev_rack;
+                }
+            }
+            ReversibleOp::ClearPattern {
+                rack,
+                track,
+                before_len,
+                before_epoch,
+                ..
+            } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                racks[rack.index()].tracks[track.index()].pattern_length = before_len;
+                self.pattern_clear_epoch = before_epoch;
+            }
         }
     }
 }
@@ -3008,5 +4430,434 @@ mod tests {
         assert!(!model.rack(r0).mute);
         assert!(!model.rack(r2).mute);
         assert!(!model.track(r1, t3).mute);
+    }
+
+    #[test]
+    fn m2_arranger_4x4_rack_mask_and_full_undo_redo() {
+        let mut model = AppModel::new();
+        let r0 = RackId::from_const(0);
+        let r1 = RackId::from_const(1);
+        let r2 = RackId::from_const(2);
+
+        model.dispatch(Command::ArrangerAddSection);
+        model.dispatch(Command::ArrangerAddSection);
+        model.dispatch(Command::ArrangerAddSection);
+        assert_eq!(model.arranger().sections.len(), 3);
+        assert_eq!(model.arranger().active_section, 2);
+
+        model.dispatch(Command::ArrangerSelectSection(0));
+        assert_eq!(model.arranger().active_section, 0);
+        model.dispatch(Command::ArrangerToggleRackMask {
+            section: 0,
+            rack: r0,
+        });
+        model.dispatch(Command::ArrangerToggleRackMask {
+            section: 1,
+            rack: r0,
+        });
+        model.dispatch(Command::ArrangerToggleRackMask {
+            section: 1,
+            rack: r1,
+        });
+        model.dispatch(Command::ArrangerSetSectionBars {
+            section: 1,
+            bars: 16,
+        });
+        model.dispatch(Command::ArrangerSetRackPattern {
+            section: 1,
+            rack: r1,
+            pattern: 5,
+        });
+        model.dispatch(Command::ArrangerSetTempoOverride {
+            section: 1,
+            tempo_override_x100: Some(13_200),
+        });
+
+        assert_eq!(model.arranger().sections[0].rack_mask, 0b0001);
+        assert_eq!(model.arranger().sections[1].rack_mask, 0b0011);
+        assert_eq!(model.arranger().sections[1].bars, 16);
+        assert_eq!(model.arranger().sections[1].rack_patterns[1], 5);
+        assert_eq!(
+            model.arranger().sections[1].tempo_override_x100,
+            Some(13_200)
+        );
+
+        // Undo tempo, pattern, bars, rack mask, select, add section!
+        model.dispatch(Command::Undo);
+        assert_eq!(model.arranger().sections[1].tempo_override_x100, None);
+        model.dispatch(Command::Undo);
+        assert_eq!(model.arranger().sections[1].rack_patterns[1], 0);
+        model.dispatch(Command::Undo);
+        assert_eq!(model.arranger().sections[1].bars, DEFAULT_SECTION_BARS);
+        model.dispatch(Command::Undo);
+        assert_eq!(model.arranger().sections[1].rack_mask, 0b0001);
+        model.dispatch(Command::Redo);
+        assert_eq!(model.arranger().sections[1].rack_mask, 0b0011);
+
+        // Toggle rack 2 then verify ArrangerAddSection undo shrinks sections cleanly.
+        model.dispatch(Command::ArrangerToggleRackMask {
+            section: 2,
+            rack: r2,
+        });
+        assert!(model.arranger().sections[2].is_rack_enabled(r2));
+        model.dispatch(Command::ArrangerAddSection);
+        assert_eq!(model.arranger().sections.len(), 4);
+        model.dispatch(Command::Undo);
+        assert_eq!(model.arranger().sections.len(), 3);
+        model.dispatch(Command::Redo);
+        assert_eq!(model.arranger().sections.len(), 4);
+    }
+
+    #[test]
+    fn m2_wave_edit_record_trim_norm_fade_reverse_slice_scale_and_undo() {
+        let mut model = AppModel::new();
+        let r1 = RackId::from_const(1);
+        let t2 = TrackId::from_const(2);
+
+        model.dispatch(Command::WaveEditLoadBuffer {
+            rack: r1,
+            track: t2,
+            total_frames: 44_100,
+        });
+        model.dispatch(Command::WaveEditStartRecord);
+        assert!(model.wave_edit().recording);
+        model.dispatch(Command::WaveEditStopRecord);
+        assert!(!model.wave_edit().recording);
+
+        model.dispatch(Command::WaveEditTrim {
+            start: 1_000,
+            end: 22_050,
+        });
+        assert_eq!(model.wave_edit().trim_start, 1_000);
+        assert_eq!(model.wave_edit().trim_end, 22_050);
+
+        model.dispatch(Command::WaveEditNormalize);
+        assert!(model.wave_edit().normalized);
+
+        model.dispatch(Command::WaveEditFade {
+            fade_in_frames: 512,
+            fade_out_frames: 1_024,
+        });
+        assert_eq!(model.wave_edit().fade_in_frames, 512);
+        assert_eq!(model.wave_edit().fade_out_frames, 1_024);
+
+        model.dispatch(Command::WaveEditReverse);
+        assert!(model.wave_edit().reversed);
+
+        model.dispatch(Command::WaveEditAutoSlice(vec![
+            12_000, 4_000, 4_000, 99_999, 8_000,
+        ]));
+        assert_eq!(model.wave_edit().slice_markers, vec![4_000, 8_000, 12_000]);
+
+        model.dispatch(Command::WaveEditScale(150));
+        assert_eq!(model.wave_edit().scale_pct, 150);
+
+        // Undo reverses scale -> slice -> reverse -> fade -> normalize -> trim cleanly!
+        model.dispatch(Command::Undo);
+        assert_eq!(model.wave_edit().scale_pct, DEFAULT_WAVE_SCALE_PCT);
+        model.dispatch(Command::Undo);
+        assert!(model.wave_edit().slice_markers.is_empty());
+        model.dispatch(Command::Undo);
+        assert!(!model.wave_edit().reversed);
+        model.dispatch(Command::Undo);
+        assert_eq!(model.wave_edit().fade_in_frames, 0);
+        assert_eq!(model.wave_edit().fade_out_frames, 0);
+        model.dispatch(Command::Undo);
+        assert!(!model.wave_edit().normalized);
+        model.dispatch(Command::Undo);
+        assert_eq!(model.wave_edit().trim_start, 0);
+        assert_eq!(model.wave_edit().trim_end, 44_100);
+    }
+
+    #[test]
+    fn m2_prophet6_exclusive_arbitration_and_err11_pin133_locked_zero() {
+        let mut model = AppModel::new();
+        let r2 = RackId::from_const(2);
+        let t4 = TrackId::from_const(4);
+
+        assert!(model.prophet6().pin133_locked_zero);
+        assert_eq!(model.prophet6().owner, Prophet6Owner::None);
+        assert_eq!(model.prophet6().active_owner_count(), 0);
+
+        model.dispatch(Command::Prophet6Claim(Prophet6Owner::Master));
+        assert_eq!(model.prophet6().owner, Prophet6Owner::Master);
+        assert_eq!(model.prophet6().active_owner_count(), 1);
+
+        // Claiming on Track atomically revokes Master (maxActive = 1)!
+        model.dispatch(Command::Prophet6Claim(Prophet6Owner::Track(r2, t4)));
+        assert_eq!(model.prophet6().owner, Prophet6Owner::Track(r2, t4));
+        assert_eq!(model.prophet6().active_owner_count(), 1);
+        assert!(model.prophet6().pin133_locked_zero);
+
+        model.dispatch(Command::Prophet6SetParam {
+            index: PROPHET6_PARAM_CUTOFF,
+            value: 0.35,
+        });
+        model.dispatch(Command::Prophet6SetParam {
+            index: PROPHET6_PARAM_RESONANCE,
+            value: f32::NAN,
+        });
+        assert!((model.prophet6().cutoff - 0.35).abs() < 1e-6);
+        assert_eq!(model.prophet6().resonance, DEFAULT_PROPHET6_RESONANCE);
+        assert!(model.prophet6().pin133_locked_zero);
+
+        model.dispatch(Command::Prophet6Release);
+        assert_eq!(model.prophet6().owner, Prophet6Owner::None);
+
+        // Undo restores Track(r2, t4) owner and previous cutoff cleanly.
+        model.dispatch(Command::Undo);
+        assert_eq!(model.prophet6().owner, Prophet6Owner::Track(r2, t4));
+        model.dispatch(Command::Undo);
+        assert_eq!(model.prophet6().cutoff, DEFAULT_PROPHET6_CUTOFF);
+        model.dispatch(Command::Undo);
+        assert_eq!(model.prophet6().owner, Prophet6Owner::Master);
+        assert!(model.prophet6().pin133_locked_zero);
+    }
+
+    #[test]
+    fn m2_clap_catalog_studio_6_fx_missing_placeholder_and_quarantine() {
+        let mut model = AppModel::new();
+        let r0 = RackId::from_const(0);
+        let t1 = TrackId::from_const(1);
+        let slot1 = FxSlotTarget::Track {
+            rack: r0,
+            track: t1,
+            slot: 1,
+        };
+
+        // [STUDIO] lists the exact 6 M2 Studio FX.
+        let studio = model.fx_picker_catalog(FxPickerTab::Studio, FxCategoryChip::All);
+        assert_eq!(studio.len(), 6);
+        let studio_ids: Vec<FxDescriptorId> = studio.iter().map(|e| e.id).collect();
+        assert!(studio_ids.contains(&FxDescriptorId::STUDIO_EQ));
+        assert!(studio_ids.contains(&FxDescriptorId::STUDIO_COMP));
+        assert!(studio_ids.contains(&FxDescriptorId::STUDIO_DUCKER));
+        assert!(studio_ids.contains(&FxDescriptorId::STUDIO_MULTI_DELAY));
+        assert!(studio_ids.contains(&FxDescriptorId::STUDIO_MULTI_REVERB));
+        assert!(studio_ids.contains(&FxDescriptorId::STUDIO_SATURATOR));
+
+        // Register both a CLAP Instrument and a CLAP Effect -> both appear under [PLUGIN]!
+        let synth = ClapPluginDescriptor {
+            id: "org.sp16.synth.mono".to_owned(),
+            name: "SP16 MONO".to_owned(),
+            vendor: "SP16LAB".to_owned(),
+            kind: ClapPluginKind::Instrument,
+            abi_verified: true,
+            remote_controls: [
+                "OSC".to_owned(),
+                "CUTOFF".to_owned(),
+                "RES".to_owned(),
+                "ENV".to_owned(),
+                "DECAY".to_owned(),
+                "VOL".to_owned(),
+            ],
+        };
+        let tape = ClapPluginDescriptor {
+            id: "org.sp16.fx.tape".to_owned(),
+            name: "TAPE ECHO".to_owned(),
+            vendor: "SP16LAB".to_owned(),
+            kind: ClapPluginKind::Effect,
+            abi_verified: true,
+            remote_controls: [
+                "TIME".to_owned(),
+                "FDBK".to_owned(),
+                "WOW".to_owned(),
+                "TONE".to_owned(),
+                "DRIVE".to_owned(),
+                "MIX".to_owned(),
+            ],
+        };
+        model.dispatch(Command::RegisterClapPlugin(synth));
+        model.dispatch(Command::RegisterClapPlugin(tape));
+
+        let plugins = model.fx_picker_catalog(FxPickerTab::Plugin, FxCategoryChip::All);
+        assert_eq!(plugins.len(), 2);
+        assert!(plugins
+            .iter()
+            .any(|p| p.plugin_kind == Some(ClapPluginKind::Instrument)));
+        assert!(plugins
+            .iter()
+            .any(|p| p.plugin_kind == Some(ClapPluginKind::Effect)));
+
+        // Missing-plugin placeholder preserves opaque_state and auto-bypasses slot!
+        let opaque = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02];
+        model.dispatch(Command::SetClapSlotOpaqueState {
+            target: slot1,
+            plugin_id: "org.vendor.absent".to_owned(),
+            state: opaque.clone(),
+            missing: true,
+        });
+        let rec = model.clap_slot(slot1);
+        assert!(rec.is_some());
+        if let Some(r) = rec {
+            assert_eq!(r.opaque_state, opaque);
+            assert!(r.missing);
+            assert!(r.auto_bypassed);
+            assert!(!r.quarantined);
+        }
+        assert!(model.fx_slot(slot1).is_some_and(|s| s.bypassed));
+
+        // Quarantine marks slot quarantined + auto-bypassed + records reason + toast!
+        model.dispatch(Command::SetClapSlotQuarantined {
+            target: slot1,
+            reason: "SIGSEGV in sp16-clap-probe".to_owned(),
+        });
+        if let Some(r) = model.clap_slot(slot1) {
+            assert!(r.quarantined);
+            assert!(r.auto_bypassed);
+            assert_eq!(r.opaque_state, opaque);
+        }
+        assert_eq!(
+            model.clap_quarantine_reason(slot1),
+            Some("SIGSEGV in sp16-clap-probe")
+        );
+        assert!(model
+            .toast()
+            .is_some_and(|t| t.contains("CLAP QUARANTINED")));
+    }
+
+    #[test]
+    fn m2_context_sheet_global_panic_and_stage_lock_protection() {
+        let mut model = AppModel::new();
+        let r0 = RackId::from_const(0);
+        let r1 = RackId::from_const(1);
+        let t0 = TrackId::from_const(0);
+        let t1 = TrackId::from_const(1);
+
+        // Populate R0·T0 then Copy -> Paste to R0·T1 -> Clear -> Undo -> DuplicateRack -> ClearPattern -> AssignProphet6!
+        model.dispatch(Command::SetTrackSample {
+            rack: r0,
+            track: t0,
+            sample_id: Some("samples/kick.wav".to_owned()),
+        });
+        model.dispatch(Command::SetTrackPatternLength {
+            rack: r0,
+            track: t0,
+            len: 12,
+        });
+        model.dispatch(Command::OpenContextSheet);
+        assert!(model.context_sheet().open);
+        assert_eq!(
+            model.snapshot().active_modal(),
+            Some(ModalSnapshot::ContextSheet)
+        );
+        model.dispatch(Command::ExecuteContextAction(ContextAction::CopyTrack));
+        assert!(!model.context_sheet().open);
+        assert!(model.context_sheet().clipboard_track.is_some());
+
+        model.dispatch(Command::SelectTrack(t1));
+        model.dispatch(Command::ExecuteContextAction(ContextAction::PasteTrack));
+        assert_eq!(
+            model.track(r0, t1).sample_id.as_deref(),
+            Some("samples/kick.wav")
+        );
+        assert_eq!(model.track(r0, t1).pattern_length, 12);
+
+        // Undo PasteTrack restores empty T1!
+        model.dispatch(Command::Undo);
+        assert_eq!(model.track(r0, t1).sample_id, None);
+        model.dispatch(Command::Redo);
+        assert_eq!(
+            model.track(r0, t1).sample_id.as_deref(),
+            Some("samples/kick.wav")
+        );
+
+        // ClearTrack + Undo
+        model.dispatch(Command::ExecuteContextAction(ContextAction::ClearTrack));
+        assert_eq!(model.track(r0, t1).sample_id, None);
+        model.dispatch(Command::Undo);
+        assert_eq!(
+            model.track(r0, t1).sample_id.as_deref(),
+            Some("samples/kick.wav")
+        );
+
+        // DuplicateRack (R0 -> R1) + Undo
+        model.dispatch(Command::ExecuteContextAction(ContextAction::DuplicateRack));
+        assert_eq!(
+            model.track(r1, t0).sample_id.as_deref(),
+            Some("samples/kick.wav")
+        );
+        model.dispatch(Command::Undo);
+        assert_eq!(model.track(r1, t0).sample_id, None);
+
+        // ClearPattern + Undo
+        let prev_clear_epoch = model.pattern_clear_epoch();
+        model.dispatch(Command::ExecuteContextAction(ContextAction::ClearPattern));
+        assert_eq!(model.track(r0, t1).pattern_length, DEFAULT_PATTERN_LENGTH);
+        assert_eq!(model.pattern_clear_epoch(), prev_clear_epoch + 1);
+        model.dispatch(Command::Undo);
+        assert_eq!(model.track(r0, t1).pattern_length, 12);
+        assert_eq!(model.pattern_clear_epoch(), prev_clear_epoch);
+
+        // AssignProphet6 + Undo
+        model.dispatch(Command::ExecuteContextAction(ContextAction::AssignProphet6));
+        assert_eq!(model.prophet6().owner, Prophet6Owner::Track(r0, t1));
+        model.dispatch(Command::Undo);
+        assert_eq!(model.prophet6().owner, Prophet6Owner::None);
+
+        // GlobalPanic clears armed mute latch, queued patterns, recording, preview, and bumps panic_epoch!
+        model.dispatch(Command::TogglePlay);
+        model.dispatch(Command::ArrangerSetPlayingSong(true));
+        model.dispatch(Command::ArmMuteEnter);
+        model.dispatch(Command::ArmMuteToggleRack(r0));
+        model.dispatch(Command::QueuePattern {
+            rack: r0,
+            pattern: 7,
+        });
+        model.dispatch(Command::WaveEditStartRecord);
+        model.dispatch(Command::WaveEditSetResampleArmed(true));
+        model.dispatch(Command::SetBrowserPreviewActive(true));
+        assert_eq!(model.panic_epoch(), 0);
+
+        model.dispatch(Command::GlobalPanic);
+        assert_eq!(model.panic_epoch(), 1);
+        assert!(!model.is_playing());
+        assert!(!model.arranger().playing_song);
+        assert!(!model.arm_mute_latch().is_armed());
+        assert!(model.racks().iter().all(|r| r.queued_pattern.is_none()));
+        assert!(!model.wave_edit().recording);
+        assert!(!model.wave_edit().resample_armed);
+        assert!(!model.sample_browser().preview_active);
+
+        // Pro DJ Link, MIDI & stage_lock protection!
+        model.dispatch(Command::SetProjectName("LiveStageSet".to_owned()));
+        model.dispatch(Command::SetProDjLinkEnabled(true));
+        model.dispatch(Command::SetStageLock(true));
+        model.dispatch(Command::UpdateProDjLinkTelemetry {
+            peer_count: 3,
+            master_bpm_x100: 12_800,
+            beat_phase: 2,
+        });
+        model.dispatch(Command::SetMidiClockTx(true));
+        assert!(model.pro_dj_link().enabled);
+        assert!(model.pro_dj_link().stage_lock);
+        assert_eq!(model.pro_dj_link().peer_count, 3);
+        assert!(model.midi().clock_tx);
+
+        assert_eq!(
+            model.try_dispatch(Command::ResetProject),
+            Err(ModelError::StageLockActive)
+        );
+        assert_eq!(
+            model.try_dispatch(Command::LoadProject {
+                project_name: "Other".to_owned(),
+            }),
+            Err(ModelError::StageLockActive)
+        );
+        assert_eq!(
+            model.try_replace_project(AppModel::new()),
+            Err(ModelError::StageLockActive)
+        );
+        assert_eq!(model.project_name(), "LiveStageSet");
+
+        // Disabling stage_lock permits project load cleanly.
+        model.dispatch(Command::SetStageLock(false));
+        assert_eq!(
+            model.try_dispatch(Command::LoadProject {
+                project_name: "EncoreSet".to_owned(),
+            }),
+            Ok(())
+        );
+        assert_eq!(model.project_name(), "EncoreSet");
     }
 }

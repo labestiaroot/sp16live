@@ -119,8 +119,10 @@ impl FxDescriptorId {
     pub const STUDIO_COMP: Self = Self(0x0102);
     pub const STUDIO_MULTI_DELAY: Self = Self(0x0103);
     pub const STUDIO_REVERB: Self = Self(0x0104);
+    pub const STUDIO_MULTI_REVERB: Self = Self::STUDIO_REVERB;
     pub const STUDIO_SATURATOR: Self = Self(0x0105);
     pub const STUDIO_LIMITER: Self = Self(0x0106);
+    pub const STUDIO_DUCKER: Self = Self(0x0107);
 
     // External CLAP plugin IDs start at 0x1000_0000.
     pub const PLUGIN_ID_BASE: u32 = 0x1000_0000;
@@ -271,14 +273,20 @@ pub const BUILTIN_FX_CATALOG: &[FxCatalogEntry] = &[
         category: FxCategoryChip::Dynamics,
     },
     FxCatalogEntry {
+        id: FxDescriptorId::STUDIO_DUCKER,
+        name: "STUDIO DUCKER",
+        source: FxPickerTab::Studio,
+        category: FxCategoryChip::Dynamics,
+    },
+    FxCatalogEntry {
         id: FxDescriptorId::STUDIO_MULTI_DELAY,
         name: "MULTI DELAY",
         source: FxPickerTab::Studio,
         category: FxCategoryChip::Delay,
     },
     FxCatalogEntry {
-        id: FxDescriptorId::STUDIO_REVERB,
-        name: "STUDIO VERB",
+        id: FxDescriptorId::STUDIO_MULTI_REVERB,
+        name: "MULTI REVERB",
         source: FxPickerTab::Studio,
         category: FxCategoryChip::Reverb,
     },
@@ -287,12 +295,6 @@ pub const BUILTIN_FX_CATALOG: &[FxCatalogEntry] = &[
         name: "SATURATOR",
         source: FxPickerTab::Studio,
         category: FxCategoryChip::Drive,
-    },
-    FxCatalogEntry {
-        id: FxDescriptorId::STUDIO_LIMITER,
-        name: "MASTER LIMITER",
-        source: FxPickerTab::Studio,
-        category: FxCategoryChip::Dynamics,
     },
 ];
 
@@ -386,7 +388,7 @@ impl Default for FxSlotState {
 }
 
 /// Exact immutable target bound to `FxPickerSheet` or FX slot commands (`INV-V3-08`, `INV-V3-09`).
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
 pub enum FxSlotTarget {
     Track {
         rack: RackId,

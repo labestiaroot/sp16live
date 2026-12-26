@@ -551,6 +551,43 @@ impl GlobalVoicePool {
         }
     }
 
+    /// Apply real-time `ModMatrixGrid` bipolar modulation deltas (`[-1.0, 1.0]`) to active
+    /// voices owned by `(rack, track)` without allocating.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_track_modulation(
+        &mut self,
+        rack: RackId,
+        track: TrackId,
+        filter_mode: SvfMode,
+        base_cutoff_hz: f32,
+        base_resonance: f32,
+        base_pitch_semitones: f32,
+        fine_cents: f32,
+        cutoff_delta: f32,
+        res_delta: f32,
+        pitch_delta: f32,
+    ) {
+        let mod_cutoff = (scrub_f32(base_cutoff_hz)
+            * 2.0_f32.powf(scrub_f32(cutoff_delta).clamp(-1.0, 1.0) * 4.0))
+        .clamp(20.0, 20_000.0);
+        let mod_res = (scrub_f32(base_resonance) + scrub_f32(res_delta) * 0.5).clamp(0.0, 0.98);
+        let mod_pitch =
+            (scrub_f32(base_pitch_semitones) + scrub_f32(pitch_delta) * 12.0).clamp(-48.0, 48.0);
+
+        for v in &mut self.voices {
+            if !v.active || v.rack != rack || v.track != track {
+                continue;
+            }
+            if cutoff_delta != 0.0 || res_delta != 0.0 {
+                v.filter_l.set_params(filter_mode, mod_cutoff, mod_res);
+                v.filter_r.set_params(filter_mode, mod_cutoff, mod_res);
+            }
+            if pitch_delta != 0.0 {
+                v.sampler.set_pitch(mod_pitch, fine_cents);
+            }
+        }
+    }
+
     /// Gracefully shed one lowest-priority voice (`DspBudgetGovernor` `Guard` shedding).
     ///
     /// Prefers the quietest releasing voice not already fading; otherwise fades out

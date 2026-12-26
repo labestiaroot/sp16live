@@ -7,11 +7,13 @@ use sp16_core::{
     FxSlotTarget, PatternId, RackId, SendBusId, StepIdx, TrackId, RACK_COUNT, TRACK_COUNT,
 };
 use sp16_dsp::{
-    peak_abs, scrub_f32, AhdsrParams, FxParams, PlaybackMode, StockFxKind, SvfMode, BLOCK_FRAMES,
+    peak_abs, scrub_f32, AhdsrParams, FxParams, ModDest, ModSource, ModSourcesInput, PlaybackMode,
+    SidechainNode, StockFxKind, StudioFxKind, SvfMode, BLOCK_FRAMES,
 };
 use sp16_seq::{LaunchQuantize, PatternLaunchScope};
 
 use crate::governor::BudgetGovernorState;
+use crate::prophet6::Prophet6Owner;
 use crate::router::OutputRoute;
 
 /// Stereo RMS and peak amplitude meter computed over a 64-frame audio block.
@@ -94,6 +96,8 @@ pub struct RtTelemetry {
     pub blocks_processed: u64,
     /// Cumulative rack-blocks actually processed (excludes zero-cost gated muted racks).
     pub racks_processed_blocks: u64,
+    /// Most recent 32-bin Hann-windowed FFT spectrum snapshot from `StudioEqFx`.
+    pub last_eq_spectrum: [f32; 32],
 }
 
 impl Default for RtTelemetry {
@@ -111,6 +115,7 @@ impl Default for RtTelemetry {
             budget_state: BudgetGovernorState::Nominal,
             blocks_processed: 0,
             racks_processed_blocks: 0,
+            last_eq_spectrum: [0.0; 32],
         }
     }
 }
@@ -123,6 +128,9 @@ pub enum RtCommand {
     Stop,
     SetBpmX100(u32),
     Panic,
+    /// Global Panic (`SHIFT + STOP`): 16-sample anti-click fade on all voices and full
+    /// reset of queued triggers, launches, and Arm Mute Latch without reallocating.
+    GlobalPanic,
     SetFocusedRack(RackId),
 
     // Live pad / note triggering
@@ -227,10 +235,14 @@ pub enum RtCommand {
         send_b: f32,
     },
 
-    // Unified FX assignment, parameters, bypass, removal & clickless slot swap
+    // Unified FX assignment (Stock + Studio), parameters, bypass, removal & clickless slot swap
     AssignFx {
         target: FxSlotTarget,
         kind: StockFxKind,
+    },
+    AssignStudioFx {
+        target: FxSlotTarget,
+        kind: StudioFxKind,
     },
     SetFxParams {
         target: FxSlotTarget,
@@ -249,6 +261,42 @@ pub enum RtCommand {
         slot_a: u8,
         slot_b: u8,
     },
+
+    // Cycle-guarded Sidechain DAG mutations (`INV-V3-15`)
+    ConnectSidechain {
+        src: SidechainNode,
+        dst: SidechainNode,
+    },
+    DisconnectSidechain {
+        src: SidechainNode,
+        dst: SidechainNode,
+    },
+
+    // 2D Modulation Matrix (`16x16x16`)
+    SetModSlot {
+        rack: RackId,
+        track: TrackId,
+        slot_idx: u8,
+        source: ModSource,
+        dest: ModDest,
+        depth: f32,
+        enabled: bool,
+    },
+    ClearModSlot {
+        rack: RackId,
+        track: TrackId,
+        slot_idx: u8,
+    },
+    SetTrackModSources {
+        rack: RackId,
+        track: TrackId,
+        inputs: ModSourcesInput,
+    },
+
+    // Exclusive Prophet-6 AFS Arbitration (`WF-16`, `ERR-11`)
+    ClaimProphet6(Prophet6Owner),
+    ReleaseProphet6,
+    SetProphet6Bypass(bool),
 
     // Global Send/Master/Cue levels
     SetSendReturnGain {

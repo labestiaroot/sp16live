@@ -16,6 +16,12 @@ pub const INV_TAU: f32 = 1.0 / core::f32::consts::TAU;
 pub const LN2: f32 = core::f32::consts::LN_2;
 /// `log2(1000.0)` used to map normalized `[0.0, 1.0]` exponentially onto `[20 Hz, 20000 Hz]`.
 pub const LOG2_1000: f32 = 9.965_784;
+/// `log2(10.0)` used for fast `#![no_std]` decibel <-> linear conversions.
+pub const LOG2_10: f32 = core::f32::consts::LOG2_10;
+/// `log2(10.0) / 20.0` multiplier for `10^(db / 20) = 2^(db * DB_TO_LOG2)`.
+pub const DB_TO_LOG2: f32 = LOG2_10 / 20.0;
+/// `20.0 / log2(10.0)` multiplier for `20 * log10(x) = log2(x) * LOG2_TO_DB`.
+pub const LOG2_TO_DB: f32 = 20.0 / LOG2_10;
 
 /// Scrub `qNaN`, `sNaN`, `+/-Inf`, and subnormals/signed-zero to canonical `+0.0f`
 /// using the IEEE-754 `0x7F80_0000` exponent bitmask.
@@ -293,4 +299,69 @@ pub fn log2_approx_f32(x: f32) -> f32 {
     let frac =
         m * (core::f32::consts::LOG2_E + m * (-0.721_347_5 + m * (0.480_898_3 - 0.202_245_8 * m)));
     (exp as f32) + frac
+}
+
+/// Convert decibels (`[-120.0, 48.0]`) to a linear amplitude ratio `10^(db / 20)`.
+///
+/// Values at or below `-120.0 dB` map cleanly to `0.0`. Non-finite inputs map to `1.0` (0 dB).
+#[inline]
+pub fn db_to_linear(db: f32) -> f32 {
+    if !db.is_finite() {
+        return 1.0;
+    }
+    if db <= -120.0 {
+        return 0.0;
+    }
+    let clamped = clamp_f32(db, -120.0, 48.0);
+    scrub_f32(exp2_f32(clamped * DB_TO_LOG2))
+}
+
+/// Convert a positive linear amplitude ratio to decibels `20 * log10(x)`, floored at `-120.0 dB`.
+#[inline]
+pub fn linear_to_db(linear: f32) -> f32 {
+    let v = scrub_f32(linear);
+    if v <= 1.0e-6 {
+        return -120.0;
+    }
+    clamp_f32(log2_approx_f32(v) * LOG2_TO_DB, -120.0, 96.0)
+}
+
+/// Exponential envelope follower coefficient `1 - exp(-1 / (time_ms * 0.001 * sample_rate))`.
+#[inline]
+pub fn time_const_coeff(time_ms: f32, sample_rate: f32) -> f32 {
+    let sr = if sample_rate >= 1.0 && sample_rate.is_finite() {
+        sample_rate
+    } else {
+        crate::SAMPLE_RATE_F32
+    };
+    let ms = clamp_f32(time_ms, 0.05, 10_000.0);
+    let samples = (ms * 0.001) * sr;
+    if samples <= 1.0 {
+        return 1.0;
+    }
+    // exp(-1 / samples) = 2^(-1 / (samples * ln(2)))
+    let exponent = -1.0 / (samples * LN2);
+    clamp_unit(1.0 - exp2_f32(exponent))
+}
+
+/// Pure `#![no_std]` double-precision square root using bit-level seed + 5 Newton-Raphson steps.
+#[inline]
+pub fn sqrt_f64(x: f64) -> f64 {
+    if !x.is_finite() || x <= 0.0 {
+        return 0.0;
+    }
+    let mut y = f64::from_bits((x.to_bits() >> 1) + 0x1FF8_0000_0000_0000);
+    if !y.is_finite() || y <= 0.0 {
+        y = 1.0;
+    }
+    y = 0.5 * (y + x / y);
+    y = 0.5 * (y + x / y);
+    y = 0.5 * (y + x / y);
+    y = 0.5 * (y + x / y);
+    y = 0.5 * (y + x / y);
+    if y.is_finite() && y > 0.0 {
+        y
+    } else {
+        0.0
+    }
 }

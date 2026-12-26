@@ -52,6 +52,7 @@ pub enum WorkflowScope {
     All,
     M0,
     M1,
+    M2,
 }
 
 impl WorkflowScope {
@@ -60,6 +61,7 @@ impl WorkflowScope {
             "all" => Some(Self::All),
             "m0" => Some(Self::M0),
             "m1" => Some(Self::M1),
+            "m2" => Some(Self::M2),
             _ => None,
         }
     }
@@ -69,14 +71,16 @@ impl WorkflowScope {
             Self::All => "all",
             Self::M0 => "m0",
             Self::M1 => "m1",
+            Self::M2 => "m2",
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::All => "WF-01..WF-12",
+            Self::All => "WF-01..WF-17",
             Self::M0 => "WF-01..WF-03",
             Self::M1 => "WF-04..WF-12",
+            Self::M2 => "WF-13..WF-17",
         }
     }
 
@@ -86,6 +90,10 @@ impl WorkflowScope {
 
     pub const fn includes_m1(self) -> bool {
         matches!(self, Self::All | Self::M1)
+    }
+
+    pub const fn includes_m2(self) -> bool {
+        matches!(self, Self::All | Self::M2)
     }
 }
 
@@ -126,7 +134,7 @@ pub fn is_strictly_clean_f32(x: f32) -> bool {
     true
 }
 
-fn check_block_output_clean(out: &BlockOutput, context: &str) -> Result<(), String> {
+pub(crate) fn check_block_output_clean(out: &BlockOutput, context: &str) -> Result<(), String> {
     for (ch_idx, ch) in out.tdm.iter().enumerate() {
         for &s in ch {
             if !is_strictly_clean_f32(s) {
@@ -168,10 +176,16 @@ pub fn telemetry_from_rt(rt: &RtTelemetry) -> TelemetrySnapshot {
     snap.master_vu = (rt.master_vu.max_peak().clamp(0.0, 1.0) * 100.0).round() as u8;
     snap.muted_zero_cost_mask = !rt.active_racks_mask;
     snap.dsp_load_pct = rt.dsp_load_pct.clamp(0.0, 100.0).round() as u8;
+    snap.eq_spectrum = rt.last_eq_spectrum;
     snap
 }
 
-fn make_sine_sample(freq_hz: f32, frames: usize, amp: f32, fade_edge: usize) -> Vec<f32> {
+pub(crate) fn make_sine_sample(
+    freq_hz: f32,
+    frames: usize,
+    amp: f32,
+    fade_edge: usize,
+) -> Vec<f32> {
     let mut out = Vec::with_capacity(frames);
     let edge = fade_edge.min(frames / 2);
     for i in 0..frames {
@@ -189,21 +203,25 @@ fn make_sine_sample(freq_hz: f32, frames: usize, amp: f32, fade_edge: usize) -> 
     out
 }
 
-fn append_block_main_stereo(out: &BlockOutput, dst: &mut Vec<f32>) {
+pub(crate) fn append_block_main_stereo(out: &BlockOutput, dst: &mut Vec<f32>) {
     for i in 0..BLOCK_FRAMES {
         dst.push(out.main_l[i]);
         dst.push(out.main_r[i]);
     }
 }
 
-fn plan_contains_text(plan: &RenderPlan, needle: &str) -> bool {
+pub(crate) fn plan_contains_text(plan: &RenderPlan, needle: &str) -> bool {
     plan.commands.iter().any(|cmd| match cmd {
         DrawCmd::TextLabel { text, .. } => text.contains(needle),
         _ => false,
     })
 }
 
-fn find_hit_center(plan: &RenderPlan, expected: UiMsg, label: &str) -> Result<TouchPoint, String> {
+pub(crate) fn find_hit_center(
+    plan: &RenderPlan,
+    expected: UiMsg,
+    label: &str,
+) -> Result<TouchPoint, String> {
     plan.hit_targets
         .iter()
         .rev()
@@ -345,7 +363,7 @@ pub fn render_and_capture_png_checked(
     Ok(distinct_colors.len())
 }
 
-fn write_and_verify_wav(
+pub(crate) fn write_and_verify_wav(
     out_dir: &Path,
     filename: &str,
     interleaved: &[f32],
@@ -1796,7 +1814,7 @@ fn build_populated_m1_model(project_name: &str, bpm_x100: u16) -> AppModel {
     model
 }
 
-fn cleanup_bundle_artifacts(parent: &Path, stem: &str) {
+pub(crate) fn cleanup_bundle_artifacts(parent: &Path, stem: &str) {
     if let Ok(entries) = fs::read_dir(parent) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -2083,8 +2101,16 @@ pub fn write_w2g_report_json(
     json.push_str("  ]\n");
     json.push_str("}\n");
 
-    let report_path = out_dir.join("w2g-m1-report.json");
-    fs::write(&report_path, json.as_bytes())
+    let m1_report_path = out_dir.join("w2g-m1-report.json");
+    fs::write(&m1_report_path, json.as_bytes())
         .map_err(|err| format!("failed to write w2g-m1-report.json: {err}"))?;
-    Ok(report_path)
+
+    if scope.includes_m2() {
+        let m2_report_path = out_dir.join("w2g-m2-report.json");
+        fs::write(&m2_report_path, json.as_bytes())
+            .map_err(|err| format!("failed to write w2g-m2-report.json: {err}"))?;
+        Ok(m2_report_path)
+    } else {
+        Ok(m1_report_path)
+    }
 }

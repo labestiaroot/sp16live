@@ -1041,4 +1041,440 @@ mod tests {
         assert_eq!(model.rack(RackId::from_const(0)).queued_pattern, Some(2));
         assert_eq!(model.rack(RackId::from_const(1)).queued_pattern, None);
     }
+
+    #[test]
+    fn m2_wf13_fx_picker_studio_plugin_badges_clap_remote_controls_and_eq_fft() {
+        use sp16_model::{
+            ClapPluginDescriptor, ClapPluginKind, FxDescriptorId, FxPickerTab, FxSlotTarget,
+        };
+
+        let mut model = AppModel::new();
+        let r0 = RackId::from_const(0);
+        let t0 = sp16_core::TrackId::from_const(0);
+
+        let inst_desc = ClapPluginDescriptor {
+            id: "org.sp16.synth.acid303".to_owned(),
+            name: "ACID 303".to_owned(),
+            vendor: "SP16 LAB".to_owned(),
+            kind: ClapPluginKind::Instrument,
+            abi_verified: true,
+            remote_controls: [
+                "CUTOFF".to_owned(),
+                "RESO".to_owned(),
+                "ENV MOD".to_owned(),
+                "DECAY".to_owned(),
+                "ACCENT".to_owned(),
+                "SLIDE".to_owned(),
+            ],
+        };
+        let fx_desc = ClapPluginDescriptor {
+            id: "org.sp16.fx.tape".to_owned(),
+            name: "TAPE ECHO".to_owned(),
+            vendor: "SP16 LAB".to_owned(),
+            kind: ClapPluginKind::Effect,
+            abi_verified: true,
+            remote_controls: [
+                "TIME".to_owned(),
+                "FDBK".to_owned(),
+                "WOW".to_owned(),
+                "FLUTTR".to_owned(),
+                "TONE".to_owned(),
+                "MIX".to_owned(),
+            ],
+        };
+        let inst_id = inst_desc.descriptor_id();
+        let fx_id = fx_desc.descriptor_id();
+        model.dispatch(Command::RegisterClapPlugin(inst_desc));
+        model.dispatch(Command::RegisterClapPlugin(fx_desc));
+
+        // Mark fx_desc quarantined on FX3 so QUARANTINED badge surfaces in [PLUGIN] tab.
+        let fx3_target = FxSlotTarget::Track {
+            rack: r0,
+            track: t0,
+            slot: 2,
+        };
+        model.dispatch(Command::SetClapSlotOpaqueState {
+            target: fx3_target,
+            plugin_id: "org.sp16.fx.tape".to_owned(),
+            state: vec![1, 2, 3],
+            missing: false,
+        });
+        model.dispatch(Command::SetClapSlotQuarantined {
+            target: fx3_target,
+            reason: "SIGSEGV sandbox fault".to_owned(),
+        });
+
+        let _ = update(&mut model, UiMsg::NavScreen(ScreenId::TrackView));
+        let _ = update(&mut model, UiMsg::SelectTrackFxSlot(0));
+        let _ = update(&mut model, UiMsg::SelectorPush);
+        assert!(model.fx_picker().open);
+
+        // [STUDIO] tab lists all 6 Studio FX dynamically.
+        let _ = update(&mut model, UiMsg::SetFxPickerTab(FxPickerTab::Studio));
+        let studio_plan = view(&model.snapshot());
+        assert_strict_band_and_zero_overlap(&studio_plan);
+        for name in [
+            "STUDIO EQ",
+            "STUDIO COMP",
+            "DUCKER",
+            "MULTI DELAY",
+            "MULTI REVERB",
+            "SATURATOR",
+        ] {
+            assert!(
+                plan_contains_text(&studio_plan, name),
+                "missing Studio FX {name}"
+            );
+        }
+
+        // [PLUGIN] tab lists registered CLAP Instruments & Effects with INST/FX + QUARANTINED badges.
+        let _ = update(&mut model, UiMsg::SetFxPickerTab(FxPickerTab::Plugin));
+        let plugin_plan = view(&model.snapshot());
+        assert_strict_band_and_zero_overlap(&plugin_plan);
+        assert!(plan_contains_text(&plugin_plan, "ACID 303"));
+        assert!(plan_contains_text(&plugin_plan, "TAPE ECHO"));
+        assert!(plan_contains_text(&plugin_plan, "INST"));
+        assert!(plan_contains_text(&plugin_plan, "FX"));
+        assert!(plan_contains_text(&plugin_plan, "QUARANTINED"));
+
+        // Assign ACID 303 via SelectorPush -> Track View bottom K1..K6 show its remote_controls!
+        let _ = update(&mut model, UiMsg::SelectorPush);
+        assert!(!model.fx_picker().open);
+        assert_eq!(model.track(r0, t0).fx_slots[0].descriptor, Some(inst_id));
+        let clap_trk_plan = view(&model.snapshot());
+        assert_strict_band_and_zero_overlap(&clap_trk_plan);
+        for lbl in ["CUTOFF", "RESO", "ENV MOD", "DECAY", "ACCENT", "SLIDE"] {
+            assert!(
+                plan_contains_text(&clap_trk_plan, lbl),
+                "missing CLAP remote control label {lbl} on K1..K6"
+            );
+        }
+
+        // Verify MISSING badge on missing CLAP slot.
+        let fx2_target = FxSlotTarget::Track {
+            rack: r0,
+            track: t0,
+            slot: 1,
+        };
+        model.dispatch(Command::SetClapSlotOpaqueState {
+            target: fx2_target,
+            plugin_id: "org.example.missing_synth".to_owned(),
+            state: vec![9, 8, 7],
+            missing: true,
+        });
+        let _ = update(&mut model, UiMsg::SelectTrackFxSlot(1));
+        let missing_plan = view(&model.snapshot());
+        assert!(plan_contains_text(&missing_plan, "MISSING"));
+        assert_ne!(fx_id, inst_id);
+
+        // Assign StudioEq on FX2 and verify real 32-bin FFT bar graph renders from TelemetrySnapshot::eq_spectrum.
+        model.dispatch(Command::AssignFxSlot {
+            target: fx2_target,
+            descriptor: FxDescriptorId::STUDIO_EQ,
+        });
+        let snap = model.snapshot();
+        let tel_zero = TelemetrySnapshot::from_snapshot(&snap);
+        let plan_zero = view_with_telemetry(&snap, &tel_zero);
+        let mut tel_active = tel_zero;
+        tel_active.eq_spectrum = [0.75; 32];
+        let plan_active = view_with_telemetry(&snap, &tel_active);
+        assert_strict_band_and_zero_overlap(&plan_active);
+        assert!(plan_contains_text(&plan_active, "32-BIN FFT"));
+        let fill_count = |p: &RenderPlan| {
+            p.commands
+                .iter()
+                .filter(|c| matches!(c, DrawCmd::FillRect { .. }))
+                .count()
+        };
+        assert_eq!(fill_count(&plan_active), fill_count(&plan_zero) + 32);
+    }
+
+    #[test]
+    fn m2_wf14_arranger_visual_4x4_rack_mask_zero_hex_and_bar_controls() {
+        let mut model = AppModel::new();
+        let _ = update(&mut model, UiMsg::NavScreen(ScreenId::Arranger));
+
+        // Tap [+ SECT] to add section 1, then [+ BAR] and [- BAR].
+        let empty_plan = view(&model.snapshot());
+        assert_strict_band_and_zero_overlap(&empty_plan);
+        let add_pt =
+            require_target_center(&empty_plan, UiMsg::ArrangerAddSection, "[+ SECT] button");
+        let _ = update(&mut model, UiMsg::TouchDown(add_pt));
+        assert_eq!(model.arranger().sections.len(), 1);
+        assert_eq!(model.arranger().sections[0].bars, 4);
+
+        let sec_plan = view(&model.snapshot());
+        assert_strict_band_and_zero_overlap(&sec_plan);
+        let plus_bar_pt = require_target_center(
+            &sec_plan,
+            UiMsg::ArrangerAdjustSectionBars {
+                section: 0,
+                delta: 1,
+            },
+            "[+ BAR] button",
+        );
+        let _ = update(&mut model, UiMsg::TouchDown(plus_bar_pt));
+        assert_eq!(model.arranger().sections[0].bars, 5);
+
+        let minus_bar_pt = require_target_center(
+            &view(&model.snapshot()),
+            UiMsg::ArrangerAdjustSectionBars {
+                section: 0,
+                delta: -1,
+            },
+            "[- BAR] button",
+        );
+        let _ = update(&mut model, UiMsg::TouchDown(minus_bar_pt));
+        assert_eq!(model.arranger().sections[0].bars, 4);
+
+        // Tap R01 and R16 cells in visual 4x4 rack mask grid.
+        let r0 = RackId::from_const(0);
+        let r15 = RackId::from_const(15);
+        for rack in [r0, r15] {
+            let p = view(&model.snapshot());
+            let tile_pt = require_target_center(
+                &p,
+                UiMsg::ArrangerToggleRackMask { section: 0, rack },
+                "Arranger rack tile",
+            );
+            let _ = update(&mut model, UiMsg::TouchDown(tile_pt));
+        }
+        assert!(model.arranger().sections[0].is_rack_enabled(r0));
+        assert!(model.arranger().sections[0].is_rack_enabled(r15));
+
+        let final_plan = view(&model.snapshot());
+        assert_strict_band_and_zero_overlap(&final_plan);
+        for cmd in &final_plan.commands {
+            if let DrawCmd::TextLabel { text, .. } = cmd {
+                assert!(
+                    !text.contains("0x") && !text.contains("0X"),
+                    "INV-V3-11 violation: raw hex string {text} on Arranger"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn m2_wf15_sampling_wave_editor_trim_norm_fade_rev_slice_scale() {
+        let mut model = AppModel::new();
+        model.dispatch(Command::WaveEditLoadBuffer {
+            rack: RackId::from_const(0),
+            track: sp16_core::TrackId::from_const(0),
+            total_frames: 44_100,
+        });
+        let _ = update(&mut model, UiMsg::NavScreen(ScreenId::Sampling));
+
+        // Toggle [REC] and [RESAMPLE] pills.
+        let p0 = view(&model.snapshot());
+        assert_strict_band_and_zero_overlap(&p0);
+        let rec_pt = require_target_center(&p0, UiMsg::WaveEditToggleRecord, "[REC] button");
+        let _ = update(&mut model, UiMsg::TouchDown(rec_pt));
+        assert!(model.wave_edit().recording);
+
+        let res_pt = require_target_center(
+            &view(&model.snapshot()),
+            UiMsg::WaveEditToggleResample,
+            "[RESAMPLE] button",
+        );
+        let _ = update(&mut model, UiMsg::TouchDown(res_pt));
+        assert!(model.wave_edit().resample_armed);
+
+        // Execute all 6 Wave Edit actions: TRIM, NORM, FADE, REV, SLICE, SCALE.
+        let p1 = view(&model.snapshot());
+        let trim_pt = require_target_center(
+            &p1,
+            UiMsg::WaveEditTrim {
+                start: 4_410,
+                end: 39_690,
+            },
+            "[TRIM] button",
+        );
+        let _ = update(&mut model, UiMsg::TouchDown(trim_pt));
+        assert_eq!(model.wave_edit().trim_start, 4_410);
+        assert_eq!(model.wave_edit().trim_end, 39_690);
+
+        let norm_pt =
+            require_target_center(&view(&model.snapshot()), UiMsg::WaveEditNormalize, "[NORM]");
+        let _ = update(&mut model, UiMsg::TouchDown(norm_pt));
+        assert!(model.wave_edit().normalized);
+
+        let fade_len = model.wave_edit().active_frames() / 16;
+        let fade_pt = require_target_center(
+            &view(&model.snapshot()),
+            UiMsg::WaveEditFade {
+                fade_in_frames: fade_len,
+                fade_out_frames: fade_len,
+            },
+            "[FADE]",
+        );
+        let _ = update(&mut model, UiMsg::TouchDown(fade_pt));
+        assert_eq!(model.wave_edit().fade_in_frames, fade_len);
+
+        let rev_pt =
+            require_target_center(&view(&model.snapshot()), UiMsg::WaveEditReverse, "[REV]");
+        let _ = update(&mut model, UiMsg::TouchDown(rev_pt));
+        assert!(model.wave_edit().reversed);
+
+        let slice_pt = require_target_center(
+            &view(&model.snapshot()),
+            UiMsg::WaveEditAutoSlice,
+            "[SLICE]",
+        );
+        let _ = update(&mut model, UiMsg::TouchDown(slice_pt));
+        assert_eq!(model.wave_edit().slice_markers.len(), 8);
+
+        let scale_pt = require_target_center(
+            &view(&model.snapshot()),
+            UiMsg::WaveEditScaleStep(25),
+            "[SCALE]",
+        );
+        let _ = update(&mut model, UiMsg::TouchDown(scale_pt));
+        assert_eq!(model.wave_edit().scale_pct, 125);
+
+        let final_plan = view(&model.snapshot());
+        assert_strict_band_and_zero_overlap(&final_plan);
+        assert!(plan_contains_text(&final_plan, "REC: ON"));
+        assert!(plan_contains_text(&final_plan, "RESAMPLE: ON"));
+        assert!(plan_contains_text(&final_plan, "SLICES: 8"));
+    }
+
+    #[test]
+    fn m2_wf16_prophet6_afs_panel_pin133_claim_release_and_k1_k4() {
+        use sp16_model::Prophet6Owner;
+
+        let mut model = AppModel::new();
+        let _ = update(&mut model, UiMsg::NavScreen(ScreenId::FxBuses));
+        let p0 = view(&model.snapshot());
+        assert_strict_band_and_zero_overlap(&p0);
+        assert!(plan_contains_text(&p0, "AFS: NONE"));
+        assert!(plan_contains_text(&p0, "PIN 133: 0 (DIGITAL SEND/RET)"));
+        assert!(plan_contains_text(&p0, "CUTOFF"));
+        assert!(plan_contains_text(&p0, "RESO"));
+        assert!(plan_contains_text(&p0, "DRIVE"));
+        assert!(plan_contains_text(&p0, "HPF"));
+
+        // Claim Master -> verify exclusive owner badge updates -> claim Track -> release.
+        let claim_mst = require_target_center(
+            &p0,
+            UiMsg::Prophet6Claim(Prophet6Owner::Master),
+            "[CLAIM MST]",
+        );
+        let _ = update(&mut model, UiMsg::TouchDown(claim_mst));
+        assert_eq!(model.prophet6().owner, Prophet6Owner::Master);
+        assert_eq!(model.prophet6().active_owner_count(), 1);
+        assert!(plan_contains_text(&view(&model.snapshot()), "AFS: MASTER"));
+
+        let claim_trk = require_target_center(
+            &view(&model.snapshot()),
+            UiMsg::Prophet6Claim(Prophet6Owner::Track(
+                RackId::from_const(0),
+                sp16_core::TrackId::from_const(0),
+            )),
+            "[CLAIM TRK]",
+        );
+        let _ = update(&mut model, UiMsg::TouchDown(claim_trk));
+        assert_eq!(model.prophet6().active_owner_count(), 1);
+        assert!(plan_contains_text(&view(&model.snapshot()), "AFS: R01·T01"));
+
+        // Adjust K1 (CUTOFF) on FxBuses and reset via SHIFT + Tap K1.
+        let _ = update(&mut model, UiMsg::TurnKnob { col: 0, delta: -10 });
+        assert!(model.prophet6().cutoff < 1.0);
+        let _ = update(&mut model, UiMsg::SetShift(true));
+        let _ = update(&mut model, UiMsg::TapKnobCol(0));
+        assert!((model.prophet6().cutoff - 1.0).abs() < 1e-6);
+
+        let rel = require_target_center(&view(&model.snapshot()), UiMsg::Prophet6Release, "REL");
+        let _ = update(&mut model, UiMsg::TouchDown(rel));
+        assert_eq!(model.prophet6().owner, Prophet6Owner::None);
+        assert!(model.prophet6().pin133_locked_zero);
+    }
+
+    #[test]
+    fn m2_wf17_context_sheet_pro_dj_link_midi_settings_and_global_undo_panic() {
+        use sp16_core::SurfaceAction;
+        use sp16_model::{ContextAction, ModalSnapshot, Prophet6Owner};
+
+        let mut model = AppModel::new();
+        let r0 = RackId::from_const(0);
+        let t0 = sp16_core::TrackId::from_const(0);
+        model.dispatch(Command::SetTrackSample {
+            rack: r0,
+            track: t0,
+            sample_id: Some("drums/kick.wav".to_owned()),
+        });
+
+        // SurfaceAction::OPEN_CONTEXT_SHEET -> ModalSnapshot::ContextSheet inside y: 52..416.
+        let _ = update(
+            &mut model,
+            UiMsg::Surface(SurfaceAction::OPEN_CONTEXT_SHEET),
+        );
+        assert_eq!(
+            model.snapshot().active_modal(),
+            Some(ModalSnapshot::ContextSheet)
+        );
+        let ctx_plan = view(&model.snapshot());
+        assert_strict_band_and_zero_overlap(&ctx_plan);
+        for lbl in [
+            "COPY TRACK",
+            "PASTE TRACK",
+            "CLEAR TRACK",
+            "DUP RACK",
+            "CLEAR PAT",
+            "ASSIGN P6 AFS",
+            "CLOSE",
+        ] {
+            assert!(
+                plan_contains_text(&ctx_plan, lbl),
+                "missing Context Sheet button {lbl}"
+            );
+        }
+
+        // Tap [ASSIGN P6 AFS] -> assigns Prophet-6 to R01·T01 and closes sheet.
+        let p6_pt = require_target_center(
+            &ctx_plan,
+            UiMsg::ExecuteContextAction(ContextAction::AssignProphet6),
+            "[ASSIGN P6 AFS]",
+        );
+        let _ = update(&mut model, UiMsg::TouchDown(p6_pt));
+        assert_eq!(model.prophet6().owner, Prophet6Owner::Track(r0, t0));
+        assert!(!model.context_sheet().open);
+
+        // SurfaceAction::GLOBAL_UNDO reverts the Prophet-6 claim cleanly.
+        let _ = update(&mut model, UiMsg::Surface(SurfaceAction::GLOBAL_UNDO));
+        assert_eq!(model.prophet6().owner, Prophet6Owner::None);
+
+        // Pro DJ Link & MIDI Settings inside Utility -> MidiSync.
+        let _ = update(&mut model, UiMsg::NavScreen(ScreenId::Utility));
+        let _ = update(&mut model, UiMsg::SelectUtilityTab(UtilityTab::MidiSync));
+        let midi_plan = view(&model.snapshot());
+        assert_strict_band_and_zero_overlap(&midi_plan);
+        assert!(plan_contains_text(&midi_plan, "SYNC GUARD: ON"));
+        assert!(plan_contains_text(&midi_plan, "STAGE LOCK: OFF"));
+        assert!(plan_contains_text(&midi_plan, "DIN IN: ON"));
+        assert!(plan_contains_text(&midi_plan, "USB-B IN: ON"));
+        assert!(plan_contains_text(&midi_plan, "CLOCK TX: OFF"));
+
+        let sl_pt = require_target_center(&midi_plan, UiMsg::SetStageLock(true), "[STAGE LOCK]");
+        let fx_sl = update(&mut model, UiMsg::TouchDown(sl_pt));
+        assert!(fx_sl.save_config);
+        assert!(model.pro_dj_link().stage_lock);
+        assert!(plan_contains_text(
+            &view(&model.snapshot()),
+            "STAGE LOCK: ON"
+        ));
+
+        let clk_pt = require_target_center(&midi_plan, UiMsg::SetMidiClockTx(true), "[CLOCK TX]");
+        let fx_clk = update(&mut model, UiMsg::TouchDown(clk_pt));
+        assert!(fx_clk.save_config);
+        assert!(model.midi().clock_tx);
+
+        // SurfaceAction::GLOBAL_PANIC dispatches Command::GlobalPanic and sets request_panic.
+        let _ = update(&mut model, UiMsg::TogglePlay);
+        assert!(model.is_playing());
+        let epoch_before = model.panic_epoch();
+        let fx_panic = update(&mut model, UiMsg::Surface(SurfaceAction::GLOBAL_PANIC));
+        assert!(fx_panic.request_panic);
+        assert!(!model.is_playing());
+        assert_eq!(model.panic_epoch(), epoch_before + 1);
+    }
 }

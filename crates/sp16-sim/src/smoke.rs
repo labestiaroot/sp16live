@@ -26,6 +26,7 @@ use crate::m1::{
     run_m1_workflows, write_w2g_report_json, WavArtifactReport, WorkflowRecord, WorkflowScope,
     REQUIRED_M1_PNGS,
 };
+use crate::m2::{run_m2_workflows, REQUIRED_M2_PNGS};
 use crate::wav::{verify_wav_stereo_pcm16, write_wav_stereo_f32, WavStats, WAV_SAMPLE_RATE_HZ};
 
 const SMOKE_AUDIO_FRAMES: usize = 22_050; // 0.5 s @ 44.1 kHz
@@ -819,6 +820,9 @@ fn verify_distinct_pngs(
     if scope.includes_m1() {
         required.extend_from_slice(&REQUIRED_M1_PNGS);
     }
+    if scope.includes_m2() {
+        required.extend_from_slice(&REQUIRED_M2_PNGS);
+    }
 
     if captured.len() != required.len() {
         return Err(format!(
@@ -860,10 +864,11 @@ pub fn run_headless_smoke_with_scope(
     fs::create_dir_all(out_dir)
         .map_err(|err| format!("failed to create out_dir '{}': {err}", out_dir.display()))?;
 
-    let expected_png_cap = REQUIRED_SCREEN_PNGS.len() + REQUIRED_M1_PNGS.len();
+    let expected_png_cap =
+        REQUIRED_SCREEN_PNGS.len() + REQUIRED_M1_PNGS.len() + REQUIRED_M2_PNGS.len();
     let mut captured: Vec<(String, Vec<u8>)> = Vec::with_capacity(expected_png_cap);
-    let mut workflows: Vec<WorkflowRecord> = Vec::with_capacity(12);
-    let mut wav_artifacts: Vec<WavArtifactReport> = Vec::with_capacity(5);
+    let mut workflows: Vec<WorkflowRecord> = Vec::with_capacity(17);
+    let mut wav_artifacts: Vec<WavArtifactReport> = Vec::with_capacity(8);
     let mut config_path: Option<PathBuf> = None;
     let mut bundle_path: Option<PathBuf> = None;
 
@@ -921,6 +926,12 @@ pub fn run_headless_smoke_with_scope(
         workflows.extend(m1_res.workflows);
         wav_artifacts.extend(m1_res.wav_artifacts);
         bundle_path = Some(m1_res.bundle_path);
+    }
+
+    if scope.includes_m2() {
+        let m2_res = run_m2_workflows(out_dir, &mut captured)?;
+        workflows.extend(m2_res.workflows);
+        wav_artifacts.extend(m2_res.wav_artifacts);
     }
 
     let png_files = verify_distinct_pngs(&captured, scope)?;
