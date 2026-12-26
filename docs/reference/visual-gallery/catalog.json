@@ -1,0 +1,32 @@
+{
+  "size": "800x480",
+  "screens": ["home", "track.menu", "track.playback", "track.lfo", "track.sequence", "track.motion", "track.note", "track.cc1", "track.cc2", "device.fx", "device.matrix", "track.browse", "track.ampEnvelope", "track.playback.setScale", "track.setScaleMidi", "track.playback.setSlice", "sampling.edit", "sampling.live", "utility", "utility.playback", "utility.sync", "utility.midi", "utility.pads", "utility.audio", "utility.display", "utility.system", "utility.info", "utility.channelMapIn", "utility.channelMapOut", "utility.midiPorts", "utility.library", "utility.controllers", "utility.keyboardMap", "utility.touchStrip.user1", "utility.touchStrip.user2", "utility.touchCalibration", "mixer", "mixer.afs", "arranger", "project", "project.open", "project.delete", "project.importScene", "project.renderAudio", "track.plugin", "xyfx"],
+  "popups": ["bpmQuantize", "track.type", "track.midiChannel", "midi.bankSelect", "midi.progChange", "as1.bankSelect", "as1.progChange", "plugin.select", "fx.select", "fx.pluginSelect", "fx1.ducker.type1", "fx2.ducker.type1", "trk2.ducker.type1", "trk3.ducker.type1", "trk4.ducker.type1", "trk5.ducker.type1", "rack0.ducker.type1", "rack1.ducker.type1", "rack2.ducker.type1", "rack3.ducker.type1", "send.ducker.type1", "senda1.ducker.type1", "senda2.ducker.type1", "senda3.ducker.type1", "sendb0.ducker.type1", "sendb1.ducker.type1", "sendb2.ducker.type1", "sendb3.ducker.type1", "master.ducker.type1", "mst1.ducker.type1", "mst2.ducker.type1", "mst3.ducker.type1", "mst4.ducker.type1", "mst5.ducker.type1", "utility.touchStrip.pitchRange", "track.source", "sampling.source", "scale.type", "midi.scale.type", "lfo.shape", "env.setting", "lfo.setting", "slice.grid", "lfo.destination", "motion.addParameter", "browse.filterType", "browse.setting", "sampling.discard", "sampling.editList", "sampling.saveSelection", "playback.sampleEdit", "utility.channelMapReset.in", "utility.channelMapReset.out", "utility.confirm.massStorage", "utility.library.add", "utility.library.remove", "utility.touchStrip.select", "utility.touchStrip.delete", "utility.controllers.profile", "utility.controllers.learnControl", "track.copyToTrack", "track.copyToScene", "scene.copyToScene", "confirm.deleteTrack", "confirm.deleteScene", "plugin.presets"],
+  "effects": [
+    {"id": "autoFilter", "name": "AUTO FILTER", "visual": "autoFilterCurve", "icon": "autoFilter"},
+    {"id": "chorus", "name": "CHORUS", "visual": "lfoCurve", "icon": "chorus"},
+    {"id": "compressor", "name": "COMPRESSOR", "visual": "meters", "icon": "compressor"},
+    {"id": "distortion", "name": "DISTORTION", "visual": "none", "icon": "distortion"},
+    {"id": "ducker", "name": "DUCKER", "visual": "duckEnvelope", "icon": "ducker"},
+    {"id": "flanger", "name": "FLANGER", "visual": "lfoCurve", "icon": "flanger"},
+    {"id": "gainTest", "name": "GAIN TEST", "visual": "meters", "icon": "gainTest"},
+    {"id": "delay", "name": "DELAY", "visual": "delayTaps", "icon": "delay"},
+    {"id": "lofi", "name": "LO-FI", "visual": "none", "icon": "lofi"},
+    {"id": "masterLimiter", "name": "MASTER LIMITER", "visual": "meters", "icon": "masterLimiter"},
+    {"id": "multiDelay", "name": "MULTI DELAY", "visual": "delayTaps", "icon": "multiDelay"},
+    {"id": "filter", "name": "MULTI MODE FILTER", "visual": "filterCurve", "icon": "filter"},
+    {"id": "multiReverb", "name": "MULTI REVERB", "visual": "multiDecayCurve", "icon": "multiReverb"},
+    {"id": "none", "name": "NONE", "visual": "meters", "icon": "none"},
+    {"id": "eq2", "name": "2 BAND EQ", "visual": "eqCurve", "icon": "eq2"},
+    {"id": "phaser", "name": "PHASER", "visual": "lfoCurve", "icon": "phaser"},
+    {"id": "plugin", "name": "PLUGIN", "visual": "meters", "icon": "plugin"},
+    {"id": "reverb", "name": "REVERB", "visual": "decayCurve", "icon": "reverb"},
+    {"id": "saturator", "name": "SATURATOR", "visual": "meters", "icon": "saturator"},
+    {"id": "delayBus", "name": "DELAY", "visual": "delayTaps", "icon": "delayBus"},
+    {"id": "studioComp", "name": "STUDIO COMP", "visual": "meters", "icon": "studioComp"},
+    {"id": "studioEq", "name": "STUDIO EQ", "visual": "eqCurve", "icon": "studioEq"},
+    {"id": "utility", "name": "UTILITY", "visual": "meters", "icon": "utility"},
+    {"id": "vpitch", "name": "VINTAGE PITCH", "visual": "pitchSplice", "icon": "vpitch"}
+  ],
+  "counts": {"screens": 46, "popups": 66, "effects": 24}
+}

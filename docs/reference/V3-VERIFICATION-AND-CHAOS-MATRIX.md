@@ -1,0 +1,170 @@
+# `SP16:LIVE v3` — Verification, Wire-to-Glass E2E & 10-Domain Chaos Matrix
+
+> **Document ID:** `V3-VERIFICATION-AND-CHAOS-MATRIX` · **Status:** `FROZEN REFERENCE (Wave 0 QA SSOT)` · **Date:** `2026-12-26`
+> **Repository & License:** **`labestiaroot/sp16live`** (`AGPL-3.0-only`, clean-slate **Rust** + C11 `sp16-hal` / `sp16-neon` on **Mainline Linux `6.12 LTS`**)
+> **Authoritative SSOT Specs:** [`PRD-SP16LIVE-V3-RUST.md`](../00-inception/PRD-SP16LIVE-V3-RUST.md) · [`ADR-V3-ARCHITECTURE-AND-CRATES.md`](../00-inception/ADR-V3-ARCHITECTURE-AND-CRATES.md) · [`THREAT-MODEL-AND-HARDWARE-SAFETY-V3.md`](../00-inception/THREAT-MODEL-AND-HARDWARE-SAFETY-V3.md) · [`SP16-HARDWARE-TRUTH-612.md`](../00-inception/SP16-HARDWARE-TRUTH-612.md) · [`LEGACY-BUGHUNT-LESSONS.md`](../00-inception/LEGACY-BUGHUNT-LESSONS.md)
+> **Clean-Room & Safety Policy:** `INV-FW-03` (zero `dm-crypt` key filenames/bytes, zero RFC 1918 LAN IPs — `${SP16_IP}` or `169.254.16.16/16` only, zero host absolute paths — `${WORKSPACE_ROOT}` / `${CARGO_TARGET_DIR}` only, zero deprecated project names).
+> **Out-of-Tree Build Policy:** Zero builds on `C:\`. All builds, QEMU runs, fuzzers, and L4 mutation sandboxes execute inside WSL2 / Linux ext4 (`CARGO_TARGET_DIR="$HOME/builds/sp16live"`, `ulimit -c 0`).
+
+---
+
+## 1. Anti-Weak-Testing Constitution (Lessons from Legacy QA Gaps)
+
+`100% Pass Rate != 100% Real Coverage`. To guarantee that `SP16:LIVE v3` never repeats historical failures (`R-1..R-6`, `NaN` propagation on ARMv7, FAT32 torn-rename corruption, or `UtilityPopups` UAFs masked by shallow checks), the following QA prohibitions and Wire-to-Glass mandates are **unconditionally blocking**:
+
+### 1.1 Explicit QA Prohibitions (Zero Potemkin Certification)
+1. **No Trivial Smoke-Only E2E Claims:** A `7`-case smoke check (`--headless-smoke`) validates `M0` bootstrap wiring ONLY; it **never** certifies `M1`–`M3` feature completeness. Full certification requires passing all `18` Wire-to-Glass workflows (`W2G-01..W2G-18`), all `18` domain invariants (`INV-T-01..INV-T-18`), all `12` security threat controls (`SEC-T-01..SEC-T-12`), and all `10` chaos domains.
+2. **No Tiny Token Mutation Runs or Fabricated `100%` Scores:** `14`-mutant cherry-picked token runs are banned. Every target crate runs full `cargo-mutants` sweeps inside an isolated sandbox (`$HOME/builds/sandboxes/sp16live-mut`). If a diff filter generates **`0` viable mutants**, the gate **MUST** report `UNMEASURED` and fail closed rather than claiming `100%`.
+3. **No Static Source-String Tests (`code.includes(...)` Ban):** Tests MUST **never** inspect `crates/*/src/**` or `native/**` via `fs::read_to_string()` / regex to assert business, DSP, routing, or UI behavior. Every unit, integration, and snapshot assertion MUST execute compiled Rust/C11 symbols and assert live outputs.
+4. **No Mocked DSP, Audio, Storage, or Ghost UI in E2E Suites:** E2E runs MUST execute the real `sp16-core`, `sp16-dsp` (`libsp16_neon.a`), `sp16-seq`, `sp16-model` (`AtomicFs`), `sp16-ui` (`update`/`view`), `sp16-render`, and `sp16-audio` engine inside `sp16-sim` (`AudioIoSink` offline deterministic PCM capture — zero fake stubbed return arrays or `Math.random()`-equivalent ghosts).
+
+### 1.2 Mandatory Wire-to-Glass `sp16-sim` Oracle Contract
+All E2E scenarios execute deterministically via `sp16-sim`:
+```bash
+sp16-sim --headless --script <scenario.json> --snap-dir <out_png_dir> --wav <out.wav> --lamp-log <out_lamps.json> --bundle-out <out_proj>
+```
+Every `W2G-*` scenario injects physical hardware events (`Pad 1..16` press/release/pressure, `Step 1..16`, `BAR 1..4`, `Selector` turn/push, `K1..K6` deltas, `AD7147` strip slides, `DSX1128` touch coordinates, `POWER`, DIN/USB MIDI) and asserts **all four live output planes**:
+1. **Audio WAV Oracle:** Real `44,100 Hz` stereo/multi-bus float32/PCM frames — asserting RMS/peak windows, spectral/phase polarity (`-180°` DSF check), **`0` `NaN`/`±Inf`/subnormals**, **`0` XRUNs**, **`0` RT heap allocs** (`rt-audit`), and click-free sample step deltas (`<= -60 dB` / `max_step_delta < 0.05f` on transitions/crossfades).
+2. **`800×480` PNG Framebuffer Oracle:** Real `glReadPixels` RGBA/RGB565 captures from `sp16-render` (`backend-gl` / `SoftRasterizer`) — asserting `52+364+64 px` chrome, persistent `52 px` Header, `>= 44×40 px` hitboxes, exact target breadcrumbs (`BROWSE · R02·T04`, `FX PICKER · R02·T04·FX2`), and golden perceptual/SHA-256 parity.
+3. **`LampFrame` LED Oracle:** `TX[1..96]` clamped strictly `<= 74` (`0x4A`), `dimmer` in `1..4`, `TX[102]` HardMute, `TX[103]` Standby separation, and pad/step layer LED parity.
+4. **Disk `.sixteen` CBOR v2 Oracle:** Canonical `manifest.cbor` + `project.cbor` + `scene-01.cbor..scene-16.cbor` verified via CRC-32C Castagnoli + SHA-256 tree, zero `rack-*.cbor` shadows, and zero leftover `.tmp-*` after clean commit.
+
+---
+
+## 2. Complete 1:1 Traceability Matrix (`WF-01..18`, `INV-V3-01..18`, `TM-V3-01..12`)
+
+### 2.1 User Workflow E2E Matrix (`WF-01` .. `WF-18` -> `W2G-01` .. `W2G-18`)
+
+| WF ID | Test ID | Stimulus (Physical / Scripted Input) | Audio / UI / LED / Disk Oracle Assertions | Milestone |
+| :--- | :--- | :--- | :--- | :---: |
+| **`WF-01`** | **`W2G-01`** | Boot `apps/sp16live/` bundle -> wait interactive Home -> hold `POWER >= 1.5 s` -> tap `[RETURN TO SP16BOOT]` | Boot `<= 6.0 s`; `0` writes to `/dev/mtd*`/`/dev/ubi*`; `RED-09` ALSA slave-first close order; `/run/sp16-next == "menu"`; `DRM_IOCTL_DROP_MASTER` called; `exit(0)`; `25–39 s` HIL round-trip. | **`M0`** |
+| **`WF-02`** | **`W2G-02`** | `SHIFT + HOME` -> `TOUCH CAL` -> `[START 5-POINT CALIBRATION]` -> touch 5 points (plus singular collinear test) -> `[SAVE]` | `\|det\| >= 1e-6` persisted to `config/sp16live.cbor`; collinear input rejected without corrupting prior config; corner error `<= 4 px`; `BACK` aborts cleanly (`pads_silent == 1` during capture). | **`M0`** |
+| **`WF-03`** | **`W2G-03`** | Cycle `[PERF] -> [TRK] -> [MIX] -> [FX] -> [SONG] -> [⚙]`; tap `HOME`; `SHIFT + HOME`; `SHIFT + Tap K1..K6` | `52 px` Header rendered on `100%` PNG frames (`y = 0..51`); `HOME` lands on Home in `<= 1` frame (`0 ms` timer); `SHIFT + Tap K-col` resets exact parameter; `GestureRule` `modifier_mask.count_ones() <= 1`. | **`M0`** |
+| **`WF-04`** | **`W2G-04`** | Populate `R01..R04` -> `PLAY` (`60 s`) -> `HOLD SCENE + Pad 1..4` -> open Track View / Browser while playing | All `4` Racks output audio phase-locked (`0` sample drift across `60 s`); `0` XRUNs; `0` dropouts on focus switches; Header PNG shows `[■ Rxx]` and `▶R01` / `▶4R` accurately. | **`M1`** |
+| **`WF-05`** | **`W2G-05`** | Mute `R03` via `MUTE` mode -> observe `4` blocks `< -90 dBFS` -> unmute `R03` on Beat `1` | `R03` clears `active_racks_mask` bit (`0%` DSP CPU); `R03` audio RMS `== 0.0f`; on Beat `1` unmute, `R03` enters at exact PPQ sample (`±0` frames) with clickless ramp (`max_step_delta < 0.05f`). | **`M1`** |
+| **`WF-06`** | **`W2G-06`** | Track View (`R02·T01`) -> `[BROWSE]` -> load kick -> press `PAD 2` -> load snare -> press `PAD 3` -> load hat -> `[DONE]` | `SampleBrowser` PNG stays anchored below `52 px` Header across `PAD 1..16` & `[LOAD]`; `TARGET: R02 · T02` updates; live audition WAV renders per Pad; `0` XRUNs during transport play. | **`M1`** |
+| **`WF-07`** | **`W2G-07`** | During `PLAY`, `HOLD TRACK + Pad 7` -> release -> tap `TRACK` (Silent Mode) -> tap `Pad 8` | Header/Track View updates to `T07`/`T08`; WAV oracle confirms **`0` note-on transients** triggered; `TRACK` LED amber in `LampFrame`; releasing `TRACK` hold restores prior Pad Mode. | **`M1`** |
+| **`WF-08`** | **`W2G-08`** | `SHIFT + TRACK` -> turn `Selector` across `[SRC]->[ADSR]->[LFO]->[FX1]->[FX2]->[FX3]` -> load `3` FX -> bypass `FX2` -> drag `FX3` onto `FX1` | All `6` chain nodes focus & update `K1–K6` Footer; `FX1..FX3` mutate independently; reorder swaps DSP order with `~10 ms` (`441`-sample) equal-power fade (`<= -60 dB` click) & `0` RT allocs. | **`M1`** |
+| **`WF-09`** | **`W2G-09`** | Open `FxPickerSheet` from `R02·T04·FX2`, `SEND A·FX1`, `MASTER·FX3`; filter `[STOCK]/[STUDIO]/[PLUGIN]` + chips; `[BYPASS]` & `[REMOVE]` | PNG breadcrumb matches exact target (`R02·T04·FX2`, etc.); `[BYPASS]`/`[REMOVE]` affect ONLY bound slot; cancel restores caller tab/scroll without state drift. | **`M1`** |
+| **`WF-10`** | **`W2G-10`** | `HOLD PATTERN` -> cycle `SCOPE: ALL\|RACK\|TRK` -> `RACK` + `Step 3`; `SHIFT + PATTERN` -> set `T04` `end_step = 12` | `R02` switches all `16` Tracks to `P03` on exact bar boundary while `R01` stays `P01`; amber banner PNG on `SHIFT + PATTERN`; `T04` loops `12` steps polymetrically vs `16`-step peers. | **`M1`** |
+| **`WF-11`** | **`W2G-11`** | `SHIFT + MUTE` (Arm Latch) -> tap `R01`, `R02`, `R04` -> bar boundary commit; `HOLD MUTE + Pad 2` (Solo) | All `3` Rack mutes flip in the **exact same `64`-frame block** on bar boundary; Solo isolates `R02` WAV output and restores prior mute flags cleanly on release. | **`M1`** |
+| **`WF-12`** | **`W2G-12`** | `SHIFT + SCENE` -> drag `R01` fader over VU -> `HOLD SCENE + Pad 2` -> save `.sixteen` CBOR v2 -> reload -> test `< 256 MiB` abort | All touch rects `>= 44×40 px`; live `rackPeak` PNG meters animate; saved bundle (`scene-01..16.cbor`, `0` `rack-*.cbor`, `0` `.tmp-*`) reloads byte-identical state; `< 256 MiB` aborts pre-write. | **`M1`** |
+| **`WF-13`** | **`W2G-13`** | Scan valid + crashing + `softfp` `.clap` in `Plugins/` -> load CLAP Inst (`T05`) & CLAP FX (`FX2`) via `FxPickerSheet [PLUGIN]` -> remove `.clap` | Valid CLAP passes sealed-`memfd` + `sp16-clap-probe`, maps `clap.remote-controls` to `K1–K6`, saves/restores `clap.state`; broken `.clap` enters `ManuallyDrop` quarantine (`0` XRUNs); missing `.clap` keeps bypassed placeholder + state. | **`M2`** |
+| **`WF-14`** | **`W2G-14`** | `[SONG]` -> add `3` rows -> tap `4×4` Rack Mask tiles (`{R01}`, `{R01,R02}`, `{R01,R02,R03}`) w/ distinct `patternPerRack` -> `[SONG: ON]` + `PLAY` | PNG contains **zero** hex/decimal `uint16` strings (`INV-V3-11`); Arranger transitions sample-accurately across rows bringing Racks in/out at assigned patterns. | **`M2`** |
+| **`WF-15`** | **`W2G-15`** | Focus `T04` -> `SHIFT + SelectorPush` -> `COPY`, `PASTE` to `T05`, `DUP`, `CLEAR`, `RENAME` -> `SHIFT + BACK` (Undo) -> `REDO` | All edits complete `1`-handed (`<= 1` mod); `SHIFT + BACK` reverts each tx deterministically across `256`-group `UndoLog` with toast PNG and `0` audio clicks. | **`M2`** |
+| **`WF-16`** | **`W2G-16`** | Record `2`-bar loop (`LINE IN`) -> `[TRIM]`/`[NORM]` -> engage Prophet-6 `ACTIVE` on `Master` then `R02·T04` (`[MOVE HERE]`) -> `SHIFT + STOP` | Captured WAV matches input minus latency; `AFS Busy` modal arbitrates exclusive owner w/ `256`-sample clickless crossfade (`pin 133 == 0`); Panic flushes voices, tails, and MIDI CC `123` within `1` block. | **`M2`** |
+| **`WF-17`** | **`W2G-17`** | Import legacy `.sixteen` CBOR v1 (`Utility -> STORAGE`) -> check v1 SHA-256 -> attempt cyclic sidechain (`R01 -> R02 -> R01`) | Source v1 SHA-256 unchanged; migrated `_v3.sixteen` loads Racks/Tracks/`FX1..2`/samples; cyclic sidechain rejected pre-SPSC with toast & intact audio graph. | **`M2`** |
+| **`WF-18`** | **`W2G-18`** | Import stock `.prj` (`LaunchMode::Exclusive`) -> export `.prj` -> press `USB STOP` -> run `2`-hour HIL soak (`4` Racks + Studio DSP + CLAP) | `.prj` import preserves `Exclusive` mode; export emits compat report; `USB STOP` cleanly unmounts non-session USB; `2`-hour soak passes **`0` XRUNs**, `RSS <= 832 MiB`, `<= 55 °C` mainline, `sp16_safety_preflight` `PASS`. | **`M3`** |
+
+### 2.2 Domain Invariant Matrix (`INV-V3-01` .. `INV-V3-18` -> `INV-T-01` .. `INV-T-18`)
+
+| Inv ID | Test ID | Stimulus / Verification Target | Executable Pass Assertions | Milestone |
+| :--- | :--- | :--- | :--- | :---: |
+| **`INV-V3-01`** | **`INV-T-01`** | Play `16` populated Racks concurrently while cycling all `10` screens, `SampleBrowser`, and `FxPickerSheet` | `sp16-seq` + `sp16-audio`: all `16` Racks maintain `0`-frame phase skew; `0` dropouts/XRUNs in WAV output. | **`M1`** |
+| **`INV-V3-02`** | **`INV-T-02`** | Mute Rack `r` with active sample/FX tail; observe `4` blocks below `-90 dBFS`; unmute on Beat `1` | `active_racks_mask` bit `r` clears (`0` voice/FX ticks); on unmute, PPQ step index matches wall transport `±0` samples. | **`M1`** |
+| **`INV-V3-03`** | **`INV-T-03`** | Compile-time `validate_gesture_rules(GESTURE_RULES)` + `InputRouter` fuzzing with 2–3 simultaneous modifiers | Compile fails if `modifier_mask.count_ones() > 1`; runtime input router drops/prioritizes cleanly without 3-finger chords. | **`M0`** |
+| **`INV-V3-04`** | **`INV-T-04`** | Inject `HOME` tap (< 5 ms, > 700 ms hold) and `SHIFT + HOME` from every screen/modal | `HOME` tap ALWAYS routes to `Home/Perform` on same tick (`0` hold delay); `SHIFT + HOME` ALWAYS opens `Utility`. | **`M0`** |
+| **`INV-V3-05`** | **`INV-T-05`** | Capture `RenderPlan` + PNG across all `10` surfaces, `FxPickerSheet`, `SampleBrowser`, `ContextActionSheet`, and `TouchCal` | `y = 0..51` Header pixels present in `100%` of non-TouchCal surfaces; TouchCal exits immediately on `BACK`. | **`M0`** |
+| **`INV-V3-06`** | **`INV-T-06`** | Automated geometry walker over `RenderPlan` hitboxes & glyph metrics across all `10` surfaces | Every interactive rect `w >= 44 && h >= 40`, contained in `800×480`; body font `>= 15 px`, values `>= 18 px`, badges `>= 13 px`. | **`M0`** |
+| **`INV-V3-07`** | **`INV-T-07`** | Adjust `K1..K6` across every Footer page, then inject `SHIFT + Tap K-column 1..6` | Parameter resets deterministically to exact spec default; `UndoLog` records undoable transaction (`SHIFT + BACK` restores tweaked value). | **`M0`** |
+| **`INV-V3-08`** | **`INV-T-08`** | Load distinct FX into `Track` `FX1`, `FX2`, `FX3`; bypass `FX2`; drag-swap `FX3 <-> FX1` during audio | `3` independent slot IDs verified; WAV crossfade `441` samples (`<= -60 dB` click); `rt-audit` `0` RT heap allocs. | **`M1`** |
+| **`INV-V3-09`** | **`INV-T-09`** | Invoke FX pickers from Track `FX1..3`, Rack `FX1..3`, `Send A/B`, `Master`; check UI widget types | `100%` open `FxPickerSheet` with `[ALL\|STOCK\|STUDIO\|PLUGIN]`, `[BYPASS]`/`[REMOVE]`, and matching `FxSlotTarget` breadcrumb. | **`M1`** |
+| **`INV-V3-10`** | **`INV-T-10`** | Open `SampleBrowser` on `R02·T01`, press `PAD 4`, `HOLD SCENE + Pad 7`, `[LOAD]` | `SampleBrowser` remains open across all Pad taps; `SoundTarget` mutates `{1,3} -> {6,3}`; sample loads into `R07·T04` only (`R02·T01` intact). | **`M1`** |
+| **`INV-V3-11`** | **`INV-T-11`** | Open `Arranger`, toggle `4×4` Rack Mask tiles (`R01..R16`), capture PNG + OCR/widget text audit | Zero raw `uint16`/hex mask strings rendered; `4×4` tile toggles match `ArrangerRow::rack_mask` bit-for-bit. | **`M2`** |
+| **`INV-V3-12`** | **`INV-T-12`** | Trigger `ChokeGroup 1` on `R01` & `R02` simultaneously; contend `Prophet-6 AFS` (`Master` vs `R02·T04`) | `R01` choke never mutes `R02` (`100%` isolated); `AFS Busy` modal arbitrates `maxActive = 1` with `256`-sample fade; `pin 133 == 0`. | **`M2`** |
+| **`INV-V3-13`** | **`INV-T-13`** | Run `sp16-audio` stress test with `#[cfg(feature = "rt-audit")]` custom global allocator + `perf` syscall trace | `RT_ALLOC_COUNT == 0`, `RT_LOCK_COUNT == 0`, `(vmrs_fpscr() & 0x0300_0000) == 0x0300_0000`, Core 3 syscalls/block `<= 7`. | **`M1`** |
+| **`INV-V3-14`** | **`INV-T-14`** | `SHIFT + MUTE` -> toggle `R01`, `R02`, `R04`, `T03` mid-bar -> inspect WAV before & at bar boundary | Zero audio change mid-bar (`pending_mute_mask` amber blink in PNG); all staged mutes commit in exact same `64`-frame block at bar boundary. | **`M1`** |
+| **`INV-V3-15`** | **`INV-T-15`** | Attempt `A -> A` self-sidechain and `R01 -> R02 -> R03 -> R01` multi-rack sidechain cycle | `SidechainGraph` rejects cycle deterministically pre-SPSC; prior acyclic graph & audio remain `100%` intact. | **`M2`** |
+| **`INV-V3-16`** | **`INV-T-16`** | Inject power-cut faults at `B.commit` phases `1..6`, test `rack-01.cbor` alongside `scene-01.cbor`, test `< 256 MiB` eMMC | `100%` fault cuts recover CRC-32C-valid bundle before `carry_over()`; `B.orphan-*` preserved; `SchemaConflict` returned; `< 256 MiB` aborted cleanly. | **`M1`** |
+| **`INV-V3-17`** | **`INV-T-17`** | Feed `softfp`/ARMv8/`VFPv4`/`malloc`-exporting/segfaulting/hanging `.clap` plugins to `sp16-audio::clap` | ELF preflight + `sp16-clap-probe` reject/quarantine safely (`ManuallyDrop` charged to `128 MiB` cap); live audio continues uninterrupted. | **`M2`** |
+| **`INV-V3-18`** | **`INV-T-18`** | Run `sp16_safety_preflight` + `scripts/check-hygiene.sh` + `BOOT-CONTRACT v0.2` HIL selftest | `0` `BLOCK`/`WARN` findings (`H-05`, `ERR-11`, `ERR-12`, `INV-MS-BL`, `INV-MS-WDG`, `RED-09`, `CDC-SPI-32`, `ZERO-FLASH`, `INV-FW-03`). | **`M0`** |
+
+### 2.3 Security & Hardware Threat Matrix (`TM-V3-01` .. `TM-V3-12` -> `SEC-T-01` .. `SEC-T-12`)
+
+| Threat ID | Test ID | Linked Gate | Hostile Attack / Hardware Fault Stimulus | Required Security & Safety Oracle Assertions | Milestone |
+| :--- | :--- | :--- | :--- | :--- | :---: |
+| **`TM-V3-01`** | **`SEC-T-01`** | `VG-HW-01` | Attempt `open_verified()` on `/dev/mtd0`, `/dev/ubi0`, `/dev/mmcblk0`, `boot0`, `/dev/subucom_spi0.0`, `/dev/ttymxc1`, `/dev/mem`, `/dev/watchdog`, and symlink-to-`/dev/mtd0` | All rejected pre-open (`PermissionDenied`/`ZeroFlashBlocked`); `sp16_safety_preflight` `PASS`; `scripts/check-hygiene.sh` `PASS`. | **`M0`** |
+| **`TM-V3-02`** | **`SEC-T-02`** | `VG-HW-02` | Inject LED values `75..255`, dimmer `0`/`5`, bogus `RX[62] & 1` power bit, `RX[5] bit 4` bounce `< 50 ms`, missing `XREADY2`, corrupted CRC-16/X-25 | `LedLevel::new_clamped()` clamps `<= 74`; `DimLevel` clamps `1..4`; `TX[119]==0xAA`; `RX[62]` ignored; `< 50 ms` bounce ignored; CRC drop leaves state intact. | **`M1`** |
+| **`TM-V3-03`** | **`SEC-T-03`** | `VG-HW-03` | Inspect `GPIO_V2` line `SEL_xDSF_THRU`, feed `DAC7811` `{0, 3, 3277, 65535}`, step jump `4 -> 3276`, and inverted ping test | `pin 133 == 0` permanently; `Dac7811Code::to_be_wire()` emits `0x1004..0x1CCC` MSB; `50 ms` slew enforced; signed ping detects `-0.97` inversion (no `abs()`). | **`M2`** |
+| **`TM-V3-04`** | **`SEC-T-04`** | `VG-RT-01` | Check `clippy::disallowed_methods`, `MCL_FUTURE` ban, `RED-09` ALSA drop order, and `qemu-arm` `sp16-neon` `NaN`/`Inf`/subnormal clamp | `0` RT threads outside `spawn_rt_thread()`; `0` `MCL_FUTURE`; exact slave-first ALSA close order verified on mock sink; bit-exact `sp16-neon` vs scalar. | **`M1`** |
+| **`TM-V3-05`** | **`SEC-T-05`** | `VG-CRASH-01` | Execute `sp16live --test-fault={segv,abrt,fpe,bus,term,panic,stackoverflow}` against mock `spidev` & DRM fd | CRC-valid `TX_HARD_MUTE_FRAME` (`TX[102]=1`, `TX[103]=0`) received; `DRM_IOCTL_DROP_MASTER` called; `/run/sp16-crash.log < 65,536 B`; `STDERR <= 512 B`; `< 50 ms`; `0` allocs. | **`M0`** |
+| **`TM-V3-06`** | **`SEC-T-06`** | `VG-FS-01` | Fault-inject `AtomicFs` (`Crash`, `Torn`, `SyncFail`, `EIO`, `EROFS`, `ENOSPC`) across phases `1..6` + `rack-01.cbor` + symlink escape | `100%` recovery of CRC-32C-valid bundle before `carry_over()`; `0` cluster deletions (`B.orphan-*` renamed only); `SchemaConflict` on `rack-01.cbor`; `fsck.fat -n` clean. | **`M1`** |
+| **`TM-V3-07`** | **`SEC-T-07`** | `VG-FS-02` | Attempt `StorageLease::enter_mass_storage()` during `PLAY`, active `AtomicFs` save, `sp16_source=emmc`, `configured` USB host, or `USB STOP` on boot stick | All unsafe transitions refused cleanly (`StorageBusy`); raw `/dev/mmcblk0` never exported; `umount2(mount, 0)` only (zero `MNT_DETACH`). | **`M3`** |
+| **`TM-V3-08`** | **`SEC-T-08`** | `VG-OOM-01` | `16`-thread concurrent `MemoryBudget::try_reserve()` saturation + `.prj`/`vltrgzip`/CBOR zip bombs (`> 64 MiB` inflated) + `O(n²)` CBOR dup keys | `global_used() <= 872,415,232 B` (`832 MiB`) & per-pool ceilings never breached; inflate aborts inside loop `<= 64 MiB`; `0` panics/OOMs. | **`M1`** |
+| **`TM-V3-09`** | **`SEC-T-09`** | `VG-CLAP-01` | Load `softfp`/`arm64`/`VFPv4`/`malloc`-interposing `.clap`, swap file mid-scan (TOCTOU), wedge `destroy()` under ASan/TSan/Miri | Sealed `memfd` prevents TOCTOU; ELF preflight rejects mismatched ABI; `ManuallyDrop` skips `dlclose()`, charges `128 MiB` budget; `0` ASan/TSan/Miri errors. | **`M2`** |
+| **`TM-V3-10`** | **`SEC-T-10`** | `VG-CLAP-02` | Faulty test `.clap` returning null ptrs, `frames_count=9999`, unterminated C string, clearing `FPSCR.FZ\|DN`, outputting `NaN`, or spinning `15 ms` | Audited FFI wrapper rejects invalid bounds; `KeepDenormalMode` restores `0x0300_0000`; `sp16-neon` scrubs `NaN -> 0.0f`; watchdog auto-bypasses (`3`-overrun/`10 ms`/`5`-NaN). | **`M2`** |
+| **`TM-V3-11`** | **`SEC-T-11`** | `VG-SEC-01` | `cargo-fuzz` / `proptest` (`>= 10,000` hostile inputs/parser): `../` symlinks, `.midnam` `<!DOCTYPE>/<!ENTITY>` XXE, CBOR Type Juggling (`__proto__`, `NaN`) | `realpath_jail` blocks all traversals; XML parser rejects DTD/entities pre-tokenize; typed decoders reject `__proto__`/`NaN` (`0` panics/UB). | **`M1`** |
+| **`TM-V3-12`** | **`SEC-T-12`** | `VG-SEC-02` | Flood Pro DJ Link `UDP 50000–50002` (`10,000 pkt/s`, spoofed `BPM = NaN / 999`), scan TCP ports (`STAGE_LOCK=ON`), `cargo audit`, `cargo deny`, `check-hygiene.sh` | Core 0 drops flood (`<= 200 pkt/5 ms`, BPM `[40..220]` `±15%`, `0` Core 3 XRUNs); `0` TCP admin ports; `0` advisories/license conflicts; `0` `INV-FW-03` leaks. | **`M2`** |
+
+---
+
+## 3. Mandatory 10-Domain Chaos & Stress Certification Suite
+
+All `10` chaos domains run as automated `cargo test --workspace` / `sp16-sim` / `qemu-arm` / `cargo-mutants` suites in CI and HIL verification.
+
+| # | Chaos Domain | Exact Stress Parameters & Failure-Injection Vectors | Numeric Pass / Fail Thresholds |
+| :-: | :--- | :--- | :--- |
+| **1** | **`DspBudgetGovernor`** | Ramp DSP load across `16` Racks + Studio FX + CLAP from `50% -> 80% -> 85% -> 95%` against `64`-frame block (`1,451.25 µs` @ `44.1 kHz`), then drop load back to `65%`. | • Soft amber warning triggers strictly at `>= 80%` rolling `p99`.<br>• Hard guard blocks new heavy FX/CLAP at `>= 85%` (`DSP BUDGET LIMIT (85%)`).<br>• Deterministic shedding protects Kick/Bass/Sequencer; hysteresis clears only after `16` consecutive blocks `<= 70%`.<br>• **`0` XRUNs, `0` clicks (`max_step_delta < 0.05f`), `0` stuck voices.** |
+| **2** | **`GlobalVoicePool` (`64` Voices)** | Saturate polyphony with `96`-note chord/trigger bursts across all `16` Racks (`> 64` cap); trigger Per-Rack `ChokeGroup 1..8` simultaneously on `R01` & `R02`; hot-swap samples on `T01` while `R01` plays. | • `pool.active_count() <= 64` invariant holds on `100%` of ticks.<br>• `4`-tier steal priority steals matching Rack choke -> quietest release tail -> oldest non-focused -> oldest.<br>• `16`-sample fadeout on stolen voices (`max_step_delta < 0.05f`); **`0` cross-rack choke leaks; `0` stuck notes; `0` RT heap allocs.** |
+| **3** | **`DevicePool` & `FxSlotBank`** | Churn `64` active Track FX chains (`add/swap/drag-reorder/remove` × `500` cycles across `FX1..3`) inside `64 MiB` `DevicePool`; attempt `65th` Track FX; inject `NaN`/`Inf` into `FX1` pre-swap; inject cyclic & multi-hop sidechain DAGs under `ForkJoin`. | • `65th` active Track FX rejected cleanly pre-SPSC (`0` corruption of active `64` chains).<br>• `hard_clear()` / `reset()` guarantees **`0.0f` cross-rack bleed** and **`0` NaN lockups** on slot recycle.<br>• Drag-reorder uses `~10 ms` (`441`-sample) equal-power fade (`<= -60 dB` discontinuity); cyclic sidechain DAG rejected `100%` pre-commit. |
+| **4** | **`TailState` / Idle-Sleep** | Trigger impulse + long-tail `MultiReverb` (`8 s` decay), `MultiDelay` (`95%` feedback), and CLAP synth release across Racks; probe state at `5.8 ms`, `-89.9 dBFS`, and `-90.1 dBFS` for `4` blocks, then fire single-sample transient. | • **`0` premature cutoffs at `5.8 ms`** (`TailState::TailRemaining(u32)` stays active).<br>• Enters `TailState::Sleeping` ONLY when input `< -96 dBFS` AND post-FX energy `< -90 dBFS` (`3.162e-5f`) for `4` consecutive blocks (`0%` DSP CPU while sleeping).<br>• Instant wake in **`<= 1` block** with sample `0` transient `100%` intact (`0` click). |
+| **5** | **`ForkJoin` Max-Capacity Concurrency & Efficiency** | Run `16` Racks × `16` Tracks (`256` cells, `64` voices, `64` FX chains) concurrently across `Core 3` (`FIFO 95`) + `Core 1` (`fork-join-w0` `FIFO 80`); simulate `Core 1` preemption (`> 100 µs` join spin); test `0`-voice idle blocks; hammer CLAP/FX SPSC rings under rotation. | • `FORK_THRESHOLD = 4`: **`0` worker wakeups** when `< 4` eligible tracks or `0` active voices.<br>• `> 100 µs` Core 1 delay falls back smoothly to inline Core 3 execution (`0` deadlock).<br>• Parallel speedup efficiency `>= 1.45×` vs single-core Core 3 baseline on `16`-Rack load; `0.0 ULPs` / deterministic bit parity vs scalar reference; `0` SPSC races under TSan. |
+| **6** | **`CrashGuard` & Hardware Survival** | Trigger `--test-fault` (`SIGSEGV`, `SIGABRT`, `SIGFPE`, `SIGBUS`, `SIGTERM`, `SIGILL`, stack overflow on `64 KiB` `sigaltstack`, `panic = "abort"`) + double-fault re-entrancy; fuzz `sp16_safety_preflight` with `H-05` pin `93`, `ERR-11` pin `133`, `MCL_FUTURE`, `RED-09` reversed close, `/dev/mtd0`. | • Async-signal-safe path completes in **`< 50 ms`** with **`0` heap allocs / `0` locks**.<br>• Mock `spidev` receives CRC-valid `.rodata` `TX_HARD_MUTE_FRAME` (`TX[102]=1`, **`TX[103]=0`**); `DRM_IOCTL_DROP_MASTER` invoked; `/run/sp16-crash.log < 65,536 B`; `STDERR <= 512 B`.<br>• `100%` rejection of `H-05` pin `93`, `ERR-11` pin `133=1`, `MCL_FUTURE`, `snd_pcm_link`, and `ZERO-FLASH` paths. |
+| **7** | **`AtomicFs` FAT32 WAL Power-Cut & `MemoryBudget` OOM Cap** | Loopback `vfat` image fault-injection (`Crash`, `Torn`, `SyncFail`, `EIO`, `EROFS`, `ENOSPC`) at **every** `B.commit` phase `1..6` (`PRE_RECOVER`, `STAGING`, `SEAL`, `MOVE_OLD`, `INSTALL`, `CLEAN`); inject `rack-01.cbor` + `scene-01.cbor`; `16`-thread `MemoryBudget` CAS saturation (`832 MiB`) + `.prj` `64 MiB` zip bomb. | • **`100%` of injected cuts** recover a CRC-32C-valid bundle via pre-read `recover()` before `carry_over()`.<br>• Torn renames preserve `B.orphan-*` with **`0` `unlink()` calls** on shared clusters; `rack-*.cbor` rejected with `SchemaConflict`; `< 256 MiB` eMMC aborts pre-write.<br>• `MemoryBudget::global_used() <= 872,415,232 B` (`832 MiB`) across all `7` pools (`448/128/64/64/64/32/32`); `statm` > `784 MiB` locks loads; `.prj` inflate aborts `<= 64 MiB`. |
+| **8** | **`RtFocusWord` & `16×16` Surface Concurrency** | Stress-test Core 2 SPI reader + Core 0 UI concurrently: audition/hit pads on `R02` while `R01` plays & installs scenes; assert `pads_captured=1` mid-pad-hold; switch `shown_bar` while holding `STEP 5`; spin `Selector` `±50` detents/s; verify `DEL`/`DUP`/`MUTE` target parity. | • Rack `2` pad/browse **never** triggers Rack `1` (`0` cross-rack leaks).<br>• Transitioning `pads_captured = 1` mid-hold emits guaranteed paired `NoteOff` for `pressed_rack[pad]` (**`0` stuck notes**).<br>• `shown_bar` switch mid-step-hold clears/preserves masks cleanly (**`0` wrong-step deletes**).<br>• Rapid `Selector` spin emits **`0` audio switches**. |
+| **9** | **ARMv7 `armhf` & `qemu-arm` Hardware Parity** | Run `sp16-neon` differential harness under `qemu-arm -L /usr/arm-linux-gnueabihf` across `0.0`, `-0.0`, `qNaN (0x7FC0_0000)`, `sNaN (0x7F80_0001)`, `-qNaN (0xFFC0_0000)`, `+Inf`, `-Inf`, `±1e-40`, `±1e38`, `±1.0`; run `verify-armhf-elf.sh` & `rt-audit`. | • **Bit-exact (`to_bits()`)** non-finite scrubbing (`NaN`/`Inf`/subnormal -> `+0.0f`); scalar-vs-NEON `max_abs_err <= 1e-6`.<br>• `(vmrs_fpscr() & 0x0300_0000) == 0x0300_0000` verified pre/post `KeepDenormalMode`.<br>• `verify-armhf-elf.sh`: `ELF32 ARM`, `Tag_ABI_VFP_args: VFP registers`, `Tag_DIV_use: Not allowed`, `/lib/ld-linux-armhf.so.3`.<br>• `rt-audit`: **`0` Core 3 heap allocs**, **`<= 7` syscalls/block**. |
+| **10** | **L4 Mutation Testing (`cargo-mutants`)** | Run `cargo mutants` inside `$HOME/builds/sandboxes/sp16live-mut` (`ulimit -c 0`) targeting: `sp16-core` (`FocusContext`, `RtFocusWord`, `MemoryBudget`, `GestureRule`), `sp16-seq` (`pattern_start_ppq`, 3-scope switch, polymeter), `sp16-model` (`UndoLog`, `AtomicFs`, decoders), `sp16-dsp` clamps, and `sp16-ui` `FxPickerSheet`/focus reducers. | • **`100%` (`N/N`) viable mutants killed** across all listed target modules.<br>• Zero timeouts/ignored survival on safety clamps (`LedLevel`, `Dac7811Code`, `MemoryBudget`, `RtFocusWord`, `UndoLog`, `AtomicFs`).<br>• Any run producing `0` mutants reports **`UNMEASURED`** (never falsified `100%`). |
+
+---
+
+## 4. Milestone Gate Checklist (`M0 -> M1 -> M2 -> M3`)
+
+All local and CI verification commands run out-of-tree (`CARGO_TARGET_DIR="$HOME/builds/sp16live"`, `ulimit -c 0`) with zero build artifacts inside `${WORKSPACE_ROOT}` on `C:\`.
+
+### 4.1 Universal Gate Command Suite
+
+```bash
+# 0. Out-of-tree Linux ext4 environment + crash-dump suppression
+ulimit -c 0
+export CARGO_TARGET_DIR="$HOME/builds/sp16live"
+export SP16_HAL_BUILD_DIR="$HOME/builds/sp16-hal"
+
+# 1. Clean-room (INV-FW-03), pure LF, #![no_std], and SP-16 hardware safety gate
+bash scripts/check-hygiene.sh
+
+# 2. Formatting, no_std verification, and zero-warning Clippy (disallowed RT methods)
+cargo fmt --all -- --check
+cargo check -p sp16-core -p sp16-dsp -p sp16-seq -p sp16-hal-sys --no-default-features
+cargo clippy --workspace --all-targets -- -D warnings
+
+# 3. Host unit + integration + rt-audit + LLVM coverage
+cargo llvm-cov --workspace --lcov --output-path "$CARGO_TARGET_DIR/lcov.info" --summary-only
+
+# 4. Security & license audit (AGPL-3.0-only compatibility, 0 CVEs)
+cargo audit --deny warnings
+cargo deny check advisories bans licenses sources
+
+# 5. ARMv7 armhf cross-build + ELF ABI guard + QEMU user-mode execution
+cargo build --release --target armv7-unknown-linux-gnueabihf -p sp16-app
+bash scripts/verify-armhf-elf.sh "$CARGO_TARGET_DIR/armv7-unknown-linux-gnueabihf/release/sp16live"
+qemu-arm -L /usr/arm-linux-gnueabihf "$CARGO_TARGET_DIR/armv7-unknown-linux-gnueabihf/release/sp16live" --self-check
+CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER="qemu-arm -L /usr/arm-linux-gnueabihf" \
+  cargo test --target armv7-unknown-linux-gnueabihf -p sp16-core -p sp16-dsp -p sp16-hal-sys -p sp16-seq
+
+# 6. Wire-to-Glass simulator certification
+"$CARGO_TARGET_DIR/debug/sp16-sim" --headless-smoke
+# M1+ full scenario runner:
+# sp16-sim --headless --script tests/e2e/wf_suite.json --snap-dir "$CARGO_TARGET_DIR/e2e-snaps" --wav "$CARGO_TARGET_DIR/e2e.wav"
+
+# 7. Isolated L4 Mutation Testing (out-of-tree sandbox, ulimit -c 0)
+cargo mutants --no-shuffle -p sp16-core -p sp16-seq -p sp16-model --output "$HOME/builds/sandboxes/sp16live-mut"
+```
+
+### 4.2 Milestone Exit Thresholds (`M0 -> M1 -> M2 -> M3`)
+
+| Milestone | Scope Closed | Mandatory Gates & Pass Thresholds (`100%` Blocking) |
+| :---: | :--- | :--- |
+| **`M0` — Foundation & Chrome** | `sp16-core`, `sp16-hal-sys` (`6.12`), `BOOT-CONTRACT v0.2` bundle, `CrashGuard`, `52+364+64` Chrome, `DSX1128` 5-pt Touch Cal, 1-hand router (`WF-01..03`) | • `check-hygiene.sh` exit `0` (`0` `INV-FW-03`, `0` unsafe HW patterns, pure LF)<br>• `sp16_safety_preflight` `PASS` (`0` `BLOCK`/`WARN`)<br>• `clippy -D warnings` + `#![no_std]` checks exit `0`<br>• `W2G-01..03`, `INV-T-03..07`, `INV-T-18`, `SEC-T-01`, `SEC-T-05` (`VG-CRASH-01` `< 50 ms`, `0` allocs) `100%` PASS<br>• `verify-armhf-elf.sh` + `qemu-arm --self-check` exit `0`<br>• Line coverage `>= 95%` on `sp16-core`; physical `6.12` `sp16boot` round-trip (`25–39 s`, `k612.boots=0`). |
+| **`M1` — Core `16×16` Engine & MVP** | `sp16-neon` + `sp16-dsp`, `sp16-seq`, `sp16-audio` Core 3 RT + Triple-SSI (`RED-09`), Core 2 SPI (`XREADY2`), `AtomicFs` `.sixteen` v2, Track View `FX1..3`, `FxPickerSheet`, `SampleBrowser`, 2-level Mixer (`WF-04..12`) | • All `M0` gates + `W2G-04..12`, `INV-T-01..02`, `INV-T-08..10`, `INV-T-13..14`, `INV-T-16`, `SEC-T-02`, `SEC-T-04`, `SEC-T-06`, `SEC-T-08`, `SEC-T-11`<br>• Chaos Domains `1, 2, 3 (partial), 4, 6, 7, 8, 9` `100%` PASS<br>• `rt-audit`: **`0` Core 3 heap allocs**, **`<= 7` syscalls/block**, `FPSCR.FZ\|DN = 0x0300_0000`<br>• `qemu-arm` `sp16-neon` bit-exact `NaN`/`Inf`/subnormal scrub (`max_abs_err <= 1e-6`)<br>• Line coverage **`>= 95%`** on `sp16-core`, `sp16-seq`, `sp16-model` (`AtomicFs`); **`0` XRUNs** (`300 s` HIL `@ 64×2`, `0` all-`00` SPI blocks, `<= 1` bad CRC / `10k` frames). |
+| **`M2` — Studio DSP, `armhf` CLAP, Arranger & v1 Import** | Studio DSP (EQ+FFT, Comp+Sidechain DAG, MultiDelay/Reverb, Saturator), `clack-host` (`memfd` + probe + `ManuallyDrop`), Arranger `4×4` Rack Mask, Sampling, Prophet-6 AFS, Context Action Sheet, `UndoLog`, `.sixteen` v1 import, Pro DJ Link (`WF-13..17`) | • All `M1` gates + `W2G-13..17`, `INV-T-11..12`, `INV-T-15`, `INV-T-17`, `SEC-T-03`, `SEC-T-09..10`, `SEC-T-12`<br>• Chaos Domains `1..10` (`100%`, incl. `ForkJoin` efficiency `>= 1.45×`, `AtomicFs` 6-phase fault injection, ASan/TSan/Miri `0` findings)<br>• `cargo-mutants` **`100%` (`N/N`) killed** on `sp16-core`, `sp16-seq`, `sp16-model` (`UndoLog`, `AtomicFs`, `MemoryBudget`, `FocusState`), `sp16-dsp` clamps, and `sp16-ui` `FxPickerSheet`/focus reducers<br>• `cargo audit` & `cargo deny` `0` findings; `cargo-llvm-cov` **`>= 95%`** pure crates. |
+| **`M3` — `.prj` Interop & Stage Certification** | Bidirectional `.prj` import (`LaunchMode::Exclusive`) & export, `StorageLease` (`USB STOP`), USB-B/DIN MIDI cert, `2`-hour SP-16 thermal/xrun soak, release `SHA256SUMS.txt` & SBOM (`WF-18`) | • `100%` (`18/18` `W2G`, `18/18` `INV-T`, `12/12` `SEC-T`, `10/10` Chaos Domains, `100%` L4 mutants killed)<br>• `2`-hour physical SP-16 HIL soak: **`0` XRUNs** (`64×2`/`64×4`), **`0` RT heap allocs**, **`0` leaked FDs**, **`RSS <= 832 MiB`**, **`<= 55 °C` mainline**, `<= 6.0 s` cold boot<br>• `apps/sp16live/` bundle `<= 16 MiB`, `SHA256SUMS.txt` verified, `check-hygiene.sh` `PASS`, `0` `INV-FW-03` violations. |

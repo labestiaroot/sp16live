@@ -1,0 +1,1491 @@
+{
+  "resolution": "800x480",
+  "catalog_used": true,
+  "total_screens_registered": 46,
+  "screens_covered": 46,
+  "missing_screens": [],
+  "total_popups_registered": 66,
+  "popups_covered": 66,
+  "missing_popups": [],
+  "total_effects_registered": 24,
+  "effects_covered": 24,
+  "missing_effects": [],
+  "total_shots": 177,
+  "sheets": [
+    {
+      "file": "sheet-01-core-performance.png",
+      "title": "01 / CORE PERFORMANCE, BUSES MATRIX & MIXER (800x480)",
+      "shot_count": 16,
+      "shots": [
+        "core-home-global",
+        "core-home-rack-focused",
+        "core-buses-tracks",
+        "core-buses-racks",
+        "core-buses-global",
+        "core-buses-outputs",
+        "core-device-fx-trk",
+        "core-device-fx-rck",
+        "core-device-fx-senda",
+        "core-device-fx-sendb",
+        "core-device-fx-mst",
+        "core-arranger",
+        "core-xyfx",
+        "core-mixer-racks",
+        "core-mixer-tracks",
+        "mixer-afs"
+      ]
+    },
+    {
+      "file": "sheet-02-track-menu-variants.png",
+      "title": "02 / TRACK MENU (ALL 7 STATES, 800x480)",
+      "shot_count": 7,
+      "shots": [
+        "track-menu-sample",
+        "track-menu-shift",
+        "track-menu-bypass",
+        "track-menu-midi",
+        "track-menu-thru",
+        "track-menu-as1",
+        "track-menu-plugin"
+      ]
+    },
+    {
+      "file": "sheet-03-track-modules-and-sampling.png",
+      "title": "03 / ALL 13 TRACK MODULE SCREENS & SAMPLING (800x480)",
+      "shot_count": 15,
+      "shots": [
+        "mod-playback",
+        "mod-set-scale",
+        "mod-set-slice",
+        "mod-browse",
+        "mod-amp-envelope",
+        "mod-lfo",
+        "mod-sequence",
+        "mod-motion",
+        "mod-midi-note",
+        "mod-midi-cc1",
+        "mod-midi-cc2",
+        "mod-midi-set-scale",
+        "mod-plugin",
+        "sampling-edit",
+        "sampling-live"
+      ]
+    },
+    {
+      "file": "sheet-04-project-and-utility-hub.png",
+      "title": "04 / PROJECT, RENDER & UTILITY HUB + 8 CATEGORIES (800x480)",
+      "shot_count": 14,
+      "shots": [
+        "proj-main",
+        "proj-open",
+        "proj-delete",
+        "proj-import-rack",
+        "proj-render-audio",
+        "util-hub",
+        "util-playback",
+        "util-sync",
+        "util-midi",
+        "util-pads",
+        "util-audio",
+        "util-display",
+        "util-system",
+        "util-info"
+      ]
+    },
+    {
+      "file": "sheet-05-utility-subpages.png",
+      "title": "05 / UTILITY SUB-PAGES (800x480)",
+      "shot_count": 9,
+      "shots": [
+        "util-chmap-in",
+        "util-chmap-out",
+        "util-midi-ports",
+        "util-controllers",
+        "util-strip-user1",
+        "util-strip-user2",
+        "util-touch-cal",
+        "util-library",
+        "util-keyboard-map"
+      ]
+    },
+    {
+      "file": "sheet-06-popups-1.png",
+      "title": "06 / POPUPS-1 & REGISTERED OVERLAYS (800x480)",
+      "shot_count": 23,
+      "shots": [
+        "pop-bpm-quantize",
+        "pop-track-type",
+        "pop-copy-to-track",
+        "pop-copy-to-rack",
+        "pop-confirm-delete-track",
+        "pop-copy-rack-to-rack",
+        "pop-confirm-delete-rack",
+        "pop-midi-channel",
+        "pop-midi-bank-select",
+        "pop-midi-prog-change",
+        "pop-midi-scale-type",
+        "pop-as1-bank-select",
+        "pop-as1-prog-change",
+        "pop-plugin-select",
+        "pop-plugin-presets",
+        "pop-fx1-ducker-type1",
+        "pop-fx-plugin-select",
+        "pop-fx-select",
+        "pop-fx2-ducker-type1",
+        "pop-track-source",
+        "pop-playback-sample-edit",
+        "pop-scale-type",
+        "pop-slice-grid"
+      ]
+    },
+    {
+      "file": "sheet-07-popups-2.png",
+      "title": "07 / POPUPS-2 & REGISTERED OVERLAYS (800x480)",
+      "shot_count": 21,
+      "shots": [
+        "pop-lfo-shape",
+        "pop-lfo-setting",
+        "pop-lfo-destination",
+        "pop-env-setting",
+        "pop-motion-add-parameter",
+        "pop-browse-filter-type",
+        "pop-browse-setting",
+        "pop-sampling-source",
+        "pop-sampling-discard",
+        "pop-sampling-edit-list",
+        "pop-sampling-save-selection",
+        "pop-touchstrip-pitch-range",
+        "pop-touchstrip-select",
+        "pop-touchstrip-delete",
+        "pop-channelmap-reset-in",
+        "pop-channelmap-reset-out",
+        "pop-library-add",
+        "pop-library-remove",
+        "pop-controllers-profile",
+        "pop-controllers-learn-control",
+        "pop-confirm-mass-storage"
+      ]
+    },
+    {
+      "file": "sheet-08-runtime-modals-toasts.png",
+      "title": "08 / RUNTIME MODALS, DIALOGS, KEYBOARD, PROGRESS & TOASTS (800x480)",
+      "shot_count": 16,
+      "shots": [
+        "rt-dialog-keyboard",
+        "rt-dialog-error",
+        "rt-message-info",
+        "rt-message-caution",
+        "rt-message-error",
+        "rt-progress-0",
+        "rt-progress-065",
+        "rt-progress-1",
+        "rt-toast-plain",
+        "rt-toast-check",
+        "rt-toast-info",
+        "rt-toast-caution",
+        "rt-toast-error",
+        "rt-toast-progress",
+        "rt-toast-long",
+        "rt-preset-browser"
+      ]
+    },
+    {
+      "file": "sheet-09-fx-visuals.png",
+      "title": "09 / ALL 24 FX VISUALS (EFFECTPANEL, 800x480)",
+      "shot_count": 24,
+      "shots": [
+        "fx-autoFilter",
+        "fx-chorus",
+        "fx-compressor",
+        "fx-distortion",
+        "fx-ducker",
+        "fx-flanger",
+        "fx-gainTest",
+        "fx-delay",
+        "fx-lofi",
+        "fx-masterLimiter",
+        "fx-multiDelay",
+        "fx-filter",
+        "fx-multiReverb",
+        "fx-none",
+        "fx-eq2",
+        "fx-phaser",
+        "fx-plugin",
+        "fx-reverb",
+        "fx-saturator",
+        "fx-delayBus",
+        "fx-studioComp",
+        "fx-studioEq",
+        "fx-utility",
+        "fx-vpitch"
+      ]
+    },
+    {
+      "file": "sheet-10-bars-and-chrome-atlas.png",
+      "title": "10 / BARS & CHROME ATLAS (FULL + CROPPED 1:1/2x COMPARISONS)",
+      "shot_count": 10,
+      "shots": [
+        "bar-status-dsp-norm-toast",
+        "bar-status-dsp-warn-caution",
+        "bar-status-mute-badge",
+        "bar-status-solo-badge",
+        "bar-status-deep-ellipsis",
+        "bar-context-back-menu",
+        "bar-context-track",
+        "bar-context-type-bypass",
+        "bar-context-preset-card",
+        "bar-strip-plock-step"
+      ]
+    },
+    {
+      "file": "sheet-11-icons-glyphs-atlas.png",
+      "title": "11 / ICON & GLYPH ATLAS SHEETS (800x480)",
+      "shot_count": 2,
+      "shots": [
+        "__atlas__icon-effects-sheet",
+        "__atlas__icon-glyphs-sheet"
+      ]
+    }
+  ],
+  "shots": [
+    {
+      "name": "core-home-global",
+      "screen_id": "home",
+      "width": 800,
+      "height": 480,
+      "file": "screens/core-home-global.png"
+    },
+    {
+      "name": "core-home-rack-focused",
+      "screen_id": "home",
+      "width": 800,
+      "height": 480,
+      "file": "screens/core-home-rack-focused.png"
+    },
+    {
+      "name": "core-buses-tracks",
+      "screen_id": "device.matrix",
+      "width": 800,
+      "height": 480,
+      "file": "screens/core-buses-tracks.png"
+    },
+    {
+      "name": "core-buses-racks",
+      "screen_id": "device.matrix",
+      "width": 800,
+      "height": 480,
+      "file": "screens/core-buses-racks.png"
+    },
+    {
+      "name": "core-buses-global",
+      "screen_id": "device.matrix",
+      "width": 800,
+      "height": 480,
+      "file": "screens/core-buses-global.png"
+    },
+    {
+      "name": "core-buses-outputs",
+      "screen_id": "device.matrix",
+      "width": 800,
+      "height": 480,
+      "file": "screens/core-buses-outputs.png"
+    },
+    {
+      "name": "core-device-fx-trk",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/core-device-fx-trk.png"
+    },
+    {
+      "name": "core-device-fx-rck",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/core-device-fx-rck.png"
+    },
+    {
+      "name": "core-device-fx-senda",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/core-device-fx-senda.png"
+    },
+    {
+      "name": "core-device-fx-sendb",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/core-device-fx-sendb.png"
+    },
+    {
+      "name": "core-device-fx-mst",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/core-device-fx-mst.png"
+    },
+    {
+      "name": "core-arranger",
+      "screen_id": "arranger",
+      "width": 800,
+      "height": 480,
+      "file": "screens/core-arranger.png"
+    },
+    {
+      "name": "core-xyfx",
+      "screen_id": "xyfx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/core-xyfx.png"
+    },
+    {
+      "name": "core-mixer-racks",
+      "screen_id": "mixer",
+      "width": 800,
+      "height": 480,
+      "file": "screens/core-mixer-racks.png"
+    },
+    {
+      "name": "core-mixer-tracks",
+      "screen_id": "mixer",
+      "width": 800,
+      "height": 480,
+      "file": "screens/core-mixer-tracks.png"
+    },
+    {
+      "name": "mixer-afs",
+      "screen_id": "mixer.afs",
+      "width": 800,
+      "height": 480,
+      "file": "screens/mixer-afs.png"
+    },
+    {
+      "name": "track-menu-sample",
+      "screen_id": "track.menu",
+      "width": 800,
+      "height": 480,
+      "file": "screens/track-menu-sample.png"
+    },
+    {
+      "name": "track-menu-shift",
+      "screen_id": "track.menu",
+      "width": 800,
+      "height": 480,
+      "file": "screens/track-menu-shift.png"
+    },
+    {
+      "name": "track-menu-bypass",
+      "screen_id": "track.menu",
+      "width": 800,
+      "height": 480,
+      "file": "screens/track-menu-bypass.png"
+    },
+    {
+      "name": "track-menu-midi",
+      "screen_id": "track.menu",
+      "width": 800,
+      "height": 480,
+      "file": "screens/track-menu-midi.png"
+    },
+    {
+      "name": "track-menu-thru",
+      "screen_id": "track.menu",
+      "width": 800,
+      "height": 480,
+      "file": "screens/track-menu-thru.png"
+    },
+    {
+      "name": "track-menu-as1",
+      "screen_id": "track.menu",
+      "width": 800,
+      "height": 480,
+      "file": "screens/track-menu-as1.png"
+    },
+    {
+      "name": "track-menu-plugin",
+      "screen_id": "track.menu",
+      "width": 800,
+      "height": 480,
+      "file": "screens/track-menu-plugin.png"
+    },
+    {
+      "name": "mod-midi-note",
+      "screen_id": "track.note",
+      "width": 800,
+      "height": 480,
+      "file": "screens/mod-midi-note.png"
+    },
+    {
+      "name": "mod-midi-cc1",
+      "screen_id": "track.cc1",
+      "width": 800,
+      "height": 480,
+      "file": "screens/mod-midi-cc1.png"
+    },
+    {
+      "name": "mod-midi-cc2",
+      "screen_id": "track.cc2",
+      "width": 800,
+      "height": 480,
+      "file": "screens/mod-midi-cc2.png"
+    },
+    {
+      "name": "mod-midi-set-scale",
+      "screen_id": "track.setScaleMidi",
+      "width": 800,
+      "height": 480,
+      "file": "screens/mod-midi-set-scale.png"
+    },
+    {
+      "name": "mod-plugin",
+      "screen_id": "track.plugin",
+      "width": 800,
+      "height": 480,
+      "file": "screens/mod-plugin.png"
+    },
+    {
+      "name": "mod-playback",
+      "screen_id": "track.playback",
+      "width": 800,
+      "height": 480,
+      "file": "screens/mod-playback.png"
+    },
+    {
+      "name": "mod-set-scale",
+      "screen_id": "track.playback.setScale",
+      "width": 800,
+      "height": 480,
+      "file": "screens/mod-set-scale.png"
+    },
+    {
+      "name": "mod-set-slice",
+      "screen_id": "track.playback.setSlice",
+      "width": 800,
+      "height": 480,
+      "file": "screens/mod-set-slice.png"
+    },
+    {
+      "name": "mod-browse",
+      "screen_id": "track.browse",
+      "width": 800,
+      "height": 480,
+      "file": "screens/mod-browse.png"
+    },
+    {
+      "name": "mod-amp-envelope",
+      "screen_id": "track.ampEnvelope",
+      "width": 800,
+      "height": 480,
+      "file": "screens/mod-amp-envelope.png"
+    },
+    {
+      "name": "mod-lfo",
+      "screen_id": "track.lfo",
+      "width": 800,
+      "height": 480,
+      "file": "screens/mod-lfo.png"
+    },
+    {
+      "name": "mod-sequence",
+      "screen_id": "track.sequence",
+      "width": 800,
+      "height": 480,
+      "file": "screens/mod-sequence.png"
+    },
+    {
+      "name": "mod-motion",
+      "screen_id": "track.motion",
+      "width": 800,
+      "height": 480,
+      "file": "screens/mod-motion.png"
+    },
+    {
+      "name": "sampling-edit",
+      "screen_id": "sampling.edit",
+      "width": 800,
+      "height": 480,
+      "file": "screens/sampling-edit.png"
+    },
+    {
+      "name": "sampling-live",
+      "screen_id": "sampling.live",
+      "width": 800,
+      "height": 480,
+      "file": "screens/sampling-live.png"
+    },
+    {
+      "name": "proj-main",
+      "screen_id": "project",
+      "width": 800,
+      "height": 480,
+      "file": "screens/proj-main.png"
+    },
+    {
+      "name": "proj-open",
+      "screen_id": "project.open",
+      "width": 800,
+      "height": 480,
+      "file": "screens/proj-open.png"
+    },
+    {
+      "name": "proj-delete",
+      "screen_id": "project.delete",
+      "width": 800,
+      "height": 480,
+      "file": "screens/proj-delete.png"
+    },
+    {
+      "name": "proj-import-rack",
+      "screen_id": "project.importScene",
+      "width": 800,
+      "height": 480,
+      "file": "screens/proj-import-rack.png"
+    },
+    {
+      "name": "proj-render-audio",
+      "screen_id": "project.renderAudio",
+      "width": 800,
+      "height": 480,
+      "file": "screens/proj-render-audio.png"
+    },
+    {
+      "name": "util-hub",
+      "screen_id": "utility",
+      "width": 800,
+      "height": 480,
+      "file": "screens/util-hub.png"
+    },
+    {
+      "name": "util-playback",
+      "screen_id": "utility.playback",
+      "width": 800,
+      "height": 480,
+      "file": "screens/util-playback.png"
+    },
+    {
+      "name": "util-sync",
+      "screen_id": "utility.sync",
+      "width": 800,
+      "height": 480,
+      "file": "screens/util-sync.png"
+    },
+    {
+      "name": "util-midi",
+      "screen_id": "utility.midi",
+      "width": 800,
+      "height": 480,
+      "file": "screens/util-midi.png"
+    },
+    {
+      "name": "util-pads",
+      "screen_id": "utility.pads",
+      "width": 800,
+      "height": 480,
+      "file": "screens/util-pads.png"
+    },
+    {
+      "name": "util-audio",
+      "screen_id": "utility.audio",
+      "width": 800,
+      "height": 480,
+      "file": "screens/util-audio.png"
+    },
+    {
+      "name": "util-display",
+      "screen_id": "utility.display",
+      "width": 800,
+      "height": 480,
+      "file": "screens/util-display.png"
+    },
+    {
+      "name": "util-system",
+      "screen_id": "utility.system",
+      "width": 800,
+      "height": 480,
+      "file": "screens/util-system.png"
+    },
+    {
+      "name": "util-info",
+      "screen_id": "utility.info",
+      "width": 800,
+      "height": 480,
+      "file": "screens/util-info.png"
+    },
+    {
+      "name": "util-chmap-in",
+      "screen_id": "utility.channelMapIn",
+      "width": 800,
+      "height": 480,
+      "file": "screens/util-chmap-in.png"
+    },
+    {
+      "name": "util-chmap-out",
+      "screen_id": "utility.channelMapOut",
+      "width": 800,
+      "height": 480,
+      "file": "screens/util-chmap-out.png"
+    },
+    {
+      "name": "util-midi-ports",
+      "screen_id": "utility.midiPorts",
+      "width": 800,
+      "height": 480,
+      "file": "screens/util-midi-ports.png"
+    },
+    {
+      "name": "util-controllers",
+      "screen_id": "utility.controllers",
+      "width": 800,
+      "height": 480,
+      "file": "screens/util-controllers.png"
+    },
+    {
+      "name": "util-strip-user1",
+      "screen_id": "utility.touchStrip.user1",
+      "width": 800,
+      "height": 480,
+      "file": "screens/util-strip-user1.png"
+    },
+    {
+      "name": "util-strip-user2",
+      "screen_id": "utility.touchStrip.user2",
+      "width": 800,
+      "height": 480,
+      "file": "screens/util-strip-user2.png"
+    },
+    {
+      "name": "util-touch-cal",
+      "screen_id": "utility.touchCalibration",
+      "width": 800,
+      "height": 480,
+      "file": "screens/util-touch-cal.png"
+    },
+    {
+      "name": "util-library",
+      "screen_id": "utility.library",
+      "width": 800,
+      "height": 480,
+      "file": "screens/util-library.png"
+    },
+    {
+      "name": "util-keyboard-map",
+      "screen_id": "utility.keyboardMap",
+      "width": 800,
+      "height": 480,
+      "file": "screens/util-keyboard-map.png"
+    },
+    {
+      "name": "bar-status-dsp-norm-toast",
+      "screen_id": "home",
+      "width": 800,
+      "height": 480,
+      "file": "screens/bar-status-dsp-norm-toast.png"
+    },
+    {
+      "name": "bar-status-dsp-warn-caution",
+      "screen_id": "home",
+      "width": 800,
+      "height": 480,
+      "file": "screens/bar-status-dsp-warn-caution.png"
+    },
+    {
+      "name": "bar-status-mute-badge",
+      "screen_id": "home",
+      "width": 800,
+      "height": 480,
+      "file": "screens/bar-status-mute-badge.png"
+    },
+    {
+      "name": "bar-status-solo-badge",
+      "screen_id": "home",
+      "width": 800,
+      "height": 480,
+      "file": "screens/bar-status-solo-badge.png"
+    },
+    {
+      "name": "bar-status-deep-ellipsis",
+      "screen_id": "utility.channelMapIn",
+      "width": 800,
+      "height": 480,
+      "file": "screens/bar-status-deep-ellipsis.png"
+    },
+    {
+      "name": "bar-context-back-menu",
+      "screen_id": "project",
+      "width": 800,
+      "height": 480,
+      "file": "screens/bar-context-back-menu.png"
+    },
+    {
+      "name": "bar-context-track",
+      "screen_id": "track.playback",
+      "width": 800,
+      "height": 480,
+      "file": "screens/bar-context-track.png"
+    },
+    {
+      "name": "bar-context-type-bypass",
+      "screen_id": "track.menu",
+      "width": 800,
+      "height": 480,
+      "file": "screens/bar-context-type-bypass.png"
+    },
+    {
+      "name": "bar-context-preset-card",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/bar-context-preset-card.png"
+    },
+    {
+      "name": "bar-strip-plock-step",
+      "screen_id": "home",
+      "width": 800,
+      "height": 480,
+      "file": "screens/bar-strip-plock-step.png"
+    },
+    {
+      "name": "pop-bpm-quantize",
+      "screen_id": "home",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-bpm-quantize.png"
+    },
+    {
+      "name": "pop-track-type",
+      "screen_id": "track.menu",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-track-type.png"
+    },
+    {
+      "name": "pop-copy-to-track",
+      "screen_id": "track.menu",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-copy-to-track.png"
+    },
+    {
+      "name": "pop-copy-to-rack",
+      "screen_id": "track.menu",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-copy-to-rack.png"
+    },
+    {
+      "name": "pop-confirm-delete-track",
+      "screen_id": "track.menu",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-confirm-delete-track.png"
+    },
+    {
+      "name": "pop-copy-rack-to-rack",
+      "screen_id": "home",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-copy-rack-to-rack.png"
+    },
+    {
+      "name": "pop-confirm-delete-rack",
+      "screen_id": "home",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-confirm-delete-rack.png"
+    },
+    {
+      "name": "pop-midi-channel",
+      "screen_id": "track.menu",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-midi-channel.png"
+    },
+    {
+      "name": "pop-midi-bank-select",
+      "screen_id": "track.menu",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-midi-bank-select.png"
+    },
+    {
+      "name": "pop-midi-prog-change",
+      "screen_id": "track.menu",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-midi-prog-change.png"
+    },
+    {
+      "name": "pop-midi-scale-type",
+      "screen_id": "track.setScaleMidi",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-midi-scale-type.png"
+    },
+    {
+      "name": "pop-as1-bank-select",
+      "screen_id": "track.menu",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-as1-bank-select.png"
+    },
+    {
+      "name": "pop-as1-prog-change",
+      "screen_id": "track.menu",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-as1-prog-change.png"
+    },
+    {
+      "name": "pop-plugin-select",
+      "screen_id": "track.plugin",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-plugin-select.png"
+    },
+    {
+      "name": "pop-plugin-presets",
+      "screen_id": "track.plugin",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-plugin-presets.png"
+    },
+    {
+      "name": "pop-fx1-ducker-type1",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-fx1-ducker-type1.png"
+    },
+    {
+      "name": "pop-fx-plugin-select",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-fx-plugin-select.png"
+    },
+    {
+      "name": "pop-fx-select",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-fx-select.png"
+    },
+    {
+      "name": "pop-fx2-ducker-type1",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-fx2-ducker-type1.png"
+    },
+    {
+      "name": "pop-trk2-ducker-type1",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-trk2-ducker-type1.png"
+    },
+    {
+      "name": "pop-trk3-ducker-type1",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-trk3-ducker-type1.png"
+    },
+    {
+      "name": "pop-trk4-ducker-type1",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-trk4-ducker-type1.png"
+    },
+    {
+      "name": "pop-trk5-ducker-type1",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-trk5-ducker-type1.png"
+    },
+    {
+      "name": "pop-rack0-ducker-type1",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-rack0-ducker-type1.png"
+    },
+    {
+      "name": "pop-rack1-ducker-type1",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-rack1-ducker-type1.png"
+    },
+    {
+      "name": "pop-rack2-ducker-type1",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-rack2-ducker-type1.png"
+    },
+    {
+      "name": "pop-rack3-ducker-type1",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-rack3-ducker-type1.png"
+    },
+    {
+      "name": "pop-send-ducker-type1",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-send-ducker-type1.png"
+    },
+    {
+      "name": "pop-senda1-ducker-type1",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-senda1-ducker-type1.png"
+    },
+    {
+      "name": "pop-senda2-ducker-type1",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-senda2-ducker-type1.png"
+    },
+    {
+      "name": "pop-senda3-ducker-type1",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-senda3-ducker-type1.png"
+    },
+    {
+      "name": "pop-sendb0-ducker-type1",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-sendb0-ducker-type1.png"
+    },
+    {
+      "name": "pop-sendb1-ducker-type1",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-sendb1-ducker-type1.png"
+    },
+    {
+      "name": "pop-sendb2-ducker-type1",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-sendb2-ducker-type1.png"
+    },
+    {
+      "name": "pop-sendb3-ducker-type1",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-sendb3-ducker-type1.png"
+    },
+    {
+      "name": "pop-master-ducker-type1",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-master-ducker-type1.png"
+    },
+    {
+      "name": "pop-mst1-ducker-type1",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-mst1-ducker-type1.png"
+    },
+    {
+      "name": "pop-mst2-ducker-type1",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-mst2-ducker-type1.png"
+    },
+    {
+      "name": "pop-mst3-ducker-type1",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-mst3-ducker-type1.png"
+    },
+    {
+      "name": "pop-mst4-ducker-type1",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-mst4-ducker-type1.png"
+    },
+    {
+      "name": "pop-mst5-ducker-type1",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-mst5-ducker-type1.png"
+    },
+    {
+      "name": "pop-track-source",
+      "screen_id": "track.playback",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-track-source.png"
+    },
+    {
+      "name": "pop-playback-sample-edit",
+      "screen_id": "track.playback",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-playback-sample-edit.png"
+    },
+    {
+      "name": "pop-scale-type",
+      "screen_id": "track.playback.setScale",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-scale-type.png"
+    },
+    {
+      "name": "pop-slice-grid",
+      "screen_id": "track.playback.setSlice",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-slice-grid.png"
+    },
+    {
+      "name": "pop-lfo-shape",
+      "screen_id": "track.lfo",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-lfo-shape.png"
+    },
+    {
+      "name": "pop-lfo-setting",
+      "screen_id": "track.lfo",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-lfo-setting.png"
+    },
+    {
+      "name": "pop-lfo-destination",
+      "screen_id": "track.lfo",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-lfo-destination.png"
+    },
+    {
+      "name": "pop-env-setting",
+      "screen_id": "track.ampEnvelope",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-env-setting.png"
+    },
+    {
+      "name": "pop-motion-add-parameter",
+      "screen_id": "track.motion",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-motion-add-parameter.png"
+    },
+    {
+      "name": "pop-browse-filter-type",
+      "screen_id": "track.browse",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-browse-filter-type.png"
+    },
+    {
+      "name": "pop-browse-setting",
+      "screen_id": "track.browse",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-browse-setting.png"
+    },
+    {
+      "name": "pop-sampling-source",
+      "screen_id": "sampling.edit",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-sampling-source.png"
+    },
+    {
+      "name": "pop-sampling-discard",
+      "screen_id": "sampling.edit",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-sampling-discard.png"
+    },
+    {
+      "name": "pop-sampling-edit-list",
+      "screen_id": "sampling.edit",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-sampling-edit-list.png"
+    },
+    {
+      "name": "pop-sampling-save-selection",
+      "screen_id": "sampling.edit",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-sampling-save-selection.png"
+    },
+    {
+      "name": "pop-touchstrip-pitch-range",
+      "screen_id": "utility.touchStrip.user1",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-touchstrip-pitch-range.png"
+    },
+    {
+      "name": "pop-touchstrip-select",
+      "screen_id": "utility.touchStrip.user1",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-touchstrip-select.png"
+    },
+    {
+      "name": "pop-touchstrip-delete",
+      "screen_id": "utility.touchStrip.user1",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-touchstrip-delete.png"
+    },
+    {
+      "name": "pop-channelmap-reset-in",
+      "screen_id": "utility.channelMapIn",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-channelmap-reset-in.png"
+    },
+    {
+      "name": "pop-channelmap-reset-out",
+      "screen_id": "utility.channelMapOut",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-channelmap-reset-out.png"
+    },
+    {
+      "name": "pop-library-add",
+      "screen_id": "utility.library",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-library-add.png"
+    },
+    {
+      "name": "pop-library-remove",
+      "screen_id": "utility.library",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-library-remove.png"
+    },
+    {
+      "name": "pop-controllers-profile",
+      "screen_id": "utility.controllers",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-controllers-profile.png"
+    },
+    {
+      "name": "pop-controllers-learn-control",
+      "screen_id": "utility.controllers",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-controllers-learn-control.png"
+    },
+    {
+      "name": "pop-confirm-mass-storage",
+      "screen_id": "utility.system",
+      "width": 800,
+      "height": 480,
+      "file": "screens/pop-confirm-mass-storage.png"
+    },
+    {
+      "name": "fx-autoFilter",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/fx-autoFilter.png"
+    },
+    {
+      "name": "fx-chorus",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/fx-chorus.png"
+    },
+    {
+      "name": "fx-compressor",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/fx-compressor.png"
+    },
+    {
+      "name": "fx-distortion",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/fx-distortion.png"
+    },
+    {
+      "name": "fx-ducker",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/fx-ducker.png"
+    },
+    {
+      "name": "fx-flanger",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/fx-flanger.png"
+    },
+    {
+      "name": "fx-gainTest",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/fx-gainTest.png"
+    },
+    {
+      "name": "fx-delay",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/fx-delay.png"
+    },
+    {
+      "name": "fx-lofi",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/fx-lofi.png"
+    },
+    {
+      "name": "fx-masterLimiter",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/fx-masterLimiter.png"
+    },
+    {
+      "name": "fx-multiDelay",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/fx-multiDelay.png"
+    },
+    {
+      "name": "fx-filter",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/fx-filter.png"
+    },
+    {
+      "name": "fx-multiReverb",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/fx-multiReverb.png"
+    },
+    {
+      "name": "fx-none",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/fx-none.png"
+    },
+    {
+      "name": "fx-eq2",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/fx-eq2.png"
+    },
+    {
+      "name": "fx-phaser",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/fx-phaser.png"
+    },
+    {
+      "name": "fx-plugin",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/fx-plugin.png"
+    },
+    {
+      "name": "fx-reverb",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/fx-reverb.png"
+    },
+    {
+      "name": "fx-saturator",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/fx-saturator.png"
+    },
+    {
+      "name": "fx-delayBus",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/fx-delayBus.png"
+    },
+    {
+      "name": "fx-studioComp",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/fx-studioComp.png"
+    },
+    {
+      "name": "fx-studioEq",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/fx-studioEq.png"
+    },
+    {
+      "name": "fx-utility",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/fx-utility.png"
+    },
+    {
+      "name": "fx-vpitch",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/fx-vpitch.png"
+    },
+    {
+      "name": "rt-dialog-keyboard",
+      "screen_id": "home",
+      "width": 800,
+      "height": 480,
+      "file": "screens/rt-dialog-keyboard.png"
+    },
+    {
+      "name": "rt-dialog-error",
+      "screen_id": "home",
+      "width": 800,
+      "height": 480,
+      "file": "screens/rt-dialog-error.png"
+    },
+    {
+      "name": "rt-message-info",
+      "screen_id": "home",
+      "width": 800,
+      "height": 480,
+      "file": "screens/rt-message-info.png"
+    },
+    {
+      "name": "rt-message-caution",
+      "screen_id": "home",
+      "width": 800,
+      "height": 480,
+      "file": "screens/rt-message-caution.png"
+    },
+    {
+      "name": "rt-message-error",
+      "screen_id": "home",
+      "width": 800,
+      "height": 480,
+      "file": "screens/rt-message-error.png"
+    },
+    {
+      "name": "rt-progress-0",
+      "screen_id": "home",
+      "width": 800,
+      "height": 480,
+      "file": "screens/rt-progress-0.png"
+    },
+    {
+      "name": "rt-progress-065",
+      "screen_id": "home",
+      "width": 800,
+      "height": 480,
+      "file": "screens/rt-progress-065.png"
+    },
+    {
+      "name": "rt-progress-1",
+      "screen_id": "home",
+      "width": 800,
+      "height": 480,
+      "file": "screens/rt-progress-1.png"
+    },
+    {
+      "name": "rt-toast-plain",
+      "screen_id": "home",
+      "width": 800,
+      "height": 480,
+      "file": "screens/rt-toast-plain.png"
+    },
+    {
+      "name": "rt-toast-check",
+      "screen_id": "home",
+      "width": 800,
+      "height": 480,
+      "file": "screens/rt-toast-check.png"
+    },
+    {
+      "name": "rt-toast-info",
+      "screen_id": "home",
+      "width": 800,
+      "height": 480,
+      "file": "screens/rt-toast-info.png"
+    },
+    {
+      "name": "rt-toast-caution",
+      "screen_id": "home",
+      "width": 800,
+      "height": 480,
+      "file": "screens/rt-toast-caution.png"
+    },
+    {
+      "name": "rt-toast-error",
+      "screen_id": "home",
+      "width": 800,
+      "height": 480,
+      "file": "screens/rt-toast-error.png"
+    },
+    {
+      "name": "rt-toast-progress",
+      "screen_id": "home",
+      "width": 800,
+      "height": 480,
+      "file": "screens/rt-toast-progress.png"
+    },
+    {
+      "name": "rt-toast-long",
+      "screen_id": "home",
+      "width": 800,
+      "height": 480,
+      "file": "screens/rt-toast-long.png"
+    },
+    {
+      "name": "rt-preset-browser",
+      "screen_id": "device.fx",
+      "width": 800,
+      "height": 480,
+      "file": "screens/rt-preset-browser.png"
+    }
+  ]
+}

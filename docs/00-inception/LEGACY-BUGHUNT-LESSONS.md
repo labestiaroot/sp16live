@@ -2,6 +2,7 @@
 
 > **Document ID:** `LEGACY-BUGHUNT-LESSONS` · **Status:** `FROZEN (Wave 0 Architectural Memory)` · **Date:** `2026-12-26`  
 > **Source Baseline:** Full-codebase forensic audit across all `19` C++20 modules of `livesp16` (`66 P0`, `112 P1`, `~57 P2`, `10` systemic design flaws), distilled under strict `INV-FW-03` clean-room hygiene.  
+> **Exhaustive Reference Companions:** See [`FULL-FORENSIC-BUGHUNT-LEDGER.md`](../reference/FULL-FORENSIC-BUGHUNT-LEDGER.md) for the complete, untruncated listing of ALL `66 P0`, `112 P1`, `~57 P2` verified findings (`42+15` popups, `12`-subsystem `sp16-hal 6.12` delta, `1` rejected FP, `3` narrowed), and [`DESIGN-TRADEOFFS-AND-UX-DECISIONS.md`](../reference/DESIGN-TRADEOFFS-AND-UX-DECISIONS.md) for the resolved `ADR-TWL-10` 1-hand UX & Rust/`6.12` design decisions.  
 > **Purpose:** Ensure **zero regression** into legacy `1×16` split-brain, unsafe RT/FFI patterns, FAT32 corruption, or downscaled desktop UI traps inside `labestiaroot/sp16live` (Rust `16×16×16` on Mainline Linux `6.12 LTS`).
 
 ---

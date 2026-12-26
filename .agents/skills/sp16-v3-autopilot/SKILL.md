@@ -21,11 +21,15 @@ Use **`TheOrchestratorSuite` (`/suiteorch`)** and **`sp16-atlas` MCP** plugins a
    - `docs/00-inception/ADR-V3-ARCHITECTURE-AND-CRATES.md`
    - `docs/00-inception/THREAT-MODEL-AND-HARDWARE-SAFETY-V3.md`
    - `docs/00-inception/LEGACY-BUGHUNT-LESSONS.md`
-4. **Offline Clean-Room Hardware, HAL, Screen, Visual & 6.12 Atlas:**
+4. **Offline Clean-Room Reference, Screen, Gallery, Forensic & Chaos Atlas (`docs/reference/`):**
+   - `docs/reference/FULL-FORENSIC-BUGHUNT-LEDGER.md` (`66 P0` · `112 P1` · `~57 P2`, `10` systemic flaws, `42+15` popups, `12`-subsystem HAL `6.12` delta)
+   - `docs/reference/SCREEN-COMPARISON-STOCK-V2-V3.md` (`91` stock `LS_L_*` -> `53/45` v2 -> `10` v3 surfaces + `196/196` gallery links)
+   - `docs/reference/DESIGN-TRADEOFFS-AND-UX-DECISIONS.md` (`ADR-TWL-10` controls, `FocusContext`, `FxPickerSheet`/`FX1..3`, Rust/`6.12`/NEON tradeoffs)
+   - `docs/reference/V3-VERIFICATION-AND-CHAOS-MATRIX.md` (Anti-Weak-Testing Constitution, `1:1` traceability, `10`-domain chaos matrix, L4 `cargo-mutants` `100%`)
    - `docs/reference/hardware-atlas/` (protocols, `QRT1001` schematics, Megasonda live measurements, service modes)
    - `docs/reference/hal-contract/hal-contract.json` & `hal-symbols-catalog.json`
    - `docs/reference/screens-and-workflows/screen-and-workflow-catalog.md` (`45` unique/`53` screens, `42` popups, `196` params, `WF-01..WF-18`)
-   - `docs/reference/visual-gallery/README.md` (`30` clean-room `800×480` PNGs — layout reference only, zero v2 UX defect porting)
+   - `docs/reference/visual-gallery/README.md` (`196` clean-room `800×480` PNGs: `11` contact sheets + `179` shots covering `46/46` screens, `66/66` popups, `24/24` FX visuals + `5` media + `1` plugin — layout reference only, zero v2 UX defect porting)
    - `docs/reference/linux-612-ecosystem.md` (`BOOT-CONTRACT v0.2`, `newkernel`, `DriftOS`, `Ember16` `panel-612`)
 
 ---
@@ -47,7 +51,7 @@ Use **`TheOrchestratorSuite` (`/suiteorch`)** and **`sp16-atlas` MCP** plugins a
 
 ## 3. Mandatory Wave Exit Certification Gates (`100%` Green Before Advancing)
 
-Every milestone (`M0`, `M1`, `M2`, `M3`) MUST pass all 6 checks synchronously:
+Every milestone (`M0`, `M1`, `M2`, `M3`) MUST obey the Anti-Weak-Testing Constitution in [`docs/reference/V3-VERIFICATION-AND-CHAOS-MATRIX.md`](../../../docs/reference/V3-VERIFICATION-AND-CHAOS-MATRIX.md) (zero mocked E2E, `10` chaos domains) and pass all `6` checks synchronously:
 
 1. **Static Hygiene, `no_std`, Hardware Survival & `INV-FW-03` Clean-Room:**
    ```bash

@@ -14,19 +14,21 @@ Use **`TheOrchestratorSuite` (`/suiteorch`)** and **`sp16-atlas` MCP** plugins a
 4. [`docs/00-inception/THREAT-MODEL-AND-HARDWARE-SAFETY-V3.md`](./docs/00-inception/THREAT-MODEL-AND-HARDWARE-SAFETY-V3.md) — **Frozen Hardware Survival & Crash-Safety Contract** (`ZERO-FLASH`, `H-05`, `ERR-11/12`, `RED-01/09`, `CrashGuard`, FAT32 `B.commit` WAL, `1 GiB` `MemoryBudget`, CLAP ELF32 `armhf` sandbox, STRIDE `TM-V3-01..12`, `VG-*`).
 5. [`docs/00-inception/LEGACY-BUGHUNT-LESSONS.md`](./docs/00-inception/LEGACY-BUGHUNT-LESSONS.md) — **Top 15 Critical Bugs & Top 10 Systemic Design Flaws** prevented by v3 design.
 6. [`docs/reference/`](./docs/reference/hardware-atlas/README.md) — **Bundled Offline Clean-Room Reference Atlas (`sp16-atlas` Offline Fallback):**
+   - [`docs/reference/FULL-FORENSIC-BUGHUNT-LEDGER.md`](./docs/reference/FULL-FORENSIC-BUGHUNT-LEDGER.md) — Full `66 P0` · `112 P1` · `~57 P2` verified bug ledger, `10` systemic flaws, `42+15` popups, and `12`-subsystem `sp16-hal` `6.12` migration delta.
+   - [`docs/reference/SCREEN-COMPARISON-STOCK-V2-V3.md`](./docs/reference/SCREEN-COMPARISON-STOCK-V2-V3.md) — Full `91` stock `v1.60` `LS_L_*` -> `53/45` `v2` screens + `42+15` popups -> `10` `v3` surfaces + `196/196` visual gallery cross-links.
+   - [`docs/reference/DESIGN-TRADEOFFS-AND-UX-DECISIONS.md`](./docs/reference/DESIGN-TRADEOFFS-AND-UX-DECISIONS.md) — `ADR-TWL-10` 1-hand control map, eliminated combos, `FocusContext`/`RtFocusWord` 11-surface table, `FxPickerSheet`/`FX1..3`, Rust/`6.12`/`sp16-neon`/`sp16-hal` architectural tradeoffs.
+   - [`docs/reference/V3-VERIFICATION-AND-CHAOS-MATRIX.md`](./docs/reference/V3-VERIFICATION-AND-CHAOS-MATRIX.md) — Anti-Weak-Testing Constitution, `1:1` `WF-01..18` / `INV-V3-01..18` / `TM-V3-01..12` matrix, `10`-domain chaos suite, QEMU ARMv7 NEON & `100%` L4 `cargo-mutants` gates.
    - [`docs/reference/hardware-atlas/`](./docs/reference/hardware-atlas/README.md) (`15` hardware protocol, schematics/`QRT1001`, Megasonda telemetry, service test mode, and front-panel/Prophet-6/ALSA specs).
    - [`docs/reference/hal-contract/hal-contract.json`](./docs/reference/hal-contract/hal-contract.json) & [`hal-symbols-catalog.json`](./docs/reference/hal-contract/hal-symbols-catalog.json) (`sp16-hal` C11/C++20 `144`/`10` subsystem contract & symbols).
    - [`docs/reference/screens-and-workflows/screen-and-workflow-catalog.md`](./docs/reference/screens-and-workflows/screen-and-workflow-catalog.md) (`45` unique/`53` screen records, `42` popups, `196` expanded parameters, and `WF-01..WF-18`).
-   - [`docs/reference/visual-gallery/README.md`](./docs/reference/visual-gallery/README.md) (`30` clean-room `800×480` PNG captures — visual proportions & layout reference ONLY, with explicit v2 defect bans).
+   - [`docs/reference/visual-gallery/README.md`](./docs/reference/visual-gallery/README.md) (`196` clean-room `800×480` PNG captures: `11` contact sheets + `179` individual shots covering `46/46` screens, `66/66` popups, `24/24` FX visuals + `5` media + `1` plugin — visual proportions ONLY, with explicit v2 defect bans).
    - [`docs/reference/linux-612-ecosystem.md`](./docs/reference/linux-612-ecosystem.md) (`newkernel` `BOOT-CONTRACT v0.2`, Tristan's `bootmenu`, `sp16-app-init.sh`, `sp16-wdog`, `sp16-audio-irqs`, `DriftOS`, and `Ember16` `panel-612` `spidev` `SPI_CS_WORD` + `XREADY2`).
 
 ### 1.1 100% Clean-Slate Rust Mandate & Read-Only External Reference Repos
 
-Per [`.agents/rules/sp16-clean-slate-and-references.md`](./.agents/rules/sp16-clean-slate-and-references.md), ALL Rust crates MUST be written cleanly from scratch from `docs/00-inception/*`. The following external repositories are strictly **read-only reference** for Linux `6.12` protocols, kernel contracts, or UX anti-pattern study (NEVER copy or port code from them):
-- `https://github.com/labestiaroot/livesp16` (`two-layer`) — read-only UX/changelog & anti-pattern study.
-- `https://github.com/labestiaroot/newkernel` (`main`) — authoritative Linux `6.12 LTS` kernel, DTS, `sp16-app-init.sh`, and `BOOT-CONTRACT v0.2`.
-- `https://github.com/hdslave/DriftOS` (`main`) — read-only Linux `6.12` ecosystem & boot contract reference.
-- `https://github.com/Tristantinus/sp16-app` (`main` — Ember16) — read-only Linux `6.12` hardware protocol reference (`panel-612` `spidev` `SPI_CS_WORD` + `XREADY2`, `etnaviv`/DRM).
+Per [`.agents/rules/sp16-clean-slate-and-references.md`](./.agents/rules/sp16-clean-slate-and-references.md), ALL Rust crates MUST be written cleanly from scratch from `docs/00-inception/*` (NEVER copy or port C/C++ code from external repos):
+- **Accessible read-only (`labestiaroot/*`):** `labestiaroot/livesp16` (`two-layer`), `labestiaroot/newkernel` (`main`), and `labestiaroot/sp16-atlas` (`main`).
+- **Offline-distilled ONLY (`hdslave/DriftOS`, `Tristantinus/sp16-app`):** These external repos are **NOT directly accessible from `labestiaroot/*` cloud scopes — do NOT attempt to clone them**; use their distilled `6.12` specs inside [`docs/reference/linux-612-ecosystem.md`](./docs/reference/linux-612-ecosystem.md).
 
 **Zero Ambiguity Rule:** Never invent hardware addresses, ioctls, memory limits, UI dimensions, or persistence filenames. Read the relevant `docs/00-inception/*.md` or `docs/reference/*` anchor first and obey its single canonical SSOT choice.
 
