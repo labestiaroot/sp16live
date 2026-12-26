@@ -16,9 +16,9 @@ use sp16_model::{
     AlsaBufferFrames, AppSnapshot, ClapPluginDescriptor, ClapPluginKind, ClapSlotRecord,
     ContextAction, ExitRequest, FxCategoryChip, FxDescriptorId, FxPickerTab, FxSlotState,
     FxSlotTarget, HeaderTelemetryMode, KnobParam, MixerLevel, ModalSnapshot, OutputRoute,
-    PatternLaunchScope, Prophet6Owner, UtilityTab, BACKLIGHT_PWM_STEPS, BUILTIN_FX_CATALOG,
-    KNOB_COUNT, MAX_BACKLIGHT_LEVEL, MAX_LED_DIMMER, MIN_BACKLIGHT_LEVEL, MIN_LED_DIMMER,
-    TRACK_FX_SLOT_COUNT,
+    PatternLaunchScope, Prophet6Owner, StorageLeasePhase, UtilityTab, BACKLIGHT_PWM_STEPS,
+    BUILTIN_FX_CATALOG, DEFAULT_PROPHET6_LAG_SAMPLES, KNOB_COUNT, MAX_BACKLIGHT_LEVEL,
+    MAX_LED_DIMMER, MIN_BACKLIGHT_LEVEL, MIN_LED_DIMMER, TRACK_FX_SLOT_COUNT,
 };
 
 use crate::msg::TrackChainNode;
@@ -449,6 +449,18 @@ fn pattern_scope_label(scope: PatternLaunchScope) -> &'static str {
         PatternLaunchScope::All => "ALL",
         PatternLaunchScope::Rack => "RACK",
         PatternLaunchScope::Track => "TRACK",
+    }
+}
+
+fn storage_lease_phase_tag(phase: StorageLeasePhase) -> &'static str {
+    match phase {
+        StorageLeasePhase::LiveMounted => "LIVE MOUNTED",
+        StorageLeasePhase::Quiescing => "QUIESCING",
+        StorageLeasePhase::Synced => "SYNCED",
+        StorageLeasePhase::Unmounted => "UNMOUNTED",
+        StorageLeasePhase::UsbExported => "USB EXPORTED",
+        StorageLeasePhase::Reclaiming => "RECLAIMING",
+        StorageLeasePhase::Faulted => "FAULTED",
     }
 }
 
@@ -4612,27 +4624,156 @@ fn render_utility_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
             );
         }
         UtilityTab::StorageUsb => {
+            let phase = snap.storage_lease.phase();
+            let phase_accent = match phase {
+                StorageLeasePhase::LiveMounted => ACCENT_GREEN,
+                StorageLeasePhase::Quiescing
+                | StorageLeasePhase::Synced
+                | StorageLeasePhase::Unmounted
+                | StorageLeasePhase::Reclaiming => ACCENT_AMBER,
+                StorageLeasePhase::UsbExported => ACCENT_CYAN,
+                StorageLeasePhase::Faulted => ACCENT_RED,
+            };
+
+            // Row 1: USB STOP LEASE status pill + explicit safety guard badge (y = BODY_Y + 54..114)
+            let status_card = RectI16::new(224, BODY_Y + 54, 556, 60);
+            b.fill(status_card, BG_CARD);
+            b.stroke(status_card, phase_accent, 2);
+            b.fill(RectI16::new(226, BODY_Y + 56, 6, 56), phase_accent);
             b.label(
-                RectI16::new(224, BODY_Y + 62, 540, 20),
-                "FAT32 6-PHASE B.COMMIT WAL · FLOOR >= 256 MIB",
+                RectI16::new(240, BODY_Y + 60, 532, 22),
+                format!("USB STOP LEASE: {}", storage_lease_phase_tag(phase)),
                 TEXT_PRIMARY,
                 FontSize::Body,
             );
             b.label(
-                RectI16::new(224, BODY_Y + 90, 540, 18),
-                "ZERO-FLASH ACTIVE (MTD / UBI / MMCBLK0 RAW BLOCKED)",
-                ACCENT_GREEN,
+                RectI16::new(240, BODY_Y + 88, 532, 18),
+                "NO RAW MMCBLK0 · NO MNT_DETACH · WAL >= 256 MIB",
+                if phase.is_faulted() {
+                    ACCENT_RED
+                } else {
+                    ACCENT_GREEN
+                },
                 FontSize::Badge,
             );
+
+            // Row 2: StorageLease FSM controls [ENTER USB] [ADVANCE] [RETURN LIVE] (y = BODY_Y + 124..172)
+            let enter_active = !phase.is_live();
             b.button(
-                RectI16::new(224, BODY_Y + 128, 240, 48),
-                "SAFE EJECT USB",
-                BG_CARD,
+                RectI16::new(224, BODY_Y + 124, 178, 48),
+                "ENTER USB",
+                if enter_active {
+                    BG_CARD_ACTIVE
+                } else {
+                    BG_CARD
+                },
                 ACCENT_AMBER,
+                if enter_active { 2 } else { 1 },
+                TEXT_PRIMARY,
+                FontSize::Body,
+                UiMsg::StorageLeaseBegin,
+            );
+            b.button(
+                RectI16::new(412, BODY_Y + 124, 178, 48),
+                "ADVANCE",
+                BG_CARD,
+                ACCENT_CYAN,
                 1,
                 TEXT_PRIMARY,
                 FontSize::Body,
-                UiMsg::Surface(SurfaceAction::UsbSafeEject),
+                UiMsg::StorageLeaseAdvance,
+            );
+            b.button(
+                RectI16::new(600, BODY_Y + 124, 180, 48),
+                "RETURN LIVE",
+                if phase.is_live() {
+                    BG_CARD_ACTIVE
+                } else {
+                    BG_CARD
+                },
+                ACCENT_GREEN,
+                if phase.is_live() { 2 } else { 1 },
+                TEXT_PRIMARY,
+                FontSize::Body,
+                UiMsg::StorageLeaseReturnLive,
+            );
+
+            // Row 3: LaunchMode toggle pill (y = BODY_Y + 184..232)
+            let is_excl = snap.launch_mode.is_exclusive();
+            b.button(
+                RectI16::new(224, BODY_Y + 184, 320, 48),
+                format!("LAUNCH: {}", snap.launch_mode.label()),
+                BG_CARD_ACTIVE,
+                if is_excl { ACCENT_AMBER } else { ACCENT_BLUE },
+                2,
+                TEXT_PRIMARY,
+                FontSize::Body,
+                UiMsg::ToggleLaunchMode,
+            );
+            b.label(
+                RectI16::new(554, BODY_Y + 198, 226, 20),
+                if is_excl {
+                    "STOCK .PRJ 1-SCENE MODE"
+                } else {
+                    "16 RACKS SIMULTANEOUS"
+                },
+                TEXT_SECONDARY,
+                FontSize::Badge,
+            );
+
+            // Row 4: Pioneer stock .prj import / export buttons (y = BODY_Y + 244..292)
+            b.button(
+                RectI16::new(224, BODY_Y + 244, 272, 48),
+                "IMPORT .PRJ",
+                BG_CARD,
+                ACCENT_BLUE,
+                1,
+                TEXT_PRIMARY,
+                FontSize::Body,
+                UiMsg::RequestPrjImport,
+            );
+            b.button(
+                RectI16::new(508, BODY_Y + 244, 272, 48),
+                "EXPORT .PRJ",
+                BG_CARD,
+                ACCENT_CYAN,
+                1,
+                TEXT_PRIMARY,
+                FontSize::Body,
+                UiMsg::RequestPrjExport,
+            );
+
+            // Row 5: last_prj_report summary strip (y = BODY_Y + 304..348)
+            let report_card = RectI16::new(224, BODY_Y + 304, 556, 44);
+            b.fill(report_card, BG_CARD);
+            b.stroke(report_card, BORDER_SUBTLE, 1);
+            let (report_text, report_color) = match snap.last_prj_report {
+                Some(ref rep) => {
+                    let color = if rep.is_lossless() {
+                        ACCENT_GREEN
+                    } else {
+                        ACCENT_AMBER
+                    };
+                    (
+                        format!(
+                            "PRJ REPORT: {} SCENES · {} TRK · {} WARN",
+                            rep.exported_scenes,
+                            rep.exported_tracks,
+                            rep.warnings.len()
+                        ),
+                        color,
+                    )
+                }
+                None => (
+                    "PRJ REPORT: NONE · READY FOR .PRJ IMPORT/EXPORT".to_owned(),
+                    TEXT_SECONDARY,
+                ),
+            };
+            b.label(
+                RectI16::new(234, BODY_Y + 316, 536, 20),
+                report_text,
+                report_color,
+                FontSize::Badge,
             );
         }
         UtilityTab::PluginsClap => {
@@ -4690,46 +4831,175 @@ fn render_utility_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
         }
         UtilityTab::SystemPower => {
             b.label(
-                RectI16::new(224, BODY_Y + 62, 540, 20),
+                RectI16::new(224, BODY_Y + 54, 556, 20),
                 "SP16:LIVE V3 · MAINLINE LINUX 6.12 LTS",
                 TEXT_PRIMARY,
                 FontSize::Body,
             );
             b.label(
-                RectI16::new(224, BODY_Y + 90, 540, 18),
+                RectI16::new(224, BODY_Y + 78, 556, 18),
                 "BOOT-CONTRACT V0.2 · ZERO-FLASH · H-05 SAFE",
                 ACCENT_GREEN,
                 FontSize::Badge,
             );
+
+            // Power action row (y = BODY_Y + 104..152, h = 48)
             b.button(
-                RectI16::new(224, BODY_Y + 132, 240, 48),
+                RectI16::new(224, BODY_Y + 104, 216, 48),
                 "RETURN TO SP16BOOT",
                 BG_CARD_ACTIVE,
                 ACCENT_BLUE,
                 2,
                 TEXT_PRIMARY,
-                FontSize::Body,
+                FontSize::Badge,
                 UiMsg::PowerReturnToBootmenu,
             );
             b.button(
-                RectI16::new(224, BODY_Y + 196, 240, 48),
+                RectI16::new(448, BODY_Y + 104, 176, 48),
                 "SAFE POWER OFF",
                 BG_CARD,
                 ACCENT_RED,
                 2,
                 ACCENT_RED,
-                FontSize::Body,
+                FontSize::Badge,
                 UiMsg::PowerSafeOff,
             );
             b.button(
-                RectI16::new(480, BODY_Y + 132, 200, 48),
+                RectI16::new(632, BODY_Y + 104, 148, 48),
                 "POWER SHEET",
                 BG_CARD,
                 BORDER_STRONG,
                 1,
                 TEXT_PRIMARY,
-                FontSize::Body,
+                FontSize::Badge,
                 UiMsg::OpenPowerSheet,
+            );
+
+            // Prophet-6 Calibration Wizard Card (WF-18, RED-01, ERR-11; y = BODY_Y + 166..350)
+            let p6 = snap.prophet6;
+            let cal = p6.calibration;
+            let (cal_status, cal_accent) = if cal.calibrated && cal.inverted_polarity_ok {
+                ("P6 CAL: PASS", ACCENT_GREEN)
+            } else if cal.last_run_epoch == 0 {
+                ("P6 CAL: READY", ACCENT_CYAN)
+            } else {
+                ("P6 CAL: UNCAL", ACCENT_RED)
+            };
+
+            let cal_card = RectI16::new(224, BODY_Y + 166, 556, 184);
+            b.fill(cal_card, BG_CARD);
+            b.stroke(cal_card, cal_accent, 2);
+            b.fill(RectI16::new(226, BODY_Y + 168, 6, 180), cal_accent);
+
+            b.label(
+                RectI16::new(240, BODY_Y + 174, 310, 22),
+                "PROPHET-6 CAL WIZARD",
+                TEXT_PRIMARY,
+                FontSize::Body,
+            );
+            let status_pill = RectI16::new(558, BODY_Y + 172, 210, 26);
+            b.fill(
+                status_pill,
+                if cal.calibrated {
+                    BG_CARD_ACTIVE
+                } else {
+                    BG_PANEL
+                },
+            );
+            b.stroke(status_pill, cal_accent, 1);
+            b.label(
+                RectI16::new(566, BODY_Y + 177, 194, 18),
+                cal_status,
+                cal_accent,
+                FontSize::Badge,
+            );
+
+            let corr = if cal.signed_correlation.is_finite() {
+                cal.signed_correlation
+            } else {
+                0.0
+            };
+
+            // Telemetry row 1: LAG + CORR (y = BODY_Y + 206..242)
+            let lag_box = RectI16::new(240, BODY_Y + 206, 258, 36);
+            b.fill(lag_box, BG_PANEL);
+            b.stroke(lag_box, BORDER_SUBTLE, 1);
+            b.label(
+                RectI16::new(250, BODY_Y + 214, 238, 20),
+                format!("LAG: {} SMP", cal.measured_lag_samples),
+                TEXT_PRIMARY,
+                FontSize::Body,
+            );
+
+            let corr_box = RectI16::new(508, BODY_Y + 206, 260, 36);
+            b.fill(corr_box, BG_PANEL);
+            b.stroke(corr_box, BORDER_SUBTLE, 1);
+            b.label(
+                RectI16::new(518, BODY_Y + 214, 240, 20),
+                format!("CORR: {corr:.2}"),
+                if cal.calibrated {
+                    ACCENT_GREEN
+                } else if cal.last_run_epoch > 0 {
+                    ACCENT_RED
+                } else {
+                    TEXT_SECONDARY
+                },
+                FontSize::Body,
+            );
+
+            // Telemetry row 2: 180 DEG INV + PIN 133: 0 (LOCKED) (y = BODY_Y + 250..286)
+            let (inv_text, inv_color) = if cal.inverted_polarity_ok {
+                ("180 DEG INV: OK", ACCENT_GREEN)
+            } else if cal.last_run_epoch == 0 {
+                ("180 DEG INV: PENDING", TEXT_SECONDARY)
+            } else {
+                ("180 DEG INV: FAULT", ACCENT_RED)
+            };
+            let inv_box = RectI16::new(240, BODY_Y + 250, 258, 36);
+            b.fill(inv_box, BG_PANEL);
+            b.stroke(inv_box, BORDER_SUBTLE, 1);
+            b.label(
+                RectI16::new(250, BODY_Y + 259, 238, 18),
+                inv_text,
+                inv_color,
+                FontSize::Badge,
+            );
+
+            let (pin_text, pin_color) = if p6.pin133_locked_zero {
+                ("PIN 133: 0 (LOCKED)", ACCENT_GREEN)
+            } else {
+                ("PIN 133: FAULT", ACCENT_RED)
+            };
+            let pin_box = RectI16::new(508, BODY_Y + 250, 260, 36);
+            b.fill(pin_box, BG_PANEL);
+            b.stroke(pin_box, BORDER_SUBTLE, 1);
+            b.label(
+                RectI16::new(518, BODY_Y + 259, 240, 18),
+                pin_text,
+                pin_color,
+                FontSize::Badge,
+            );
+
+            // Action row: [RUN PING CAL] button (y = BODY_Y + 294..342, h = 48)
+            b.button(
+                RectI16::new(240, BODY_Y + 294, 258, 48),
+                "RUN PING CAL",
+                BG_CARD_ACTIVE,
+                ACCENT_CYAN,
+                2,
+                TEXT_PRIMARY,
+                FontSize::Body,
+                UiMsg::RunProphet6Calibration {
+                    lag_samples: DEFAULT_PROPHET6_LAG_SAMPLES,
+                    signed_corr: -0.98,
+                    polarity_ok: true,
+                },
+            );
+            b.label(
+                RectI16::new(508, BODY_Y + 308, 260, 20),
+                "SIGNED CORR · NO ABS() · RED-01",
+                TEXT_SECONDARY,
+                FontSize::Badge,
             );
         }
     }

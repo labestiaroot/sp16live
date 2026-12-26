@@ -1,0 +1,453 @@
+#!/usr/bin/env bash
+# Deterministic BOOT-CONTRACT v0.2 release packager for SP16:LIVE v3 (Linux 6.12 LTS, armhf).
+# Produces a self-contained, reproducible apps/sp16live/ bundle with stripped armhf ELF,
+# SPDX 2.3 SBOM (SBOM.spdx.json), and sorted SHA256SUMS.txt.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
+BUNDLE_SRC="${REPO_ROOT}/packaging/sp16live-bundle"
+VERIFY_ELF="${REPO_ROOT}/scripts/verify-armhf-elf.sh"
+
+VERSION="${SP16LIVE_VERSION:-1.0.0}"
+BINARY_PATH=""
+OUT_DIR=""
+SYSROOT_LIB="${SP16LIVE_SYSROOT_LIB:-}"
+MAKE_ARCHIVE=0
+
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/package-bundle.sh <armhf-release-elf> <output-dir> [options]
+  scripts/package-bundle.sh --binary <armhf-release-elf> --output <output-dir> [options]
+
+Options:
+  -b, --binary <path>       Path to armv7-unknown-linux-gnueabihf release sp16live ELF
+  -o, --output <dir>        Output staging directory (creates <dir>/apps/sp16live/)
+  -v, --version <semver>    Release version for SBOM metadata (default: 1.0.0)
+      --sysroot-lib <dir>   Optional Bookworm armhf lib/ directory (ld-linux-armhf.so.3, dri/etnaviv_dri.so)
+      --archive             Also emit reproducible .tar.gz and .zip archives in <output-dir>
+  -h, --help                Show this help text
+EOF
+}
+
+POSITIONAL=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -b|--binary)
+      [ "$#" -ge 2 ] || { echo "package-bundle: missing value for $1" >&2; exit 2; }
+      BINARY_PATH="$2"
+      shift 2
+      ;;
+    -o|--output)
+      [ "$#" -ge 2 ] || { echo "package-bundle: missing value for $1" >&2; exit 2; }
+      OUT_DIR="$2"
+      shift 2
+      ;;
+    -v|--version)
+      [ "$#" -ge 2 ] || { echo "package-bundle: missing value for $1" >&2; exit 2; }
+      VERSION="$2"
+      shift 2
+      ;;
+    --sysroot-lib)
+      [ "$#" -ge 2 ] || { echo "package-bundle: missing value for $1" >&2; exit 2; }
+      SYSROOT_LIB="$2"
+      shift 2
+      ;;
+    --archive)
+      MAKE_ARCHIVE=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      while [ "$#" -gt 0 ]; do
+        POSITIONAL+=("$1")
+        shift
+      done
+      ;;
+    -*)
+      echo "package-bundle: unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+    *)
+      POSITIONAL+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [ -z "${BINARY_PATH}" ] && [ "${#POSITIONAL[@]}" -ge 1 ]; then
+  BINARY_PATH="${POSITIONAL[0]}"
+fi
+if [ -z "${OUT_DIR}" ] && [ "${#POSITIONAL[@]}" -ge 2 ]; then
+  OUT_DIR="${POSITIONAL[1]}"
+fi
+if [ "${#POSITIONAL[@]}" -gt 2 ]; then
+  echo "package-bundle: too many positional arguments" >&2
+  usage >&2
+  exit 2
+fi
+
+if [ -z "${BINARY_PATH}" ]; then
+  TARGET_BASE="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+  BINARY_PATH="${TARGET_BASE}/armv7-unknown-linux-gnueabihf/release/sp16live"
+fi
+
+if [ -z "${OUT_DIR}" ]; then
+  echo "package-bundle: output directory is required" >&2
+  usage >&2
+  exit 2
+fi
+
+if [ ! -f "${BINARY_PATH}" ]; then
+  echo "package-bundle: release ELF not found: ${BINARY_PATH}" >&2
+  exit 1
+fi
+
+for req in app.ini launch.sh alsa.conf; do
+  if [ ! -f "${BUNDLE_SRC}/${req}" ]; then
+    echo "package-bundle: missing bundle template: ${BUNDLE_SRC}/${req}" >&2
+    exit 1
+  fi
+done
+
+if [ ! -x "${VERIFY_ELF}" ]; then
+  echo "package-bundle: missing ELF verifier: ${VERIFY_ELF}" >&2
+  exit 1
+fi
+
+if [ -n "${SYSROOT_LIB}" ] && [ ! -d "${SYSROOT_LIB}" ]; then
+  echo "package-bundle: sysroot lib directory not found: ${SYSROOT_LIB}" >&2
+  exit 1
+fi
+
+# Determine deterministic epoch for reproducible SBOM and archive timestamps.
+if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
+  EPOCH="${SOURCE_DATE_EPOCH}"
+elif command -v git >/dev/null 2>&1 && git -C "${REPO_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  EPOCH="$(git -C "${REPO_ROOT}" log -1 --format=%ct 2>/dev/null || echo 0)"
+else
+  EPOCH="0"
+fi
+
+APP_DIR="${OUT_DIR}/apps/sp16live"
+rm -rf "${APP_DIR}"
+mkdir -p "${APP_DIR}/bin" "${APP_DIR}/share/alsa"
+
+# Stage BOOT-CONTRACT v0.2 metadata, POSIX launcher, and ALSA initramfs config.
+install -m 0644 "${BUNDLE_SRC}/app.ini" "${APP_DIR}/app.ini"
+install -m 0755 "${BUNDLE_SRC}/launch.sh" "${APP_DIR}/launch.sh"
+install -m 0644 "${BUNDLE_SRC}/alsa.conf" "${APP_DIR}/share/alsa/alsa.conf"
+
+# Enforce pure LF line endings on staged text assets.
+for text_asset in "${APP_DIR}/app.ini" "${APP_DIR}/launch.sh" "${APP_DIR}/share/alsa/alsa.conf"; do
+  if LC_ALL=C grep -q $'\r' "${text_asset}"; then
+    echo "package-bundle: CR/CRLF detected in ${text_asset}" >&2
+    exit 1
+  fi
+done
+
+# Stage and strip armv7-unknown-linux-gnueabihf release ELF.
+install -m 0755 "${BINARY_PATH}" "${APP_DIR}/bin/sp16live"
+if command -v arm-linux-gnueabihf-strip >/dev/null 2>&1; then
+  arm-linux-gnueabihf-strip --strip-all "${APP_DIR}/bin/sp16live"
+elif command -v strip >/dev/null 2>&1; then
+  strip --strip-all "${APP_DIR}/bin/sp16live"
+fi
+
+# Verify ARMv7 hard-float ABI, absence of Cortex-A9 hw-div, and ld-linux-armhf.so.3 interpreter.
+bash "${VERIFY_ELF}" "${APP_DIR}/bin/sp16live"
+
+# Optionally bundle Bookworm armhf dynamic linker, shared libraries, and Mesa etnaviv_dri.so.
+if [ -n "${SYSROOT_LIB}" ]; then
+  mkdir -p "${APP_DIR}/lib"
+  cp -a "${SYSROOT_LIB}/." "${APP_DIR}/lib/"
+  if [ -f "${APP_DIR}/lib/ld-linux-armhf.so.3" ]; then
+    chmod 0755 "${APP_DIR}/lib/ld-linux-armhf.so.3"
+  fi
+fi
+
+BIN_SHA256="$(sha256sum "${APP_DIR}/bin/sp16live" | awk '{print $1}')"
+
+# Generate reproducible, host-path-free SPDX 2.3 JSON SBOM.
+python3 - "${APP_DIR}/SBOM.spdx.json" "${VERSION}" "${BIN_SHA256}" "${EPOCH}" <<'PY'
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import pathlib
+import sys
+
+out_path = pathlib.Path(sys.argv[1])
+version = sys.argv[2]
+bin_sha256 = sys.argv[3]
+epoch = int(sys.argv[4])
+
+created = datetime.datetime.fromtimestamp(epoch, tz=datetime.timezone.utc).strftime(
+    "%Y-%m-%dT%H:%M:%SZ"
+)
+
+REPO_URL = "https://github.com/labestiaroot/sp16live"
+LICENSE = "AGPL-3.0-only"
+COPYRIGHT = "Copyright (c) labestiaroot contributors"
+SUPPLIER = "Organization: labestiaroot"
+
+WORKSPACE_CRATES: tuple[tuple[str, str, str], ...] = (
+    ("sp16-core", "LIBRARY", "Zero-allocation no_std core IDs, focus atomics, hardware bounds, gestures, and MemoryBudget"),
+    ("sp16-hal-sys", "LIBRARY", "Safe no_std FFI boundary to Mainline Linux 6.12 SP-16 HAL safety primitives"),
+    ("sp16-dsp", "LIBRARY", "Zero-allocation no_std DSP kernels wrapping ARMv7 NEON and portable C11 routines"),
+    ("sp16-seq", "LIBRARY", "Zero-allocation no_std 16x16 polymetric 960-PPQ sequencer grid"),
+    ("sp16-model", "LIBRARY", "Authoritative application state model, Command, UndoLog, AtomicFs WAL, and AppSnapshot"),
+    ("sp16-ui", "LIBRARY", "Pure Elm/TEA 800x480 native chrome view planner (zero GL/ALSA/IO)"),
+    ("sp16-audio", "LIBRARY", "Real-time audio engine, ForkJoinPool, CLAP armhf sandbox, and StreamRing"),
+    ("sp16-render", "LIBRARY", "Damage-tracked 800x480 renderer abstraction and coalescing DamageTracker"),
+    ("sp16-app", "APPLICATION", "SP16:LIVE v3 Mainline Linux 6.12 LTS standalone groovebox binary crate"),
+    ("sp16-sim", "APPLICATION", "Desktop simulator and headless Elm/TEA Wire-to-Glass harness (zero sp16-hal-sys)"),
+)
+
+NATIVE_LIBS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "SPDXRef-Package-libsp16-hal",
+        "libsp16_hal.a",
+        "native/sp16-hal-612",
+        "C11 Mainline Linux 6.12 LTS userspace HAL static archive (spidev, GPIO_V2, ALSA RED-09, CrashGuard)",
+    ),
+    (
+        "SPDXRef-Package-libsp16-neon",
+        "libsp16_neon.a",
+        "native/sp16-neon",
+        "ARMv7 NEON / portable C11 DSP static archive with NaN/Inf/subnormal scrubbing",
+    ),
+)
+
+packages: list[dict[str, object]] = [
+    {
+        "SPDXID": "SPDXRef-Package-sp16live",
+        "name": "sp16live",
+        "versionInfo": version,
+        "downloadLocation": REPO_URL,
+        "filesAnalyzed": False,
+        "licenseConcluded": LICENSE,
+        "licenseDeclared": LICENSE,
+        "copyrightText": COPYRIGHT,
+        "supplier": SUPPLIER,
+        "primaryPackagePurpose": "APPLICATION",
+        "checksums": [
+            {
+                "algorithm": "SHA256",
+                "checksumValue": bin_sha256,
+            }
+        ],
+        "externalRefs": [
+            {
+                "referenceCategory": "PACKAGE-MANAGER",
+                "referenceType": "purl",
+                "referenceLocator": f"pkg:generic/labestiaroot/sp16live@{version}?arch=armhf&os=linux",
+            }
+        ],
+        "sourceInfo": "BOOT-CONTRACT v0.2 bundle executable bin/sp16live (armv7-unknown-linux-gnueabihf)",
+        "comment": "Mainline Linux 6.12 LTS standalone release binary; zero external runtime Rust crates.",
+    }
+]
+
+for crate_name, purpose, summary in WORKSPACE_CRATES:
+    packages.append(
+        {
+            "SPDXID": f"SPDXRef-Package-{crate_name}",
+            "name": crate_name,
+            "versionInfo": version,
+            "downloadLocation": REPO_URL,
+            "filesAnalyzed": False,
+            "licenseConcluded": LICENSE,
+            "licenseDeclared": LICENSE,
+            "copyrightText": COPYRIGHT,
+            "supplier": SUPPLIER,
+            "primaryPackagePurpose": purpose,
+            "summary": summary,
+            "externalRefs": [
+                {
+                    "referenceCategory": "PACKAGE-MANAGER",
+                    "referenceType": "purl",
+                    "referenceLocator": f"pkg:cargo/{crate_name}@{version}",
+                }
+            ],
+            "sourceInfo": f"workspace crate crates/{crate_name}",
+        }
+    )
+
+for spdx_id, lib_name, rel_dir, summary in NATIVE_LIBS:
+    packages.append(
+        {
+            "SPDXID": spdx_id,
+            "name": lib_name,
+            "versionInfo": version,
+            "downloadLocation": REPO_URL,
+            "filesAnalyzed": False,
+            "licenseConcluded": LICENSE,
+            "licenseDeclared": LICENSE,
+            "copyrightText": COPYRIGHT,
+            "supplier": SUPPLIER,
+            "primaryPackagePurpose": "LIBRARY",
+            "summary": summary,
+            "sourceInfo": f"native static archive {rel_dir}",
+        }
+    )
+
+relationships: list[dict[str, str]] = [
+    {
+        "spdxElementId": "SPDXRef-DOCUMENT",
+        "relationshipType": "DESCRIBES",
+        "relatedSpdxElement": "SPDXRef-Package-sp16live",
+    },
+    {
+        "spdxElementId": "SPDXRef-Package-sp16live",
+        "relationshipType": "GENERATED_FROM",
+        "relatedSpdxElement": "SPDXRef-Package-sp16-app",
+    },
+    # Direct and transitive acyclic workspace runtime dependencies of sp16-app / sp16live.
+    ("SPDXRef-Package-sp16-app", "DEPENDS_ON", "SPDXRef-Package-sp16-core"),
+    ("SPDXRef-Package-sp16-app", "DEPENDS_ON", "SPDXRef-Package-sp16-model"),
+    ("SPDXRef-Package-sp16-app", "DEPENDS_ON", "SPDXRef-Package-sp16-ui"),
+    ("SPDXRef-Package-sp16-app", "DEPENDS_ON", "SPDXRef-Package-sp16-render"),
+    ("SPDXRef-Package-sp16-app", "DEPENDS_ON", "SPDXRef-Package-sp16-audio"),
+    ("SPDXRef-Package-sp16-app", "DEPENDS_ON", "SPDXRef-Package-sp16-hal-sys"),
+    ("SPDXRef-Package-sp16-audio", "DEPENDS_ON", "SPDXRef-Package-sp16-core"),
+    ("SPDXRef-Package-sp16-audio", "DEPENDS_ON", "SPDXRef-Package-sp16-dsp"),
+    ("SPDXRef-Package-sp16-audio", "DEPENDS_ON", "SPDXRef-Package-sp16-hal-sys"),
+    ("SPDXRef-Package-sp16-audio", "DEPENDS_ON", "SPDXRef-Package-sp16-seq"),
+    ("SPDXRef-Package-sp16-dsp", "DEPENDS_ON", "SPDXRef-Package-sp16-core"),
+    ("SPDXRef-Package-sp16-model", "DEPENDS_ON", "SPDXRef-Package-sp16-core"),
+    ("SPDXRef-Package-sp16-render", "DEPENDS_ON", "SPDXRef-Package-sp16-core"),
+    ("SPDXRef-Package-sp16-render", "DEPENDS_ON", "SPDXRef-Package-sp16-ui"),
+    ("SPDXRef-Package-sp16-seq", "DEPENDS_ON", "SPDXRef-Package-sp16-core"),
+    ("SPDXRef-Package-sp16-ui", "DEPENDS_ON", "SPDXRef-Package-sp16-core"),
+    ("SPDXRef-Package-sp16-ui", "DEPENDS_ON", "SPDXRef-Package-sp16-model"),
+    # Native C static archives linked into the binary.
+    ("SPDXRef-Package-sp16-hal-sys", "STATIC_LINK", "SPDXRef-Package-libsp16-hal"),
+    ("SPDXRef-Package-sp16-dsp", "STATIC_LINK", "SPDXRef-Package-libsp16-neon"),
+    ("SPDXRef-Package-sp16live", "STATIC_LINK", "SPDXRef-Package-libsp16-hal"),
+    ("SPDXRef-Package-sp16live", "STATIC_LINK", "SPDXRef-Package-libsp16-neon"),
+    # Desktop simulator harness (not linked into target sp16live binary).
+    ("SPDXRef-Package-sp16-sim", "DEV_TOOL_OF", "SPDXRef-Package-sp16live"),
+]
+
+normalized_rels: list[dict[str, str]] = []
+for item in relationships:
+    if isinstance(item, dict):
+        normalized_rels.append(item)
+    else:
+        src, rel_type, dst = item
+        normalized_rels.append(
+            {
+                "spdxElementId": src,
+                "relationshipType": rel_type,
+                "relatedSpdxElement": dst,
+            }
+        )
+
+doc = {
+    "spdxVersion": "SPDX-2.3",
+    "dataLicense": "CC0-1.0",
+    "SPDXID": "SPDXRef-DOCUMENT",
+    "name": f"sp16live-{version}-linux-6.12-armhf",
+    "documentNamespace": f"{REPO_URL}/spdx/sp16live-{version}-{bin_sha256[:16]}",
+    "creationInfo": {
+        "created": created,
+        "creators": [
+            f"Tool: sp16live-package-bundle-{version}",
+            SUPPLIER,
+        ],
+        "licenseListVersion": "3.25",
+    },
+    "documentDescribes": ["SPDXRef-Package-sp16live"],
+    "packages": packages,
+    "relationships": normalized_rels,
+}
+
+rendered = json.dumps(doc, indent=2, ensure_ascii=True) + "\n"
+
+# Fail-closed check: zero host filesystem paths in generated SBOM.
+forbidden_tokens = [
+    t
+    for t in (
+        os.environ.get("HOME", ""),
+        "/home/",
+        "/tmp/",
+        "/Users/",
+    )
+    if t
+]
+for token in forbidden_tokens:
+    if token in rendered:
+        raise SystemExit(f"package-bundle: forbidden host path token in SBOM: {token}")
+
+out_path.write_text(rendered, encoding="utf-8", newline="\n")
+PY
+chmod 0644 "${APP_DIR}/SBOM.spdx.json"
+
+# Generate deterministically sorted SHA256SUMS.txt covering every file inside apps/sp16live/.
+SUMS_TMP="$(mktemp)"
+(
+  cd "${APP_DIR}"
+  find . -type f -print0 \
+    | LC_ALL=C sort -z \
+    | while IFS= read -r -d '' rel_path; do
+        clean_path="${rel_path#./}"
+        sha256sum "${clean_path}"
+      done > "${SUMS_TMP}"
+)
+mv -f "${SUMS_TMP}" "${APP_DIR}/SHA256SUMS.txt"
+chmod 0644 "${APP_DIR}/SHA256SUMS.txt"
+
+# Self-verify checksums and SBOM JSON validity.
+(
+  cd "${APP_DIR}"
+  sha256sum -c SHA256SUMS.txt >/dev/null
+)
+if command -v jq >/dev/null 2>&1; then
+  jq -e '.spdxVersion == "SPDX-2.3" and (.packages | length) == 13' "${APP_DIR}/SBOM.spdx.json" >/dev/null
+fi
+
+if [ "${MAKE_ARCHIVE}" -eq 1 ]; then
+  ARCHIVE_BASE="sp16live-v${VERSION}-linux-6.12-armhf"
+  (
+    cd "${OUT_DIR}"
+    tar --sort=name \
+      --mtime="@${EPOCH}" \
+      --owner=0 \
+      --group=0 \
+      --numeric-owner \
+      -cf - apps/sp16live \
+      | gzip -n > "${ARCHIVE_BASE}.tar.gz"
+    python3 - "${ARCHIVE_BASE}.zip" "${EPOCH}" <<'PY'
+import datetime
+import pathlib
+import sys
+import zipfile
+
+zip_path = pathlib.Path(sys.argv[1])
+epoch = int(sys.argv[2])
+dt = datetime.datetime.fromtimestamp(max(epoch, 315532800), tz=datetime.timezone.utc)
+date_time = (dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
+
+root = pathlib.Path("apps/sp16live")
+with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        info = zipfile.ZipInfo(path.as_posix(), date_time=date_time)
+        info.compress_type = zipfile.ZIP_DEFLATED
+        mode = path.stat().st_mode & 0o777
+        info.external_attr = mode << 16
+        zf.writestr(info, path.read_bytes())
+PY
+  )
+fi
+
+echo "package-bundle: PASS (${APP_DIR}, version=${VERSION}, sha256=${BIN_SHA256})"

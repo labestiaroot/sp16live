@@ -138,6 +138,16 @@ impl FxDescriptorId {
     }
 
     #[inline]
+    pub const fn is_stock(self) -> bool {
+        self.0 >= 1 && self.0 <= 0x00FF
+    }
+
+    #[inline]
+    pub const fn is_studio(self) -> bool {
+        self.0 >= 0x0100 && self.0 <= 0x01FF
+    }
+
+    #[inline]
     pub const fn is_plugin(self) -> bool {
         self.0 >= Self::PLUGIN_ID_BASE
     }

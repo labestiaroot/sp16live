@@ -819,3 +819,118 @@ fn m2_one_hand_gestures_enforced_with_at_most_one_modifier_across_all_eight_pad_
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 4. L4 Mutation-Killing Edge Cases for `midi.rs`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn m3_midi_parser_reset_channel_pressure_0xd0_and_stale_filter_accessors_reset_boundary() {
+    // 1. RawMidiParser::reset() clears running_status, partial data0/data_count, and in_sysex.
+    let mut parser = RawMidiParser::new();
+    assert_eq!(parser.feed(0x92), None);
+    assert_eq!(parser.feed(60), None); // partial data0 queued (data_count == 1)
+    assert_eq!(parser.running_status(), Some(0x92));
+    parser.reset();
+    assert_eq!(parser.running_status(), None);
+    assert!(!parser.in_sysex());
+    assert_eq!(parser, RawMidiParser::new());
+    // Following data byte after reset must NOT complete the prior partial NoteOn.
+    assert_eq!(parser.feed(100), None);
+
+    // Reset while inside SysEx clears in_sysex cleanly.
+    assert_eq!(parser.feed(0xF0), None);
+    assert_eq!(parser.feed(0x7E), None);
+    assert!(parser.in_sysex());
+    parser.reset();
+    assert!(!parser.in_sysex());
+    assert_eq!(parser.running_status(), None);
+    assert_eq!(parser, RawMidiParser::new());
+
+    // 2. Channel Pressure 0xD0..=0xDF (2-byte message: status + 1 pressure data byte).
+    assert_eq!(parser.feed(0xD0), None);
+    assert_eq!(parser.running_status(), Some(0xD0));
+    assert_eq!(parser.feed(84), None); // pressure value consumed cleanly
+    assert_eq!(parser.running_status(), Some(0xD0));
+    // Running status pressure byte also consumed cleanly as 1-data-byte message.
+    assert_eq!(parser.feed(127), None);
+    assert_eq!(parser.running_status(), Some(0xD0));
+    // Interleaved realtime inside Channel Pressure stream preserves 0xD0 running status.
+    assert_eq!(parser.feed(0xF8), Some(MidiMessage::Clock));
+    assert_eq!(parser.feed(42), None);
+    assert_eq!(parser.running_status(), Some(0xD0));
+    // Immediately following 2-data-byte NoteOn starts cleanly at data_count == 0.
+    assert_eq!(parser.feed(0x90), None);
+    assert_eq!(parser.feed(60), None);
+    assert_eq!(
+        parser.feed(110),
+        Some(MidiMessage::NoteOn {
+            ch: 0,
+            note: 60,
+            vel: 110,
+        })
+    );
+
+    // 3. StaleMidiFilter::last_now_us(), last_emitted_ts_us(), reset(), and exact now_us == ts_us boundary.
+    let mut filter = StaleMidiFilter::new();
+    assert_eq!(filter.last_now_us(), None);
+    assert_eq!(filter.last_emitted_ts_us(), None);
+    assert_eq!(filter.dropped_count(), 0);
+    assert_eq!(elapsed_us_wrap_safe(10_000, 10_000), 0);
+
+    let note = MidiMessage::NoteOn {
+        ch: 0,
+        note: 64,
+        vel: 100,
+    };
+
+    // First emission at exact boundary now_us == ts_us == 10_000.
+    assert_eq!(
+        filter.filter_timestamped(note, 10_000, 10_000),
+        Some((note, 10_000))
+    );
+    assert_eq!(filter.last_now_us(), Some(10_000));
+    assert_eq!(filter.last_emitted_ts_us(), Some(10_000));
+
+    // Exact equality repeat (now_us == prev_now_us == ts_us == prev_emitted_ts_us) stays stable.
+    assert_eq!(
+        filter.filter_timestamped(note, 10_000, 10_000),
+        Some((note, 10_000))
+    );
+    assert_eq!(filter.last_now_us(), Some(10_000));
+    assert_eq!(filter.last_emitted_ts_us(), Some(10_000));
+
+    // Strictly later now_us == ts_us == 25_000 advances both accessors cleanly.
+    assert_eq!(
+        filter.filter_timestamped(note, 25_000, 25_000),
+        Some((note, 25_000))
+    );
+    assert_eq!(filter.last_now_us(), Some(25_000));
+    assert_eq!(filter.last_emitted_ts_us(), Some(25_000));
+
+    // Backwards now_us (20_000 < 25_000) and backwards ts_us (22_000 < 25_000) MUST NOT regress either accessor!
+    assert_eq!(
+        filter.filter_timestamped(note, 22_000, 20_000),
+        Some((note, 25_000))
+    );
+    assert_eq!(filter.last_now_us(), Some(25_000));
+    assert_eq!(filter.last_emitted_ts_us(), Some(25_000));
+
+    // Stale event increments dropped_count while advancing last_now_us and leaving last_emitted_ts_us intact.
+    assert_eq!(filter.filter_timestamped(note, 25_000, 80_000), None);
+    assert_eq!(filter.dropped_count(), 1);
+    assert_eq!(filter.last_now_us(), Some(80_000));
+    assert_eq!(filter.last_emitted_ts_us(), Some(25_000));
+
+    // StaleMidiFilter::reset() clears last_now_us, last_emitted_ts_us, and dropped_count back to initial state!
+    filter.reset();
+    assert_eq!(filter.last_now_us(), None);
+    assert_eq!(filter.last_emitted_ts_us(), None);
+    assert_eq!(filter.dropped_count(), 0);
+    assert_eq!(filter, StaleMidiFilter::new());
+
+    // After reset(), a lower timestamp (e.g., 500) is accepted freshly without being clamped to 25_000 or dropped by 80_000!
+    assert_eq!(filter.filter_timestamped(note, 500, 500), Some((note, 500)));
+    assert_eq!(filter.last_now_us(), Some(500));
+    assert_eq!(filter.last_emitted_ts_us(), Some(500));
+}

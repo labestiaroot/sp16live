@@ -26,6 +26,7 @@ use crate::cbor::{
 };
 use crate::clap::{ClapSlotRecord, CLAP_REMOTE_CONTROL_COUNT, MAX_CLAP_INLINE_CBOR_STATE_BYTES};
 use crate::hash::{crc32c, sha256_hex};
+use crate::pioneer_prj::LaunchMode;
 use crate::project::{
     finite_clamp, FxDescriptorId, FxSlotState, FxSlotTarget, GlobalBusesModel, MixerLevel,
     OutputRoute, PatternLaunchScope, RackModel, TrackModel, DEFAULT_FX_PARAM, DEFAULT_PAN,
@@ -35,8 +36,9 @@ use crate::project::{
     SEND_FX_SLOT_COUNT, TRACK_FX_SLOT_COUNT,
 };
 use crate::prophet6::{
-    Prophet6Owner, Prophet6State, DEFAULT_PROPHET6_CUTOFF, DEFAULT_PROPHET6_DRIVE,
-    DEFAULT_PROPHET6_HPF, DEFAULT_PROPHET6_RESONANCE,
+    Prophet6CalState, Prophet6Owner, Prophet6State, DEFAULT_PROPHET6_CUTOFF,
+    DEFAULT_PROPHET6_DRIVE, DEFAULT_PROPHET6_HPF, DEFAULT_PROPHET6_LAG_SAMPLES,
+    DEFAULT_PROPHET6_RESONANCE, MAX_PROPHET6_LAG_SAMPLES,
 };
 use crate::{
     AppModel, DEFAULT_BPM_X100, DEFAULT_SWING_PCT, MAX_BPM_X100, MAX_SWING_PCT, MIN_BPM_X100,
@@ -1848,6 +1850,7 @@ pub(crate) struct DecodedProjectData {
     pub arranger: ArrangerState,
     pub prophet6: Prophet6State,
     pub clap_slots: BTreeMap<FxSlotTarget, ClapSlotRecord>,
+    pub launch_mode: LaunchMode,
 }
 
 fn encode_arranger_cbor(arranger: &ArrangerState) -> CborValue {
@@ -2066,7 +2069,7 @@ fn encode_prophet6_cbor(p6: &Prophet6State) -> CborValue {
         Prophet6Owner::Rack(r) => ("rack", r.get() as u64, 0u64),
         Prophet6Owner::Track(r, t) => ("track", r.get() as u64, t.get() as u64),
     };
-    CborValue::Map(vec![
+    let mut fields = vec![
         (
             CborValue::Text("owner_kind".to_owned()),
             CborValue::Text(owner_kind.to_owned()),
@@ -2105,7 +2108,108 @@ fn encode_prophet6_cbor(p6: &Prophet6State) -> CborValue {
             CborValue::Text("pin133_locked_zero".to_owned()),
             CborValue::Bool(true),
         ),
-    ])
+    ];
+    if p6.calibration != Prophet6CalState::new() {
+        fields.push((
+            CborValue::Text("calibration".to_owned()),
+            CborValue::Map(vec![
+                (
+                    CborValue::Text("calibrated".to_owned()),
+                    CborValue::Bool(p6.calibration.calibrated),
+                ),
+                (
+                    CborValue::Text("measured_lag_samples".to_owned()),
+                    CborValue::Unsigned(
+                        p6.calibration
+                            .measured_lag_samples
+                            .min(MAX_PROPHET6_LAG_SAMPLES) as u64,
+                    ),
+                ),
+                (
+                    CborValue::Text("signed_correlation".to_owned()),
+                    CborValue::Float64(finite_clamp(
+                        p6.calibration.signed_correlation,
+                        -1.0,
+                        1.0,
+                        0.0,
+                    ) as f64),
+                ),
+                (
+                    CborValue::Text("inverted_polarity_ok".to_owned()),
+                    CborValue::Bool(p6.calibration.inverted_polarity_ok),
+                ),
+                (
+                    CborValue::Text("last_run_epoch".to_owned()),
+                    CborValue::Unsigned(p6.calibration.last_run_epoch),
+                ),
+            ]),
+        ));
+    }
+    CborValue::Map(fields)
+}
+
+fn decode_prophet6_cal_cbor(val: &CborValue) -> Result<Prophet6CalState, BundleError> {
+    let Some(entries) = val.as_map() else {
+        return Err(BundleError::InvalidFieldType("prophet6.calibration"));
+    };
+    let mut calibrated = false;
+    let mut measured_lag_samples = DEFAULT_PROPHET6_LAG_SAMPLES;
+    let mut signed_correlation = 0.0f32;
+    let mut inverted_polarity_ok = false;
+    let mut last_run_epoch = 0u64;
+    let mut unknown = 0usize;
+
+    for (k, v) in entries {
+        let Some(key) = k.as_text() else {
+            return Err(BundleError::InvalidFieldType("prophet6.calibration_key"));
+        };
+        match key {
+            "calibrated" => {
+                calibrated = v
+                    .as_bool()
+                    .ok_or(BundleError::InvalidFieldType("prophet6.cal.calibrated"))?;
+            }
+            "measured_lag_samples" => {
+                let raw = v
+                    .as_u64()
+                    .ok_or(BundleError::InvalidFieldType("prophet6.cal.lag"))?;
+                let lag = u16::try_from(raw)
+                    .map_err(|_| BundleError::InvalidFieldValue("prophet6.cal.lag"))?;
+                if lag > MAX_PROPHET6_LAG_SAMPLES {
+                    return Err(BundleError::InvalidFieldValue("prophet6.cal.lag"));
+                }
+                measured_lag_samples = lag;
+            }
+            "signed_correlation" => {
+                signed_correlation = decode_finite_f32(v, -1.0, 1.0, "prophet6.cal.corr")?;
+            }
+            "inverted_polarity_ok" => {
+                inverted_polarity_ok = v
+                    .as_bool()
+                    .ok_or(BundleError::InvalidFieldType("prophet6.cal.polarity_ok"))?;
+            }
+            "last_run_epoch" => {
+                last_run_epoch = v
+                    .as_u64()
+                    .ok_or(BundleError::InvalidFieldType("prophet6.cal.epoch"))?;
+            }
+            _ => {
+                unknown = unknown.saturating_add(1);
+                if unknown > MAX_UNKNOWN_BUNDLE_FIELDS {
+                    return Err(BundleError::TooManyUnknownFields);
+                }
+            }
+        }
+    }
+
+    let polarity_verified = inverted_polarity_ok && signed_correlation < 0.0;
+    Ok(Prophet6CalState {
+        calibrated: calibrated && polarity_verified,
+        measured_lag_samples,
+        signed_correlation,
+        inverted_polarity_ok: polarity_verified,
+        last_run_epoch,
+    })
 }
 
 fn decode_prophet6_cbor(val: &CborValue) -> Result<Prophet6State, BundleError> {
@@ -2120,6 +2224,7 @@ fn decode_prophet6_cbor(val: &CborValue) -> Result<Prophet6State, BundleError> {
     let mut drive = DEFAULT_PROPHET6_DRIVE;
     let mut hpf = DEFAULT_PROPHET6_HPF;
     let mut bypassed = false;
+    let mut calibration = Prophet6CalState::new();
     let mut unknown = 0usize;
 
     for (k, v) in entries {
@@ -2172,6 +2277,9 @@ fn decode_prophet6_cbor(val: &CborValue) -> Result<Prophet6State, BundleError> {
                     .as_bool()
                     .ok_or(BundleError::InvalidFieldType("prophet6.pin133_locked_zero"))?;
             }
+            "calibration" => {
+                calibration = decode_prophet6_cal_cbor(v)?;
+            }
             _ => {
                 unknown = unknown.saturating_add(1);
                 if unknown > MAX_UNKNOWN_BUNDLE_FIELDS {
@@ -2196,6 +2304,7 @@ fn decode_prophet6_cbor(val: &CborValue) -> Result<Prophet6State, BundleError> {
         hpf,
         bypassed,
         pin133_locked_zero: true,
+        calibration,
     })
 }
 
@@ -2505,6 +2614,12 @@ fn encode_project_cbor(model: &AppModel) -> Result<Vec<u8>, BundleError> {
             encode_clap_slots_cbor(model.clap_slots()),
         ));
     }
+    if model.launch_mode() != LaunchMode::Concurrent {
+        fields.push((
+            CborValue::Text("launch_mode".to_owned()),
+            CborValue::Text(model.launch_mode().as_str().to_owned()),
+        ));
+    }
 
     let root = CborValue::Map(fields);
     Ok(encode_cbor(&root)?)
@@ -2533,6 +2648,7 @@ fn decode_project_cbor(bytes: &[u8]) -> Result<DecodedProjectData, BundleError> 
     let mut arranger = ArrangerState::new();
     let mut prophet6 = Prophet6State::new();
     let mut clap_slots: BTreeMap<FxSlotTarget, ClapSlotRecord> = BTreeMap::new();
+    let mut launch_mode = LaunchMode::Concurrent;
     let mut unknown = 0usize;
 
     for (k, v) in entries {
@@ -2665,6 +2781,13 @@ fn decode_project_cbor(bytes: &[u8]) -> Result<DecodedProjectData, BundleError> 
             "clap_slots" => {
                 clap_slots = decode_clap_slots_cbor(v)?;
             }
+            "launch_mode" => {
+                let Some(tok) = v.as_text() else {
+                    return Err(BundleError::InvalidFieldType("launch_mode"));
+                };
+                launch_mode = LaunchMode::from_token(tok)
+                    .ok_or(BundleError::InvalidFieldValue("launch_mode"))?;
+            }
             _ => {
                 unknown = unknown.saturating_add(1);
                 if unknown > MAX_UNKNOWN_BUNDLE_FIELDS {
@@ -2698,6 +2821,7 @@ fn decode_project_cbor(bytes: &[u8]) -> Result<DecodedProjectData, BundleError> 
         arranger,
         prophet6,
         clap_slots,
+        launch_mode,
     })
 }
 
@@ -3500,6 +3624,7 @@ fn decode_v1_project_cbor(bytes: &[u8]) -> Result<DecodedProjectData, BundleErro
         arranger: ArrangerState::new(),
         prophet6: Prophet6State::new(),
         clap_slots: BTreeMap::new(),
+        launch_mode: LaunchMode::Concurrent,
     })
 }
 

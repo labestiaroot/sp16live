@@ -691,3 +691,75 @@ fn commit_report_any_changed_and_has_staged_changes_boundaries() {
         assert!(!latch.has_staged_changes());
     }
 }
+
+#[test]
+fn m3_latch_stage_track_toggle_xor_and_is_rack_and_track_staged_false_true_boundaries() {
+    let mut latch = ArmMuteLatch::new();
+    let r0 = RackId::from_const(0);
+    let r3 = RackId::from_const(3);
+    let r15 = RackId::from_const(15);
+    let t0 = TrackId::from_const(0);
+    let t5 = TrackId::from_const(5);
+    let t15 = TrackId::from_const(15);
+
+    // Unstaged initial state MUST report false for every rack & track!
+    for r in 0..RACK_COUNT {
+        let rack = RackId::clamped(r as u8);
+        assert!(!latch.is_rack_staged(rack));
+        for t in 0..TRACK_COUNT {
+            assert!(!latch.is_track_staged(rack, TrackId::clamped(t as u8)));
+        }
+    }
+
+    // arm_with_quantize and set_commit_quantize update commit_quantize and armed state.
+    latch.arm_with_quantize(LaunchQuantize::Beat);
+    assert!(latch.armed);
+    assert_eq!(latch.commit_quantize, LaunchQuantize::Beat);
+    latch.set_commit_quantize(LaunchQuantize::Immediate);
+    assert_eq!(latch.commit_quantize, LaunchQuantize::Immediate);
+
+    // Rack staging: toggling r3 ON sets ONLY r3 to true (siblings remain false), toggling OFF returns false!
+    latch.stage_rack_toggle(r3);
+    assert!(latch.is_rack_staged(r3));
+    assert!(!latch.is_rack_staged(r0));
+    assert!(!latch.is_rack_staged(r15));
+    assert!(latch.has_staged_changes());
+
+    latch.stage_rack_toggle(r3);
+    assert!(!latch.is_rack_staged(r3));
+    assert!(!latch.has_staged_changes());
+
+    // Track staging: toggling (r3, t5) ON sets ONLY (r3, t5) to true; siblings remain false;
+    // toggling (r3, t5) a SECOND time MUST XOR it back OFF (kills `^=` -> `|=` mutant)!
+    assert!(!latch.is_track_staged(r3, t5));
+    latch.stage_track_toggle(r3, t5);
+    assert!(latch.is_track_staged(r3, t5));
+    assert!(!latch.is_track_staged(r3, t0));
+    assert!(!latch.is_track_staged(r3, t15));
+    assert!(!latch.is_track_staged(r0, t5));
+    assert!(!latch.is_track_staged(r15, t5));
+    assert!(latch.has_staged_changes());
+
+    // Second toggle clears (r3, t5) back to false!
+    latch.stage_track_toggle(r3, t5);
+    assert!(!latch.is_track_staged(r3, t5));
+    assert_eq!(latch.staged_track_mute_mask[r3.index()], 0);
+    assert!(!latch.has_staged_changes());
+
+    // Boundary bits (r0, t0) and (r15, t15) toggle ON then OFF cleanly without affecting each other.
+    latch.stage_track_toggle(r0, t0);
+    latch.stage_track_toggle(r15, t15);
+    assert!(latch.is_track_staged(r0, t0));
+    assert!(latch.is_track_staged(r15, t15));
+    assert!(!latch.is_track_staged(r0, t15));
+    assert!(!latch.is_track_staged(r15, t0));
+
+    latch.stage_track_toggle(r0, t0);
+    assert!(!latch.is_track_staged(r0, t0));
+    assert!(latch.is_track_staged(r15, t15));
+    assert!(latch.has_staged_changes());
+
+    latch.stage_track_toggle(r15, t15);
+    assert!(!latch.is_track_staged(r15, t15));
+    assert!(!latch.has_staged_changes());
+}

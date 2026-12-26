@@ -1,8 +1,32 @@
 #!/bin/sh
 # BOOT-CONTRACT v0.2 POSIX launcher for SP16:LIVE v3 (Mainline Linux 6.12 LTS, armhf).
+# Hardware-safety contract:
+# - Sole watchdog owner is PID 1 /bin/sp16-wdog; never open the watchdog device.
+# - Never alter hardware codec/PLL4 state via alsactl.
+# - On clean exit or crash, ensure /run/sp16-next holds a valid target and log diagnostics to STDERR.
 set -eu
 
 APP_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+NEXT_FILE="${SP16_NEXT_PATH:-/run/sp16-next}"
+
+write_sp16_next() {
+  target_val="$1"
+  next_dir="$(dirname -- "${NEXT_FILE}")"
+  if [ -d "${next_dir}" ] && [ -w "${next_dir}" ]; then
+    tmp_next="${NEXT_FILE}.tmp.$$"
+    if printf '%s\n' "${target_val}" > "${tmp_next}" 2>/dev/null; then
+      if ! mv -f "${tmp_next}" "${NEXT_FILE}" 2>/dev/null; then
+        rm -f "${tmp_next}" 2>/dev/null || true
+        printf 'sp16live: failed to commit %s=%s\n' "${NEXT_FILE}" "${target_val}" >&2
+      fi
+    else
+      rm -f "${tmp_next}" 2>/dev/null || true
+      printf 'sp16live: failed to stage %s=%s\n' "${NEXT_FILE}" "${target_val}" >&2
+    fi
+  else
+    printf 'sp16live: %s is not writable; skipping %s=%s\n' "${next_dir}" "${NEXT_FILE}" "${target_val}" >&2
+  fi
+}
 
 if [ -z "${LIBGL_DRIVERS_PATH:-}" ]; then
   LIBGL_DRIVERS_PATH="${APP_DIR}/lib/dri"
@@ -24,12 +48,47 @@ if [ -z "${SP16LIVE_DATA_DIR:-}" ]; then
   export SP16LIVE_DATA_DIR
 fi
 
-if [ -x "${APP_DIR}/lib/ld-linux-armhf.so.3" ] && [ -f "${APP_DIR}/sp16live" ]; then
-  exec "${APP_DIR}/lib/ld-linux-armhf.so.3" --library-path "${APP_DIR}/lib" "${APP_DIR}/sp16live" "$@"
+BIN_PATH=""
+BUNDLED_BIN=0
+if [ -f "${APP_DIR}/bin/sp16live" ]; then
+  BIN_PATH="${APP_DIR}/bin/sp16live"
+  BUNDLED_BIN=1
+elif [ -f "${APP_DIR}/sp16live" ]; then
+  BIN_PATH="${APP_DIR}/sp16live"
+  BUNDLED_BIN=1
+elif command -v sp16live >/dev/null 2>&1; then
+  BIN_PATH="$(command -v sp16live)"
 fi
 
-if [ -x "${APP_DIR}/sp16live" ]; then
-  exec "${APP_DIR}/sp16live" "$@"
+if [ -z "${BIN_PATH}" ]; then
+  printf 'sp16live: executable not found at %s/bin/sp16live\n' "${APP_DIR}" >&2
+  write_sp16_next "menu"
+  exit 127
 fi
 
-exec sp16live "$@"
+LOADER_PATH=""
+LIB_PATH=""
+if [ "${BUNDLED_BIN}" -eq 1 ] && [ -x "${APP_DIR}/lib/ld-linux-armhf.so.3" ]; then
+  LOADER_PATH="${APP_DIR}/lib/ld-linux-armhf.so.3"
+  LIB_PATH="${APP_DIR}/lib"
+  if [ -d "${APP_DIR}/lib/arm-linux-gnueabihf" ]; then
+    LIB_PATH="${LIB_PATH}:${APP_DIR}/lib/arm-linux-gnueabihf"
+  fi
+fi
+
+rc=0
+if [ -n "${LOADER_PATH}" ]; then
+  "${LOADER_PATH}" --library-path "${LIB_PATH}" "${BIN_PATH}" "$@" || rc=$?
+else
+  "${BIN_PATH}" "$@" || rc=$?
+fi
+
+if [ "${rc}" -ne 0 ]; then
+  printf 'sp16live: process exited abnormally (status=%s); falling back to %s=menu\n' "${rc}" "${NEXT_FILE}" >&2
+  write_sp16_next "menu"
+elif [ ! -s "${NEXT_FILE}" ]; then
+  printf 'sp16live: process exited cleanly without %s; defaulting to menu\n' "${NEXT_FILE}" >&2
+  write_sp16_next "menu"
+fi
+
+exit "${rc}"

@@ -31,7 +31,9 @@ use sp16_hal_sys::{
     swab32_inplace, validate_device_path,
 };
 use sp16_model::{
-    AlsaBufferFrames, AppModel, Command, HeaderTelemetryMode, PlatformConfig, UtilityTab,
+    AlsaBufferFrames, AppModel, Command, HeaderTelemetryMode, PlatformConfig, StorageExportTarget,
+    StorageLease, StorageLeaseError, StorageLeasePhase, StorageUnmountFlags, UtilityTab,
+    PRJ_MAX_INFLATE_BYTES,
 };
 use sp16_render::{
     crc32_chunk, DamageTracker, HeadlessRenderer, RendererBackend, SoftwareRasterizer,
@@ -133,6 +135,71 @@ fn verify_zero_flash_and_backlight_guards() -> Result<(), &'static str> {
         || is_safe_rt_sleep_us(10_001)
     {
         return Err("is_safe_rt_sleep_us SP16_WDOG_CPU_SILENT window mismatch");
+    }
+
+    verify_m3_storage_lease_and_prj_guards()?;
+
+    Ok(())
+}
+
+fn verify_m3_storage_lease_and_prj_guards() -> Result<(), &'static str> {
+    if PRJ_MAX_INFLATE_BYTES != 64 * MIB {
+        return Err("PRJ_MAX_INFLATE_BYTES != 64 MiB");
+    }
+
+    if StorageExportTarget::validate("/dev/mmcblk0") != Err(StorageLeaseError::ForbiddenRawDevice)
+        || StorageExportTarget::validate("/dev/mmcblk0boot0")
+            != Err(StorageLeaseError::ForbiddenRawDevice)
+        || StorageExportTarget::validate("/dev/mmcblk0rpmb")
+            != Err(StorageLeaseError::ForbiddenRawDevice)
+        || StorageExportTarget::validate("/dev/mtd0") != Err(StorageLeaseError::ForbiddenRawDevice)
+        || StorageExportTarget::validate("/dev/mmcblk0p1").is_err()
+    {
+        return Err("StorageExportTarget raw-device / partition guard mismatch");
+    }
+
+    let mut lease = StorageLease::new();
+    if lease.phase() != StorageLeasePhase::LiveMounted {
+        return Err("StorageLease did not start in LiveMounted");
+    }
+    if lease.begin_quiesce().is_err() || lease.phase() != StorageLeasePhase::Quiescing {
+        return Err("StorageLease failed LiveMounted -> Quiescing");
+    }
+    if lease.mark_synced().is_err() || lease.phase() != StorageLeasePhase::Synced {
+        return Err("StorageLease failed Quiescing -> Synced");
+    }
+    if lease.unmount(StorageUnmountFlags {
+        force_detach_mnt_detach: true,
+    }) != Err(StorageLeaseError::ForbiddenMntDetach)
+        || lease.phase() != StorageLeasePhase::Synced
+    {
+        return Err("StorageLease failed to reject force_detach_mnt_detach = true");
+    }
+    if lease.unmount(StorageUnmountFlags::clean()).is_err()
+        || lease.phase() != StorageLeasePhase::Unmounted
+    {
+        return Err("StorageLease failed clean Synced -> Unmounted");
+    }
+    if lease.request_usb_export("/dev/mmcblk0", false) != Err(StorageLeaseError::ForbiddenRawDevice)
+        || lease.phase() != StorageLeasePhase::Unmounted
+    {
+        return Err("StorageLease failed to reject /dev/mmcblk0 raw export");
+    }
+    if lease.request_usb_export("/dev/mmcblk0p1", true) != Err(StorageLeaseError::WalInFlight)
+        || lease.phase() != StorageLeasePhase::Unmounted
+    {
+        return Err("StorageLease failed to reject in-flight WAL export");
+    }
+    if lease.export_usb("/dev/mmcblk0p1").is_err()
+        || lease.phase() != StorageLeasePhase::UsbExported
+    {
+        return Err("StorageLease failed Unmounted -> UsbExported on /dev/mmcblk0p1");
+    }
+    if lease.begin_reclaim().is_err() || lease.phase() != StorageLeasePhase::Reclaiming {
+        return Err("StorageLease failed UsbExported -> Reclaiming");
+    }
+    if lease.complete_remount().is_err() || lease.phase() != StorageLeasePhase::LiveMounted {
+        return Err("StorageLease failed Reclaiming -> LiveMounted");
     }
 
     Ok(())
@@ -1087,6 +1154,7 @@ mod tests {
     fn self_check_verifies_612_backlight_rt_sleep_codec_group_and_audio_engine_m1() {
         assert_eq!(SELF_CHECK_COUNT, 12);
         assert_eq!(verify_zero_flash_and_backlight_guards(), Ok(()));
+        assert_eq!(verify_m3_storage_lease_and_prj_guards(), Ok(()));
         assert_eq!(verify_red09_boot_contract_and_crash_guard(), Ok(()));
         assert_eq!(verify_input_router(), Ok(()));
         assert_eq!(verify_m2_prodjlink_and_rawmidi(), Ok(()));

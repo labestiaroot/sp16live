@@ -253,13 +253,13 @@ pub enum DrawCmd {
 }
 
 /// Interactive resistive touch target (`w >= 44 && h >= 40`) bound to a deterministic `UiMsg`.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[derive(Copy, Clone, PartialEq, Debug)]
 pub struct TouchTarget {
     pub rect: RectI16,
     pub action: UiMsg,
 }
 
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct RenderPlan {
     pub frame_revision: u64,
     pub active_screen: ScreenId,
@@ -1476,5 +1476,222 @@ mod tests {
         assert!(fx_panic.request_panic);
         assert!(!model.is_playing());
         assert_eq!(model.panic_epoch(), epoch_before + 1);
+    }
+
+    #[test]
+    fn m3_wf18_storage_lease_prj_and_p6_cal_wizard() {
+        use sp16_model::{LaunchMode, ModelError, StorageLeasePhase, DEFAULT_PROPHET6_LAG_SAMPLES};
+
+        let mut model = AppModel::new();
+        let _ = update(&mut model, UiMsg::NavScreen(ScreenId::Utility));
+        let _ = update(&mut model, UiMsg::SelectUtilityTab(UtilityTab::StorageUsb));
+
+        // Initial Utility::StorageUsb view: LIVE MOUNTED, safety guard, CONCURRENT launch mode.
+        let p0 = view(&model.snapshot());
+        assert_strict_band_and_zero_overlap(&p0);
+        assert!(plan_contains_text(&p0, "USB STOP LEASE: LIVE MOUNTED"));
+        assert!(plan_contains_text(&p0, "NO RAW MMCBLK0 · NO MNT_DETACH"));
+        assert!(plan_contains_text(&p0, "LAUNCH: CONCURRENT"));
+        assert!(plan_contains_text(&p0, "PRJ REPORT: NONE"));
+
+        // Walk full StorageLease FSM via touch targets: [ENTER USB] -> [ADVANCE] x3 -> [RETURN LIVE].
+        let enter_pt = require_target_center(&p0, UiMsg::StorageLeaseBegin, "[ENTER USB]");
+        let _ = update(&mut model, UiMsg::TouchDown(enter_pt));
+        assert_eq!(model.storage_lease().phase(), StorageLeasePhase::Quiescing);
+        let p_q = view(&model.snapshot());
+        assert_strict_band_and_zero_overlap(&p_q);
+        assert!(plan_contains_text(&p_q, "USB STOP LEASE: QUIESCING"));
+
+        for (expected_phase, expected_label) in [
+            (StorageLeasePhase::Synced, "USB STOP LEASE: SYNCED"),
+            (StorageLeasePhase::Unmounted, "USB STOP LEASE: UNMOUNTED"),
+            (
+                StorageLeasePhase::UsbExported,
+                "USB STOP LEASE: USB EXPORTED",
+            ),
+        ] {
+            let cur = view(&model.snapshot());
+            let adv_pt = require_target_center(&cur, UiMsg::StorageLeaseAdvance, "[ADVANCE]");
+            let _ = update(&mut model, UiMsg::TouchDown(adv_pt));
+            assert_eq!(model.storage_lease().phase(), expected_phase);
+            let next_plan = view(&model.snapshot());
+            assert_strict_band_and_zero_overlap(&next_plan);
+            assert!(plan_contains_text(&next_plan, expected_label));
+        }
+
+        let ret_pt = require_target_center(
+            &view(&model.snapshot()),
+            UiMsg::StorageLeaseReturnLive,
+            "[RETURN LIVE]",
+        );
+        let _ = update(&mut model, UiMsg::TouchDown(ret_pt));
+        assert_eq!(
+            model.storage_lease().phase(),
+            StorageLeasePhase::LiveMounted
+        );
+        assert!(plan_contains_text(
+            &view(&model.snapshot()),
+            "USB STOP LEASE: LIVE MOUNTED"
+        ));
+
+        // Export .prj while Concurrent -> warns about Concurrent downgrade and renders report summary.
+        let exp_pt = require_target_center(
+            &view(&model.snapshot()),
+            UiMsg::RequestPrjExport,
+            "[EXPORT .PRJ]",
+        );
+        let fx_exp = update(&mut model, UiMsg::TouchDown(exp_pt));
+        assert!(fx_exp.request_prj_export);
+        assert!(!fx_exp.request_prj_import);
+        let rep_exp = model.last_prj_report();
+        assert!(rep_exp.is_some());
+        if let Some(rep) = rep_exp {
+            assert_eq!(rep.exported_scenes, 16);
+            assert_eq!(rep.exported_tracks, 256);
+            assert!(!rep.warnings.is_empty());
+        }
+        let p_exp = view(&model.snapshot());
+        assert_strict_band_and_zero_overlap(&p_exp);
+        assert!(plan_contains_text(
+            &p_exp,
+            "PRJ REPORT: 16 SCENES · 256 TRK · 1 WARN"
+        ));
+
+        // Toggle LaunchMode via pill -> Exclusive -> back to Concurrent.
+        let lm_pt = require_target_center(&p_exp, UiMsg::ToggleLaunchMode, "[LAUNCH]");
+        let _ = update(&mut model, UiMsg::TouchDown(lm_pt));
+        assert_eq!(model.launch_mode(), LaunchMode::Exclusive);
+        assert!(plan_contains_text(
+            &view(&model.snapshot()),
+            "LAUNCH: EXCLUSIVE"
+        ));
+        let _ = update(&mut model, UiMsg::ToggleLaunchMode);
+        assert_eq!(model.launch_mode(), LaunchMode::Concurrent);
+
+        // Import .prj forces LaunchMode::Exclusive and emits request_prj_import effect.
+        let imp_pt = require_target_center(
+            &view(&model.snapshot()),
+            UiMsg::RequestPrjImport,
+            "[IMPORT .PRJ]",
+        );
+        let fx_imp = update(&mut model, UiMsg::TouchDown(imp_pt));
+        assert!(fx_imp.request_prj_import);
+        assert_eq!(model.launch_mode(), LaunchMode::Exclusive);
+        assert!(plan_contains_text(
+            &view(&model.snapshot()),
+            "PRJ REPORT: 16 SCENES · 256 TRK · 0 WARN"
+        ));
+
+        // StageLock blocks PRJ import/export fail-closed.
+        let _ = update(&mut model, UiMsg::SetStageLock(true));
+        let fx_locked = update(&mut model, UiMsg::RequestPrjImport);
+        assert!(!fx_locked.request_prj_import);
+        assert_eq!(model.last_error(), Some(ModelError::StageLockActive));
+        let _ = update(&mut model, UiMsg::SetStageLock(false));
+
+        // Switch to Utility::SystemPower -> Prophet-6 Calibration Wizard.
+        let _ = update(&mut model, UiMsg::SelectUtilityTab(UtilityTab::SystemPower));
+        let cal_ready = view(&model.snapshot());
+        assert_strict_band_and_zero_overlap(&cal_ready);
+        assert!(plan_contains_text(&cal_ready, "P6 CAL: READY"));
+        assert!(plan_contains_text(&cal_ready, "LAG: 36 SMP"));
+        assert!(plan_contains_text(&cal_ready, "PIN 133: 0 (LOCKED)"));
+
+        // Tap [RUN PING CAL] -> transitions to P6 CAL: PASS, CORR: -0.98, 180 DEG INV: OK.
+        let run_cal_pt = require_target_center(
+            &cal_ready,
+            UiMsg::RunProphet6Calibration {
+                lag_samples: DEFAULT_PROPHET6_LAG_SAMPLES,
+                signed_corr: -0.98,
+                polarity_ok: true,
+            },
+            "[RUN PING CAL]",
+        );
+        let _ = update(&mut model, UiMsg::TouchDown(run_cal_pt));
+        assert!(model.prophet6().calibration.calibrated);
+        assert!(model.prophet6().calibration.inverted_polarity_ok);
+        assert!(model.prophet6().pin133_locked_zero);
+
+        let cal_pass = view(&model.snapshot());
+        assert_strict_band_and_zero_overlap(&cal_pass);
+        assert!(plan_contains_text(&cal_pass, "P6 CAL: PASS"));
+        assert!(plan_contains_text(&cal_pass, "LAG: 36 SMP"));
+        assert!(plan_contains_text(&cal_pass, "CORR: -0.98"));
+        assert!(plan_contains_text(&cal_pass, "180 DEG INV: OK"));
+        assert!(plan_contains_text(&cal_pass, "PIN 133: 0 (LOCKED)"));
+
+        // Positive correlation fails polarity check (no abs()) -> P6 CAL: UNCAL.
+        let _ = update(
+            &mut model,
+            UiMsg::RunProphet6Calibration {
+                lag_samples: 40,
+                signed_corr: 0.95,
+                polarity_ok: true,
+            },
+        );
+        assert!(!model.prophet6().calibration.calibrated);
+        let cal_fault = view(&model.snapshot());
+        assert_strict_band_and_zero_overlap(&cal_fault);
+        assert!(plan_contains_text(&cal_fault, "P6 CAL: UNCAL"));
+        assert!(plan_contains_text(&cal_fault, "LAG: 40 SMP"));
+        assert!(plan_contains_text(&cal_fault, "CORR: 0.95"));
+        assert!(plan_contains_text(&cal_fault, "180 DEG INV: FAULT"));
+        assert!(plan_contains_text(&cal_fault, "PIN 133: 0 (LOCKED)"));
+    }
+
+    #[test]
+    fn m3_wf18_all_storage_lease_phases_and_p6_cal_states_geometry() {
+        use sp16_core::SurfaceAction;
+        use sp16_model::StorageLeasePhase;
+
+        let mut model = AppModel::new();
+        let _ = update(&mut model, UiMsg::NavScreen(ScreenId::Utility));
+        let _ = update(&mut model, UiMsg::SelectUtilityTab(UtilityTab::StorageUsb));
+
+        // Hardware USB STOP button (SurfaceAction::UsbSafeEject) enters QUIESCING.
+        let _ = update(&mut model, UiMsg::Surface(SurfaceAction::UsbSafeEject));
+        assert_eq!(model.storage_lease().phase(), StorageLeasePhase::Quiescing);
+
+        // Advance through every phase including RECLAIMING and back to LIVE MOUNTED.
+        let expected_sequence = [
+            (StorageLeasePhase::Synced, "USB STOP LEASE: SYNCED"),
+            (StorageLeasePhase::Unmounted, "USB STOP LEASE: UNMOUNTED"),
+            (
+                StorageLeasePhase::UsbExported,
+                "USB STOP LEASE: USB EXPORTED",
+            ),
+            (StorageLeasePhase::Reclaiming, "USB STOP LEASE: RECLAIMING"),
+            (
+                StorageLeasePhase::LiveMounted,
+                "USB STOP LEASE: LIVE MOUNTED",
+            ),
+        ];
+        for (phase, badge) in expected_sequence {
+            let _ = update(&mut model, UiMsg::StorageLeaseAdvance);
+            assert_eq!(model.storage_lease().phase(), phase);
+            let plan = view(&model.snapshot());
+            assert_strict_band_and_zero_overlap(&plan);
+            assert!(plan_contains_text(&plan, badge));
+            assert!(plan_contains_text(&plan, "NO RAW MMCBLK0 · NO MNT_DETACH"));
+        }
+
+        // Verify FAULTED phase snapshot rendering directly without mutating invariants.
+        let mut fault_snap = model.snapshot();
+        fault_snap
+            .storage_lease
+            .fail_closed("simulated media fault");
+        assert_eq!(fault_snap.storage_lease.phase(), StorageLeasePhase::Faulted);
+        let fault_plan = view(&fault_snap);
+        assert_strict_band_and_zero_overlap(&fault_plan);
+        assert!(plan_contains_text(&fault_plan, "USB STOP LEASE: FAULTED"));
+
+        // Verify Utility::TouchCal remains 100% intact alongside M3 tabs.
+        let _ = update(&mut model, UiMsg::SelectUtilityTab(UtilityTab::TouchCal));
+        let tc_plan = view(&model.snapshot());
+        assert_strict_band_and_zero_overlap(&tc_plan);
+        assert_eq!(
+            tc_plan.hit_test(TouchPoint::new_clamped(300, 200)),
+            Some(UiMsg::StartTouchCal)
+        );
     }
 }

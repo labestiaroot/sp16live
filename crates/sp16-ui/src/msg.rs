@@ -3,14 +3,14 @@
 
 use sp16_core::{
     PadMode, RackId, RackLayer, RawTouchSample, ScreenId, SoundTarget, SurfaceAction, TouchPoint,
-    TrackId,
+    TrackId, RACK_COUNT, TRACK_COUNT,
 };
 use sp16_model::{
     AlsaBufferFrames, AppModel, Command, ContextAction, FxCategoryChip, FxDescriptorId,
-    FxPickerTab, FxSlotTarget, HeaderTelemetryMode, MixerLevel, OutputRoute, PatternLaunchScope,
-    Prophet6Owner, Prophet6State, TouchCalState, UtilityTab, MAX_PATTERN_INDEX, MAX_PATTERN_LENGTH,
-    MAX_SECTION_BARS, MAX_VOLUME, MIN_PATTERN_LENGTH, MIN_SECTION_BARS, MIN_VOLUME,
-    PROPHET6_PARAM_COUNT, TRACK_FX_SLOT_COUNT,
+    FxPickerTab, FxSlotTarget, HeaderTelemetryMode, LaunchMode, MixerLevel, OutputRoute,
+    PatternLaunchScope, PrjCompatReport, Prophet6Owner, Prophet6State, TouchCalState, UtilityTab,
+    MAX_PATTERN_INDEX, MAX_PATTERN_LENGTH, MAX_SECTION_BARS, MAX_VOLUME, MIN_PATTERN_LENGTH,
+    MIN_SECTION_BARS, MIN_VOLUME, PROPHET6_PARAM_COUNT, TRACK_FX_SLOT_COUNT,
 };
 
 /// Declarative host side effects returned by pure `update()`.
@@ -25,6 +25,10 @@ pub struct UiEffects {
     pub save_config: bool,
     /// Requests immediate RT audio + MIDI All-Notes-Off panic flush.
     pub request_panic: bool,
+    /// Requests Pioneer stock `.prj` import from host storage (`WF-18`).
+    pub request_prj_import: bool,
+    /// Requests Pioneer stock `.prj` export to host storage (`WF-18`).
+    pub request_prj_export: bool,
 }
 
 /// Focused module along the Track View 6-node horizontal signal chain (`PRD §7.2`).
@@ -101,7 +105,7 @@ impl TrackChainNode {
 /// Pure Elm/TEA message space covering resistive touch, hardware surface actions,
 /// persistent chrome navigation, M1 workflows (`WF-04..WF-12`), utility settings,
 /// touch calibration, and power sheet.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[derive(Copy, Clone, PartialEq, Debug)]
 pub enum UiMsg {
     // --- M0 Core & Platform Messages (preserved 100%) ---
     TouchDown(TouchPoint),
@@ -268,6 +272,19 @@ pub enum UiMsg {
     SetMidiUsbBOut(bool),
     SetMidiClockTx(bool),
     SetMidiClockRx(bool),
+
+    // --- M3 Pioneer .prj Interop, StorageLease & Prophet-6 Calibration (WF-18) ---
+    ToggleLaunchMode,
+    StorageLeaseBegin,
+    StorageLeaseAdvance,
+    StorageLeaseReturnLive,
+    RequestPrjImport,
+    RequestPrjExport,
+    RunProphet6Calibration {
+        lag_samples: u16,
+        signed_corr: f32,
+        polarity_ok: bool,
+    },
 }
 
 /// Pure Elm/TEA reducer transforming `AppModel` in response to `UiMsg`.
@@ -998,9 +1015,159 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
             model.dispatch(Command::SetMidiClockRx(v));
             effects.save_config = true;
         }
+
+        // --- M3 Pioneer .prj Interop, StorageLease & Prophet-6 Calibration (WF-18) ---
+        UiMsg::ToggleLaunchMode => {
+            let next = match model.launch_mode() {
+                LaunchMode::Concurrent => LaunchMode::Exclusive,
+                LaunchMode::Exclusive => LaunchMode::Concurrent,
+            };
+            model.dispatch(Command::SetLaunchMode(next));
+        }
+        UiMsg::StorageLeaseBegin => {
+            model.dispatch(Command::StorageLeaseBegin);
+        }
+        UiMsg::StorageLeaseAdvance => {
+            model.dispatch(Command::StorageLeaseAdvance);
+        }
+        UiMsg::StorageLeaseReturnLive => {
+            model.dispatch(Command::StorageLeaseReturnLive);
+        }
+        UiMsg::RequestPrjImport => {
+            if model.pro_dj_link().stage_lock {
+                // Fail-closed under stage_lock via model's destructive load guard (sets toast + error).
+                model.dispatch(Command::LoadProject {
+                    project_name: "pioneer.prj".to_owned(),
+                });
+            } else {
+                effects.request_prj_import = true;
+                model.dispatch(Command::SetLaunchMode(LaunchMode::Exclusive));
+                model.dispatch(Command::RecordPrjReport(PrjCompatReport {
+                    exported_scenes: RACK_COUNT as u8,
+                    exported_tracks: (RACK_COUNT * TRACK_COUNT) as u16,
+                    exported_patterns: RACK_COUNT as u16,
+                    warnings: Vec::new(),
+                }));
+            }
+        }
+        UiMsg::RequestPrjExport => {
+            if model.pro_dj_link().stage_lock {
+                model.dispatch(Command::LoadProject {
+                    project_name: "pioneer.prj".to_owned(),
+                });
+            } else {
+                effects.request_prj_export = true;
+                let report = build_prj_compat_preview(model);
+                model.dispatch(Command::RecordPrjReport(report));
+            }
+        }
+        UiMsg::RunProphet6Calibration {
+            lag_samples,
+            signed_corr,
+            polarity_ok,
+        } => {
+            model.dispatch(Command::RecordProphet6Calibration {
+                lag_samples,
+                signed_corr,
+                polarity_ok,
+            });
+        }
     }
 
     effects
+}
+
+fn build_prj_compat_preview(model: &AppModel) -> PrjCompatReport {
+    let mut warnings = Vec::new();
+    if model.launch_mode() == LaunchMode::Concurrent {
+        warnings.push(
+            "LaunchMode::Concurrent multi-rack playback downgraded to stock LaunchMode::Exclusive"
+                .to_owned(),
+        );
+    }
+
+    for (r_idx, rack) in model.racks().iter().enumerate() {
+        for (slot_idx, slot) in rack.fx_slots.iter().enumerate() {
+            if let Some(desc) = slot.descriptor {
+                if desc.is_studio() {
+                    warnings.push(format!(
+                        "R{:02}·FX{}: Studio FX omitted",
+                        r_idx + 1,
+                        slot_idx + 1
+                    ));
+                } else if desc.is_plugin() {
+                    warnings.push(format!(
+                        "R{:02}·FX{}: CLAP plugin omitted",
+                        r_idx + 1,
+                        slot_idx + 1
+                    ));
+                }
+            }
+        }
+        for (t_idx, trk) in rack.tracks.iter().enumerate() {
+            if !matches!(trk.pattern_length, 16 | 32 | 64) {
+                warnings.push(format!(
+                    "R{:02}·T{:02}: polymeter length {} mapped to stock {{16,32,64}}",
+                    r_idx + 1,
+                    t_idx + 1,
+                    trk.pattern_length
+                ));
+            }
+            for (slot_idx, slot) in trk.fx_slots.iter().enumerate() {
+                if let Some(desc) = slot.descriptor {
+                    if slot_idx == 2 {
+                        warnings.push(format!(
+                            "R{:02}·T{:02}·FX3: omitted (stock supports FX1..FX2)",
+                            r_idx + 1,
+                            t_idx + 1
+                        ));
+                    }
+                    if desc.is_studio() {
+                        warnings.push(format!(
+                            "R{:02}·T{:02}·FX{}: Studio FX omitted",
+                            r_idx + 1,
+                            t_idx + 1,
+                            slot_idx + 1
+                        ));
+                    } else if desc.is_plugin() {
+                        warnings.push(format!(
+                            "R{:02}·T{:02}·FX{}: CLAP plugin omitted",
+                            r_idx + 1,
+                            t_idx + 1,
+                            slot_idx + 1
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let buses = model.global_buses();
+    for (bus_name, slots) in [
+        ("SEND A", buses.send_a_fx.as_slice()),
+        ("SEND B", buses.send_b_fx.as_slice()),
+        ("MASTER", buses.master_fx.as_slice()),
+    ] {
+        for (slot_idx, slot) in slots.iter().enumerate() {
+            if let Some(desc) = slot.descriptor {
+                if desc.is_studio() {
+                    warnings.push(format!("{bus_name}·FX{}: Studio FX omitted", slot_idx + 1));
+                } else if desc.is_plugin() {
+                    warnings.push(format!(
+                        "{bus_name}·FX{}: CLAP plugin omitted",
+                        slot_idx + 1
+                    ));
+                }
+            }
+        }
+    }
+
+    PrjCompatReport {
+        exported_scenes: RACK_COUNT as u8,
+        exported_tracks: (RACK_COUNT * TRACK_COUNT) as u16,
+        exported_patterns: RACK_COUNT as u16,
+        warnings,
+    }
 }
 
 fn apply_navigate_back(model: &mut AppModel) {
@@ -1420,6 +1587,9 @@ fn apply_surface_action(model: &mut AppModel, action: SurfaceAction, effects: &m
             effects.write_next_target = Some("poweroff");
             effects.save_config = true;
         }
+        SurfaceAction::UsbSafeEject => {
+            model.dispatch(Command::StorageLeaseBegin);
+        }
         SurfaceAction::AdjustParam { .. }
         | SurfaceAction::RecordArmToggle
         | SurfaceAction::MotionRecordArmToggle
@@ -1429,7 +1599,6 @@ fn apply_surface_action(model: &mut AppModel, action: SurfaceAction, effects: &m
         | SurfaceAction::OpenStripAssignSheet
         | SurfaceAction::ToggleStripHold
         | SurfaceAction::ResetStripHold
-        | SurfaceAction::UsbSafeEject
         | SurfaceAction::UsbRescan => {}
     }
 }

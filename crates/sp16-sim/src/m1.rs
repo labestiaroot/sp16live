@@ -53,6 +53,7 @@ pub enum WorkflowScope {
     M0,
     M1,
     M2,
+    M3,
 }
 
 impl WorkflowScope {
@@ -62,6 +63,7 @@ impl WorkflowScope {
             "m0" => Some(Self::M0),
             "m1" => Some(Self::M1),
             "m2" => Some(Self::M2),
+            "m3" => Some(Self::M3),
             _ => None,
         }
     }
@@ -72,15 +74,17 @@ impl WorkflowScope {
             Self::M0 => "m0",
             Self::M1 => "m1",
             Self::M2 => "m2",
+            Self::M3 => "m3",
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::All => "WF-01..WF-17",
+            Self::All => "WF-01..WF-18",
             Self::M0 => "WF-01..WF-03",
             Self::M1 => "WF-04..WF-12",
             Self::M2 => "WF-13..WF-17",
+            Self::M3 => "WF-18",
         }
     }
 
@@ -94,6 +98,10 @@ impl WorkflowScope {
 
     pub const fn includes_m2(self) -> bool {
         matches!(self, Self::All | Self::M2)
+    }
+
+    pub const fn includes_m3(self) -> bool {
+        matches!(self, Self::All | Self::M3)
     }
 }
 
@@ -2105,12 +2113,21 @@ pub fn write_w2g_report_json(
     fs::write(&m1_report_path, json.as_bytes())
         .map_err(|err| format!("failed to write w2g-m1-report.json: {err}"))?;
 
+    let mut primary_path = m1_report_path;
+
     if scope.includes_m2() {
         let m2_report_path = out_dir.join("w2g-m2-report.json");
         fs::write(&m2_report_path, json.as_bytes())
             .map_err(|err| format!("failed to write w2g-m2-report.json: {err}"))?;
-        Ok(m2_report_path)
-    } else {
-        Ok(m1_report_path)
+        primary_path = m2_report_path;
     }
+
+    if scope.includes_m3() {
+        let v1_report_path = out_dir.join("w2g-v1-report.json");
+        fs::write(&v1_report_path, json.as_bytes())
+            .map_err(|err| format!("failed to write w2g-v1-report.json: {err}"))?;
+        primary_path = v1_report_path;
+    }
+
+    Ok(primary_path)
 }

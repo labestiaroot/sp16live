@@ -7,8 +7,10 @@ pub mod clap;
 pub mod config;
 pub mod context_sheet;
 pub mod hash;
+pub mod pioneer_prj;
 pub mod project;
 pub mod prophet6;
+pub mod storage_lease;
 pub mod sync;
 pub mod wave_edit;
 
@@ -50,6 +52,11 @@ pub use config::{
 };
 pub use context_sheet::{ContextAction, ContextSheetState};
 pub use hash::{crc32c, format_hex_32, sha256, sha256_hex};
+pub use pioneer_prj::{
+    export_pioneer_prj, import_pioneer_prj, import_pioneer_prj_into, import_pioneer_prj_with_limit,
+    LaunchMode, PrjCompatReport, PrjError, PAT_HEADER_MAGIC, PRJ_HEADER_MAGIC,
+    PRJ_MAX_INFLATE_BYTES, SCN_HEADER_MAGIC,
+};
 pub use project::{
     filter_builtin_fx_catalog, finite_clamp, ArmMuteLatchState, BrowserEntry, FxCatalogEntry,
     FxCategoryChip, FxDescriptorId, FxPickerSheetState, FxPickerTab, FxSlotState, FxSlotTarget,
@@ -61,9 +68,14 @@ pub use project::{
     SEND_FX_SLOT_COUNT, TRACK_FX_SLOT_COUNT,
 };
 pub use prophet6::{
-    Prophet6Owner, Prophet6State, DEFAULT_PROPHET6_CUTOFF, DEFAULT_PROPHET6_DRIVE,
-    DEFAULT_PROPHET6_HPF, DEFAULT_PROPHET6_RESONANCE, PROPHET6_PARAM_COUNT, PROPHET6_PARAM_CUTOFF,
-    PROPHET6_PARAM_DRIVE, PROPHET6_PARAM_HPF, PROPHET6_PARAM_RESONANCE,
+    Prophet6CalState, Prophet6Owner, Prophet6State, DEFAULT_PROPHET6_CUTOFF,
+    DEFAULT_PROPHET6_DRIVE, DEFAULT_PROPHET6_HPF, DEFAULT_PROPHET6_LAG_SAMPLES,
+    DEFAULT_PROPHET6_RESONANCE, MAX_PROPHET6_LAG_SAMPLES, PROPHET6_PARAM_COUNT,
+    PROPHET6_PARAM_CUTOFF, PROPHET6_PARAM_DRIVE, PROPHET6_PARAM_HPF, PROPHET6_PARAM_RESONANCE,
+};
+pub use storage_lease::{
+    is_safe_partition_device_path, StorageExportTarget, StorageLease, StorageLeaseError,
+    StorageLeasePhase, StorageUnmountFlags,
 };
 pub use sync::{
     MidiConfig, ModelError, ProDjLinkConfig, DEFAULT_PRO_DJ_LINK_BPM_X100, MAX_BEAT_PHASE,
@@ -584,6 +596,18 @@ pub enum Command {
     LoadProject {
         project_name: String,
     },
+
+    // --- M3 Pioneer .prj Interop, StorageLease & Prophet-6 Calibration (WF-18, TM-V3-03/07) ---
+    SetLaunchMode(LaunchMode),
+    StorageLeaseBegin,
+    StorageLeaseAdvance,
+    StorageLeaseReturnLive,
+    RecordPrjReport(PrjCompatReport),
+    RecordProphet6Calibration {
+        lag_samples: u16,
+        signed_corr: f32,
+        polarity_ok: bool,
+    },
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -817,6 +841,10 @@ pub enum ReversibleOp {
         before_epoch: u64,
         after_epoch: u64,
     },
+    LaunchMode {
+        before: LaunchMode,
+        after: LaunchMode,
+    },
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -991,6 +1019,9 @@ pub struct AppSnapshot {
     pub pro_dj_link: ProDjLinkConfig,
     pub midi: MidiConfig,
     pub last_error: Option<ModelError>,
+    pub launch_mode: LaunchMode,
+    pub storage_lease: StorageLease,
+    pub last_prj_report: Option<PrjCompatReport>,
 }
 
 /// Builds the combined `FxPickerSheet` catalog across `[ALL | STOCK | STUDIO | PLUGIN]`,
@@ -1092,6 +1123,9 @@ pub struct AppModel {
     pro_dj_link: ProDjLinkConfig,
     midi: MidiConfig,
     last_error: Option<ModelError>,
+    launch_mode: LaunchMode,
+    storage_lease: StorageLease,
+    last_prj_report: Option<PrjCompatReport>,
     rack_layer_view: bool,
     shift_held: bool,
     knobs: [KnobParam; KNOB_COUNT],
@@ -1148,6 +1182,9 @@ impl AppModel {
             pro_dj_link: ProDjLinkConfig::new(),
             midi: MidiConfig::new(),
             last_error: None,
+            launch_mode: LaunchMode::Concurrent,
+            storage_lease: StorageLease::new(),
+            last_prj_report: None,
             rack_layer_view: false,
             shift_held: false,
             knobs: DEFAULT_HOME_KNOBS,
@@ -1196,8 +1233,40 @@ impl AppModel {
         model.prophet6 = project.prophet6;
         model.prophet6.pin133_locked_zero = true;
         model.clap_slots = project.clap_slots;
+        model.launch_mode = project.launch_mode;
         model.racks = racks_arc;
         model
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn set_imported_prj_state(
+        &mut self,
+        project_name: String,
+        bpm_x100: u16,
+        swing_pct: u8,
+        focused_rack: RackId,
+        selected_track: TrackId,
+        master_volume: f32,
+        racks_vec: Vec<RackModel>,
+        launch_mode: LaunchMode,
+    ) {
+        let boxed: Result<Box<[RackModel; RACK_COUNT]>, _> =
+            racks_vec.into_boxed_slice().try_into();
+        let racks_arc = match boxed {
+            Ok(b) => Arc::from(b),
+            Err(_) => default_racks_arc(),
+        };
+        self.project_name = project_name;
+        self.bpm_x100 = bpm_x100.clamp(MIN_BPM_X100, MAX_BPM_X100);
+        self.swing_pct = swing_pct.min(MAX_SWING_PCT);
+        self.focus.focused_rack = focused_rack;
+        self.focus.selected_track = selected_track;
+        self.sample_browser.target = SoundTarget::new(focused_rack, selected_track);
+        self.global_buses.master_volume =
+            finite_clamp(master_volume, MIN_VOLUME, MAX_VOLUME, DEFAULT_VOLUME);
+        self.racks = racks_arc;
+        self.launch_mode = launch_mode;
+        self.prophet6.pin133_locked_zero = true;
     }
 
     #[inline]
@@ -1427,6 +1496,21 @@ impl AppModel {
         self.last_error
     }
 
+    #[inline]
+    pub fn launch_mode(&self) -> LaunchMode {
+        self.launch_mode
+    }
+
+    #[inline]
+    pub fn storage_lease(&self) -> &StorageLease {
+        &self.storage_lease
+    }
+
+    #[inline]
+    pub fn last_prj_report(&self) -> Option<&PrjCompatReport> {
+        self.last_prj_report.as_ref()
+    }
+
     /// Returns the combined `FxPickerSheet` catalog for `(tab, category)`,
     /// including all 6 Studio FX and registered CLAP Instruments & Effects.
     pub fn fx_picker_catalog(
@@ -1467,7 +1551,10 @@ impl AppModel {
 
     #[inline]
     fn is_stage_locked_destructive(cmd: &Command) -> bool {
-        matches!(cmd, Command::ResetProject | Command::LoadProject { .. })
+        matches!(
+            cmd,
+            Command::ResetProject | Command::LoadProject { .. } | Command::StorageLeaseBegin
+        )
     }
 
     /// Replaces the entire active project with `next`, refusing with `ModelError::StageLockActive`
@@ -1483,11 +1570,15 @@ impl AppModel {
         let saved_pro_dj_link = self.pro_dj_link;
         let saved_midi = self.midi;
         let saved_catalog = self.clap_catalog.clone();
+        let saved_storage_lease = self.storage_lease.clone();
         let next_rev = self.revision.wrapping_add(1);
         *self = next;
         self.config = saved_config;
         self.pro_dj_link = saved_pro_dj_link;
         self.midi = saved_midi;
+        self.storage_lease = saved_storage_lease;
+        self.storage_lease
+            .set_stage_lock(self.pro_dj_link.stage_lock);
         if self.clap_catalog.is_empty() {
             self.clap_catalog = saved_catalog;
         }
@@ -1500,7 +1591,17 @@ impl AppModel {
     /// Checked command dispatch returning `Err(ModelError::StageLockActive)` when
     /// `pro_dj_link.stage_lock == true` and `cmd` is a destructive project-load/overwrite command.
     pub fn try_dispatch(&mut self, cmd: Command) -> Result<(), ModelError> {
-        if self.pro_dj_link.stage_lock && Self::is_stage_locked_destructive(&cmd) {
+        if self.pro_dj_link.stage_lock
+            && (Self::is_stage_locked_destructive(&cmd)
+                || (matches!(cmd, Command::StorageLeaseAdvance)
+                    && matches!(
+                        self.storage_lease.phase(),
+                        StorageLeasePhase::LiveMounted
+                            | StorageLeasePhase::Quiescing
+                            | StorageLeasePhase::Synced
+                            | StorageLeasePhase::Unmounted
+                    )))
+        {
             self.last_error = Some(ModelError::StageLockActive);
             self.toast = Some("STAGE LOCK ACTIVE — PROJECT LOAD BLOCKED".to_owned());
             self.revision = self.revision.wrapping_add(1);
@@ -2115,6 +2216,7 @@ impl AppModel {
                 let clean = cfg.sanitized();
                 if self.pro_dj_link != clean {
                     self.pro_dj_link = clean;
+                    self.storage_lease.set_stage_lock(clean.stage_lock);
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -2133,6 +2235,7 @@ impl AppModel {
             Command::SetStageLock(stage_lock) => {
                 if self.pro_dj_link.stage_lock != stage_lock {
                     self.pro_dj_link.stage_lock = stage_lock;
+                    self.storage_lease.set_stage_lock(stage_lock);
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -2209,6 +2312,101 @@ impl AppModel {
                 let _ = self.try_replace_project(fresh);
             }
 
+            // --- M3 StorageLease, Pioneer .prj Report & Prophet-6 Calibration ---
+            Command::StorageLeaseBegin => {
+                self.storage_lease
+                    .set_stage_lock(self.pro_dj_link.stage_lock);
+                match self.storage_lease.begin_quiesce() {
+                    Ok(()) => {
+                        self.toast = Some("STORAGE QUIESCING".to_owned());
+                        self.revision = self.revision.wrapping_add(1);
+                    }
+                    Err(StorageLeaseError::StageLockActive) => {
+                        self.last_error = Some(ModelError::StageLockActive);
+                        self.toast = Some("STAGE LOCK ACTIVE — STORAGE LEASE BLOCKED".to_owned());
+                        self.revision = self.revision.wrapping_add(1);
+                    }
+                    Err(_) => {}
+                }
+            }
+            Command::StorageLeaseAdvance => {
+                self.storage_lease
+                    .set_stage_lock(self.pro_dj_link.stage_lock);
+                let res = match self.storage_lease.phase() {
+                    StorageLeasePhase::LiveMounted => self.storage_lease.begin_quiesce(),
+                    StorageLeasePhase::Quiescing => self.storage_lease.mark_synced(),
+                    StorageLeasePhase::Synced => {
+                        self.storage_lease.unmount(StorageUnmountFlags::clean())
+                    }
+                    StorageLeasePhase::Unmounted => {
+                        self.storage_lease.export_usb("/dev/mmcblk0p1").map(|_| ())
+                    }
+                    StorageLeasePhase::UsbExported => self.storage_lease.begin_reclaim(),
+                    StorageLeasePhase::Reclaiming => self.storage_lease.complete_remount(),
+                    StorageLeasePhase::Faulted => Err(StorageLeaseError::FaultedState),
+                };
+                match res {
+                    Ok(()) => {
+                        self.toast = Some(self.storage_lease.phase().label().to_owned());
+                        self.revision = self.revision.wrapping_add(1);
+                    }
+                    Err(StorageLeaseError::StageLockActive) => {
+                        self.last_error = Some(ModelError::StageLockActive);
+                        self.toast = Some("STAGE LOCK ACTIVE — STORAGE LEASE BLOCKED".to_owned());
+                        self.revision = self.revision.wrapping_add(1);
+                    }
+                    Err(_) => {}
+                }
+            }
+            Command::StorageLeaseReturnLive => {
+                self.storage_lease
+                    .set_stage_lock(self.pro_dj_link.stage_lock);
+                let res = match self.storage_lease.phase() {
+                    StorageLeasePhase::LiveMounted => Ok(()),
+                    StorageLeasePhase::Quiescing | StorageLeasePhase::Synced => {
+                        self.storage_lease.cancel_quiesce()
+                    }
+                    StorageLeasePhase::Unmounted | StorageLeasePhase::UsbExported => self
+                        .storage_lease
+                        .begin_reclaim()
+                        .and_then(|()| self.storage_lease.complete_remount()),
+                    StorageLeasePhase::Reclaiming => self.storage_lease.complete_remount(),
+                    StorageLeasePhase::Faulted => self.storage_lease.recover_from_fault(),
+                };
+                if res.is_ok() {
+                    self.toast = Some(self.storage_lease.phase().label().to_owned());
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::RecordPrjReport(report) => {
+                let warn_count = report.warnings.len();
+                let scenes = report.exported_scenes;
+                self.last_prj_report = Some(report);
+                self.toast = Some(format!(
+                    "PRJ EXPORT: {scenes} SCENES · {warn_count} WARNINGS"
+                ));
+                self.revision = self.revision.wrapping_add(1);
+            }
+            Command::RecordProphet6Calibration {
+                lag_samples,
+                signed_corr,
+                polarity_ok,
+            } => {
+                self.prophet6
+                    .calibration
+                    .record(lag_samples, signed_corr, polarity_ok);
+                self.prophet6.pin133_locked_zero = true;
+                self.toast = Some(if self.prophet6.calibration.calibrated {
+                    format!(
+                        "PROPHET-6 CAL OK ({} SMP)",
+                        self.prophet6.calibration.measured_lag_samples
+                    )
+                } else {
+                    "PROPHET-6 CAL POLARITY FAULT".to_owned()
+                });
+                self.revision = self.revision.wrapping_add(1);
+            }
+
             reversible => {
                 let context_toast = match &reversible {
                     Command::ExecuteContextAction(action) => Some(*action),
@@ -2280,6 +2478,9 @@ impl AppModel {
             pro_dj_link: self.pro_dj_link,
             midi: self.midi,
             last_error: self.last_error,
+            launch_mode: self.launch_mode,
+            storage_lease: self.storage_lease.clone(),
+            last_prj_report: self.last_prj_report.clone(),
         }
     }
 
@@ -3273,6 +3474,16 @@ impl AppModel {
                     }
                 }
             }
+            Command::SetLaunchMode(mode) => {
+                if mode == self.launch_mode {
+                    None
+                } else {
+                    Some(ReversibleOp::LaunchMode {
+                        before: self.launch_mode,
+                        after: mode,
+                    })
+                }
+            }
             _ => None,
         }
     }
@@ -3609,6 +3820,9 @@ impl AppModel {
                 racks[rack.index()].tracks[track.index()].pattern_length = after_len;
                 self.pattern_clear_epoch = after_epoch;
             }
+            ReversibleOp::LaunchMode { after, .. } => {
+                self.launch_mode = after;
+            }
         }
     }
 
@@ -3911,6 +4125,9 @@ impl AppModel {
                 let racks = Arc::make_mut(&mut self.racks);
                 racks[rack.index()].tracks[track.index()].pattern_length = before_len;
                 self.pattern_clear_epoch = before_epoch;
+            }
+            ReversibleOp::LaunchMode { before, .. } => {
+                self.launch_mode = before;
             }
         }
     }
@@ -4859,5 +5076,78 @@ mod tests {
             Ok(())
         );
         assert_eq!(model.project_name(), "EncoreSet");
+    }
+
+    #[test]
+    fn m3_launch_mode_storage_lease_prj_report_and_prophet6_cal_commands() {
+        let mut model = AppModel::new();
+        assert_eq!(model.launch_mode(), LaunchMode::Concurrent);
+        assert_eq!(
+            model.storage_lease().phase(),
+            StorageLeasePhase::LiveMounted
+        );
+        assert!(model.last_prj_report().is_none());
+        assert!(!model.prophet6().calibration.calibrated);
+
+        // SetLaunchMode is undoable/redoable.
+        model.dispatch(Command::SetLaunchMode(LaunchMode::Exclusive));
+        assert_eq!(model.launch_mode(), LaunchMode::Exclusive);
+        model.dispatch(Command::Undo);
+        assert_eq!(model.launch_mode(), LaunchMode::Concurrent);
+        model.dispatch(Command::Redo);
+        assert_eq!(model.launch_mode(), LaunchMode::Exclusive);
+
+        // StorageLease blocked while stage_lock is active.
+        model.dispatch(Command::SetStageLock(true));
+        assert_eq!(
+            model.try_dispatch(Command::StorageLeaseBegin),
+            Err(ModelError::StageLockActive)
+        );
+        assert_eq!(
+            model.storage_lease().phase(),
+            StorageLeasePhase::LiveMounted
+        );
+
+        // Full StorageLease command lifecycle when unlocked.
+        model.dispatch(Command::SetStageLock(false));
+        assert_eq!(model.try_dispatch(Command::StorageLeaseBegin), Ok(()));
+        assert_eq!(model.storage_lease().phase(), StorageLeasePhase::Quiescing);
+        model.dispatch(Command::StorageLeaseAdvance);
+        assert_eq!(model.storage_lease().phase(), StorageLeasePhase::Synced);
+        model.dispatch(Command::StorageLeaseAdvance);
+        assert_eq!(model.storage_lease().phase(), StorageLeasePhase::Unmounted);
+        model.dispatch(Command::StorageLeaseAdvance);
+        assert_eq!(
+            model.storage_lease().phase(),
+            StorageLeasePhase::UsbExported
+        );
+        model.dispatch(Command::StorageLeaseReturnLive);
+        assert_eq!(
+            model.storage_lease().phase(),
+            StorageLeasePhase::LiveMounted
+        );
+
+        // RecordPrjReport and RecordProphet6Calibration surface in AppSnapshot.
+        let report = PrjCompatReport {
+            exported_scenes: 16,
+            exported_tracks: 256,
+            exported_patterns: 16,
+            warnings: vec!["FX3 omitted".to_owned()],
+        };
+        model.dispatch(Command::RecordPrjReport(report.clone()));
+        model.dispatch(Command::RecordProphet6Calibration {
+            lag_samples: 36,
+            signed_corr: -0.9784,
+            polarity_ok: true,
+        });
+
+        let snap = model.snapshot();
+        assert_eq!(snap.launch_mode, LaunchMode::Exclusive);
+        assert_eq!(snap.storage_lease.phase(), StorageLeasePhase::LiveMounted);
+        assert_eq!(snap.last_prj_report, Some(report));
+        assert!(snap.prophet6.calibration.calibrated);
+        assert!(snap.prophet6.calibration.inverted_polarity_ok);
+        assert_eq!(snap.prophet6.calibration.measured_lag_samples, 36);
+        assert!(snap.prophet6.pin133_locked_zero);
     }
 }
