@@ -471,10 +471,14 @@ impl AppModel {
         match op {
             ReversibleOp::Focus { after, .. } => self.focus = after,
             ReversibleOp::Screen { after, .. } => self.active_screen = after,
-            ReversibleOp::TrackGainMilli { rack, track, after, .. } => {
+            ReversibleOp::TrackGainMilli {
+                rack, track, after, ..
+            } => {
                 self.track_gain_milli[rack.index()][track.index()] = after;
             }
-            ReversibleOp::TrackMute { rack, track, after, .. } => {
+            ReversibleOp::TrackMute {
+                rack, track, after, ..
+            } => {
                 self.track_muted[rack.index()][track.index()] = after;
             }
             ReversibleOp::BpmX100 { after, .. } => self.bpm_x100 = after,
@@ -485,10 +489,20 @@ impl AppModel {
         match op {
             ReversibleOp::Focus { before, .. } => self.focus = before,
             ReversibleOp::Screen { before, .. } => self.active_screen = before,
-            ReversibleOp::TrackGainMilli { rack, track, before, .. } => {
+            ReversibleOp::TrackGainMilli {
+                rack,
+                track,
+                before,
+                ..
+            } => {
                 self.track_gain_milli[rack.index()][track.index()] = before;
             }
-            ReversibleOp::TrackMute { rack, track, before, .. } => {
+            ReversibleOp::TrackMute {
+                rack,
+                track,
+                before,
+                ..
+            } => {
                 self.track_muted[rack.index()][track.index()] = before;
             }
             ReversibleOp::BpmX100 { before, .. } => self.bpm_x100 = before,

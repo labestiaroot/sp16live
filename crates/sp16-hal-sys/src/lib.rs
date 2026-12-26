@@ -127,8 +127,8 @@ mod tests {
             "rpmb",
             "/dev/subucom_spi0.0",
             "/dev/ttymxc1",
-            "/dev/watchdog", // safety-guard-literal
-            "/dev/watchdog0", // safety-guard-literal
+            "/dev/watchdog",                             // safety-guard-literal
+            "/dev/watchdog0",                            // safety-guard-literal
             "/sys/class/backlight/backlight/brightness", // safety-guard-literal
             "/dev/mem",
             "/dev/kmem",

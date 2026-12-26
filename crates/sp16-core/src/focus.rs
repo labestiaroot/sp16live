@@ -26,7 +26,10 @@ const _: () = {
         | PADS_CAPTURED_BIT
         | PADS_SILENT_BIT
         | EPOCH_MASK;
-    assert!(union == u32::MAX, "RtFocusWord masks must cover all 32 bits");
+    assert!(
+        union == u32::MAX,
+        "RtFocusWord masks must cover all 32 bits"
+    );
 
     let bit_sum = RACK_MASK.count_ones()
         + TRACK_MASK.count_ones()

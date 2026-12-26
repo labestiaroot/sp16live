@@ -111,12 +111,7 @@ pub fn biquad_process(state: &mut NeonBiquad, buf: &mut [f32]) {
 
 /// 4-point cubic Hermite fractional resampler returning `(frames_written, end_pos)`.
 #[inline]
-pub fn resample_hermite(
-    src: &[f32],
-    dst: &mut [f32],
-    start_pos: f64,
-    ratio: f64,
-) -> (usize, f64) {
+pub fn resample_hermite(src: &[f32], dst: &mut [f32], start_pos: f64, ratio: f64) -> (usize, f64) {
     neon_ffi::resample_hermite_f32(src, dst, start_pos, ratio)
 }
 
