@@ -13,7 +13,17 @@ VERSION="${SP16LIVE_VERSION:-1.0.0}"
 BINARY_PATH=""
 OUT_DIR=""
 SYSROOT_LIB="${SP16LIVE_SYSROOT_LIB:-}"
+AUTO_SYSROOT=0
+VERIFY_QEMU=0
 MAKE_ARCHIVE=0
+ARCHIVE_NAME=""
+DEFAULT_AUTO_SYSROOT_LIB="/usr/arm-linux-gnueabihf/lib"
+REQUIRED_RUNTIME_LIBS=(
+  "ld-linux-armhf.so.3"
+  "libc.so.6"
+  "libm.so.6"
+  "libgcc_s.so.1"
+)
 
 usage() {
   cat <<'EOF'
@@ -22,12 +32,17 @@ Usage:
   scripts/package-bundle.sh --binary <armhf-release-elf> --output <output-dir> [options]
 
 Options:
-  -b, --binary <path>       Path to armv7-unknown-linux-gnueabihf release sp16live ELF
-  -o, --output <dir>        Output staging directory (creates <dir>/apps/sp16live/)
-  -v, --version <semver>    Release version for SBOM metadata (default: 1.0.0)
-      --sysroot-lib <dir>   Optional Bookworm armhf lib/ directory (ld-linux-armhf.so.3, dri/etnaviv_dri.so)
-      --archive             Also emit reproducible .tar.gz and .zip archives in <output-dir>
-  -h, --help                Show this help text
+  -b, --binary <path>        Path to armv7-unknown-linux-gnueabihf release sp16live ELF
+  -o, --output <dir>         Output staging directory (creates <dir>/apps/sp16live/)
+  -v, --version <semver>     Release version for SBOM metadata (default: 1.0.0)
+      --auto-sysroot         Auto-bundle the 4 required armhf runtime libs from /usr/arm-linux-gnueabihf/lib
+                             (or --sysroot-lib if provided) into apps/sp16live/lib/
+      --sysroot-lib <dir>    Explicit armhf lib/ directory containing ld-linux-armhf.so.3, libc.so.6,
+                             libm.so.6, and libgcc_s.so.1
+      --verify-qemu          Verify staged bundle via qemu-arm using ONLY its bundled lib/ld-linux-armhf.so.3
+      --archive              Also emit reproducible .tar.gz and .zip archives in <output-dir>
+      --archive-name <base>  Override archive basename (default: sp16live-v<version>-linux-6.12-armhf)
+  -h, --help                 Show this help text
 EOF
 }
 
@@ -49,14 +64,27 @@ while [ "$#" -gt 0 ]; do
       VERSION="$2"
       shift 2
       ;;
+    --auto-sysroot)
+      AUTO_SYSROOT=1
+      shift
+      ;;
     --sysroot-lib)
       [ "$#" -ge 2 ] || { echo "package-bundle: missing value for $1" >&2; exit 2; }
       SYSROOT_LIB="$2"
       shift 2
       ;;
+    --verify-qemu)
+      VERIFY_QEMU=1
+      shift
+      ;;
     --archive)
       MAKE_ARCHIVE=1
       shift
+      ;;
+    --archive-name)
+      [ "$#" -ge 2 ] || { echo "package-bundle: missing value for $1" >&2; exit 2; }
+      ARCHIVE_NAME="$2"
+      shift 2
       ;;
     -h|--help)
       usage
@@ -121,8 +149,27 @@ if [ ! -x "${VERIFY_ELF}" ]; then
   exit 1
 fi
 
+if [ "${AUTO_SYSROOT}" -eq 1 ] && [ -z "${SYSROOT_LIB}" ]; then
+  if [ -d "${DEFAULT_AUTO_SYSROOT_LIB}" ]; then
+    SYSROOT_LIB="${DEFAULT_AUTO_SYSROOT_LIB}"
+  else
+    echo "package-bundle: --auto-sysroot requested but ${DEFAULT_AUTO_SYSROOT_LIB} not found (install libc6-armhf-cross libgcc-s1-armhf-cross or pass --sysroot-lib)" >&2
+    exit 1
+  fi
+fi
+
 if [ -n "${SYSROOT_LIB}" ] && [ ! -d "${SYSROOT_LIB}" ]; then
   echo "package-bundle: sysroot lib directory not found: ${SYSROOT_LIB}" >&2
+  exit 1
+fi
+
+if [ "${VERIFY_QEMU}" -eq 1 ] && [ -z "${SYSROOT_LIB}" ]; then
+  echo "package-bundle: --verify-qemu requires --auto-sysroot or --sysroot-lib so lib/ld-linux-armhf.so.3 is bundled" >&2
+  exit 1
+fi
+
+if [ "${VERIFY_QEMU}" -eq 1 ] && ! command -v qemu-arm >/dev/null 2>&1; then
+  echo "package-bundle: --verify-qemu requested but qemu-arm not found in PATH" >&2
   exit 1
 fi
 
@@ -156,26 +203,52 @@ done
 install -m 0755 "${BINARY_PATH}" "${APP_DIR}/bin/sp16live"
 if command -v arm-linux-gnueabihf-strip >/dev/null 2>&1; then
   arm-linux-gnueabihf-strip --strip-all "${APP_DIR}/bin/sp16live"
-elif command -v strip >/dev/null 2>&1; then
-  strip --strip-all "${APP_DIR}/bin/sp16live"
+elif command -v llvm-strip >/dev/null 2>&1; then
+  llvm-strip --strip-all "${APP_DIR}/bin/sp16live"
+else
+  case "$(uname -m)" in
+    arm*)
+      if command -v strip >/dev/null 2>&1; then
+        strip --strip-all "${APP_DIR}/bin/sp16live"
+      fi
+      ;;
+    *)
+      ;;
+  esac
 fi
 
 # Verify ARMv7 hard-float ABI, absence of Cortex-A9 hw-div, and ld-linux-armhf.so.3 interpreter.
 bash "${VERIFY_ELF}" "${APP_DIR}/bin/sp16live"
 
-# Optionally bundle Bookworm armhf dynamic linker, shared libraries, and Mesa etnaviv_dri.so.
+# Bundle ONLY the exact 4 required armhf runtime libraries (dereferencing symlinks with cp -L).
+BUNDLED_RUNTIME_SPECS=()
 if [ -n "${SYSROOT_LIB}" ]; then
   mkdir -p "${APP_DIR}/lib"
-  cp -a "${SYSROOT_LIB}/." "${APP_DIR}/lib/"
-  if [ -f "${APP_DIR}/lib/ld-linux-armhf.so.3" ]; then
-    chmod 0755 "${APP_DIR}/lib/ld-linux-armhf.so.3"
-  fi
+  for lib_name in "${REQUIRED_RUNTIME_LIBS[@]}"; do
+    src_lib=""
+    if [ -e "${SYSROOT_LIB}/${lib_name}" ]; then
+      src_lib="${SYSROOT_LIB}/${lib_name}"
+    elif [ -e "${SYSROOT_LIB}/arm-linux-gnueabihf/${lib_name}" ]; then
+      src_lib="${SYSROOT_LIB}/arm-linux-gnueabihf/${lib_name}"
+    else
+      echo "package-bundle: required armhf runtime library missing from ${SYSROOT_LIB}: ${lib_name}" >&2
+      exit 1
+    fi
+    cp -L "${src_lib}" "${APP_DIR}/lib/${lib_name}"
+    if [ "${lib_name}" = "ld-linux-armhf.so.3" ]; then
+      chmod 0755 "${APP_DIR}/lib/${lib_name}"
+    else
+      chmod 0644 "${APP_DIR}/lib/${lib_name}"
+    fi
+    lib_sha="$(sha256sum "${APP_DIR}/lib/${lib_name}" | awk '{print $1}')"
+    BUNDLED_RUNTIME_SPECS+=("${lib_name}:${lib_sha}")
+  done
 fi
 
 BIN_SHA256="$(sha256sum "${APP_DIR}/bin/sp16live" | awk '{print $1}')"
 
 # Generate reproducible, host-path-free SPDX 2.3 JSON SBOM.
-python3 - "${APP_DIR}/SBOM.spdx.json" "${VERSION}" "${BIN_SHA256}" "${EPOCH}" <<'PY'
+python3 - "${APP_DIR}/SBOM.spdx.json" "${VERSION}" "${BIN_SHA256}" "${EPOCH}" ${BUNDLED_RUNTIME_SPECS[@]+"${BUNDLED_RUNTIME_SPECS[@]}"} <<'PY'
 from __future__ import annotations
 
 import datetime
@@ -188,6 +261,7 @@ out_path = pathlib.Path(sys.argv[1])
 version = sys.argv[2]
 bin_sha256 = sys.argv[3]
 epoch = int(sys.argv[4])
+bundled_runtime_specs = sys.argv[5:]
 
 created = datetime.datetime.fromtimestamp(epoch, tz=datetime.timezone.utc).strftime(
     "%Y-%m-%dT%H:%M:%SZ"
@@ -225,6 +299,33 @@ NATIVE_LIBS: tuple[tuple[str, str, str, str], ...] = (
         "ARMv7 NEON / portable C11 DSP static archive with NaN/Inf/subnormal scrubbing",
     ),
 )
+
+RUNTIME_LIB_META: dict[str, tuple[str, str, str, str]] = {
+    "ld-linux-armhf.so.3": (
+        "SPDXRef-Package-runtime-ld-linux-armhf",
+        "LGPL-2.1-or-later",
+        "Organization: GNU C Library (glibc) / Debian armhf",
+        "Bundled armhf ELF dynamic linker/loader for self-contained Linux 6.12 initramfs execution",
+    ),
+    "libc.so.6": (
+        "SPDXRef-Package-runtime-libc6",
+        "LGPL-2.1-or-later",
+        "Organization: GNU C Library (glibc) / Debian armhf",
+        "Bundled armhf GNU C Library runtime (libc.so.6)",
+    ),
+    "libm.so.6": (
+        "SPDXRef-Package-runtime-libm6",
+        "LGPL-2.1-or-later",
+        "Organization: GNU C Library (glibc) / Debian armhf",
+        "Bundled armhf GNU C Math Library runtime (libm.so.6)",
+    ),
+    "libgcc_s.so.1": (
+        "SPDXRef-Package-runtime-libgcc-s1",
+        "GPL-3.0-or-later WITH GCC-exception-3.1",
+        "Organization: GNU Compiler Collection (GCC) / Debian armhf",
+        "Bundled armhf GCC low-level runtime support library (libgcc_s.so.1)",
+    ),
+}
 
 packages: list[dict[str, object]] = [
     {
@@ -299,7 +400,35 @@ for spdx_id, lib_name, rel_dir, summary in NATIVE_LIBS:
         }
     )
 
-relationships: list[dict[str, str]] = [
+runtime_rels: list[tuple[str, str, str]] = []
+for spec in bundled_runtime_specs:
+    lib_name, lib_sha256 = spec.split(":", 1)
+    spdx_id, lib_license, lib_supplier, lib_summary = RUNTIME_LIB_META[lib_name]
+    packages.append(
+        {
+            "SPDXID": spdx_id,
+            "name": lib_name,
+            "versionInfo": "armhf-sysroot",
+            "downloadLocation": "NOASSERTION",
+            "filesAnalyzed": False,
+            "licenseConcluded": lib_license,
+            "licenseDeclared": lib_license,
+            "copyrightText": "NOASSERTION",
+            "supplier": lib_supplier,
+            "primaryPackagePurpose": "LIBRARY",
+            "summary": lib_summary,
+            "checksums": [
+                {
+                    "algorithm": "SHA256",
+                    "checksumValue": lib_sha256,
+                }
+            ],
+            "sourceInfo": f"BOOT-CONTRACT v0.2 bundled armhf shared library lib/{lib_name}",
+        }
+    )
+    runtime_rels.append(("SPDXRef-Package-sp16live", "DYNAMIC_LINK", spdx_id))
+
+relationships: list[object] = [
     {
         "spdxElementId": "SPDXRef-DOCUMENT",
         "relationshipType": "DESCRIBES",
@@ -336,6 +465,7 @@ relationships: list[dict[str, str]] = [
     # Desktop simulator harness (not linked into target sp16live binary).
     ("SPDXRef-Package-sp16-sim", "DEV_TOOL_OF", "SPDXRef-Package-sp16live"),
 ]
+relationships.extend(runtime_rels)
 
 normalized_rels: list[dict[str, str]] = []
 for item in relationships:
@@ -410,12 +540,24 @@ chmod 0644 "${APP_DIR}/SHA256SUMS.txt"
   cd "${APP_DIR}"
   sha256sum -c SHA256SUMS.txt >/dev/null
 )
+EXPECTED_SBOM_PACKAGES=$((13 + ${#BUNDLED_RUNTIME_SPECS[@]}))
 if command -v jq >/dev/null 2>&1; then
-  jq -e '.spdxVersion == "SPDX-2.3" and (.packages | length) == 13' "${APP_DIR}/SBOM.spdx.json" >/dev/null
+  jq -e --argjson n "${EXPECTED_SBOM_PACKAGES}" \
+    '.spdxVersion == "SPDX-2.3" and (.packages | length) == $n' \
+    "${APP_DIR}/SBOM.spdx.json" >/dev/null
+fi
+
+# Optionally verify self-contained armhf execution via bundled ld-linux-armhf.so.3 (zero host -L sysroot).
+if [ "${VERIFY_QEMU}" -eq 1 ]; then
+  env -u QEMU_LD_PREFIX \
+    qemu-arm "${APP_DIR}/lib/ld-linux-armhf.so.3" \
+      --library-path "${APP_DIR}/lib" \
+      "${APP_DIR}/bin/sp16live" --self-check
+  echo "package-bundle: QEMU self-contained loader PASS (${APP_DIR}/lib/ld-linux-armhf.so.3)"
 fi
 
 if [ "${MAKE_ARCHIVE}" -eq 1 ]; then
-  ARCHIVE_BASE="sp16live-v${VERSION}-linux-6.12-armhf"
+  ARCHIVE_BASE="${ARCHIVE_NAME:-sp16live-v${VERSION}-linux-6.12-armhf}"
   (
     cd "${OUT_DIR}"
     tar --sort=name \
@@ -450,4 +592,4 @@ PY
   )
 fi
 
-echo "package-bundle: PASS (${APP_DIR}, version=${VERSION}, sha256=${BIN_SHA256})"
+echo "package-bundle: PASS (${APP_DIR}, version=${VERSION}, libs=${#BUNDLED_RUNTIME_SPECS[@]}, sha256=${BIN_SHA256})"

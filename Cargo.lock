@@ -26,7 +26,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sp16-app"
-version = "1.0.0"
+version = "0.1.0-hil.1"
 dependencies = [
  "sp16-audio",
  "sp16-core",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "sp16-audio"
-version = "1.0.0"
+version = "0.1.0-hil.1"
 dependencies = [
  "sp16-core",
  "sp16-dsp",
@@ -48,11 +48,11 @@ dependencies = [
 
 [[package]]
 name = "sp16-core"
-version = "1.0.0"
+version = "0.1.0-hil.1"
 
 [[package]]
 name = "sp16-dsp"
-version = "1.0.0"
+version = "0.1.0-hil.1"
 dependencies = [
  "cc",
  "sp16-core",
@@ -60,21 +60,21 @@ dependencies = [
 
 [[package]]
 name = "sp16-hal-sys"
-version = "1.0.0"
+version = "0.1.0-hil.1"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "sp16-model"
-version = "1.0.0"
+version = "0.1.0-hil.1"
 dependencies = [
  "sp16-core",
 ]
 
 [[package]]
 name = "sp16-render"
-version = "1.0.0"
+version = "0.1.0-hil.1"
 dependencies = [
  "sp16-core",
  "sp16-ui",
@@ -82,14 +82,14 @@ dependencies = [
 
 [[package]]
 name = "sp16-seq"
-version = "1.0.0"
+version = "0.1.0-hil.1"
 dependencies = [
  "sp16-core",
 ]
 
 [[package]]
 name = "sp16-sim"
-version = "1.0.0"
+version = "0.1.0-hil.1"
 dependencies = [
  "sp16-audio",
  "sp16-core",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "sp16-ui"
-version = "1.0.0"
+version = "0.1.0-hil.1"
 dependencies = [
  "sp16-core",
  "sp16-model",

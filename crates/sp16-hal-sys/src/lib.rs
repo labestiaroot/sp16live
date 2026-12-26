@@ -291,6 +291,333 @@ pub fn is_safe_rt_sleep_us(sleep_us: u32) -> bool {
     ffi::is_safe_rt_sleep_us(sleep_us)
 }
 
+/// SP-16 `CWX4352` LVDS0 native display width in pixels.
+pub const HW_DISPLAY_WIDTH: usize = 800;
+/// SP-16 `CWX4352` LVDS0 native display height in pixels.
+pub const HW_DISPLAY_HEIGHT: usize = 480;
+/// Expected RGBA8888 frame size in bytes (`800 * 480 * 4`).
+pub const HW_DISPLAY_RGBA_BYTES: usize = HW_DISPLAY_WIDTH * HW_DISPLAY_HEIGHT * 4;
+/// TDM256 channel count on `hw:ak4458audio,0`.
+pub const HW_ALSA_TDM16_CHANNELS: usize = 16;
+
+fn validate_optional_path<const N: usize>(
+    opt: Option<&str>,
+    buf: &mut [u8; N],
+) -> Result<Option<usize>, HalStatus> {
+    match opt {
+        None => Ok(None),
+        Some(path) => {
+            if path.is_empty() {
+                return Err(HalStatus::InvalidArg);
+            }
+            if is_forbidden_device_path(path) {
+                return Err(HalStatus::ForbiddenPath);
+            }
+            let Some(len) = copy_cstr(path, buf) else {
+                return Err(HalStatus::InvalidArg);
+            };
+            Ok(Some(len))
+        }
+    }
+}
+
+/// Live Mainline Linux 6.12 display handle (`DRM/KMS` dumb-buffer with `/dev/fb0` fallback).
+pub struct HwDisplay {
+    inner: ffi::HwDisplayHandle,
+}
+
+impl HwDisplay {
+    /// Open `/dev/dri/card0` (or `drm_path`) with `/dev/fb0` (or `fb_path`) fallback.
+    pub fn open(drm_path: Option<&str>, fb_path: Option<&str>) -> Result<Self, HalStatus> {
+        let mut drm_buf = [0u8; MAX_STACK_PATH_LEN + 1];
+        let mut fb_buf = [0u8; MAX_STACK_PATH_LEN + 1];
+        let drm_len = validate_optional_path(drm_path, &mut drm_buf)?;
+        let fb_len = validate_optional_path(fb_path, &mut fb_buf)?;
+
+        let drm_slice = drm_len.map(|n| &drm_buf[..n]);
+        let fb_slice = fb_len.map(|n| &fb_buf[..n]);
+
+        ffi::HwDisplayHandle::open(drm_slice, fb_slice)
+            .map(|inner| Self { inner })
+            .ok_or(HalStatus::SysError)
+    }
+
+    /// Convert an `800×480` RGBA8888 framebuffer to XRGB8888/RGB565 and present it.
+    pub fn present_rgba8888(&mut self, rgba: &[u8]) -> Result<(), HalStatus> {
+        if rgba.len() != HW_DISPLAY_RGBA_BYTES {
+            return Err(HalStatus::InvalidArg);
+        }
+        HalStatus::from_raw(self.inner.present_rgba8888(rgba)).into_result()
+    }
+
+    /// Return the underlying DRM or framebuffer file descriptor.
+    #[inline]
+    pub fn fd(&self) -> i32 {
+        self.inner.fd()
+    }
+
+    /// Explicitly close the display handle (drops DRM master and unmaps buffers).
+    #[inline]
+    pub fn close(self) {
+        drop(self);
+    }
+}
+
+/// Live Mainline Linux 6.12 front-panel SPI (`/dev/spidev0.1`) + `XREADY2` `GPIO_V2` handle.
+pub struct HwPanel {
+    inner: ffi::HwPanelHandle,
+}
+
+impl HwPanel {
+    /// Open front-panel SPI (`SPI_MODE_1 | SPI_CS_WORD`, 32 bpw, 1.5 MHz) and `XREADY2` input line.
+    pub fn open(
+        spidev_path: Option<&str>,
+        gpiochip_path: Option<&str>,
+        xready2_line: u32,
+    ) -> Result<Self, HalStatus> {
+        let mut spi_buf = [0u8; MAX_STACK_PATH_LEN + 1];
+        let mut gpio_buf = [0u8; MAX_STACK_PATH_LEN + 1];
+        let spi_len = validate_optional_path(spidev_path, &mut spi_buf)?;
+        let gpio_len = validate_optional_path(gpiochip_path, &mut gpio_buf)?;
+
+        let Ok(line_i32) = i32::try_from(xready2_line) else {
+            return Err(HalStatus::InvalidArg);
+        };
+        if gpio_line_is_forbidden(None, line_i32) {
+            return Err(HalStatus::ForbiddenPath);
+        }
+
+        let spi_slice = spi_len.map(|n| &spi_buf[..n]);
+        let gpio_slice = gpio_len.map(|n| &gpio_buf[..n]);
+
+        ffi::HwPanelHandle::open(spi_slice, gpio_slice, xready2_line)
+            .map(|inner| Self { inner })
+            .ok_or(HalStatus::SysError)
+    }
+
+    /// Execute one CRC-16/X-25 clamped 128-byte full-duplex `swab32` panel exchange.
+    #[inline]
+    pub fn xfer(&mut self, tx_in: &[u8; 128], rx_out: &mut [u8; 128]) -> Result<(), HalStatus> {
+        HalStatus::from_raw(self.inner.xfer(tx_in, rx_out)).into_result()
+    }
+
+    /// Return the underlying panel `spidev` file descriptor.
+    #[inline]
+    pub fn fd(&self) -> i32 {
+        self.inner.fd()
+    }
+
+    /// Send HardMute (`TX[102]=1`) and close the panel SPI + GPIO handles.
+    #[inline]
+    pub fn close(self) {
+        drop(self);
+    }
+}
+
+/// Live Mainline Linux 6.12 `AD7147` capacitive touch-strip handle (`/dev/spidev2.0`).
+pub struct HwStrip {
+    inner: ffi::HwStripHandle,
+}
+
+impl HwStrip {
+    /// Open `AD7147` touch strip (`SPI_MODE_3`, 32 bpw, 1.5 MHz, 1 register per CS frame).
+    pub fn open(spidev_path: Option<&str>) -> Result<Self, HalStatus> {
+        let mut spi_buf = [0u8; MAX_STACK_PATH_LEN + 1];
+        let spi_len = validate_optional_path(spidev_path, &mut spi_buf)?;
+        let spi_slice = spi_len.map(|n| &spi_buf[..n]);
+
+        ffi::HwStripHandle::open(spi_slice)
+            .map(|inner| Self { inner })
+            .ok_or(HalStatus::SysError)
+    }
+
+    /// Read decoded touch-strip position (`0..=127`) and contact flag via 1-reg-per-CS SPI frames.
+    pub fn read_pos(&mut self) -> Result<(u8, bool), HalStatus> {
+        let (rc, pos, contact) = self.inner.read_pos();
+        HalStatus::from_raw(rc).into_result()?;
+        Ok((pos, contact))
+    }
+
+    /// Return the underlying touch-strip `spidev` file descriptor.
+    #[inline]
+    pub fn fd(&self) -> i32 {
+        self.inner.fd()
+    }
+
+    /// Close the touch-strip handle.
+    #[inline]
+    pub fn close(self) {
+        drop(self);
+    }
+}
+
+/// Live Mainline Linux 6.12 Prophet-6 `DAC7811` (`/dev/spidev4.0`) + `SEL_xDSF_THRU=0` handle.
+pub struct HwDac {
+    inner: ffi::HwDacHandle,
+}
+
+impl HwDac {
+    /// Open `DAC7811` (`SPI_MODE_1`, 8 bpw, 1.5 MHz) and hold `SEL_xDSF_THRU` at `0` (`ERR-11`).
+    pub fn open(
+        spidev_path: Option<&str>,
+        gpiochip_path: Option<&str>,
+        sel_dsf_thru_line: u32,
+    ) -> Result<Self, HalStatus> {
+        let mut spi_buf = [0u8; MAX_STACK_PATH_LEN + 1];
+        let mut gpio_buf = [0u8; MAX_STACK_PATH_LEN + 1];
+        let spi_len = validate_optional_path(spidev_path, &mut spi_buf)?;
+        let gpio_len = validate_optional_path(gpiochip_path, &mut gpio_buf)?;
+
+        let Ok(line_i32) = i32::try_from(sel_dsf_thru_line) else {
+            return Err(HalStatus::InvalidArg);
+        };
+        if gpio_line_is_forbidden(None, line_i32) {
+            return Err(HalStatus::ForbiddenPath);
+        }
+
+        let spi_slice = spi_len.map(|n| &spi_buf[..n]);
+        let gpio_slice = gpio_len.map(|n| &gpio_buf[..n]);
+
+        ffi::HwDacHandle::open(spi_slice, gpio_slice, sel_dsf_thru_line)
+            .map(|inner| Self { inner })
+            .ok_or(HalStatus::SysError)
+    }
+
+    /// Clamp `code` into `[4, 3276]`, apply `0x1000` load control nibble, and write 2 BE bytes.
+    #[inline]
+    pub fn write_code(&mut self, code: i32) -> Result<(), HalStatus> {
+        HalStatus::from_raw(self.inner.write_code(code)).into_result()
+    }
+
+    /// Return the underlying `DAC7811` `spidev` file descriptor.
+    #[inline]
+    pub fn fd(&self) -> i32 {
+        self.inner.fd()
+    }
+
+    /// Close the `DAC7811` and `SEL_xDSF_THRU` handles.
+    #[inline]
+    pub fn close(self) {
+        drop(self);
+    }
+}
+
+/// Live Mainline Linux 6.12 Triple-SSI kernel ALSA PCM handle (zero `libasound.so`).
+pub struct HwAlsa {
+    inner: ffi::HwAlsaHandle,
+}
+
+impl HwAlsa {
+    /// Parse a `/proc/asound/cards` buffer for an exact `[card_name]` match.
+    pub fn parse_cards_buf(cards_text: &str, card_name: &str) -> Option<i32> {
+        hw_alsa_parse_cards_buf(cards_text, card_name)
+    }
+
+    /// Look up an ALSA card index strictly by card name from `/proc/asound/cards`.
+    pub fn find_card_by_name(card_name: &str) -> Option<i32> {
+        hw_alsa_find_card_by_name(card_name)
+    }
+
+    /// Open `ak4458audio` device `0` playback (`16ch S16_LE TDM256`) via raw kernel PCM ioctls.
+    pub fn open_tdm16(rate_hz: u32, period_frames: u32, periods: u32) -> Result<Self, HalStatus> {
+        if rate_hz == 0 || period_frames == 0 || periods < 2 {
+            return Err(HalStatus::InvalidArg);
+        }
+        ffi::HwAlsaHandle::open_tdm16(rate_hz, period_frames, periods)
+            .map(|inner| Self { inner })
+            .ok_or(HalStatus::SysError)
+    }
+
+    /// Optionally open unlinked `ak4452audio` streams (master `0p`/`0c` before slave `1p`/`1c`).
+    #[inline]
+    pub fn open_ak4452_streams(
+        &mut self,
+        open_master_0p: bool,
+        open_master_0c: bool,
+        open_slave_1p: bool,
+        open_slave_1c: bool,
+    ) -> Result<(), HalStatus> {
+        HalStatus::from_raw(self.inner.open_ak4452_streams(
+            open_master_0p,
+            open_master_0c,
+            open_slave_1p,
+            open_slave_1c,
+        ))
+        .into_result()
+    }
+
+    /// Write interleaved 16-channel `S16_LE` frames with automatic `-EPIPE` XRUN recovery.
+    /// Returns the number of XRUN recoveries triggered during this write.
+    pub fn write_tdm16(&mut self, interleaved: &[i16], frames: u32) -> Result<u32, HalStatus> {
+        let Some(needed_samples) = (frames as usize).checked_mul(HW_ALSA_TDM16_CHANNELS) else {
+            return Err(HalStatus::InvalidArg);
+        };
+        if interleaved.len() < needed_samples {
+            return Err(HalStatus::InvalidArg);
+        }
+        let (rc, xruns) = self.inner.write_tdm16(interleaved, frames);
+        HalStatus::from_raw(rc).into_result()?;
+        Ok(xruns)
+    }
+
+    /// Return the primary `ak4458audio,0` PCM file descriptor.
+    #[inline]
+    pub fn fd(&self) -> i32 {
+        self.inner.fd()
+    }
+
+    /// Close all opened Triple-SSI PCM streams strictly in `RED-09` slave-first order.
+    #[inline]
+    pub fn close(self) {
+        drop(self);
+    }
+}
+
+/// Pure `/proc/asound/cards` buffer parser matching `[card_name]` strictly.
+pub fn hw_alsa_parse_cards_buf(cards_text: &str, card_name: &str) -> Option<i32> {
+    let mut name_buf = [0u8; MAX_STACK_TOKEN_LEN + 1];
+    let name_len = copy_cstr(card_name, &mut name_buf)?;
+    let idx = ffi::hw_alsa_parse_cards_buf(cards_text.as_bytes(), &name_buf[..name_len]);
+    if idx >= 0 {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+/// Resolve an ALSA card index by exact card ID from `/proc/asound/cards`.
+pub fn hw_alsa_find_card_by_name(card_name: &str) -> Option<i32> {
+    let mut name_buf = [0u8; MAX_STACK_TOKEN_LEN + 1];
+    let name_len = copy_cstr(card_name, &mut name_buf)?;
+    let idx = ffi::hw_alsa_find_card_by_name_cstr(&name_buf[..name_len]);
+    if idx >= 0 {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+/// Set `pwm-backlight*` sysfs brightness using calibrated step `1..=5` (`INV-MS-BL`).
+pub fn hw_backlight_set_step(dir_path: &str, step: u8) -> Result<(), HalStatus> {
+    let mut path_buf = [0u8; MAX_STACK_PATH_LEN + 1];
+    let Some(len) = copy_cstr(dir_path, &mut path_buf) else {
+        return Err(HalStatus::InvalidArg);
+    };
+    HalStatus::from_raw(ffi::hw_backlight_set_step_cstr(&path_buf[..len], step)).into_result()
+}
+
+/// Set calling thread scheduling policy to `SCHED_FIFO` with priority `prio` (`1..=99`).
+#[inline]
+pub fn hw_rt_set_fifo(prio: i32) -> Result<(), HalStatus> {
+    HalStatus::from_raw(ffi::hw_rt_set_fifo(prio)).into_result()
+}
+
+/// Sleep for `us` microseconds using `CLOCK_MONOTONIC` (`clock_nanosleep`).
+#[inline]
+pub fn hw_sleep_us(us: u32) -> Result<(), HalStatus> {
+    HalStatus::from_raw(ffi::hw_sleep_us(us)).into_result()
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -667,5 +994,168 @@ mod tests {
         assert!(!is_safe_rt_sleep_us(10_001));
         assert!(!is_safe_rt_sleep_us(15_000_000));
         assert!(!is_safe_rt_sleep_us(u32::MAX));
+    }
+
+    #[test]
+    fn hw_alsa_cards_parser_matches_sp16_cards_strictly() {
+        let proc_cards = "\
+ 0 [ak4458audio    ]: ak4458-audio - ak4458-audio\n\
+                      ak4458-audio\n\
+ 1 [ak4452audio    ]: ak4452-audio - ak4452-audio\n\
+                      ak4452-audio\n\
+12 [usbmidi        ]: USB-Audio - Pioneer TSP-16\n\
+                      Pioneer TSP-16 at usb\n";
+
+        assert_eq!(HwAlsa::parse_cards_buf(proc_cards, "ak4458audio"), Some(0));
+        assert_eq!(HwAlsa::parse_cards_buf(proc_cards, "ak4452audio"), Some(1));
+        assert_eq!(HwAlsa::parse_cards_buf(proc_cards, "usbmidi"), Some(12));
+
+        // Strict boundary checks: prefixes, superstrings, description text, and empty inputs must not match.
+        assert_eq!(HwAlsa::parse_cards_buf(proc_cards, "ak4458"), None);
+        assert_eq!(HwAlsa::parse_cards_buf(proc_cards, "ak4458audio2"), None);
+        assert_eq!(HwAlsa::parse_cards_buf(proc_cards, "ak4458-audio"), None);
+        assert_eq!(HwAlsa::parse_cards_buf(proc_cards, ""), None);
+        assert_eq!(HwAlsa::parse_cards_buf(proc_cards, "ak4458audio\0"), None);
+        assert_eq!(HwAlsa::parse_cards_buf("", "ak4458audio"), None);
+        assert_eq!(
+            HwAlsa::parse_cards_buf(
+                "not a valid line\n 2 malformed_no_brackets\n",
+                "ak4458audio"
+            ),
+            None
+        );
+
+        // On host/QEMU without physical SP-16 audio cards, lookup safely returns None.
+        assert_eq!(hw_alsa_find_card_by_name("ak4458audio"), None);
+        assert_eq!(hw_alsa_find_card_by_name(""), None);
+    }
+
+    #[test]
+    fn hw_drivers_reject_forbidden_paths_and_missing_nodes_safely() {
+        // Display: forbidden paths, empty paths, and absent device nodes fail safely.
+        assert!(matches!(
+            HwDisplay::open(Some("/dev/mtd0"), Some("/dev/fb0")),
+            Err(HalStatus::ForbiddenPath)
+        ));
+        assert!(matches!(
+            HwDisplay::open(Some("/dev/dri/card0"), Some("/dev/mmcblk0")),
+            Err(HalStatus::ForbiddenPath)
+        ));
+        assert!(matches!(
+            HwDisplay::open(Some(""), None),
+            Err(HalStatus::InvalidArg)
+        ));
+        assert!(matches!(
+            HwDisplay::open(
+                Some("/dev/sp16_nonexistent_drm0"),
+                Some("/dev/sp16_nonexistent_fb0")
+            ),
+            Err(HalStatus::SysError)
+        ));
+
+        // Front panel SPI + XREADY2 GPIO_V2: forbidden paths, H-05 pin 93, and missing nodes fail safely.
+        assert!(matches!(
+            HwPanel::open(Some("/dev/subucom_spi0.0"), Some("/dev/gpiochip4"), 31),
+            Err(HalStatus::ForbiddenPath)
+        ));
+        assert!(matches!(
+            HwPanel::open(Some("/dev/spidev0.1"), Some("/dev/gpiodrv"), 31), // safety-guard-literal
+            Err(HalStatus::ForbiddenPath)
+        ));
+        assert!(matches!(
+            HwPanel::open(Some("/dev/spidev0.1"), Some("/dev/gpiochip4"), 93),
+            Err(HalStatus::ForbiddenPath)
+        ));
+        assert!(matches!(
+            HwPanel::open(
+                Some("/dev/sp16_nonexistent_spi01"),
+                Some("/dev/gpiochip2"),
+                29
+            ),
+            Err(HalStatus::SysError)
+        ));
+        assert!(matches!(
+            HwPanel::open(
+                Some("/dev/sp16_nonexistent_spi01"),
+                Some("/dev/sp16_nonexistent_gpio4"),
+                31
+            ),
+            Err(HalStatus::SysError)
+        ));
+
+        // AD7147 Touch Strip: forbidden path and absent node fail safely.
+        assert!(matches!(
+            HwStrip::open(Some("/dev/mem")),
+            Err(HalStatus::ForbiddenPath)
+        ));
+        assert!(matches!(
+            HwStrip::open(Some("/dev/sp16_nonexistent_strip20")),
+            Err(HalStatus::SysError)
+        ));
+
+        // DAC7811 + SEL_xDSF_THRU: forbidden path, H-05 pin 93, and absent node fail safely.
+        assert!(matches!(
+            HwDac::open(Some("/dev/mtdblock0"), Some("/dev/gpiochip4"), 5),
+            Err(HalStatus::ForbiddenPath)
+        ));
+        assert!(matches!(
+            HwDac::open(Some("/dev/spidev4.0"), Some("/dev/gpiochip4"), 93),
+            Err(HalStatus::ForbiddenPath)
+        ));
+        assert!(matches!(
+            HwDac::open(
+                Some("/dev/sp16_nonexistent_dac40"),
+                Some("/dev/sp16_nonexistent_gpio4"),
+                5
+            ),
+            Err(HalStatus::SysError)
+        ));
+
+        // Triple-SSI ALSA TDM16: invalid args and absent ak4458audio card fail safely.
+        assert!(matches!(
+            HwAlsa::open_tdm16(0, 64, 4),
+            Err(HalStatus::InvalidArg)
+        ));
+        assert!(matches!(
+            HwAlsa::open_tdm16(44_100, 0, 4),
+            Err(HalStatus::InvalidArg)
+        ));
+        assert!(matches!(
+            HwAlsa::open_tdm16(44_100, 64, 1),
+            Err(HalStatus::InvalidArg)
+        ));
+        assert!(matches!(
+            HwAlsa::open_tdm16(44_100, 64, 4),
+            Err(HalStatus::SysError)
+        ));
+
+        // Backlight sysfs: unsafe legacy path, traversal, and absent pwm-backlight fail safely.
+        assert_eq!(
+            hw_backlight_set_step("/sys/class/backlight/backlight", 3), // safety-guard-literal
+            Err(HalStatus::ForbiddenPath)
+        );
+        assert_eq!(
+            hw_backlight_set_step("/sys/class/backlight/pwm-backlight.1/../backlight", 3),
+            Err(HalStatus::ForbiddenPath)
+        );
+        assert_eq!(
+            hw_backlight_set_step("/tmp/not-a-backlight", 3),
+            Err(HalStatus::InvalidArg)
+        );
+        assert_eq!(hw_backlight_set_step("", 3), Err(HalStatus::InvalidArg));
+        assert_eq!(
+            hw_backlight_set_step("/sys/class/backlight/pwm-backlight.99", 3),
+            Err(HalStatus::SysError)
+        );
+
+        // RT SCHED_FIFO and monotonic microsecond sleep.
+        assert_eq!(hw_rt_set_fifo(0), Err(HalStatus::InvalidArg));
+        assert_eq!(hw_rt_set_fifo(-1), Err(HalStatus::InvalidArg));
+        assert_eq!(hw_rt_set_fifo(100), Err(HalStatus::InvalidArg));
+        let fifo_res = hw_rt_set_fifo(50);
+        assert!(matches!(fifo_res, Ok(()) | Err(HalStatus::SysError)));
+
+        assert_eq!(hw_sleep_us(0), Ok(()));
+        assert_eq!(hw_sleep_us(500), Ok(()));
     }
 }

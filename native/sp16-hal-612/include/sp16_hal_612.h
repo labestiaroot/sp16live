@@ -208,6 +208,94 @@ sp16_hal_status_t sp16_hal_rt_set_cpu_affinity(uint32_t cpu_index);
  */
 bool sp16_hal_is_safe_rt_sleep_us(uint32_t sleep_us);
 
+/* Query currently registered CrashGuard file descriptors and crash log path. */
+int32_t sp16_hal_crash_guard_get_panel_fd(void);
+int32_t sp16_hal_crash_guard_get_drm_fd(void);
+const char *sp16_hal_crash_guard_get_log_path(void);
+
+/* -------------------------------------------------------------------------
+ * Real Mainline Linux 6.12 LTS Hardware Drivers (Zero External .so Deps)
+ * ------------------------------------------------------------------------- */
+
+#define SP16_HW_DISPLAY_WIDTH (800u)
+#define SP16_HW_DISPLAY_HEIGHT (480u)
+#define SP16_HW_DISPLAY_RGBA_BYTES \
+    (SP16_HW_DISPLAY_WIDTH * SP16_HW_DISPLAY_HEIGHT * 4u)
+#define SP16_HW_ALSA_TDM16_CHANNELS (16u)
+
+typedef struct sp16_hw_display sp16_hw_display_t;
+typedef struct sp16_hw_panel sp16_hw_panel_t;
+typedef struct sp16_hw_strip sp16_hw_strip_t;
+typedef struct sp16_hw_dac sp16_hw_dac_t;
+typedef struct sp16_hw_alsa sp16_hw_alsa_t;
+
+/* 1. Display: DRM/KMS dumb-buffer (/dev/dri/card0) with /dev/fb0 fallback. */
+sp16_hw_display_t *sp16_hw_display_open(const char *drm_path, const char *fb_path);
+sp16_hal_status_t sp16_hw_display_present_rgba8888(
+    sp16_hw_display_t *disp,
+    const uint8_t *rgba,
+    size_t len);
+int32_t sp16_hw_display_fd(const sp16_hw_display_t *disp);
+void sp16_hw_display_close(sp16_hw_display_t *disp);
+
+/* 2. Front Panel SPI (/dev/spidev0.1) + XREADY2 GPIO_V2 (/dev/gpiochip4). */
+sp16_hw_panel_t *sp16_hw_panel_open(
+    const char *spidev_path,
+    const char *gpiochip_path,
+    uint32_t xready2_line);
+sp16_hal_status_t sp16_hw_panel_xfer(
+    sp16_hw_panel_t *panel,
+    const uint8_t tx_in[128],
+    uint8_t rx_out[128]);
+int32_t sp16_hw_panel_fd(const sp16_hw_panel_t *panel);
+void sp16_hw_panel_close(sp16_hw_panel_t *panel);
+
+/* 3A. Touch Strip AD7147 (/dev/spidev2.0, SPI_MODE_3, 32 bpw, 1 reg/CS). */
+sp16_hw_strip_t *sp16_hw_strip_open(const char *spidev_path);
+sp16_hal_status_t sp16_hw_strip_read_pos(
+    sp16_hw_strip_t *strip,
+    uint8_t *out_pos,
+    bool *out_contact);
+int32_t sp16_hw_strip_fd(const sp16_hw_strip_t *strip);
+void sp16_hw_strip_close(sp16_hw_strip_t *strip);
+
+/* 3B. Prophet-6 DAC7811 (/dev/spidev4.0) + SEL_xDSF_THRU=0 (ERR-11). */
+sp16_hw_dac_t *sp16_hw_dac_open(
+    const char *spidev_path,
+    const char *gpiochip_path,
+    uint32_t sel_dsf_thru_line);
+sp16_hal_status_t sp16_hw_dac_write_code(sp16_hw_dac_t *dac, int32_t code);
+int32_t sp16_hw_dac_fd(const sp16_hw_dac_t *dac);
+void sp16_hw_dac_close(sp16_hw_dac_t *dac);
+
+/* 4. Triple-SSI Linux Kernel ALSA PCM (Zero libasound, RED-09 teardown). */
+int32_t sp16_hw_alsa_parse_cards_buf(const char *buf, size_t len, const char *card_name);
+int32_t sp16_hw_alsa_find_card_by_name(const char *card_name);
+sp16_hw_alsa_t *sp16_hw_alsa_open_tdm16(
+    uint32_t rate_hz,
+    uint32_t period_frames,
+    uint32_t periods);
+sp16_hal_status_t sp16_hw_alsa_open_ak4452_streams(
+    sp16_hw_alsa_t *alsa,
+    bool open_master_0p,
+    bool open_master_0c,
+    bool open_slave_1p,
+    bool open_slave_1c);
+sp16_hal_status_t sp16_hw_alsa_write_tdm16(
+    sp16_hw_alsa_t *alsa,
+    const int16_t *interleaved,
+    uint32_t frames,
+    uint32_t *out_xruns);
+int32_t sp16_hw_alsa_fd(const sp16_hw_alsa_t *alsa);
+void sp16_hw_alsa_close(sp16_hw_alsa_t *alsa);
+
+/* 5. Backlight sysfs (INV-MS-BL adaptive pwm-backlight*). */
+sp16_hal_status_t sp16_hw_backlight_set_step(const char *dir_path, uint8_t step);
+
+/* 6. Real-time SCHED_FIFO scheduling and monotonic microsecond sleep. */
+sp16_hal_status_t sp16_hw_rt_set_fifo(int32_t prio);
+sp16_hal_status_t sp16_hw_sleep_us(uint32_t us);
+
 #ifdef __cplusplus
 }
 #endif

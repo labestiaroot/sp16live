@@ -1,18 +1,23 @@
 #![forbid(unsafe_code)]
 
 mod lifecycle;
+mod live;
 mod self_check;
+mod wav_kit;
 
 use std::env;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use lifecycle::{execute_clean_exit, execute_test_fault, TestFaultKind, DEFAULT_NEXT_PATH};
+use live::{resolve_default_data_dir, run_live, LiveOptions};
 pub use self_check::{run_self_check, SELF_CHECK_COUNT};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Eq, PartialEq, Debug)]
 enum CliAction {
+    Live(LiveOptions),
     Version,
     Help,
     SelfCheck,
@@ -32,7 +37,7 @@ where
 {
     let items: Vec<String> = args.into_iter().collect();
     if items.is_empty() {
-        return Ok(CliAction::Help);
+        return Ok(CliAction::Live(LiveOptions::default()));
     }
 
     match items[0].as_str() {
@@ -43,7 +48,21 @@ where
     }
 }
 
+fn parse_positive_u32(raw: &str, flag: &str) -> Result<u32, String> {
+    let val = raw
+        .parse::<u32>()
+        .map_err(|_| format!("invalid integer '{raw}' for {flag}"))?;
+    if val == 0 {
+        return Err(format!("{flag} must be >= 1"));
+    }
+    Ok(val)
+}
+
 fn parse_compound_args(items: &[String]) -> Result<CliAction, String> {
+    let mut explicit_live = false;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut headless_frames: Option<u32> = None;
+    let mut capture_dir: Option<PathBuf> = None;
     let mut exit_target: Option<String> = None;
     let mut next_path: Option<String> = None;
     let mut fault_kind: Option<TestFaultKind> = None;
@@ -52,7 +71,49 @@ fn parse_compound_args(items: &[String]) -> Result<CliAction, String> {
     let mut idx = 0usize;
     while idx < items.len() {
         let arg = items[idx].as_str();
-        if let Some(val) = arg.strip_prefix("--exit-next=") {
+        if arg == "--live" {
+            explicit_live = true;
+            idx += 1;
+        } else if let Some(val) = arg.strip_prefix("--data-dir=") {
+            if val.is_empty() {
+                return Err("empty value for --data-dir".to_owned());
+            }
+            data_dir = Some(PathBuf::from(val));
+            idx += 1;
+        } else if arg == "--data-dir" {
+            let Some(val) = items.get(idx + 1) else {
+                return Err("missing value for --data-dir".to_owned());
+            };
+            if val.is_empty() {
+                return Err("empty value for --data-dir".to_owned());
+            }
+            data_dir = Some(PathBuf::from(val));
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--headless-live-frames=") {
+            headless_frames = Some(parse_positive_u32(val, "--headless-live-frames")?);
+            idx += 1;
+        } else if arg == "--headless-live-frames" {
+            let Some(val) = items.get(idx + 1) else {
+                return Err("missing value for --headless-live-frames".to_owned());
+            };
+            headless_frames = Some(parse_positive_u32(val, "--headless-live-frames")?);
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--capture-dir=") {
+            if val.is_empty() {
+                return Err("empty value for --capture-dir".to_owned());
+            }
+            capture_dir = Some(PathBuf::from(val));
+            idx += 1;
+        } else if arg == "--capture-dir" {
+            let Some(val) = items.get(idx + 1) else {
+                return Err("missing value for --capture-dir".to_owned());
+            };
+            if val.is_empty() {
+                return Err("empty value for --capture-dir".to_owned());
+            }
+            capture_dir = Some(PathBuf::from(val));
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--exit-next=") {
             exit_target = Some(val.to_owned());
             idx += 1;
         } else if arg == "--exit-next" {
@@ -105,8 +166,16 @@ fn parse_compound_args(items: &[String]) -> Result<CliAction, String> {
         }
     }
 
+    let has_live_flags =
+        explicit_live || data_dir.is_some() || headless_frames.is_some() || capture_dir.is_some();
+
     if exit_target.is_some() && fault_kind.is_some() {
         return Err("--exit-next and --test-fault cannot be combined".to_owned());
+    }
+    if has_live_flags && (exit_target.is_some() || fault_kind.is_some()) {
+        return Err(
+            "live runtime flags cannot be combined with --exit-next or --test-fault".to_owned(),
+        );
     }
 
     if let Some(target) = exit_target {
@@ -121,9 +190,21 @@ fn parse_compound_args(items: &[String]) -> Result<CliAction, String> {
 
     if let Some(kind) = fault_kind {
         if next_path.is_some() {
-            return Err("--next-path is only valid with --exit-next".to_owned());
+            return Err("--next-path is only valid with --exit-next or live mode".to_owned());
         }
         return Ok(CliAction::TestFault { kind, crash_log });
+    }
+
+    if has_live_flags || next_path.is_some() {
+        if crash_log.is_some() {
+            return Err("--crash-log is only valid with --test-fault".to_owned());
+        }
+        return Ok(CliAction::Live(LiveOptions {
+            data_dir: data_dir.unwrap_or_else(resolve_default_data_dir),
+            next_path: next_path.unwrap_or_else(|| DEFAULT_NEXT_PATH.to_owned()),
+            headless_frames,
+            capture_dir,
+        }));
     }
 
     Err("incomplete arguments (use --help)".to_owned())
@@ -132,6 +213,8 @@ fn parse_compound_args(items: &[String]) -> Result<CliAction, String> {
 fn print_usage() {
     println!("sp16live {VERSION} - SP16:LIVE v3 (Mainline Linux 6.12 LTS)");
     println!("Usage:");
+    println!("  sp16live [--live] [--data-dir <dir>] [--next-path <path>]");
+    println!("           [--headless-live-frames <N>] [--capture-dir <dir>]");
     println!("  sp16live [--version | -V]");
     println!("  sp16live --self-check");
     println!("  sp16live --exit-next <target> [--next-path <path>]");
@@ -141,6 +224,25 @@ fn print_usage() {
 
 fn main() -> ExitCode {
     match parse_cli_args(env::args().skip(1)) {
+        Ok(CliAction::Live(opts)) => match run_live(&opts) {
+            Ok(summary) => {
+                if opts.headless_frames.is_some() {
+                    println!(
+                        "sp16live --headless-live-frames: PASS (frames={}, audio_blocks={}, xruns={}, captures={}, autosaved={})",
+                        summary.frames_rendered,
+                        summary.audio_blocks_processed,
+                        summary.alsa_xruns,
+                        summary.captures_written,
+                        summary.autosaved
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("sp16live: FAIL ({err})");
+                ExitCode::FAILURE
+            }
+        },
         Ok(CliAction::Version) => {
             println!("sp16live {VERSION}");
             ExitCode::SUCCESS
@@ -210,7 +312,33 @@ mod tests {
 
     #[test]
     fn cli_parser_handles_all_modes_and_rejects_bad_flags() {
-        assert_eq!(parse_cli_args(Vec::<String>::new()), Ok(CliAction::Help));
+        // Default (no arguments) boots the live 4-core hardware runtime!
+        assert_eq!(
+            parse_cli_args(Vec::<String>::new()),
+            Ok(CliAction::Live(LiveOptions::default()))
+        );
+        assert_eq!(
+            parse_cli_args(["--live".to_owned()]),
+            Ok(CliAction::Live(LiveOptions::default()))
+        );
+        assert_eq!(
+            parse_cli_args([
+                "--headless-live-frames".to_owned(),
+                "20".to_owned(),
+                "--data-dir".to_owned(),
+                "/tmp/sp16-data".to_owned(),
+                "--capture-dir=/tmp/sp16-caps".to_owned(),
+                "--next-path=/tmp/sp16-next".to_owned(),
+            ]),
+            Ok(CliAction::Live(LiveOptions {
+                data_dir: PathBuf::from("/tmp/sp16-data"),
+                next_path: "/tmp/sp16-next".to_owned(),
+                headless_frames: Some(20),
+                capture_dir: Some(PathBuf::from("/tmp/sp16-caps")),
+            }))
+        );
+        assert_eq!(parse_cli_args(["--help".to_owned()]), Ok(CliAction::Help));
+        assert_eq!(parse_cli_args(["-h".to_owned()]), Ok(CliAction::Help));
         assert_eq!(
             parse_cli_args(["--version".to_owned()]),
             Ok(CliAction::Version)
@@ -241,6 +369,13 @@ mod tests {
                 crash_log: Some("/tmp/crash.log".to_owned()),
             })
         );
+        assert!(parse_cli_args(["--headless-live-frames".to_owned(), "0".to_owned()]).is_err());
+        assert!(parse_cli_args([
+            "--live".to_owned(),
+            "--exit-next".to_owned(),
+            "menu".to_owned(),
+        ])
+        .is_err());
         assert!(parse_cli_args(["--test-fault".to_owned(), "segv".to_owned()]).is_err());
         assert!(parse_cli_args(["--bogus".to_owned()]).is_err());
     }

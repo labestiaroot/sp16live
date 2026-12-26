@@ -7,10 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [1.0.0] - 2026-12-26
+## [0.1.0-hil.1] - 2026-12-26
+
+> **Pre-Release Status:** Linux `6.12 LTS` Hardware-in-the-Loop (HIL) bring-up pre-release ready for first physical TORAIZ SP-16 testing. Software architecture (`M0–M3`), QEMU ARMv7 parity, Wire-to-Glass `sp16-sim` workflows (`WF-01..WF-18`), and live `6.12` C11 hardware drivers are complete; `v1.0.0` is reserved until physical TORAIZ SP-16 HIL validation passes.
 
 ### Added
-- **Milestone M3 — Pioneer `.prj` Interop, StorageLease FSM, Prophet-6 Calibration UI & Stage Release Certification (`WF-01..WF-18`):**
+- **Linux `6.12 LTS` Live Hardware Bring-Up, 4-Core Runtime & Turnkey USB Deployment (`0.1.0-hil.1`):**
+  - Pure-C11 Linux `6.12` kernel hardware drivers ([`native/sp16-hal-612/src/sp16_hal_hw_612.c`](./native/sp16-hal-612/src/sp16_hal_hw_612.c)): `DRM/KMS` `/dev/dri/card0` dumb-buffer double-buffering + `/dev/fb0` fallback, `/dev/spidev0.1` `SPI_CS_WORD` + `GPIO_V2` `XREADY2`, `AD7147` (`/dev/spidev2.0`), `DAC7811` (`/dev/spidev4.0` + `SEL_xDSF_THRU=0`), raw kernel ALSA Triple-SSI (`hw:ak4458audio,0` TDM256 `16`ch + `RED-09` slave-first teardown, zero `libasound.so` dependency), adaptive `pwm-backlight` sysfs, and `SCHED_FIFO` + bounded sleep.
+  - Real 4-core live hardware runtime (`sp16live` default no-args boot): RIFF/WAV sample loader + `16`-pad Starter Kit + `4`-bar starter groove, Core 3 RT audio, Core 2 panel/touch/strip/DAC/MIDI, Core 0 UI/DRM/Pro DJ Link, and `--headless-live-frames` + `--capture-dir` `800×480` screenshot capture.
+  - Self-contained `apps/sp16live/` packaging ([`scripts/package-bundle.sh`](./scripts/package-bundle.sh) `--auto-sysroot --verify-qemu` bundling `ld-linux-armhf.so.3`, `libc.so.6`, `libm.so.6`, `libgcc_s.so.1` verified under QEMU without host `-L`) + turnkey Windows/Linux USB staging scripts ([`scripts/stage-sp16-usb.ps1`](./scripts/stage-sp16-usb.ps1), [`scripts/stage-sp16-usb.sh`](./scripts/stage-sp16-usb.sh)).
+- **Milestone M3 — Pioneer `.prj` Interop, StorageLease FSM, Prophet-6 Calibration UI & Pre-HIL Certification (`WF-01..WF-18`):**
   - Bidirectional Pioneer stock `.prj` import (`LaunchMode::Exclusive`, `<= 64 MiB` inflate cap, path traversal & symlink rejection) and export with `PrjCompatReport` fidelity diagnostics in `sp16-model`.
   - Fail-closed `StorageLease` FSM (`USB STOP` teardown, zero `MNT_DETACH`, zero raw `/dev/mmcblk0` or flash block export) enforcing `ZERO-FLASH` across USB Mass Storage transitions.
   - Prophet-6 AFS signed ping Calibration Wizard UI (`36`-sample lag calibration, `180°` phase inversion, `SEL_xDSF_THRU` `GPIO5_IO05` pin `133` permanently held `0` per `ERR-11`).
@@ -55,6 +61,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - Clean-room Forensic Audit Lessons ([`docs/00-inception/LEGACY-BUGHUNT-LESSONS.md`](./docs/00-inception/LEGACY-BUGHUNT-LESSONS.md)) distilling the Top 15 Critical Bugs and Top 10 Systemic Design Flaws with v3 structural prevention guarantees.
   - Self-contained Antigravity Remote Agent Cloud governance ([`AGENTS.md`](./AGENTS.md), [`.agents/rules/sp16-rust-612-constitution.md`](./.agents/rules/sp16-rust-612-constitution.md), [`.agents/rules/sp16-ecosystem-naming.md`](./.agents/rules/sp16-ecosystem-naming.md)), repository [`README.md`](./README.md), and binding [`HANDOFF.md`](./HANDOFF.md) for `M0 -> M1 -> M2 -> M3` execution.
 
-[Unreleased]: https://github.com/labestiaroot/sp16live/compare/v1.0.0...HEAD
-[1.0.0]: https://github.com/labestiaroot/sp16live/compare/v0.1.0-alpha.0...v1.0.0
+[Unreleased]: https://github.com/labestiaroot/sp16live/compare/v0.1.0-hil.1...HEAD
+[0.1.0-hil.1]: https://github.com/labestiaroot/sp16live/compare/v0.1.0-alpha.0...v0.1.0-hil.1
 [0.1.0-alpha.0]: https://github.com/labestiaroot/sp16live/releases/tag/v0.1.0-alpha.0

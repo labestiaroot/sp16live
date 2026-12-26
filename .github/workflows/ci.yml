@@ -143,38 +143,35 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install armhf runtime sysroot and bundle verification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libc6-armhf-cross \
+            libgcc-s1-armhf-cross \
+            binutils-arm-linux-gnueabihf \
+            qemu-user
+
       - name: Download sp16live-armhf binary
         uses: actions/download-artifact@v4
         with:
           name: sp16live-armhf
-          path: dist/staging/apps/sp16live
+          path: dist/bin
 
-      - name: Stage apps/sp16live bundle and build archives
+      - name: Stage self-contained apps/sp16live bundle and build archives
         run: |
           set -euo pipefail
-          STAGE_ROOT="dist/staging"
-          APP_DIR="${STAGE_ROOT}/apps/sp16live"
-          mkdir -p "${APP_DIR}/share/alsa" dist/out
-          cp packaging/sp16live-bundle/app.ini "${APP_DIR}/app.ini"
-          cp packaging/sp16live-bundle/launch.sh "${APP_DIR}/launch.sh"
-          cp packaging/sp16live-bundle/alsa.conf "${APP_DIR}/share/alsa/alsa.conf"
-          chmod 0644 "${APP_DIR}/app.ini" "${APP_DIR}/share/alsa/alsa.conf"
-          chmod 0755 "${APP_DIR}/launch.sh" "${APP_DIR}/sp16live"
-          (
-            cd "${APP_DIR}"
-            find . -type f ! -name SHA256SUMS.txt -print0 \
-              | LC_ALL=C sort -z \
-              | xargs -0 sha256sum > SHA256SUMS.txt
-          )
-          (
-            cd "${STAGE_ROOT}"
-            tar -czf "../out/sp16live-nightly-v3-612-armhf.tar.gz" apps/sp16live
-            if command -v zip >/dev/null 2>&1; then
-              zip -qr "../out/sp16live-nightly-v3-612-armhf.zip" apps/sp16live
-            else
-              python3 -m zipfile -c "../out/sp16live-nightly-v3-612-armhf.zip" apps/sp16live
-            fi
-          )
+          chmod 0755 dist/bin/sp16live
+          bash scripts/package-bundle.sh \
+            dist/bin/sp16live \
+            dist/staging \
+            --auto-sysroot \
+            --verify-qemu \
+            --archive \
+            --archive-name sp16live-nightly-v3-612-armhf
+          mkdir -p dist/out
+          mv -f dist/staging/sp16live-nightly-v3-612-armhf.tar.gz dist/out/sp16live-nightly-v3-612-armhf.tar.gz
+          mv -f dist/staging/sp16live-nightly-v3-612-armhf.zip dist/out/sp16live-nightly-v3-612-armhf.zip
 
       - name: Upload bundle artifact for PR / manual runs
         if: github.event_name != 'push' || github.ref != 'refs/heads/main'
@@ -197,7 +194,7 @@ jobs:
             echo "Automated nightly build of **SP16:LIVE v3** targeting Mainline Linux 6.12 LTS (\`armhf\`, \`BOOT-CONTRACT v0.2\`)."
             echo ""
             echo "- Commit: \`${GITHUB_SHA}\`"
-            echo "- Bundle layout: \`apps/sp16live/\` (\`app.ini\`, \`launch.sh\`, \`sp16live\`, \`share/alsa/alsa.conf\`, \`SHA256SUMS.txt\`)"
+            echo "- Bundle layout: \`apps/sp16live/\` (\`app.ini\`, \`launch.sh\`, \`bin/sp16live\`, \`lib/{ld-linux-armhf.so.3,libc.so.6,libm.so.6,libgcc_s.so.1}\`, \`share/alsa/alsa.conf\`, \`SBOM.spdx.json\`, \`SHA256SUMS.txt\`)"
             echo ""
             echo "### \`apps/sp16live/SHA256SUMS.txt\`"
             echo '```text'

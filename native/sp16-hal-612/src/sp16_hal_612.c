@@ -798,6 +798,33 @@ void sp16_hal_crash_guard_register_fds(
 #endif
 }
 
+int32_t sp16_hal_crash_guard_get_panel_fd(void)
+{
+#if defined(__linux__)
+    return (int32_t)g_crash_panel_spi_fd;
+#else
+    return -1;
+#endif
+}
+
+int32_t sp16_hal_crash_guard_get_drm_fd(void)
+{
+#if defined(__linux__)
+    return (int32_t)g_crash_drm_card_fd;
+#else
+    return -1;
+#endif
+}
+
+const char *sp16_hal_crash_guard_get_log_path(void)
+{
+#if defined(__linux__)
+    return g_crash_log_path;
+#else
+    return SP16_DEFAULT_CRASH_LOG_PATH;
+#endif
+}
+
 #if defined(__linux__)
 static void sp16_write_all_bounded_async(int fd, const char *buf, size_t len)
 {

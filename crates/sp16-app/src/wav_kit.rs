@@ -1,0 +1,1494 @@
+//! Pure-Rust RIFF/WAVE decoder, symlink-safe recursive sample scanner, and
+//! synthesized 16-pad musical Starter Kit (`SP16:LIVE v3`).
+//!
+//! Safety invariants:
+//! - `#![forbid(unsafe_code)]`, zero `unwrap()`/`expect()`/`panic!()`.
+//! - All decoded/synthesized PCM buffers are scrubbed for NaN, Inf, and subnormals
+//!   and bounded by [`MemoryBudget`] (`BudgetPool::SamplePool`).
+//! - Recursive `<data_dir>/samples/` scan skips symlinks, blocks path traversal,
+//!   and caps discovery at `MAX_SCANNED_SAMPLES = 512` entries.
+
+use std::f32::consts::TAU;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use sp16_audio::{AudioEngine, RtCommand, SampleBuffer};
+use sp16_core::{BudgetError, BudgetPool, MemoryBudget, RackId, StepIdx, TrackId, TRACK_COUNT};
+use sp16_model::{AppModel, BrowserEntry, Command};
+
+pub const STARTER_SAMPLE_RATE_HZ: u32 = 44_100;
+pub const MAX_SCANNED_SAMPLES: usize = 512;
+pub const MAX_SCAN_DEPTH: usize = 8;
+pub const MAX_WAV_FILE_BYTES: usize = 32 * 1024 * 1024;
+pub const STARTER_KIT_PAD_COUNT: usize = TRACK_COUNT;
+
+const WAV_FORMAT_PCM: u16 = 1;
+const WAV_FORMAT_IEEE_FLOAT: u16 = 3;
+const WAV_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+
+/// Errors returned by pure-Rust RIFF/WAVE decoding.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum WavError {
+    Io,
+    SymlinkNotAllowed,
+    FileTooLarge,
+    InvalidHeader,
+    UnsupportedFormat {
+        format_tag: u16,
+        bits_per_sample: u16,
+    },
+    UnsupportedChannels(u16),
+    InvalidSampleRate,
+    MissingDataChunk,
+    TruncatedData,
+    BudgetExceeded(BudgetError),
+}
+
+/// Decoded and sanitized stereo PCM buffer (NaN/Inf/subnormal-free, clamped `[-1.0, 1.0]`).
+#[derive(Clone, Debug)]
+pub struct DecodedWav {
+    pub sample_rate_hz: u32,
+    pub channels: u8,
+    pub frame_count: usize,
+    pub duration_ms: u32,
+    pub left: Vec<f32>,
+    pub right: Vec<f32>,
+}
+
+impl DecodedWav {
+    pub fn into_sample_buffer(self) -> SampleBuffer {
+        if self.channels <= 1 {
+            SampleBuffer::from_mono(&self.left)
+        } else {
+            SampleBuffer::from_stereo(&self.left, &self.right)
+        }
+    }
+
+    pub fn pcm_byte_footprint(&self) -> usize {
+        self.frame_count
+            .saturating_mul(2)
+            .saturating_mul(core::mem::size_of::<f32>())
+    }
+}
+
+/// Header-only metadata extracted from a RIFF/WAVE file without loading full PCM.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct WavHeaderInfo {
+    pub format_tag: u16,
+    pub channels: u16,
+    pub sample_rate_hz: u32,
+    pub bits_per_sample: u16,
+    pub block_align: u16,
+    pub data_offset: usize,
+    pub data_len: usize,
+    pub frame_count: usize,
+    pub duration_ms: u32,
+}
+
+/// Scrub non-finite and subnormal `f32` samples and clamp to `[-1.0, 1.0]`.
+#[inline]
+pub fn scrub_pcm_sample(v: f32) -> f32 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    if v.abs() < f32::MIN_POSITIVE {
+        return 0.0;
+    }
+    v.clamp(-1.0, 1.0)
+}
+
+fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
+    let slice = bytes.get(off..off.checked_add(2)?)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+    let slice = bytes.get(off..off.checked_add(4)?)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_i16_le(bytes: &[u8], off: usize) -> Option<i16> {
+    let slice = bytes.get(off..off.checked_add(2)?)?;
+    Some(i16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_i32_le(bytes: &[u8], off: usize) -> Option<i32> {
+    let slice = bytes.get(off..off.checked_add(4)?)?;
+    Some(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_f32_le(bytes: &[u8], off: usize) -> Option<f32> {
+    let slice = bytes.get(off..off.checked_add(4)?)?;
+    Some(f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_i24_le(bytes: &[u8], off: usize) -> Option<i32> {
+    let slice = bytes.get(off..off.checked_add(3)?)?;
+    let sign = if (slice[2] & 0x80) != 0 {
+        0xFFu8
+    } else {
+        0x00u8
+    };
+    Some(i32::from_le_bytes([slice[0], slice[1], slice[2], sign]))
+}
+
+/// Parses RIFF/WAVE header chunks (`fmt ` and `data`) with full bounds safety.
+pub fn parse_wav_header(bytes: &[u8]) -> Result<WavHeaderInfo, WavError> {
+    if bytes.len() < 44 {
+        return Err(WavError::InvalidHeader);
+    }
+    if bytes.get(0..4) != Some(b"RIFF") || bytes.get(8..12) != Some(b"WAVE") {
+        return Err(WavError::InvalidHeader);
+    }
+
+    let mut cursor = 12usize;
+    let mut fmt_found = false;
+    let mut format_tag = 0u16;
+    let mut channels = 0u16;
+    let mut sample_rate_hz = 0u32;
+    let mut block_align = 0u16;
+    let mut bits_per_sample = 0u16;
+
+    let mut data_offset: Option<usize> = None;
+    let mut data_len: usize = 0;
+
+    while let Some(chunk_end_hdr) = cursor.checked_add(8) {
+        if chunk_end_hdr > bytes.len() {
+            break;
+        }
+        let Some(chunk_id) = bytes.get(cursor..cursor + 4) else {
+            break;
+        };
+        let Some(raw_size) = read_u32_le(bytes, cursor + 4) else {
+            break;
+        };
+        let chunk_size = raw_size as usize;
+        let payload_start = chunk_end_hdr;
+        let payload_end = payload_start.saturating_add(chunk_size).min(bytes.len());
+
+        if chunk_id == b"fmt " {
+            if chunk_size < 16 || payload_start.saturating_add(16) > bytes.len() {
+                return Err(WavError::InvalidHeader);
+            }
+            let Some(mut tag) = read_u16_le(bytes, payload_start) else {
+                return Err(WavError::InvalidHeader);
+            };
+            let Some(ch) = read_u16_le(bytes, payload_start + 2) else {
+                return Err(WavError::InvalidHeader);
+            };
+            let Some(sr) = read_u32_le(bytes, payload_start + 4) else {
+                return Err(WavError::InvalidHeader);
+            };
+            let Some(align) = read_u16_le(bytes, payload_start + 12) else {
+                return Err(WavError::InvalidHeader);
+            };
+            let Some(bps) = read_u16_le(bytes, payload_start + 14) else {
+                return Err(WavError::InvalidHeader);
+            };
+
+            if tag == WAV_FORMAT_EXTENSIBLE && chunk_size >= 40 {
+                if let Some(sub_tag) = read_u16_le(bytes, payload_start + 24) {
+                    tag = sub_tag;
+                }
+            }
+
+            format_tag = tag;
+            channels = ch;
+            sample_rate_hz = sr;
+            block_align = align;
+            bits_per_sample = bps;
+            fmt_found = true;
+        } else if chunk_id == b"data" {
+            data_offset = Some(payload_start);
+            data_len = payload_end.saturating_sub(payload_start);
+            if fmt_found {
+                break;
+            }
+        }
+
+        // RIFF chunks are word-aligned (padded by 1 byte when chunk_size is odd).
+        let padded_size = if (chunk_size & 1) == 1 {
+            chunk_size.saturating_add(1)
+        } else {
+            chunk_size
+        };
+        let Some(next) = payload_start.checked_add(padded_size) else {
+            break;
+        };
+        if next <= cursor {
+            break;
+        }
+        cursor = next;
+    }
+
+    if !fmt_found {
+        return Err(WavError::InvalidHeader);
+    }
+    if sample_rate_hz == 0 {
+        return Err(WavError::InvalidSampleRate);
+    }
+    if channels == 0 || channels > 2 {
+        return Err(WavError::UnsupportedChannels(channels));
+    }
+
+    let format_supported = matches!(
+        (format_tag, bits_per_sample),
+        (WAV_FORMAT_PCM, 16 | 24 | 32) | (WAV_FORMAT_IEEE_FLOAT, 32)
+    );
+    if !format_supported {
+        return Err(WavError::UnsupportedFormat {
+            format_tag,
+            bits_per_sample,
+        });
+    }
+
+    let bytes_per_sample = usize::from(bits_per_sample / 8);
+    let expected_frame_bytes = usize::from(channels).saturating_mul(bytes_per_sample);
+    let frame_stride = usize::from(block_align).max(expected_frame_bytes);
+    if frame_stride == 0 || frame_stride < expected_frame_bytes {
+        return Err(WavError::InvalidHeader);
+    }
+
+    let Some(data_off) = data_offset else {
+        return Err(WavError::MissingDataChunk);
+    };
+    let frame_count = data_len / frame_stride;
+    if frame_count == 0 {
+        return Err(WavError::TruncatedData);
+    }
+
+    let duration_ms = ((frame_count as u64)
+        .saturating_mul(1_000)
+        .saturating_div(u64::from(sample_rate_hz)))
+    .min(u64::from(u32::MAX)) as u32;
+
+    Ok(WavHeaderInfo {
+        format_tag,
+        channels,
+        sample_rate_hz,
+        bits_per_sample,
+        block_align: frame_stride.min(usize::from(u16::MAX)) as u16,
+        data_offset: data_off,
+        data_len,
+        frame_count,
+        duration_ms,
+    })
+}
+
+/// Decodes a RIFF/WAVE buffer (`16/24/32-bit PCM` or `32-bit IEEE float`, mono or stereo)
+/// into normalized, NaN/Inf/subnormal-scrubbed `f32` channels bounded by `MemoryBudget`.
+pub fn decode_wav_bytes(bytes: &[u8], budget: &MemoryBudget) -> Result<DecodedWav, WavError> {
+    let hdr = parse_wav_header(bytes)?;
+    let frame_count = hdr.frame_count;
+    let out_bytes = frame_count
+        .checked_mul(2)
+        .and_then(|n| n.checked_mul(core::mem::size_of::<f32>()))
+        .ok_or(WavError::FileTooLarge)?;
+
+    // Check MemoryBudget ceiling before allocating decoded PCM buffers.
+    let _reservation = budget
+        .try_reserve(BudgetPool::SamplePool, out_bytes)
+        .map_err(WavError::BudgetExceeded)?;
+
+    let mut left = Vec::with_capacity(frame_count);
+    let mut right = Vec::with_capacity(frame_count);
+
+    let bytes_per_sample = usize::from(hdr.bits_per_sample / 8);
+    let frame_stride = usize::from(hdr.block_align);
+    let is_stereo = hdr.channels == 2;
+
+    for frame in 0..frame_count {
+        let base = hdr
+            .data_offset
+            .saturating_add(frame.saturating_mul(frame_stride));
+        let l = decode_one_sample(bytes, base, hdr.format_tag, hdr.bits_per_sample)
+            .ok_or(WavError::TruncatedData)?;
+        let r = if is_stereo {
+            decode_one_sample(
+                bytes,
+                base.saturating_add(bytes_per_sample),
+                hdr.format_tag,
+                hdr.bits_per_sample,
+            )
+            .ok_or(WavError::TruncatedData)?
+        } else {
+            l
+        };
+        left.push(scrub_pcm_sample(l));
+        right.push(scrub_pcm_sample(r));
+    }
+
+    Ok(DecodedWav {
+        sample_rate_hz: hdr.sample_rate_hz,
+        channels: hdr.channels as u8,
+        frame_count,
+        duration_ms: hdr.duration_ms,
+        left,
+        right,
+    })
+}
+
+fn decode_one_sample(bytes: &[u8], off: usize, format_tag: u16, bits: u16) -> Option<f32> {
+    match (format_tag, bits) {
+        (WAV_FORMAT_PCM, 16) => {
+            let s = read_i16_le(bytes, off)?;
+            Some((s as f32) / 32_768.0)
+        }
+        (WAV_FORMAT_PCM, 24) => {
+            let s = read_i24_le(bytes, off)?;
+            Some((s as f32) / 8_388_608.0)
+        }
+        (WAV_FORMAT_PCM, 32) => {
+            let s = read_i32_le(bytes, off)?;
+            Some(((s as f64) / 2_147_483_648.0) as f32)
+        }
+        (WAV_FORMAT_IEEE_FLOAT, 32) => read_f32_le(bytes, off),
+        _ => None,
+    }
+}
+
+/// Safely reads and decodes a WAV file from disk (rejects symlinks and oversized files).
+pub fn load_wav_file(path: &Path, budget: &MemoryBudget) -> Result<DecodedWav, WavError> {
+    let meta = fs::symlink_metadata(path).map_err(|_| WavError::Io)?;
+    if meta.file_type().is_symlink() {
+        return Err(WavError::SymlinkNotAllowed);
+    }
+    if !meta.file_type().is_file() {
+        return Err(WavError::Io);
+    }
+    if meta.len() > MAX_WAV_FILE_BYTES as u64 {
+        return Err(WavError::FileTooLarge);
+    }
+
+    let file = File::open(path).map_err(|_| WavError::Io)?;
+    let cap = (meta.len() as usize).min(MAX_WAV_FILE_BYTES);
+    let mut raw = Vec::with_capacity(cap);
+    file.take((MAX_WAV_FILE_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|_| WavError::Io)?;
+    if raw.len() > MAX_WAV_FILE_BYTES {
+        return Err(WavError::FileTooLarge);
+    }
+    decode_wav_bytes(&raw, budget)
+}
+
+/// Discovered WAV file from recursive `<data_dir>/samples/` scan.
+#[derive(Clone, Debug)]
+pub struct ScannedSample {
+    pub rel_id: String,
+    pub abs_path: PathBuf,
+    pub entry: BrowserEntry,
+}
+
+fn is_wav_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".wav")
+}
+
+/// Recursively scans `samples_root` for `.wav` files (max 512 entries, max depth 8,
+/// zero symlinks, deterministic lexicographical ordering).
+pub fn scan_samples_dir(samples_root: &Path) -> Vec<ScannedSample> {
+    let mut found = Vec::new();
+    let Ok(root_meta) = fs::symlink_metadata(samples_root) else {
+        return found;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return found;
+    }
+
+    scan_dir_recursive(samples_root, "", 0, &mut found);
+    found.sort_by(|a, b| a.rel_id.cmp(&b.rel_id));
+    found
+}
+
+fn scan_dir_recursive(dir: &Path, rel_prefix: &str, depth: usize, out: &mut Vec<ScannedSample>) {
+    if depth > MAX_SCAN_DEPTH || out.len() >= MAX_SCANNED_SAMPLES {
+        return;
+    }
+
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for entry_res in read_dir {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.is_empty()
+            || name.starts_with('.')
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains('\0')
+        {
+            continue;
+        }
+        entries.push((name, entry.path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, path) in entries {
+        if out.len() >= MAX_SCANNED_SAMPLES {
+            break;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        // Security: never follow symlinks inside user storage.
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let rel_id = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+
+        if meta.file_type().is_dir() {
+            scan_dir_recursive(&path, &rel_id, depth + 1, out);
+        } else if meta.file_type().is_file() && is_wav_filename(&name) {
+            if let Some(info) = probe_wav_header_file(&path) {
+                let display = name.to_ascii_uppercase();
+                out.push(ScannedSample {
+                    rel_id: rel_id.clone(),
+                    abs_path: path,
+                    entry: BrowserEntry::sample(
+                        rel_id,
+                        display,
+                        info.duration_ms,
+                        info.sample_rate_hz,
+                        info.channels.min(2) as u8,
+                    ),
+                });
+            }
+        }
+    }
+}
+
+fn probe_wav_header_file(path: &Path) -> Option<WavHeaderInfo> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let file_len = meta.len();
+    if file_len < 44 || file_len > MAX_WAV_FILE_BYTES as u64 {
+        return None;
+    }
+    // Read up to 4 KiB to locate fmt/data headers cleanly without loading multi-MB PCM.
+    let mut header_buf = Vec::with_capacity(4096);
+    File::open(path)
+        .ok()?
+        .take(4096)
+        .read_to_end(&mut header_buf)
+        .ok()?;
+    // Allow header probe when data chunk starts within the first 4 KiB by reconstructing full data_len.
+    if header_buf.len() < 44
+        || header_buf.get(0..4) != Some(b"RIFF")
+        || header_buf.get(8..12) != Some(b"WAVE")
+    {
+        return None;
+    }
+    // Fast-path parse when file fits in 4 KiB; otherwise parse header chunks and compute frames from chunk size.
+    if let Ok(hdr) = parse_wav_header(&header_buf) {
+        if (file_len as usize) <= header_buf.len() {
+            return Some(hdr);
+        }
+    }
+    probe_large_wav_header(&header_buf, file_len as usize)
+}
+
+fn probe_large_wav_header(buf: &[u8], total_file_len: usize) -> Option<WavHeaderInfo> {
+    let mut cursor = 12usize;
+    let mut fmt_found = false;
+    let mut format_tag = 0u16;
+    let mut channels = 0u16;
+    let mut sample_rate_hz = 0u32;
+    let mut block_align = 0u16;
+    let mut bits_per_sample = 0u16;
+
+    while let Some(hdr_end) = cursor.checked_add(8) {
+        if hdr_end > buf.len() {
+            break;
+        }
+        let chunk_id = buf.get(cursor..cursor + 4)?;
+        let chunk_size = read_u32_le(buf, cursor + 4)? as usize;
+        if chunk_id == b"fmt " && chunk_size >= 16 && hdr_end.saturating_add(16) <= buf.len() {
+            let mut tag = read_u16_le(buf, hdr_end)?;
+            channels = read_u16_le(buf, hdr_end + 2)?;
+            sample_rate_hz = read_u32_le(buf, hdr_end + 4)?;
+            block_align = read_u16_le(buf, hdr_end + 12)?;
+            bits_per_sample = read_u16_le(buf, hdr_end + 14)?;
+            if tag == WAV_FORMAT_EXTENSIBLE && chunk_size >= 40 {
+                if let Some(sub) = read_u16_le(buf, hdr_end + 24) {
+                    tag = sub;
+                }
+            }
+            format_tag = tag;
+            fmt_found = true;
+        } else if chunk_id == b"data" && fmt_found {
+            if sample_rate_hz == 0 || channels == 0 || channels > 2 {
+                return None;
+            }
+            let supported = matches!(
+                (format_tag, bits_per_sample),
+                (WAV_FORMAT_PCM, 16 | 24 | 32) | (WAV_FORMAT_IEEE_FLOAT, 32)
+            );
+            if !supported {
+                return None;
+            }
+            let bps_bytes = usize::from(bits_per_sample / 8);
+            let stride = usize::from(block_align).max(usize::from(channels) * bps_bytes);
+            if stride == 0 {
+                return None;
+            }
+            let avail = total_file_len.saturating_sub(hdr_end);
+            let clamped_data = chunk_size.min(avail);
+            let frame_count = clamped_data / stride;
+            if frame_count == 0 {
+                return None;
+            }
+            let duration_ms = ((frame_count as u64)
+                .saturating_mul(1_000)
+                .saturating_div(u64::from(sample_rate_hz)))
+            .min(u64::from(u32::MAX)) as u32;
+            return Some(WavHeaderInfo {
+                format_tag,
+                channels,
+                sample_rate_hz,
+                bits_per_sample,
+                block_align: stride.min(usize::from(u16::MAX)) as u16,
+                data_offset: hdr_end,
+                data_len: clamped_data,
+                frame_count,
+                duration_ms,
+            });
+        }
+        let padded = if (chunk_size & 1) == 1 {
+            chunk_size.saturating_add(1)
+        } else {
+            chunk_size
+        };
+        let next = hdr_end.checked_add(padded)?;
+        if next <= cursor {
+            break;
+        }
+        cursor = next;
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Embedded 16-Pad Starter Kit Synthesizer + 4-Bar Rack 1 Groove Pattern
+// ---------------------------------------------------------------------------
+
+#[derive(Copy, Clone, Debug)]
+pub struct StarterPadSpec {
+    pub track_idx: u8,
+    pub track_name: &'static str,
+    pub sample_id: &'static str,
+    pub choke_group: u8,
+    pub volume: f32,
+    pub pan: f32,
+    pub send_a: f32,
+    pub send_b: f32,
+}
+
+pub const STARTER_KIT_SPECS: [StarterPadSpec; STARTER_KIT_PAD_COUNT] = [
+    StarterPadSpec {
+        track_idx: 0,
+        track_name: "KICK 808",
+        sample_id: "starter/01_kick_808.wav",
+        choke_group: 0,
+        volume: 1.05,
+        pan: 0.0,
+        send_a: 0.0,
+        send_b: 0.0,
+    },
+    StarterPadSpec {
+        track_idx: 1,
+        track_name: "SNARE",
+        sample_id: "starter/02_snare.wav",
+        choke_group: 0,
+        volume: 0.92,
+        pan: 0.0,
+        send_a: 0.12,
+        send_b: 0.18,
+    },
+    StarterPadSpec {
+        track_idx: 2,
+        track_name: "CLAP",
+        sample_id: "starter/03_clap.wav",
+        choke_group: 0,
+        volume: 0.85,
+        pan: 0.08,
+        send_a: 0.18,
+        send_b: 0.22,
+    },
+    StarterPadSpec {
+        track_idx: 3,
+        track_name: "CL HAT",
+        sample_id: "starter/04_closed_hat.wav",
+        choke_group: 1,
+        volume: 0.72,
+        pan: -0.18,
+        send_a: 0.08,
+        send_b: 0.05,
+    },
+    StarterPadSpec {
+        track_idx: 4,
+        track_name: "OP HAT",
+        sample_id: "starter/05_open_hat.wav",
+        choke_group: 1,
+        volume: 0.70,
+        pan: 0.18,
+        send_a: 0.15,
+        send_b: 0.12,
+    },
+    StarterPadSpec {
+        track_idx: 5,
+        track_name: "RIMSHOT",
+        sample_id: "starter/06_rimshot.wav",
+        choke_group: 0,
+        volume: 0.78,
+        pan: -0.25,
+        send_a: 0.25,
+        send_b: 0.10,
+    },
+    StarterPadSpec {
+        track_idx: 6,
+        track_name: "LO TOM",
+        sample_id: "starter/07_lo_tom.wav",
+        choke_group: 0,
+        volume: 0.88,
+        pan: -0.22,
+        send_a: 0.10,
+        send_b: 0.14,
+    },
+    StarterPadSpec {
+        track_idx: 7,
+        track_name: "HI TOM",
+        sample_id: "starter/08_hi_tom.wav",
+        choke_group: 0,
+        volume: 0.84,
+        pan: 0.24,
+        send_a: 0.10,
+        send_b: 0.14,
+    },
+    StarterPadSpec {
+        track_idx: 8,
+        track_name: "SUB BASS",
+        sample_id: "starter/09_sub_bass.wav",
+        choke_group: 2,
+        volume: 0.98,
+        pan: 0.0,
+        send_a: 0.0,
+        send_b: 0.0,
+    },
+    StarterPadSpec {
+        track_idx: 9,
+        track_name: "ACID SAW",
+        sample_id: "starter/10_acid_saw.wav",
+        choke_group: 2,
+        volume: 0.80,
+        pan: 0.10,
+        send_a: 0.28,
+        send_b: 0.16,
+    },
+    StarterPadSpec {
+        track_idx: 10,
+        track_name: "RHODES",
+        sample_id: "starter/11_rhodes_chord.wav",
+        choke_group: 0,
+        volume: 0.82,
+        pan: -0.12,
+        send_a: 0.22,
+        send_b: 0.32,
+    },
+    StarterPadSpec {
+        track_idx: 11,
+        track_name: "WARM PAD",
+        sample_id: "starter/12_warm_pad.wav",
+        choke_group: 0,
+        volume: 0.72,
+        pan: 0.0,
+        send_a: 0.20,
+        send_b: 0.40,
+    },
+    StarterPadSpec {
+        track_idx: 12,
+        track_name: "STAB",
+        sample_id: "starter/13_stab.wav",
+        choke_group: 0,
+        volume: 0.82,
+        pan: 0.16,
+        send_a: 0.35,
+        send_b: 0.24,
+    },
+    StarterPadSpec {
+        track_idx: 13,
+        track_name: "PERC 1",
+        sample_id: "starter/14_perc_1.wav",
+        choke_group: 0,
+        volume: 0.76,
+        pan: -0.30,
+        send_a: 0.18,
+        send_b: 0.12,
+    },
+    StarterPadSpec {
+        track_idx: 14,
+        track_name: "PERC 2",
+        sample_id: "starter/15_perc_2.wav",
+        choke_group: 0,
+        volume: 0.68,
+        pan: 0.32,
+        send_a: 0.14,
+        send_b: 0.16,
+    },
+    StarterPadSpec {
+        track_idx: 15,
+        track_name: "RISER",
+        sample_id: "starter/16_riser.wav",
+        choke_group: 0,
+        volume: 0.74,
+        pan: 0.0,
+        send_a: 0.30,
+        send_b: 0.38,
+    },
+];
+
+/// Deterministic xorshift32 PRNG for clean, repeatable drum/percussion noise synthesis.
+struct SynthRng(u32);
+
+impl SynthRng {
+    const fn new(seed: u32) -> Self {
+        Self(if seed == 0 { 0xA5A5_1337 } else { seed })
+    }
+
+    #[inline]
+    fn next_f32(&mut self) -> f32 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.0 = x;
+        ((x as f32) / (u32::MAX as f32)) * 2.0 - 1.0
+    }
+}
+
+/// Synthesizes one of the 16 musical Starter Kit pads (`pad_idx` in `0..16`).
+pub fn synthesize_starter_pad(pad_idx: usize) -> DecodedWav {
+    let sr = STARTER_SAMPLE_RATE_HZ as f32;
+    let mut left: Vec<f32>;
+    let mut right: Vec<f32>;
+    let mut channels = 1u8;
+
+    match pad_idx {
+        // 0: Kick 808 — punchy exponential pitch drop + click transient + warm saturation.
+        0 => {
+            let n = (0.48 * sr) as usize;
+            left = Vec::with_capacity(n);
+            let mut phase = 0.0f32;
+            for i in 0..n {
+                let t = (i as f32) / sr;
+                let freq = 46.0 + 125.0 * (-t * 36.0).exp();
+                phase += TAU * freq / sr;
+                let body = phase.sin() * (-t * 5.8).exp();
+                let click = (TAU * 1_400.0 * t).sin() * (-t * 280.0).exp() * 0.35;
+                let s = ((body + click) * 1.45).tanh() * 0.92;
+                left.push(scrub_pcm_sample(s));
+            }
+            right = left.clone();
+        }
+        // 1: Snare — 190 Hz body + high-passed snappy noise.
+        1 => {
+            let n = (0.26 * sr) as usize;
+            left = Vec::with_capacity(n);
+            let mut rng = SynthRng::new(0x5A17_0001);
+            let mut phase = 0.0f32;
+            let mut prev_n = 0.0f32;
+            for i in 0..n {
+                let t = (i as f32) / sr;
+                let freq = 165.0 + 95.0 * (-t * 45.0).exp();
+                phase += TAU * freq / sr;
+                let body = phase.sin() * (-t * 18.0).exp() * 0.65;
+                let raw_n = rng.next_f32();
+                let hp_n = raw_n - 0.65 * prev_n;
+                prev_n = raw_n;
+                let snap = hp_n * (-t * 14.5).exp() * 0.65;
+                left.push(scrub_pcm_sample((body + snap).tanh() * 0.9));
+            }
+            right = left.clone();
+        }
+        // 2: Clap — 4 staggered noise bursts + airy room tail.
+        2 => {
+            let n = (0.28 * sr) as usize;
+            left = Vec::with_capacity(n);
+            let mut rng = SynthRng::new(0x5A17_0002);
+            let mut bp_prev = 0.0f32;
+            let mut lp_prev = 0.0f32;
+            for i in 0..n {
+                let t = (i as f32) / sr;
+                let ms = t * 1_000.0;
+                let env = if ms < 10.0 {
+                    (-ms * 0.30).exp()
+                } else if ms < 20.0 {
+                    (-(ms - 10.0) * 0.30).exp() * 0.92
+                } else if ms < 31.0 {
+                    (-(ms - 20.0) * 0.32).exp() * 0.88
+                } else {
+                    (-(ms - 31.0) * 0.018).exp() * 0.85
+                };
+                let raw = rng.next_f32();
+                let hp = raw - 0.72 * bp_prev;
+                bp_prev = raw;
+                lp_prev += 0.35 * (hp - lp_prev);
+                left.push(scrub_pcm_sample((lp_prev * env * 1.8).tanh() * 0.85));
+            }
+            right = left.clone();
+        }
+        // 3: Closed Hat — inharmonic metallic cluster + crisp HP noise (short decay).
+        3 => {
+            let n = (0.08 * sr) as usize;
+            left = Vec::with_capacity(n);
+            let mut rng = SynthRng::new(0x5A17_0003);
+            let mut prev = 0.0f32;
+            let freqs = [312.0f32, 461.0, 623.0, 887.0, 1_193.0, 1_579.0];
+            for i in 0..n {
+                let t = (i as f32) / sr;
+                let mut metal = 0.0f32;
+                for &f in &freqs {
+                    metal += if (TAU * f * t).sin() >= 0.0 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                }
+                metal *= 0.10;
+                let raw = rng.next_f32();
+                let hp = raw - 0.85 * prev;
+                prev = raw;
+                let env = (-t * 62.0).exp();
+                left.push(scrub_pcm_sample((metal + hp * 0.55) * env * 0.78));
+            }
+            right = left.clone();
+        }
+        // 4: Open Hat — metallic shimmer + longer decay (choked by Closed Hat).
+        4 => {
+            let n = (0.36 * sr) as usize;
+            left = Vec::with_capacity(n);
+            let mut rng = SynthRng::new(0x5A17_0004);
+            let mut prev = 0.0f32;
+            let freqs = [312.0f32, 461.0, 623.0, 887.0, 1_193.0, 1_579.0];
+            for i in 0..n {
+                let t = (i as f32) / sr;
+                let mut metal = 0.0f32;
+                for &f in &freqs {
+                    metal += if (TAU * f * t).sin() >= 0.0 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                }
+                metal *= 0.10;
+                let raw = rng.next_f32();
+                let hp = raw - 0.82 * prev;
+                prev = raw;
+                let env = (-t * 9.5).exp();
+                left.push(scrub_pcm_sample((metal + hp * 0.55) * env * 0.72));
+            }
+            right = left.clone();
+        }
+        // 5: Rimshot — tight dual-resonant wooden click.
+        5 => {
+            let n = (0.09 * sr) as usize;
+            left = Vec::with_capacity(n);
+            for i in 0..n {
+                let t = (i as f32) / sr;
+                let s1 = (TAU * 485.0 * t).sin() * (-t * 68.0).exp();
+                let s2 = (TAU * 1_720.0 * t).sin() * (-t * 110.0).exp() * 0.55;
+                left.push(scrub_pcm_sample(((s1 + s2) * 1.4).tanh() * 0.82));
+            }
+            right = left.clone();
+        }
+        // 6: Lo Tom — deep resonant pitch-swept tom.
+        6 => {
+            let n = (0.32 * sr) as usize;
+            left = Vec::with_capacity(n);
+            let mut phase = 0.0f32;
+            for i in 0..n {
+                let t = (i as f32) / sr;
+                let freq = 82.0 + 62.0 * (-t * 18.0).exp();
+                phase += TAU * freq / sr;
+                let env = (-t * 10.5).exp();
+                left.push(scrub_pcm_sample((phase.sin() * env * 1.2).tanh() * 0.88));
+            }
+            right = left.clone();
+        }
+        // 7: Hi Tom — mid-high punchy tom.
+        7 => {
+            let n = (0.24 * sr) as usize;
+            left = Vec::with_capacity(n);
+            let mut phase = 0.0f32;
+            for i in 0..n {
+                let t = (i as f32) / sr;
+                let freq = 148.0 + 90.0 * (-t * 22.0).exp();
+                phase += TAU * freq / sr;
+                let env = (-t * 13.5).exp();
+                left.push(scrub_pcm_sample((phase.sin() * env * 1.2).tanh() * 0.84));
+            }
+            right = left.clone();
+        }
+        // 8: Sub Bass — warm F1 (43.65 Hz) sub with soft 2nd harmonic.
+        8 => {
+            let n = (0.55 * sr) as usize;
+            left = Vec::with_capacity(n);
+            for i in 0..n {
+                let t = (i as f32) / sr;
+                let attack = (t / 0.006).min(1.0);
+                let decay = (-t * 4.2).exp();
+                let fund = (TAU * 43.654 * t).sin();
+                let harm2 = (TAU * 87.307 * t).sin() * 0.24;
+                let s = ((fund + harm2) * attack * decay * 1.15).tanh() * 0.88;
+                left.push(scrub_pcm_sample(s));
+            }
+            right = left.clone();
+        }
+        // 9: Acid Saw — squelchy 303-inspired F2 sawtooth through resonant LP sweep.
+        9 => {
+            let n = (0.34 * sr) as usize;
+            left = Vec::with_capacity(n);
+            let mut lp = 0.0f32;
+            let mut bp = 0.0f32;
+            let freq = 87.307f32;
+            for i in 0..n {
+                let t = (i as f32) / sr;
+                let saw = 2.0 * ((freq * t).fract()) - 1.0;
+                let cutoff = (0.04 + 0.42 * (-t * 14.0).exp()).clamp(0.02, 0.72);
+                let q = 0.22;
+                let hp = saw - lp - q * bp;
+                bp = (bp + cutoff * hp).clamp(-2.5, 2.5);
+                lp = (lp + cutoff * bp).clamp(-2.5, 2.5);
+                let env = (t / 0.004).min(1.0) * (-t * 7.5).exp();
+                left.push(scrub_pcm_sample((lp * env * 1.4).tanh() * 0.78));
+            }
+            right = left.clone();
+        }
+        // 10: Rhodes Chord — stereo Fm9 electric piano with bell tine transient.
+        10 => {
+            channels = 2;
+            let n = (0.85 * sr) as usize;
+            left = Vec::with_capacity(n);
+            right = Vec::with_capacity(n);
+            let notes = [174.614f32, 207.652, 261.626, 311.127, 391.995];
+            for i in 0..n {
+                let t = (i as f32) / sr;
+                let attack = (t / 0.008).min(1.0);
+                let body_env = (-t * 2.8).exp();
+                let tine_env = (-t * 18.0).exp();
+                let mut sum_l = 0.0f32;
+                let mut sum_r = 0.0f32;
+                for (idx, &f) in notes.iter().enumerate() {
+                    let detune = 1.0 + ((idx as f32) - 2.0) * 0.0012;
+                    let tine = (TAU * f * 3.0 * t).sin() * tine_env * 0.16;
+                    let vl = (TAU * f * t).sin() * body_env + tine;
+                    let vr = (TAU * f * detune * t + 0.4).sin() * body_env + tine;
+                    sum_l += vl;
+                    sum_r += vr;
+                }
+                let pan_mod = 0.12 * (TAU * 3.5 * t).sin();
+                left.push(scrub_pcm_sample(sum_l * 0.17 * attack * (1.0 + pan_mod)));
+                right.push(scrub_pcm_sample(sum_r * 0.17 * attack * (1.0 - pan_mod)));
+            }
+        }
+        // 11: Warm Pad — stereo detuned Fm7 lush pad.
+        11 => {
+            channels = 2;
+            let n = (1.10 * sr) as usize;
+            left = Vec::with_capacity(n);
+            right = Vec::with_capacity(n);
+            let notes = [174.614f32, 207.652, 261.626, 311.127];
+            for i in 0..n {
+                let t = (i as f32) / sr;
+                let env = (t / 0.18).min(1.0) * (-t * 1.9).exp();
+                let mut sl = 0.0f32;
+                let mut sr_acc = 0.0f32;
+                for (idx, &f) in notes.iter().enumerate() {
+                    let d = 0.0035 * ((idx as f32) + 1.0);
+                    sl += (TAU * f * (1.0 - d) * t).sin() + 0.35 * (TAU * f * 2.0 * t).sin();
+                    sr_acc += (TAU * f * (1.0 + d) * t).sin() + 0.35 * (TAU * f * 2.005 * t).sin();
+                }
+                left.push(scrub_pcm_sample(sl * 0.15 * env));
+                right.push(scrub_pcm_sample(sr_acc * 0.15 * env));
+            }
+        }
+        // 12: Stab — dub/house minor triad chord stab.
+        12 => {
+            channels = 2;
+            let n = (0.30 * sr) as usize;
+            left = Vec::with_capacity(n);
+            right = Vec::with_capacity(n);
+            let notes = [349.228f32, 415.305, 523.251];
+            let mut lp_l = 0.0f32;
+            let mut lp_r = 0.0f32;
+            for i in 0..n {
+                let t = (i as f32) / sr;
+                let mut raw_l = 0.0f32;
+                let mut raw_r = 0.0f32;
+                for &f in &notes {
+                    raw_l += 2.0 * ((f * t).fract()) - 1.0;
+                    raw_r += 2.0 * ((f * 1.004 * t).fract()) - 1.0;
+                }
+                let coeff = (0.08 + 0.55 * (-t * 18.0).exp()).clamp(0.05, 0.75);
+                lp_l += coeff * (raw_l * 0.28 - lp_l);
+                lp_r += coeff * (raw_r * 0.28 - lp_r);
+                let env = (t / 0.004).min(1.0) * (-t * 11.0).exp();
+                left.push(scrub_pcm_sample((lp_l * env * 1.3).tanh() * 0.8));
+                right.push(scrub_pcm_sample((lp_r * env * 1.3).tanh() * 0.8));
+            }
+        }
+        // 13: Perc 1 — pitched wooden conga/bongo hit.
+        13 => {
+            let n = (0.16 * sr) as usize;
+            left = Vec::with_capacity(n);
+            let mut phase = 0.0f32;
+            for i in 0..n {
+                let t = (i as f32) / sr;
+                let freq = 238.0 + 95.0 * (-t * 32.0).exp();
+                phase += TAU * freq / sr;
+                let fm = (TAU * 520.0 * t).sin() * (-t * 50.0).exp() * 0.4;
+                let env = (-t * 21.0).exp();
+                left.push(scrub_pcm_sample(
+                    ((phase + fm).sin() * env * 1.1).tanh() * 0.82,
+                ));
+            }
+            right = left.clone();
+        }
+        // 14: Perc 2 — crisp shaker / tambourine rhythmic burst.
+        14 => {
+            let n = (0.12 * sr) as usize;
+            left = Vec::with_capacity(n);
+            let mut rng = SynthRng::new(0x5A17_000E);
+            let mut prev = 0.0f32;
+            for i in 0..n {
+                let t = (i as f32) / sr;
+                let raw = rng.next_f32();
+                let hp = raw - 0.88 * prev;
+                prev = raw;
+                let env = (t / 0.012).min(1.0) * (-t * 32.0).exp();
+                left.push(scrub_pcm_sample(hp * env * 0.72));
+            }
+            right = left.clone();
+        }
+        // 15: Riser — stereo sweeping filtered noise + rising harmonic tone.
+        _ => {
+            channels = 2;
+            let n = (1.20 * sr) as usize;
+            left = Vec::with_capacity(n);
+            right = Vec::with_capacity(n);
+            let mut rng = SynthRng::new(0x5A17_000F);
+            let mut lp_l = 0.0f32;
+            let mut lp_r = 0.0f32;
+            let mut phase = 0.0f32;
+            for i in 0..n {
+                let t = (i as f32) / sr;
+                let norm = (t / 1.20).clamp(0.0, 1.0);
+                let freq = 174.614 * (1.0 + 3.0 * norm * norm);
+                phase += TAU * freq / sr;
+                let coeff = (0.04 + 0.55 * norm * norm).clamp(0.04, 0.7);
+                let n1 = rng.next_f32();
+                let n2 = rng.next_f32();
+                lp_l += coeff * (n1 - lp_l);
+                lp_r += coeff * (n2 - lp_r);
+                let tail_fade = if norm > 0.92 {
+                    ((1.0 - norm) / 0.08).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let env = norm * tail_fade * 0.70;
+                let tone = phase.sin() * 0.35;
+                left.push(scrub_pcm_sample((lp_l * 0.65 + tone) * env));
+                right.push(scrub_pcm_sample((lp_r * 0.65 + tone) * env));
+            }
+        }
+    }
+
+    let frame_count = left.len();
+    let duration_ms = ((frame_count as u64) * 1_000 / u64::from(STARTER_SAMPLE_RATE_HZ)) as u32;
+    DecodedWav {
+        sample_rate_hz: STARTER_SAMPLE_RATE_HZ,
+        channels,
+        frame_count,
+        duration_ms,
+        left,
+        right,
+    }
+}
+
+/// Canonical 4-bar (`64`-step) musical Rack 1 groove pattern so pressing `PLAY`
+/// immediately produces a cohesive beat + bassline + chords on an empty USB stick.
+pub fn starter_groove_steps() -> &'static [(u8, &'static [u8])] {
+    &[
+        // Kick 808: four-on-the-floor + syncopated turnaround on bar 4
+        (
+            0,
+            &[
+                0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 62,
+            ],
+        ),
+        // Snare: classic 2 & 4 backbeat + ghost hit
+        (1, &[4, 12, 20, 28, 36, 44, 52, 60, 63]),
+        // Clap: layered on 4/12 with bar 2 & 4 accent
+        (2, &[12, 28, 44, 60]),
+        // Closed Hat: driving 16th-note groove
+        (
+            3,
+            &[
+                0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42,
+                44, 46, 48, 50, 52, 54, 56, 58, 60,
+            ],
+        ),
+        // Open Hat: offbeat lift (choked cleanly by Closed Hat in ChokeGroup 1!)
+        (4, &[14, 30, 46, 62]),
+        // Rimshot: subtle syncopation
+        (5, &[7, 23, 39, 55]),
+        // Sub Bass: pulsing root groove
+        (8, &[0, 6, 10, 16, 22, 26, 32, 38, 42, 48, 54, 58]),
+        // Acid Saw: hypnotic 303 stabs
+        (9, &[2, 11, 18, 27, 34, 43, 50, 59]),
+        // Rhodes Chord: warm 2-bar cadence
+        (10, &[0, 32]),
+        // Stab: dub offbeat punctuation
+        (12, &[14, 46]),
+        // Perc 1: rolling Afro/tech percussion
+        (13, &[3, 19, 35, 51]),
+        // Perc 2: off-step shaker
+        (14, &[5, 13, 21, 29, 37, 45, 53, 61]),
+    ]
+}
+
+/// Summary of loaded kit & scanned samples at boot.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct KitLoadReport {
+    pub starter_pads_loaded: usize,
+    pub disk_wavs_discovered: usize,
+    pub disk_wavs_preloaded: usize,
+    pub sample_pool_bytes: usize,
+}
+
+/// Initializes `AppModel` (if `populate_model` is true) and `AudioEngine` with:
+/// 1. The synthesized 16-pad Starter Kit in Rack 1 slots `0..16`.
+/// 2. Any `.wav` files discovered recursively in `<data_dir>/samples/` (up to 512 browser entries;
+///    preloading up to 16 user WAVs into slots `16..32` bounded by `MemoryBudget`).
+/// 3. The pre-programmed 4-bar (`64`-step) Rack 1 groove pattern.
+pub fn load_starter_kit_and_samples(
+    data_dir: &Path,
+    model: &mut AppModel,
+    engine: &mut AudioEngine,
+    budget: &MemoryBudget,
+    populate_model_kit: bool,
+) -> KitLoadReport {
+    let r0 = RackId::ZERO;
+    let mut browser_entries: Vec<BrowserEntry> = Vec::new();
+    let mut starter_pads_loaded = 0usize;
+    let mut sample_pool_bytes = 0usize;
+
+    // 1. Synthesize & load the 16-pad Starter Kit into Rack 1 slots 0..16.
+    for spec in &STARTER_KIT_SPECS {
+        let idx = usize::from(spec.track_idx);
+        let wav = synthesize_starter_pad(idx);
+        let footprint = wav.pcm_byte_footprint();
+
+        browser_entries.push(BrowserEntry::sample(
+            spec.sample_id,
+            spec.track_name,
+            wav.duration_ms,
+            wav.sample_rate_hz,
+            wav.channels,
+        ));
+
+        if budget
+            .try_reserve(BudgetPool::SamplePool, footprint)
+            .is_ok()
+        {
+            sample_pool_bytes = sample_pool_bytes.saturating_add(footprint);
+            let slot = spec.track_idx as u16;
+            if engine.samples.insert(slot, wav.into_sample_buffer()) {
+                starter_pads_loaded += 1;
+            }
+        }
+
+        let track = TrackId::clamped(spec.track_idx);
+        engine.apply_command(RtCommand::SetTrackSampleSlot {
+            rack: r0,
+            track,
+            sample_slot: Some(spec.track_idx as u16),
+        });
+        engine.apply_command(RtCommand::SetTrackGain {
+            rack: r0,
+            track,
+            gain: spec.volume,
+        });
+        engine.apply_command(RtCommand::SetTrackPan {
+            rack: r0,
+            track,
+            pan: spec.pan,
+        });
+        engine.apply_command(RtCommand::SetTrackSends {
+            rack: r0,
+            track,
+            send_a: spec.send_a,
+            send_b: spec.send_b,
+        });
+        engine.apply_command(RtCommand::SetTrackChokeGroup {
+            rack: r0,
+            track,
+            group: spec.choke_group,
+        });
+
+        if populate_model_kit {
+            model.dispatch(Command::SetTrackName {
+                rack: r0,
+                track,
+                name: spec.track_name.to_owned(),
+            });
+            model.dispatch(Command::SetTrackSample {
+                rack: r0,
+                track,
+                sample_id: Some(spec.sample_id.to_owned()),
+            });
+            model.dispatch(Command::TrackVolume {
+                rack: r0,
+                track,
+                volume: spec.volume,
+            });
+            model.dispatch(Command::TrackPan {
+                rack: r0,
+                track,
+                pan: spec.pan,
+            });
+            model.dispatch(Command::TrackSendA {
+                rack: r0,
+                track,
+                send_a: spec.send_a,
+            });
+            model.dispatch(Command::TrackSendB {
+                rack: r0,
+                track,
+                send_b: spec.send_b,
+            });
+            model.dispatch(Command::SetTrackChokeGroup {
+                rack: r0,
+                track,
+                choke_group: spec.choke_group,
+            });
+            model.dispatch(Command::SetTrackPatternLength {
+                rack: r0,
+                track,
+                len: 64,
+            });
+        }
+    }
+
+    if populate_model_kit {
+        model.dispatch(Command::SetProjectName("SP16:LIVE STARTER".to_owned()));
+        model.dispatch(Command::SetRackName {
+            rack: r0,
+            name: "STARTER KIT".to_owned(),
+        });
+        model.dispatch(Command::SetBpmX100(12_400));
+    }
+
+    // 2. Program the 4-bar (64-step) Rack 1 groove pattern into the sequencer.
+    engine.apply_command(RtCommand::SetBpmX100(u32::from(model.bpm_x100())));
+    for &(track_idx, steps) in starter_groove_steps() {
+        let track = TrackId::clamped(track_idx);
+        engine.apply_command(RtCommand::SetPatternLength {
+            rack: r0,
+            track,
+            length_steps: 64,
+        });
+        for &step in steps {
+            engine.apply_command(RtCommand::ToggleStep {
+                rack: r0,
+                track,
+                step: StepIdx::clamped(step),
+            });
+        }
+    }
+
+    // 3. Scan <data_dir>/samples/ recursively (max 512 entries, zero symlinks) and preload initial WAVs.
+    let samples_dir = data_dir.join("samples");
+    let scanned = scan_samples_dir(&samples_dir);
+    let disk_wavs_discovered = scanned.len();
+    let mut disk_wavs_preloaded = 0usize;
+
+    for (idx, item) in scanned.iter().enumerate() {
+        if browser_entries.len() < MAX_SCANNED_SAMPLES {
+            browser_entries.push(item.entry.clone());
+        }
+        // Preload up to 16 user WAVs into Rack 2 slots (16..32) so they are immediately playable.
+        if idx < TRACK_COUNT {
+            if let Ok(decoded) = load_wav_file(&item.abs_path, budget) {
+                let footprint = decoded.pcm_byte_footprint();
+                let slot = (TRACK_COUNT + idx) as u16;
+                if engine.samples.insert(slot, decoded.into_sample_buffer()) {
+                    sample_pool_bytes = sample_pool_bytes.saturating_add(footprint);
+                    disk_wavs_preloaded += 1;
+                    let r1 = RackId::from_const(1);
+                    let t = TrackId::clamped(idx as u8);
+                    engine.apply_command(RtCommand::SetTrackSampleSlot {
+                        rack: r1,
+                        track: t,
+                        sample_slot: Some(slot),
+                    });
+                }
+            }
+        }
+    }
+
+    model.dispatch(Command::SetBrowserEntries(browser_entries));
+
+    KitLoadReport {
+        starter_pads_loaded,
+        disk_wavs_discovered,
+        disk_wavs_preloaded,
+        sample_pool_bytes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static WAV_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn encode_test_wav(format_tag: u16, channels: u16, sr: u32, bps: u16, data: &[u8]) -> Vec<u8> {
+        let block_align = channels * (bps / 8);
+        let byte_rate = sr * u32::from(block_align);
+        let riff_size = 36u32.saturating_add(data.len() as u32);
+        let mut out = Vec::with_capacity(44 + data.len());
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_size.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&format_tag.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sr.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&bps.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+
+    #[test]
+    fn wav_decoder_handles_16_24_32_pcm_and_32_float_and_scrubs_nans() {
+        let budget = MemoryBudget::new();
+
+        // 16-bit mono PCM
+        let mut pcm16 = Vec::new();
+        pcm16.extend_from_slice(&16_384i16.to_le_bytes());
+        pcm16.extend_from_slice(&(-32_768i16).to_le_bytes());
+        let w16 = encode_test_wav(WAV_FORMAT_PCM, 1, 44_100, 16, &pcm16);
+        let d16 = decode_wav_bytes(&w16, &budget);
+        assert!(d16.is_ok());
+        if let Ok(d) = d16 {
+            assert_eq!(d.frame_count, 2);
+            assert_eq!(d.channels, 1);
+            assert!((d.left[0] - 0.5).abs() < 1e-3);
+            assert!((d.left[1] + 1.0).abs() < 1e-3);
+        }
+
+        // 24-bit stereo PCM
+        let mut pcm24 = Vec::new();
+        pcm24.extend_from_slice(&[0x00, 0x00, 0x40]); // +0.5
+        pcm24.extend_from_slice(&[0x00, 0x00, 0xC0]); // -0.5
+        let w24 = encode_test_wav(WAV_FORMAT_PCM, 2, 48_000, 24, &pcm24);
+        let d24 = decode_wav_bytes(&w24, &budget);
+        assert!(d24.is_ok());
+        if let Ok(d) = d24 {
+            assert_eq!(d.frame_count, 1);
+            assert_eq!(d.channels, 2);
+            assert!((d.left[0] - 0.5).abs() < 1e-3);
+            assert!((d.right[0] + 0.5).abs() < 1e-3);
+        }
+
+        // 32-bit mono PCM
+        let mut pcm32 = Vec::new();
+        pcm32.extend_from_slice(&1_073_741_824i32.to_le_bytes()); // +0.5
+        let w32 = encode_test_wav(WAV_FORMAT_PCM, 1, 44_100, 32, &pcm32);
+        let d32 = decode_wav_bytes(&w32, &budget);
+        assert!(d32.is_ok());
+        if let Ok(d) = d32 {
+            assert!((d.left[0] - 0.5).abs() < 1e-5);
+        }
+
+        // 32-bit IEEE float stereo with NaN/Inf/subnormal scrubbing + clamp
+        let mut flt32 = Vec::new();
+        flt32.extend_from_slice(&f32::NAN.to_le_bytes());
+        flt32.extend_from_slice(&f32::INFINITY.to_le_bytes());
+        flt32.extend_from_slice(&2.5f32.to_le_bytes());
+        flt32.extend_from_slice(&f32::from_bits(1).to_le_bytes());
+        let wf = encode_test_wav(WAV_FORMAT_IEEE_FLOAT, 2, 44_100, 32, &flt32);
+        let df = decode_wav_bytes(&wf, &budget);
+        assert!(df.is_ok());
+        if let Ok(d) = df {
+            assert_eq!(d.left[0], 0.0);
+            assert_eq!(d.right[0], 0.0);
+            assert_eq!(d.left[1], 1.0);
+            assert_eq!(d.right[1], 0.0);
+        }
+
+        // Reject invalid header
+        assert_eq!(
+            decode_wav_bytes(b"NOT_A_WAV", &budget).err(),
+            Some(WavError::InvalidHeader)
+        );
+    }
+
+    #[test]
+    fn starter_kit_synthesizes_16_audible_clean_pads_and_scans_disk_wavs() {
+        let budget = MemoryBudget::new();
+        for pad in 0..STARTER_KIT_PAD_COUNT {
+            let wav = synthesize_starter_pad(pad);
+            assert!(wav.frame_count > 1_000);
+            let mut peak = 0.0f32;
+            for &s in wav.left.iter().chain(wav.right.iter()) {
+                assert!(s.is_finite());
+                assert!((-1.0..=1.0).contains(&s));
+                peak = peak.max(s.abs());
+            }
+            assert!(peak > 0.15, "starter pad {pad} too quiet: peak={peak}");
+        }
+
+        let pid = std::process::id();
+        let seq = WAV_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("sp16_wav_scan_{pid}_{seq}"));
+        let sub = dir.join("samples").join("drums");
+        assert!(fs::create_dir_all(&sub).is_ok());
+
+        let mut pcm16 = Vec::new();
+        for _ in 0..128 {
+            pcm16.extend_from_slice(&8_000i16.to_le_bytes());
+        }
+        let wav_bytes = encode_test_wav(WAV_FORMAT_PCM, 1, 44_100, 16, &pcm16);
+        assert!(fs::write(sub.join("user_kick.wav"), &wav_bytes).is_ok());
+
+        let mut model = AppModel::new();
+        let mut engine = AudioEngine::new();
+        let report = load_starter_kit_and_samples(&dir, &mut model, &mut engine, &budget, true);
+        assert_eq!(report.starter_pads_loaded, 16);
+        assert_eq!(report.disk_wavs_discovered, 1);
+        assert_eq!(report.disk_wavs_preloaded, 1);
+        assert!(model.sample_browser().entries.len() >= 17);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
