@@ -12,9 +12,9 @@ use sp16_core::{LampFrame, ScreenId, TouchPoint};
 
 pub use msg::{
     update, update_ui, ActiveDrag, BusesMode, BusesScreenTab, BusesSubTab, BusesTab, BusesView,
-    BusesViewMode, ClapGuiFrame, ConfirmDialogKind, DragKind, DragTarget, GlobalBusId,
-    HomeViewMode, KeyboardTarget, MixerViewMode, SeqSubmode, SoftwareKeyboardState, TrackChainNode,
-    UiEffects, UiMsg, UiState, UtilityPage, UtilityStorageSubView,
+    BusesViewMode, ClapGuiFrame, ConfirmDialogKind, CopyTargetKind, DragKind, DragTarget,
+    GlobalBusId, HomeViewMode, KeyboardTarget, MixerViewMode, SeqSubmode, SoftwareKeyboardState,
+    TrackChainNode, UiEffects, UiMsg, UiState, UtilityPage, UtilityStorageSubView,
 };
 pub use view::{view, view_ui, view_with_telemetry, FxVisualSnapshot, TelemetrySnapshot};
 
@@ -3037,5 +3037,244 @@ mod tests {
         let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Home));
         assert!(!ui.strip_param_popup_open);
         assert_eq!(ui.strip_param_idx, 0);
+    }
+
+    #[test]
+    fn pr7_copy_track_type_slice_motion_and_progress_popups() {
+        use crate::msg::WaveSliceMode;
+        let mut model = AppModel::new();
+        let mut ui = UiState::default();
+
+        // 1. COPY TARGET (Track + Rack 4x4 grids with colored top stripes).
+        for kind in [CopyTargetKind::Track, CopyTargetKind::Rack] {
+            let _ = update_ui(&mut model, &mut ui, UiMsg::OpenCopyPopup(kind));
+            assert_eq!(ui.copy_popup, Some(kind));
+            let snap = model.snapshot();
+            let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+            assert_plan_invariants(&plan);
+            assert_strict_band_and_zero_overlap(&plan);
+            assert!(plan.full_redraw);
+            assert!(plan_contains_text(&plan, kind.title()));
+            let prefix = kind.prefix();
+            for idx in [1u16, 8, 16] {
+                assert!(
+                    plan_contains_text(&plan, &format!("{prefix}{idx:02}")),
+                    "missing copy destination {prefix}{idx:02}"
+                );
+            }
+            let close_pt = require_target_center(&plan, UiMsg::CloseCopyPopup, "copy popup X");
+            assert_eq!(plan.hit_test(close_pt), Some(UiMsg::CloseCopyPopup));
+            let dest_pt = require_target_center(
+                &plan,
+                UiMsg::SelectCopyDestination(4),
+                "copy destination pad 5",
+            );
+            assert_eq!(
+                plan.hit_test(dest_pt),
+                Some(UiMsg::SelectCopyDestination(4))
+            );
+            let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(dest_pt));
+            assert!(ui.copy_popup.is_none());
+            let expected_toast = format!("COPIED TO {prefix}05");
+            assert_eq!(ui.toast_message.as_deref(), Some(expected_toast.as_str()));
+            assert_eq!(ui.toast_kind, 1);
+
+            let _ = update_ui(&mut model, &mut ui, UiMsg::OpenCopyPopup(kind));
+            let snap = model.snapshot();
+            let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+            let close_pt = require_target_center(&plan, UiMsg::CloseCopyPopup, "copy popup X");
+            let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(close_pt));
+            assert!(ui.copy_popup.is_none());
+        }
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::OpenCopyPopup(CopyTargetKind::Track),
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavigateBack);
+        assert!(ui.copy_popup.is_none());
+        assert_eq!(model.active_screen(), ScreenId::Home);
+
+        // 2. TRACK TYPE floating vertical picker.
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenTrackTypePopup);
+        assert!(ui.track_type_popup_open);
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        assert_plan_invariants(&plan);
+        assert_strict_band_and_zero_overlap(&plan);
+        assert!(plan.full_redraw);
+        for label in [
+            "TRACK TYPE",
+            "SAMPLE",
+            "THRU",
+            "MIDI",
+            "AS-1",
+            "CLAP INSTRUMENT",
+        ] {
+            assert!(
+                plan_contains_text(&plan, label),
+                "missing track type label {label}"
+            );
+        }
+        let close_pt = require_target_center(&plan, UiMsg::CloseTrackTypePopup, "track type X");
+        assert_eq!(plan.hit_test(close_pt), Some(UiMsg::CloseTrackTypePopup));
+        let row_pt = compact_target_center(&plan, UiMsg::SelectTrackType(2));
+        assert_eq!(plan.hit_test(row_pt), Some(UiMsg::SelectTrackType(2)));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(row_pt));
+        assert!(!ui.track_type_popup_open);
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenTrackTypePopup);
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        let close_pt = require_target_center(&plan, UiMsg::CloseTrackTypePopup, "track type X");
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(close_pt));
+        assert!(!ui.track_type_popup_open);
+
+        // 3. SLICE GRID floating picker.
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenSliceGridPopup);
+        assert!(ui.slice_grid_popup_open);
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        assert_plan_invariants(&plan);
+        assert_strict_band_and_zero_overlap(&plan);
+        assert!(plan.full_redraw);
+        for label in [
+            "SLICE GRID",
+            "4 SLICES",
+            "8 SLICES",
+            "16 SLICES",
+            "32 SLICES",
+            "64 SLICES",
+            "TRANSIENT AUTO",
+        ] {
+            assert!(
+                plan_contains_text(&plan, label),
+                "missing slice grid label {label}"
+            );
+        }
+        let close_pt = require_target_center(&plan, UiMsg::CloseSliceGridPopup, "slice grid X");
+        assert_eq!(plan.hit_test(close_pt), Some(UiMsg::CloseSliceGridPopup));
+        let row_pt = compact_target_center(&plan, UiMsg::SelectSliceGridCount(2));
+        assert_eq!(plan.hit_test(row_pt), Some(UiMsg::SelectSliceGridCount(2)));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(row_pt));
+        assert!(!ui.slice_grid_popup_open);
+        assert_eq!(ui.wave_slice_count, 16);
+        assert_eq!(ui.wave_slice_mode, WaveSliceMode::Grid);
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenSliceGridPopup);
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        let transient_pt = compact_target_center(&plan, UiMsg::SelectSliceGridCount(5));
+        assert_eq!(
+            plan.hit_test(transient_pt),
+            Some(UiMsg::SelectSliceGridCount(5))
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(transient_pt));
+        assert!(!ui.slice_grid_popup_open);
+        assert_eq!(ui.wave_slice_mode, WaveSliceMode::Transient);
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenSliceGridPopup);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavigateBack);
+        assert!(!ui.slice_grid_popup_open);
+        assert_eq!(model.active_screen(), ScreenId::Home);
+
+        // 4. ADD MOTION PARAMETER floating picker.
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenMotionParamPopup);
+        assert!(ui.motion_param_popup_open);
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        assert_plan_invariants(&plan);
+        assert_strict_band_and_zero_overlap(&plan);
+        assert!(plan.full_redraw);
+        for label in [
+            "ADD MOTION PARAMETER",
+            "LEVEL",
+            "PAN",
+            "PITCH",
+            "CUTOFF",
+            "RESONANCE",
+            "AMP DECAY",
+            "SEND A",
+            "SEND B",
+        ] {
+            assert!(
+                plan_contains_text(&plan, label),
+                "missing motion param label {label}"
+            );
+        }
+        let close_pt = require_target_center(&plan, UiMsg::CloseMotionParamPopup, "motion X");
+        assert_eq!(plan.hit_test(close_pt), Some(UiMsg::CloseMotionParamPopup));
+        let row_pt = compact_target_center(&plan, UiMsg::AddMotionParam(4));
+        assert_eq!(plan.hit_test(row_pt), Some(UiMsg::AddMotionParam(4)));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(row_pt));
+        assert!(!ui.motion_param_popup_open);
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenMotionParamPopup);
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        let close_pt = require_target_center(&plan, UiMsg::CloseMotionParamPopup, "motion X");
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(close_pt));
+        assert!(!ui.motion_param_popup_open);
+
+        // 5. PROGRESS MODAL compact centered card.
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::ShowProgressModal("RENDERING STEMS".to_owned(), 65),
+        );
+        assert_eq!(
+            ui.progress_modal.as_ref().map(|(t, p)| (t.as_str(), *p)),
+            Some(("RENDERING STEMS", 65))
+        );
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        assert_plan_invariants(&plan);
+        assert_strict_band_and_zero_overlap(&plan);
+        assert!(plan.full_redraw);
+        assert!(plan_contains_text(&plan, "RENDERING STEMS"));
+        assert!(plan_contains_text(&plan, "65%"));
+        assert_eq!(
+            plan.hit_test(TouchPoint::new_clamped(400, 240)),
+            Some(UiMsg::NoOp)
+        );
+
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::ShowProgressModal("EXPORTING".to_owned(), 250),
+        );
+        assert_eq!(
+            ui.progress_modal.as_ref().map(|(t, p)| (t.as_str(), *p)),
+            Some(("EXPORTING", 100))
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::HideProgressModal);
+        assert!(ui.progress_modal.is_none());
+
+        // NavigateBack & NavScreen reset all PR #7 popups cleanly.
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::ShowProgressModal("RENDERING".to_owned(), 50),
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavigateBack);
+        assert!(ui.progress_modal.is_none());
+        assert_eq!(model.active_screen(), ScreenId::Home);
+
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::OpenCopyPopup(CopyTargetKind::Rack),
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Mixer));
+        assert!(ui.copy_popup.is_none());
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenTrackTypePopup);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Home));
+        assert!(!ui.track_type_popup_open);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenSliceGridPopup);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Home));
+        assert!(!ui.slice_grid_popup_open);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenMotionParamPopup);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Home));
+        assert!(!ui.motion_param_popup_open);
     }
 }

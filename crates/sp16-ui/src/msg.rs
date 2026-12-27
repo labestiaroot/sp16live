@@ -446,6 +446,31 @@ impl ConfirmDialogKind {
     }
 }
 
+/// Destination scope for the floating Copy Target popup (`COPY TO TRACK` / `COPY TO RACK`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum CopyTargetKind {
+    Track,
+    Rack,
+}
+
+impl CopyTargetKind {
+    #[inline]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Track => "COPY TO TRACK",
+            Self::Rack => "COPY TO RACK",
+        }
+    }
+
+    #[inline]
+    pub const fn prefix(self) -> &'static str {
+        match self {
+            Self::Track => "T",
+            Self::Rack => "R",
+        }
+    }
+}
+
 /// Pure UI-session transient state (zero hardware/IO, deterministic, multi-instance safe).
 #[derive(Clone, PartialEq, Debug)]
 pub struct UiState {
@@ -491,6 +516,11 @@ pub struct UiState {
     pub sidechain_source_idx: u8,
     pub strip_param_popup_open: bool,
     pub strip_param_idx: u8,
+    pub copy_popup: Option<CopyTargetKind>,
+    pub track_type_popup_open: bool,
+    pub slice_grid_popup_open: bool,
+    pub motion_param_popup_open: bool,
+    pub progress_modal: Option<(String, u8)>,
     pub confirm_dialog: Option<ConfirmDialogKind>,
     pub toast_message: Option<String>,
     pub toast_kind: u8,
@@ -552,6 +582,11 @@ impl UiState {
             sidechain_source_idx: 0,
             strip_param_popup_open: false,
             strip_param_idx: 0,
+            copy_popup: None,
+            track_type_popup_open: false,
+            slice_grid_popup_open: false,
+            motion_param_popup_open: false,
+            progress_modal: None,
             confirm_dialog: None,
             toast_message: None,
             toast_kind: 0,
@@ -988,6 +1023,22 @@ pub enum UiMsg {
     AcceptConfirmDialog,
     ShowToast(String, u8),
     DismissToast,
+
+    // --- PR #7 Remaining Live Floating Popups ---
+    OpenCopyPopup(CopyTargetKind),
+    CloseCopyPopup,
+    SelectCopyDestination(u8),
+    OpenTrackTypePopup,
+    CloseTrackTypePopup,
+    SelectTrackType(u8),
+    OpenSliceGridPopup,
+    CloseSliceGridPopup,
+    SelectSliceGridCount(u8),
+    OpenMotionParamPopup,
+    CloseMotionParamPopup,
+    AddMotionParam(u8),
+    ShowProgressModal(String, u8),
+    HideProgressModal,
 }
 
 /// Pure Elm/TEA stateless reducer transforming `AppModel` in response to `UiMsg`.
@@ -1373,6 +1424,22 @@ fn apply_track_chain_node(model: &mut AppModel, node: TrackChainNode) {
     }
 }
 
+fn dismiss_modal_popups(ui: &mut UiState) {
+    ui.keyboard.open = false;
+    ui.preset_popup_open = false;
+    ui.project_popup_open = false;
+    ui.bpm_popup_open = false;
+    ui.scale_popup_open = false;
+    ui.sidechain_popup_open = false;
+    ui.strip_param_popup_open = false;
+    ui.copy_popup = None;
+    ui.track_type_popup_open = false;
+    ui.slice_grid_popup_open = false;
+    ui.motion_param_popup_open = false;
+    ui.progress_modal = None;
+    ui.confirm_dialog = None;
+}
+
 fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects {
     let mut effects = UiEffects::default();
 
@@ -1388,6 +1455,11 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.sidechain_source_idx = 0;
             ui.strip_param_popup_open = false;
             ui.strip_param_idx = 0;
+            ui.copy_popup = None;
+            ui.track_type_popup_open = false;
+            ui.slice_grid_popup_open = false;
+            ui.motion_param_popup_open = false;
+            ui.progress_modal = None;
             ui.confirm_dialog = None;
             ui.active_drag = None;
             if screen == ScreenId::FxBuses {
@@ -1638,6 +1710,11 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             let had_project_popup = ui.project_popup_open;
             let had_sidechain_popup = ui.sidechain_popup_open;
             let had_strip_param_popup = ui.strip_param_popup_open;
+            let had_copy_popup = ui.copy_popup.is_some();
+            let had_track_type_popup = ui.track_type_popup_open;
+            let had_slice_grid_popup = ui.slice_grid_popup_open;
+            let had_motion_param_popup = ui.motion_param_popup_open;
+            let had_progress_modal = ui.progress_modal.is_some();
             let had_confirm_dialog = ui.confirm_dialog.is_some();
             ui.preset_popup_open = false;
             ui.project_popup_open = false;
@@ -1645,11 +1722,21 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.sidechain_source_idx = 0;
             ui.strip_param_popup_open = false;
             ui.strip_param_idx = 0;
+            ui.copy_popup = None;
+            ui.track_type_popup_open = false;
+            ui.slice_grid_popup_open = false;
+            ui.motion_param_popup_open = false;
+            ui.progress_modal = None;
             ui.confirm_dialog = None;
             if had_preset_popup
                 || had_project_popup
                 || had_sidechain_popup
                 || had_strip_param_popup
+                || had_copy_popup
+                || had_track_type_popup
+                || had_slice_grid_popup
+                || had_motion_param_popup
+                || had_progress_modal
                 || had_confirm_dialog
             {
                 // BACK closes the active floating modal without navigating away.
@@ -1783,6 +1870,11 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.project_popup_open = false;
             ui.sidechain_popup_open = false;
             ui.strip_param_popup_open = false;
+            ui.copy_popup = None;
+            ui.track_type_popup_open = false;
+            ui.slice_grid_popup_open = false;
+            ui.motion_param_popup_open = false;
+            ui.progress_modal = None;
             ui.confirm_dialog = None;
             ui.fx_presets_open = false;
             ui.preset_popup_open = true;
@@ -2075,6 +2167,11 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.project_popup_open = false;
             ui.sidechain_popup_open = false;
             ui.strip_param_popup_open = false;
+            ui.copy_popup = None;
+            ui.track_type_popup_open = false;
+            ui.slice_grid_popup_open = false;
+            ui.motion_param_popup_open = false;
+            ui.progress_modal = None;
             ui.confirm_dialog = None;
             ui.bpm_popup_open = true;
         }
@@ -2109,6 +2206,11 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.project_popup_open = false;
             ui.sidechain_popup_open = false;
             ui.strip_param_popup_open = false;
+            ui.copy_popup = None;
+            ui.track_type_popup_open = false;
+            ui.slice_grid_popup_open = false;
+            ui.motion_param_popup_open = false;
+            ui.progress_modal = None;
             ui.confirm_dialog = None;
             ui.scale_popup_open = true;
         }
@@ -3211,6 +3313,11 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.preset_popup_open = false;
             ui.sidechain_popup_open = false;
             ui.strip_param_popup_open = false;
+            ui.copy_popup = None;
+            ui.track_type_popup_open = false;
+            ui.slice_grid_popup_open = false;
+            ui.motion_param_popup_open = false;
+            ui.progress_modal = None;
             ui.confirm_dialog = None;
             ui.fx_presets_open = false;
             ui.project_popup_open = true;
@@ -3289,6 +3396,11 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.bpm_popup_open = false;
             ui.scale_popup_open = false;
             ui.strip_param_popup_open = false;
+            ui.copy_popup = None;
+            ui.track_type_popup_open = false;
+            ui.slice_grid_popup_open = false;
+            ui.motion_param_popup_open = false;
+            ui.progress_modal = None;
             ui.confirm_dialog = None;
             ui.sidechain_popup_open = true;
         }
@@ -3320,6 +3432,11 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.bpm_popup_open = false;
             ui.scale_popup_open = false;
             ui.sidechain_popup_open = false;
+            ui.copy_popup = None;
+            ui.track_type_popup_open = false;
+            ui.slice_grid_popup_open = false;
+            ui.motion_param_popup_open = false;
+            ui.progress_modal = None;
             ui.confirm_dialog = None;
             ui.strip_param_popup_open = true;
         }
@@ -3338,6 +3455,11 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.scale_popup_open = false;
             ui.sidechain_popup_open = false;
             ui.strip_param_popup_open = false;
+            ui.copy_popup = None;
+            ui.track_type_popup_open = false;
+            ui.slice_grid_popup_open = false;
+            ui.motion_param_popup_open = false;
+            ui.progress_modal = None;
             ui.confirm_dialog = Some(kind);
         }
         UiMsg::CancelConfirmDialog => {
@@ -3364,6 +3486,87 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.toast_kind = 0;
         }
 
+        // --- PR #7 Remaining Live Floating Popups ---
+        UiMsg::OpenCopyPopup(kind) => {
+            dismiss_modal_popups(ui);
+            ui.copy_popup = Some(kind);
+        }
+        UiMsg::CloseCopyPopup => {
+            ui.copy_popup = None;
+        }
+        UiMsg::SelectCopyDestination(idx) => {
+            let clamped = idx.min((TRACK_COUNT as u8).saturating_sub(1));
+            if let Some(kind) = ui.copy_popup.take() {
+                ui.toast_message = Some(format!(
+                    "COPIED TO {}{:02}",
+                    kind.prefix(),
+                    u16::from(clamped) + 1
+                ));
+                ui.toast_kind = 1;
+            }
+        }
+        UiMsg::OpenTrackTypePopup => {
+            dismiss_modal_popups(ui);
+            ui.track_type_popup_open = true;
+        }
+        UiMsg::CloseTrackTypePopup => {
+            ui.track_type_popup_open = false;
+        }
+        UiMsg::SelectTrackType(_idx) => {
+            ui.track_type_popup_open = false;
+        }
+        UiMsg::OpenSliceGridPopup => {
+            dismiss_modal_popups(ui);
+            ui.slice_grid_popup_open = true;
+        }
+        UiMsg::CloseSliceGridPopup => {
+            ui.slice_grid_popup_open = false;
+        }
+        UiMsg::SelectSliceGridCount(idx) => {
+            match idx.min(5) {
+                0 => {
+                    ui.wave_slice_count = 4;
+                    ui.wave_slice_mode = WaveSliceMode::Grid;
+                }
+                1 => {
+                    ui.wave_slice_count = 8;
+                    ui.wave_slice_mode = WaveSliceMode::Grid;
+                }
+                2 => {
+                    ui.wave_slice_count = 16;
+                    ui.wave_slice_mode = WaveSliceMode::Grid;
+                }
+                3 => {
+                    ui.wave_slice_count = 32;
+                    ui.wave_slice_mode = WaveSliceMode::Grid;
+                }
+                4 => {
+                    ui.wave_slice_count = 64;
+                    ui.wave_slice_mode = WaveSliceMode::Grid;
+                }
+                _ => {
+                    ui.wave_slice_mode = WaveSliceMode::Transient;
+                }
+            }
+            ui.slice_grid_popup_open = false;
+        }
+        UiMsg::OpenMotionParamPopup => {
+            dismiss_modal_popups(ui);
+            ui.motion_param_popup_open = true;
+        }
+        UiMsg::CloseMotionParamPopup => {
+            ui.motion_param_popup_open = false;
+        }
+        UiMsg::AddMotionParam(_idx) => {
+            ui.motion_param_popup_open = false;
+        }
+        UiMsg::ShowProgressModal(title, pct) => {
+            ui.progress_modal = Some((title, pct.min(100)));
+        }
+        UiMsg::HideProgressModal => {
+            ui.progress_modal = None;
+        }
+
         // --- Wave 2A On-Screen Software Keyboard ---
         UiMsg::OpenKeyboard(target) => {
             ui.preset_popup_open = false;
@@ -3372,6 +3575,11 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.scale_popup_open = false;
             ui.sidechain_popup_open = false;
             ui.strip_param_popup_open = false;
+            ui.copy_popup = None;
+            ui.track_type_popup_open = false;
+            ui.slice_grid_popup_open = false;
+            ui.motion_param_popup_open = false;
+            ui.progress_modal = None;
             ui.confirm_dialog = None;
             ui.keyboard.open = true;
             ui.keyboard.target = Some(target);
