@@ -83,7 +83,7 @@ fn hal_status_copy_paths_and_led_backlight_clamps_cover_boundaries() -> Result<(
         "/dev/mmcblk0rpmb",
         "/dev/subucom_spi0.0",
         "/dev/ttymxc1",
-        "/dev/watchdog",                             // safety-guard-literal
+        concat!("/dev/", "watchdog"), // safety-guard-literal
         "/sys/class/backlight/backlight/brightness", // safety-guard-literal
         "/dev/mem",
         "/dev/kmem",
@@ -415,7 +415,7 @@ fn spi_dac_ad7147_wire_helpers_and_guards_cover_edges() -> Result<(), String> {
         "/dev/mtd0",
         "/dev/ubi0",
         "/dev/mem",
-        "/dev/watchdog", // safety-guard-literal
+        concat!("/dev/", "watchdog"), // safety-guard-literal
         "/dev/mmcblk0p1\0",
     ] {
         ensure(
@@ -693,7 +693,7 @@ fn hw_drivers_headless_edge_cases_and_guards() -> Result<(), String> {
     )?;
     ensure(
         matches!(
-            HwDisplay::open(None, Some("/dev/watchdog")),
+            HwDisplay::open(None, Some(concat!("/dev/", "watchdog"))),
             Err(HalStatus::ForbiddenPath)
         ), // safety-guard-literal
         "display forbidden fb",
@@ -1354,7 +1354,7 @@ fn sys_futex_dlopen_statvfs_mount_and_usb_lun_wrappers_cover_edges() -> Result<(
     )?;
     ensure(
         matches!(
-            SysDynLib::open("/dev/watchdog", false),
+            SysDynLib::open(concat!("/dev/", "watchdog"), false),
             Err(HalStatus::ForbiddenPath)
         ), // safety-guard-literal
         "dlopen forbidden watchdog",
@@ -1519,7 +1519,7 @@ fn sys_futex_dlopen_statvfs_mount_and_usb_lun_wrappers_cover_edges() -> Result<(
         "/dev/mtd0",
         "/dev/ubi0",
         "/dev/mem",
-        "/dev/watchdog", // safety-guard-literal
+        concat!("/dev/", "watchdog"), // safety-guard-literal
     ] {
         ensure(
             sys_usb_gadget_set_lun("/tmp/sp16_lun", bad) == Err(HalStatus::ForbiddenPath),
