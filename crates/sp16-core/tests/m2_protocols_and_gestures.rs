@@ -17,7 +17,7 @@ use sp16_core::{
     PRO_DJ_LINK_MAGIC, PRO_DJ_LINK_MAGIC_LEN, PRO_DJ_LINK_MAX_PACKET_LEN, PRO_DJ_LINK_NAME_LEN,
     PRO_DJ_LINK_NEUTRAL_PITCH, PRO_DJ_LINK_STATUS_MIN_LEN, PRO_DJ_LINK_STATUS_PORT,
     PRO_DJ_LINK_SUBTYPE_BEAT, PRO_DJ_LINK_SUBTYPE_KEEPALIVE, PRO_DJ_LINK_SUBTYPE_STATUS,
-    PRO_DJ_LINK_UNKNOWN_BPM_X100, SYNC_GUARD_MAX_BPM_X100, SYNC_GUARD_MAX_STEP_BPM_X100,
+    PRO_DJ_LINK_UNKNOWN_BPM_X100, SYNC_GUARD_MAX_BPM_X100, SYNC_GUARD_MAX_STEP_PERCENT,
     SYNC_GUARD_MIN_BPM_X100,
 };
 
@@ -45,9 +45,9 @@ fn prodjlink_constants_and_all_three_packet_types_roundtrip_cleanly() {
     assert_eq!(PRO_DJ_LINK_MAGIC_LEN, 10);
     assert_eq!(PRO_DJ_LINK_FLOOD_MAX_PKTS, 200);
     assert_eq!(PRO_DJ_LINK_FLOOD_WINDOW_US, 5_000);
-    assert_eq!(SYNC_GUARD_MIN_BPM_X100, 2_000);
-    assert_eq!(SYNC_GUARD_MAX_BPM_X100, 30_000);
-    assert_eq!(SYNC_GUARD_MAX_STEP_BPM_X100, 1_500);
+    assert_eq!(SYNC_GUARD_MIN_BPM_X100, 4_000);
+    assert_eq!(SYNC_GUARD_MAX_BPM_X100, 22_000);
+    assert_eq!(SYNC_GUARD_MAX_STEP_PERCENT, 15);
 
     // KeepAlive (port 50000): link-local 169.254.16.16/16 + NUL-padded ASCII name.
     let mut ka_buf = [0u8; PRO_DJ_LINK_BEAT_LEN];
@@ -370,34 +370,34 @@ fn prodjlink_sync_guard_enforces_stage_lock_bpm_bounds_jump_spikes_and_flood_cap
     assert_eq!(guard.evaluate_packet(&keepalive, 3_000), Ok(None));
     assert_eq!(guard.current_bpm_x100(), 12_800);
 
-    // Unlock STAGE_LOCK: SYNC_GUARD enforces 20..=300 BPM and <= +/-15.00 BPM jump limit.
+    // Unlock STAGE_LOCK: SYNC_GUARD enforces 40..=220 BPM and <= 15% relative jump limit.
     guard.set_stage_lock(false);
     assert_eq!(guard.allow_transport_change(), Ok(()));
 
-    // Reject > +15.00 BPM spike (128.00 -> 143.01 BPM).
+    // Reject > +15% spike (128.00 -> 147.21 BPM; 12_800 * 15 / 100 = 1_920).
     assert_eq!(
-        guard.evaluate_bpm(14_301),
+        guard.evaluate_bpm(14_721),
         Err(SyncGuardError::BpmJumpRejected {
             current_bpm_x100: 12_800,
-            incoming_bpm_x100: 14_301,
-            delta_x100: 1_501,
+            incoming_bpm_x100: 14_721,
+            delta_x100: 1_921,
         })
     );
     assert_eq!(guard.current_bpm_x100(), 12_800);
 
-    // Reject > -15.00 BPM spike (128.00 -> 112.99 BPM).
+    // Reject > -15% spike (128.00 -> 108.79 BPM).
     assert_eq!(
-        guard.evaluate_bpm(11_299),
+        guard.evaluate_bpm(10_879),
         Err(SyncGuardError::BpmJumpRejected {
             current_bpm_x100: 12_800,
-            incoming_bpm_x100: 11_299,
-            delta_x100: 1_501,
+            incoming_bpm_x100: 10_879,
+            delta_x100: 1_921,
         })
     );
     assert_eq!(guard.current_bpm_x100(), 12_800);
 
-    // Reject out-of-range BPMs (0, < 20.00, > 300.00, 0xFFFF sentinel).
-    for bad_bpm in [0u16, 1_999, 30_001, PRO_DJ_LINK_UNKNOWN_BPM_X100] {
+    // Reject out-of-range BPMs (0, < 40.00, > 220.00, 0xFFFF sentinel).
+    for bad_bpm in [0u16, 3_999, 22_001, PRO_DJ_LINK_UNKNOWN_BPM_X100] {
         assert_eq!(
             guard.evaluate_bpm(bad_bpm),
             Err(SyncGuardError::BpmOutOfRange { bpm_x100: bad_bpm })
@@ -405,9 +405,9 @@ fn prodjlink_sync_guard_enforces_stage_lock_bpm_bounds_jump_spikes_and_flood_cap
         assert_eq!(guard.current_bpm_x100(), 12_800);
     }
 
-    // Exact boundary +/-15.00 BPM steps succeed.
-    assert_eq!(guard.evaluate_bpm(14_300), Ok(14_300));
-    assert_eq!(guard.current_bpm_x100(), 14_300);
+    // Exact boundary +/-15% steps succeed.
+    assert_eq!(guard.evaluate_bpm(14_720), Ok(14_720));
+    assert_eq!(guard.current_bpm_x100(), 14_720);
     assert_eq!(guard.evaluate_bpm(12_800), Ok(12_800));
     assert_eq!(guard.current_bpm_x100(), 12_800);
 

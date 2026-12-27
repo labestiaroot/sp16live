@@ -145,6 +145,8 @@ pub struct RtTelemetry {
     pub budget_state: BudgetGovernorState,
     /// Total 64-frame audio blocks processed since engine reset.
     pub blocks_processed: u64,
+    /// RT sequencer transport position in `960`-PPQ ticks (`0` on Stop/Start).
+    pub global_tick: u64,
     /// Cumulative rack-blocks actually processed (excludes zero-cost gated muted racks).
     pub racks_processed_blocks: u64,
     /// Most recent 32-bin Hann-windowed FFT spectrum snapshot from `StudioEqFx`.
@@ -177,6 +179,7 @@ impl Default for RtTelemetry {
             xrun_count: 0,
             budget_state: BudgetGovernorState::Nominal,
             blocks_processed: 0,
+            global_tick: 0,
             racks_processed_blocks: 0,
             last_eq_spectrum: [0.0; 32],
             focused_fx_visual: FxVisualSnapshot::empty(),
@@ -194,7 +197,13 @@ impl Default for RtTelemetry {
 pub enum RtCommand {
     // Transport & global timing
     Play,
+    /// Resume transport without resetting `global_tick` (MIDI Continue `0xFB`).
+    Continue,
     Stop,
+    /// Seek RT sequencer to a MIDI Song Position Pointer (`16th-note` beat count).
+    SetSongPosition {
+        beats_16th: u16,
+    },
     SetBpmX100(u32),
     Panic,
     /// Global Panic (`SHIFT + STOP`): 16-sample anti-click fade on all voices and full

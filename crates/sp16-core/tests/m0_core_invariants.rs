@@ -1129,22 +1129,22 @@ fn panel_tx_rx_crc_swab32_and_power_independence_invariants() {
 
     let sealed = tx.seal();
     assert_eq!(sealed[0], PANEL_TX_HEADER);
-    // Verified SP-16 hardware SSOT: pads_rgb[0..16] -> TX[1..=48], step_rgb[0..16] -> TX[49..=96]
-    // pads_rgb[0] -> TX[1..=3] ([100, 0, 255] clamped to [74, 0, 74])
-    assert_eq!(sealed[1], 74);
-    assert_eq!(sealed[2], 0);
+    // Verified SP-16 M1 IC8005 SSOT: step_rgb[0..16] -> TX[1..=48], pads_rgb[0..16] -> TX[49..=96]
+    // step_rgb[0] -> TX[1..=3] ([0, 80, 74] clamped to [0, 74, 74])
+    assert_eq!(sealed[1], 0);
+    assert_eq!(sealed[2], 74);
     assert_eq!(sealed[3], 74);
-    // pads_rgb[1] -> TX[4..=6] ([100, 3, 255] clamped to [74, 3, 74])
-    assert_eq!(sealed[4], 74);
-    assert_eq!(sealed[5], 3);
+    // step_rgb[1] -> TX[4..=6] ([6, 80, 74] clamped to [6, 74, 74])
+    assert_eq!(sealed[4], 6);
+    assert_eq!(sealed[5], 74);
     assert_eq!(sealed[6], 74);
-    // step_rgb[0] -> TX[49..=51] ([0, 80, 74] clamped to [0, 74, 74])
-    assert_eq!(sealed[49], 0);
-    assert_eq!(sealed[50], 74);
+    // pads_rgb[0] -> TX[49..=51] ([100, 0, 255] clamped to [74, 0, 74])
+    assert_eq!(sealed[49], 74);
+    assert_eq!(sealed[50], 0);
     assert_eq!(sealed[51], 74);
-    // step_rgb[1] -> TX[52..=54] ([6, 80, 74] clamped to [6, 74, 74])
-    assert_eq!(sealed[52], 6);
-    assert_eq!(sealed[53], 74);
+    // pads_rgb[1] -> TX[52..=54] ([100, 3, 255] clamped to [74, 3, 74])
+    assert_eq!(sealed[52], 74);
+    assert_eq!(sealed[53], 3);
     assert_eq!(sealed[54], 74);
     // set_led(95, 50) -> TX[96]
     assert_eq!(sealed[96], 50);

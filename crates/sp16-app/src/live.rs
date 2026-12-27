@@ -9,7 +9,7 @@
 //!   `BOOT-CONTRACT v0.2` exit (`/run/sp16-next`).
 //! - **Core 1 (`ForkJoin` + `DiskStreamer`):** Lazy-wake parallel rack DSP inside `AudioEngine`
 //!   plus Core 1 background `DiskStreamer` for samples `>= 60 s`.
-//! - **Core 2 (`panel-io`, `SCHED_FIFO 90` + bounded `3 ms` sleep):** Verified active-HIGH
+//! - **Core 2 (`panel-io`, `SCHED_FIFO 90` + bounded `3 ms` sleep):** Verified active-LOW
 //!   37-button `ButtonEdgeTracker` + active-LOW `POWER` `PowerKeyDebouncer`, `Tap`/`Hold`/
 //!   `DoubleTap`/`LongPress` gesture FSM, `EncoderDeltaTracker` + `EncoderAccel`, mode-aware
 //!   `PadVelocityTracker` (+ Aftertouch & Note-Off), `PotDecoder` (all 3 pots), `DSX1128`
@@ -71,8 +71,9 @@ use sp16_core::{
     MemoryBudget, MidiMessage, PadMode, PanelRxFrame, PanelTxFrame, PatternId, PowerKeyDebouncer,
     PowerKeyEvent, ProDjLinkPacket, RackId, RawMidiParser, RtFocusWord, ScreenId, SendBusId,
     StaleMidiFilter, StepIdx, SyncGuard, TouchCalibration, TouchEvent, TouchPoint, TrackId, MIB,
-    PANEL_FRAME_LEN, PRO_DJ_LINK_BEAT_LEN, PRO_DJ_LINK_BEAT_PORT, PRO_DJ_LINK_KEEPALIVE_PORT,
-    PRO_DJ_LINK_MAX_PACKET_LEN, PRO_DJ_LINK_STATUS_PORT, RACK_COUNT, TRACK_COUNT,
+    PANEL_FRAME_LEN, PPQ_PER_QUARTER, PRO_DJ_LINK_BEAT_LEN, PRO_DJ_LINK_BEAT_PORT,
+    PRO_DJ_LINK_KEEPALIVE_PORT, PRO_DJ_LINK_MAX_PACKET_LEN, PRO_DJ_LINK_STATUS_PORT, RACK_COUNT,
+    TRACK_COUNT,
 };
 use sp16_dsp::{
     AhdsrParams, DelayMode, FxParams, LfoMode as DspLfoMode, LfoShape as DspLfoShape, ModDest,
@@ -107,12 +108,14 @@ use sp16_seq::{
     StepEvent, StepKind as SeqStepKind, TrigCondition as SeqTrigCondition,
 };
 use sp16_ui::{
-    update_ui, view_ui, FxVisualSnapshot as UiFxVisualSnapshot, RectI16, TelemetrySnapshot,
-    UiEffects, UiMsg, UiState, SCREEN_H, SCREEN_W,
+    update_ui, view_ui, FxVisualSnapshot as UiFxVisualSnapshot, KeyboardTarget, RectI16,
+    TelemetrySnapshot, UiEffects, UiMsg, UiState, SCREEN_H, SCREEN_W,
 };
 
 pub const AUDIO_BLOCK_FRAMES: usize = 64;
 pub const AUDIO_SAMPLE_RATE_HZ: u32 = 44_100;
+/// Ticks per `16th`-note sequencer step (`960 PPQ / 4`).
+const SEQ_STEP_TICKS: u64 = (PPQ_PER_QUARTER / 4) as u64;
 const PANEL_TICK_SLEEP_US: u32 = 3_000;
 const AUDIO_HEADLESS_SLEEP_US: u32 = 1_451;
 const UI_CHANNEL_CAPACITY: usize = 256;
@@ -429,17 +432,9 @@ impl TelemetryAggregator {
         ui.master_vu_r = mr;
         ui.master_peak_hold = self.master_hold;
 
-        // Compute deterministic Bar:Beat:Step playhead from audio block clock & BPM.
-        let bpm = (f64::from(model.bpm_x100()) / 100.0).clamp(20.0, 300.0);
-        let frames_per_step = (f64::from(AUDIO_SAMPLE_RATE_HZ) * 60.0 / bpm) / 4.0;
-        let total_frames = rt
-            .blocks_processed
-            .saturating_mul(AUDIO_BLOCK_FRAMES as u64) as f64;
-        let abs_step = if model.is_playing() && frames_per_step > 1.0 {
-            (total_frames / frames_per_step) as u64
-        } else {
-            0
-        };
+        // Derive deterministic Bar:Beat:Step playhead from RT sequencer `global_tick`
+        // (never from `blocks_processed`, which advances even while transport is stopped).
+        let abs_step = rt_playhead_abs_step(rt, model.is_playing());
         let step_in_64 = (abs_step % 64) as u8;
         ui.playhead_step = step_in_64;
         ui.bar = ((abs_step / 16) + 1).min(999) as u16;
@@ -451,6 +446,15 @@ impl TelemetryAggregator {
         ui.ram_budget_mib = 832;
         self.detected_input_bpm = rt.detected_input_bpm;
         ui
+    }
+}
+
+/// Converts the RT sequencer `global_tick` (`960 PPQ`) into an absolute `16th`-note step.
+fn rt_playhead_abs_step(rt: &RtTelemetry, playing: bool) -> u64 {
+    if playing {
+        rt.global_tick / SEQ_STEP_TICKS.max(1)
+    } else {
+        0
     }
 }
 
@@ -2375,7 +2379,7 @@ struct ButtonTrackSlot {
 }
 
 /// Stateful `Tap` / `Hold` / `DoubleTap` / `LongPress` gesture state machine for all
-/// active-HIGH SP-16 panel keys (`PANEL_BUTTON_MAP`), preserving `INV-V3-04` (zero hidden
+/// active-LOW SP-16 panel keys (`PANEL_BUTTON_MAP`), preserving `INV-V3-04` (zero hidden
 /// timers on `HomeBtn`: immediate Tap on press!).
 #[derive(Clone, Debug)]
 pub struct PanelGestureState {
@@ -2761,9 +2765,13 @@ struct SharedPanelConfig {
     strip_mode: AtomicU8,
     strip_hold: AtomicBool,
     seq_page: AtomicU8,
-    midi_flags: AtomicU8, // bit0=din_in, 1=din_out, 2=usb_in, 3=usb_out, 4=clk_tx, 5=clk_rx
+    /// bit0=din_in, 1=din_out, 2=usb_in, 3=usb_out, 4=clk_tx, 5=clk_rx,
+    /// 6=transport_rx, 7=transport_tx.
+    midi_flags: AtomicU8,
     rack_layer_view: AtomicBool,
     live_rec_armed: AtomicBool,
+    /// True when Core 0 is in a Rename/Color pad context (`SHIFT + Pad` swatch selection).
+    rename_or_color_ctx: AtomicBool,
     xy_strip_enabled: AtomicBool,
     xy_fx: Mutex<sp16_model::XyFxParams>,
 }
@@ -2777,6 +2785,7 @@ impl SharedPanelConfig {
             midi_flags: AtomicU8::new(pack_midi_flags(model.midi())),
             rack_layer_view: AtomicBool::new(model.rack_layer_view()),
             live_rec_armed: AtomicBool::new(false),
+            rename_or_color_ctx: AtomicBool::new(false),
             xy_strip_enabled: AtomicBool::new(model.xy_fx().strip_enabled),
             xy_fx: Mutex::new(*model.xy_fx()),
         };
@@ -2801,6 +2810,10 @@ impl SharedPanelConfig {
         }
     }
 
+    fn set_rename_or_color_context(&self, active: bool) {
+        self.rename_or_color_ctx.store(active, Ordering::Relaxed);
+    }
+
     fn midi_config(&self) -> MidiConfig {
         let f = self.midi_flags.load(Ordering::Relaxed);
         MidiConfig {
@@ -2810,6 +2823,8 @@ impl SharedPanelConfig {
             usb_b_out: (f & 0x08) != 0,
             clock_tx: (f & 0x10) != 0,
             clock_rx: (f & 0x20) != 0,
+            transport_rx: (f & 0x40) != 0,
+            transport_tx: (f & 0x80) != 0,
         }
     }
 }
@@ -2822,6 +2837,65 @@ fn pack_midi_flags(m: &MidiConfig) -> u8 {
         | (u8::from(m.usb_b_out) << 3)
         | (u8::from(m.clock_tx) << 4)
         | (u8::from(m.clock_rx) << 5)
+        | (u8::from(m.transport_rx) << 6)
+        | (u8::from(m.transport_tx) << 7)
+}
+
+/// Returns `true` if an outgoing RT MIDI event is permitted by `MidiConfig`:
+/// `Clock` requires `clock_tx`, Transport (`Start/Continue/Stop/SPP`) requires `transport_tx`.
+fn midi_out_event_allowed(ev: &MidiOutEvent, cfg: &MidiConfig) -> bool {
+    if matches!(ev, MidiOutEvent::Clock { .. }) {
+        return cfg.clock_tx;
+    }
+    if matches!(
+        ev,
+        MidiOutEvent::Start
+            | MidiOutEvent::Continue
+            | MidiOutEvent::Stop
+            | MidiOutEvent::SongPositionPointer { .. }
+            | MidiOutEvent::SongPosition { .. }
+    ) {
+        return cfg.transport_tx;
+    }
+    true
+}
+
+/// Returns `true` when the UI is currently in a Rename / Color sheet context where
+/// `SHIFT + Pad 1..16` selects a swatch rather than being suppressed as a no-op.
+fn is_rename_or_color_context(ui: &UiState) -> bool {
+    ui.keyboard.open
+        && matches!(
+            ui.keyboard.target,
+            Some(KeyboardTarget::RenameTrack | KeyboardTarget::RenameRack)
+        )
+}
+
+/// Returns `true` when a Pad `NoteOn` should proceed (suppressed on `SHIFT + Pad`
+/// outside Rename/Color context to prevent accidental audio triggers).
+fn pad_noteon_allowed(shift_held: bool, in_rename_or_color_context: bool) -> bool {
+    !shift_held || in_rename_or_color_context
+}
+
+/// Dispatches `HOLD MUTE + Pad N`: Solo toggle on Rack layer or Track layer.
+fn dispatch_hold_mute_pad(rack_layer_view: bool, pad: u8, ui_tx: &SyncSender<Core2Event>) {
+    let msg = if rack_layer_view {
+        UiMsg::ToggleRackSolo(RackId::clamped(pad))
+    } else {
+        UiMsg::ToggleTrackSolo(TrackId::clamped(pad))
+    };
+    let _ = ui_tx.try_send(Core2Event::Ui(msg));
+}
+
+/// Dispatches `BAR 1..4`: `SHIFT + BAR` sets pattern length (`16/32/48/64`),
+/// while plain `BAR` selects the sequencer page (`0..=3`).
+fn dispatch_bar_button(bar_idx: u8, shift_held: bool, ui_tx: &SyncSender<Core2Event>) {
+    let clamped_bar = bar_idx.min(3);
+    let msg = if shift_held {
+        UiMsg::SetTrackPatternLength((clamped_bar + 1) * 16)
+    } else {
+        UiMsg::SetSequencerPage(clamped_bar)
+    };
+    let _ = ui_tx.try_send(Core2Event::Ui(msg));
 }
 
 /// Shared panel telemetry cues pushed from Core 2 -> Core 0 for expressive `LampRules`.
@@ -3022,6 +3096,31 @@ pub fn prune_expired_peers(peers: &mut BTreeMap<u8, u64>, now_us: u64) -> usize 
     before.saturating_sub(peers.len())
 }
 
+/// Outcome of one Pro DJ Link UDP datagram after mandatory pre-parse flood accounting.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum ProDjLinkDatagramOutcome {
+    FloodLimited,
+    Malformed,
+    Parsed(ProDjLinkPacket),
+}
+
+/// Consumes one flood-rate budget slot for EVERY received UDP datagram BEFORE `parse_packet`,
+/// ensuring malformed/garbage traffic cannot bypass the `200 pkt / 5 ms` `TM-V3-12` cap.
+fn process_prodjlink_datagram(
+    guard: &mut SyncGuard,
+    port: u16,
+    datagram: &[u8],
+    now_us: u64,
+) -> ProDjLinkDatagramOutcome {
+    if guard.check_packet_rate(now_us).is_err() {
+        return ProDjLinkDatagramOutcome::FloodLimited;
+    }
+    match parse_packet(port, datagram) {
+        Ok(pkt) => ProDjLinkDatagramOutcome::Parsed(pkt),
+        Err(_) => ProDjLinkDatagramOutcome::Malformed,
+    }
+}
+
 fn spawn_prodjlink_thread(
     initial_bpm_x100: u16,
     shared: Arc<SharedProDjLink>,
@@ -3107,7 +3206,14 @@ fn spawn_prodjlink_thread(
                         for _ in 0..8 {
                             match sock.recv(&mut rx_buf) {
                                 Ok(n) if n > 0 => {
-                                    let Ok(pkt) = parse_packet(*port, &rx_buf[..n]) else {
+                                    let ProDjLinkDatagramOutcome::Parsed(pkt) =
+                                        process_prodjlink_datagram(
+                                            &mut guard,
+                                            *port,
+                                            &rx_buf[..n],
+                                            now_us,
+                                        )
+                                    else {
                                         continue;
                                     };
                                     let mut beat_next_ms: Option<u32> = None;
@@ -3134,7 +3240,7 @@ fn spawn_prodjlink_thread(
                                     }
 
                                     if let Ok(Some(master_bpm)) =
-                                        guard.evaluate_packet(&pkt, now_us)
+                                        guard.evaluate_packet_after_rate(&pkt)
                                     {
                                         // Beat-grid phase error calculation: compare elapsed interval
                                         // since previous master beat against expected beat duration.
@@ -4250,10 +4356,11 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                         else {
                             continue;
                         };
-                        route_incoming_midi(
+                        route_incoming_midi_with_transport(
                             fresh,
                             focus_snap.selected_track,
                             midi_cfg.clock_rx,
+                            midi_cfg.transport_rx,
                             dispatch_now_us,
                             &mut midi_clock_prev_us,
                             &mut midi_clock_ema_us,
@@ -4266,16 +4373,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
 
             // MIDI OUT: drain Core 3 `midi_out_ring` into every enabled DIN/USB port.
             while let Some(ev) = midi_out_rx.try_pop() {
-                let is_clock_or_transport = matches!(
-                    ev,
-                    MidiOutEvent::Clock { .. }
-                        | MidiOutEvent::Start
-                        | MidiOutEvent::Continue
-                        | MidiOutEvent::Stop
-                        | MidiOutEvent::SongPositionPointer { .. }
-                        | MidiOutEvent::SongPosition { .. }
-                );
-                if is_clock_or_transport && !midi_cfg.clock_tx {
+                if !midi_out_event_allowed(&ev, &midi_cfg) {
                     continue;
                 }
                 let (bytes, len) = encode_midi_out_event(ev);
@@ -4368,6 +4466,8 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                 let seq_page = panel_cfg.seq_page.load(Ordering::Relaxed).min(3);
                 let rack_layer_view = panel_cfg.rack_layer_view.load(Ordering::Relaxed);
                 let live_rec_armed = panel_cfg.live_rec_armed.load(Ordering::Relaxed);
+                let rename_or_color_ctx =
+                    panel_cfg.rename_or_color_ctx.load(Ordering::Relaxed);
 
                 // A. Front Panel SPI (ECSPI1 CS1, 128 B @ 3 ms, XREADY2 gated inside HwPanel::xfer).
                 if let Some(panel) = hw_panel.as_mut() {
@@ -4421,7 +4521,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                                 let _ = panel_ui_tx.try_send(Core2Event::Ui(UiMsg::OpenPowerSheet));
                             }
 
-                            // 2. All 37 active-HIGH tactile buttons via `ButtonEdgeTracker` + `PanelGestureState`.
+                            // 2. All 37 active-LOW tactile buttons via `ButtonEdgeTracker` + `PanelGestureState`.
                             let (edge_count, shift_change) =
                                 button_edges.update(&rx, &mut edge_scratch);
                             if let Some(next_shift) = shift_change {
@@ -4450,9 +4550,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                                         }
                                     }
                                     if let ControlId::BarBtn(bar_idx) = edge.control {
-                                        let _ = panel_ui_tx.try_send(Core2Event::Ui(
-                                            UiMsg::SetSequencerPage(bar_idx.min(3)),
-                                        ));
+                                        dispatch_bar_button(bar_idx, shift_held, &panel_ui_tx);
                                         continue;
                                     }
                                 }
@@ -4537,6 +4635,11 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                             for ev in pad_scratch.iter().flatten().copied() {
                                 match ev {
                                     PadEvent::NoteOn { pad, velocity } => {
+                                        // SUR-02: `SHIFT + Pad 1..16` is a no-op outside
+                                        // Rename/Color context (prevents accidental triggers).
+                                        if !pad_noteon_allowed(shift_held, rename_or_color_ctx) {
+                                            continue;
+                                        }
                                         panel_cues.record_pad_hit(pad, velocity);
 
                                         // Check 1-hand physical hold modifiers first!
@@ -4556,15 +4659,11 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                                         }
                                         if gesture_fsm.is_held_modifier(ControlId::MuteBtn) {
                                             gesture_fsm.consume_modifier(ControlId::MuteBtn);
-                                            if rack_layer_view {
-                                                let _ = panel_ui_tx.try_send(Core2Event::Ui(
-                                                    UiMsg::ToggleRackMute(RackId::clamped(pad)),
-                                                ));
-                                            } else {
-                                                let _ = panel_ui_tx.try_send(Core2Event::Ui(
-                                                    UiMsg::ToggleTrackMute(TrackId::clamped(pad)),
-                                                ));
-                                            }
+                                            dispatch_hold_mute_pad(
+                                                rack_layer_view,
+                                                pad,
+                                                &panel_ui_tx,
+                                            );
                                             continue;
                                         }
 
@@ -5292,6 +5391,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
         );
         let seq_page = (ui_state.seq_selected_step / 16).min(3);
         shared_panel_cfg.update(&model, seq_page, latest_rt_tel.live_rec_active);
+        shared_panel_cfg.set_rename_or_color_context(is_rename_or_color_context(&ui_state));
         if let Ok(mut slice_guard) = shared_slice_markers.try_lock() {
             let cur_track = model.track(model.focus().focused_rack, model.focus().selected_track);
             if *slice_guard != cur_track.slice_markers {
@@ -5324,6 +5424,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
         let lamp_ctx = LampDynamicContext {
             now_ms,
             playhead_step: ui_tel.playhead_step,
+            playhead_abs_step: rt_playhead_abs_step(&latest_rt_tel, model.is_playing()),
             seq_page,
             held_step: if held_step_raw < 16 {
                 Some(held_step_raw)
@@ -5625,7 +5726,12 @@ fn dispatch_panel_gesture(
     match gest {
         PanelGestureEvent::Tap(ControlId::StepBtn(step_local)) => {
             let abs_step = seq_page * 16 + step_local;
-            let _ = ui_tx.try_send(Core2Event::Ui(UiMsg::ToggleSeqStep(abs_step)));
+            let msg = if shift_held {
+                UiMsg::ClearStepPLocks(abs_step)
+            } else {
+                UiMsg::ToggleSeqStep(abs_step)
+            };
+            let _ = ui_tx.try_send(Core2Event::Ui(msg));
         }
         PanelGestureEvent::DoubleTap(ControlId::TrackBtn) => {
             let _ = ui_tx.try_send(Core2Event::Ui(UiMsg::NavScreen(ScreenId::TrackView)));
@@ -5846,7 +5952,7 @@ fn dispatch_pad_aftertouch_or_noteoff(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 fn route_incoming_midi(
     fresh: MidiMessage,
     selected_track: TrackId,
@@ -5857,10 +5963,36 @@ fn route_incoming_midi(
     rack_sends: &mut [(f32, f32); RACK_COUNT],
     cmd_tx: &RtRing<RtCommand, 128>,
 ) {
-    route_incoming_midi_with_profile(
+    route_incoming_midi_with_transport(
         fresh,
         selected_track,
         clock_rx,
+        true,
+        now_us,
+        clock_prev_us,
+        clock_ema_us,
+        rack_sends,
+        cmd_tx,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_incoming_midi_with_transport(
+    fresh: MidiMessage,
+    selected_track: TrackId,
+    clock_rx: bool,
+    transport_rx: bool,
+    now_us: u64,
+    clock_prev_us: &mut u64,
+    clock_ema_us: &mut f64,
+    rack_sends: &mut [(f32, f32); RACK_COUNT],
+    cmd_tx: &RtRing<RtCommand, 128>,
+) {
+    route_incoming_midi_with_profile_and_transport(
+        fresh,
+        selected_track,
+        clock_rx,
+        transport_rx,
         now_us,
         clock_prev_us,
         clock_ema_us,
@@ -5870,11 +6002,38 @@ fn route_incoming_midi(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 fn route_incoming_midi_with_profile(
     fresh: MidiMessage,
     selected_track: TrackId,
     clock_rx: bool,
+    now_us: u64,
+    clock_prev_us: &mut u64,
+    clock_ema_us: &mut f64,
+    rack_sends: &mut [(f32, f32); RACK_COUNT],
+    cmd_tx: &RtRing<RtCommand, 128>,
+    profile: &ExternalControllerProfile,
+) {
+    route_incoming_midi_with_profile_and_transport(
+        fresh,
+        selected_track,
+        clock_rx,
+        true,
+        now_us,
+        clock_prev_us,
+        clock_ema_us,
+        rack_sends,
+        cmd_tx,
+        profile,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_incoming_midi_with_profile_and_transport(
+    fresh: MidiMessage,
+    selected_track: TrackId,
+    clock_rx: bool,
+    transport_rx: bool,
     now_us: u64,
     clock_prev_us: &mut u64,
     clock_ema_us: &mut f64,
@@ -6040,7 +6199,7 @@ fn route_incoming_midi_with_profile(
                                         rack,
                                         track: selected_track,
                                         inputs: ModSourcesInput {
-                                            macro2: norm,
+                                            macro3: norm,
                                             ..ModSourcesInput::default()
                                         },
                                     });
@@ -6079,11 +6238,25 @@ fn route_incoming_midi_with_profile(
                 *clock_prev_us = now_us;
             }
         }
-        MidiMessage::Start | MidiMessage::Continue => {
-            let _ = cmd_tx.try_push(RtCommand::Play);
+        MidiMessage::Start => {
+            if transport_rx {
+                let _ = cmd_tx.try_push(RtCommand::Play);
+            }
+        }
+        MidiMessage::Continue => {
+            if transport_rx {
+                let _ = cmd_tx.try_push(RtCommand::Continue);
+            }
         }
         MidiMessage::Stop => {
-            let _ = cmd_tx.try_push(RtCommand::Stop);
+            if transport_rx {
+                let _ = cmd_tx.try_push(RtCommand::Stop);
+            }
+        }
+        MidiMessage::SongPositionPointer { beats_16th } => {
+            if transport_rx {
+                let _ = cmd_tx.try_push(RtCommand::SetSongPosition { beats_16th });
+            }
         }
     }
 }
@@ -7199,6 +7372,337 @@ mod tests {
             Ok(Core2Event::Ui(UiMsg::Surface(
                 sp16_core::SurfaceAction::SaveProject
             )))
+        ));
+    }
+
+    #[test]
+    fn sur01_hold_mute_pad_dispatches_solo_per_active_layer() {
+        let (tx, rx) = mpsc::sync_channel::<Core2Event>(8);
+        dispatch_hold_mute_pad(true, 3, &tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Core2Event::Ui(UiMsg::ToggleRackSolo(r))) if r == RackId::clamped(3)
+        ));
+        dispatch_hold_mute_pad(false, 5, &tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Core2Event::Ui(UiMsg::ToggleTrackSolo(t))) if t == TrackId::clamped(5)
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn sur02_shift_pad_is_suppressed_outside_rename_or_color_context() {
+        assert!(!pad_noteon_allowed(true, false));
+        assert!(pad_noteon_allowed(false, false));
+        assert!(pad_noteon_allowed(true, true));
+        assert!(pad_noteon_allowed(false, true));
+
+        let mut ui = UiState::new();
+        assert!(!is_rename_or_color_context(&ui));
+        ui.keyboard.open = true;
+        ui.keyboard.target = Some(KeyboardTarget::RenameTrack);
+        assert!(is_rename_or_color_context(&ui));
+        ui.keyboard.target = Some(KeyboardTarget::RenameRack);
+        assert!(is_rename_or_color_context(&ui));
+        ui.keyboard.target = Some(KeyboardTarget::BrowserSearch);
+        assert!(!is_rename_or_color_context(&ui));
+    }
+
+    #[test]
+    fn sur03_shift_bar_sets_pattern_length_and_plain_bar_selects_page() {
+        let (tx, rx) = mpsc::sync_channel::<Core2Event>(16);
+        for bar in 0..4u8 {
+            dispatch_bar_button(bar, false, &tx);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Core2Event::Ui(UiMsg::SetSequencerPage(p))) if p == bar
+            ));
+            dispatch_bar_button(bar, true, &tx);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Core2Event::Ui(UiMsg::SetTrackPatternLength(len)))
+                    if len == (bar + 1) * 16
+            ));
+        }
+        // Verify Shift+BAR 3 actually updates the focused track length through update_ui.
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SetTrackPatternLength(48));
+        assert_eq!(
+            model
+                .track(RackId::ZERO, TrackId::ZERO)
+                .pattern_length,
+            48
+        );
+    }
+
+    #[test]
+    fn sur04_shift_step_clears_plocks_and_plain_step_toggles() {
+        let router = InputRouter::new();
+        let (tx, rx) = mpsc::sync_channel::<Core2Event>(8);
+        dispatch_panel_gesture(
+            PanelGestureEvent::Tap(ControlId::StepBtn(3)),
+            &router,
+            modifier::NONE,
+            PadMode::TrackTrigger,
+            false,
+            1,
+            RackId::ZERO,
+            &tx,
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Core2Event::Ui(UiMsg::ToggleSeqStep(19)))
+        ));
+        dispatch_panel_gesture(
+            PanelGestureEvent::Tap(ControlId::StepBtn(3)),
+            &router,
+            modifier::SHIFT,
+            PadMode::TrackTrigger,
+            true,
+            1,
+            RackId::ZERO,
+            &tx,
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Core2Event::Ui(UiMsg::ClearStepPLocks(19)))
+        ));
+
+        // Real model effect: clear removes p-locks on step 19 while preserving trigger.
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::ToggleSeqStep(3),
+        );
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::SetStepPLock {
+                step: 3,
+                param_idx: 0,
+                value: Some(0.75),
+            },
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::ClearStepPLocks(3));
+        let step = model
+            .track(RackId::ZERO, TrackId::ZERO)
+            .pattern_or_default(0)
+            .steps[3];
+        assert!(step.active);
+        assert!(step.p_locks.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn sur06_playhead_uses_rt_global_tick_and_engine_resets_on_stop_start() {
+        let mut model = AppModel::new();
+        model.dispatch(Command::TogglePlay);
+        let mut rt = RtTelemetry {
+            global_tick: 5 * SEQ_STEP_TICKS,
+            blocks_processed: 1_234_567,
+            ..RtTelemetry::default()
+        };
+        let mut agg = TelemetryAggregator::default();
+        let ui_tel = agg.build(&rt, &model);
+        assert_eq!(ui_tel.playhead_step, 5);
+        assert_eq!(ui_tel.bar, 1);
+        assert_eq!(ui_tel.beat, 2);
+        assert_eq!(ui_tel.step, 2);
+
+        // Advancing `blocks_processed` while stopped must never move the playhead.
+        rt.blocks_processed = 9_999_999;
+        model.dispatch(Command::Stop);
+        let stopped = agg.build(&rt, &model);
+        assert_eq!(stopped.playhead_step, 0);
+        assert_eq!(stopped.bar, 1);
+        assert_eq!(stopped.beat, 1);
+        assert_eq!(stopped.step, 1);
+        assert_eq!(rt_playhead_abs_step(&rt, false), 0);
+        assert_eq!(rt_playhead_abs_step(&rt, true), 5);
+
+        // Real engine: Stop and Start reset both `seq.global_tick` and telemetry `global_tick`.
+        let mut engine = AudioEngine::new();
+        engine.apply_command(RtCommand::Play);
+        for _ in 0..64 {
+            let _ = engine.process_block_with_elapsed_us(300.0);
+        }
+        assert!(engine.seq.global_tick > 0);
+        assert_eq!(engine.last_telemetry().global_tick, engine.seq.global_tick);
+        engine.apply_command(RtCommand::Stop);
+        assert_eq!(engine.seq.global_tick, 0);
+        let _ = engine.process_block_with_elapsed_us(300.0);
+        assert_eq!(engine.last_telemetry().global_tick, 0);
+        engine.apply_command(RtCommand::Play);
+        assert_eq!(engine.seq.global_tick, 0);
+        assert!(engine.seq.playing);
+    }
+
+    #[test]
+    fn mid02_transport_rx_gating_distinguishes_continue_and_spp_and_tx_gates() {
+        let cmd_ring = RtRing::<RtCommand, 128>::new();
+        let mut clk_prev = 0u64;
+        let mut clk_ema = 0.0f64;
+        let mut rack_sends = [(0.0f32, 0.0f32); RACK_COUNT];
+
+        // transport_rx = false blocks Start, Continue, Stop, and SPP.
+        for msg in [
+            MidiMessage::Start,
+            MidiMessage::Continue,
+            MidiMessage::Stop,
+            MidiMessage::SongPositionPointer { beats_16th: 130 },
+        ] {
+            route_incoming_midi_with_transport(
+                msg,
+                TrackId::ZERO,
+                false,
+                false,
+                1_000,
+                &mut clk_prev,
+                &mut clk_ema,
+                &mut rack_sends,
+                &cmd_ring,
+            );
+            assert!(cmd_ring.try_pop().is_none());
+        }
+
+        // transport_rx = true: Start -> Play (resets), Continue -> Continue (resumes), etc.
+        route_incoming_midi_with_transport(
+            MidiMessage::Start,
+            TrackId::ZERO,
+            false,
+            true,
+            1_000,
+            &mut clk_prev,
+            &mut clk_ema,
+            &mut rack_sends,
+            &cmd_ring,
+        );
+        assert!(matches!(cmd_ring.try_pop(), Some(RtCommand::Play)));
+        route_incoming_midi_with_transport(
+            MidiMessage::Continue,
+            TrackId::ZERO,
+            false,
+            true,
+            1_100,
+            &mut clk_prev,
+            &mut clk_ema,
+            &mut rack_sends,
+            &cmd_ring,
+        );
+        assert!(matches!(cmd_ring.try_pop(), Some(RtCommand::Continue)));
+        route_incoming_midi_with_transport(
+            MidiMessage::Stop,
+            TrackId::ZERO,
+            false,
+            true,
+            1_200,
+            &mut clk_prev,
+            &mut clk_ema,
+            &mut rack_sends,
+            &cmd_ring,
+        );
+        assert!(matches!(cmd_ring.try_pop(), Some(RtCommand::Stop)));
+        route_incoming_midi_with_transport(
+            MidiMessage::SongPositionPointer { beats_16th: 130 },
+            TrackId::ZERO,
+            false,
+            true,
+            1_300,
+            &mut clk_prev,
+            &mut clk_ema,
+            &mut rack_sends,
+            &cmd_ring,
+        );
+        assert!(matches!(
+            cmd_ring.try_pop(),
+            Some(RtCommand::SetSongPosition { beats_16th: 130 })
+        ));
+
+        // Defaults and SharedPanelConfig pack/unpack preserve transport flags.
+        let defaults = MidiConfig::new();
+        assert!(defaults.transport_rx && defaults.transport_tx);
+        let model = AppModel::new();
+        let shared = SharedPanelConfig::from_model(&model);
+        let cfg = shared.midi_config();
+        assert!(cfg.transport_rx && cfg.transport_tx);
+        assert!(midi_out_event_allowed(&MidiOutEvent::Start, &cfg));
+        assert!(midi_out_event_allowed(&MidiOutEvent::Clock { sample_offset: 0 }, &cfg) == cfg.clock_tx);
+
+        // Distinct Start vs Continue engine behavior.
+        let mut engine = AudioEngine::new();
+        engine.apply_command(RtCommand::Play);
+        for _ in 0..8 {
+            let _ = engine.process_block_with_elapsed_us(300.0);
+        }
+        let tick_before_continue = engine.seq.global_tick;
+        assert!(tick_before_continue > 0);
+        engine.apply_command(RtCommand::Continue);
+        assert_eq!(engine.seq.global_tick, tick_before_continue);
+        engine.apply_command(RtCommand::SetSongPosition { beats_16th: 16 });
+        assert_eq!(engine.seq.global_tick, 16 * SEQ_STEP_TICKS);
+        engine.apply_command(RtCommand::Play);
+        assert_eq!(engine.seq.global_tick, 0);
+    }
+
+    #[test]
+    fn mid05_macro3_mapping_sets_macro3_not_macro2() {
+        let cmd_ring = RtRing::<RtCommand, 128>::new();
+        let mut clk_prev = 0u64;
+        let mut clk_ema = 0.0f64;
+        let mut rack_sends = [(0.0f32, 0.0f32); RACK_COUNT];
+        let profile = ExternalControllerProfile::Custom {
+            cc_to_macro: vec![(20, "macro3".to_owned())],
+        };
+        route_incoming_midi_with_profile(
+            MidiMessage::ControlChange {
+                ch: 0,
+                cc: 20,
+                val: 127,
+            },
+            TrackId::ZERO,
+            false,
+            1_000,
+            &mut clk_prev,
+            &mut clk_ema,
+            &mut rack_sends,
+            &cmd_ring,
+            &profile,
+        );
+        let popped = cmd_ring.try_pop();
+        assert!(matches!(
+            popped,
+            Some(RtCommand::SetTrackModSources { .. })
+        ));
+        if let Some(RtCommand::SetTrackModSources { inputs, .. }) = popped {
+            assert!((inputs.macro3 - 1.0).abs() < 1e-4);
+            assert_eq!(inputs.macro2, 0.0);
+        }
+    }
+
+    #[test]
+    fn pdj02_flood_limiter_counts_malformed_datagrams_before_parse() {
+        let mut guard = SyncGuard::new(12_000);
+        guard.set_stage_lock(false);
+        for i in 0..200u64 {
+            assert_eq!(
+                process_prodjlink_datagram(&mut guard, 50_000, b"garbage", 10_000 + i),
+                ProDjLinkDatagramOutcome::Malformed
+            );
+        }
+        let mut ka = [0u8; PRO_DJ_LINK_BEAT_LEN];
+        let len = encode_keepalive_packet(&mut ka, 6, [169, 254, 16, 16], b"SP16")
+            .unwrap_or(PRO_DJ_LINK_BEAT_LEN);
+        assert_eq!(
+            process_prodjlink_datagram(&mut guard, 50_000, &ka[..len], 10_200),
+            ProDjLinkDatagramOutcome::FloodLimited
+        );
+        // After the 5 ms window resets, the same valid datagram parses normally.
+        assert!(matches!(
+            process_prodjlink_datagram(&mut guard, 50_000, &ka[..len], 15_000),
+            ProDjLinkDatagramOutcome::Parsed(ProDjLinkPacket::KeepAlive { .. })
         ));
     }
 }

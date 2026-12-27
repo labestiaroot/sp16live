@@ -1,11 +1,13 @@
 //! Expressive SP-16 Front Panel LED Choreography (`TX[1..=107]`, clamped `<= 74`).
 //!
 //! Pure `#![forbid(unsafe_code)]` LED synthesizer driving:
-//! - Pads `1..=16` (`TX[1..=48]`): rack/track palette, `(1 - t)^4` white strike flash decay,
-//!   cosine pulse on solo & Arm Mute Latch staged pads, 2 Hz blink on queued/pending pattern,
-//!   and mode-aware colors (`TrackTrigger`, `Mute`, `Slice`, `Chromatic`/Scale, `Pattern`, `RackSelect`).
-//! - Steps `1..=16` (`TX[49..=96]`): active triggers, cosine-pulsing p-locked/trigless steps,
-//!   running white step playhead chase, held-step p-lock highlight, and 2 Hz pending-pattern blink.
+//! - Steps `1..=16` (`TX[1..=48]`, Panel LEDs `16..=31`): active triggers, cosine-pulsing
+//!   p-locked/trigless steps, running white step playhead chase, held-step p-lock highlight,
+//!   and 2 Hz pending-pattern blink.
+//! - Pads `1..=16` (`TX[49..=96]`, Pad LEDs `0..=15`): rack/track palette, `(1 - t)^4` white
+//!   strike flash decay, cosine pulse on solo & Arm Mute Latch staged pads, 2 Hz blink on
+//!   queued/pending pattern, and mode-aware colors (`TrackTrigger`, `Mute`, `Slice`,
+//!   `Chromatic`/Scale, `Pattern`, `RackSelect`).
 //! - Touch Strip 8 LEDs (`TX[98]`): mode-aware meter/cursor for `Pitch`, `Repeat`, `Scratch`,
 //!   `User1`, `User2`, plus `Hold` indicator.
 //! - Monochrome LEDs (`TX[97..=101]`) & hardware DIM flags (`TX[105..=107]`) via `MonoLed`.
@@ -47,8 +49,10 @@ const RACK_LED_PALETTE: [[u8; 3]; RACK_COUNT] = [
 pub struct LampDynamicContext {
     /// Monotonic wall-clock time in milliseconds.
     pub now_ms: u64,
-    /// Current 0..63 global sequencer playhead step.
+    /// Legacy 0..63 wrapped playhead step (kept for compatibility; absolute step is preferred).
     pub playhead_step: u8,
+    /// Absolute RT sequencer playhead step from `global_tick` (wraps per pattern length).
+    pub playhead_abs_step: u64,
     /// Active 16-step sequencer page (`0..=3`, corresponding to Bar 1..4).
     pub seq_page: u8,
     /// Currently held physical step key (`0..15`) for p-lock editing, if any.
@@ -80,6 +84,7 @@ impl Default for LampDynamicContext {
         Self {
             now_ms: 0,
             playhead_step: 0,
+            playhead_abs_step: 0,
             seq_page: 0,
             held_step: None,
             scene_held: false,
@@ -294,15 +299,20 @@ impl LampRules {
             }
         }
 
-        // 2. Steps 1..=16 (`TX[49..=96]`)
+        // 2. Steps 1..=16 (`TX[1..=48]`, Panel LEDs `16..=31`)
         let active_pat = focused_rack.active_pattern;
         let selected_track = &focused_rack.tracks[selected_track_idx];
         let pat_data = selected_track.pattern_or_default(active_pat);
-        let pat_len = selected_track.pattern_length.clamp(1, 64);
+        let pat_len = usize::from(pat_data.length.clamp(1, 64));
+        let abs_playhead = if ctx.playhead_abs_step != 0 || ctx.playhead_step == 0 {
+            ctx.playhead_abs_step
+        } else {
+            u64::from(ctx.playhead_step)
+        };
         let page = ctx.seq_page.min(3);
         let page_offset = usize::from(page) * 16;
         let playhead_in_page = if model.is_playing() {
-            let ph = usize::from(ctx.playhead_step % pat_len);
+            let ph = (abs_playhead % (pat_len as u64)) as usize;
             if ph >= page_offset && ph < page_offset + 16 {
                 Some(ph - page_offset)
             } else {
@@ -332,7 +342,7 @@ impl LampRules {
             }
 
             let abs_step = page_offset + s_idx;
-            let in_len = abs_step < usize::from(pat_len);
+            let in_len = abs_step < pat_len;
             let step = &pat_data.steps[abs_step.min(63)];
             let has_plock = step.p_locks.iter().any(Option::is_some);
 
@@ -371,9 +381,9 @@ impl LampRules {
         frame.set_strip_leds(strip_mask);
 
         // 4. Monochrome LEDs (`TX[97..=101]`) & Hardware DIM flags (`TX[105..=107]`)
-        let active_bars = usize::from(pat_len).div_ceil(16).clamp(1, 4);
+        let active_bars = pat_len.div_ceil(16).clamp(1, 4);
         let playing_bar = if model.is_playing() {
-            Some(((ctx.playhead_step % pat_len) / 16) as usize)
+            Some(((abs_playhead % (pat_len as u64)) as usize) / 16)
         } else {
             None
         };
@@ -628,6 +638,7 @@ mod tests {
             &LampDynamicContext {
                 now_ms: 100, // 2 Hz blink ON
                 playhead_step: 4,
+                playhead_abs_step: 4,
                 seq_page: 0,
                 afs_overload: true,
                 strip_contact: true,
@@ -640,6 +651,7 @@ mod tests {
             &LampDynamicContext {
                 now_ms: 300, // 2 Hz blink OFF
                 playhead_step: 4,
+                playhead_abs_step: 4,
                 seq_page: 0,
                 afs_overload: true,
                 strip_contact: true,
@@ -691,5 +703,37 @@ mod tests {
         assert_eq!(bank1.pads_rgb[0], [12, 58, 74]);
         assert_eq!(bank1.pads_rgb[3], [12, 58, 74]);
         assert_eq!(bank1.pads_rgb[4], [4, 6, 8]);
+    }
+
+    #[test]
+    fn lamp_playhead_wraps_polymeter_pattern_lengths_past_step_64() {
+        for (pat_len, abs_step, expected_local) in [
+            (7u8, 7u64, 0usize),   // 7 wraps exactly to 0
+            (7, 65, 2),            // 65 % 7 = 2
+            (12, 64, 4),           // 64 % 12 = 4
+            (24, 70, 22),          // 70 % 24 = 22
+        ] {
+            let mut model = AppModel::new();
+            model.dispatch(Command::SetTrackPatternLength {
+                rack: RackId::ZERO,
+                track: TrackId::ZERO,
+                len: pat_len,
+            });
+            model.dispatch(Command::TogglePlay);
+            let rules = LampRules::new();
+            let ctx = LampDynamicContext {
+                now_ms: 0,
+                playhead_step: (abs_step % 64) as u8,
+                playhead_abs_step: abs_step,
+                seq_page: (expected_local / 16) as u8,
+                ..LampDynamicContext::default()
+            };
+            let frame = rules.render(&model, &ctx);
+            let local = expected_local % 16;
+            assert_eq!(
+                frame.step_rgb[local], [74, 74, 74],
+                "pat_len={pat_len} abs_step={abs_step} expected playhead at local step {local}"
+            );
+        }
     }
 }

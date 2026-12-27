@@ -1176,6 +1176,7 @@ mod tests {
             touch_strip: 0.25,
             macro1: 1.0,
             macro2: f32::NAN,
+            macro3: 0.0,
         };
         assert_eq!(grid.evaluate_track(r3, t7, &inputs), ModEvalOutput::ZERO);
 
