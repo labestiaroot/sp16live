@@ -12,10 +12,10 @@ use sp16_model::{AppSnapshot, MixerLevel, Prophet6Owner};
 use crate::msg::{DragKind, GlobalBusId, MixerViewMode, UiState};
 use crate::theme::{
     rack_color, rack_color_dim, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED, BG_CANVAS,
-    BG_PANEL, BORDER_HAIRLINE, BORDER_STRONG, SURFACE_1, SURFACE_2, SURFACE_3, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    BG_GRAPH, BG_PANEL, BORDER_HAIRLINE, BORDER_STRONG, DSP_COPPER, DSP_COPPER_FILL, GRID_LINE,
+    SURFACE_1, SURFACE_2, SURFACE_3, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
-use crate::view::{format_output_route, PlanBuilder, TelemetrySnapshot, BODY_Y};
+use crate::view::{format_freq_hz, format_output_route, PlanBuilder, TelemetrySnapshot, BODY_Y};
 use crate::{RectI16, UiMsg, UiTextAlign, UiTextStyle, SCREEN_W};
 
 const STRIP_W: u16 = 40;
@@ -243,7 +243,7 @@ pub(crate) fn render_mixer_body(
             }
         }
         MixerViewMode::Afs | MixerViewMode::AFS => {
-            // AFS mode: render nothing extra in strips area (AFS handled on FxBuses screen).
+            render_mixer_afs_panel(b, snap, focused_r_id, sel_t_id, strips_top_y, total_h);
         }
     }
 
@@ -863,4 +863,155 @@ fn draw_console_fader_and_meters(
     // Studio console fader centered cleanly in the 4 px gap with white/silver cap floating on top
     let fader_track = RectI16::new(fader_x, rect.y, fader_w, rect.h);
     b.console_fader(fader_track, norm, active);
+}
+
+fn render_mixer_afs_panel(
+    b: &mut PlanBuilder,
+    snap: &AppSnapshot,
+    r_id: RackId,
+    t_id: TrackId,
+    y: i16,
+    h: u16,
+) {
+    let p6 = &snap.prophet6;
+    let panel = RectI16::new(4, y, 668, h);
+    b.fill_rounded(panel, 4, BG_PANEL);
+    b.stroke_rounded(
+        panel,
+        4,
+        1,
+        if p6.owner.is_claimed() && !p6.bypassed { DSP_COPPER } else { BORDER_HAIRLINE },
+    );
+
+    let owner_txt = match p6.owner {
+        Prophet6Owner::None => "OWNER: NONE".to_owned(),
+        Prophet6Owner::Master => "OWNER: MASTER".to_owned(),
+        Prophet6Owner::Rack(r) => format!("OWNER: R{:02}", r.get() + 1),
+        Prophet6Owner::Track(r, t) => format!("OWNER: R{:02}·T{:02}", r.get() + 1, t.get() + 1),
+    };
+    let target_txt = match p6.owner {
+        Prophet6Owner::None => "TARGET: NONE".to_owned(),
+        Prophet6Owner::Master => "TARGET: MASTER".to_owned(),
+        Prophet6Owner::Rack(_) => "TARGET: RACK".to_owned(),
+        Prophet6Owner::Track(_, _) => "TARGET: TRACK".to_owned(),
+    };
+    b.styled_text(
+        RectI16::new(panel.x + 12, panel.y + 10, 320, 20),
+        "PROPHET-6 ANALOG FILTER SYSTEM",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Left,
+        DSP_COPPER,
+    );
+    b.styled_text(
+        RectI16::new(panel.x + 336, panel.y + 10, 320, 20),
+        "PIN 133: 0 (LOCKED) · 180 DEG PHASE INV",
+        UiTextStyle::Caption,
+        UiTextAlign::Right,
+        TEXT_SECONDARY,
+    );
+    b.fill_rounded(RectI16::new(panel.x + 12, panel.y + 38, 88, 24), 3, SURFACE_2);
+    b.stroke_rounded(RectI16::new(panel.x + 12, panel.y + 38, 88, 24), 3, 1, BORDER_HAIRLINE);
+    b.styled_text(RectI16::new(panel.x + 12, panel.y + 41, 88, 18), "EXTERNAL", UiTextStyle::Caption, UiTextAlign::Center, TEXT_PRIMARY);
+    b.styled_text(RectI16::new(panel.x + 110, panel.y + 42, 260, 16), owner_txt, UiTextStyle::Caption, UiTextAlign::Left, TEXT_PRIMARY);
+    b.styled_text(RectI16::new(panel.x + 110, panel.y + 60, 260, 16), target_txt, UiTextStyle::Caption, UiTextAlign::Left, TEXT_SECONDARY);
+    let mode_label = if p6.bypassed { "BYPASSED" } else { "ACTIVE" };
+    b.semantic_button(
+        RectI16::new(panel.x + 392, panel.y + 38, 130, 40),
+        mode_label,
+        !p6.bypassed,
+        ACCENT_GREEN,
+        UiMsg::Prophet6ToggleBypass,
+    );
+    b.matte_button(RectI16::new(panel.x + 528, panel.y + 38, 128, 40), "RELEASE", false, UiMsg::Prophet6Release);
+
+    // Claim row
+    b.matte_button(
+        RectI16::new(panel.x + 12, panel.y + 88, 132, 44),
+        "CLAIM MST",
+        p6.owner == Prophet6Owner::Master,
+        UiMsg::Prophet6Claim(Prophet6Owner::Master),
+    );
+    b.matte_button(
+        RectI16::new(panel.x + 150, panel.y + 88, 132, 44),
+        format!("CLAIM R{:02}", r_id.get() + 1),
+        p6.owner == Prophet6Owner::Rack(r_id),
+        UiMsg::Prophet6Claim(Prophet6Owner::Rack(r_id)),
+    );
+    b.matte_button(
+        RectI16::new(panel.x + 288, panel.y + 88, 152, 44),
+        format!("CLAIM R{:02}·T{:02}", r_id.get() + 1, t_id.get() + 1),
+        p6.owner == Prophet6Owner::Track(r_id, t_id),
+        UiMsg::Prophet6Claim(Prophet6Owner::Track(r_id, t_id)),
+    );
+    b.styled_text(
+        RectI16::new(panel.x + 452, panel.y + 94, 204, 16),
+        "SEND/RETURN · EXTERNAL ROUTE",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+    b.styled_text(
+        RectI16::new(panel.x + 452, panel.y + 112, 204, 16),
+        "LPF / RESO / DRIVE / HPF",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+
+    // Copper response curve
+    let plot = RectI16::new(panel.x + 12, panel.y + 146, 644, 122);
+    b.fill_rounded(plot, 3, BG_GRAPH);
+    b.stroke_rounded(plot, 3, 1, GRID_LINE);
+    let lp_u = p6.cutoff.clamp(0.12, 0.96);
+    let hp_u = (p6.hpf * 0.45).clamp(0.0, 0.45);
+    let reso = p6.resonance.clamp(0.0, 1.0);
+    let base_y = plot.bottom() as i16 - 6;
+    let pass_y = plot.y + 34;
+    let mut pts: Vec<(i16, i16)> = Vec::with_capacity(64);
+    for i in 0..64 {
+        let u = (i as f32) / 63.0;
+        let hp_att = if u < hp_u { ((hp_u - u) * 6.0).min(1.0) } else { 0.0 };
+        let lp_att = if u > lp_u { ((u - lp_u) * 5.0).min(1.0) } else { 0.0 };
+        let d = (u - lp_u) / 0.05;
+        let bump = reso * 28.0 * (-0.5 * d * d).exp();
+        let px = plot.x + 8 + (u * f32::from(plot.w - 16)).round() as i16;
+        let py = (f32::from(pass_y) + (hp_att + lp_att).min(1.0) * f32::from(base_y - pass_y) - bump)
+            .clamp(f32::from(plot.y + 8), f32::from(base_y))
+            .round() as i16;
+        pts.push((px, py));
+    }
+    b.polyline(plot, pts, 2, DSP_COPPER, Some(DSP_COPPER_FILL));
+
+    let lp_hz = 20.0 * (1000.0_f32).powf(p6.cutoff.clamp(0.0, 1.0));
+    let hp_hz = 20.0 * (250.0_f32).powf(p6.hpf.clamp(0.0, 1.0));
+    b.styled_text(
+        RectI16::new(plot.x + 10, plot.y + 6, 620, 16),
+        format!(
+            "LPF {} · RESO {}% · DRIVE {}% · HPF {}",
+            format_freq_hz(lp_hz),
+            (p6.resonance * 100.0).round() as u16,
+            (p6.drive * 100.0).round() as u16,
+            format_freq_hz(hp_hz),
+        ),
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+
+    // Bottom control summary
+    let info_y = panel.bottom() as i16 - 40;
+    b.styled_text(
+        RectI16::new(panel.x + 12, info_y, 220, 14),
+        format!("CAL: {} · LAG {}sm", if p6.calibration.calibrated { "OK" } else { "PENDING" }, p6.calibration.measured_lag_samples),
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+    b.styled_text(
+        RectI16::new(panel.x + 240, info_y, 412, 14),
+        "K1 LPF  K2 RESO  K3 DRIVE  K4 HPF  (GLOBAL)",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
 }

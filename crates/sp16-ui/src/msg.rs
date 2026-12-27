@@ -1524,6 +1524,9 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
         UiMsg::SelectTrackChainNode(node) => {
             ui.fx_presets_open = false;
             apply_track_chain_node(model, node);
+            if node == TrackChainNode::Lfo {
+                ui.mod_subtab = ModSubTab::Lfo;
+            }
         }
         UiMsg::SelectTrackFxSlot(slot) => {
             ui.fx_presets_open = false;

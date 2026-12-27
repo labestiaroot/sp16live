@@ -815,55 +815,54 @@ fn render_browse_mod_pane(
 fn render_lfo_pane(b: &mut PlanBuilder, trk: &TrackModel, telemetry: &TelemetrySnapshot) {
     let lfo = trk.lfo;
 
+    b.styled_text(
+        RectI16::new(8, BODY_Y + 48, 320, 16),
+        "LFO & MOD MATRIX",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+
     // Calm matte top control strip (y = 100..140)
     b.matte_button(
-        RectI16::new(6, BODY_Y + 48, 138, 40),
+        RectI16::new(6, BODY_Y + 66, 138, 40),
         format!("SHAPE: {}", lfo.shape.label()),
         true,
         UiMsg::CycleLfoShape,
     );
     b.matte_button(
-        RectI16::new(148, BODY_Y + 48, 126, 40),
+        RectI16::new(148, BODY_Y + 66, 126, 40),
         format!("DEST: {}", lfo_dest_label(lfo.dest)),
         false,
         UiMsg::CycleLfoDest,
     );
     b.matte_button(
-        RectI16::new(278, BODY_Y + 48, 114, 40),
-        format!(
-            "MODE: {}",
-            match lfo.mode {
-                sp16_model::LfoMode::Free => "FREE",
-                sp16_model::LfoMode::Trigger => "TRIG",
-                sp16_model::LfoMode::OneShot => "1-SHOT",
-                sp16_model::LfoMode::Sync => "SYNC",
-            }
-        ),
-        false,
-        UiMsg::CycleLfoMode,
-    );
-    b.semantic_button(
-        RectI16::new(396, BODY_Y + 48, 108, 40),
-        if lfo.sync { "SYNC: ON" } else { "SYNC: OFF" },
+        RectI16::new(278, BODY_Y + 66, 114, 40),
+        format!("SYNC: {}", if lfo.sync { "SYNC" } else { "FREE" }),
         lfo.sync,
-        ACCENT_GREEN,
         UiMsg::ToggleLfoSync,
     );
     b.matte_button(
-        RectI16::new(508, BODY_Y + 48, 140, 40),
-        format!("RATE {:.2}Hz +", lfo.rate_hz),
+        RectI16::new(396, BODY_Y + 66, 108, 40),
+        format!("RATE {:.2}Hz", lfo.rate_hz),
         false,
         UiMsg::AdjustLfoRate(0.5),
     );
     b.matte_button(
-        RectI16::new(652, BODY_Y + 48, 142, 40),
-        format!("DEPTH {:+.0}% +", lfo.depth * 100.0),
+        RectI16::new(508, BODY_Y + 66, 140, 40),
+        format!("DEPTH {:+.0}%", lfo.depth * 100.0),
         false,
         UiMsg::AdjustLfoDepth(0.15),
     );
+    b.matte_button(
+        RectI16::new(652, BODY_Y + 66, 142, 40),
+        format!("PHASE {}°", lfo.phase_deg),
+        false,
+        UiMsg::CycleLfoMode,
+    );
 
     // Left Half: 8-Shape LFO Waveform Cavity (x=6..450, y=148..408)
-    let graph = RectI16::new(6, BODY_Y + 96, 444, 260);
+    let graph = RectI16::new(6, BODY_Y + 112, 444, 244);
     b.fill_rounded(graph, 4, BG_GRAPH);
     b.stroke_rounded(graph, 4, 1, BORDER_HAIRLINE);
     let mid_y = graph.y + (graph.h as i16 / 2) + 8;
@@ -899,9 +898,11 @@ fn render_lfo_pane(b: &mut PlanBuilder, trk: &TrackModel, telemetry: &TelemetryS
     b.styled_text(
         RectI16::new(graph.x + 10, graph.y + 5, graph.w - 20, 16),
         format!(
-            "LFO 1 · {} · {:.2} Hz · PHASE {}°",
+            "LFO WAVEFORM · {} · {} · RATE {:.2} Hz · DEPTH {:+.0}% · PHASE {}°",
             lfo.shape.label(),
+            if lfo.sync { "SYNC" } else { "FREE" },
             lfo.rate_hz,
+            lfo.depth * 100.0,
             lfo.phase_deg
         ),
         UiTextStyle::Caption,

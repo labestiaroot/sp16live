@@ -5,8 +5,8 @@ use sp16_model::AppSnapshot;
 
 use crate::msg::{DragKind, UiState};
 use crate::theme::{
-    ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED, BG_CANVAS, BG_PANEL, BORDER_HAIRLINE,
-    SURFACE_1, SURFACE_2, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    ACCENT_BLUE, ACCENT_GREEN, BG_PANEL, BORDER_HAIRLINE, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY,
 };
 use crate::view::{PlanBuilder, TelemetrySnapshot, BODY_Y};
 use crate::{RectI16, UiMsg, UiTextAlign, UiTextStyle};
@@ -39,11 +39,18 @@ pub(crate) fn render_xy_fx_body(
     b.fill_rounded(pad_rect, 6, BG_PANEL);
     b.stroke_rounded(pad_rect, 6, 1, BORDER_HAIRLINE);
     b.styled_text(
-        RectI16::new(pad_rect.x + 8, pad_rect.y + 8, 120, 14),
-        format!("XY: {:.2}, {:.2}", xy.x, xy.y),
+        RectI16::new(pad_rect.x + 8, pad_rect.y + 8, 180, 14),
+        format!("XY PAD · X {:.2}  Y {:.2}", xy.x, xy.y),
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
+    );
+    b.styled_text(
+        RectI16::new(pad_rect.x + 8, pad_rect.bottom() as i16 - 20, 260, 14),
+        "K1 MODE  K2 X  K3 Y  K4 MIX  K5 HOLD  K6 TARGET",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
     );
     b.add_drag_target(pad_rect, DragKind::XyFxPad);
 
@@ -53,90 +60,141 @@ pub(crate) fn render_xy_fx_body(
     b.fill_rounded(RectI16::new(rail_x, rail_y, 324, 300), 4, BG_PANEL);
     b.stroke_rounded(RectI16::new(rail_x, rail_y, 324, 300), 4, 1, BORDER_HAIRLINE);
 
-    // Effect selector
+    let mode_idx = XyFxMode::ALL
+        .iter()
+        .position(|m| *m == xy.mode)
+        .unwrap_or(0)
+        + 1;
     b.matte_button(
         RectI16::new(rail_x + 8, rail_y + 8, 308, 40),
-        format!("EFFECT: {}", xy.mode.label()),
+        format!("< {:02}/22  {}  >", mode_idx, xy.mode.label()),
         true,
         UiMsg::CycleXyFxMode,
     );
 
     // Toggles
     let toggles: [(&str, bool, UiMsg); 6] = [
-        ("HOLD", xy.hold, UiMsg::SetXyFxToggle { hold: Some(!xy.hold), latch: None, strip_enabled: None, bypass: None, reverse: None, limiter: None }),
-        ("LATCH", xy.latch, UiMsg::SetXyFxToggle { hold: None, latch: Some(!xy.latch), strip_enabled: None, bypass: None, reverse: None, limiter: None }),
-        ("STRIP", xy.strip_enabled, UiMsg::SetXyFxToggle { hold: None, latch: None, strip_enabled: Some(!xy.strip_enabled), bypass: None, reverse: None, limiter: None }),
-        ("BYPASS", xy.bypass, UiMsg::SetXyFxToggle { hold: None, latch: None, strip_enabled: None, bypass: Some(!xy.bypass), reverse: None, limiter: None }),
-        ("REVERSE", xy.reverse, UiMsg::SetXyFxToggle { hold: None, latch: None, strip_enabled: None, bypass: None, reverse: Some(!xy.reverse), limiter: None }),
-        ("LIMITER", xy.limiter, UiMsg::SetXyFxToggle { hold: None, latch: None, strip_enabled: None, bypass: None, reverse: None, limiter: Some(!xy.limiter) }),
+        (
+            "HOLD",
+            xy.hold,
+            UiMsg::SetXyFxToggle {
+                hold: Some(!xy.hold),
+                latch: None,
+                strip_enabled: None,
+                bypass: None,
+                reverse: None,
+                limiter: None,
+            },
+        ),
+        (
+            "LATCH",
+            xy.latch,
+            UiMsg::SetXyFxToggle {
+                hold: None,
+                latch: Some(!xy.latch),
+                strip_enabled: None,
+                bypass: None,
+                reverse: None,
+                limiter: None,
+            },
+        ),
+        (
+            "STRIP",
+            xy.strip_enabled,
+            UiMsg::SetXyFxToggle {
+                hold: None,
+                latch: None,
+                strip_enabled: Some(!xy.strip_enabled),
+                bypass: None,
+                reverse: None,
+                limiter: None,
+            },
+        ),
+        (
+            "BYPASS",
+            xy.bypass,
+            UiMsg::SetXyFxToggle {
+                hold: None,
+                latch: None,
+                strip_enabled: None,
+                bypass: Some(!xy.bypass),
+                reverse: None,
+                limiter: None,
+            },
+        ),
+        (
+            "WET/MIX",
+            xy.mix > 0.001,
+            UiMsg::SetXyFxToggle {
+                hold: None,
+                latch: None,
+                strip_enabled: None,
+                bypass: None,
+                reverse: None,
+                limiter: None,
+            },
+        ),
+        (
+            "OUTPUT/ROUTING",
+            true,
+            UiMsg::CycleXyFxTarget,
+        ),
     ];
     for (idx, (label, active, msg)) in toggles.iter().enumerate() {
         let col = idx % 3;
         let row = idx / 3;
         let x = rail_x + 8 + (col as i16) * 104;
         let y = rail_y + 56 + (row as i16) * 48;
+        let is_output = *label == "OUTPUT/ROUTING";
+        let text = if is_output {
+            "ROUTING".to_owned()
+        } else {
+            (*label).to_owned()
+        };
         b.semantic_button(
             RectI16::new(x, y, 100, 40),
-            *label,
+            text,
             *active,
             if *active { ACCENT_GREEN } else { ACCENT_BLUE },
             *msg,
         );
     }
 
-    // WET/MIX
     b.styled_text(
-        RectI16::new(rail_x + 8, rail_y + 160, 308, 14),
+        RectI16::new(rail_x + 8, rail_y + 160, 308, 16),
         format!("WET/MIX: {}%", (xy.mix * 100.0).round() as u16),
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
     );
 
-    // OUTPUT target
     let target_txt = match xy.target {
-        XyFxTarget::Master => "Master".to_owned(),
-        XyFxTarget::SendA => "Send A".to_owned(),
-        XyFxTarget::SendB => "Send B".to_owned(),
-        XyFxTarget::Rack(r) => format!("Rack {}", r + 1),
-        XyFxTarget::Track { rack, track } => format!("Track R{}T{}", rack + 1, track + 1),
+        XyFxTarget::Master => "MASTER".to_owned(),
+        XyFxTarget::SendA => "SEND A".to_owned(),
+        XyFxTarget::SendB => "SEND B".to_owned(),
+        XyFxTarget::Rack(r) => format!("RACK {}", r + 1),
+        XyFxTarget::Track { rack, track } => format!("TRACK R{}T{}", rack + 1, track + 1),
     };
     b.matte_button(
-        RectI16::new(rail_x + 8, rail_y + 180, 308, 40),
-        format!("OUTPUT: {}", target_txt),
+        RectI16::new(rail_x + 8, rail_y + 182, 308, 40),
+        format!("OUTPUT/ROUTING: {target_txt}"),
         true,
         UiMsg::CycleXyFxTarget,
     );
 
-    // 22-mode list (text only), split into two columns
-    for (i, mode) in XyFxMode::ALL.iter().enumerate() {
-        let col = i / 11;
-        let row = i % 11;
-        let x = rail_x + 8 + (col as i16) * 154;
-        let y = rail_y + 228 + (row as i16) * 12;
-        b.styled_text(
-            RectI16::new(x, y, 150, 12),
-            mode.label(),
-            UiTextStyle::Caption,
-            UiTextAlign::Left,
-            if xy.mode == *mode { ACCENT_BLUE } else { TEXT_MUTED },
-        );
-    }
-
-    // Bottom info
+    b.matte_button(
+        RectI16::new(rail_x + 8, rail_y + 232, 150, 40),
+        "MODE PREV/NEXT",
+        false,
+        UiMsg::CycleXyFxMode,
+    );
     b.styled_text(
-        RectI16::new(12, BODY_Y + 360, 440, 20),
-        "TOUCH PAD: X/Y  |  K1 Effect  K2 X  K3 Y  K4 Mix  K5 Hold  K6 Target",
+        RectI16::new(rail_x + 166, rail_y + 244, 150, 16),
+        format!("{:02} / 22 · {}", mode_idx, xy.mode.label()),
         UiTextStyle::Caption,
         UiTextAlign::Left,
-        TEXT_MUTED,
+        TEXT_PRIMARY,
     );
-    let _ = ui;
+
     let _ = snap;
-    let _ = ACCENT_AMBER;
-    let _ = ACCENT_RED;
-    let _ = SURFACE_1;
-    let _ = SURFACE_2;
-    let _ = BG_CANVAS;
-    let _ = TEXT_PRIMARY;
 }

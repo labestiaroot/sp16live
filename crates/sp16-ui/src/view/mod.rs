@@ -1035,7 +1035,18 @@ fn header_breadcrumb(snap: &AppSnapshot, ui: &UiState) -> String {
             format!("HOME > R{r_num:02}·T{t_num:02} > {tail}")
         }
         ScreenId::Mixer => "HOME > MIXER".to_owned(),
-        ScreenId::FxBuses => "HOME > BUSES".to_owned(),
+        ScreenId::FxBuses => {
+            let xy_open = ui.xy_fx_open
+                || ui.show_xy_fx
+                || ui.xy_fx_view
+                || ui.xy_fx_active
+                || ui.xy_fx_screen;
+            if xy_open {
+                "HOME > XY FX".to_owned()
+            } else {
+                "HOME > BUSES".to_owned()
+            }
+        }
         ScreenId::Sequencer => format!("HOME > R{r_num:02}·T{t_num:02} > SEQUENCER"),
         ScreenId::Arranger => "HOME > SONG".to_owned(),
         ScreenId::Sampling => format!("HOME > R{r_num:02}·T{t_num:02} > SAMPLING"),
@@ -2076,7 +2087,18 @@ fn footer_context_label(snap: &AppSnapshot, ui: &UiState) -> (String, ColorRgba8
             }
         }
         ScreenId::Mixer => (format!("MIXER · R{r_num:02} · TRACK {t_num}"), ACCENT_BLUE),
-        ScreenId::FxBuses => ("PROPHET-6 AFS · GLOBAL BUSES".to_owned(), ACCENT_AMBER),
+        ScreenId::FxBuses => {
+            let xy_open = ui.xy_fx_open
+                || ui.show_xy_fx
+                || ui.xy_fx_view
+                || ui.xy_fx_active
+                || ui.xy_fx_screen;
+            if xy_open {
+                ("XY FX".to_owned(), ACCENT_BLUE)
+            } else {
+                ("PROPHET-6 AFS · GLOBAL BUSES".to_owned(), ACCENT_AMBER)
+            }
+        }
         ScreenId::Sequencer => (
             format!(
                 "STEP {:02} · R{r_num:02}·T{t_num:02}",

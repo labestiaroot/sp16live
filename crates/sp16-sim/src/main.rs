@@ -19,7 +19,7 @@ pub use m3::{
     DEFAULT_SOAK_BLOCKS, MAX_SOAK_BLOCKS, MAX_SOAK_RSS_BYTES, REQUIRED_M3_PNGS, REQUIRED_M3_WAVS,
 };
 pub use smoke::{
-    default_out_dir, run_headless_smoke, run_headless_smoke_with_options,
+    default_out_dir, render_parity_suite, run_headless_smoke, run_headless_smoke_with_options,
     run_headless_smoke_with_scope, SmokeReport, REQUIRED_SCREEN_PNGS,
 };
 pub use w3::{REQUIRED_W3_PNGS, REQUIRED_W3_WAVS};
@@ -35,6 +35,9 @@ enum CliAction {
         out_dir: PathBuf,
         scope: WorkflowScope,
         soak_blocks: usize,
+    },
+    RenderParitySuite {
+        out_dir: PathBuf,
     },
 }
 
@@ -66,6 +69,7 @@ where
     }
 
     let mut headless_smoke = false;
+    let mut render_parity_suite = false;
     let mut out_dir: Option<PathBuf> = None;
     let mut scope = WorkflowScope::All;
     let mut soak_blocks = DEFAULT_SOAK_BLOCKS;
@@ -75,6 +79,23 @@ where
         let arg = items[idx].as_str();
         if arg == "--headless-smoke" {
             headless_smoke = true;
+            idx += 1;
+        } else if arg == "--render-parity-suite" {
+            render_parity_suite = true;
+            let Some(val) = items.get(idx + 1) else {
+                return Err("missing value for --render-parity-suite".to_owned());
+            };
+            if val.is_empty() {
+                return Err("--render-parity-suite out_dir cannot be empty".to_owned());
+            }
+            out_dir = Some(PathBuf::from(val));
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--render-parity-suite=") {
+            render_parity_suite = true;
+            if val.is_empty() {
+                return Err("--render-parity-suite out_dir cannot be empty".to_owned());
+            }
+            out_dir = Some(PathBuf::from(val));
             idx += 1;
         } else if let Some(val) = arg.strip_prefix("--out-dir=") {
             if val.is_empty() {
@@ -126,6 +147,13 @@ where
         }
     }
 
+    if render_parity_suite && headless_smoke {
+        return Err("use either --headless-smoke or --render-parity-suite (not both)".to_owned());
+    }
+    if render_parity_suite {
+        let out_dir = out_dir.ok_or_else(|| "missing --render-parity-suite <out_dir>".to_owned())?;
+        return Ok(CliAction::RenderParitySuite { out_dir });
+    }
     if !headless_smoke {
         return Err("missing --headless-smoke flag (use --help)".to_owned());
     }
@@ -144,6 +172,7 @@ fn print_usage() {
     println!(
         "  sp16-sim --headless-smoke [--out-dir <dir>] [--wf all|m0|m1|m2|m3] [--soak-blocks <N>]"
     );
+    println!("  sp16-sim --render-parity-suite <out_dir>");
     println!("  sp16-sim [--help | -h]");
 }
 
@@ -189,6 +218,21 @@ fn main() -> ExitCode {
             }
             Err(err) => {
                 eprintln!("sp16-sim --headless-smoke: FAIL ({err})");
+                ExitCode::FAILURE
+            }
+        },
+        Ok(CliAction::RenderParitySuite { out_dir }) => match render_parity_suite(&out_dir) {
+            Ok(report) => {
+                println!(
+                    "sp16-sim --render-parity-suite: PASS ({} PNGs in {:.1} ms, out={})",
+                    report.png_files.len(),
+                    report.render_ms,
+                    report.out_dir.display()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("sp16-sim --render-parity-suite: FAIL ({err})");
                 ExitCode::FAILURE
             }
         },

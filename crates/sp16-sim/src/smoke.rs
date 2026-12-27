@@ -69,6 +69,313 @@ pub fn default_out_dir() -> PathBuf {
     std::env::temp_dir().join("sp16live-sim-m1")
 }
 
+#[derive(Clone, Debug)]
+pub struct ParitySuiteReport {
+    pub out_dir: PathBuf,
+    pub png_files: Vec<String>,
+    pub render_ms: f64,
+}
+
+fn render_parity_png(
+    filename: &str,
+    plan: &RenderPlan,
+    out_dir: &Path,
+) -> Result<String, String> {
+    let mut tracker = DamageTracker::new();
+    tracker.mark_full_screen();
+    let mut rast = SoftwareRasterizer::new();
+    rast.submit(plan, tracker.rects())
+        .map_err(|err| format!("{filename}: SoftwareRasterizer failed: {err:?}"))?;
+    let png = rast
+        .to_png()
+        .map_err(|err| format!("{filename}: PNG encode failed: {err:?}"))?;
+    verify_png_bytes(&png, filename)?;
+    fs::create_dir_all(out_dir)
+        .map_err(|err| format!("{filename}: create out_dir failed: {err}"))?;
+    let out_path = out_dir.join(filename);
+    fs::write(&out_path, &png)
+        .map_err(|err| format!("{filename}: write failed: {err}"))?;
+    let on_disk =
+        fs::read(&out_path).map_err(|err| format!("{filename}: readback failed: {err}"))?;
+    verify_png_bytes(&on_disk, filename)?;
+    Ok(filename.to_owned())
+}
+
+fn sample_parity_telemetry(model: &AppModel) -> sp16_ui::TelemetrySnapshot {
+    let mut tel = sp16_ui::TelemetrySnapshot::from_snapshot(&model.snapshot());
+    for (i, v) in tel.rack_vu.iter_mut().enumerate() {
+        *v = (28 + ((i * 17 + 9) % 56)) as u8;
+    }
+    for (i, v) in tel.rack_vu_r.iter_mut().enumerate() {
+        *v = (22 + ((i * 13 + 5) % 52)) as u8;
+    }
+    for (i, v) in tel.track_vu.iter_mut().enumerate() {
+        *v = (24 + ((i * 19 + 7) % 64)) as u8;
+    }
+    for (i, v) in tel.track_vu_r.iter_mut().enumerate() {
+        *v = (18 + ((i * 11 + 3) % 58)) as u8;
+    }
+    tel.master_vu = 74;
+    tel.master_vu_r = 69;
+    tel.master_peak_hold = 82;
+    tel.send_a_vu = 36;
+    tel.send_a_vu_r = 31;
+    tel.send_b_vu = 28;
+    tel.send_b_vu_r = 24;
+    tel.dsp_load_pct = 42;
+    tel.thermal_c = 51.0;
+    tel.ram_used_mib = 412;
+    tel.ram_budget_mib = 832;
+    tel.bar = 1;
+    tel.beat = 2;
+    tel.step = 3;
+    tel.playhead_step = 6;
+    for (i, s) in tel.eq_spectrum.iter_mut().enumerate() {
+        let v = (i as f32 * 0.19).sin() * 0.35 + 0.45;
+        *s = v.clamp(0.0, 1.0);
+    }
+    tel.fx_visual.input_level = 0.62;
+    tel.fx_visual.output_level = 0.58;
+    tel.fx_visual.gain_reduction_db = 3.5;
+    tel.fx_visual.lfo_phase_01 = 0.37;
+    tel
+}
+
+pub fn render_parity_suite(out_dir: &Path) -> Result<ParitySuiteReport, String> {
+    use sp16_model::{
+        Command, FxDescriptorId, FxSlotTarget as ModelFxSlotTarget, OutputRoute,
+        UtilityTab,
+    };
+    use sp16_ui::{
+        update_ui, view_ui, BusesTab, HomeViewMode, KeyboardTarget, MixerViewMode, SeqSubmode,
+        UiMsg, UiState,
+    };
+    use std::time::Instant;
+
+    fs::create_dir_all(out_dir)
+        .map_err(|err| format!("failed to create out_dir '{}': {err}", out_dir.display()))?;
+
+    let started = Instant::now();
+    let mut png_files: Vec<String> = Vec::new();
+
+    let mut model = AppModel::new();
+    let mut ui = UiState::default();
+    let r1 = RackId::from_const(0);
+    let t1 = TrackId::from_const(0);
+
+    // Seed a realistic project state for representative renders.
+    model.dispatch(Command::SetBpmX100(12_600));
+    model.dispatch(Command::TogglePlay);
+    let names = [
+        "KICK 909", "SNARE 808", "CLAP", "HAT C", "HAT O", "RIM", "TOM", "PERC", "BASS", "LEAD",
+        "PAD", "VOX", "FX", "STAB", "CHORD", "DRONE",
+    ];
+    for (idx, name) in names.iter().enumerate() {
+        let rack = RackId::clamped(idx as u8);
+        let track = TrackId::from_const(0);
+        model.dispatch(Command::SetTrackSample {
+            rack,
+            track,
+            sample_id: Some(format!("kits/{}.wav", name.to_ascii_lowercase().replace(' ', "_"))),
+        });
+        model.dispatch(Command::SelectRack(rack));
+        model.dispatch(Command::TrackVolume {
+            rack,
+            track,
+            volume: (1.0 - (idx as f32) * 0.08).clamp(0.0, 2.0),
+        });
+    }
+    model.dispatch(Command::SelectRack(r1));
+    model.dispatch(Command::SelectTrack(t1));
+    for t in 0..16u8 {
+        let track = TrackId::clamped(t);
+        model.dispatch(Command::SetTrackSample {
+            rack: r1,
+            track,
+            sample_id: Some(format!("drums/track_{:02}.wav", t + 1)),
+        });
+        model.dispatch(Command::TrackVolume {
+            rack: r1,
+            track,
+            volume: (1.0 + ((t as f32 - 8.0) * 0.06)).clamp(0.0, 2.0),
+        });
+        model.dispatch(Command::TrackPan {
+            rack: r1,
+            track,
+            pan: ((t as f32 - 7.5) / 7.5).clamp(-1.0, 1.0),
+        });
+        model.dispatch(Command::TrackOutputRoute {
+            rack: r1,
+            track,
+            route: if t % 5 == 0 { OutputRoute::Out12 } else { OutputRoute::Main },
+        });
+    }
+    // Add some FX for device/fx screens.
+    model.dispatch(Command::AssignFxSlot {
+        target: ModelFxSlotTarget::Track { rack: r1, track: t1, slot: 0 },
+        descriptor: FxDescriptorId::STUDIO_EQ,
+    });
+    model.dispatch(Command::AssignFxSlot {
+        target: ModelFxSlotTarget::Track { rack: r1, track: t1, slot: 1 },
+        descriptor: FxDescriptorId::STUDIO_COMP,
+    });
+    model.dispatch(Command::AssignFxSlot {
+        target: ModelFxSlotTarget::Track { rack: r1, track: t1, slot: 2 },
+        descriptor: FxDescriptorId::STOCK_TAPE_DELAY,
+    });
+
+    let tel = sample_parity_telemetry(&model);
+
+    // HOME (global / rack-focused)
+    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Home));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SetHomeViewMode(HomeViewMode::Tracks4x4));
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("home-global.png", &p, out_dir)?);
+
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SetHomeViewMode(HomeViewMode::Racks4x4));
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("home-rack-focused.png", &p, out_dir)?);
+
+    // MIXER
+    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Mixer));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SetMixerViewMode(MixerViewMode::Tracks));
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("mixer-tracks.png", &p, out_dir)?);
+
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SetMixerViewMode(MixerViewMode::Racks));
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("mixer-racks.png", &p, out_dir)?);
+
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SetMixerViewMode(MixerViewMode::Split));
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("mixer-split.png", &p, out_dir)?);
+
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SetMixerViewMode(MixerViewMode::Afs));
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("mixer-afs.png", &p, out_dir)?);
+
+    // BUSES
+    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::FxBuses));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SetBusesTab(BusesTab::Tracks));
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("buses-tracks.png", &p, out_dir)?);
+
+    // XYFX
+    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenXyFx);
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("xyfx.png", &p, out_dir)?);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SetXyFxOpen(false));
+
+    // DEVICE FX (track view focused on each FX node)
+    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::TrackView));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SelectTrackChainNode(sp16_ui::TrackChainNode::Fx1));
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("device-fx-eq.png", &p, out_dir)?);
+
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SelectTrackChainNode(sp16_ui::TrackChainNode::Fx2));
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("device-fx-comp.png", &p, out_dir)?);
+
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SelectTrackChainNode(sp16_ui::TrackChainNode::Fx3));
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("device-fx-delay.png", &p, out_dir)?);
+
+    // TRACK MENU (context sheet over track view)
+    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenContextSheet);
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("track-menu.png", &p, out_dir)?);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::CloseContextSheet);
+
+    // MOD views (TrackView ADSR/LFO/Motion)
+    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::TrackView));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SelectTrackChainNode(sp16_ui::TrackChainNode::Adsr));
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("mod-amp-env.png", &p, out_dir)?);
+
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SelectTrackChainNode(sp16_ui::TrackChainNode::Lfo));
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("mod-lfo.png", &p, out_dir)?);
+
+    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Sequencer));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SetSeqSubmode(SeqSubmode::Motion));
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("mod-motion.png", &p, out_dir)?);
+
+    // SAMPLING
+    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Sampling));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::WaveEditStopRecord);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::WaveEditToggleRecord);
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("sampling-live.png", &p, out_dir)?);
+
+    let _ = update_ui(&mut model, &mut ui, UiMsg::WaveEditStopRecord);
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("sampling-edit.png", &p, out_dir)?);
+
+    // SONG ARRANGER
+    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Arranger));
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("song-arranger.png", &p, out_dir)?);
+
+    // UTILITY
+    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Utility));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SelectUtilityTab(UtilityTab::SystemPower));
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("utility-hub.png", &p, out_dir)?);
+
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SelectUtilityTab(UtilityTab::Display));
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("utility-display.png", &p, out_dir)?);
+
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SelectUtilityTab(UtilityTab::SystemPower));
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("utility-system.png", &p, out_dir)?);
+
+    // OVERLAYS
+    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::TrackView));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenFxPicker(ModelFxSlotTarget::Track { rack: r1, track: t1, slot: 0 }));
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("overlay-fx-picker.png", &p, out_dir)?);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::CloseFxPicker);
+
+    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::SampleBrowser));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenKeyboard(KeyboardTarget::BrowserSearch));
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("overlay-keyboard.png", &p, out_dir)?);
+
+    let elapsed = started.elapsed();
+    let render_ms = (elapsed.as_secs() as f64) * 1000.0 + (elapsed.subsec_nanos() as f64) / 1_000_000.0;
+    Ok(ParitySuiteReport {
+        out_dir: out_dir.to_path_buf(),
+        png_files,
+        render_ms,
+    })
+}
+
+
 fn make_valid_rx(power_pressed: bool, hard_mute_echo: bool) -> [u8; PANEL_FRAME_LEN] {
     let mut raw = [0u8; PANEL_FRAME_LEN];
     raw[0] = PANEL_RX_HEADER;
@@ -348,12 +655,18 @@ fn run_wf02(out_dir: &Path, captured: &mut Vec<(String, Vec<u8>)>) -> Result<Pat
         return Err("WF-02: SHIFT + HOME did not open Utility".to_owned());
     }
 
-    // Tap TOUCH CAL tab in left rail (index 2: y = 56 + 2*51 = 158..206).
+    // Tap TOUCH CAL tab (legacy utility tab target).
     let util_initial = view(&model.snapshot());
-    let touch_cal_tab_pt = TouchPoint::new_clamped(100, 180);
-    if util_initial.hit_test(touch_cal_tab_pt)
-        != Some(UiMsg::SelectUtilityTab(UtilityTab::TouchCal))
-    {
+    let touch_cal_tab_pt = util_initial
+        .hit_targets
+        .iter()
+        .find(|t| t.action == UiMsg::SelectUtilityTab(UtilityTab::TouchCal))
+        .map(|t| TouchPoint::new_clamped(
+            (t.rect.x + (t.rect.w as i16 / 2)).max(0) as u16,
+            (t.rect.y + (t.rect.h as i16 / 2)).max(0) as u16,
+        ))
+        .ok_or_else(|| "WF-02: TOUCH CAL tab hit-test mismatch".to_owned())?;
+    if util_initial.hit_test(touch_cal_tab_pt) != Some(UiMsg::SelectUtilityTab(UtilityTab::TouchCal)) {
         return Err("WF-02: TOUCH CAL tab hit-test mismatch".to_owned());
     }
     let _ = update(&mut model, UiMsg::TouchDown(touch_cal_tab_pt));
@@ -499,10 +812,11 @@ fn run_wf02(out_dir: &Path, captured: &mut Vec<(String, Vec<u8>)>) -> Result<Pat
     Ok(config_path)
 }
 
-/// WF-03: Tap all 6 Header Nav Pills (`[PERF]->[TRK]->[MIX]->[FX]->[SONG]->[UTL]`) plus
-/// Sequencer & Sampling screens, assert 52 px Header + >= 44x40 targets + >= 13 px fonts ->
-/// tap HOME -> immediate Home return (0 ms timer) -> adjust K1..K6 -> SHIFT + Tap K1..K6
-/// resets every knob to exact default -> assert InputRouter rejects multi-modifier chords.
+/// WF-03: Tap header nav targets exposed by the current 2-row chrome (`MIXER`, `BUSES (19)`,
+/// `SONG`, `UTILITY`) plus Sequencer & Sampling screens, assert 52 px Header + >= 44x40 targets
+/// + >= 13 px fonts -> tap physical HOME -> immediate Home return (0 ms timer) -> adjust K1..K6
+/// > SHIFT + Tap K1..K6 resets every knob to exact default -> assert InputRouter rejects
+/// > multi-modifier chords.
 fn run_wf03(out_dir: &Path, captured: &mut Vec<(String, Vec<u8>)>) -> Result<(), String> {
     let mut model = AppModel::new();
     let router = InputRouter::new();
@@ -511,29 +825,45 @@ fn run_wf03(out_dir: &Path, captured: &mut Vec<(String, Vec<u8>)>) -> Result<(),
         return Err("WF-03: GESTURE_RULES violated INV-V3-03 or INV-V3-04".to_owned());
     }
 
-    // Tap all 6 primary Header Nav Pills in order: [PERF] -> [TRK] -> [MIX] -> [FX] -> [SONG] -> [UTL].
-    let nav_pills: [(i16, ScreenId, Option<&str>); 6] = [
-        (522, ScreenId::Home, None),
-        (572, ScreenId::TrackView, Some("track_view.png")),
-        (622, ScreenId::Mixer, Some("mixer.png")),
-        (672, ScreenId::FxBuses, Some("fx_buses.png")),
-        (722, ScreenId::Arranger, Some("arranger.png")),
-        (772, ScreenId::Utility, None),
+    fn find_nav_target(plan: &RenderPlan, screen: ScreenId) -> Option<TouchPoint> {
+        let expected = UiMsg::NavScreen(screen);
+        plan.hit_targets
+            .iter()
+            .chain(plan.compact_hit_targets.iter())
+            .find(|t| t.action == expected)
+            .map(|t| {
+                let cx = (t.rect.x + (t.rect.w as i16) / 2).max(0) as u16;
+                let cy = (t.rect.y + (t.rect.h as i16) / 2).max(0) as u16;
+                TouchPoint::new_clamped(cx, cy)
+            })
+    }
+
+    // Tap primary header nav targets present in the current two-layer chrome.
+    let nav_targets: [(ScreenId, Option<&str>); 4] = [
+        (ScreenId::Mixer, Some("mixer.png")),
+        (ScreenId::FxBuses, Some("fx_buses.png")),
+        (ScreenId::Arranger, Some("arranger.png")),
+        (ScreenId::Utility, None),
     ];
 
-    for (x, expected_screen, png_name) in nav_pills {
-        let pt = TouchPoint::new_clamped(x as u16, 24);
+    for (expected_screen, png_name) in nav_targets {
         let before_plan = view(&model.snapshot());
+        let Some(pt) = find_nav_target(&before_plan, expected_screen) else {
+            return Err(format!(
+                "WF-03: header nav target missing for {:?}",
+                expected_screen
+            ));
+        };
         if before_plan.hit_test(pt) != Some(UiMsg::NavScreen(expected_screen)) {
             return Err(format!(
-                "WF-03: header nav pill at x={x} did not target {:?}",
+                "WF-03: header nav target hit-test mismatch for {:?}",
                 expected_screen
             ));
         }
         let _ = update(&mut model, UiMsg::TouchDown(pt));
         if model.active_screen() != expected_screen {
             return Err(format!(
-                "WF-03: tapping header pill did not navigate to {:?}",
+                "WF-03: tapping header nav did not navigate to {:?}",
                 expected_screen
             ));
         }
@@ -553,11 +883,19 @@ fn run_wf03(out_dir: &Path, captured: &mut Vec<(String, Vec<u8>)>) -> Result<(),
         }
     }
 
-    // Navigate to Sequencer (tap BPM header block) and capture sequencer.png.
-    let bpm_pt = TouchPoint::new_clamped(420, 24);
-    let _ = update(&mut model, UiMsg::TouchDown(bpm_pt));
+    // Exercise TrackView navigation via the model (header chrome no longer exposes a TRK pill).
+    let _ = update(&mut model, UiMsg::NavScreen(ScreenId::TrackView));
+    if model.active_screen() != ScreenId::TrackView {
+        return Err("WF-03: NavScreen(TrackView) did not navigate".to_owned());
+    }
+    let trk_plan = view(&model.snapshot());
+    verify_plan_invariants(&trk_plan, true)?;
+    render_and_capture_png(&trk_plan, out_dir, "track_view.png", captured)?;
+
+    // Navigate to Sequencer and capture sequencer.png.
+    let _ = update(&mut model, UiMsg::NavScreen(ScreenId::Sequencer));
     if model.active_screen() != ScreenId::Sequencer {
-        return Err("WF-03: BPM block did not open Sequencer".to_owned());
+        return Err("WF-03: NavScreen(Sequencer) did not navigate".to_owned());
     }
     let seq_plan = view(&model.snapshot());
     verify_plan_invariants(&seq_plan, true)?;
@@ -566,7 +904,9 @@ fn run_wf03(out_dir: &Path, captured: &mut Vec<(String, Vec<u8>)>) -> Result<(),
     // Navigate to TrackView -> tap [SAMPLE] button -> capture sampling.png.
     let _ = update(&mut model, UiMsg::NavScreen(ScreenId::TrackView));
     let trk_plan = view(&model.snapshot());
-    let sample_btn_pt = TouchPoint::new_clamped(740, 74);
+    let Some(sample_btn_pt) = find_nav_target(&trk_plan, ScreenId::Sampling) else {
+        return Err("WF-03: [SAMPLE] target missing on TrackView".to_owned());
+    };
     if trk_plan.hit_test(sample_btn_pt) != Some(UiMsg::NavScreen(ScreenId::Sampling)) {
         return Err("WF-03: [SAMPLE] button hit-test mismatch on TrackView".to_owned());
     }
