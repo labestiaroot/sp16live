@@ -48,6 +48,10 @@ pub struct UiEffects {
     pub request_browser_refresh: bool,
     /// Requests host USB mount/device rescan.
     pub request_usb_rescan: bool,
+    /// Requests host deletion of the currently selected FX preset file from disk.
+    pub request_preset_delete: bool,
+    /// Requests host rename of the currently selected FX preset file on disk.
+    pub request_preset_rename: bool,
 }
 
 /// Focused module along the Track View 6-node horizontal signal chain (`PRD §7.2`).
@@ -319,6 +323,7 @@ pub enum KeyboardTarget {
     ProjectNew,
     RenameTrack,
     RenameRack,
+    PresetRename,
 }
 
 /// Quick-tag preset pills displayed inside the floating Rename / Keyboard dialog.
@@ -334,6 +339,7 @@ impl KeyboardTarget {
             Self::ProjectNew => "NEW PROJECT NAME",
             Self::RenameTrack => "RENAME TRACK",
             Self::RenameRack => "RENAME RACK",
+            Self::PresetRename => "RENAME PRESET",
         }
     }
 
@@ -345,6 +351,7 @@ impl KeyboardTarget {
             Self::ProjectNew => "Enter new project name",
             Self::RenameTrack => "Enter track name",
             Self::RenameRack => "Enter rack name",
+            Self::PresetRename => "Enter preset name",
         }
     }
 }
@@ -692,6 +699,8 @@ pub enum UiMsg {
     SelectPresetIndex(usize),
     LoadSelectedPreset,
     SaveSelectedPreset,
+    RenameSelectedPreset,
+    DeleteSelectedPreset,
     AdjustFxSlotParam {
         target: FxSlotTarget,
         param_idx: u8,
@@ -996,6 +1005,8 @@ pub enum UiMsg {
     ProjectDeleteSelected,
     OpenProjectPopup,
     CloseProjectPopup,
+    /// Project modal `RENDER AUDIO`: closes modal and jumps to Utility -> Storage -> OfflineRender.
+    ProjectRenderAudio,
     RenderCycleBitDepth,
     RenderCycleMode,
     RenderCycleTailMode,
@@ -1176,6 +1187,8 @@ fn merge_effects(a: UiEffects, b: UiEffects) -> UiEffects {
         request_project_save: a.request_project_save || b.request_project_save,
         request_browser_refresh: a.request_browser_refresh || b.request_browser_refresh,
         request_usb_rescan: a.request_usb_rescan || b.request_usb_rescan,
+        request_preset_delete: a.request_preset_delete || b.request_preset_delete,
+        request_preset_rename: a.request_preset_rename || b.request_preset_rename,
     }
 }
 
@@ -1989,6 +2002,42 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                 ui.toast_kind = 2;
             }
             ui.preset_popup_open = false;
+        }
+        UiMsg::RenameSelectedPreset => {
+            let selected = ui.preset_selected_idx;
+            let existing = if selected > 0 {
+                model.fx_presets().get(selected - 1).cloned()
+            } else {
+                None
+            };
+            if let Some(entry) = existing {
+                dismiss_modal_popups(ui);
+                ui.keyboard.open = true;
+                ui.keyboard.target = Some(KeyboardTarget::PresetRename);
+                ui.keyboard.uppercase = false;
+                ui.keyboard.symbols = false;
+                ui.keyboard.buffer = entry.name;
+            } else {
+                ui.toast_message = Some("NO PRESET SELECTED".to_owned());
+                ui.toast_kind = 2;
+            }
+        }
+        UiMsg::DeleteSelectedPreset => {
+            let selected = ui.preset_selected_idx;
+            let existing = if selected > 0 {
+                model.fx_presets().get(selected - 1).cloned()
+            } else {
+                None
+            };
+            if let Some(entry) = existing {
+                effects.request_preset_delete = true;
+                ui.toast_message = Some(format!("PRESET DELETED: {}", entry.name));
+                ui.toast_kind = 1;
+                ui.preset_popup_open = false;
+            } else {
+                ui.toast_message = Some("NO PRESET SELECTED".to_owned());
+                ui.toast_kind = 2;
+            }
         }
         UiMsg::ApplyFxPresetIndex(idx) => {
             let rack = model.focus().focused_rack;
@@ -3042,8 +3091,14 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             }
         }
         UiMsg::ArrangerTogglePlayingSong => {
-            let next = !model.arranger().playing_song;
-            model.dispatch(Command::ArrangerSetPlayingSong(next));
+            if model.arranger().playing_song {
+                model.dispatch(Command::ArrangerSetPlayingSong(false));
+            } else if model.arranger().sections.is_empty() {
+                ui.toast_message = Some("ADD A SECTION FIRST".to_owned());
+                ui.toast_kind = 2;
+            } else {
+                model.dispatch(Command::ArrangerSetPlayingSong(true));
+            }
         }
 
         // --- M2/W2A Live Sampling & 64-Slice Wave Edit ---
@@ -3401,6 +3456,13 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
         UiMsg::CloseProjectPopup => {
             ui.project_popup_open = false;
         }
+        UiMsg::ProjectRenderAudio => {
+            ui.project_popup_open = false;
+            ui.utility_storage_view = UtilityStorageSubView::OfflineRender;
+            ui.utility_page = UtilityPage::from_utility_tab(UtilityTab::StorageUsb);
+            model.dispatch(Command::SetUtilityTab(UtilityTab::StorageUsb));
+            model.dispatch(Command::SetScreen(ScreenId::Utility));
+        }
         UiMsg::RenderCycleBitDepth => {
             let mut cfg = model.offline_render().clone();
             cfg.bit_depth = match cfg.bit_depth {
@@ -3520,10 +3582,38 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.strip_param_popup_open = false;
         }
         UiMsg::SelectStripParam(idx) => {
-            ui.strip_param_idx = idx.min(7);
+            let row = idx.min(7);
+            ui.strip_param_idx = row;
             ui.strip_param_popup_open = false;
+            let (label, dest) = match row {
+                0 => ("PAN", LfoDest::Pan),
+                1 => ("SEND A", LfoDest::SendA),
+                2 => ("SEND B", LfoDest::SendB),
+                3 => ("PITCH", LfoDest::Pitch),
+                4 => ("CUTOFF", LfoDest::Cutoff),
+                5 => ("RESONANCE", LfoDest::Resonance),
+                6 => ("AMP DECAY", LfoDest::Volume),
+                _ => ("FX MIX", LfoDest::Fx1Param1),
+            };
+            let active_slot = model
+                .touch_strip()
+                .user_targets
+                .iter()
+                .position(|t| t.enabled)
+                .unwrap_or(0);
+            let mut tgt = model.touch_strip().user_targets[active_slot].clone();
+            tgt.dest = dest;
+            tgt.enabled = dest != LfoDest::None;
+            model.dispatch(Command::SetTouchStripUserTarget {
+                slot: active_slot as u8,
+                target: tgt,
+            });
+            ui.toast_message = Some(format!("TOUCH STRIP DEST: {label}"));
+            ui.toast_kind = 1;
         }
         UiMsg::OpenConfirmDialog(kind) => {
+            ui.toast_message = None;
+            ui.toast_kind = 0;
             ui.keyboard.open = false;
             ui.preset_popup_open = false;
             ui.project_popup_open = false;
@@ -3543,6 +3633,52 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
         }
         UiMsg::AcceptConfirmDialog => {
             if let Some(kind) = ui.confirm_dialog.take() {
+                match kind {
+                    ConfirmDialogKind::DeleteTrack => {
+                        let rack = model.focus().focused_rack;
+                        let track = model.focus().selected_track;
+                        let pattern = model.rack(rack).active_pattern;
+                        model.dispatch(Command::ClearTrackPattern {
+                            rack,
+                            track,
+                            pattern,
+                        });
+                        model.dispatch(Command::SetTrackSample {
+                            rack,
+                            track,
+                            sample_id: None,
+                        });
+                    }
+                    ConfirmDialogKind::DeleteRack => {
+                        let rack = model.focus().focused_rack;
+                        model.dispatch(Command::RackMute { rack, muted: true });
+                        let pattern = model.rack(rack).active_pattern;
+                        for t in 0..TRACK_COUNT {
+                            let track = TrackId::clamped(t as u8);
+                            model.dispatch(Command::ClearTrackPattern {
+                                rack,
+                                track,
+                                pattern,
+                            });
+                            model.dispatch(Command::SetTrackSample {
+                                rack,
+                                track,
+                                sample_id: None,
+                            });
+                        }
+                    }
+                    ConfirmDialogKind::DeleteProject => {
+                        if let Some(entry) = model.project_browser().selected_entry().cloned() {
+                            model.dispatch(Command::RequestProjectAction(
+                                ProjectBrowserAction::Delete(entry.path),
+                            ));
+                        }
+                    }
+                    ConfirmDialogKind::DiscardSample => {
+                        model.dispatch(Command::WaveEditStopRecord);
+                        model.dispatch(Command::WaveEditSetResampleArmed(false));
+                    }
+                }
                 let (message, kind_code) = match kind {
                     ConfirmDialogKind::DeleteTrack => ("TRACK DELETED", 2u8),
                     ConfirmDialogKind::DeleteRack => ("RACK DELETED", 2u8),
@@ -3797,6 +3933,18 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                     let r = model.focus().focused_rack;
                     model.rack(r).name.clone()
                 }
+                KeyboardTarget::PresetRename => {
+                    let selected = ui.preset_selected_idx;
+                    if selected > 0 {
+                        model
+                            .fx_presets()
+                            .get(selected - 1)
+                            .map(|e| e.name.clone())
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    }
+                }
             };
         }
         UiMsg::KeyboardChar(ch) => {
@@ -3872,6 +4020,11 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                             if !text.is_empty() {
                                 let rack = model.focus().focused_rack;
                                 model.dispatch(Command::SetRackName { rack, name: text });
+                            }
+                        }
+                        KeyboardTarget::PresetRename => {
+                            if !text.is_empty() {
+                                effects.request_preset_rename = true;
                             }
                         }
                     }

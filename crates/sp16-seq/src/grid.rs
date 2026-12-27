@@ -680,6 +680,24 @@ impl SequencerGrid {
         Some(sec)
     }
 
+    /// Reapplies the active Song Arranger section's rack mask, rack patterns and BPM override
+    /// without resetting the bar/repeat counters or the saved pre-song state.
+    pub fn reapply_current_arranger_section<'a, F>(&mut self, mut pattern_lookup: F) -> u16
+    where
+        F: FnMut(RackId, TrackId, u8) -> Option<&'a PatternData>,
+    {
+        let Some(sec) = self.arranger.active_section().copied() else {
+            return 0;
+        };
+        self.apply_arranger_section(
+            sec.active_racks_mask,
+            &sec.rack_patterns,
+            sec.bpm_override,
+            self.global_tick,
+            &mut pattern_lookup,
+        )
+    }
+
     /// Stops Song Mode and deterministically restores `pre_song_racks_mask` & `pre_song_bpm_x100`
     /// (prevents legacy Bug #4).
     pub fn stop_song(&mut self) -> Option<ArrangerStopRestore> {

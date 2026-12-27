@@ -2427,8 +2427,8 @@ pub(crate) fn render_preset_browser_popup(b: &mut PlanBuilder, snap: &AppSnapsho
     let action_buttons: [(&str, UiMsg); 4] = [
         ("SAVE", UiMsg::SaveSelectedPreset),
         ("SAVE AS...", UiMsg::SaveSelectedPreset),
-        ("RENAME...", UiMsg::SaveSelectedPreset),
-        ("DELETE...", UiMsg::SaveSelectedPreset),
+        ("RENAME...", UiMsg::RenameSelectedPreset),
+        ("DELETE...", UiMsg::DeleteSelectedPreset),
     ];
     for (idx, (label, action)) in action_buttons.iter().enumerate() {
         let rect = RectI16::new(520, 228 + (idx as i16) * 44, 240, 40);
@@ -2554,7 +2554,7 @@ pub(crate) fn render_project_modal_popup(b: &mut PlanBuilder, snap: &AppSnapshot
         (
             "RENDER AUDIO",
             "Export racks & track stems",
-            UiMsg::SetUtilityStorageSubView(UtilityStorageSubView::OfflineRender),
+            UiMsg::ProjectRenderAudio,
         ),
         (
             "EXPORT RACK",

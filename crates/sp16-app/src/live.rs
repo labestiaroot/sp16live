@@ -980,6 +980,130 @@ fn sync_storage_lease_phase(
     }
 }
 
+/// Maps a `TouchStripTarget` destination to its concrete RT command using `target.min..target.max`.
+fn touch_strip_target_command(
+    target: &sp16_model::TouchStripTarget,
+    norm: f32,
+    active_sends: Option<(f32, f32)>,
+) -> Option<RtCommand> {
+    if !target.enabled {
+        return None;
+    }
+    let pos = if norm.is_finite() {
+        norm.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let min = if target.min.is_finite() {
+        target.min
+    } else {
+        0.0
+    };
+    let max = if target.max.is_finite() {
+        target.max
+    } else {
+        1.0
+    };
+    let value = (min + pos * (max - min)).clamp(0.0, 1.0);
+    let rack = target.rack;
+    let track = target.track;
+    match target.dest {
+        LfoDest::None => None,
+        LfoDest::Pitch => Some(RtCommand::SetTrackPitch {
+            rack,
+            track,
+            semitones: (value * 2.0 - 1.0) * 12.0,
+            fine_cents: 0.0,
+        }),
+        LfoDest::Cutoff => Some(RtCommand::SetTrackFilter {
+            rack,
+            track,
+            mode: SvfMode::LowPass,
+            cutoff_hz: 60.0 * (20_000.0f32 / 60.0).powf(value),
+            resonance: 0.18,
+        }),
+        LfoDest::Resonance => Some(RtCommand::SetTrackFilter {
+            rack,
+            track,
+            mode: SvfMode::LowPass,
+            cutoff_hz: 60.0 * (20_000.0f32 / 60.0).powf(value),
+            resonance: (value * 0.98).clamp(0.0, 0.98),
+        }),
+        LfoDest::Volume => Some(RtCommand::SetTrackGain {
+            rack,
+            track,
+            gain: value,
+        }),
+        LfoDest::Pan => Some(RtCommand::SetTrackPan {
+            rack,
+            track,
+            pan: (value * 2.0 - 1.0).clamp(-1.0, 1.0),
+        }),
+        LfoDest::SendA => Some(RtCommand::SetTrackSends {
+            rack,
+            track,
+            send_a: value,
+            send_b: active_sends.map_or(0.0, |(_, b)| b),
+        }),
+        LfoDest::SendB => Some(RtCommand::SetTrackSends {
+            rack,
+            track,
+            send_a: active_sends.map_or(0.0, |(a, _)| a),
+            send_b: value,
+        }),
+        LfoDest::SampleStart | LfoDest::Fx1Param1 => {
+            Some(RtCommand::SetTrackTouchStrip { rack, track, value })
+        }
+    }
+}
+
+/// Emits mode-specific UI Touch Strip commands (Pitch/Repeat/Scratch/User1/User2).
+fn dispatch_ui_touch_strip(
+    model: &AppModel,
+    ts: &sp16_model::TouchStripConfig,
+    cmd_ring: &RtRing<RtCommand, 256>,
+) {
+    let rack = model.focus().focused_rack;
+    let track = model.focus().selected_track;
+    let pos = ts.position.clamp(0.0, 1.0);
+    match ts.mode {
+        TouchStripMode::Pitch => {
+            let _ = cmd_ring.try_push(RtCommand::SetTrackPitch {
+                rack,
+                track,
+                semitones: (pos * 2.0 - 1.0) * 12.0,
+                fine_cents: 0.0,
+            });
+        }
+        TouchStripMode::Repeat => {
+            let _ = cmd_ring.try_push(RtCommand::TriggerTrack {
+                rack,
+                track,
+                velocity: 112,
+                pitch_semitones: 0,
+                sample_offset: 0,
+            });
+        }
+        TouchStripMode::Scratch => {
+            let _ = cmd_ring.try_push(RtCommand::ScratchTouchMove {
+                rack,
+                track,
+                norm_pos: pos,
+            });
+        }
+        TouchStripMode::User1 | TouchStripMode::User2 => {
+            for target in &ts.user_targets {
+                let trk = model.track(target.rack, target.track);
+                if let Some(cmd) =
+                    touch_strip_target_command(target, pos, Some((trk.send_a, trk.send_b)))
+                {
+                    let _ = cmd_ring.try_push(cmd);
+                }
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Off-RT Non-Copy Audio Control Queue (Samples, CLAP Load, Patterns, Arranger)
 // ============================================================================
@@ -1097,10 +1221,7 @@ impl AudioControlChannel {
                     }
                 }
                 AudioControlMsg::SyncArrangerSections { sections } => {
-                    engine.seq.arranger.clear_sections();
-                    for sec in sections {
-                        let _ = engine.seq.arranger.push_section(sec);
-                    }
+                    engine.sync_arranger_sections(&sections);
                 }
             }
         }
@@ -1168,7 +1289,9 @@ struct ModelAudioBridge {
     scale_chord: ScaleChordConfig,
     arranger_playing: bool,
     arranger_section_count: usize,
+    arranger_active_section: usize,
     arranger_hash: u64,
+    touch_strip_position: f32,
     wave_recording: bool,
     wave_resample_armed: bool,
     analog_limiter: bool,
@@ -1629,7 +1752,9 @@ impl ModelAudioBridge {
             scale_chord: *model.scale_chord(),
             arranger_playing: arr.playing_song,
             arranger_section_count: arr.sections.len(),
+            arranger_active_section: arr.active_section,
             arranger_hash: hash_arranger(arr),
+            touch_strip_position: model.touch_strip().position,
             wave_recording: model.wave_edit().recording,
             wave_resample_armed: model.wave_edit().resample_armed,
             analog_limiter: model.config().analog_limiter,
@@ -2181,12 +2306,26 @@ impl ModelAudioBridge {
         }
         if arr.playing_song != self.arranger_playing {
             self.arranger_playing = arr.playing_song;
+            self.arranger_active_section = arr.active_section;
             if self.arranger_playing {
                 let start_idx = arr.active_section.min(u8::MAX as usize) as u8;
                 let _ = cmd_ring.try_push(RtCommand::StartSongFromSection(start_idx));
             } else {
                 let _ = cmd_ring.try_push(RtCommand::StopSong);
             }
+        } else if arr.playing_song && arr.active_section != self.arranger_active_section {
+            self.arranger_active_section = arr.active_section;
+            let start_idx = arr.active_section.min(u8::MAX as usize) as u8;
+            let _ = cmd_ring.try_push(RtCommand::StartSongFromSection(start_idx));
+        } else if arr.active_section != self.arranger_active_section {
+            self.arranger_active_section = arr.active_section;
+        }
+
+        // 6b. UI Touch Strip ribbon -> mode-specific RT commands (and User1/User2 multi-target).
+        let ts = model.touch_strip();
+        if (ts.position - self.touch_strip_position).abs() > 1e-4 {
+            self.touch_strip_position = ts.position;
+            dispatch_ui_touch_strip(model, ts, cmd_ring);
         }
 
         // 7. LiveSampler rec/resample state from WaveEdit.
@@ -2802,6 +2941,7 @@ struct SharedPanelConfig {
     rename_or_color_ctx: AtomicBool,
     xy_strip_enabled: AtomicBool,
     xy_fx: Mutex<sp16_model::XyFxParams>,
+    touch_strip: Mutex<sp16_model::TouchStripConfig>,
 }
 
 impl SharedPanelConfig {
@@ -2816,6 +2956,7 @@ impl SharedPanelConfig {
             rename_or_color_ctx: AtomicBool::new(false),
             xy_strip_enabled: AtomicBool::new(model.xy_fx().strip_enabled),
             xy_fx: Mutex::new(*model.xy_fx()),
+            touch_strip: Mutex::new(model.touch_strip().clone()),
         };
         s
     }
@@ -2835,6 +2976,9 @@ impl SharedPanelConfig {
             .store(model.xy_fx().strip_enabled, Ordering::Relaxed);
         if let Ok(mut g) = self.xy_fx.lock() {
             *g = *model.xy_fx();
+        }
+        if let Ok(mut g) = self.touch_strip.lock() {
+            *g = model.touch_strip().clone();
         }
     }
 
@@ -3635,6 +3779,61 @@ fn finish_live_preset_load(
         Err(_) => {
             ui_state.toast_message = Some(format!("PRESET LOAD FAILED: {}", entry.name));
             ui_state.toast_kind = 2;
+        }
+    }
+}
+
+fn finish_live_preset_delete(
+    data_dir: &Path,
+    model: &mut AppModel,
+    ui_state: &mut UiState,
+    entry: Option<sp16_model::PresetEntry>,
+) {
+    let Some(entry) = entry else {
+        return;
+    };
+    let fx_id = entry.descriptor.raw().to_string();
+    match delete_fx_preset_from_disk(data_dir, &fx_id, &entry.filename) {
+        Ok(()) => {
+            refresh_fx_presets(model, data_dir, &fx_id);
+            let selected = ui_state.preset_selected_idx;
+            if selected > 0 && selected > model.fx_presets().len() {
+                ui_state.preset_selected_idx = model.fx_presets().len();
+            }
+            ui_state.toast_message = Some(format!("PRESET DELETED: {}", entry.name));
+            ui_state.toast_kind = 1;
+        }
+        Err(_) => {
+            ui_state.toast_message = Some(format!("PRESET DELETE FAILED: {}", entry.name));
+            ui_state.toast_kind = 3;
+        }
+    }
+}
+
+fn finish_live_preset_rename(
+    data_dir: &Path,
+    model: &mut AppModel,
+    ui_state: &mut UiState,
+    entry: Option<sp16_model::PresetEntry>,
+    new_name: &str,
+) {
+    let Some(entry) = entry else {
+        return;
+    };
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let fx_id = entry.descriptor.raw().to_string();
+    match rename_fx_preset_on_disk(data_dir, &fx_id, &entry.filename, trimmed) {
+        Ok(_) => {
+            refresh_fx_presets(model, data_dir, &fx_id);
+            ui_state.toast_message = Some(format!("PRESET RENAMED: {trimmed}"));
+            ui_state.toast_kind = 1;
+        }
+        Err(_) => {
+            ui_state.toast_message = Some(format!("PRESET RENAME FAILED: {}", entry.name));
+            ui_state.toast_kind = 3;
         }
     }
 }
@@ -5106,12 +5305,15 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                                 }
                                 TouchStripMode::User1 | TouchStripMode::User2 => {
                                     if just_touched || pos_changed {
-                                        let _ =
-                                            panel_cmd_tx.try_push(RtCommand::SetTrackTouchStrip {
-                                                rack: focus_snap.focused_rack,
-                                                track: focus_snap.selected_track,
-                                                value: norm,
-                                            });
+                                        if let Ok(ts_guard) = panel_cfg.touch_strip.lock() {
+                                            for target in &ts_guard.user_targets {
+                                                if let Some(cmd) =
+                                                    touch_strip_target_command(target, norm, None)
+                                                {
+                                                    let _ = panel_cmd_tx.try_push(cmd);
+                                                }
+                                            }
+                                        }
                                         let _ = panel_ui_tx.try_send(Core2Event::Ui(
                                             UiMsg::SetTouchStripPosition(norm),
                                         ));
@@ -5360,6 +5562,30 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                 });
             let preset_save_target = matches!(ui_msg.as_ref(), Some(UiMsg::SaveSelectedPreset))
                 .then(|| focused_track_fx_target(&model));
+            let preset_delete_entry = matches!(ui_msg.as_ref(), Some(UiMsg::DeleteSelectedPreset))
+                .then(|| {
+                    let selected = ui_state.preset_selected_idx;
+                    if selected > 0 {
+                        model.fx_presets().get(selected - 1).cloned()
+                    } else {
+                        None
+                    }
+                })
+                .flatten();
+            let preset_rename_intent = if matches!(ui_msg.as_ref(), Some(UiMsg::KeyboardSubmit))
+                && ui_state.keyboard.open
+                && ui_state.keyboard.target == Some(KeyboardTarget::PresetRename)
+            {
+                let selected = ui_state.preset_selected_idx;
+                let entry = if selected > 0 {
+                    model.fx_presets().get(selected - 1).cloned()
+                } else {
+                    None
+                };
+                Some((entry, ui_state.keyboard.buffer.trim().to_owned()))
+            } else {
+                None
+            };
 
             let fx = apply_core2_event(ev, &mut model, &mut ui_state);
 
@@ -5368,6 +5594,25 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
             }
             if let Some(target) = preset_save_target {
                 finish_live_preset_save(&opts.data_dir, &mut model, &mut ui_state, target);
+            }
+            if fx.request_preset_delete {
+                finish_live_preset_delete(
+                    &opts.data_dir,
+                    &mut model,
+                    &mut ui_state,
+                    preset_delete_entry,
+                );
+            }
+            if let Some((entry, new_name)) = preset_rename_intent {
+                if fx.request_preset_rename {
+                    finish_live_preset_rename(
+                        &opts.data_dir,
+                        &mut model,
+                        &mut ui_state,
+                        entry,
+                        &new_name,
+                    );
+                }
             }
             apply_live_tempo_feedback(
                 ui_msg.as_ref(),
@@ -9697,6 +9942,152 @@ mod tests {
             process_prodjlink_datagram(&mut guard, 50_000, &ka[..len], 15_000),
             ProDjLinkDatagramOutcome::Parsed(ProDjLinkPacket::KeepAlive { .. })
         ));
+    }
+
+    #[test]
+    fn pr25_arranger_section_jump_and_touch_strip_rt_commands() {
+        let mut model = AppModel::new();
+        let mut bridge = ModelAudioBridge::from_model(&model);
+        let cmd_ring = RtRing::<RtCommand, 256>::new();
+        let ctrl_chan = AudioControlChannel::new();
+        let clap_reg = BTreeMap::new();
+        let dac_target = AtomicU32::new(512);
+
+        model.dispatch(Command::ArrangerAddSection);
+        model.dispatch(Command::ArrangerAddSection);
+        model.dispatch(Command::ArrangerAddSection);
+        model.dispatch(Command::ArrangerSelectSection(0));
+        model.dispatch(Command::ArrangerSetPlayingSong(true));
+        bridge.sync_diff(&model, &cmd_ring, &ctrl_chan, &clap_reg, &dac_target, true);
+        let mut saw_start0 = false;
+        while let Some(cmd) = cmd_ring.try_pop() {
+            if matches!(cmd, RtCommand::StartSongFromSection(0)) {
+                saw_start0 = true;
+            }
+        }
+        assert!(saw_start0, "initial arranger start missing");
+
+        // G-10: selecting another section while Song is playing must jump RT section.
+        model.dispatch(Command::ArrangerSelectSection(2));
+        bridge.sync_diff(&model, &cmd_ring, &ctrl_chan, &clap_reg, &dac_target, true);
+        let mut saw_jump = false;
+        while let Some(cmd) = cmd_ring.try_pop() {
+            if matches!(cmd, RtCommand::StartSongFromSection(2)) {
+                saw_jump = true;
+            }
+        }
+        assert!(saw_jump, "arranger active section jump missing");
+
+        // G-02: UI Touch Strip drag in Pitch mode emits SetTrackPitch to Core 3.
+        model.dispatch(Command::SetTouchStripMode(TouchStripMode::Pitch));
+        model.dispatch(Command::SetTouchStripPosition(1.0));
+        bridge.sync_diff(&model, &cmd_ring, &ctrl_chan, &clap_reg, &dac_target, true);
+        let mut saw_pitch = false;
+        while let Some(cmd) = cmd_ring.try_pop() {
+            if let RtCommand::SetTrackPitch { semitones, .. } = cmd {
+                if (semitones - 12.0).abs() < 1e-3 {
+                    saw_pitch = true;
+                }
+            }
+        }
+        assert!(saw_pitch, "Touch Strip Pitch RT command missing");
+
+        // G-03: User1 iterates enabled user targets and scales min..max per target.
+        model.dispatch(Command::SetTouchStripMode(TouchStripMode::User1));
+        model.dispatch(Command::SetTouchStripUserTarget {
+            slot: 0,
+            target: sp16_model::TouchStripTarget {
+                enabled: true,
+                rack: RackId::ZERO,
+                track: TrackId::ZERO,
+                dest: LfoDest::Pan,
+                min: 0.2,
+                max: 0.8,
+                label: "PAN".to_owned(),
+            },
+        });
+        model.dispatch(Command::SetTouchStripUserTarget {
+            slot: 1,
+            target: sp16_model::TouchStripTarget {
+                enabled: true,
+                rack: RackId::from_const(1),
+                track: TrackId::from_const(2),
+                dest: LfoDest::Cutoff,
+                min: 0.0,
+                max: 1.0,
+                label: "CUTOFF".to_owned(),
+            },
+        });
+        model.dispatch(Command::SetTouchStripPosition(0.75));
+        bridge.sync_diff(&model, &cmd_ring, &ctrl_chan, &clap_reg, &dac_target, true);
+        let mut saw_pan = false;
+        let mut saw_cutoff = false;
+        while let Some(cmd) = cmd_ring.try_pop() {
+            match cmd {
+                RtCommand::SetTrackPan { rack, track, pan }
+                    if rack == RackId::ZERO && track == TrackId::ZERO =>
+                {
+                    // value = 0.2 + 0.75 * 0.6 = 0.65 -> pan = +0.3
+                    if (pan - 0.3).abs() < 1e-3 {
+                        saw_pan = true;
+                    }
+                }
+                RtCommand::SetTrackFilter {
+                    rack,
+                    track,
+                    cutoff_hz,
+                    ..
+                } if rack == RackId::from_const(1)
+                    && track == TrackId::from_const(2)
+                    && cutoff_hz > 60.0
+                    && cutoff_hz <= 20_000.0 =>
+                {
+                    saw_cutoff = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_pan, "User target Pan RT command missing");
+        assert!(saw_cutoff, "User target Cutoff RT command missing");
+    }
+
+    #[test]
+    fn pr25_preset_delete_and_rename_disk_helpers_work() {
+        let mut model = AppModel::new();
+        let mut ui_state = UiState::new();
+        let dir = std::env::temp_dir().join(format!(
+            "sp16_preset_pr25_{}",
+            LIVE_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let desc = FxDescriptorId::STOCK_FILTER;
+        let fx_id = desc.raw().to_string();
+        let preset = FxPreset::new("Warm Bass", "BASS", desc, [0.5; 6]);
+        let saved = save_fx_preset_to_disk(&dir, &preset);
+        assert!(saved.is_ok());
+        let dir_fx = fx_presets_dir(&dir, &fx_id);
+        let entries = PresetStore::list_presets(&dir_fx).unwrap_or_default();
+        assert_eq!(entries.len(), 1);
+        let entry = entries.first().cloned();
+
+        finish_live_preset_rename(&dir, &mut model, &mut ui_state, entry.clone(), "Cool Lead");
+        assert!(ui_state
+            .toast_message
+            .as_deref()
+            .is_some_and(|t| t.contains("PRESET RENAMED")));
+        let renamed = PresetStore::list_presets(&dir_fx).unwrap_or_default();
+        assert_eq!(renamed.len(), 1);
+        assert_eq!(renamed.first().map(|e| e.name.as_str()), Some("Cool Lead"));
+        let renamed_entry = renamed.first().cloned();
+
+        finish_live_preset_delete(&dir, &mut model, &mut ui_state, renamed_entry);
+        assert!(ui_state
+            .toast_message
+            .as_deref()
+            .is_some_and(|t| t.contains("PRESET DELETED")));
+        let after_delete = PresetStore::list_presets(&dir_fx).unwrap_or_default();
+        assert!(after_delete.is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 
