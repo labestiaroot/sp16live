@@ -2439,4 +2439,604 @@ mod tests {
         let mut backend = LinuxStorageOsBackend::new();
         backend.remount_readonly(path)
     }
+
+    fn unique_test_dir(label: &str) -> PathBuf {
+        let pid = std::process::id();
+        let seq = WAV_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("sp16_wav_more_{label}_{pid}_{seq}"));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn wav_header_parser_and_decoder_cover_all_layouts_errors_and_budget_caps() {
+        let budget = MemoryBudget::new();
+
+        // Header/decoder bounds and format rejections.
+        assert_eq!(
+            parse_wav_header(b"short").err(),
+            Some(WavError::InvalidHeader)
+        );
+        let mut bad_riff = encode_test_wav(WAV_FORMAT_PCM, 1, 44_100, 16, &[0u8; 4]);
+        bad_riff[0..4].copy_from_slice(b"JUNK");
+        assert_eq!(
+            parse_wav_header(&bad_riff).err(),
+            Some(WavError::InvalidHeader)
+        );
+        let good16 = encode_test_wav(WAV_FORMAT_PCM, 1, 44_100, 16, &[0u8; 4]);
+        assert!(parse_wav_header(&good16).is_ok());
+        assert!(decode_wav_bytes(&good16, &budget).is_ok());
+
+        // Zero sample rate.
+        let mut zero_sr = good16.clone();
+        zero_sr[24..28].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            parse_wav_header(&zero_sr).err(),
+            Some(WavError::InvalidSampleRate)
+        );
+
+        // Unsupported channel counts (0 and 3).
+        let mut zero_ch = good16.clone();
+        zero_ch[22..24].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(
+            parse_wav_header(&zero_ch).err(),
+            Some(WavError::UnsupportedChannels(0))
+        );
+        let mut three_ch = good16.clone();
+        three_ch[22..24].copy_from_slice(&3u16.to_le_bytes());
+        assert_eq!(
+            parse_wav_header(&three_ch).err(),
+            Some(WavError::UnsupportedChannels(3))
+        );
+
+        // Unsupported format tags / bit depths.
+        let bad_fmt = encode_test_wav(2, 1, 44_100, 16, &[0u8; 4]);
+        assert_eq!(
+            parse_wav_header(&bad_fmt).err(),
+            Some(WavError::UnsupportedFormat {
+                format_tag: 2,
+                bits_per_sample: 16,
+            })
+        );
+        let pcm8 = encode_test_wav(WAV_FORMAT_PCM, 1, 44_100, 8, &[0u8; 4]);
+        assert_eq!(
+            parse_wav_header(&pcm8).err(),
+            Some(WavError::UnsupportedFormat {
+                format_tag: WAV_FORMAT_PCM,
+                bits_per_sample: 8,
+            })
+        );
+
+        // Missing `data` chunk and zero-frame `data` chunk.
+        let mut no_data = good16.clone();
+        let len = no_data.len();
+        no_data[len - 12..len - 8].copy_from_slice(b"junk");
+        assert_eq!(
+            parse_wav_header(&no_data).err(),
+            Some(WavError::MissingDataChunk)
+        );
+        let zero_data = encode_test_wav(WAV_FORMAT_PCM, 1, 44_100, 16, &[]);
+        assert_eq!(
+            parse_wav_header(&zero_data).err(),
+            Some(WavError::TruncatedData)
+        );
+        let mut short_fmt = good16.clone();
+        short_fmt[16..20].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(
+            parse_wav_header(&short_fmt).err(),
+            Some(WavError::InvalidHeader)
+        );
+
+        // Odd-sized chunk before `fmt ` and `data` exercises RIFF word-alignment padding.
+        let pcm16 = [0x00, 0x40, 0x00, 0x80];
+        let base = encode_test_wav(WAV_FORMAT_PCM, 1, 44_100, 16, &pcm16);
+        let mut odd = Vec::new();
+        odd.extend_from_slice(b"RIFF");
+        odd.extend_from_slice(&0u32.to_le_bytes());
+        odd.extend_from_slice(b"WAVE");
+        odd.extend_from_slice(b"LIST");
+        odd.extend_from_slice(&3u32.to_le_bytes());
+        odd.extend_from_slice(b"abc\0");
+        odd.extend_from_slice(&base[12..]);
+        let parsed_odd = parse_wav_header(&odd);
+        assert!(parsed_odd.is_ok());
+        if let Ok(info) = parsed_odd {
+            assert_eq!(info.frame_count, 2);
+        }
+        let dec_odd = decode_wav_bytes(&odd, &budget);
+        assert!(dec_odd.is_ok());
+        if let Ok(d) = dec_odd {
+            assert!((d.left[0] - 0.5).abs() < 1e-3);
+            assert!((d.left[1] + 1.0).abs() < 1e-3);
+        }
+
+        // WAVE_FORMAT_EXTENSIBLE with PCM sub-format tag.
+        let mut ext = Vec::new();
+        let data_len = pcm16.len() as u32;
+        ext.extend_from_slice(b"RIFF");
+        ext.extend_from_slice(&(4 + 8 + 40 + 8 + data_len).to_le_bytes());
+        ext.extend_from_slice(b"WAVE");
+        ext.extend_from_slice(b"fmt ");
+        ext.extend_from_slice(&40u32.to_le_bytes());
+        ext.extend_from_slice(&WAV_FORMAT_EXTENSIBLE.to_le_bytes());
+        ext.extend_from_slice(&1u16.to_le_bytes());
+        ext.extend_from_slice(&44_100u32.to_le_bytes());
+        ext.extend_from_slice(&(44_100u32 * 2).to_le_bytes());
+        ext.extend_from_slice(&2u16.to_le_bytes());
+        ext.extend_from_slice(&16u16.to_le_bytes());
+        ext.extend_from_slice(&22u16.to_le_bytes()); // cbSize
+        ext.extend_from_slice(&16u16.to_le_bytes()); // valid bits
+        ext.extend_from_slice(&[0u8; 4]); // channel mask
+        ext.extend_from_slice(&WAV_FORMAT_PCM.to_le_bytes()); // sub-format GUID tag
+        ext.extend_from_slice(&[0u8; 14]);
+        ext.extend_from_slice(b"data");
+        ext.extend_from_slice(&data_len.to_le_bytes());
+        ext.extend_from_slice(&pcm16);
+        let ext_info = parse_wav_header(&ext);
+        assert!(ext_info.is_ok(), "extensible parse failed: {ext_info:?}");
+        if let Ok(info) = ext_info {
+            assert_eq!(info.format_tag, WAV_FORMAT_PCM);
+            assert_eq!(info.frame_count, 2);
+        }
+
+        // DecodedWav conversions + overview peaks.
+        let wav = synthesize_starter_pad(0);
+        assert_eq!(
+            wav.waveform_peaks_i8().len(),
+            WAVEFORM_OVERVIEW_BINS.min(wav.frame_count)
+        );
+        let buf = wav.clone().into_sample_buffer();
+        assert!(buf.overview_peaks().len() <= WAVEFORM_OVERVIEW_BINS);
+        let stereo = synthesize_starter_pad(10);
+        assert_eq!(stereo.channels, 2);
+        let sbuf = stereo.into_sample_buffer();
+        assert!(!sbuf.overview_peaks().is_empty());
+
+        // Panorama overview edge cases: empty input, clamped bins, frames < bins, NaN scrub.
+        assert!(compute_waveform_peaks_i8(&[], &[], 256).is_empty());
+        let left = [0.5f32, -0.5, f32::NAN, 2.5];
+        let right = [-0.5f32, 0.5, f32::INFINITY, -2.5];
+        let peaks = compute_waveform_peaks_i8(&left, &right, 0);
+        assert_eq!(peaks.len(), 1);
+        let many = compute_waveform_peaks_i8(&left, &right, 100_000);
+        assert_eq!(many.len(), left.len());
+        for &(lo, hi) in &many {
+            assert!(lo <= hi);
+        }
+        let mixed_len = compute_waveform_peaks_i8(&left, &left[..2], 8);
+        assert_eq!(mixed_len.len(), 2);
+
+        // scrub_pcm_sample sanitizes NaN/Inf/subnormals and clamps range.
+        assert_eq!(scrub_pcm_sample(f32::NAN), 0.0);
+        assert_eq!(scrub_pcm_sample(f32::NEG_INFINITY), 0.0);
+        assert_eq!(scrub_pcm_sample(f32::from_bits(1)), 0.0);
+        assert_eq!(scrub_pcm_sample(2.0), 1.0);
+        assert_eq!(scrub_pcm_sample(-2.0), -1.0);
+        assert_eq!(scrub_pcm_sample(0.25), 0.25);
+
+        // MemoryBudget cap enforcement: exhausting SamplePool blocks decode & load cleanly.
+        let full_budget = Arc::new(MemoryBudget::new());
+        let reserve_bytes = BudgetPool::SamplePool.ceiling_bytes();
+        let held = full_budget.try_reserve(BudgetPool::SamplePool, reserve_bytes);
+        assert!(held.is_ok(), "full accounting reservation should succeed");
+        assert!(matches!(
+            decode_wav_bytes(&good16, &full_budget),
+            Err(WavError::BudgetExceeded(
+                BudgetError::PoolCeilingExceeded { .. }
+            ))
+        ));
+        let dir = unique_test_dir("budget");
+        assert!(fs::create_dir_all(&dir).is_ok());
+        let wav_path = dir.join("budget.wav");
+        assert!(fs::write(&wav_path, &good16).is_ok());
+        assert!(matches!(
+            load_audio_file_budgeted(&wav_path, Arc::clone(&full_budget)),
+            Err(WavError::BudgetExceeded(_))
+        ));
+        drop(held);
+        assert_eq!(full_budget.total_used(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_file_loading_handles_formats_streamer_corrupt_symlinks_and_size_errors() {
+        let dir = unique_test_dir("load_formats");
+        assert!(fs::create_dir_all(&dir).is_ok());
+        let budget = Arc::new(MemoryBudget::new());
+
+        // 16-bit mono PCM.
+        let mut mono16 = Vec::new();
+        for i in 0..64 {
+            let v = ((i * 500) as i16).wrapping_mul(if i % 2 == 0 { 1 } else { -1 });
+            mono16.extend_from_slice(&v.to_le_bytes());
+        }
+        let w16 = encode_test_wav(WAV_FORMAT_PCM, 1, 44_100, 16, &mono16);
+        let p16 = dir.join("mono16.wav");
+        assert!(fs::write(&p16, &w16).is_ok());
+        let a16 = load_audio_file_budgeted(&p16, Arc::clone(&budget));
+        assert!(a16.is_ok(), "mono16 load failed: {:?}", a16.err());
+        if let Ok(asset) = a16 {
+            assert_eq!(asset.channels, 1);
+            assert_eq!(asset.frame_count, 64);
+            assert!(asset.disk_streamer.is_none());
+            assert!(!asset.resampled);
+            assert!(!asset.waveform_peaks.is_empty());
+            assert_eq!(asset.sample_rate_hz, 44_100);
+        }
+
+        // 24-bit stereo PCM.
+        let mut st24 = Vec::new();
+        for i in 0..32 {
+            let sample: i32 = if i % 2 == 0 { 2_000_000 } else { -2_000_000 };
+            let b = sample.to_le_bytes();
+            st24.extend_from_slice(&b[0..3]);
+            let nb = (-sample).to_le_bytes();
+            st24.extend_from_slice(&nb[0..3]);
+        }
+        let w24 = encode_test_wav(WAV_FORMAT_PCM, 2, 44_100, 24, &st24);
+        let p24 = dir.join("stereo24.wav");
+        assert!(fs::write(&p24, &w24).is_ok());
+        let a24 = load_audio_file_budgeted(&p24, Arc::clone(&budget));
+        assert!(a24.is_ok(), "stereo24 load failed: {:?}", a24.err());
+        if let Ok(asset) = a24 {
+            assert_eq!(asset.channels, 2);
+            assert_eq!(asset.frame_count, 32);
+        }
+
+        // 32-bit IEEE float stereo with NaN/Inf.
+        let mut stf = Vec::new();
+        for i in 0..32 {
+            let l = if i == 0 {
+                f32::NAN
+            } else if i == 1 {
+                f32::INFINITY
+            } else {
+                0.25
+            };
+            stf.extend_from_slice(&l.to_le_bytes());
+            stf.extend_from_slice(&(-0.25f32).to_le_bytes());
+        }
+        let wf = encode_test_wav(WAV_FORMAT_IEEE_FLOAT, 2, 44_100, 32, &stf);
+        let pf = dir.join("stereof32.wav");
+        assert!(fs::write(&pf, &wf).is_ok());
+        let af = load_audio_file_budgeted(&pf, Arc::clone(&budget));
+        assert!(af.is_ok(), "stereo f32 load failed: {:?}", af.err());
+        if let Ok(asset) = af {
+            assert_eq!(asset.channels, 2);
+            assert_eq!(asset.frame_count, 32);
+        }
+
+        // Corrupt / truncated WAVs are rejected cleanly.
+        let corrupt = dir.join("corrupt.wav");
+        assert!(fs::write(&corrupt, b"RIFF\x24\x00\x00\x00WAVEjunk").is_ok());
+        assert_eq!(
+            load_audio_file_budgeted(&corrupt, Arc::clone(&budget)).err(),
+            Some(WavError::InvalidHeader)
+        );
+        let truncated = dir.join("truncated.wav");
+        let mut trunc_bytes = w16.clone();
+        trunc_bytes.truncate(20);
+        assert!(fs::write(&truncated, &trunc_bytes).is_ok());
+        assert_eq!(
+            load_audio_file_budgeted(&truncated, Arc::clone(&budget)).err(),
+            Some(WavError::InvalidHeader)
+        );
+
+        // Missing path / directory / symlink.
+        assert_eq!(
+            load_audio_file_budgeted(&dir.join("missing.wav"), Arc::clone(&budget)).err(),
+            Some(WavError::Io)
+        );
+        assert_eq!(
+            load_audio_file_budgeted(&dir, Arc::clone(&budget)).err(),
+            Some(WavError::Io)
+        );
+        let link = dir.join("link.wav");
+        std::os::unix::fs::symlink(&p16, &link).ok();
+        assert_eq!(
+            load_audio_file_budgeted(&link, Arc::clone(&budget)).err(),
+            Some(WavError::SymlinkNotAllowed)
+        );
+
+        // Oversized sparse file triggers MAX_AUDIO_FILE_BYTES rejection.
+        let huge = dir.join("huge.wav");
+        if let Ok(f) = File::create(&huge) {
+            assert!(f.set_len((MAX_AUDIO_FILE_BYTES as u64) + 1).is_ok());
+        }
+        assert_eq!(
+            load_audio_file_budgeted(&huge, Arc::clone(&budget)).err(),
+            Some(WavError::FileTooLarge)
+        );
+
+        // >= 60 s WAV spawns Core 1 DiskStreamer and keeps only a compact head buffer.
+        let frames = sp16_audio::DISK_STREAM_THRESHOLD_FRAMES;
+        let mut long_pcm = vec![0u8; frames * 2];
+        for (i, chunk) in long_pcm.chunks_exact_mut(2).enumerate() {
+            let v = if i % 2 == 0 { 8_000i16 } else { -8_000i16 };
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+        let long_wav = encode_test_wav(WAV_FORMAT_PCM, 1, 44_100, 16, &long_pcm);
+        let long_path = dir.join("long60.wav");
+        assert!(fs::write(&long_path, &long_wav).is_ok());
+        let long_asset = load_audio_file_budgeted(&long_path, Arc::clone(&budget));
+        assert!(
+            long_asset.is_ok(),
+            "long wav load failed: {:?}",
+            long_asset.err()
+        );
+        if let Ok(asset) = long_asset {
+            assert_eq!(asset.frame_count, frames);
+            assert!(asset.duration_ms >= 60_000);
+            assert!(
+                asset.disk_streamer.is_some(),
+                ">= 60 s WAV must spawn DiskStreamer"
+            );
+            assert_eq!(
+                asset.buffer.head_len(),
+                sp16_audio::DEFAULT_STREAM_RING_FRAMES.min(frames)
+            );
+        }
+
+        // Dropping the budgeted asset releases accounted SamplePool bytes.
+        drop(budget);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scanning_browser_projects_and_probes_skip_corrupt_symlinks_and_traversal() {
+        let dir = unique_test_dir("scan_browser");
+        let samples = dir.join("samples");
+        let nested = samples.join("drums").join("kit");
+        assert!(fs::create_dir_all(&nested).is_ok());
+
+        // Supported extension filter (case-insensitive).
+        for (name, expected) in [
+            ("a.WAV", true),
+            ("b.aif", true),
+            ("c.aiff", true),
+            ("d.aifc", true),
+            ("e.FLAC", true),
+            ("skip.txt", false),
+            ("noext", false),
+        ] {
+            assert_eq!(is_supported_audio_filename(name), expected, "name={name}");
+        }
+
+        // Small valid WAV for header probing.
+        let pcm = [0x00, 0x40, 0x00, 0xC0, 0x00, 0x40, 0x00, 0xC0];
+        let wav = encode_test_wav(WAV_FORMAT_PCM, 1, 44_100, 16, &pcm);
+        let valid_nested = nested.join("snare.wav");
+        assert!(fs::write(&valid_nested, &wav).is_ok());
+        let valid_root = samples.join("kick.WAV");
+        assert!(fs::write(&valid_root, &wav).is_ok());
+        let corrupt = samples.join("corrupt.wav");
+        assert!(fs::write(&corrupt, b"not-a-wav").is_ok());
+        let txt = samples.join("notes.txt");
+        assert!(fs::write(&txt, b"hello").is_ok());
+        let hidden = samples.join(".hidden.wav");
+        assert!(fs::write(&hidden, &wav).is_ok());
+
+        // Symlink to a valid wav and a symlinked directory must both be skipped.
+        let symlink_file = samples.join("link.wav");
+        std::os::unix::fs::symlink(&valid_root, &symlink_file).ok();
+        let symlink_dir = samples.join("linkdir");
+        std::os::unix::fs::symlink(&nested, &symlink_dir).ok();
+
+        // Large (> 4 KiB) WAV exercises `probe_large_wav_header`.
+        let large_frames = 3_000usize;
+        let mut large_pcm = Vec::with_capacity(large_frames * 2);
+        for i in 0..large_frames {
+            let v = if i % 2 == 0 { 4_096i16 } else { -4_096i16 };
+            large_pcm.extend_from_slice(&v.to_le_bytes());
+        }
+        let large_wav = encode_test_wav(WAV_FORMAT_PCM, 2, 48_000, 16, &large_pcm);
+        let large_path = samples.join("large.wav");
+        assert!(fs::write(&large_path, &large_wav).is_ok());
+
+        // Minimal FLAC STREAMINFO probe.
+        let mut flac = vec![0u8; 64];
+        flac[0..4].copy_from_slice(b"fLaC");
+        flac[4] = 0x00;
+        let sr: u32 = 44_100;
+        flac[18] = ((sr >> 12) & 0xFF) as u8;
+        flac[19] = ((sr >> 4) & 0xFF) as u8;
+        flac[20] = (((sr & 0x0F) << 4) as u8) | 0x02; // 2 channels
+        flac[24] = ((sr >> 8) & 0xFF) as u8;
+        flac[25] = (sr & 0xFF) as u8;
+        let flac_path = samples.join("pad.flac");
+        assert!(fs::write(&flac_path, &flac).is_ok());
+        let flac_meta = probe_audio_header_file(&flac_path);
+        assert!(flac_meta.is_some(), "flac probe failed");
+        if let Some(meta) = flac_meta {
+            assert_eq!(meta.sample_rate_hz, 44_100);
+            assert_eq!(meta.channels, 2);
+            assert_eq!(meta.duration_ms, 1_000);
+        }
+
+        // Minimal AIFF COMM probe.
+        let mut aiff = Vec::new();
+        aiff.extend_from_slice(b"FORM");
+        aiff.extend_from_slice(&(4u32 + 8 + 18).to_be_bytes());
+        aiff.extend_from_slice(b"AIFF");
+        aiff.extend_from_slice(b"COMM");
+        aiff.extend_from_slice(&18u32.to_be_bytes());
+        aiff.extend_from_slice(&2u16.to_be_bytes());
+        aiff.extend_from_slice(&44_100u32.to_be_bytes());
+        aiff.extend_from_slice(&16u16.to_be_bytes());
+        aiff.extend_from_slice(&0x400Eu16.to_be_bytes());
+        aiff.extend_from_slice(&(u64::from(44_100u32) << 48).to_be_bytes());
+        let aiff_path = samples.join("hat.aiff");
+        assert!(fs::write(&aiff_path, &aiff).is_ok());
+        let aiff_meta = probe_audio_header_file(&aiff_path);
+        assert!(aiff_meta.is_some(), "aiff probe failed");
+        if let Some(meta) = aiff_meta {
+            assert_eq!(meta.channels, 2);
+            assert_eq!(meta.sample_rate_hz, 44_100);
+            assert_eq!(meta.duration_ms, 1_000);
+        }
+
+        // Unsupported/symlink probes return None.
+        assert!(probe_audio_header_file(&txt).is_none());
+        assert!(probe_audio_header_file(&symlink_file).is_none());
+        assert!(probe_audio_header_file(&dir.join("missing.wav")).is_none());
+
+        let scanned = scan_samples_dir(&samples);
+        let ids: Vec<&str> = scanned.iter().map(|s| s.rel_id.as_str()).collect();
+        assert!(ids.contains(&"kick.WAV"));
+        assert!(ids.contains(&"drums/kit/snare.wav"));
+        assert!(ids.contains(&"large.wav"));
+        assert!(ids.contains(&"pad.flac"));
+        assert!(ids.contains(&"hat.aiff"));
+        assert!(!ids.iter().any(|id| id.contains("corrupt")));
+        assert!(!ids.iter().any(|id| id.contains("link")));
+        assert!(!ids.iter().any(|id| id.contains("notes")));
+        assert!(!ids.iter().any(|id| id.contains("hidden")));
+        assert!(scan_samples_dir(&valid_root).is_empty());
+        assert!(scan_samples_dir(&dir.join("missing")).is_empty());
+
+        // Safe browser path joining.
+        assert_eq!(safe_join_browser_path(&samples, ""), Some(samples.clone()));
+        assert_eq!(
+            safe_join_browser_path(&samples, "drums/kit"),
+            Some(nested.clone())
+        );
+        for bad in [
+            "../etc",
+            "/abs",
+            "drums//kit",
+            "drums/./kit",
+            "drums/..",
+            "a\\b",
+            "a\0b",
+        ] {
+            assert!(
+                safe_join_browser_path(&samples, bad).is_none(),
+                "unsafe path '{bad}' must be rejected"
+            );
+        }
+        assert!(safe_join_browser_path(&samples, "linkdir").is_none());
+        assert!(safe_join_browser_path(&samples, "link.wav").is_none());
+
+        // Browser directory scans with search/sort/starter entries.
+        let starter = scan_browser_directory(
+            &dir,
+            BrowserStorageRoot::Emmc,
+            "",
+            BrowserSortOrder::DirsFirst,
+            "",
+            true,
+        );
+        assert!(starter.len() >= STARTER_KIT_PAD_COUNT);
+        let filtered = scan_browser_directory(
+            &dir,
+            BrowserStorageRoot::Emmc,
+            "",
+            BrowserSortOrder::NameAsc,
+            "kick 808",
+            true,
+        );
+        assert!(!filtered.is_empty());
+        assert!(filtered
+            .iter()
+            .all(|e| e.name.to_ascii_lowercase().contains("kick 808") || e.name.is_empty()));
+        let root_entries = scan_browser_directory(
+            &dir,
+            BrowserStorageRoot::Emmc,
+            "",
+            BrowserSortOrder::DirsFirst,
+            "",
+            false,
+        );
+        assert!(root_entries.iter().any(|e| e.name == "DRUMS" && e.is_dir));
+        for order in [
+            BrowserSortOrder::NameAsc,
+            BrowserSortOrder::NameDesc,
+            BrowserSortOrder::DurationAsc,
+            BrowserSortOrder::DurationDesc,
+        ] {
+            let listed =
+                scan_browser_directory(&dir, BrowserStorageRoot::Emmc, "", order, "", false);
+            assert!(!listed.is_empty());
+        }
+        // Traversal subdir returns empty (starter suppressed when include_starter is false).
+        assert!(scan_browser_directory(
+            &dir,
+            BrowserStorageRoot::Emmc,
+            "../escape",
+            BrowserSortOrder::NameAsc,
+            "",
+            false,
+        )
+        .is_empty());
+        // EMMC root resolution.
+        assert_eq!(
+            resolve_browser_root(&dir, BrowserStorageRoot::Emmc),
+            samples.clone()
+        );
+        let usb_root = resolve_browser_root(&dir, BrowserStorageRoot::Usb);
+        assert!(usb_root == dir.join("usb") || usb_root.is_dir());
+
+        // Project browser scanning: .sixteen v1/v2, .prj, .sp16, hidden and symlink filtering.
+        let projects = dir.join("projects");
+        assert!(fs::create_dir_all(projects.join("alpha.sixteen")).is_ok());
+        assert!(fs::create_dir_all(projects.join("beta.sixteen")).is_ok());
+        assert!(fs::write(projects.join("alpha.sixteen").join("rack-01.cbor"), b"x").is_ok());
+        assert!(fs::write(projects.join("live.prj"), b"x").is_ok());
+        assert!(fs::write(projects.join("pack.sp16"), b"x").is_ok());
+        assert!(fs::write(projects.join(".hidden.prj"), b"x").is_ok());
+        assert!(fs::write(projects.join("ignore.txt"), b"x").is_ok());
+        let link_prj = projects.join("link.prj");
+        std::os::unix::fs::symlink(projects.join("live.prj"), &link_prj).ok();
+
+        let listed_projects = scan_projects_dir(&projects);
+        let names: Vec<&str> = listed_projects.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"alpha"));
+        assert!(names.contains(&"beta"));
+        assert!(names.contains(&"live"));
+        assert!(names.contains(&"pack"));
+        assert!(!names.contains(&".hidden"));
+        assert!(!names.contains(&"ignore"));
+        assert!(!names.contains(&"link"));
+        for entry in &listed_projects {
+            match entry.name.as_str() {
+                "alpha" => assert_eq!(entry.format, ProjectFormat::SixteenV1),
+                "beta" => assert_eq!(entry.format, ProjectFormat::SixteenV2),
+                "live" => assert_eq!(entry.format, ProjectFormat::PioneerPrj),
+                "pack" => assert_eq!(entry.format, ProjectFormat::PioneerSp16Zip),
+                _ => {}
+            }
+        }
+        assert!(scan_projects_dir(&dir.join("no_projects")).is_empty());
+
+        // Starter kit loading with > 16 valid samples only preloads first 16 and skips corrupt.
+        let kit_root = unique_test_dir("kit_many");
+        let kit_samples = kit_root.join("samples");
+        assert!(fs::create_dir_all(&kit_samples).is_ok());
+        for i in 0..18 {
+            let p = kit_samples.join(format!("sample_{i:02}.wav"));
+            assert!(fs::write(&p, &wav).is_ok());
+        }
+        assert!(fs::write(kit_samples.join("bad.wav"), b"bad").is_ok());
+        let kit_budget = Arc::new(MemoryBudget::new());
+        let mut model = AppModel::new();
+        {
+            let mut engine = AudioEngine::new();
+            let (report, _streamers) = load_starter_kit_and_samples(
+                &kit_root,
+                &mut model,
+                &mut engine,
+                &kit_budget,
+                false,
+            );
+            assert_eq!(report.starter_pads_loaded, 16);
+            assert_eq!(report.disk_wavs_discovered, 18);
+            assert_eq!(report.disk_wavs_preloaded, 16);
+            assert_eq!(report.disk_streamers_spawned, 0);
+        }
+        assert_eq!(kit_budget.used(BudgetPool::SamplePool), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&kit_root);
+    }
 }
