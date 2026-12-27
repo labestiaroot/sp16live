@@ -547,7 +547,7 @@ mod tests {
             // Header nav pills must exist on every non-TouchCal screen (INV-V3-05).
             assert_eq!(
                 plan_a.hit_test(TouchPoint::new_clamped(520, 24)),
-                Some(UiMsg::NavScreen(ScreenId::Home))
+                Some(UiMsg::NavScreen(ScreenId::FxBuses))
             );
             assert_eq!(
                 plan_a.hit_test(TouchPoint::new_clamped(770, 24)),

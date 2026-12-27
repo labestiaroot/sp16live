@@ -1040,7 +1040,6 @@ fn render_global_header(
 
     let r_idx = snap.focus.focused_rack.index();
     let t_idx = snap.focus.selected_track.index();
-    let r_num = r_idx + 1;
     let trk = &snap.racks[r_idx].tracks[t_idx];
 
     // -----------------------------------------------------------------------
@@ -1269,75 +1268,19 @@ fn render_global_header(
     );
     b.add_target(RectI16::new(156, hit_y, 192, hit_h), UiMsg::TogglePlay);
 
-    // 4. SEQ / Pattern Quick Card (x = 352..494, covers x = 420 for WF-03 smoke!)
-    let seq_vis = RectI16::new(352, card_y, 142, card_h);
-    let seq_active = snap.active_screen == ScreenId::Sequencer;
-    b.fill_rounded(seq_vis, 4, if seq_active { BG_CARD_SEL } else { SURFACE_2 });
-    b.stroke_rounded(
-        seq_vis,
-        4,
-        1,
-        if seq_active {
-            ACCENT_BLUE
-        } else {
-            BORDER_HAIRLINE
-        },
-    );
-    b.icon(
-        UiIcon::Sliders,
-        RectI16::new(364, card_y + 8, 14, 14),
-        if seq_active {
-            ACCENT_BLUE
-        } else {
-            TEXT_SECONDARY
-        },
-    );
-    b.styled_text(
-        RectI16::new(382, card_y + 2, 106, 13),
-        format!("R{r_num:02} · P{:02}", snap.racks[r_idx].active_pattern + 1),
-        UiTextStyle::Badge,
-        UiTextAlign::Left,
-        TEXT_PRIMARY,
-    );
-    let seq_sub = if snap.pro_dj_link.enabled && snap.pro_dj_link.peer_count > 0 {
-        format!("SEQ · LINK {}", snap.pro_dj_link.peer_count)
-    } else {
-        format!("SEQ · SWG {}%", snap.swing_pct)
-    };
-    b.styled_text(
-        RectI16::new(382, card_y + 16, 106, 12),
-        seq_sub,
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        if seq_active {
-            ACCENT_BLUE
-        } else {
-            TEXT_SECONDARY
-        },
-    );
-    b.add_target(
-        RectI16::new(352, hit_y, 142, hit_h),
-        UiMsg::NavScreen(ScreenId::Sequencer),
-    );
-
-    // 5. 6 Persistent Navigation Tabs (x=498..796, covers x=520/522,572,622,672,722,770/772 @ y=24)
-    let nav_items: [(ScreenId, UiIcon, &str, u16); 6] = [
-        (ScreenId::Home, UiIcon::Home, "HOME", 46),
-        (ScreenId::TrackView, UiIcon::Track, "TRK", 46),
-        (ScreenId::Mixer, UiIcon::Mixer, "MIXER", 46),
-        (ScreenId::FxBuses, UiIcon::Fx, "BUSES", 46),
-        (ScreenId::Arranger, UiIcon::Song, "SONG", 46),
-        (ScreenId::Utility, UiIcon::Utility, "UTILITY", 48),
+    // 4. Five primary navigation/status cards (MIXER, BUSES (19), XY FX, SONG, UTILITY)
+    let nav_items: [(ScreenId, UiIcon, &str, u16); 5] = [
+        (ScreenId::Mixer, UiIcon::Mixer, "MIXER", 74),
+        (ScreenId::FxBuses, UiIcon::Fx, "BUSES (19)", 86),
+        (ScreenId::FxBuses, UiIcon::Fx, "XY FX", 72),
+        (ScreenId::Arranger, UiIcon::Song, "SONG", 72),
+        (ScreenId::Utility, UiIcon::Utility, "UTILITY", 80),
     ];
+    let nav_start: i16 = 352;
     for (idx, (screen, icon, label, w)) in nav_items.iter().enumerate() {
-        let x = 498 + (idx as i16) * 50;
+        let x = nav_start + (idx as i16) * 90;
         let vis = RectI16::new(x, card_y, *w, card_h);
-        let active = snap.active_screen == *screen
-            || (*screen == ScreenId::TrackView
-                && matches!(
-                    snap.active_screen,
-                    ScreenId::Sampling | ScreenId::SampleBrowser
-                ));
+        let active = snap.active_screen == *screen;
         b.fill_rounded(vis, 4, if active { BG_CARD_SEL } else { SURFACE_2 });
         b.stroke_rounded(
             vis,

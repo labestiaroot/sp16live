@@ -1783,7 +1783,11 @@ impl Gles2Runtime {
             });
         }
 
-        let batch = self.compiler.compile(plan, damage.rects())?;
+        let batch = if self.active_backend == ActiveRenderBackend::SoftwareAa {
+            None
+        } else {
+            Some(self.compiler.compile(plan, damage.rects())?)
+        };
         if self.active_backend == ActiveRenderBackend::SoftwareAa {
             self.software.submit(plan, damage.rects())?;
         }
@@ -1793,7 +1797,7 @@ impl Gles2Runtime {
             backend: self.active_backend,
             skipped_idle: false,
             damage,
-            batch: Some(batch),
+            batch,
             pro_batch: None,
         })
     }

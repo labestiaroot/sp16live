@@ -75,6 +75,10 @@
     "useStandalone": false,
     "maxNormalFallbacks": 3,
     "rotateFreeModels": true,
-    "excludePatterns": ["nemotron-3.5-super-vl-free"]
+    "excludePatterns": [
+      "nemotron-3.5-super-vl-free",
+      "deepseek-v4.1-flash-free",
+      "mimo-v2.6-flash-free"
+    ]
   }
 }

@@ -1,4 +1,4 @@
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 //! Damage-tracked `800 x 480` renderer abstraction, coalescing `DamageTracker`,
 //! 8-bit anti-aliased multi-size `GlyphAtlas`, analytic SDF `RgbaFramebuffer` (`ProSurface`),

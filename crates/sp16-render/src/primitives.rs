@@ -1666,6 +1666,96 @@ impl RgbaFramebuffer {
         self.draw_line_aa(rx - ch, cy - ch, rx, cy, stroke, active_color);
         self.draw_line_aa(rx, cy, rx - ch, cy + ch, stroke, active_color);
     }
+
+    /// Rounded dark XY pad surface with crosshair grid and glowing cursor puck.
+    ///
+    /// `cx`/`cy` may be normalized (`0.0..=1.0`) or absolute pixels; `touched` enables the
+    /// trail ring around the puck.
+    pub fn draw_xy_pad(&mut self, rect: RectI16, cx: f32, cy: f32, touched: bool) {
+        if rect.is_empty() {
+            return;
+        }
+        let surface = ColorRgba8::rgb(0x13, 0x16, 0x1B);
+        let border = ColorRgba8::rgb(0x2A, 0x30, 0x3B);
+        let accent = ColorRgba8::rgb(0x56, 0x9D, 0xFF);
+        self.fill_rounded_rect(rect, 6.0, surface);
+        self.stroke_rounded_rect(rect, 6.0, 1.0, border);
+
+        // Crosshair grid.
+        let grid = ColorRgba8::rgba(0x2A, 0x30, 0x3B, 160);
+        let mid_x = i32::from(rect.x) + i32::from(rect.w) / 2;
+        let mid_y = i32::from(rect.y) + i32::from(rect.h) / 2;
+        self.fill_rect(RectI16::new(rect.x, mid_y as i16, rect.w, 1), grid);
+        self.fill_rect(RectI16::new(mid_x as i16, rect.y, 1, rect.h), grid);
+
+        // Resolve cursor position (normalized or absolute).
+        let px = if (0.0..=1.0).contains(&cx) {
+            f32::from(rect.x) + cx * f32::from(rect.w)
+        } else {
+            cx
+        };
+        let py = if (0.0..=1.0).contains(&cy) {
+            f32::from(rect.y) + cy * f32::from(rect.h)
+        } else {
+            cy
+        };
+        let clamped_x = px.clamp(f32::from(rect.x) + 4.0, rect.right() as f32 - 4.0);
+        let clamped_y = py.clamp(f32::from(rect.y) + 4.0, rect.bottom() as f32 - 4.0);
+
+        if touched {
+            self.fill_circle_aa(clamped_x, clamped_y, 9.0, ColorRgba8::rgba(0x56, 0x9D, 0xFF, 70));
+        }
+        self.fill_circle_aa(clamped_x, clamped_y, 5.0, accent);
+    }
+
+    /// Segmented LED meter (discrete segments) with peak-hold invariant `pk >= lvl`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_segmented_led_meter(
+        &mut self,
+        rect: RectI16,
+        level_01: f32,
+        peak_01: f32,
+        segments: u16,
+        low_color: ColorRgba8,
+        mid_color: ColorRgba8,
+        high_color: ColorRgba8,
+    ) {
+        if rect.is_empty() {
+            return;
+        }
+        let lvl = if level_01.is_finite() { level_01.clamp(0.0, 1.0) } else { 0.0 };
+        let raw_pk = if peak_01.is_finite() { peak_01.clamp(0.0, 1.0) } else { 0.0 };
+        let pk = raw_pk.max(lvl);
+
+        // Recessed trough.
+        self.fill_rect(rect, ColorRgba8::rgb(20, 24, 31));
+
+        let segs = segments.clamp(1, 64) as usize;
+        let h_f = f32::from(rect.h);
+        let seg_h = (h_f / segs as f32).max(1.0);
+        let lit = (lvl * segs as f32).round() as usize;
+        let peak_seg = (pk * segs as f32).round() as usize;
+
+        for i in 0..segs {
+            let y = rect.bottom() - ((i + 1) as i32) * (seg_h as i32);
+            let seg_rect = RectI16::new(rect.x, y as i16, rect.w, seg_h.ceil() as u16);
+            let frac = (i + 1) as f32 / segs as f32;
+            let col = if frac <= 0.82 {
+                low_color
+            } else if frac <= 0.95 {
+                mid_color
+            } else {
+                high_color
+            };
+            if i < lit {
+                self.fill_rect(seg_rect, col);
+            }
+            // Peak hold tick.
+            if i + 1 == peak_seg {
+                self.fill_rect(seg_rect, ColorRgba8::rgb(232, 236, 242));
+            }
+        }
+    }
 }
 
 #[inline]
