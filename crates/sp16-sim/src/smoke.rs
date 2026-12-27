@@ -354,12 +354,16 @@ pub fn render_parity_suite(out_dir: &Path) -> Result<ParitySuiteReport, String> 
     verify_plan_invariants(&p, true)?;
     png_files.push(render_parity_png("device-fx-delay.png", &p, out_dir)?);
 
-    // TRACK MENU (context sheet over track view)
-    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenContextSheet);
+    // TRACK MENU (clean TrackView on Source node, no ContextActions modal)
+    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::TrackView));
+    let _ = update_ui(
+        &mut model,
+        &mut ui,
+        UiMsg::SelectTrackChainNode(sp16_ui::TrackChainNode::Src),
+    );
     let p = view_ui(&model.snapshot(), &tel, &ui);
     verify_plan_invariants(&p, true)?;
     png_files.push(render_parity_png("track-menu.png", &p, out_dir)?);
-    let _ = update_ui(&mut model, &mut ui, UiMsg::CloseContextSheet);
 
     // MOD views (TrackView ADSR/LFO/Motion)
     let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::TrackView));

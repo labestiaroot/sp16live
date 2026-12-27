@@ -829,9 +829,11 @@ pub(crate) fn render_fx_buses_body(
     _telemetry: &TelemetrySnapshot,
     ui: &UiState,
 ) {
-    let buses = &snap.global_buses;
+    let r_id = snap.focus.focused_rack;
+    let t_id = snap.focus.selected_track;
+    let rack = &snap.racks[r_id.index()];
 
-    // BUSES (19) sub-tab bar (y = 52..92)
+    // Compact BUSES (19) sub-tab bar (y = 52..92) mirroring core-buses-tracks.png
     let tab_bar = RectI16::new(0, BODY_Y, SCREEN_W, 40);
     b.fill(tab_bar, BG_PANEL);
     b.fill(RectI16::new(0, BODY_Y + 39, SCREEN_W, 1), BORDER_HAIRLINE);
@@ -841,25 +843,309 @@ pub(crate) fn render_fx_buses_body(
         BusesTab::GlobalBuses,
         BusesTab::Outputs,
     ];
-    let labels = ["Tracks", "Racks 1-16", "Global Buses", "Outputs"];
-    let tab_w: u16 = 196;
+    let labels = ["TRACKS", "RACKS 1-16", "GLOBAL BUSES", "OUTPUTS"];
+    let tab_w: u16 = 128;
     for (idx, (tab, label)) in tabs.iter().zip(labels.iter()).enumerate() {
         let x = 4 + (idx as i16) * (tab_w as i16 + 4);
-        let active = ui.buses_tab == *tab
-            || ui.buses_view == *tab
-            || ui.buses_subtab == *tab
-            || ui.buses_mode == *tab
-            || ui.buses_screen_tab == *tab;
+        let active = ui.buses_tab == *tab;
         b.matte_button(
             RectI16::new(x, BODY_Y, tab_w, 40),
             *label,
             active,
             UiMsg::SetBusesTab(*tab),
         );
-        b.add_compact_target(RectI16::new(x, BODY_Y, tab_w, 40), UiMsg::SetBusesTab(*tab));
     }
-    let r_id = snap.focus.focused_rack;
-    let t_id = snap.focus.selected_track;
+
+    // Active rack pill + chain counter on right of sub-tab bar
+    let rack_pill = RectI16::new(536, BODY_Y + 4, 136, 32);
+    b.fill_rounded(rack_pill, 3, SURFACE_2);
+    b.stroke_rounded(rack_pill, 3, 1, BORDER_HAIRLINE);
+    b.fill(
+        RectI16::new(rack_pill.x + 1, rack_pill.y + 1, 3, rack_pill.h - 2),
+        rack_color(r_id.index()),
+    );
+    b.styled_text(
+        RectI16::new(rack_pill.x + 10, rack_pill.y + 8, rack_pill.w - 16, 16),
+        format!("R{:02} {}", r_id.get() + 1, rack.name),
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_PRIMARY,
+    );
+
+    let active_chains: usize = rack
+        .tracks
+        .iter()
+        .flat_map(|t| t.fx_slots.iter())
+        .filter(|s| !s.is_empty())
+        .count();
+    let chains_pill = RectI16::new(678, BODY_Y + 4, 118, 32);
+    b.fill_rounded(chains_pill, 3, SURFACE_2);
+    b.stroke_rounded(chains_pill, 3, 1, BORDER_HAIRLINE);
+    b.styled_text(
+        RectI16::new(chains_pill.x + 4, chains_pill.y + 8, chains_pill.w - 8, 16),
+        format!("CHAINS {active_chains}/48"),
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        TEXT_SECONDARY,
+    );
+
+    match ui.buses_tab {
+        BusesTab::Tracks => render_buses_tracks_matrix(b, snap, r_id, t_id),
+        BusesTab::Racks => render_buses_racks_matrix(b, snap, r_id),
+        BusesTab::GlobalBuses => render_buses_global_and_afs(b, snap, r_id, t_id),
+        BusesTab::Outputs => render_buses_outputs(b, snap, r_id, t_id),
+    }
+}
+
+fn render_buses_tracks_matrix(
+    b: &mut PlanBuilder,
+    snap: &AppSnapshot,
+    r_id: RackId,
+    selected_track: sp16_core::TrackId,
+) {
+    let rack = &snap.racks[r_id.index()];
+
+    // Column headers (y = 94..108)
+    let hdr_y = BODY_Y + 42;
+    b.styled_text(
+        RectI16::new(12, hdr_y, 130, 14),
+        "TRACK",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+    for (s_idx, lbl) in ["FX 1", "FX 2", "FX 3"].iter().enumerate() {
+        let sx = 148 + (s_idx as i16) * 214;
+        b.styled_text(
+            RectI16::new(sx, hdr_y, 210, 14),
+            *lbl,
+            UiTextStyle::Caption,
+            UiTextAlign::Center,
+            TEXT_SECONDARY,
+        );
+    }
+
+    // 16-row T01..T16 x FX1 | FX2 | FX3 matrix (y = 111..414, 16 rows x 18px + 1px gap = 303px)
+    let start_y = BODY_Y + 59;
+    for (idx, trk) in rack.tracks.iter().enumerate() {
+        let y = start_y + (idx as i16) * 19;
+        let is_sel = idx == selected_track.index();
+        let tid = sp16_core::TrackId::new(idx as u8).unwrap_or(selected_track);
+        let accent = rack_color(idx);
+
+        // Left track cell
+        let trk_rect = RectI16::new(6, y, 136, 18);
+        b.fill_rounded(trk_rect, 2, if is_sel { BG_CARD_SEL } else { BG_PANEL });
+        b.stroke_rounded(
+            trk_rect,
+            2,
+            1,
+            if is_sel { ACCENT_BLUE } else { BORDER_HAIRLINE },
+        );
+        b.fill(RectI16::new(trk_rect.x + 1, trk_rect.y + 1, 3, 16), accent);
+        b.styled_text(
+            RectI16::new(trk_rect.x + 8, trk_rect.y + 2, 28, 14),
+            format!("T{:02}", idx + 1),
+            UiTextStyle::Caption,
+            UiTextAlign::Left,
+            if is_sel { ACCENT_BLUE } else { TEXT_PRIMARY },
+        );
+        b.styled_text(
+            RectI16::new(trk_rect.x + 36, trk_rect.y + 2, 96, 14),
+            trk.name.as_str(),
+            UiTextStyle::Caption,
+            UiTextAlign::Left,
+            TEXT_SECONDARY,
+        );
+        b.add_compact_target(trk_rect, UiMsg::SelectTrack(tid));
+
+        // 3 FX slot cells
+        for (s_idx, slot) in trk.fx_slots.iter().enumerate() {
+            let sx = 148 + (s_idx as i16) * 214;
+            let cell = RectI16::new(sx, y, 210, 18);
+            let occupied = !slot.is_empty();
+            let active_slot = is_sel && usize::from(trk.selected_fx_slot) == s_idx;
+            b.fill_rounded(cell, 2, if occupied { SURFACE_2 } else { BG_CANVAS });
+            b.stroke_rounded(
+                cell,
+                2,
+                1,
+                if active_slot {
+                    ACCENT_BLUE
+                } else {
+                    BORDER_HAIRLINE
+                },
+            );
+
+            if occupied {
+                let lbl = fx_slot_label(snap, slot);
+                b.styled_text(
+                    RectI16::new(cell.x + 6, cell.y + 2, cell.w - 42, 14),
+                    lbl,
+                    UiTextStyle::Caption,
+                    UiTextAlign::Left,
+                    TEXT_PRIMARY,
+                );
+                let pill = RectI16::new(cell.x + cell.w as i16 - 32, cell.y + 2, 28, 14);
+                let on = !slot.bypassed;
+                b.fill_rounded(
+                    pill,
+                    2,
+                    if on {
+                        with_alpha(ACCENT_BLUE, 42)
+                    } else {
+                        SURFACE_3
+                    },
+                );
+                b.stroke_rounded(pill, 2, 1, if on { ACCENT_BLUE } else { BORDER_HAIRLINE });
+                b.styled_text(
+                    pill,
+                    if on { "ON" } else { "OFF" },
+                    UiTextStyle::Caption,
+                    UiTextAlign::Center,
+                    if on { ACCENT_BLUE } else { TEXT_MUTED },
+                );
+            } else {
+                b.styled_text(
+                    cell,
+                    "+",
+                    UiTextStyle::Caption,
+                    UiTextAlign::Center,
+                    TEXT_MUTED,
+                );
+            }
+
+            let target = FxSlotTarget::Track {
+                rack: r_id,
+                track: tid,
+                slot: s_idx as u8,
+            };
+            b.add_compact_target(cell, UiMsg::OpenFxPicker(target));
+        }
+    }
+
+    // Subtle right scrollbar track
+    b.fill(RectI16::new(792, start_y, 2, 300), BORDER_HAIRLINE);
+}
+
+fn render_buses_racks_matrix(b: &mut PlanBuilder, snap: &AppSnapshot, focused_rack: RackId) {
+    let hdr_y = BODY_Y + 42;
+    b.styled_text(
+        RectI16::new(12, hdr_y, 130, 14),
+        "RACK",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+    for (s_idx, lbl) in ["FX 1", "FX 2", "FX 3"].iter().enumerate() {
+        let sx = 148 + (s_idx as i16) * 214;
+        b.styled_text(
+            RectI16::new(sx, hdr_y, 210, 14),
+            *lbl,
+            UiTextStyle::Caption,
+            UiTextAlign::Center,
+            TEXT_SECONDARY,
+        );
+    }
+
+    let start_y = BODY_Y + 59;
+    for (idx, rack) in snap.racks.iter().enumerate() {
+        let y = start_y + (idx as i16) * 19;
+        let is_sel = idx == focused_rack.index();
+        let rid = RackId::new(idx as u8).unwrap_or(focused_rack);
+        let accent = rack_color(idx);
+
+        let rack_rect = RectI16::new(6, y, 136, 18);
+        b.fill_rounded(rack_rect, 2, if is_sel { BG_CARD_SEL } else { BG_PANEL });
+        b.stroke_rounded(
+            rack_rect,
+            2,
+            1,
+            if is_sel { ACCENT_BLUE } else { BORDER_HAIRLINE },
+        );
+        b.fill(
+            RectI16::new(rack_rect.x + 1, rack_rect.y + 1, 3, 16),
+            accent,
+        );
+        b.styled_text(
+            RectI16::new(rack_rect.x + 8, rack_rect.y + 2, 28, 14),
+            format!("R{:02}", idx + 1),
+            UiTextStyle::Caption,
+            UiTextAlign::Left,
+            if is_sel { ACCENT_BLUE } else { TEXT_PRIMARY },
+        );
+        b.styled_text(
+            RectI16::new(rack_rect.x + 36, rack_rect.y + 2, 96, 14),
+            rack.name.as_str(),
+            UiTextStyle::Caption,
+            UiTextAlign::Left,
+            TEXT_SECONDARY,
+        );
+        b.add_compact_target(rack_rect, UiMsg::SelectMiniRack(rid));
+
+        for (s_idx, slot) in rack.fx_slots.iter().enumerate() {
+            let sx = 148 + (s_idx as i16) * 214;
+            let cell = RectI16::new(sx, y, 210, 18);
+            let occupied = !slot.is_empty();
+            b.fill_rounded(cell, 2, if occupied { SURFACE_2 } else { BG_CANVAS });
+            b.stroke_rounded(cell, 2, 1, BORDER_HAIRLINE);
+
+            if occupied {
+                let lbl = fx_slot_label(snap, slot);
+                b.styled_text(
+                    RectI16::new(cell.x + 6, cell.y + 2, cell.w - 42, 14),
+                    lbl,
+                    UiTextStyle::Caption,
+                    UiTextAlign::Left,
+                    TEXT_PRIMARY,
+                );
+                let pill = RectI16::new(cell.x + cell.w as i16 - 32, cell.y + 2, 28, 14);
+                let on = !slot.bypassed;
+                b.fill_rounded(
+                    pill,
+                    2,
+                    if on {
+                        with_alpha(ACCENT_BLUE, 42)
+                    } else {
+                        SURFACE_3
+                    },
+                );
+                b.stroke_rounded(pill, 2, 1, if on { ACCENT_BLUE } else { BORDER_HAIRLINE });
+                b.styled_text(
+                    pill,
+                    if on { "ON" } else { "OFF" },
+                    UiTextStyle::Caption,
+                    UiTextAlign::Center,
+                    if on { ACCENT_BLUE } else { TEXT_MUTED },
+                );
+            } else {
+                b.styled_text(
+                    cell,
+                    "+",
+                    UiTextStyle::Caption,
+                    UiTextAlign::Center,
+                    TEXT_MUTED,
+                );
+            }
+
+            let target = FxSlotTarget::Rack {
+                rack: rid,
+                slot: s_idx as u8,
+            };
+            b.add_compact_target(cell, UiMsg::OpenFxPicker(target));
+        }
+    }
+
+    b.fill(RectI16::new(792, start_y, 2, 300), BORDER_HAIRLINE);
+}
+
+fn render_buses_global_and_afs(
+    b: &mut PlanBuilder,
+    snap: &AppSnapshot,
+    r_id: RackId,
+    t_id: sp16_core::TrackId,
+) {
+    let buses = &snap.global_buses;
 
     // Top 3 Bus Rows: SEND A (3 slots), SEND B (3 slots), MASTER (4 slots)
     let rows: [(&str, &[sp16_model::FxSlotState], u8); 3] = [
@@ -869,12 +1155,12 @@ pub(crate) fn render_fx_buses_body(
     ];
 
     for (row_idx, (name, slots, kind)) in rows.iter().enumerate() {
-        let y = BODY_Y + 48 + (row_idx as i16) * 56;
-        let row_rect = RectI16::new(4, y, 792, 52);
+        let y = BODY_Y + 46 + (row_idx as i16) * 54;
+        let row_rect = RectI16::new(4, y, 792, 50);
         b.fill_rounded(row_rect, 4, BG_PANEL);
         b.stroke_rounded(row_rect, 4, 1, BORDER_HAIRLINE);
         b.styled_text(
-            RectI16::new(14, y + 16, 86, 20),
+            RectI16::new(14, y + 15, 86, 20),
             *name,
             UiTextStyle::BodyStrong,
             UiTextAlign::Left,
@@ -891,7 +1177,7 @@ pub(crate) fn render_fx_buses_body(
             };
             let lbl = fx_slot_label(snap, slot);
             b.matte_button(
-                RectI16::new(sx, y + 4, slot_w, 44),
+                RectI16::new(sx, y + 4, slot_w, 42),
                 format!("FX{}: {lbl}", s_idx + 1),
                 !slot.is_empty(),
                 UiMsg::OpenFxPicker(target),
@@ -899,26 +1185,9 @@ pub(crate) fn render_fx_buses_body(
         }
     }
 
-    // CHAINS table: active FX slot chains with direct tap-to-edit on any FX slot.
-    let chain_y = BODY_Y + 206;
-    b.styled_text(
-        RectI16::new(14, chain_y, 200, 14),
-        "CHAINS (TRACKS)",
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
-    );
-    b.styled_text(
-        RectI16::new(220, chain_y, 570, 14),
-        "FX1 | FX2 | FX3",
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_MUTED,
-    );
-
     // Bottom Half: Prophet-6 Analog Filter System Exclusive Arbitration + Warm Copper Curve
     let p6 = &snap.prophet6;
-    let p6_box = RectI16::new(4, BODY_Y + 220, 792, 140);
+    let p6_box = RectI16::new(4, BODY_Y + 212, 792, 148);
     b.fill_rounded(p6_box, 4, BG_PANEL);
     b.stroke_rounded(
         p6_box,
@@ -953,27 +1222,27 @@ pub(crate) fn render_fx_buses_body(
     );
 
     // Calm matte Claim / Bypass / Release buttons
-    let btn_y = p6_box.y + 34;
+    let btn_y = p6_box.y + 32;
     b.matte_button(
-        RectI16::new(14, btn_y, 134, 44),
+        RectI16::new(14, btn_y, 134, 42),
         "CLAIM MST",
         p6.owner == Prophet6Owner::Master,
         UiMsg::Prophet6Claim(Prophet6Owner::Master),
     );
     b.matte_button(
-        RectI16::new(152, btn_y, 134, 44),
+        RectI16::new(152, btn_y, 134, 42),
         format!("CLAIM R{:02}", r_id.get() + 1),
         p6.owner == Prophet6Owner::Rack(r_id),
         UiMsg::Prophet6Claim(Prophet6Owner::Rack(r_id)),
     );
     b.matte_button(
-        RectI16::new(290, btn_y, 152, 44),
+        RectI16::new(290, btn_y, 152, 42),
         format!("CLAIM R{:02}·T{:02}", r_id.get() + 1, t_id.get() + 1),
         p6.owner == Prophet6Owner::Track(r_id, t_id),
         UiMsg::Prophet6Claim(Prophet6Owner::Track(r_id, t_id)),
     );
     b.semantic_button(
-        RectI16::new(446, btn_y, 130, 44),
+        RectI16::new(446, btn_y, 130, 42),
         if p6.bypassed {
             "BYPASSED"
         } else {
@@ -984,29 +1253,21 @@ pub(crate) fn render_fx_buses_body(
         UiMsg::Prophet6ToggleBypass,
     );
     b.matte_button(
-        RectI16::new(580, btn_y, 110, 44),
+        RectI16::new(580, btn_y, 110, 42),
         "RELEASE",
         false,
         UiMsg::Prophet6Release,
     );
 
-    b.styled_text(
-        RectI16::new(14, p6_box.y + 116, 772, 14),
-        "CHAINS: FX1 | FX2 | FX3 (TAP SLOT TO EDIT)",
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_MUTED,
-    );
-
     // Prophet-6 Live Analog Filter Response Curve (deep #0E1116 + warm copper #E68A3E)
-    let plot = RectI16::new(14, p6_box.y + 86, 772, 88);
+    let plot = RectI16::new(14, p6_box.y + 80, 772, 60);
     b.fill_rounded(plot, 3, BG_GRAPH);
     b.stroke_rounded(plot, 3, 1, GRID_LINE);
     let lp_u = p6.cutoff.clamp(0.12, 0.96);
     let hp_u = (p6.hpf * 0.45).clamp(0.0, 0.45);
     let reso = p6.resonance.clamp(0.0, 1.0);
-    let base_y = plot.bottom() as i16 - 6;
-    let pass_y = plot.y + 34;
+    let base_y = plot.bottom() as i16 - 4;
+    let pass_y = plot.y + 24;
 
     let mut pts: Vec<(i16, i16)> = Vec::with_capacity(48);
     for i in 0..48 {
@@ -1022,11 +1283,11 @@ pub(crate) fn render_fx_buses_body(
             0.0
         };
         let d = (u - lp_u) / 0.05;
-        let bump = reso * 28.0 * (-0.5 * d * d).exp();
+        let bump = reso * 18.0 * (-0.5 * d * d).exp();
         let px = plot.x + 6 + (u * f32::from(plot.w - 12)).round() as i16;
         let py = (f32::from(pass_y) + (hp_att + lp_att).min(1.0) * f32::from(base_y - pass_y)
             - bump)
-            .clamp(f32::from(plot.y + 6), f32::from(base_y))
+            .clamp(f32::from(plot.y + 4), f32::from(base_y))
             .round() as i16;
         pts.push((px, py));
     }
@@ -1044,6 +1305,85 @@ pub(crate) fn render_fx_buses_body(
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
+    );
+}
+
+fn render_buses_outputs(
+    b: &mut PlanBuilder,
+    snap: &AppSnapshot,
+    r_id: RackId,
+    t_id: sp16_core::TrackId,
+) {
+    let pairs = [
+        ("MAIN OUT 1-2", "MASTER BUS · BALANCED TRS", ACCENT_GREEN),
+        ("OUT 3-4", "ASSIGNABLE STEREO PAIR A", ACCENT_BLUE),
+        ("OUT 5-6", "ASSIGNABLE STEREO PAIR B", ACCENT_BLUE),
+        ("OUT 7-8 / CUE", "HEADPHONES & CUE MONITOR", ACCENT_AMBER),
+    ];
+    for (idx, (title, desc, color)) in pairs.iter().enumerate() {
+        let y = BODY_Y + 48 + (idx as i16) * 58;
+        let row = RectI16::new(6, y, 788, 50);
+        b.fill_rounded(row, 4, BG_PANEL);
+        b.stroke_rounded(row, 4, 1, BORDER_HAIRLINE);
+        b.fill(RectI16::new(row.x + 2, row.y + 8, 4, 34), *color);
+        b.styled_text(
+            RectI16::new(row.x + 16, row.y + 8, 220, 18),
+            *title,
+            UiTextStyle::BodyStrong,
+            UiTextAlign::Left,
+            TEXT_PRIMARY,
+        );
+        b.styled_text(
+            RectI16::new(row.x + 16, row.y + 28, 360, 14),
+            *desc,
+            UiTextStyle::Caption,
+            UiTextAlign::Left,
+            TEXT_SECONDARY,
+        );
+        b.styled_text(
+            RectI16::new(row.x + 560, row.y + 16, 212, 18),
+            "44.1 kHz · ACTIVE",
+            UiTextStyle::Caption,
+            UiTextAlign::Right,
+            *color,
+        );
+    }
+
+    // Compact Prophet-6 AFS summary bar at bottom of Outputs tab
+    let p6 = &snap.prophet6;
+    let p6_row = RectI16::new(6, BODY_Y + 286, 788, 68);
+    b.fill_rounded(p6_row, 4, BG_PANEL);
+    b.stroke_rounded(p6_row, 4, 1, BORDER_HAIRLINE);
+    let owner_txt = match p6.owner {
+        Prophet6Owner::None => "UNASSIGNED".to_owned(),
+        Prophet6Owner::Master => "MASTER".to_owned(),
+        Prophet6Owner::Rack(r) => format!("R{:02}", r.get() + 1),
+        Prophet6Owner::Track(r, t) => format!("R{:02}·T{:02}", r.get() + 1, t.get() + 1),
+    };
+    b.styled_text(
+        RectI16::new(p6_row.x + 14, p6_row.y + 12, 320, 18),
+        format!("ANALOG FILTER INSERT · {owner_txt}"),
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Left,
+        DSP_COPPER,
+    );
+    b.matte_button(
+        RectI16::new(p6_row.x + 360, p6_row.y + 14, 134, 40),
+        "CLAIM MST",
+        p6.owner == Prophet6Owner::Master,
+        UiMsg::Prophet6Claim(Prophet6Owner::Master),
+    );
+    b.matte_button(
+        RectI16::new(p6_row.x + 500, p6_row.y + 14, 144, 40),
+        format!("CLAIM R{:02}·T{:02}", r_id.get() + 1, t_id.get() + 1),
+        p6.owner == Prophet6Owner::Track(r_id, t_id),
+        UiMsg::Prophet6Claim(Prophet6Owner::Track(r_id, t_id)),
+    );
+    b.matte_button(
+        RectI16::new(p6_row.x + 650, p6_row.y + 14, 124, 40),
+        "RELEASE",
+        false,
+        UiMsg::Prophet6Release,
     );
 }
 

@@ -1011,12 +1011,7 @@ fn run_wf18(
         &rich_model.snapshot(),
         &TelemetrySnapshot::from_snapshot(&rich_model.snapshot()),
     );
-    for needle in [
-        "P6 CAL: PASS",
-        "LAG: 36 SMP",
-        "180 DEG INV: OK",
-        "PIN 133: 0 (LOCKED)",
-    ] {
+    for needle in ["SYSTEM STATUS", "ANALOG FILTER: CALIBRATED", "POWER & EXIT"] {
         if !plan_contains_text(&p6_cal_plan, needle) {
             return Err(format!(
                 "WF-18: Utility::SystemPower ViewTree missing '{needle}'"

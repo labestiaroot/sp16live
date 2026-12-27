@@ -1791,17 +1791,18 @@ mod tests {
         assert_eq!(model.last_error(), Some(ModelError::StageLockActive));
         let _ = update(&mut model, UiMsg::SetStageLock(false));
 
-        // Switch to Utility::SystemPower -> Prophet-6 Calibration Wizard.
+        // Switch to Utility::SystemPower -> Analog Filter Calibration.
         let _ = update(&mut model, UiMsg::SelectUtilityTab(UtilityTab::SystemPower));
         let cal_ready = view(&model.snapshot());
         assert_strict_band_and_zero_overlap(&cal_ready);
-        assert!(plan_contains_text(&cal_ready, "P6 CAL: READY"));
-        assert!(plan_contains_text(&cal_ready, "LAG: 36 SMP"));
-        assert!(plan_contains_text(&cal_ready, "PIN 133: 0 (LOCKED)"));
+        assert!(plan_contains_text(&cal_ready, "SYSTEM STATUS"));
+        assert!(plan_contains_text(&cal_ready, "ANALOG FILTER: READY"));
+        assert!(!plan_contains_text(&cal_ready, "PIN 133"));
+        assert!(!plan_contains_text(&cal_ready, "180 DEG INV"));
 
-        // Tap [RUN PING CAL] -> emits real host RunProphet6PingCal effect (ZERO hardcoded -0.98!).
+        // Tap [CALIBRATE] -> emits real host RunProphet6PingCal effect (ZERO hardcoded -0.98!).
         let run_cal_pt =
-            require_target_center(&cal_ready, UiMsg::RunProphet6PingCal, "[RUN PING CAL]");
+            require_target_center(&cal_ready, UiMsg::RunProphet6PingCal, "[CALIBRATE]");
         let fx_ping = update(&mut model, UiMsg::TouchDown(run_cal_pt));
         assert!(fx_ping.request_prophet6_ping_cal);
 
@@ -1820,13 +1821,10 @@ mod tests {
 
         let cal_pass = view(&model.snapshot());
         assert_strict_band_and_zero_overlap(&cal_pass);
-        assert!(plan_contains_text(&cal_pass, "P6 CAL: PASS"));
-        assert!(plan_contains_text(&cal_pass, "LAG: 36 SMP"));
-        assert!(plan_contains_text(&cal_pass, "CORR: -0.96"));
-        assert!(plan_contains_text(&cal_pass, "180 DEG INV: OK"));
-        assert!(plan_contains_text(&cal_pass, "PIN 133: 0 (LOCKED)"));
+        assert!(plan_contains_text(&cal_pass, "ANALOG FILTER: CALIBRATED"));
+        assert!(!plan_contains_text(&cal_pass, "PIN 133"));
 
-        // Positive correlation fails polarity check (no abs()) -> P6 CAL: UNCAL.
+        // Positive correlation fails polarity check (no abs()) -> ANALOG FILTER: FAULT.
         let _ = update(
             &mut model,
             UiMsg::RunProphet6Calibration {
@@ -1838,11 +1836,8 @@ mod tests {
         assert!(!model.prophet6().calibration.calibrated);
         let cal_fault = view(&model.snapshot());
         assert_strict_band_and_zero_overlap(&cal_fault);
-        assert!(plan_contains_text(&cal_fault, "P6 CAL: UNCAL"));
-        assert!(plan_contains_text(&cal_fault, "LAG: 40 SMP"));
-        assert!(plan_contains_text(&cal_fault, "CORR: 0.95"));
-        assert!(plan_contains_text(&cal_fault, "180 DEG INV: FAULT"));
-        assert!(plan_contains_text(&cal_fault, "PIN 133: 0 (LOCKED)"));
+        assert!(plan_contains_text(&cal_fault, "ANALOG FILTER: FAULT"));
+        assert!(!plan_contains_text(&cal_fault, "PIN 133"));
     }
 
     #[test]

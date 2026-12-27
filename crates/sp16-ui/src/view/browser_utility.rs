@@ -286,7 +286,7 @@ pub(crate) fn render_utility_body(
         UtilityTab::MidiSync => ("MIDI & SYNC", 6u8),
         UtilityTab::StorageUsb => ("STORAGE / PROJECTS / RENDER", 6u8),
         UtilityTab::PluginsClap => ("CLAP PLUGINS", 1u8),
-        UtilityTab::SystemPower => ("SYSTEM / POWER", 4u8),
+        UtilityTab::SystemPower => ("SYSTEM / POWER", 3u8),
     };
     b.styled_text(
         RectI16::new(pane.x + 10, pane.y + 8, 360, 20),
@@ -1009,16 +1009,18 @@ fn render_util_system_power(
 ) {
     let cal = &snap.prophet6.calibration;
 
-    // Live Thermal °C & MemoryBudget 832 MiB Gauges
-    let gauge_card = RectI16::new(pane.x + 12, pane.y + 10, 568, 74);
-    b.studio_card(gauge_card, false, BORDER_HAIRLINE);
+    // Row 0: SYSTEM STATUS
+    let v0 = draw_util_row_shell(b, pane, 0, 40, "SYSTEM STATUS");
     b.styled_text(
-        RectI16::new(gauge_card.x + 10, gauge_card.y + 6, 260, 18),
+        RectI16::new(v0.x + 6, v0.y + 11, v0.w - 12, 18),
         format!(
-            "SOC THERMAL: {:.1}°C · DSP {}%",
-            telemetry.thermal_c, telemetry.dsp_load_pct
+            "CPU {}% · {:.0}°C · RAM {}/{} MiB",
+            telemetry.dsp_load_pct,
+            telemetry.thermal_c,
+            telemetry.ram_used_mib,
+            telemetry.ram_budget_mib,
         ),
-        UiTextStyle::Badge,
+        UiTextStyle::Caption,
         UiTextAlign::Left,
         if telemetry.thermal_c >= 75.0 {
             ACCENT_AMBER
@@ -1026,117 +1028,34 @@ fn render_util_system_power(
             TEXT_PRIMARY
         },
     );
-    b.styled_text(
-        RectI16::new(gauge_card.x + 280, gauge_card.y + 6, 280, 18),
-        format!(
-            "RAM: {}/{} MiB (0 SWAP)",
-            telemetry.ram_used_mib, telemetry.ram_budget_mib
-        ),
-        UiTextStyle::Badge,
-        UiTextAlign::Left,
-        TEXT_PRIMARY,
-    );
-    let ram_pct = ((u32::from(telemetry.ram_used_mib) * 100)
-        / u32::from(telemetry.ram_budget_mib.max(1)))
-    .min(100) as u8;
-    b.meter_bar_h(
-        RectI16::new(gauge_card.x + 10, gauge_card.y + 32, 250, 10),
-        ((telemetry.thermal_c / 95.0) * 100.0)
-            .round()
-            .clamp(0.0, 100.0) as u8,
-        None,
-    );
-    b.meter_bar_h(
-        RectI16::new(gauge_card.x + 280, gauge_card.y + 32, 276, 10),
-        ram_pct,
-        Some(ACCENT_BLUE),
-    );
-    b.styled_text(
-        RectI16::new(gauge_card.x + 10, gauge_card.y + 50, 548, 16),
-        "SYSTEM INFO · TEMPERATURE · MEMORY · POWER",
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_MUTED,
-    );
 
-    // Prophet-6 Calibration (musician-facing)
-    let p6_card = RectI16::new(pane.x + 12, pane.y + 94, 568, 174);
-    b.studio_card(p6_card, false, BORDER_HAIRLINE);
-
-    let cal_status = if cal.calibrated {
-        "P6 CAL: PASS"
-    } else if cal.signed_correlation.abs() > 0.001 {
-        "P6 CAL: UNCAL"
+    // Row 1: ANALOG FILTER CAL
+    let v1 = draw_util_row_shell(b, pane, 1, 40, "ANALOG FILTER CAL");
+    let (cal_label, cal_color) = if cal.calibrated {
+        ("ANALOG FILTER: CALIBRATED", ACCENT_GREEN)
+    } else if cal.last_run_epoch > 0 {
+        ("ANALOG FILTER: FAULT", ACCENT_RED)
     } else {
-        "P6 CAL: READY"
+        ("ANALOG FILTER: READY", TEXT_PRIMARY)
     };
     b.styled_text(
-        RectI16::new(p6_card.x + 12, p6_card.y + 8, 260, 20),
-        cal_status,
-        UiTextStyle::BodyStrong,
-        UiTextAlign::Left,
-        if cal.calibrated {
-            ACCENT_GREEN
-        } else if cal.signed_correlation.abs() > 0.001 {
-            ACCENT_RED
-        } else {
-            ACCENT_AMBER
-        },
-    );
-    b.styled_text(
-        RectI16::new(p6_card.x + 280, p6_card.y + 10, 276, 18),
-        "PIN 133: 0 (LOCKED)",
+        RectI16::new(v1.x + 6, v1.y + 11, 194, 18),
+        cal_label,
         UiTextStyle::Caption,
-        UiTextAlign::Right,
-        TEXT_SECONDARY,
-    );
-
-    b.styled_text(
-        RectI16::new(p6_card.x + 12, p6_card.y + 38, 200, 18),
-        format!("LAG: {} SMP", cal.measured_lag_samples),
-        UiTextStyle::Badge,
         UiTextAlign::Left,
-        TEXT_PRIMARY,
+        cal_color,
     );
-    b.styled_text(
-        RectI16::new(p6_card.x + 216, p6_card.y + 38, 170, 18),
-        format!("CORR: {:.2}", cal.signed_correlation),
-        UiTextStyle::Badge,
-        UiTextAlign::Left,
-        TEXT_PRIMARY,
-    );
-    b.styled_text(
-        RectI16::new(p6_card.x + 392, p6_card.y + 38, 170, 18),
-        if cal.inverted_polarity_ok {
-            "180 DEG INV: OK"
-        } else {
-            "180 DEG INV: FAULT"
-        },
-        UiTextStyle::Badge,
-        UiTextAlign::Left,
-        if cal.inverted_polarity_ok {
-            ACCENT_GREEN
-        } else {
-            ACCENT_RED
-        },
-    );
-
     b.matte_button(
-        RectI16::new(p6_card.x + 12, p6_card.y + 72, 268, 48),
-        "RUN PING CAL",
-        true,
+        RectI16::new(v1.x + 204, v1.y, 114, 40),
+        "CALIBRATE",
+        cal.calibrated,
         UiMsg::RunProphet6PingCal,
     );
-    b.styled_text(
-        RectI16::new(p6_card.x + 290, p6_card.y + 76, 268, 40),
-        "ANALOG FILTER CALIBRATION",
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
-    );
 
+    // Row 2: POWER & EXIT
+    let v2 = draw_util_row_shell(b, pane, 2, 40, "POWER & EXIT");
     b.icon_button(
-        RectI16::new(pane.x + 12, pane.y + 282, 568, 56),
+        RectI16::new(v2.x, v2.y, 318, 40),
         UiIcon::Power,
         "OPEN POWER & EXIT MENU",
         false,

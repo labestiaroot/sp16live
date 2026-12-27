@@ -535,22 +535,22 @@ fn m3_wf18_prophet6_calibration_wizard_and_pin133_lock() -> Result<(), String> {
     let ready_plan = render_plan(&model);
     assert_plan_geometry_and_safety(&ready_plan, "wf18_p6_cal_ready");
     assert_no_hex_strings(&ready_plan, "wf18_p6_cal_ready");
-    assert!(plan_has_text(&ready_plan, "P6 CAL: READY"));
-    assert!(plan_has_text(&ready_plan, "LAG: 36 SMP"));
-    assert!(plan_has_text(&ready_plan, "CORR: 0.00"));
-    assert!(plan_has_text(&ready_plan, "PIN 133: 0 (LOCKED)"));
+    assert!(plan_has_text(&ready_plan, "SYSTEM STATUS"));
+    assert!(plan_has_text(&ready_plan, "ANALOG FILTER: READY"));
+    assert!(!plan_has_text(&ready_plan, "PIN 133"));
+    assert!(!plan_has_text(&ready_plan, "180 DEG INV"));
     assert!(!model.prophet6().calibration.calibrated);
     assert!(model.prophet6().pin133_locked_zero);
     assert_eq!(model.prophet6().calibration.last_run_epoch, 0);
 
-    // 2. Tap [RUN PING CAL] via real touch hit -> emits real host ping-cal effect (NO hardcoded -0.98!),
+    // 2. Tap [CALIBRATE] via real touch hit -> emits real host ping-cal effect (NO hardcoded -0.98!),
     //    then host feeds real measured inverted correlation (-0.98, lag 36).
     let run_cal_pt = find_target_center(&ready_plan, UiMsg::RunProphet6PingCal)
-        .ok_or_else(|| "missing [RUN PING CAL] hitbox on Utility::SystemPower".to_owned())?;
+        .ok_or_else(|| "missing [CALIBRATE] hitbox on Utility::SystemPower".to_owned())?;
     let ping_fx = update(&mut model, UiMsg::TouchDown(run_cal_pt));
     assert!(
         ping_fx.request_prophet6_ping_cal,
-        "[RUN PING CAL] must dispatch UiEffects::request_prophet6_ping_cal to host"
+        "[CALIBRATE] must dispatch UiEffects::request_prophet6_ping_cal to host"
     );
     let _ = update(
         &mut model,
@@ -573,11 +573,8 @@ fn m3_wf18_prophet6_calibration_wizard_and_pin133_lock() -> Result<(), String> {
     let pass_plan = render_plan(&model);
     assert_plan_geometry_and_safety(&pass_plan, "wf18_p6_cal_pass");
     assert_no_hex_strings(&pass_plan, "wf18_p6_cal_pass");
-    assert!(plan_has_text(&pass_plan, "P6 CAL: PASS"));
-    assert!(plan_has_text(&pass_plan, "LAG: 36 SMP"));
-    assert!(plan_has_text(&pass_plan, "CORR: -0.98"));
-    assert!(plan_has_text(&pass_plan, "180 DEG INV: OK"));
-    assert!(plan_has_text(&pass_plan, "PIN 133: 0 (LOCKED)"));
+    assert!(plan_has_text(&pass_plan, "ANALOG FILTER: CALIBRATED"));
+    assert!(!plan_has_text(&pass_plan, "PIN 133"));
 
     // 3. Invalid positive correlation (NO abs(), RED-01): must fail closed into fault while keeping
     //    PIN 133 locked to 0 (ERR-11) and zero hitbox overlap.
@@ -601,11 +598,8 @@ fn m3_wf18_prophet6_calibration_wizard_and_pin133_lock() -> Result<(), String> {
     let fault_plan = render_plan(&model);
     assert_plan_geometry_and_safety(&fault_plan, "wf18_p6_cal_positive_corr_fault");
     assert_no_hex_strings(&fault_plan, "wf18_p6_cal_positive_corr_fault");
-    assert!(plan_has_text(&fault_plan, "P6 CAL: UNCAL"));
-    assert!(plan_has_text(&fault_plan, "LAG: 40 SMP"));
-    assert!(plan_has_text(&fault_plan, "CORR: 0.95"));
-    assert!(plan_has_text(&fault_plan, "180 DEG INV: FAULT"));
-    assert!(plan_has_text(&fault_plan, "PIN 133: 0 (LOCKED)"));
+    assert!(plan_has_text(&fault_plan, "ANALOG FILTER: FAULT"));
+    assert!(!plan_has_text(&fault_plan, "PIN 133"));
 
     // 4. Non-finite correlation (NaN) must sanitize cleanly without rendering NaN and remain faulted.
     let _ = update(
@@ -623,14 +617,13 @@ fn m3_wf18_prophet6_calibration_wizard_and_pin133_lock() -> Result<(), String> {
     let nan_plan = render_plan(&model);
     assert_plan_geometry_and_safety(&nan_plan, "wf18_p6_cal_nan_fault");
     assert_no_hex_strings(&nan_plan, "wf18_p6_cal_nan_fault");
-    assert!(plan_has_text(&nan_plan, "CORR: 0.00"));
-    assert!(plan_has_text(&nan_plan, "180 DEG INV: FAULT"));
-    assert!(plan_has_text(&nan_plan, "PIN 133: 0 (LOCKED)"));
+    assert!(plan_has_text(&nan_plan, "ANALOG FILTER: FAULT"));
+    assert!(!plan_has_text(&nan_plan, "PIN 133"));
     assert!(!plan_has_text(&nan_plan, "NaN"));
 
-    // 5. Re-tap [RUN PING CAL] via real touch hit -> dispatches ping request & recovers to PASS.
+    // 5. Re-tap [CALIBRATE] via real touch hit -> dispatches ping request & recovers to CALIBRATED.
     let recover_pt = find_target_center(&nan_plan, UiMsg::RunProphet6PingCal)
-        .ok_or_else(|| "missing [RUN PING CAL] hitbox after fault".to_owned())?;
+        .ok_or_else(|| "missing [CALIBRATE] hitbox after fault".to_owned())?;
     let recover_fx = update(&mut model, UiMsg::TouchDown(recover_pt));
     assert!(recover_fx.request_prophet6_ping_cal);
     let _ = update(
@@ -648,11 +641,8 @@ fn m3_wf18_prophet6_calibration_wizard_and_pin133_lock() -> Result<(), String> {
     let recovered_plan = render_plan(&model);
     assert_plan_geometry_and_safety(&recovered_plan, "wf18_p6_cal_recovered_pass");
     assert_no_hex_strings(&recovered_plan, "wf18_p6_cal_recovered_pass");
-    assert!(plan_has_text(&recovered_plan, "P6 CAL: PASS"));
-    assert!(plan_has_text(&recovered_plan, "LAG: 36 SMP"));
-    assert!(plan_has_text(&recovered_plan, "CORR: -0.98"));
-    assert!(plan_has_text(&recovered_plan, "180 DEG INV: OK"));
-    assert!(plan_has_text(&recovered_plan, "PIN 133: 0 (LOCKED)"));
+    assert!(plan_has_text(&recovered_plan, "ANALOG FILTER: CALIBRATED"));
+    assert!(!plan_has_text(&recovered_plan, "PIN 133"));
 
     Ok(())
 }
