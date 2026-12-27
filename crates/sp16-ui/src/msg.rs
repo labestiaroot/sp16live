@@ -1671,6 +1671,8 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
         }
         UiMsg::ClearToast => {
             model.dispatch(Command::ClearToast);
+            ui.toast_message = None;
+            ui.toast_kind = 0;
         }
 
         // --- M1 Track View & Unified FxPickerSheet ---
@@ -1801,15 +1803,29 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                 .min(TRACK_FX_SLOT_COUNT as u8 - 1);
             let target = FxSlotTarget::Track { rack, track, slot };
             let selected = ui.preset_selected_idx;
-            if selected == 0 {
+            let loaded_name = if selected == 0 {
                 if let Some(desc) = model.track(rack, track).fx_slots[usize::from(slot)].descriptor
                 {
                     let preset = FxPreset::new("INIT", "FACTORY", desc, [0.5; 6]);
                     model.dispatch(Command::ApplyFxPreset { target, preset });
+                    Some("INIT".to_owned())
+                } else {
+                    None
                 }
             } else if let Some(entry) = model.fx_presets().get(selected - 1).cloned() {
+                let name = entry.name.clone();
                 let preset = FxPreset::new(entry.name, entry.category, entry.descriptor, [0.5; 6]);
                 model.dispatch(Command::ApplyFxPreset { target, preset });
+                Some(name)
+            } else {
+                None
+            };
+            if let Some(name) = loaded_name {
+                ui.toast_message = Some(format!("PRESET LOADED: {name}"));
+                ui.toast_kind = 1;
+            } else {
+                ui.toast_message = Some("NO PRESET SELECTED".to_owned());
+                ui.toast_kind = 2;
             }
             ui.preset_popup_open = false;
         }
@@ -1822,7 +1838,7 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                 .min(TRACK_FX_SLOT_COUNT as u8 - 1);
             let target = FxSlotTarget::Track { rack, track, slot };
             let current = &model.track(rack, track).fx_slots[usize::from(slot)];
-            if let Some(desc) = current.descriptor {
+            let saved_name = if let Some(desc) = current.descriptor {
                 let selected = ui.preset_selected_idx;
                 let (name, category) = if selected == 0 {
                     ("INIT".to_owned(), "FACTORY".to_owned())
@@ -1831,8 +1847,18 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                 } else {
                     ("USER PRESET".to_owned(), "USER".to_owned())
                 };
-                let preset = FxPreset::new(name, category, desc, current.params);
+                let preset = FxPreset::new(name.clone(), category, desc, current.params);
                 model.dispatch(Command::ApplyFxPreset { target, preset });
+                Some(name)
+            } else {
+                None
+            };
+            if let Some(name) = saved_name {
+                ui.toast_message = Some(format!("PRESET SAVED: {name}"));
+                ui.toast_kind = 1;
+            } else {
+                ui.toast_message = Some("NO FX IN SLOT".to_owned());
+                ui.toast_kind = 2;
             }
             ui.preset_popup_open = false;
         }
@@ -3314,8 +3340,20 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.strip_param_popup_open = false;
             ui.confirm_dialog = Some(kind);
         }
-        UiMsg::CancelConfirmDialog | UiMsg::AcceptConfirmDialog => {
+        UiMsg::CancelConfirmDialog => {
             ui.confirm_dialog = None;
+        }
+        UiMsg::AcceptConfirmDialog => {
+            if let Some(kind) = ui.confirm_dialog.take() {
+                let (message, kind_code) = match kind {
+                    ConfirmDialogKind::DeleteTrack => ("TRACK DELETED", 2u8),
+                    ConfirmDialogKind::DeleteRack => ("RACK DELETED", 2u8),
+                    ConfirmDialogKind::DeleteProject => ("PROJECT DELETED", 2u8),
+                    ConfirmDialogKind::DiscardSample => ("SAMPLE DISCARDED", 2u8),
+                };
+                ui.toast_message = Some(message.to_owned());
+                ui.toast_kind = kind_code;
+            }
         }
         UiMsg::ShowToast(message, kind) => {
             ui.toast_message = Some(message);

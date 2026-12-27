@@ -940,7 +940,7 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
     match snap.active_screen {
         ScreenId::Home => {
             if ui.home_mode == HomeViewMode::PerfStrip {
-                sampling::render_touch_strip_body(&mut b, snap);
+                sampling::render_touch_strip_body(&mut b, snap, ui);
             } else {
                 home::render_home_body(&mut b, snap, telemetry, ui);
             }

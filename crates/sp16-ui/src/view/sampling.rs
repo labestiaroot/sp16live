@@ -1508,30 +1508,36 @@ fn render_buses_outputs(
 // ===========================================================================
 // 4. Touch Strip / Live Performance Screen (AD7147 — 5 Modes + 8 Targets + Hold)
 // ===========================================================================
-pub(crate) fn render_touch_strip_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
+pub(crate) fn render_touch_strip_body(b: &mut PlanBuilder, snap: &AppSnapshot, ui: &UiState) {
     let ts = &snap.touch_strip;
 
-    // Calm matte top 5 Mode Pills + HOLD + PERFORM
+    // Calm matte top 5 Mode Pills + HOLD + PARAM + PERFORM
     b.fill(RectI16::new(0, BODY_Y, SCREEN_W, 44), BG_PANEL);
     b.fill(RectI16::new(0, BODY_Y + 43, SCREEN_W, 1), BORDER_HAIRLINE);
 
     for (idx, mode) in TouchStripMode::ALL.iter().enumerate() {
         b.matte_button(
-            RectI16::new(4 + (idx as i16) * 106, BODY_Y + 2, 102, 40),
+            RectI16::new(4 + (idx as i16) * 88, BODY_Y + 2, 84, 40),
             mode.label(),
             ts.mode == *mode,
             UiMsg::SetTouchStripMode(*mode),
         );
     }
     b.semantic_button(
-        RectI16::new(540, BODY_Y + 2, 118, 40),
+        RectI16::new(444, BODY_Y + 2, 104, 40),
         if ts.hold { "HOLD: ON" } else { "HOLD: OFF" },
         ts.hold,
         ACCENT_AMBER,
         UiMsg::ToggleTouchStripHold,
     );
+    b.matte_button(
+        RectI16::new(552, BODY_Y + 2, 80, 40),
+        "PARAM",
+        ui.strip_param_popup_open,
+        UiMsg::OpenStripParamPopup,
+    );
     b.icon_button(
-        RectI16::new(664, BODY_Y + 2, 132, 40),
+        RectI16::new(636, BODY_Y + 2, 160, 40),
         UiIcon::Home,
         "PERFORM",
         false,

@@ -11,8 +11,8 @@ use sp16_core::{
     SPI_DIMMER_MAX, SPI_DIMMER_MIN, SPI_LED_RGB_MAX,
 };
 use sp16_model::{
-    AppModel, Command, ExitRequest, PlatformConfig, TouchCalState, UtilityTab, DEFAULT_BPM_X100,
-    DEFAULT_HOME_KNOBS, KNOB_COUNT, TOUCH_CAL_TARGETS,
+    AppModel, Command, ExitRequest, PlatformConfig, TouchCalState, UtilityTab, WaveEditState,
+    DEFAULT_BPM_X100, DEFAULT_HOME_KNOBS, KNOB_COUNT, MAX_WAVEFORM_PEAKS, TOUCH_CAL_TARGETS,
 };
 use sp16_render::{
     crc32_chunk, DamageTracker, HeadlessRenderer, RendererBackend, SoftwareRasterizer,
@@ -138,7 +138,8 @@ fn sample_parity_telemetry(model: &AppModel) -> sp16_ui::TelemetrySnapshot {
 
 pub fn render_parity_suite(out_dir: &Path) -> Result<ParitySuiteReport, String> {
     use sp16_model::{
-        Command, FxDescriptorId, FxSlotTarget as ModelFxSlotTarget, OutputRoute, UtilityTab,
+        Command, FxDescriptorId, FxSlotTarget as ModelFxSlotTarget, OutputRoute, PresetEntry,
+        UtilityTab,
     };
     use sp16_ui::{
         update_ui, view_ui, BusesTab, HomeViewMode, KeyboardTarget, MixerViewMode, SeqSubmode,
@@ -250,6 +251,29 @@ pub fn render_parity_suite(out_dir: &Path) -> Result<ParitySuiteReport, String> 
         },
         descriptor: FxDescriptorId::STOCK_TAPE_DELAY,
     });
+
+    // Seed a realistic 44,100-frame PCM waveform so `sampling-edit.png` shows a real rose
+    // waveform overview instead of an empty 0-frame buffer.
+    const PARITY_WAVE_FRAMES: usize = 44_100;
+    let mut parity_pcm = Vec::with_capacity(PARITY_WAVE_FRAMES);
+    for i in 0..PARITY_WAVE_FRAMES {
+        let u = i as f32 / PARITY_WAVE_FRAMES as f32;
+        let env = (1.0 - u).powf(0.45) * (0.55 + 0.45 * (u * TAU * 3.0).sin().abs());
+        let carrier = (u * TAU * 14.0).sin() * 0.78 + (u * TAU * 29.0).sin() * 0.18;
+        parity_pcm.push((carrier * env).clamp(-1.0, 1.0));
+    }
+    let parity_peaks = WaveEditState::compute_waveform_peaks(&parity_pcm, MAX_WAVEFORM_PEAKS);
+    model.dispatch(Command::WaveEditLoadBuffer {
+        rack: r1,
+        track: t1,
+        total_frames: PARITY_WAVE_FRAMES,
+    });
+    model.dispatch(Command::SetTrackWaveformPeaks {
+        rack: r1,
+        track: t1,
+        peaks: parity_peaks.clone(),
+    });
+    model.dispatch(Command::WaveEditSetWaveformPeaks(parity_peaks));
 
     let tel = sample_parity_telemetry(&model);
 
@@ -474,6 +498,48 @@ pub fn render_parity_suite(out_dir: &Path) -> Result<ParitySuiteReport, String> 
     let p = view_ui(&model.snapshot(), &tel, &ui);
     verify_plan_invariants(&p, true)?;
     png_files.push(render_parity_png("overlay-keyboard.png", &p, out_dir)?);
+
+    // EXTRA LIVE POPUP CAPTURES (BPM/QUANTIZE, PRESET BROWSER, PROJECT, SCALE)
+    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Home));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenBpmPopup);
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("popup-bpm-quantize.png", &p, out_dir)?);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::CloseBpmPopup);
+
+    model.dispatch(Command::SetFxPresetsList(vec![
+        PresetEntry {
+            filename: "Dub_Tape.preset".to_owned(),
+            name: "DUB TAPE".to_owned(),
+            category: "DELAY".to_owned(),
+            descriptor: FxDescriptorId::STUDIO_MULTI_DELAY,
+            plugin_id: None,
+        },
+        PresetEntry {
+            filename: "Studio_Slap.preset".to_owned(),
+            name: "STUDIO SLAP".to_owned(),
+            category: "DELAY".to_owned(),
+            descriptor: FxDescriptorId::STOCK_TAPE_DELAY,
+            plugin_id: None,
+        },
+    ]));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenPresetPopup);
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("popup-preset-browser.png", &p, out_dir)?);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::ClosePresetPopup);
+
+    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenProjectPopup);
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("popup-project.png", &p, out_dir)?);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::CloseProjectPopup);
+
+    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenScalePopup);
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("popup-scale.png", &p, out_dir)?);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::CloseScalePopup);
 
     let elapsed = started.elapsed();
     let render_ms =
