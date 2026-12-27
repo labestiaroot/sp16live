@@ -7,41 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+_No unreleased changes yet._
+
+## [2.0.0] - 2026-12-27
+
+> Comprehensive clean-slate Rust `2.0.0` release for Pioneer DJ TORAIZ SP-16 on Mainline Linux `6.12 LTS` (`BOOT-CONTRACT v0.2`, `armv7-unknown-linux-gnueabihf`). Phases A–D deliver HAL/runtime hardening, DSP/interop feature parity, pixel-perfect 800x480 UI, and deterministic visual/W2G certification.
+
 ### Added
-- **Phase A HAL 6.12 ALSA 5-stream**: Complete hardware-verified panel protocol with 37 active-HIGH tactile buttons, full 5-stream raw kernel Triple-SSI ALSA I/O (ak4458 16-ch TDM256 + ak4452 Phones/Line In/Prophet-6 Send/Return), AD7147 power-on (GPIO4_IO25), GPIO_V2 helpers (LMT_xOFF_ON, MIDI_PASS) enforcing H-05 & ERR-11, DRM_IOCTL_MODE_PAGE_FLIP VSync double-buffering, thermal & USB over-current readers, clean atomic SIGTERM/SIGINT shutdown, standby ACK preservation (TX[103]=1), native C helpers for dlopen/statvfs/futex/SCHED_FIFO
-- **Phase A AD7147 & GPIO_V2**: AD7147 (ECSPI3 CS0, mode 3, 1.5 MHz) tactile encoders, GPIO_V2 named lines enforcing H-05 (GPIO3_IO29) & ERR-11 (GPIO5_IO05 permanently 0)
-- **Phase A DRM dirty-rect**: DRM dirty-rect region tracking for efficient partial redraw, SETCRTC/VSYNC double-buffering with /dev/fb0 fallback
-- **Phase A Storage C helpers**: Native C helpers for statvfs, futex, SCHED_FIFO, dlopen under BOOT-CONTRACT v0.2
-- **Phase A Pioneer vltrgzip .prj/.tpkg/.scn**: Clean-room binary JUCE ValueTree RFC 1950 zlib .prj and PKWARE ZIP .sp16 bidirectional import/export (LaunchMode::Exclusive, <= 64 MiB inflate cap, source/original.prj archival, PrjCompatReport)
-- **Phase A leak-free owned UndoEntry**: Byte-budget UndoLog with 1000ms coalescing, ResumeGuard crash-loop quarantine, statvfs hook, StorageOsBackend
-- **Phase A CLAP DsoRegistry + 5-NaN quarantine + 7 extensions + RetiredObject ring**: CLAP 1.2 dynamic plugin host (DynClapPlugin, ClapHostPool) with ELF32 armhf preflight, out-of-process --clap-probe, KeepDenormalMode, ManuallyDrop quarantine ledger, 7 CLAP extensions, RetiredObject ring for safe disposal
-- **Phase A 16 KiB DiskStreamer**: Core 1 futex-woken persistent disk streaming with BudgetGuard reservations on SampleBuffer
-- **Phase A sp16-app lock-free Core 3 + dedicated Core 2 FIFO 75 MIDI thread**: Lock-free futex ForkJoinPool on Core 3, dedicated Core 2 FIFO 75 for MIDI, -0.5f/180deg TPDF kernel generation, --hil-probe flag
-- **Phase A LinuxStorageOsBackend + ClapQuarantineLedger**: FAT32 6-phase B.commit WAL (pre-read recover, fsync file+dir, B.orphan-preserve), >= 256 MiB eMMC floor, MemoryBudget CAS (832 MiB App + 192 MiB OS = 1 GiB)
-- **Phase B XY FX 22-mode RT DSP engine + idle bypass gate**: 22 RT DSP FX modes with idle bypass for power savings
-- **Phase B MIDI/AS-1 NRPN**: AS-1 NRPN support via MIDI
-- **Phase B ExternalControllerProfile**: External controller profile management
-- **Phase B ScaleType::Diminished**: Diminished scale type support
-- **Phase B AudioBeatSync off-RT**: Audio beat sync outside real-time path
-- **Phase B real disk PresetStore CRUD with 1 MiB CLAP opaque_state**: Preset store CRUD operations with 1 MiB CLAP opaque_state
-- **Phase B OfflineRender 16/24/32f stems**: Offline stem rendering at 16/24/32 float bits
-- **Phase B LiveSampler commit_to_wav + destructive wave_edit**: LiveSampler commit_to_wav API with destructive wave_edit
-- **Phase B .sixteen v1 read-only import**: .sixteen CBOR v1 read-only import filter
-- **Phase B ArmMuteLatch RT bar-downbeat**: RT bar-downbeat on armg mute latch
+
+#### Phase A — HAL 6.12, Core 3 RT, CLAP Runtime & `.prj` Import
+- **HAL 6.12 ALSA 5-stream + panel protocol**: Hardware-verified 37 active-HIGH tactile buttons, 5-stream raw kernel Triple-SSI ALSA I/O (`hw:ak4458audio,0` 16-ch TDM256 + `hw:ak4452audio,0` Phones/Line In + `hw:ak4452audio,1` Prophet-6 Send/Return), AD7147 power-on (`GPIO4_IO25`), GPIO_V2 helpers (`LMT_xOFF_ON`, `MIDI_PASS`) enforcing `H-05` & `ERR-11`, DRM `PAGE_FLIP` VSync double-buffering with `/dev/fb0` fallback, thermal & USB over-current readers, clean atomic `SIGTERM`/`SIGINT` shutdown, standby ACK preservation (`TX[103]=1`), and native C helpers for `dlopen`/`statvfs`/futex/`SCHED_FIFO`.
+- **AD7147 & GPIO_V2 hardening**: `ECSPI3 CS0` (mode 3, 1.5 MHz) touch-strip init, named-line GPIO_V2 control, permanent `SEL_xDSF_THRU` (`GPIO5_IO05`) digital-bypass guard.
+- **DRM dirty-rect / double-buffer path**: Damage-aware partial redraw tracking, `SETCRTC`/VSYNC double-buffering, and safe `/dev/fb0` fallback.
+- **Storage OS backend + crash-safe WAL**: `LinuxStorageOsBackend` + `statvfs` floor checks, FAT32 6-phase `B.commit` WAL (`recover()` before `carry_over()`, `fsync(file+dir)`, `B.orphan-*` preservation, `>= 256 MiB` eMMC floor), `MemoryBudget` CAS (`832 MiB App + 192 MiB OS = 1 GiB`).
+- **Pioneer `.prj`/`.tpkg`/`.scn` interop (`"vltrgzip"`)**: Clean-room binary JUCE ValueTree RFC 1950 zlib `.prj` and PKWARE ZIP `.sp16` bidirectional import/export (`LaunchMode::Exclusive`, `<= 64 MiB` inflate cap, `source/original.prj` archival, `PrjCompatReport`).
+- **Leak-free owned `UndoEntry` + `ResumeGuard`**: Byte-budget `UndoLog` with 1000 ms coalescing, crash-loop quarantine, and storage-backend hook integration.
+- **CLAP 1.2 dynamic host runtime**: `DsoRegistry`/`DynClapPlugin`/`ClapHostPool`, ELF32 `armhf` preflight, out-of-process `--clap-probe`, `KeepDenormalMode`, 5-NaN quarantine + `10 ms` hard overrun guard, 7 extension surfaces, and `RetiredObject` ring for safe deferred disposal.
+- **16 KiB `DiskStreamer`**: Core 1 futex-woken persistent streaming with `BudgetGuard` reservations on `SampleBuffer`.
+- **Core 3 lock-free RT + Core 2 MIDI isolation**: Lock-free futex `ForkJoinPool` on Core 3, dedicated Core 2 `FIFO 75` MIDI thread, `-0.5f/180deg` TPDF kernel generation, `--hil-probe` runtime flag.
+
+#### Phase B — DSP/Sequencer/Interop Feature Expansion (22-mode XY FX, MIDI/AS-1, Render)
+- **XY FX 22-mode RT DSP engine + idle bypass gate**: 22 RT DSP FX modes with zero-cost idle bypass.
+- **MIDI / AS-1 NRPN + external controller profiles**: AS-1 NRPN handling and `ExternalControllerProfile` management.
+- **Scale & harmony**: `ScaleType::Diminished` support.
+- **Audio beat sync (off-RT)**: Off-real-time beat-sync analysis path.
+- **PresetStore CRUD**: Real disk-backed preset CRUD with 1 MiB CLAP `opaque_state` payload support.
+- **OfflineRender stems**: Offline stem rendering at 16/24/32-bit float.
+- **LiveSampler / wave editing**: `commit_to_wav` plus destructive wave-edit operations.
+- **`.sixteen` v1 compatibility**: Read-only `.sixteen` CBOR v1 import filter.
+- **Sequencer RT timing**: `ArmMuteLatch` RT bar-downbeat handling.
+
+#### Phase C — Two-Layer Pixel-Perfect UI (800x480, 52+364+64 px)
+- **Two-Layer chrome**: 2-row global header, borderless `K1..K6` footer, persistent `52+364+64 px` layout.
+- **Split Mixer**: 16 Tracks top / 16 Racks bottom with `S-A`/`S-B`/`MST`, Buses 19, XY FX, and 24 FX visualizers.
+- **Core performance screens**: Track Menu 7, MOD, Sampling/Slice, Song/Project, Utility Hub + 15 subpages, and modal overlays.
+- **Display/render stack**: 8-bit AA `GlyphAtlas`, analytic SDF controls, 32 vector icons, `FrameDiff` zero-damage idle skip, and `128 KiB` streaming GLES2 VBO damage culling (no false GPU claims beyond `etnaviv`/DRM-KMS renderer path).
+
+#### Phase D — Visual Parity & Multimodal Audit
+- **23-screen visual parity suite**: Deterministic `sp16-sim` 800x480 captures for parity review.
+- **Multimodal audit evidence pack**: Screenshot/W2G artifact capture wired into CI for regression review.
 
 ### Changed
-- **Phase A**: -0.5f/180deg TPDF refinement, dedicated Core 2 FIFO 75 MIDI thread integration
-- **Phase B**: AudioBeatSync off-RT path rearchitecture
+- **Phase A**: `-0.5f/180deg` TPDF refinement and dedicated Core 2 `FIFO 75` MIDI thread integration.
+- **Phase B**: `AudioBeatSync` moved to an off-RT architecture.
+- **CI/CD hardening**: `ci.yml` runs release `rt-audit` soak (`m3_soak_16rack_rt_audit`) plus workspace `rt-audit` tests, `cargo deny check`, hygiene, and QEMU ARMv7 parity; `release.yml` gates packaging on clippy + workspace `rt-audit` tests + `sp16-sim --headless-smoke`; `mutation.yml` sets `ulimit -c 0`; `pages.yml` verifies referenced screenshot assets exist and are non-empty.
 
 ### Fixed
-- Fixed packaging/sp16live-bundle/launch.sh SP16LIVE_DATA_DIR default for BOOTMENU_KERNEL=6.12
-- Fixed PotId::DsfDrive absolute tracking and HOLD STEP + Turn Knob P-lock accumulation
-- Fixed bulk 16-track pattern switch sync (eliminating RtRing overflow)
-- Fixed Home K1–K5 parameter mapping isolation
-- Fixed Track LFO slot isolation
-- Fixed persistent StorageLease phase synchronization
-- Fixed 64-slice BAR 1..4 pad banking
-- Fixed paired MIDI CC 91/93 send preservation
+- Fixed `packaging/sp16live-bundle/launch.sh` `SP16LIVE_DATA_DIR` default for `BOOTMENU_KERNEL=6.12`.
+- Fixed `PotId::DsfDrive` absolute tracking and `HOLD STEP + Turn Knob` P-lock accumulation.
+- Fixed bulk 16-track pattern switch sync (eliminating `RtRing` overflow).
+- Fixed Home `K1–K5` parameter mapping isolation.
+- Fixed Track LFO slot isolation.
+- Fixed persistent `StorageLease` phase synchronization.
+- Fixed 64-slice `BAR 1..4` pad banking.
+- Fixed paired MIDI CC 91/93 send preservation.
 
 > **Rust Super-Build Milestone:** Complete clean-slate Rust production architecture targeting Mainline Linux `6.12 LTS` (`armv7-unknown-linux-gnueabihf`, `BOOT-CONTRACT v0.2`) across all 10 workspace crates, 2 native C11/NEON libraries, CI/CD + `rt-audit` release pipelines, and the official GitHub Pages showcase & developer hub.
 

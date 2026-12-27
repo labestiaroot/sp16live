@@ -2,6 +2,9 @@
 
 Welcome to **SP16:LIVE**, the standalone **`16×16×16`** Rust groovebox operating system for your **Pioneer DJ TORAIZ SP-16** running **Mainline Linux `6.12 LTS`** cleanly from RAM.
 
+> **Version:** 2.0.0  
+> **Display/render backend (honest):** `SoftwareAa` dirty-rect renderer + Inter 4.1 8-bit AA atlas over Linux DRM/KMS (`/dev/dri/card0`, `/dev/fb0` fallback). No unused VBO compilation path is claimed as active.
+
 ---
 
 ## 1. Booting, Saving & Powering Off Safely (`ZERO-FLASH`)
