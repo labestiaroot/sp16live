@@ -593,14 +593,14 @@ fn render_src_pane(
         TEXT_MUTED,
     );
     let step_y = seq.y + 26;
-    let step_w: i16 = 30;
+    let step_w: i16 = 29;
     let step_h: u16 = 38;
-    let gap: i16 = 4;
-    let group_gap: i16 = 8;
+    let gap: i16 = 3;
+    let group_gap: i16 = 9;
     let playhead = telemetry.playhead_step % 16;
     for (i, st) in pat.steps.iter().take(16).enumerate() {
         let group = i / 4;
-        let x = seq.x + 10 + (i as i16) * (step_w + gap) + (group as i16) * group_gap;
+        let x = seq.x + 12 + (i as i16) * (step_w + gap) + (group as i16) * group_gap;
         let r = RectI16::new(x, step_y, step_w as u16, step_h);
         let is_play = i as u8 == playhead && snap.playing;
         let fill = if st.active {
@@ -636,7 +636,7 @@ fn render_src_pane(
     b.fill_rounded(motion, 4, BG_PANEL);
     b.stroke_rounded(motion, 4, 1, BORDER_HAIRLINE);
     b.styled_text(
-        RectI16::new(motion.x + 10, motion.y + 6, 100, 14),
+        RectI16::new(motion.x + 10, motion.y + 6, 96, 14),
         "MOTION",
         UiTextStyle::Caption,
         UiTextAlign::Left,
@@ -648,69 +648,155 @@ fn render_src_pane(
         .filter(|s| s.p_locks.iter().any(|p| p.is_some()))
         .count();
     b.styled_text(
-        RectI16::new(motion.x + 10, motion.y + 30, 90, 18),
+        RectI16::new(motion.x + 110, motion.y + 6, 102, 14),
         format!("{motion_count} PARAMS"),
-        UiTextStyle::Body,
-        UiTextAlign::Left,
-        TEXT_PRIMARY,
+        UiTextStyle::Caption,
+        UiTextAlign::Right,
+        TEXT_MUTED,
     );
     b.semantic_button(
-        RectI16::new(motion.x + 10, motion.y + 28, 72, 40),
+        RectI16::new(motion.x + 10, motion.y + 28, 96, 40),
         "● REC",
         snap.wave_edit.recording,
         ACCENT_RED,
         UiMsg::WaveEditToggleRecord,
     );
     b.matte_button(
-        RectI16::new(motion.x + 132, motion.y + 28, 80, 40),
-        "EDIT ›",
+        RectI16::new(motion.x + 114, motion.y + 28, 98, 40),
+        "EDIT >",
         false,
         UiMsg::SelectTrackChainNode(TrackChainNode::Lfo),
     );
 }
 
-/// Renders Interactive Draggable ADSR Envelope Editor (`DSP_COPPER` warm amber curve + A/H/D/S/R handles).
+/// Renders Interactive Draggable ADSR Envelope Editor (`WAVE_ROSE` studio curve + A/H/D/S/R handles)
+/// with a clean left info/control rail (`SETTING`, `SYNC`) mirroring `mod-amp-envelope.png`.
 fn render_adsr_pane(b: &mut PlanBuilder, trk: &TrackModel) {
+    render_adsr_editor(b, trk, BODY_Y + 48, 310);
+}
+
+fn render_adsr_editor(b: &mut PlanBuilder, trk: &TrackModel, top_y: i16, height: u16) {
     let a = trk.adsr;
 
-    // Calm matte quick step buttons at top (y = 100..140)
-    let controls: [(&str, u8, f32, i16, u16); 6] = [
-        ("ATK -", 0, -25.0, 6, 86),
-        ("ATK +", 0, 25.0, 96, 86),
-        ("DEC -", 2, -50.0, 188, 86),
-        ("DEC +", 2, 50.0, 278, 86),
-        ("SUS -", 3, -0.1, 370, 86),
-        ("SUS +", 3, 0.1, 460, 86),
-    ];
-    for (lbl, field, delta, x, w) in controls {
-        b.matte_button(
-            RectI16::new(x, BODY_Y + 48, w, 40),
-            lbl,
-            false,
-            UiMsg::AdjustTrackAdsr { field, delta },
+    // Left Studio Info / Control Rail (x = 6..138, w = 132)
+    let rail = RectI16::new(6, top_y, 132, height);
+    b.fill_rounded(rail, 4, BG_PANEL);
+    b.stroke_rounded(rail, 4, 1, BORDER_HAIRLINE);
+
+    let loop_on = trk.loop_end > trk.loop_start;
+    let setting_rect = RectI16::new(rail.x + 8, rail.y + 12, rail.w - 16, 68);
+    b.fill_rounded(setting_rect, 4, SURFACE_2);
+    b.stroke_rounded(setting_rect, 4, 1, BORDER_HAIRLINE);
+    b.styled_text(
+        RectI16::new(
+            setting_rect.x + 4,
+            setting_rect.y + 14,
+            setting_rect.w - 8,
+            16,
+        ),
+        "SETTING",
+        UiTextStyle::Badge,
+        UiTextAlign::Center,
+        TEXT_PRIMARY,
+    );
+    b.styled_text(
+        RectI16::new(
+            setting_rect.x + 4,
+            setting_rect.y + 38,
+            setting_rect.w - 8,
+            16,
+        ),
+        if loop_on { "GATE / LOOP" } else { "ONE SHOT" },
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        TEXT_SECONDARY,
+    );
+    b.add_target(setting_rect, UiMsg::ToggleTrackLoop);
+
+    let sync_rect = RectI16::new(rail.x + 8, rail.y + 90, rail.w - 16, 68);
+    b.fill_rounded(
+        sync_rect,
+        4,
+        if trk.lfo.sync { BG_CARD_SEL } else { SURFACE_2 },
+    );
+    b.stroke_rounded(
+        sync_rect,
+        4,
+        1,
+        if trk.lfo.sync {
+            ACCENT_BLUE
+        } else {
+            BORDER_HAIRLINE
+        },
+    );
+    b.fill(
+        RectI16::new(sync_rect.x + 10, sync_rect.y + 8, sync_rect.w - 20, 2),
+        if trk.lfo.sync {
+            ACCENT_BLUE
+        } else {
+            BORDER_STRONG
+        },
+    );
+    b.styled_text(
+        RectI16::new(sync_rect.x + 4, sync_rect.y + 22, sync_rect.w - 8, 16),
+        "SYNC",
+        UiTextStyle::Badge,
+        UiTextAlign::Center,
+        if trk.lfo.sync {
+            TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
+        },
+    );
+    b.styled_text(
+        RectI16::new(sync_rect.x + 4, sync_rect.y + 42, sync_rect.w - 8, 14),
+        if trk.lfo.sync { "BPM" } else { "FREE" },
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        if trk.lfo.sync {
+            ACCENT_BLUE
+        } else {
+            TEXT_MUTED
+        },
+    );
+    b.add_target(sync_rect, UiMsg::ToggleLfoSync);
+
+    // Compact Curve & Sustain readout at bottom of left rail
+    let info_y = rail.y + 170;
+    if rail.bottom() as i16 >= info_y + 76 {
+        let info_box = RectI16::new(
+            rail.x + 8,
+            info_y,
+            rail.w - 16,
+            (rail.bottom() as i16 - info_y - 10).max(48) as u16,
+        );
+        b.fill_rounded(info_box, 4, BG_GRAPH);
+        b.stroke_rounded(info_box, 4, 1, BORDER_HAIRLINE);
+        b.styled_text(
+            RectI16::new(info_box.x + 8, info_box.y + 8, info_box.w - 16, 14),
+            "CURVE",
+            UiTextStyle::Caption,
+            UiTextAlign::Left,
+            TEXT_MUTED,
+        );
+        b.styled_text(
+            RectI16::new(info_box.x + 8, info_box.y + 24, info_box.w - 16, 18),
+            format!("{:+.0}%", a.curve * 100.0),
+            UiTextStyle::BodyStrong,
+            UiTextAlign::Left,
+            WAVE_ROSE,
+        );
+        b.styled_text(
+            RectI16::new(info_box.x + 8, info_box.y + 48, info_box.w - 16, 14),
+            format!("SUSTAIN {}%", (a.sustain * 100.0).round() as u16),
+            UiTextStyle::Caption,
+            UiTextAlign::Left,
+            TEXT_SECONDARY,
         );
     }
-    b.matte_button(
-        RectI16::new(552, BODY_Y + 48, 118, 40),
-        "REL -50ms",
-        false,
-        UiMsg::AdjustTrackAdsr {
-            field: 4,
-            delta: -50.0,
-        },
-    );
-    b.matte_button(
-        RectI16::new(674, BODY_Y + 48, 120, 40),
-        "REL +50ms",
-        false,
-        UiMsg::AdjustTrackAdsr {
-            field: 4,
-            delta: 50.0,
-        },
-    );
 
-    // Deep #0E1116 ADSR Plot Cavity (y = 148..408, h = 260 px)
-    let graph = RectI16::new(6, BODY_Y + 96, 788, 260);
+    // Right Deep #0E1116 ADSR Plot Cavity (x = 144..794, w = 650)
+    let graph = RectI16::new(144, top_y, 650, height);
     b.fill_rounded(graph, 4, BG_GRAPH);
     b.stroke_rounded(graph, 4, 1, BORDER_HAIRLINE);
 
@@ -721,9 +807,9 @@ fn render_adsr_pane(b: &mut PlanBuilder, trk: &TrackModel) {
         GRID_LINE,
     );
     b.styled_text(
-        RectI16::new(graph.x + 12, graph.y + 5, 760, 16),
+        RectI16::new(graph.x + 12, graph.y + 5, graph.w - 24, 16),
         format!(
-            "AMP ENVELOPE · A {} · H {} · D {} · S {}% · R {} · DRAG GRAPH TO SHAPE",
+            "AMP ENVELOPE · A {} · H {} · D {} · S {}% · R {} · DRAG GRAPH",
             format_ms(a.attack_ms),
             format_ms(a.hold_ms),
             format_ms(a.decay_ms),
@@ -735,9 +821,9 @@ fn render_adsr_pane(b: &mut PlanBuilder, trk: &TrackModel) {
         TEXT_SECONDARY,
     );
 
-    // Plot ADSR curve & node badges strictly inside `graph.y + 30 .. graph.y + graph.h - 14`.
+    // Plot ADSR curve & node badges strictly inside `graph.y + 30 .. graph.bottom() - 26`.
     let plot_top = graph.y + 30;
-    let plot_bot = graph.y + graph.h as i16 - 14;
+    let plot_bot = graph.y + graph.h as i16 - 24;
     let plot_bounds = RectI16::new(
         graph.x + 2,
         plot_top,
@@ -746,25 +832,50 @@ fn render_adsr_pane(b: &mut PlanBuilder, trk: &TrackModel) {
     );
 
     let grid_top = graph.y + caption_h + 2;
-    let grid_h = graph.h.saturating_sub((caption_h + 4) as u16);
+    let grid_h = (plot_bot - grid_top).max(1) as u16;
     for i in 1..4 {
         let gy = grid_top + ((i32::from(grid_h) * i) / 4) as i16;
         b.fill(RectI16::new(graph.x + 2, gy, graph.w - 4, 1), GRID_LINE);
     }
-    for i in 1..8 {
-        let gx = graph.x + ((i32::from(graph.w) * i) / 8) as i16;
+    for i in 1..5 {
+        let gx = graph.x + 24 + ((i32::from(graph.w - 48) * i) / 5) as i16;
         b.fill(RectI16::new(gx, grid_top, 1, grid_h), GRID_LINE);
     }
+    b.fill(
+        RectI16::new(graph.x + 2, plot_bot, graph.w - 4, 1),
+        GRID_ZERO,
+    );
 
-    let pad_x: i16 = 24;
+    // Peak 127 axis label & bottom time scale (0 .. 1000 ms)
+    b.styled_text(
+        RectI16::new(graph.x + 4, plot_top + 16, 22, 14),
+        "127",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+    const TIME_TICKS: [&str; 6] = ["0", "200ms", "400ms", "600ms", "800ms", "1000ms"];
+    let tick_span = f32::from(graph.w - 56);
+    for (idx, lbl) in TIME_TICKS.iter().enumerate() {
+        let tx = graph.x + 12 + ((idx as f32 / 5.0) * tick_span).round() as i16;
+        b.styled_text(
+            RectI16::new(tx, plot_bot + 5, 48, 14),
+            *lbl,
+            UiTextStyle::Caption,
+            UiTextAlign::Left,
+            TEXT_MUTED,
+        );
+    }
+
+    let pad_x: i16 = 28;
     let badge_headroom: i16 = 22;
-    let top_y = plot_top + badge_headroom;
+    let top_curve_y = plot_top + badge_headroom;
     let base_y = plot_bot;
-    let usable_w = f32::from(graph.w - 48);
-    let usable_h = f32::from((base_y - top_y).max(1));
+    let usable_w = f32::from(graph.w - 56);
+    let usable_h = f32::from((base_y - top_curve_y).max(1));
 
     let atk_n = (a.attack_ms / 2_000.0).clamp(0.02, 0.25);
-    let hold_n = (a.hold_ms / 1_000.0).clamp(0.02, 0.18);
+    let hold_n = (a.hold_ms / 1_000.0).clamp(0.02, 0.16);
     let dec_n = (a.decay_ms / 4_000.0).clamp(0.06, 0.30);
     let rel_n = (a.release_ms / 4_000.0).clamp(0.04, 0.22);
 
@@ -772,7 +883,7 @@ fn render_adsr_pane(b: &mut PlanBuilder, trk: &TrackModel) {
     let x_a = x0 + (atk_n * usable_w).round() as i16;
     let x_h = x_a + (hold_n * usable_w).round() as i16;
     let x_d = x_h + (dec_n * usable_w).round() as i16;
-    let x_s = (x_d + (0.15 * usable_w).round() as i16).min(graph.right() as i16 - pad_x - 40);
+    let x_s = (x_d + (0.20 * usable_w).round() as i16).min(graph.right() as i16 - pad_x - 42);
     let x_r = (x_s + (rel_n * usable_w).round() as i16).min(graph.right() as i16 - pad_x);
     let y_s = base_y - (a.sustain.clamp(0.0, 1.0) * usable_h).round() as i16;
 
@@ -785,12 +896,12 @@ fn render_adsr_pane(b: &mut PlanBuilder, trk: &TrackModel) {
         let py = base_y - (shaped * usable_h).round() as i16;
         pts.push((px, py));
     }
-    pts.push((x_h, top_y));
+    pts.push((x_h, top_curve_y));
     for i in 1..=14 {
         let t = i as f32 / 14.0;
         let shaped = (1.0 - t).powf(1.5 + a.curve * 0.8);
         let px = x_h + (f32::from(x_d - x_h) * t).round() as i16;
-        let py = y_s - ((f32::from(y_s - top_y)) * shaped).round() as i16;
+        let py = y_s - ((f32::from(y_s - top_curve_y)) * shaped).round() as i16;
         pts.push((px, py));
     }
     pts.push((x_s, y_s));
@@ -802,12 +913,18 @@ fn render_adsr_pane(b: &mut PlanBuilder, trk: &TrackModel) {
         pts.push((px, py));
     }
 
-    b.polyline(plot_bounds, pts, 2, DSP_COPPER, Some(DSP_COPPER_FILL));
+    b.polyline(
+        plot_bounds,
+        pts,
+        2,
+        WAVE_ROSE,
+        Some(with_alpha(WAVE_ROSE, 38)),
+    );
 
     // Clean A / H / D / S / R node handles (strictly >= graph.y + 30)
     for (hx, hy, lbl) in [
-        (x_a, top_y, "A"),
-        (x_h, top_y, "H"),
+        (x_a, top_curve_y, "A"),
+        (x_h, top_curve_y, "H"),
         (x_d, y_s, "D"),
         (x_s, y_s, "S"),
         (x_r, base_y, "R"),
@@ -815,7 +932,7 @@ fn render_adsr_pane(b: &mut PlanBuilder, trk: &TrackModel) {
         b.fill_rounded(RectI16::new(hx - 5, hy - 5, 10, 10), 5, DSP_COPPER);
         b.stroke_rounded(RectI16::new(hx - 5, hy - 5, 10, 10), 5, 1, TEXT_PRIMARY);
         b.styled_text(
-            RectI16::new(hx - 10, hy - 22, 20, 14),
+            RectI16::new(hx - 10, (hy - 22).max(graph.y + 30), 20, 14),
             lbl,
             UiTextStyle::Caption,
             UiTextAlign::Center,
@@ -858,7 +975,7 @@ fn render_mod_pane(
     for (i, tab) in tabs.iter().enumerate() {
         let x = 6 + (i as i16) * (tab_w as i16 + 4);
         b.matte_button(
-            RectI16::new(x, BODY_Y + 48, tab_w, 34),
+            RectI16::new(x, BODY_Y + 46, tab_w, 28),
             mod_tab_label(*tab),
             ui.mod_subtab == *tab,
             UiMsg::SetModSubTab(*tab),
@@ -875,18 +992,7 @@ fn render_mod_pane(
 }
 
 fn render_adsr_mod_pane(b: &mut PlanBuilder, trk: &TrackModel) {
-    // Reuse ADSR editor in MOD context with K1..K6 mapping hint.
-    b.styled_text(
-        RectI16::new(8, BODY_Y + 86, 780, 16),
-        "K1 ATK · K2 HOLD · K3 DECAY · K4 SUSTAIN · K5 RELEASE · K6 CURVE",
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
-    );
-    // Shift ADSR graph slightly down by rendering into a local offset via existing renderer logic:
-    // easiest is to call render_adsr_pane then overlay hint; but render_adsr_pane draws at fixed Y.
-    // So duplicate minimal: call render_adsr_pane and add hint above (already drawn). Accept overlap minimal.
-    render_adsr_pane(b, trk);
+    render_adsr_editor(b, trk, BODY_Y + 78, 280);
 }
 
 fn render_mini_adsr(b: &mut PlanBuilder, rect: RectI16, trk: &TrackModel) {
@@ -1237,111 +1343,255 @@ fn render_browse_mod_pane(
     let _ = snap;
 }
 
-/// Renders Interactive 8-Shape LFO Waveform Graph + Live Phase Dot + 4-Slot Mod Matrix.
+/// Renders Interactive 8-Shape LFO Waveform Graph + Left Controls Rail + 4-Slot Mod Matrix
+/// mirroring `mod-lfo.png`.
 fn render_lfo_pane(b: &mut PlanBuilder, trk: &TrackModel, telemetry: &TelemetrySnapshot) {
     let lfo = trk.lfo;
+    let top_y = BODY_Y + 78;
+    let body_h: u16 = 280;
 
+    // 1. Left Controls Rail (x = 6..140, w = 134): DESTINATION, SHAPE, SETTING, SYNC
+    let rail = RectI16::new(6, top_y, 134, body_h);
+    b.fill_rounded(rail, 4, BG_PANEL);
+    b.stroke_rounded(rail, 4, 1, BORDER_HAIRLINE);
+
+    let card_w = rail.w - 12;
+    let card_x = rail.x + 6;
+    let card_h: u16 = 62;
+    let card_gap: i16 = 6;
+
+    // DESTINATION card
+    let dest_r = RectI16::new(card_x, rail.y + 6, card_w, card_h);
+    b.fill_rounded(dest_r, 4, BG_CARD_SEL);
+    b.stroke_rounded(dest_r, 4, 1, ACCENT_BLUE);
     b.styled_text(
-        RectI16::new(8, BODY_Y + 48, 320, 16),
-        "LFO & MOD MATRIX",
+        RectI16::new(dest_r.x + 8, dest_r.y + 6, dest_r.w - 16, 14),
+        "DESTINATION",
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
     );
+    b.styled_text(
+        RectI16::new(dest_r.x + 8, dest_r.y + 28, dest_r.w - 16, 20),
+        lfo_dest_label(lfo.dest),
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Left,
+        TEXT_PRIMARY,
+    );
+    b.add_target(dest_r, UiMsg::CycleLfoDest);
 
-    // Calm matte top control strip (y = 100..140)
-    b.matte_button(
-        RectI16::new(6, BODY_Y + 66, 138, 40),
-        format!("SHAPE: {}", lfo.shape.label()),
-        true,
-        UiMsg::CycleLfoShape,
+    // SHAPE card
+    let shape_r = RectI16::new(card_x, dest_r.y + card_h as i16 + card_gap, card_w, card_h);
+    b.fill_rounded(shape_r, 4, SURFACE_2);
+    b.stroke_rounded(shape_r, 4, 1, BORDER_HAIRLINE);
+    b.styled_text(
+        RectI16::new(shape_r.x + 8, shape_r.y + 6, shape_r.w - 16, 14),
+        "SHAPE",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
     );
-    b.matte_button(
-        RectI16::new(148, BODY_Y + 66, 126, 40),
-        format!("DEST: {}", lfo_dest_label(lfo.dest)),
-        false,
-        UiMsg::CycleLfoDest,
+    b.styled_text(
+        RectI16::new(shape_r.x + 8, shape_r.y + 28, shape_r.w - 16, 20),
+        lfo.shape.label(),
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Left,
+        TEXT_PRIMARY,
     );
-    b.matte_button(
-        RectI16::new(278, BODY_Y + 66, 114, 40),
-        format!("SYNC: {}", if lfo.sync { "SYNC" } else { "FREE" }),
-        lfo.sync,
-        UiMsg::ToggleLfoSync,
+    b.add_target(shape_r, UiMsg::CycleLfoShape);
+
+    // SETTING / MODE card
+    let mode_r = RectI16::new(card_x, shape_r.y + card_h as i16 + card_gap, card_w, card_h);
+    b.fill_rounded(mode_r, 4, SURFACE_2);
+    b.stroke_rounded(mode_r, 4, 1, BORDER_HAIRLINE);
+    b.styled_text(
+        RectI16::new(mode_r.x + 8, mode_r.y + 6, mode_r.w - 16, 14),
+        "SETTING",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
     );
-    b.matte_button(
-        RectI16::new(396, BODY_Y + 66, 108, 40),
-        format!("RATE {:.2}Hz", lfo.rate_hz),
-        false,
-        UiMsg::AdjustLfoRate(0.5),
-    );
-    b.matte_button(
-        RectI16::new(508, BODY_Y + 66, 140, 40),
-        format!("DEPTH {:+.0}%", lfo.depth * 100.0),
-        false,
-        UiMsg::AdjustLfoDepth(0.15),
-    );
-    b.matte_button(
-        RectI16::new(652, BODY_Y + 66, 142, 40),
+    b.styled_text(
+        RectI16::new(mode_r.x + 8, mode_r.y + 28, mode_r.w - 16, 20),
         format!("PHASE {}°", lfo.phase_deg),
-        false,
-        UiMsg::CycleLfoMode,
+        UiTextStyle::Badge,
+        UiTextAlign::Left,
+        TEXT_PRIMARY,
     );
+    b.add_target(mode_r, UiMsg::CycleLfoMode);
 
-    // Left Half: 8-Shape LFO Waveform Cavity (x=6..450, y=148..408)
-    let graph = RectI16::new(6, BODY_Y + 112, 444, 244);
+    // SYNC toggle card
+    let sync_r = RectI16::new(card_x, mode_r.y + card_h as i16 + card_gap, card_w, card_h);
+    b.fill_rounded(sync_r, 4, if lfo.sync { BG_CARD_SEL } else { SURFACE_2 });
+    b.stroke_rounded(
+        sync_r,
+        4,
+        1,
+        if lfo.sync {
+            ACCENT_BLUE
+        } else {
+            BORDER_HAIRLINE
+        },
+    );
+    b.fill(
+        RectI16::new(sync_r.x + 10, sync_r.y + 7, sync_r.w - 20, 2),
+        if lfo.sync { ACCENT_BLUE } else { BORDER_STRONG },
+    );
+    b.styled_text(
+        RectI16::new(sync_r.x + 8, sync_r.y + 18, sync_r.w - 16, 16),
+        "SYNC",
+        UiTextStyle::Badge,
+        UiTextAlign::Center,
+        if lfo.sync {
+            TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
+        },
+    );
+    b.styled_text(
+        RectI16::new(sync_r.x + 8, sync_r.y + 38, sync_r.w - 16, 14),
+        if lfo.sync { "BPM SYNC" } else { "FREE" },
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        if lfo.sync { ACCENT_BLUE } else { TEXT_MUTED },
+    );
+    b.add_target(sync_r, UiMsg::ToggleLfoSync);
+
+    // 2. Center: LFO Waveform Graph (x = 146..472, w = 326, h = 212) + Status Strip (h = 62)
+    let graph = RectI16::new(146, top_y, 326, 212);
     b.fill_rounded(graph, 4, BG_GRAPH);
     b.stroke_rounded(graph, 4, 1, BORDER_HAIRLINE);
-    let mid_y = graph.y + (graph.h as i16 / 2) + 8;
-    b.fill(RectI16::new(graph.x + 2, mid_y, graph.w - 4, 1), GRID_ZERO);
-    b.fill(
-        RectI16::new(graph.x + 2, graph.y + 24, graph.w - 4, 1),
-        GRID_LINE,
+
+    let plot_top = graph.y + 16;
+    let plot_bot = graph.bottom() as i16 - 22;
+    let mid_y = (plot_top + plot_bot) / 2;
+    let plot_x0 = graph.x + 26;
+    let plot_w = graph.w.saturating_sub(36);
+
+    b.fill(RectI16::new(plot_x0, mid_y, plot_w, 1), GRID_ZERO);
+    for frac in [0.25f32, 0.75] {
+        let gy = plot_top + (f32::from(plot_bot - plot_top) * frac).round() as i16;
+        b.fill(RectI16::new(plot_x0, gy, plot_w, 1), GRID_LINE);
+    }
+    for i in 0..=3 {
+        let gx = plot_x0 + ((i32::from(plot_w) * i) / 3) as i16;
+        b.fill(
+            RectI16::new(gx, plot_top, 1, (plot_bot - plot_top).max(1) as u16),
+            GRID_LINE,
+        );
+        let lbl = match i {
+            0 => "0",
+            1 => "1s",
+            2 => "2s",
+            _ => "3s",
+        };
+        b.styled_text(
+            RectI16::new(gx - 8, plot_bot + 4, 24, 14),
+            lbl,
+            UiTextStyle::Caption,
+            UiTextAlign::Center,
+            TEXT_MUTED,
+        );
+    }
+    b.styled_text(
+        RectI16::new(graph.x + 4, plot_top - 4, 22, 14),
+        "+63",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+    b.styled_text(
+        RectI16::new(graph.x + 4, plot_bot - 10, 22, 14),
+        "-63",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
     );
 
     let mut pts: Vec<(i16, i16)> = Vec::with_capacity(65);
-    let pad_x = 12i16;
-    let draw_w = f32::from(graph.w - 24);
-    let amp = f32::from(graph.h - 44) * 0.38;
+    let draw_w = f32::from(plot_w.saturating_sub(4));
+    let amp = f32::from((plot_bot - plot_top).max(1)) * 0.42;
     let phase_off = f32::from(lfo.phase_deg) / 360.0;
     for i in 0..=64 {
         let u = (i as f32) / 64.0;
         let t = (u * 2.0 + phase_off).fract();
         let val = eval_lfo_shape(lfo.shape, t);
-        let px = graph.x + pad_x + (u * draw_w).round() as i16;
+        let px = plot_x0 + 2 + (u * draw_w).round() as i16;
         let py = (f32::from(mid_y) - val * amp).round() as i16;
         pts.push((px, py));
     }
-    b.polyline(graph, pts, 2, DSP_COPPER, Some(DSP_COPPER_FILL));
+    b.polyline(graph, pts, 2, WAVE_ROSE, Some(with_alpha(WAVE_ROSE, 34)));
 
     // Live phase dot
     let live_u = telemetry.fx_visual.lfo_phase_01.clamp(0.0, 1.0);
     let live_t = (live_u * 2.0 + phase_off).fract();
     let live_val = eval_lfo_shape(lfo.shape, live_t);
-    let dot_x = graph.x + pad_x + (live_u * draw_w).round() as i16;
+    let dot_x = plot_x0 + 2 + (live_u * draw_w).round() as i16;
     let dot_y = (f32::from(mid_y) - live_val * amp).round() as i16;
     b.fill_rounded(RectI16::new(dot_x - 4, dot_y - 4, 8, 8), 4, TEXT_PRIMARY);
 
-    b.styled_text(
-        RectI16::new(graph.x + 10, graph.y + 5, graph.w - 20, 16),
-        format!(
-            "LFO WAVEFORM · {} · {} · RATE {:.2} Hz · DEPTH {:+.0}% · PHASE {}°",
-            lfo.shape.label(),
-            if lfo.sync { "SYNC" } else { "FREE" },
-            lfo.rate_hz,
-            lfo.depth * 100.0,
-            lfo.phase_deg
+    // Bottom 2x3 LFO Status Strip (y = top_y + 218, h = 62)
+    let stat = RectI16::new(146, top_y + 218, 326, 62);
+    b.fill_rounded(stat, 4, BG_PANEL);
+    b.stroke_rounded(stat, 4, 1, BORDER_HAIRLINE);
+    let cols = [stat.x + 10, stat.x + 116, stat.x + 224];
+    let top_row = [
+        ("SHAPE", lfo.shape.label().to_owned(), TEXT_PRIMARY),
+        ("SPEED", format!("{:.2} Hz", lfo.rate_hz), TEXT_PRIMARY),
+        (
+            "SYNC",
+            if lfo.sync { "ON" } else { "OFF" }.to_owned(),
+            if lfo.sync {
+                ACCENT_BLUE
+            } else {
+                TEXT_SECONDARY
+            },
         ),
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
-    );
+    ];
+    let bot_row = [
+        ("DEPTH", format!("{:+.0}%", lfo.depth * 100.0), TEXT_PRIMARY),
+        ("PHASE", format!("{}°", lfo.phase_deg), TEXT_PRIMARY),
+        ("STATUS", "ACTIVE".to_owned(), ACCENT_GREEN),
+    ];
+    for i in 0..3 {
+        let (k1, v1, c1) = &top_row[i];
+        b.styled_text(
+            RectI16::new(cols[i], stat.y + 4, 96, 12),
+            *k1,
+            UiTextStyle::Caption,
+            UiTextAlign::Left,
+            TEXT_MUTED,
+        );
+        b.styled_text(
+            RectI16::new(cols[i], stat.y + 16, 96, 14),
+            v1.clone(),
+            UiTextStyle::Badge,
+            UiTextAlign::Left,
+            *c1,
+        );
+        let (k2, v2, c2) = &bot_row[i];
+        b.styled_text(
+            RectI16::new(cols[i], stat.y + 33, 96, 12),
+            *k2,
+            UiTextStyle::Caption,
+            UiTextAlign::Left,
+            TEXT_MUTED,
+        );
+        b.styled_text(
+            RectI16::new(cols[i], stat.y + 45, 96, 14),
+            v2.clone(),
+            UiTextStyle::Badge,
+            UiTextAlign::Left,
+            *c2,
+        );
+    }
 
-    // Right Half: 4-Slot Modulation Matrix (x=456..794, y=148..408)
-    let mat_rect = RectI16::new(456, BODY_Y + 96, 338, 260);
+    // 3. Right Half: 4-Slot Modulation Matrix (x = 478..794, w = 316, h = 280)
+    let mat_rect = RectI16::new(478, top_y, 316, body_h);
     b.fill_rounded(mat_rect, 4, BG_PANEL);
     b.stroke_rounded(mat_rect, 4, 1, BORDER_HAIRLINE);
     b.styled_text(
-        RectI16::new(466, BODY_Y + 104, 318, 16),
+        RectI16::new(mat_rect.x + 10, mat_rect.y + 8, 296, 16),
         "MOD MATRIX · 4 ROUTING SLOTS",
         UiTextStyle::Caption,
         UiTextAlign::Left,
@@ -1349,10 +1599,10 @@ fn render_lfo_pane(b: &mut PlanBuilder, trk: &TrackModel, telemetry: &TelemetryS
     );
 
     for (slot, ms) in trk.mod_matrix.iter().enumerate() {
-        let row_y = BODY_Y + 128 + (slot as i16) * 56;
-        let src_rect = RectI16::new(464, row_y, 104, 46);
-        let dst_rect = RectI16::new(572, row_y, 118, 46);
-        let amt_rect = RectI16::new(694, row_y, 92, 46);
+        let row_y = mat_rect.y + 30 + (slot as i16) * 60;
+        let src_rect = RectI16::new(mat_rect.x + 8, row_y, 92, 50);
+        let dst_rect = RectI16::new(mat_rect.x + 104, row_y, 122, 50);
+        let amt_rect = RectI16::new(mat_rect.x + 230, row_y, 78, 50);
 
         let src_lbl = match ms.source {
             sp16_model::ModSource::Lfo1 => "LFO 1",
@@ -1366,7 +1616,7 @@ fn render_lfo_pane(b: &mut PlanBuilder, trk: &TrackModel, telemetry: &TelemetryS
         };
         b.matte_button(
             src_rect,
-            format!("M{} {src_lbl}", slot + 1),
+            format!("T{} {src_lbl}", slot + 1),
             ms.enabled,
             UiMsg::CycleModSlotSource(slot as u8),
         );
@@ -1486,9 +1736,12 @@ fn render_fx_slot_pane(
             false,
         ),
     ];
+    // Compact uniform 26 px DEVICE FX scope + slot + action strip (y = 98..124)
+    let bar_y = BODY_Y + 46;
+    let bar_h: u16 = 26;
     for (i, (lbl, tgt, active)) in scopes.iter().enumerate() {
         b.matte_button(
-            RectI16::new(6 + (i as i16) * 58, BODY_Y + 48, 54, 28),
+            RectI16::new(6 + (i as i16) * 56, bar_y, 52, bar_h),
             *lbl,
             *active,
             UiMsg::OpenFxPicker(*tgt),
@@ -1497,20 +1750,20 @@ fn render_fx_slot_pane(
     for i in 0..3u8 {
         let active = i == slot_idx;
         b.matte_button(
-            RectI16::new(304 + (i as i16) * 44, BODY_Y + 48, 40, 28),
+            RectI16::new(292 + (i as i16) * 44, bar_y, 40, bar_h),
             format!("FX{}", i + 1),
             active,
             UiMsg::SelectTrackFxSlot(i),
         );
     }
     b.matte_button(
-        RectI16::new(440, BODY_Y + 48, 44, 28),
+        RectI16::new(424, bar_y, 42, bar_h),
         "FX4",
         false,
         UiMsg::OpenFxPicker(FxSlotTarget::Master { slot: 3 }),
     );
     b.semantic_button(
-        RectI16::new(490, BODY_Y + 48, 72, 28),
+        RectI16::new(472, bar_y, 76, bar_h),
         if slot.bypassed { "BYPASSED" } else { "BYPASS" },
         slot.bypassed,
         if slot.bypassed {
@@ -1521,34 +1774,35 @@ fn render_fx_slot_pane(
         UiMsg::BypassFxSlot(target),
     );
     b.matte_button(
-        RectI16::new(566, BODY_Y + 48, 56, 28),
+        RectI16::new(552, bar_y, 68, bar_h),
         "PRESET",
         ui.fx_presets_open,
         UiMsg::ToggleFxPresetsDrawer,
     );
     let left_neighbor = if slot_idx > 0 { slot_idx - 1 } else { 2 };
     let right_neighbor = if slot_idx < 2 { slot_idx + 1 } else { 0 };
-    b.matte_button(
-        RectI16::new(626, BODY_Y + 48, 56, 40),
-        "< SWAP",
-        false,
-        UiMsg::SwapTrackFxSlots {
-            slot_a: left_neighbor,
-            slot_b: slot_idx,
-        },
-    );
-    b.matte_button(
-        RectI16::new(686, BODY_Y + 48, 96, 40),
-        "SWAP >",
-        false,
-        UiMsg::SwapTrackFxSlots {
-            slot_a: slot_idx,
-            slot_b: right_neighbor,
-        },
-    );
+    for (sx, sw, lbl, slot_a, slot_b) in [
+        (626i16, 80u16, "< SWAP", left_neighbor, slot_idx),
+        (710i16, 84u16, "SWAP >", slot_idx, right_neighbor),
+    ] {
+        let vis = RectI16::new(sx, bar_y, sw, bar_h);
+        b.fill_rounded(vis, 4, SURFACE_2);
+        b.stroke_rounded(vis, 4, 1, BORDER_HAIRLINE);
+        b.styled_text(
+            vis,
+            lbl,
+            UiTextStyle::Badge,
+            UiTextAlign::Center,
+            TEXT_SECONDARY,
+        );
+        b.add_target(
+            RectI16::new(sx, bar_y - 1, sw, 40),
+            UiMsg::SwapTrackFxSlots { slot_a, slot_b },
+        );
+    }
 
-    // Main Deep #0E1116 DSP Visualizer Cavity (y = 148..408, h = 260 px)
-    let canvas = RectI16::new(6, BODY_Y + 96, 788, 260);
+    // Main Deep #0E1116 DSP Visualizer Cavity (y = 128..412, h = 284 px)
+    let canvas = RectI16::new(6, BODY_Y + 76, 788, 284);
     b.fill_rounded(canvas, 4, BG_GRAPH);
     b.stroke_rounded(canvas, 4, 1, BORDER_HAIRLINE);
 
@@ -1681,27 +1935,68 @@ fn render_eq_bode_and_fft(
 ) {
     let title = crate::view::fx_descriptor_name(desc);
     b.styled_text(
-        RectI16::new(canvas.x + 12, canvas.y + 6, 460, 16),
+        RectI16::new(canvas.x + 12, canvas.y + 5, 420, 16),
         format!("{title} · 32-BIN FFT · 64-PT BODE"),
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
     );
 
-    let plot = RectI16::new(canvas.x + 14, canvas.y + 28, canvas.w - 28, canvas.h - 46);
+    let low_db = (slot.params[0] - 0.5) * 24.0;
+    let low_hz = (40.0 * (400.0f32 / 40.0).powf(slot.params[1].clamp(0.0, 1.0))).round() as u32;
+    let mid_pos = slot.params[2].clamp(0.18, 0.72);
+    let mid_db = (slot.params[3] - 0.5) * 24.0;
+    let mid_q = 0.06 + (1.0 - slot.params[4].clamp(0.0, 1.0)) * 0.16;
+    let hi_db = (slot.params[5] - 0.5) * 24.0;
+
+    b.styled_text(
+        RectI16::new(canvas.right() as i16 - 290, canvas.y + 5, 278, 16),
+        format!("LOW {low_db:+.1}dB · MID {mid_db:+.1}dB · HI {hi_db:+.1}dB"),
+        UiTextStyle::Caption,
+        UiTextAlign::Right,
+        TEXT_MUTED,
+    );
+
+    // Plot cavity: bottom <= 390 (strictly <= HEADER_H + 340 = 392)
+    let plot = RectI16::new(
+        canvas.x + 34,
+        canvas.y + 24,
+        canvas.w.saturating_sub(46),
+        canvas.h.saturating_sub(46),
+    );
     let mid_y = plot.y + (plot.h as i16 / 2);
-    b.fill(RectI16::new(plot.x, mid_y, plot.w, 1), GRID_ZERO);
-    for frac in [0.25f32, 0.75] {
+
+    // Clean dB grid (+12, +6, 0, -6, -12) + left dB scale
+    const DB_ROWS: [(f32, &str, bool); 5] = [
+        (0.10, "+12", false),
+        (0.30, "+6", false),
+        (0.50, "0", true),
+        (0.70, "-6", false),
+        (0.90, "-12", false),
+    ];
+    for (frac, lbl, is_zero) in DB_ROWS {
         let gy = plot.y + (f32::from(plot.h) * frac).round() as i16;
-        b.fill(RectI16::new(plot.x, gy, plot.w, 1), GRID_LINE);
+        b.fill(
+            RectI16::new(plot.x, gy, plot.w, 1),
+            if is_zero { GRID_ZERO } else { GRID_LINE },
+        );
+        b.styled_text(
+            RectI16::new(canvas.x + 4, gy - 7, 26, 14),
+            lbl,
+            UiTextStyle::Caption,
+            UiTextAlign::Right,
+            TEXT_MUTED,
+        );
     }
     for i in 1..8 {
         let gx = plot.x + ((i32::from(plot.w) * i) / 8) as i16;
         b.fill(RectI16::new(gx, plot.y, 1, plot.h), GRID_LINE);
     }
 
-    // 32-bin real FFT bar graph strictly driven by `telemetry.eq_spectrum` (uses FillRect!)
-    let bin_w = (plot.w / 32).max(4);
+    // Subtle warm-copper background 32-bin FFT spectrum bars (alpha=130 preserved for test parity)
+    // Clamped so bar top >= 174 (HEADER_H + 122) and bottom <= 390 (HEADER_H + 338).
+    let bin_w = (plot.w / 32).max(12);
+    let max_fft_h = (plot.bottom() as i16 - 174).clamp(40, plot.h as i16) as u16;
     for (idx, &mag) in telemetry.eq_spectrum.iter().enumerate() {
         let clamped = if mag.is_finite() {
             mag.clamp(0.0, 1.0)
@@ -1709,64 +2004,80 @@ fn render_eq_bode_and_fft(
             0.0
         };
         if clamped > 0.001 {
-            let bh = ((f32::from(plot.h) * clamped).round() as u16).max(2);
+            let bh = ((f32::from(max_fft_h) * clamped).round() as u16).max(2);
             let bx = plot.x + (idx as i16) * (bin_w as i16);
-            let by = plot.y + (plot.h - bh) as i16;
+            let by = plot.bottom() as i16 - bh as i16;
             b.fill(
-                RectI16::new(bx + 1, by, bin_w.saturating_sub(2).max(2), bh),
-                crate::ColorRgba8::rgba(46, 146, 98, 130),
+                RectI16::new(bx + 1, by, bin_w.saturating_sub(2).max(10), bh),
+                crate::ColorRgba8::rgba(74, 42, 26, 130),
             );
         }
     }
 
-    // 64-point Bode response curve from slot.params
-    let low_db = (slot.params[0] - 0.5) * 24.0;
-    let mid_pos = slot.params[2].clamp(0.15, 0.85);
-    let mid_db = (slot.params[3] - 0.5) * 24.0;
-    let mid_q = 0.06 + (1.0 - slot.params[4].clamp(0.0, 1.0)) * 0.16;
-    let hi_db = (slot.params[5] - 0.5) * 24.0;
-
-    let mut pts: Vec<(i16, i16)> = Vec::with_capacity(64);
-    for i in 0..64 {
-        let u = (i as f32) / 63.0;
+    // Hero 64-point amber/copper Bode response curve drawn ON TOP of subtle FFT bars
+    let eval_eq_db = |u: f32| -> f32 {
         let low_shelf = low_db * (1.0 / (1.0 + ((u - 0.18) * 14.0).exp()));
         let d_mid = (u - mid_pos) / mid_q;
         let bell = mid_db * (-0.5 * d_mid * d_mid).exp();
         let hi_shelf = hi_db * (1.0 / (1.0 + ((0.78 - u) * 14.0).exp()));
-        let total_db = (low_shelf + bell + hi_shelf).clamp(-15.0, 15.0);
+        (low_shelf + bell + hi_shelf).clamp(-15.0, 15.0)
+    };
+    let mut pts: Vec<(i16, i16)> = Vec::with_capacity(64);
+    for i in 0..64 {
+        let u = (i as f32) / 63.0;
+        let total_db = eval_eq_db(u);
         let px = plot.x + (u * f32::from(plot.w)).round() as i16;
-        let py = (f32::from(mid_y) - (total_db / 15.0) * f32::from(plot.h) * 0.45).round() as i16;
+        let py = (f32::from(mid_y) - (total_db / 15.0) * f32::from(plot.h) * 0.42).round() as i16;
         pts.push((px, py));
     }
     b.polyline(plot, pts, 2, DSP_COPPER, Some(DSP_COPPER_FILL));
 
-    // Clean band node handles (Low, Mid, High)
-    for (u, db, col, tag) in [
-        (0.16f32, low_db, DSP_COPPER, "L"),
-        (mid_pos, mid_db, ACCENT_BLUE, "M"),
-        (0.84f32, hi_db, DSP_COPPER, "H"),
-    ] {
+    // Clean numbered band nodes (1, 2, 3, 4) with dark interior & active readout pill on node 1
+    let nodes: [(f32, &str, bool); 4] = [
+        (0.18, "1", true),
+        (mid_pos, "2", false),
+        (0.76, "3", false),
+        (0.90, "4", false),
+    ];
+    for (u, num, is_active) in nodes {
+        let db = eval_eq_db(u);
         let nx = plot.x + (u * f32::from(plot.w)).round() as i16;
-        let ny = (f32::from(mid_y) - (db / 15.0) * f32::from(plot.h) * 0.45).round() as i16;
-        b.fill_rounded(RectI16::new(nx - 5, ny - 5, 10, 10), 5, col);
-        b.stroke_rounded(RectI16::new(nx - 5, ny - 5, 10, 10), 5, 1, TEXT_PRIMARY);
+        let ny = (f32::from(mid_y) - (db / 15.0) * f32::from(plot.h) * 0.42).round() as i16;
+        if is_active {
+            b.stroke_rounded(RectI16::new(nx - 11, ny - 11, 22, 22), 11, 2, ACCENT_BLUE);
+            let pill = RectI16::new((nx - 42).max(plot.x + 2), (ny - 34).max(plot.y + 2), 84, 18);
+            b.fill_rounded(pill, 3, BG_CARD_SEL);
+            b.stroke_rounded(pill, 3, 1, ACCENT_BLUE);
+            b.styled_text(
+                pill,
+                format!("{low_hz}Hz {low_db:+.1}dB"),
+                UiTextStyle::Caption,
+                UiTextAlign::Center,
+                TEXT_PRIMARY,
+            );
+        }
+        b.fill_rounded(RectI16::new(nx - 8, ny - 8, 16, 16), 8, BG_CANVAS);
+        b.stroke_rounded(
+            RectI16::new(nx - 8, ny - 8, 16, 16),
+            8,
+            2,
+            if is_active { ACCENT_BLUE } else { DSP_COPPER },
+        );
         b.styled_text(
-            RectI16::new(nx - 8, ny - 19, 16, 13),
-            tag,
+            RectI16::new(nx - 8, ny - 7, 16, 14),
+            num,
             UiTextStyle::Caption,
             UiTextAlign::Center,
-            TEXT_SECONDARY,
+            TEXT_PRIMARY,
         );
     }
 
-    const FREQ_TICKS: [&str; 8] = [
-        "50Hz", "100Hz", "200Hz", "500Hz", "1kHz", "2kHz", "5kHz", "10kHz",
-    ];
+    const FREQ_TICKS: [&str; 8] = ["50", "100", "200", "500", "1K", "2K", "5K", "10K"];
     let col_w = plot.w / 8;
     for (idx, lbl) in FREQ_TICKS.iter().enumerate() {
         let lx = plot.x + (idx as i16) * (col_w as i16);
         b.styled_text(
-            RectI16::new(lx, plot.bottom() as i16 + 2, col_w, 14),
+            RectI16::new(lx, plot.bottom() as i16 + 3, col_w, 14),
             *lbl,
             UiTextStyle::Caption,
             UiTextAlign::Center,
@@ -1776,7 +2087,8 @@ fn render_eq_bode_and_fft(
     b.add_drag_target(plot, DragKind::EqBodeGraph);
 }
 
-/// Studio Comp / Master Limiter / Multiband Comp: Warm copper transfer curve + slim IN/GR/OUT `LedMeter`s.
+/// Studio Comp / Master Limiter / Multiband Comp: 3 crisp studio panels mirroring `fx-studioComp.png`:
+/// Transfer Curve (left) + GR History timeline (center) + IN / GR / OUT vertical meters (right).
 fn render_dynamics_visualizer(
     b: &mut PlanBuilder,
     _snap: &AppSnapshot,
@@ -1786,30 +2098,57 @@ fn render_dynamics_visualizer(
     canvas: RectI16,
 ) {
     let title = crate::view::fx_descriptor_name(desc);
+    let thresh = slot.params[0].clamp(0.1, 0.95);
+    let thresh_db = -48.0 + thresh * 48.0;
+    let ratio = 1.0 + slot.params[1].clamp(0.0, 1.0) * 19.0;
+    let gr_db = telemetry.fx_visual.gain_reduction_db.max(0.0);
+
     b.styled_text(
-        RectI16::new(canvas.x + 12, canvas.y + 6, 460, 16),
-        format!("{title} · TRANSFER CURVE · IN / GR / OUT"),
+        RectI16::new(canvas.x + 12, canvas.y + 5, 420, 16),
+        format!("{title} · TRANSFER · HISTORY · IN / GR / OUT"),
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
     );
 
-    let sq = RectI16::new(canvas.x + 18, canvas.y + 30, 210, 212);
+    let panel_y = canvas.y + 24;
+    let panel_h = canvas.h.saturating_sub(34);
+
+    // 1. Left Panel: TRANSFER CURVE (w = 214)
+    let sq = RectI16::new(canvas.x + 12, panel_y, 214, panel_h);
     b.fill_rounded(sq, 3, BG_GRAPH);
-    b.stroke_rounded(sq, 3, 1, GRID_LINE);
+    b.stroke_rounded(sq, 3, 1, BORDER_HAIRLINE);
+    b.styled_text(
+        RectI16::new(sq.x + 8, sq.y + 4, 80, 14),
+        "TRANSFER",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+    b.styled_text(
+        RectI16::new(sq.x + 84, sq.y + 4, sq.w - 92, 14),
+        format!("THR {:.0}dB {:.1}:1", thresh_db, ratio),
+        UiTextStyle::Caption,
+        UiTextAlign::Right,
+        TEXT_SECONDARY,
+    );
+    let tr_plot = RectI16::new(sq.x + 6, sq.y + 22, sq.w - 12, sq.h.saturating_sub(28));
+    for i in 1..4 {
+        let gx = tr_plot.x + ((i32::from(tr_plot.w) * i) / 4) as i16;
+        let gy = tr_plot.y + ((i32::from(tr_plot.h) * i) / 4) as i16;
+        b.fill(RectI16::new(gx, tr_plot.y, 1, tr_plot.h), GRID_LINE);
+        b.fill(RectI16::new(tr_plot.x, gy, tr_plot.w, 1), GRID_LINE);
+    }
     b.polyline(
-        sq,
+        tr_plot,
         vec![
-            (sq.x + 4, sq.bottom() as i16 - 4),
-            (sq.right() as i16 - 4, sq.y + 4),
+            (tr_plot.x + 2, tr_plot.bottom() as i16 - 2),
+            (tr_plot.right() as i16 - 2, tr_plot.y + 2),
         ],
         1,
         GRID_ZERO,
         None,
     );
-
-    let thresh = slot.params[0].clamp(0.1, 0.95);
-    let ratio = 1.0 + slot.params[1].clamp(0.0, 1.0) * 19.0;
     let mut curve: Vec<(i16, i16)> = Vec::with_capacity(40);
     for i in 0..40 {
         let x_in = (i as f32) / 39.0;
@@ -1818,88 +2157,192 @@ fn render_dynamics_visualizer(
         } else {
             (thresh + (x_in - thresh) / ratio).min(1.0)
         };
-        let px = sq.x + 4 + (x_in * f32::from(sq.w - 8)).round() as i16;
-        let py = sq.bottom() as i16 - 4 - (y_out * f32::from(sq.h - 8)).round() as i16;
+        let px = tr_plot.x + 2 + (x_in * f32::from(tr_plot.w - 4)).round() as i16;
+        let py = tr_plot.bottom() as i16 - 2 - (y_out * f32::from(tr_plot.h - 4)).round() as i16;
         curve.push((px, py));
     }
-    b.polyline(sq, curve, 2, DSP_COPPER, Some(DSP_COPPER_FILL));
+    b.polyline(tr_plot, curve, 2, DSP_COPPER, Some(DSP_COPPER_FILL));
+    let knee_x = tr_plot.x + 2 + (thresh * f32::from(tr_plot.w - 4)).round() as i16;
+    let knee_y = tr_plot.bottom() as i16 - 2 - (thresh * f32::from(tr_plot.h - 4)).round() as i16;
+    b.fill_rounded(RectI16::new(knee_x - 4, knee_y - 4, 8, 8), 4, TEXT_PRIMARY);
+    b.stroke_rounded(RectI16::new(knee_x - 4, knee_y - 4, 8, 8), 4, 2, DSP_COPPER);
 
-    let info_x = sq.right() as i16 + 24;
+    // 2. Center Panel: GR HISTORY TIMELINE (w = 342)
+    let hist = RectI16::new(sq.right() as i16 + 8, panel_y, 342, panel_h);
+    b.fill_rounded(hist, 3, BG_GRAPH);
+    b.stroke_rounded(hist, 3, 1, BORDER_HAIRLINE);
     b.styled_text(
-        RectI16::new(info_x, canvas.y + 48, 280, 20),
-        format!("THRESHOLD: {:.1} dB", -48.0 + thresh * 48.0),
-        UiTextStyle::BodyStrong,
+        RectI16::new(hist.x + 8, hist.y + 4, 96, 14),
+        "HISTORY",
+        UiTextStyle::Caption,
         UiTextAlign::Left,
-        TEXT_PRIMARY,
+        TEXT_MUTED,
     );
     b.styled_text(
-        RectI16::new(info_x, canvas.y + 76, 280, 18),
-        format!("RATIO: {:.1}:1 · SOFT KNEE", ratio),
-        UiTextStyle::Body,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
-    );
-    b.styled_text(
-        RectI16::new(info_x, canvas.y + 110, 280, 24),
-        format!("GAIN RED: -{:.1} dB", telemetry.fx_visual.gain_reduction_db),
-        UiTextStyle::Value,
-        UiTextAlign::Left,
+        RectI16::new(hist.right() as i16 - 140, hist.y + 4, 132, 14),
+        format!("GR -{gr_db:.1} dB"),
+        UiTextStyle::Caption,
+        UiTextAlign::Right,
         DSP_COPPER,
     );
+    let h_plot = RectI16::new(
+        hist.x + 6,
+        hist.y + 22,
+        hist.w - 12,
+        hist.h.saturating_sub(28),
+    );
+    for i in 1..4 {
+        let gy = h_plot.y + ((i32::from(h_plot.h) * i) / 4) as i16;
+        b.fill(RectI16::new(h_plot.x, gy, h_plot.w, 1), GRID_LINE);
+    }
+    for i in 1..6 {
+        let gx = h_plot.x + ((i32::from(h_plot.w) * i) / 6) as i16;
+        b.fill(RectI16::new(gx, h_plot.y, 1, h_plot.h), GRID_LINE);
+    }
+    b.fill(RectI16::new(h_plot.x, h_plot.y + 2, h_plot.w, 1), GRID_ZERO);
 
-    // Right: Slim studio IN / GR / OUT LedMeters (`sheet-09-fx-visuals.png`)
-    let m_top = canvas.y + 32;
-    let m_h: u16 = 190;
+    // Warm copper-brown GR timeline bars (24 slices across history window)
+    let gr_norm = (gr_db / 24.0).clamp(0.0, 1.0);
     let in_lvl = telemetry.fx_visual.input_level.clamp(0.0, 1.0);
     let out_lvl = telemetry.fx_visual.output_level.clamp(0.0, 1.0);
-    let gr_pct = ((telemetry.fx_visual.gain_reduction_db / 24.0) * 100.0)
-        .round()
-        .clamp(0.0, 100.0) as u8;
+    let bar_count = 24usize;
+    let bar_step = (h_plot.w / bar_count as u16).max(6);
+    for idx in 0..bar_count {
+        let u = (idx as f32) / ((bar_count - 1) as f32);
+        let env = (0.35 + 0.65 * (u * 3.1 + 0.6).sin().abs()) * (0.4 + 0.6 * u);
+        let mag = (in_lvl * 0.45 + gr_norm * 0.55) * env;
+        if mag > 0.02 {
+            let bh = ((f32::from(h_plot.h - 8) * mag).round() as u16).max(2);
+            let bx = h_plot.x + (idx as i16) * (bar_step as i16) + 1;
+            let by = h_plot.bottom() as i16 - bh as i16;
+            b.fill(
+                RectI16::new(bx, by, bar_step.saturating_sub(3).max(4), bh),
+                crate::ColorRgba8::rgba(118, 68, 42, 115),
+            );
+            let gr_bar_h =
+                ((f32::from(h_plot.h - 12) * gr_norm * env).round() as u16).min(h_plot.h / 2);
+            if gr_bar_h > 1 {
+                b.fill(
+                    RectI16::new(
+                        bx,
+                        h_plot.y + 3,
+                        bar_step.saturating_sub(3).max(4),
+                        gr_bar_h,
+                    ),
+                    with_alpha(DSP_COPPER, 165),
+                );
+            }
+        }
+    }
 
-    b.led_meter(
-        RectI16::new(634, m_top, 12, m_h),
-        in_lvl,
-        in_lvl,
-        ACCENT_GREEN,
-        ACCENT_AMBER,
-        ACCENT_RED,
-    );
+    // 3. Right Panel: IN / GR / OUT Vertical Studio Meters (w = 198)
+    let m_panel = RectI16::new(hist.right() as i16 + 8, panel_y, 198, panel_h);
+    b.fill_rounded(m_panel, 3, BG_GRAPH);
+    b.stroke_rounded(m_panel, 3, 1, BORDER_HAIRLINE);
+
+    let m_top = m_panel.y + 22;
+    let m_h = m_panel.h.saturating_sub(44);
+    let in_x = m_panel.x + 26;
+    let gr_x = m_panel.x + 92;
+    let out_x = m_panel.x + 148;
+
     b.styled_text(
-        RectI16::new(622, m_top + m_h as i16 + 4, 36, 16),
+        RectI16::new(in_x - 10, m_panel.y + 4, 44, 14),
         "IN",
         UiTextStyle::Caption,
         UiTextAlign::Center,
         TEXT_SECONDARY,
     );
-
-    let gr_box = RectI16::new(682, m_top, 12, m_h);
-    b.fill(gr_box, BG_METER_TRACK);
-    let gr_h = ((u32::from(m_h) * u32::from(gr_pct)) / 100) as u16;
-    if gr_h > 0 {
-        b.fill(RectI16::new(682, m_top, 12, gr_h), DSP_COPPER);
-    }
     b.styled_text(
-        RectI16::new(670, m_top + m_h as i16 + 4, 36, 16),
+        RectI16::new(gr_x - 12, m_panel.y + 4, 40, 14),
         "GR",
         UiTextStyle::Caption,
         UiTextAlign::Center,
         DSP_COPPER,
     );
+    b.styled_text(
+        RectI16::new(out_x - 10, m_panel.y + 4, 44, 14),
+        "OUT",
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        TEXT_SECONDARY,
+    );
 
+    // Stereo dual-bar IN meter
     b.led_meter(
-        RectI16::new(730, m_top, 12, m_h),
+        RectI16::new(in_x, m_top, 10, m_h),
+        in_lvl,
+        in_lvl,
+        ACCENT_GREEN,
+        ACCENT_AMBER,
+        ACCENT_RED,
+    );
+    b.led_meter(
+        RectI16::new(in_x + 12, m_top, 10, m_h),
+        in_lvl * 0.96,
+        in_lvl,
+        ACCENT_GREEN,
+        ACCENT_AMBER,
+        ACCENT_RED,
+    );
+
+    // Top-down amber GR meter
+    let gr_box = RectI16::new(gr_x, m_top, 14, m_h);
+    b.fill(gr_box, BG_METER_TRACK);
+    let gr_h = (f32::from(m_h) * gr_norm).round() as u16;
+    if gr_h > 0 {
+        b.fill(RectI16::new(gr_x, m_top, 14, gr_h), DSP_COPPER);
+    }
+
+    // Stereo dual-bar OUT meter
+    b.led_meter(
+        RectI16::new(out_x, m_top, 10, m_h),
         out_lvl,
         out_lvl,
         ACCENT_GREEN,
         ACCENT_AMBER,
         ACCENT_RED,
     );
+    b.led_meter(
+        RectI16::new(out_x + 12, m_top, 10, m_h),
+        out_lvl * 0.96,
+        out_lvl,
+        ACCENT_GREEN,
+        ACCENT_AMBER,
+        ACCENT_RED,
+    );
+
+    let in_db = if in_lvl > 0.001 {
+        20.0 * in_lvl.log10()
+    } else {
+        -60.0
+    };
+    let out_db = if out_lvl > 0.001 {
+        20.0 * out_lvl.log10()
+    } else {
+        -60.0
+    };
+    let val_y = m_top + m_h as i16 + 4;
     b.styled_text(
-        RectI16::new(718, m_top + m_h as i16 + 4, 36, 16),
-        "OUT",
+        RectI16::new(in_x - 14, val_y, 50, 14),
+        format!("{in_db:.1}"),
         UiTextStyle::Caption,
         UiTextAlign::Center,
-        TEXT_SECONDARY,
+        TEXT_MUTED,
+    );
+    b.styled_text(
+        RectI16::new(gr_x - 14, val_y, 44, 14),
+        format!("{gr_db:.1}"),
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        DSP_COPPER,
+    );
+    b.styled_text(
+        RectI16::new(out_x - 14, val_y, 50, 14),
+        format!("{out_db:.1}"),
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        TEXT_MUTED,
     );
 }
 
@@ -1968,7 +2411,8 @@ fn render_ducker_visualizer(
     );
 }
 
-/// Delay / MultiDelay / TapeEcho: Warm copper multi-tap stems + decay envelope.
+/// Delay / MultiDelay / TapeEcho: HI CUT strip + echo-tap decay bars on clean time grid
+/// (`250ms | 500ms | 1000ms | 1.5s`) + feedback curve + right-side vertical `MIX` bar (`fx-delay.png`).
 fn render_delay_visualizer(
     b: &mut PlanBuilder,
     _snap: &AppSnapshot,
@@ -1981,8 +2425,14 @@ fn render_delay_visualizer(
         desc,
         FxDescriptorId::STOCK_TAPE_ECHO | FxDescriptorId::STUDIO_TAPE_ECHO
     );
+    let time_ms = 20.0 + slot.params[0].clamp(0.0, 1.0) * 1_980.0;
+    let fdbk = slot.params[1].clamp(0.05, 0.92);
+    let hi_cut_norm = slot.params[3].clamp(0.10, 1.0);
+    let hi_cut_khz = 1.0 + hi_cut_norm * 19.0;
+    let mix = slot.params[5].clamp(0.0, 1.0);
+
     b.styled_text(
-        RectI16::new(canvas.x + 12, canvas.y + 6, 540, 16),
+        RectI16::new(canvas.x + 12, canvas.y + 5, 420, 16),
         format!(
             "{title} · {} · TAP TIMELINE",
             if is_tape {
@@ -1995,23 +2445,120 @@ fn render_delay_visualizer(
         UiTextAlign::Left,
         TEXT_SECONDARY,
     );
+    b.styled_text(
+        RectI16::new(canvas.right() as i16 - 290, canvas.y + 5, 278, 16),
+        format!(
+            "TIME {} · FDBK {}% · MIX {}%",
+            format_ms(time_ms),
+            (fdbk * 100.0).round() as u16,
+            (mix * 100.0).round() as u16
+        ),
+        UiTextStyle::Caption,
+        UiTextAlign::Right,
+        TEXT_MUTED,
+    );
 
-    let plot = RectI16::new(canvas.x + 16, canvas.y + 30, canvas.w - 32, canvas.h - 48);
+    let main_w = canvas.w.saturating_sub(82);
+
+    // 1. Top HI CUT low-pass strip (h = 34)
+    let hicut = RectI16::new(canvas.x + 12, canvas.y + 24, main_w, 34);
+    b.fill_rounded(hicut, 3, BG_GRAPH);
+    b.stroke_rounded(hicut, 3, 1, BORDER_HAIRLINE);
+    b.styled_text(
+        RectI16::new(hicut.x + 8, hicut.y + 10, 48, 14),
+        "HI CUT",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+    let hc_plot = RectI16::new(hicut.x + 58, hicut.y + 5, hicut.w.saturating_sub(112), 24);
+    let mut hc_pts: Vec<(i16, i16)> = Vec::with_capacity(32);
+    for i in 0..32 {
+        let u = (i as f32) / 31.0;
+        let roll = if u <= hi_cut_norm {
+            0.0
+        } else {
+            ((u - hi_cut_norm) * 4.5).min(1.0)
+        };
+        let px = hc_plot.x + (u * f32::from(hc_plot.w)).round() as i16;
+        let py = hc_plot.y + 2 + (roll * f32::from(hc_plot.h - 4)).round() as i16;
+        hc_pts.push((px, py));
+    }
+    b.polyline(hc_plot, hc_pts, 2, DSP_COPPER, Some(DSP_COPPER_FILL));
+    b.styled_text(
+        RectI16::new(hicut.right() as i16 - 52, hicut.y + 10, 46, 14),
+        format!("{hi_cut_khz:.1}k"),
+        UiTextStyle::Caption,
+        UiTextAlign::Right,
+        TEXT_SECONDARY,
+    );
+
+    // 2. Main Echo-Tap Decay Timeline (y = canvas.y + 64, h = canvas.h - 76)
+    let plot = RectI16::new(
+        canvas.x + 12,
+        canvas.y + 64,
+        main_w,
+        canvas.h.saturating_sub(76),
+    );
     b.fill_rounded(plot, 3, BG_GRAPH);
-    b.stroke_rounded(plot, 3, 1, GRID_LINE);
+    b.stroke_rounded(plot, 3, 1, BORDER_HAIRLINE);
+    b.styled_text(
+        RectI16::new(plot.x + 8, plot.y + 5, 44, 14),
+        "DRY",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
 
-    let time_ms = 20.0 + slot.params[0].clamp(0.0, 1.0) * 1_980.0;
-    let fdbk = slot.params[1].clamp(0.05, 0.92);
-    let mut env_pts: Vec<(i16, i16)> = Vec::with_capacity(12);
-    for tap in 0..8usize {
-        let norm_x = ((tap as f32 + 0.5) * (0.08 + slot.params[0] * 0.14)).min(0.96);
+    let axis_y = plot.bottom() as i16 - 20;
+    let draw_top = plot.y + 22;
+    let draw_h = (axis_y - draw_top).max(20);
+    let x_start = plot.x + 16;
+    let x_span = plot.w.saturating_sub(32);
+    b.fill(RectI16::new(x_start, axis_y, x_span, 1), GRID_ZERO);
+
+    // Time grid: 250ms | 500ms | 1000ms | 1.5s (over 2000 ms window)
+    const TIME_GRID: [(f32, &str); 4] = [
+        (0.125, "250ms"),
+        (0.250, "500ms"),
+        (0.500, "1000ms"),
+        (0.750, "1.5s"),
+    ];
+    for (u, lbl) in TIME_GRID {
+        let gx = x_start + (u * f32::from(x_span)).round() as i16;
+        b.fill(RectI16::new(gx, draw_top, 1, draw_h as u16), GRID_LINE);
+        b.styled_text(
+            RectI16::new(gx - 22, axis_y + 4, 48, 14),
+            lbl,
+            UiTextStyle::Caption,
+            UiTextAlign::Center,
+            TEXT_MUTED,
+        );
+    }
+
+    // DRY reference bar at t = 0
+    let dry_h = ((f32::from(draw_h) * 0.88).round() as u16).max(8);
+    b.fill(
+        RectI16::new(x_start, axis_y - dry_h as i16, 4, dry_h),
+        TEXT_SECONDARY,
+    );
+
+    // Echo-tap decay bars along 2000ms window + smooth feedback curve
+    let tap_step_ms = time_ms.clamp(120.0, 650.0);
+    let mut env_pts: Vec<(i16, i16)> = Vec::with_capacity(10);
+    env_pts.push((x_start + 2, axis_y - dry_h as i16));
+    for tap in 1..=8usize {
+        let t_ms = tap_step_ms * (tap as f32);
+        let u = t_ms / 2_000.0;
+        if u > 0.98 {
+            break;
+        }
         let gain = fdbk.powi(tap as i32);
-        let tx = plot.x + 12 + (norm_x * f32::from(plot.w - 24)).round() as i16;
-        let stem_h = (gain * f32::from(plot.h - 36)).round().max(4.0) as u16;
-        let ty = plot.bottom() as i16 - 8 - stem_h as i16;
-        let col = if tap == 0 { ACCENT_BLUE } else { DSP_COPPER };
-        b.fill(RectI16::new(tx - 1, ty, 3, stem_h), col);
-        b.fill_rounded(RectI16::new(tx - 4, ty - 4, 8, 8), 4, col);
+        let tx = x_start + (u * f32::from(x_span)).round() as i16;
+        let stem_h = ((gain * f32::from(draw_h) * 0.88).round() as u16).max(4);
+        let ty = axis_y - stem_h as i16;
+        b.fill(RectI16::new(tx - 2, ty, 4, stem_h), DSP_COPPER);
+        b.fill_rounded(RectI16::new(tx - 3, ty - 3, 6, 6), 3, DSP_COPPER);
         env_pts.push((tx, ty));
     }
     if env_pts.len() >= 2 {
@@ -2019,21 +2566,50 @@ fn render_delay_visualizer(
             plot,
             env_pts,
             1,
-            with_alpha(DSP_COPPER, 170),
+            with_alpha(DSP_COPPER, 175),
             Some(DSP_COPPER_FILL),
         );
     }
+
+    // 3. Right-side vertical MIX bar (w = 54)
+    let mix_box = RectI16::new(
+        plot.right() as i16 + 8,
+        canvas.y + 24,
+        54,
+        canvas.h.saturating_sub(36),
+    );
+    b.fill_rounded(mix_box, 3, BG_GRAPH);
+    b.stroke_rounded(mix_box, 3, 1, BORDER_HAIRLINE);
     b.styled_text(
-        RectI16::new(plot.x + 10, plot.y + 6, plot.w - 20, 16),
-        format!(
-            "TIME {} · FDBK {}% · MIX {}%",
-            format_ms(time_ms),
-            (fdbk * 100.0).round() as u16,
-            (slot.params[5] * 100.0).round() as u16
-        ),
+        RectI16::new(mix_box.x + 2, mix_box.y + 5, mix_box.w - 4, 14),
+        "MIX",
         UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_MUTED,
+        UiTextAlign::Center,
+        TEXT_SECONDARY,
+    );
+    let bar_top = mix_box.y + 24;
+    let bar_h = mix_box.h.saturating_sub(48);
+    let bar_x = mix_box.x + (mix_box.w as i16 - 14) / 2;
+    b.fill_rounded(RectI16::new(bar_x, bar_top, 14, bar_h), 2, BG_METER_TRACK);
+    let fill_h = (f32::from(bar_h) * mix).round() as u16;
+    if fill_h > 0 {
+        b.fill_rounded(
+            RectI16::new(bar_x, bar_top + (bar_h - fill_h) as i16, 14, fill_h),
+            2,
+            DSP_COPPER,
+        );
+    }
+    b.styled_text(
+        RectI16::new(
+            mix_box.x + 2,
+            mix_box.bottom() as i16 - 18,
+            mix_box.w - 4,
+            14,
+        ),
+        format!("{}%", (mix * 100.0).round() as u16),
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        TEXT_PRIMARY,
     );
 }
 

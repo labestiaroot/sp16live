@@ -266,23 +266,43 @@ fn render_eq(
     canvas: RectI16,
 ) {
     b.styled_text(
-        RectI16::new(canvas.x + 12, canvas.y + 6, 300, 16),
+        RectI16::new(canvas.x + 12, canvas.y + 5, 300, 16),
         "32-BIN FFT · 64-PT BODE",
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
     );
     let plot = RectI16::new(
-        canvas.x + 14,
-        canvas.y + 28,
-        canvas.w.saturating_sub(28),
+        canvas.x + 34,
+        canvas.y + 24,
+        canvas.w.saturating_sub(46),
         canvas.h.saturating_sub(46),
     );
     b.fill_rounded(plot, 3, BG_GRAPH);
     b.stroke_rounded(plot, 3, 1, GRID_LINE);
     let mid_y = plot.y + (plot.h as i16 / 2);
-    b.fill(RectI16::new(plot.x, mid_y, plot.w, 1), GRID_ZERO);
-    let bin_w = (plot.w / 32).max(4);
+    for (frac, lbl, is_zero) in [
+        (0.10f32, "+12", false),
+        (0.30, "+6", false),
+        (0.50, "0", true),
+        (0.70, "-6", false),
+        (0.90, "-12", false),
+    ] {
+        let gy = plot.y + (f32::from(plot.h) * frac).round() as i16;
+        b.fill(
+            RectI16::new(plot.x, gy, plot.w, 1),
+            if is_zero { GRID_ZERO } else { GRID_LINE },
+        );
+        b.styled_text(
+            RectI16::new(canvas.x + 4, gy - 7, 26, 14),
+            lbl,
+            UiTextStyle::Caption,
+            UiTextAlign::Right,
+            TEXT_MUTED,
+        );
+    }
+    let bin_w = (plot.w / 32).max(10);
+    let max_fft_h = (f32::from(plot.h) * 0.72).round().max(24.0) as u16;
     for (idx, &mag) in telemetry.eq_spectrum.iter().enumerate() {
         let clamped = if mag.is_finite() {
             mag.clamp(0.0, 1.0)
@@ -290,48 +310,71 @@ fn render_eq(
             0.0
         };
         if clamped > 0.001 {
-            let bh = ((f32::from(plot.h) * clamped).round() as u16).max(2);
+            let bh = ((f32::from(max_fft_h) * clamped).round() as u16).max(2);
             let bx = plot.x + (idx as i16) * (bin_w as i16);
-            let by = plot.y + (plot.h - bh) as i16;
+            let by = plot.bottom() as i16 - bh as i16;
             b.fill(
-                RectI16::new(bx + 1, by, bin_w.saturating_sub(2).max(2), bh),
-                crate::ColorRgba8::rgba(46, 146, 98, 130),
+                RectI16::new(bx + 1, by, bin_w.saturating_sub(2).max(4), bh),
+                crate::ColorRgba8::rgba(74, 42, 26, 130),
             );
         }
     }
     let low_db = (slot.params[0] - 0.5) * 24.0;
-    let mid_u = slot.params[2].clamp(0.10, 0.90);
+    let low_hz = (40.0 * (400.0f32 / 40.0).powf(slot.params[1].clamp(0.0, 1.0))).round() as u32;
+    let mid_u = slot.params[2].clamp(0.18, 0.72);
     let mid_db = (slot.params[3] - 0.5) * 24.0;
     let mid_q = 0.06 + (1.0 - slot.params[4].clamp(0.0, 1.0)) * 0.16;
     let hi_db = (slot.params[5] - 0.5) * 24.0;
-    let mut pts = Vec::with_capacity(64);
-    for i in 0..64 {
-        let u = i as f32 / 63.0;
+    let eval_db = |u: f32| -> f32 {
         let low_shelf = low_db * (1.0 / (1.0 + ((u - 0.18) * 14.0).exp()));
         let d_mid = (u - mid_u) / mid_q;
         let bell = mid_db * (-0.5 * d_mid * d_mid).exp();
         let hi_shelf = hi_db * (1.0 / (1.0 + ((0.78 - u) * 14.0).exp()));
-        let total_db = (low_shelf + bell + hi_shelf).clamp(-15.0, 15.0);
+        (low_shelf + bell + hi_shelf).clamp(-15.0, 15.0)
+    };
+    let mut pts = Vec::with_capacity(64);
+    for i in 0..64 {
+        let u = i as f32 / 63.0;
+        let total_db = eval_db(u);
         let px = plot.x + (u * f32::from(plot.w)).round() as i16;
-        let py = (f32::from(mid_y) - (total_db / 15.0) * f32::from(plot.h) * 0.45).round() as i16;
+        let py = (f32::from(mid_y) - (total_db / 15.0) * f32::from(plot.h) * 0.42).round() as i16;
         pts.push((px, py));
     }
     b.polyline(plot, pts, 2, DSP_COPPER, Some(DSP_COPPER_FILL));
-    for (u, db, col, tag) in [
-        (0.16f32, low_db, DSP_COPPER, "L"),
-        (mid_u, mid_db, ACCENT_BLUE, "M"),
-        (0.84f32, hi_db, DSP_COPPER, "H"),
+    for (u, num, is_active) in [
+        (0.18f32, "1", true),
+        (mid_u, "2", false),
+        (0.76f32, "3", false),
+        (0.90f32, "4", false),
     ] {
+        let db = eval_db(u);
         let nx = plot.x + (u * f32::from(plot.w)).round() as i16;
-        let ny = (f32::from(mid_y) - (db / 15.0) * f32::from(plot.h) * 0.45).round() as i16;
-        b.fill_rounded(RectI16::new(nx - 6, ny - 6, 12, 12), 6, col);
-        b.stroke_rounded(RectI16::new(nx - 6, ny - 6, 12, 12), 6, 1, TEXT_PRIMARY);
+        let ny = (f32::from(mid_y) - (db / 15.0) * f32::from(plot.h) * 0.42).round() as i16;
+        if is_active {
+            let pill = RectI16::new((nx - 42).max(plot.x + 2), (ny - 34).max(plot.y + 2), 84, 18);
+            b.fill_rounded(pill, 3, BG_GRAPH);
+            b.stroke_rounded(pill, 3, 1, ACCENT_BLUE);
+            b.styled_text(
+                pill,
+                format!("{low_hz}Hz {low_db:+.1}dB"),
+                UiTextStyle::Caption,
+                UiTextAlign::Center,
+                TEXT_PRIMARY,
+            );
+        }
+        b.fill_rounded(RectI16::new(nx - 8, ny - 8, 16, 16), 8, BG_GRAPH);
+        b.stroke_rounded(
+            RectI16::new(nx - 8, ny - 8, 16, 16),
+            8,
+            2,
+            if is_active { ACCENT_BLUE } else { DSP_COPPER },
+        );
         b.styled_text(
-            RectI16::new(nx - 8, ny - 20, 16, 13),
-            tag,
+            RectI16::new(nx - 8, ny - 7, 16, 14),
+            num,
             UiTextStyle::Caption,
             UiTextAlign::Center,
-            TEXT_SECONDARY,
+            TEXT_PRIMARY,
         );
     }
     b.add_drag_target(plot, crate::DragKind::EqBodeGraph);
@@ -345,25 +388,51 @@ fn render_comp(
     canvas: RectI16,
     limiter: bool,
 ) {
-    let plot = RectI16::new(canvas.x + 18, canvas.y + 30, 220, 210);
-    b.fill_rounded(plot, 3, BG_GRAPH);
-    b.stroke_rounded(plot, 3, 1, GRID_LINE);
-    b.polyline(
-        plot,
-        vec![
-            (plot.x + 4, plot.bottom() as i16 - 4),
-            (plot.right() as i16 - 4, plot.y + 4),
-        ],
-        1,
-        GRID_ZERO,
-        None,
-    );
+    let panel_y = canvas.y + 24;
+    let panel_h = canvas.h.saturating_sub(34);
     let thresh = slot.params[0].clamp(0.1, 0.95);
+    let thresh_db = -48.0 + thresh * 48.0;
     let ratio = if limiter {
         20.0
     } else {
         1.0 + slot.params[1].clamp(0.0, 1.0) * 19.0
     };
+    let gr_db = telemetry.fx_visual.gain_reduction_db.max(0.0);
+
+    // 1. Transfer Curve
+    let plot = RectI16::new(canvas.x + 12, panel_y, 214, panel_h);
+    b.fill_rounded(plot, 3, BG_GRAPH);
+    b.stroke_rounded(plot, 3, 1, GRID_LINE);
+    b.styled_text(
+        RectI16::new(plot.x + 8, plot.y + 4, 80, 14),
+        "TRANSFER",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+    b.styled_text(
+        RectI16::new(plot.x + 84, plot.y + 4, plot.w - 92, 14),
+        format!("THR {:.0}dB {:.1}:1", thresh_db, ratio),
+        UiTextStyle::Caption,
+        UiTextAlign::Right,
+        TEXT_SECONDARY,
+    );
+    let tr_plot = RectI16::new(
+        plot.x + 6,
+        plot.y + 22,
+        plot.w - 12,
+        plot.h.saturating_sub(28),
+    );
+    b.polyline(
+        tr_plot,
+        vec![
+            (tr_plot.x + 2, tr_plot.bottom() as i16 - 2),
+            (tr_plot.right() as i16 - 2, tr_plot.y + 2),
+        ],
+        1,
+        GRID_ZERO,
+        None,
+    );
     let mut curve = Vec::with_capacity(40);
     for i in 0..40 {
         let x_in = i as f32 / 39.0;
@@ -372,71 +441,105 @@ fn render_comp(
         } else {
             (thresh + (x_in - thresh) / ratio).min(1.0)
         };
-        let px = plot.x + 4 + (x_in * f32::from(plot.w - 8)).round() as i16;
-        let py = plot.bottom() as i16 - 4 - (y_out * f32::from(plot.h - 8)).round() as i16;
+        let px = tr_plot.x + 2 + (x_in * f32::from(tr_plot.w - 4)).round() as i16;
+        let py = tr_plot.bottom() as i16 - 2 - (y_out * f32::from(tr_plot.h - 4)).round() as i16;
         curve.push((px, py));
     }
-    b.polyline(plot, curve, 2, DSP_COPPER, Some(DSP_COPPER_FILL));
-    let in_lvl = telemetry.fx_visual.input_level.clamp(0.0, 1.0);
-    let out_lvl = telemetry.fx_visual.output_level.clamp(0.0, 1.0);
-    let gr = ((telemetry.fx_visual.gain_reduction_db / 24.0).clamp(0.0, 1.0)
-        * f32::from(plot.h - 8))
-    .round() as u16;
-    b.led_meter(
-        RectI16::new(560, canvas.y + 40, 12, 190),
-        in_lvl,
-        in_lvl,
-        ACCENT_GREEN,
-        ACCENT_AMBER,
-        ACCENT_RED,
+    b.polyline(tr_plot, curve, 2, DSP_COPPER, Some(DSP_COPPER_FILL));
+
+    // 2. GR History Timeline
+    let hist = RectI16::new(plot.right() as i16 + 8, panel_y, 342, panel_h);
+    b.fill_rounded(hist, 3, BG_GRAPH);
+    b.stroke_rounded(hist, 3, 1, GRID_LINE);
+    b.styled_text(
+        RectI16::new(hist.x + 8, hist.y + 4, 96, 14),
+        "HISTORY",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
     );
     b.styled_text(
-        RectI16::new(548, canvas.y + 234, 36, 14),
+        RectI16::new(hist.right() as i16 - 140, hist.y + 4, 132, 14),
+        format!("GR -{gr_db:.1} dB"),
+        UiTextStyle::Caption,
+        UiTextAlign::Right,
+        DSP_COPPER,
+    );
+    let h_plot = RectI16::new(
+        hist.x + 6,
+        hist.y + 22,
+        hist.w - 12,
+        hist.h.saturating_sub(28),
+    );
+    let in_lvl = telemetry.fx_visual.input_level.clamp(0.0, 1.0);
+    let out_lvl = telemetry.fx_visual.output_level.clamp(0.0, 1.0);
+    let gr_norm = (gr_db / 24.0).clamp(0.0, 1.0);
+    let bar_step = (h_plot.w / 24).max(6);
+    for idx in 0..24usize {
+        let u = (idx as f32) / 23.0;
+        let env = (0.35 + 0.65 * (u * 3.1 + 0.6).sin().abs()) * (0.4 + 0.6 * u);
+        let mag = (in_lvl * 0.45 + gr_norm * 0.55) * env;
+        if mag > 0.02 {
+            let bh = ((f32::from(h_plot.h - 8) * mag).round() as u16).max(2);
+            let bx = h_plot.x + (idx as i16) * (bar_step as i16) + 1;
+            let by = h_plot.bottom() as i16 - bh as i16;
+            b.fill(
+                RectI16::new(bx, by, bar_step.saturating_sub(3).max(4), bh),
+                crate::ColorRgba8::rgba(118, 68, 42, 115),
+            );
+        }
+    }
+
+    // 3. IN / GR / OUT Vertical Meters
+    let m_panel = RectI16::new(hist.right() as i16 + 8, panel_y, 198, panel_h);
+    b.fill_rounded(m_panel, 3, BG_GRAPH);
+    b.stroke_rounded(m_panel, 3, 1, GRID_LINE);
+    let m_top = m_panel.y + 22;
+    let m_h = m_panel.h.saturating_sub(44);
+    let in_x = m_panel.x + 26;
+    let gr_x = m_panel.x + 92;
+    let out_x = m_panel.x + 148;
+    b.styled_text(
+        RectI16::new(in_x - 10, m_panel.y + 4, 44, 14),
         "IN",
         UiTextStyle::Caption,
         UiTextAlign::Center,
         TEXT_SECONDARY,
     );
-    let gr_box = RectI16::new(604, canvas.y + 40, 12, 190);
-    b.fill(gr_box, BG_METER_TRACK);
-    if gr > 0 {
-        b.fill(RectI16::new(604, canvas.y + 40, 12, gr), DSP_COPPER);
-    }
     b.styled_text(
-        RectI16::new(592, canvas.y + 234, 36, 14),
+        RectI16::new(gr_x - 12, m_panel.y + 4, 40, 14),
         "GR",
         UiTextStyle::Caption,
         UiTextAlign::Center,
         DSP_COPPER,
     );
-    b.led_meter(
-        RectI16::new(648, canvas.y + 40, 12, 190),
-        out_lvl,
-        out_lvl,
-        ACCENT_GREEN,
-        ACCENT_AMBER,
-        ACCENT_RED,
-    );
     b.styled_text(
-        RectI16::new(636, canvas.y + 234, 36, 14),
+        RectI16::new(out_x - 10, m_panel.y + 4, 44, 14),
         "OUT",
         UiTextStyle::Caption,
         UiTextAlign::Center,
         TEXT_SECONDARY,
     );
-    b.styled_text(
-        RectI16::new(plot.right() as i16 + 20, canvas.y + 64, 220, 20),
-        format!("GR -{:.1} dB", telemetry.fx_visual.gain_reduction_db),
-        UiTextStyle::Value,
-        UiTextAlign::Left,
-        DSP_COPPER,
+    b.led_meter(
+        RectI16::new(in_x, m_top, 12, m_h),
+        in_lvl,
+        in_lvl,
+        ACCENT_GREEN,
+        ACCENT_AMBER,
+        ACCENT_RED,
     );
-    b.styled_text(
-        RectI16::new(plot.right() as i16 + 20, canvas.y + 96, 220, 16),
-        format!("RATIO {:.1}:1", ratio),
-        UiTextStyle::Body,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
+    b.fill(RectI16::new(gr_x, m_top, 14, m_h), BG_METER_TRACK);
+    let gr_h = (f32::from(m_h) * gr_norm).round() as u16;
+    if gr_h > 0 {
+        b.fill(RectI16::new(gr_x, m_top, 14, gr_h), DSP_COPPER);
+    }
+    b.led_meter(
+        RectI16::new(out_x, m_top, 12, m_h),
+        out_lvl,
+        out_lvl,
+        ACCENT_GREEN,
+        ACCENT_AMBER,
+        ACCENT_RED,
     );
 }
 
@@ -485,20 +588,84 @@ fn render_ducker(
 
 #[allow(dead_code)]
 fn render_delay(b: &mut PlanBuilder, slot: &FxSlotState, canvas: RectI16, kind: FxVisualKind) {
-    let plot = plot_rect(canvas);
+    let time_ms = 20.0 + slot.params[0].clamp(0.0, 1.0) * 1_980.0;
+    let fdbk = slot.params[1].clamp(0.05, 0.92);
+    let hi_cut_norm = slot.params[3].clamp(0.10, 1.0);
+    let hi_cut_khz = 1.0 + hi_cut_norm * 19.0;
+    let mix = slot.params[5].clamp(0.0, 1.0);
+    let main_w = canvas.w.saturating_sub(82);
+
+    // 1. HI CUT strip
+    let hicut = RectI16::new(canvas.x + 12, canvas.y + 24, main_w, 32);
+    b.fill_rounded(hicut, 3, BG_GRAPH);
+    b.stroke_rounded(hicut, 3, 1, GRID_LINE);
+    b.styled_text(
+        RectI16::new(hicut.x + 8, hicut.y + 9, 48, 14),
+        "HI CUT",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+    b.styled_text(
+        RectI16::new(hicut.right() as i16 - 52, hicut.y + 9, 46, 14),
+        format!("{hi_cut_khz:.1}k"),
+        UiTextStyle::Caption,
+        UiTextAlign::Right,
+        TEXT_SECONDARY,
+    );
+
+    // 2. Echo-Tap Decay Timeline
+    let plot = RectI16::new(
+        canvas.x + 12,
+        canvas.y + 62,
+        main_w,
+        canvas.h.saturating_sub(74),
+    );
     b.fill_rounded(plot, 3, BG_GRAPH);
     b.stroke_rounded(plot, 3, 1, GRID_LINE);
-    let fdbk = slot.params[1].clamp(0.05, 0.92);
-    let mut env = Vec::new();
-    for tap in 0..8usize {
-        let norm_x = ((tap as f32 + 0.5) * (0.08 + slot.params[0] * 0.14)).min(0.96);
+    let axis_y = plot.bottom() as i16 - 20;
+    let draw_top = plot.y + 20;
+    let draw_h = (axis_y - draw_top).max(20);
+    let x_start = plot.x + 16;
+    let x_span = plot.w.saturating_sub(32);
+    b.fill(RectI16::new(x_start, axis_y, x_span, 1), GRID_ZERO);
+
+    for (u, lbl) in [
+        (0.125f32, "250ms"),
+        (0.250, "500ms"),
+        (0.500, "1000ms"),
+        (0.750, "1.5s"),
+    ] {
+        let gx = x_start + (u * f32::from(x_span)).round() as i16;
+        b.fill(RectI16::new(gx, draw_top, 1, draw_h as u16), GRID_LINE);
+        b.styled_text(
+            RectI16::new(gx - 22, axis_y + 4, 48, 14),
+            lbl,
+            UiTextStyle::Caption,
+            UiTextAlign::Center,
+            TEXT_MUTED,
+        );
+    }
+
+    let dry_h = ((f32::from(draw_h) * 0.88).round() as u16).max(8);
+    b.fill(
+        RectI16::new(x_start, axis_y - dry_h as i16, 4, dry_h),
+        TEXT_SECONDARY,
+    );
+    let tap_step_ms = time_ms.clamp(120.0, 650.0);
+    let mut env = Vec::with_capacity(10);
+    env.push((x_start + 2, axis_y - dry_h as i16));
+    for tap in 1..=8usize {
+        let u = (tap_step_ms * (tap as f32)) / 2_000.0;
+        if u > 0.98 {
+            break;
+        }
         let gain = fdbk.powi(tap as i32);
-        let tx = plot.x + 12 + (norm_x * f32::from(plot.w - 24)).round() as i16;
-        let stem_h = (gain * f32::from(plot.h - 36)).round().max(4.0) as u16;
-        let ty = plot.bottom() as i16 - 8 - stem_h as i16;
-        let col = if tap == 0 { ACCENT_BLUE } else { DSP_COPPER };
-        b.fill(RectI16::new(tx - 1, ty, 3, stem_h), col);
-        b.fill_rounded(RectI16::new(tx - 4, ty - 4, 8, 8), 4, col);
+        let tx = x_start + (u * f32::from(x_span)).round() as i16;
+        let stem_h = ((gain * f32::from(draw_h) * 0.88).round() as u16).max(4);
+        let ty = axis_y - stem_h as i16;
+        b.fill(RectI16::new(tx - 2, ty, 4, stem_h), DSP_COPPER);
+        b.fill_rounded(RectI16::new(tx - 3, ty - 3, 6, 6), 3, DSP_COPPER);
         env.push((tx, ty));
     }
     if env.len() >= 2 {
@@ -506,7 +673,7 @@ fn render_delay(b: &mut PlanBuilder, slot: &FxSlotState, canvas: RectI16, kind: 
             plot,
             env,
             1,
-            with_alpha(DSP_COPPER, 170),
+            with_alpha(DSP_COPPER, 175),
             Some(DSP_COPPER_FILL),
         );
     }
@@ -516,11 +683,52 @@ fn render_delay(b: &mut PlanBuilder, slot: &FxSlotState, canvas: RectI16, kind: 
         _ => "DELAY",
     };
     b.styled_text(
-        RectI16::new(plot.x + 10, plot.y + 6, 220, 16),
-        format!("{label} · {}", format_ms(20.0 + slot.params[0] * 1980.0)),
+        RectI16::new(plot.x + 8, plot.y + 4, 220, 14),
+        format!("{label} · {}", format_ms(time_ms)),
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_MUTED,
+    );
+
+    // 3. Right-side vertical MIX bar
+    let mix_box = RectI16::new(
+        plot.right() as i16 + 8,
+        canvas.y + 24,
+        54,
+        canvas.h.saturating_sub(36),
+    );
+    b.fill_rounded(mix_box, 3, BG_GRAPH);
+    b.stroke_rounded(mix_box, 3, 1, GRID_LINE);
+    b.styled_text(
+        RectI16::new(mix_box.x + 2, mix_box.y + 5, mix_box.w - 4, 14),
+        "MIX",
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        TEXT_SECONDARY,
+    );
+    let bar_top = mix_box.y + 24;
+    let bar_h = mix_box.h.saturating_sub(48);
+    let bar_x = mix_box.x + (mix_box.w as i16 - 14) / 2;
+    b.fill_rounded(RectI16::new(bar_x, bar_top, 14, bar_h), 2, BG_METER_TRACK);
+    let fill_h = (f32::from(bar_h) * mix).round() as u16;
+    if fill_h > 0 {
+        b.fill_rounded(
+            RectI16::new(bar_x, bar_top + (bar_h - fill_h) as i16, 14, fill_h),
+            2,
+            DSP_COPPER,
+        );
+    }
+    b.styled_text(
+        RectI16::new(
+            mix_box.x + 2,
+            mix_box.bottom() as i16 - 18,
+            mix_box.w - 4,
+            14,
+        ),
+        format!("{}%", (mix * 100.0).round() as u16),
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        TEXT_PRIMARY,
     );
 }
 
