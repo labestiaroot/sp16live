@@ -7,7 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-_No unreleased changes yet._
+### Added
+- **USB/SSH Live Telemetry Logger (`crates/sp16-app/src/telemetry_log.rs`)**: 100% clean-slate safe Rust (`#![forbid(unsafe_code)]`) bounded non-blocking SPSC telemetry channel (`0` RT allocations on Core 3) draining off-RT into rotating JSONL files (`sp16live-0.jsonl..sp16live-4.jsonl`, `2 MiB × 5` cap) under `$BOOTMENU_STICK/sp16live/logs/` or `--telemetry-dir`, strict `ZERO-FLASH` path validator, fail-closed read-only/unmounted handling, atomic CrashGuard `crash-<ts>.log` dumps, and live SSH `--telemetry-stdout` streaming.
+- **Physical SP-16 Hardware Input Exploitation (`/sp16-atlas`)**:
+  - `parse_panel_rx_pots` + `PanelPotHysteresis` (`>= 4 LSB` deadband) decoding `RX[0x26..0x2B]` Prophet-6 `DSF_DRIVE`, `DSF_HP_CUTOFF`, and `MAIN_VOLUME` analog pots.
+  - `dispatch_pad_aftertouch_or_noteoff` routing pad `NoteOff` release and polyphonic pressure/aftertouch modulation into RT voices and mod sources.
+  - `ControlId::{RackPrev, RackNext, ModeBtn, UndoBtn, RedoBtn, SaveBtn}` wired end-to-end in `dispatch_panel_gesture`.
+- **Nightly Hardening & Governance Docs**: Added `.github/workflows/nightly-hardening.yml` (hygiene, 16-rack `rt-audit` soak, ARMv7 QEMU NEON, `cargo-audit`), `SECURITY.md`, `LICENSING.md`, `THIRD_PARTY.md`, and prominent Legal/Trademark non-affiliation disclaimers across `README.md`, `site/docs.html`, and `docs/USER-GUIDE.md`.
+
+### Changed
+- **Mirror-Parity `800×480` UI Overhaul (Waves UI-1..UI-4.5)**: Reworked `XY FX` (exact 4×4 crosshair + halo dot + `PERFORM/ADVANCED`), `SEQUENCER 1..16` (16 physical steps `4+4+4+4` + Motion lane), `BUSES (19)` (full 16-row `T01..T16 × FX1|FX2|FX3` matrix), `MIXER AFS` (compact Prophet-6 table + Bode curve + `S-A/S-B/MST`), `HOME` (high-density tiles + right-edge stereo VU), `TRACK MENU` (3-band 5-module overview), `SAMPLING` (left action rail + VU + non-truncated touch targets), `SONG ARRANGER`, and `UTILITY` (2-column layout), plus refreshed `docs/screenshots/` and `site/assets/screenshots/`.
+- **Production Musician UX Scrub**: Removed developer/hardware debug strings (`PIN 133: 0 (DIGITAL SEND/RET)`, `gainTest`, `NO ABS()`, `PWM 0xF8`, `MEASURE`) from musician-facing screens.
+
+### Fixed
+- **GitHub Actions CI & GitHub Pages**: Made `prodjlink_eth0_discovery` runner-IP agnostic for Azure `10.x` runners, added `libstdc++6-armhf-cross` to the `BOOT-CONTRACT v0.2` bundle job, and enabled GitHub Pages workflow deployment (`https://labestiaroot.github.io/sp16live/`).
 
 ## [2.0.0] - 2026-12-27
 
