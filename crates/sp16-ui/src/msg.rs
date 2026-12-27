@@ -194,6 +194,96 @@ pub enum UtilityStorageSubView {
     OfflineRender,
 }
 
+/// Utility Hub / 15 subpages (UI-only navigation; preserves model `UtilityTab`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum UtilityPage {
+    #[default]
+    Hub,
+    Audio,
+    ChMapInOut,
+    Controllers,
+    Display,
+    Info,
+    KeyboardMap,
+    Library,
+    Midi,
+    MidiPorts,
+    Pads,
+    Playback,
+    StripUser,
+    Sync,
+    System,
+    TouchCal,
+}
+
+impl UtilityPage {
+    pub const ALL_SUBPAGES: [Self; 15] = [
+        Self::Audio,
+        Self::ChMapInOut,
+        Self::Controllers,
+        Self::Display,
+        Self::Info,
+        Self::KeyboardMap,
+        Self::Library,
+        Self::Midi,
+        Self::MidiPorts,
+        Self::Pads,
+        Self::Playback,
+        Self::StripUser,
+        Self::Sync,
+        Self::System,
+        Self::TouchCal,
+    ];
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Hub => "UTILITY",
+            Self::Audio => "AUDIO",
+            Self::ChMapInOut => "CH MAP I/O",
+            Self::Controllers => "CONTROLLERS",
+            Self::Display => "DISPLAY",
+            Self::Info => "INFO",
+            Self::KeyboardMap => "KEYBOARD MAP",
+            Self::Library => "LIBRARY",
+            Self::Midi => "MIDI",
+            Self::MidiPorts => "MIDI PORTS",
+            Self::Pads => "PADS",
+            Self::Playback => "PLAYBACK",
+            Self::StripUser => "STRIP USER 1/2",
+            Self::Sync => "SYNC",
+            Self::System => "SYSTEM",
+            Self::TouchCal => "TOUCH CAL",
+        }
+    }
+
+    #[inline]
+    pub const fn from_utility_tab(tab: UtilityTab) -> Self {
+        match tab {
+            UtilityTab::Audio => Self::Audio,
+            UtilityTab::Display => Self::Display,
+            UtilityTab::TouchCal => Self::TouchCal,
+            UtilityTab::MidiSync => Self::Sync,
+            UtilityTab::StorageUsb => Self::System,
+            UtilityTab::PluginsClap => Self::Library,
+            UtilityTab::SystemPower => Self::System,
+        }
+    }
+
+    #[inline]
+    pub const fn to_utility_tab(self) -> Option<UtilityTab> {
+        match self {
+            Self::Audio => Some(UtilityTab::Audio),
+            Self::Display => Some(UtilityTab::Display),
+            Self::TouchCal => Some(UtilityTab::TouchCal),
+            Self::Sync => Some(UtilityTab::MidiSync),
+            Self::System => Some(UtilityTab::StorageUsb),
+            Self::Library => Some(UtilityTab::PluginsClap),
+            _ => None,
+        }
+    }
+}
+
 /// Sampling slice mode selector (Set Slice / pop-slice-grid).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
 pub enum WaveSliceMode {
@@ -316,6 +406,7 @@ pub struct UiState {
     pub xy_fx_view: bool,
     pub xy_fx_active: bool,
     pub xy_fx_screen: bool,
+    pub xy_fx_advanced: bool,
     pub xy_fx: XyFxParams,
     pub home_mode: HomeViewMode,
     pub seq_submode: SeqSubmode,
@@ -333,6 +424,7 @@ pub struct UiState {
     pub wave_slice_count: u8,
     pub wave_slice_mode: WaveSliceMode,
     pub utility_storage_view: UtilityStorageSubView,
+    pub utility_page: UtilityPage,
     pub fx_presets_open: bool,
     pub keyboard: SoftwareKeyboardState,
     pub active_drag: Option<ActiveDrag>,
@@ -361,6 +453,7 @@ impl UiState {
             xy_fx_view: false,
             xy_fx_active: false,
             xy_fx_screen: false,
+            xy_fx_advanced: false,
             xy_fx: XyFxParams::default(),
             home_mode: HomeViewMode::DualSplit,
             seq_submode: SeqSubmode::Steps,
@@ -378,6 +471,7 @@ impl UiState {
             wave_slice_count: 8,
             wave_slice_mode: WaveSliceMode::Grid,
             utility_storage_view: UtilityStorageSubView::StorageUsb,
+            utility_page: UtilityPage::Hub,
             fx_presets_open: false,
             keyboard: SoftwareKeyboardState::default(),
             active_drag: None,
@@ -395,6 +489,7 @@ impl UiState {
         } else {
             HomeViewMode::DualSplit
         };
+        s.utility_page = UtilityPage::from_utility_tab(snap.utility_tab);
         s
     }
 }
@@ -550,6 +645,7 @@ pub enum UiMsg {
     SetXyFxView(bool),
     SetXyFxActive(bool),
     SetXyFxScreen(bool),
+    SetXyFxAdvanced(bool),
     ToggleXyFx,
     NavXyFx,
     ToggleRackMute(RackId),
@@ -748,6 +844,8 @@ pub enum UiMsg {
     RequestPrjImport,
     RequestPrjExport,
     SetUtilityStorageSubView(UtilityStorageSubView),
+    OpenUtilityPage(UtilityPage),
+    UtilityBackToHub,
     ProjectSelectCursor(usize),
     ProjectOpenSelected,
     ProjectSaveCurrent,
@@ -1303,6 +1401,18 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
         }
         UiMsg::SelectUtilityTab(tab) => {
             model.dispatch(Command::SetUtilityTab(tab));
+            ui.utility_page = UtilityPage::from_utility_tab(tab);
+        }
+        UiMsg::OpenUtilityPage(page) => {
+            ui.keyboard.open = false;
+            ui.utility_page = page;
+            if let Some(tab) = page.to_utility_tab() {
+                model.dispatch(Command::SetUtilityTab(tab));
+            }
+        }
+        UiMsg::UtilityBackToHub => {
+            ui.keyboard.open = false;
+            ui.utility_page = UtilityPage::Hub;
         }
         UiMsg::SetBacklight(level) => {
             model.dispatch(Command::SetBacklightLevel(level));
@@ -1896,6 +2006,14 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.xy_fx_view = v;
             ui.xy_fx_active = v;
             ui.xy_fx_screen = v;
+        }
+        UiMsg::SetXyFxAdvanced(v) => {
+            ui.xy_fx_advanced = v;
+            ui.xy_fx_open = true;
+            ui.show_xy_fx = true;
+            ui.xy_fx_view = true;
+            ui.xy_fx_active = true;
+            ui.xy_fx_screen = true;
         }
         UiMsg::ToggleRackMute(rack) => {
             if model.arm_mute_latch().armed {

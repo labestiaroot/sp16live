@@ -71,7 +71,7 @@
     "goUsageCacheTtlMs": 30000,
     "timeoutMs": 600000,
     "fallbackTimeoutMs": 900000,
-    "idleTimeoutMs": 35000,
+    "idleTimeoutMs": 120000,
     "useStandalone": false,
     "maxNormalFallbacks": 3,
     "rotateFreeModels": true,

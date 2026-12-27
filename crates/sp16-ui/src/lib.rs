@@ -13,7 +13,7 @@ use sp16_core::{LampFrame, ScreenId, TouchPoint};
 pub use msg::{
     update, update_ui, ActiveDrag, ClapGuiFrame, DragKind, DragTarget, GlobalBusId, HomeViewMode,
     BusesTab, BusesView, BusesViewMode, BusesSubTab, BusesMode, BusesScreenTab, KeyboardTarget, MixerViewMode, SeqSubmode, SoftwareKeyboardState, TrackChainNode, UiEffects,
-    UiMsg, UiState, UtilityStorageSubView,
+    UiMsg, UiState, UtilityStorageSubView, UtilityPage,
 };
 pub use view::{view, view_ui, view_with_telemetry, FxVisualSnapshot, TelemetrySnapshot};
 
@@ -2257,6 +2257,25 @@ mod tests {
             &ui,
         );
         assert!(!steady_ui_plan.full_redraw);
+    }
+
+    #[test]
+    fn utility_hub_and_all_15_subpages_render_cleanly() {
+        let mut model = AppModel::new();
+        let _ = update(&mut model, UiMsg::NavScreen(ScreenId::Utility));
+        let pages = core::iter::once(UtilityPage::Hub).chain(UtilityPage::ALL_SUBPAGES);
+        for page in pages {
+            let mut ui = UiState::from_snapshot(&model.snapshot());
+            ui.utility_page = page;
+            let plan = view_ui(
+                &model.snapshot(),
+                &TelemetrySnapshot::from_snapshot(&model.snapshot()),
+                &ui,
+            );
+            assert_eq!(plan.active_screen, ScreenId::Utility);
+            assert_plan_invariants(&plan);
+            assert!(!plan.hit_targets.is_empty(), "no hit targets for {:?}", page);
+        }
     }
 
     #[test]

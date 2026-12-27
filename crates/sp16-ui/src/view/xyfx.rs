@@ -18,19 +18,20 @@ pub(crate) fn render_xy_fx_body(
     ui: &UiState,
 ) {
     let xy = ui.xy_fx;
+    let advanced = ui.xy_fx_advanced;
 
     // Sub-tabs
     b.matte_button(
         RectI16::new(4, BODY_Y + 4, 392, 40),
         "PERFORM",
-        true,
-        UiMsg::NoOp,
+        !advanced,
+        UiMsg::SetXyFxAdvanced(false),
     );
     b.matte_button(
         RectI16::new(400, BODY_Y + 4, 396, 40),
         "ADVANCED",
-        false,
-        UiMsg::NoOp,
+        advanced,
+        UiMsg::SetXyFxAdvanced(true),
     );
 
     // Large tactile XY pad
