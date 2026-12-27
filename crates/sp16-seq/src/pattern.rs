@@ -257,6 +257,8 @@ pub enum StepKind {
     Half = 2,
     /// Parameter-lock-only step: applies P-locks and motion lanes WITHOUT retriggering the voice.
     ParamOnly = 3,
+    /// Tie step: applies P-locks/motion lanes and sustains the previous note's scheduled NoteOff.
+    Tie = 4,
 }
 
 impl StepKind {
@@ -268,6 +270,11 @@ impl StepKind {
     #[inline]
     pub const fn retriggers_voice(self) -> bool {
         matches!(self, Self::Full | Self::Half)
+    }
+
+    #[inline]
+    pub const fn is_tie(self) -> bool {
+        matches!(self, Self::Tie)
     }
 }
 
@@ -412,6 +419,15 @@ impl StepEvent {
         ev
     }
 
+    /// Creates a tie step that sustains the previous active note across this step.
+    #[inline]
+    pub const fn tie() -> Self {
+        let mut ev = Self::empty();
+        ev.active = true;
+        ev.kind = StepKind::Tie;
+        ev
+    }
+
     /// Resolves effective `StepKind` while keeping direct `active = true` mutations 100% compatible.
     #[inline]
     pub const fn effective_kind(&self) -> StepKind {
@@ -446,11 +462,11 @@ impl StepEvent {
         clamp_velocity(self.velocity)
     }
 
-    /// Returns the effective trigger velocity taking `StepKind::Half` / `StepKind::ParamOnly` into account.
+    /// Returns the effective trigger velocity taking `StepKind::Half` / `ParamOnly` / `Tie` into account.
     #[inline]
     pub const fn effective_velocity(&self) -> u8 {
         match self.effective_kind() {
-            StepKind::Off | StepKind::ParamOnly => 0,
+            StepKind::Off | StepKind::ParamOnly | StepKind::Tie => 0,
             StepKind::Full => self.clamped_velocity(),
             StepKind::Half => clamp_velocity(self.clamped_velocity() / 2),
         }
@@ -705,7 +721,10 @@ impl PatternData {
         while i < (len as usize) {
             if ((mask >> i) & 1) != 0 {
                 if !self.steps[i].active
-                    || matches!(self.steps[i].kind, StepKind::Off | StepKind::ParamOnly)
+                    || matches!(
+                        self.steps[i].kind,
+                        StepKind::Off | StepKind::ParamOnly | StepKind::Tie
+                    )
                 {
                     self.steps[i].set_kind(StepKind::Full);
                     self.steps[i].velocity = vel;

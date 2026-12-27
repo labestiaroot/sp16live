@@ -241,6 +241,12 @@ impl SeqTrigger {
         matches!(self.step_kind, StepKind::ParamOnly)
     }
 
+    /// Returns `true` when this event sustains/extends the previous active note.
+    #[inline]
+    pub const fn is_tie(&self) -> bool {
+        self.step_kind.is_tie()
+    }
+
     /// Returns `true` when this event triggers/retriggers a sample or MIDI voice.
     #[inline]
     pub const fn retriggers_voice(&self) -> bool {
@@ -1339,6 +1345,15 @@ impl SequencerGrid {
                     continue;
                 }
                 StepKind::ParamOnly => (1u8, 0u16, 0u8),
+                StepKind::Tie => (
+                    1u8,
+                    if step_ev.gate_ticks > 0 {
+                        step_ev.gate_ticks
+                    } else {
+                        step_div_u64.min(u64::from(u16::MAX)) as u16
+                    },
+                    0u8,
+                ),
                 StepKind::Full | StepKind::Half => {
                     let r = step_ev.clamped_ratchet();
                     let sg = if r > 1 && step_ev.gate_ticks > 0 {

@@ -610,16 +610,27 @@ enum MappedFxKind {
 
 fn convert_adsr(adsr: AdsrConfig) -> AhdsrParams {
     let ms_to_samples = |ms: f32| -> u32 {
-        ((ms.clamp(0.0, 10_000.0) * (AUDIO_SAMPLE_RATE_HZ as f32) / 1_000.0).round() as u32).max(1)
+        let clamped = ms.clamp(0.0, 10_000.0);
+        if clamped <= 0.0 {
+            0
+        } else {
+            ((clamped * (AUDIO_SAMPLE_RATE_HZ as f32) / 1_000.0).round() as u32).max(1)
+        }
     };
     AhdsrParams::new(
         ms_to_samples(adsr.attack_ms),
-        (adsr.hold_ms.clamp(0.0, 10_000.0) * (AUDIO_SAMPLE_RATE_HZ as f32) / 1_000.0).round()
-            as u32,
+        ms_to_samples(adsr.hold_ms),
         ms_to_samples(adsr.decay_ms),
         adsr.sustain.clamp(0.0, 1.0),
         ms_to_samples(adsr.release_ms),
     )
+    .with_curve(adsr.curve)
+}
+
+/// Scales model micro-timing (`-24..=24`) onto sequencer PPQ tick offsets
+/// (`-120..=119`, factor `5`, clamped).
+fn model_micro_offset_to_ticks(raw: i8) -> i16 {
+    (i16::from(raw.clamp(-24, 24)) * 5).clamp(-120, 119)
 }
 
 fn convert_lfo_shape(shape: ModelLfoShape) -> DspLfoShape {
@@ -710,7 +721,7 @@ fn convert_chord_type(mode: ChordMode) -> ChordType {
 }
 
 /// Converts a model `StepData` into the RT `sp16_seq::StepEvent`:
-/// `Trigger -> Full`, `Accent -> Full (+24 velocity)`, `Tie -> ParamOnly` (sustain, no retrigger),
+/// `Trigger -> Full`, `Accent -> Full (+24 velocity)`, `Tie -> Tie` (sustain, no retrigger),
 /// `Skip`/`Off -> Off`. Neighbour conditions map onto the closest per-track `Pre`/`NotPre` rule.
 fn convert_step_data(step: &sp16_model::StepData) -> StepEvent {
     let mut ev = StepEvent::empty();
@@ -721,14 +732,14 @@ fn convert_step_data(step: &sp16_model::StepData) -> StepEvent {
             ModelStepKind::Off | ModelStepKind::Skip => (false, SeqStepKind::Off, 0),
             ModelStepKind::Trigger => (true, SeqStepKind::Full, 0),
             ModelStepKind::Accent => (true, SeqStepKind::Full, 24),
-            ModelStepKind::Tie => (true, SeqStepKind::ParamOnly, 0),
+            ModelStepKind::Tie => (true, SeqStepKind::Tie, 0),
         }
     };
     ev.active = active;
     ev.kind = kind;
     ev.velocity = step.velocity.saturating_add(vel_boost).clamp(1, 127);
     ev.probability = step.probability.min(100);
-    ev.micro_offset_ticks = i16::from(step.micro_offset.clamp(-24, 24));
+    ev.micro_offset_ticks = model_micro_offset_to_ticks(step.micro_offset);
     ev.ratchet = step.ratchet.clamp(1, 8);
     ev.pitch_semitones = step.pitch.clamp(-24, 24);
     ev.gate_ticks = step.gate_ticks.clamp(1, 3_840);
@@ -2906,8 +2917,8 @@ struct SharedPanelCues {
     held_step: AtomicU8,
     /// Last touch-strip 7-bit position (`0..=127`).
     strip_pos: AtomicU8,
-    /// Last pad hit packed as `(vel << 8) | pad_idx | 0x8000_0000` (cleared on read).
-    last_pad_hit: AtomicU32,
+    /// Per-pad pending hit packed as `(vel << 8) | 0x8000_0000` (each drained independently).
+    pad_hits: [AtomicU32; 16],
 }
 
 impl SharedPanelCues {
@@ -2916,19 +2927,21 @@ impl SharedPanelCues {
             flags: AtomicU8::new(0),
             held_step: AtomicU8::new(0xFF),
             strip_pos: AtomicU8::new(64),
-            last_pad_hit: AtomicU32::new(0),
+            pad_hits: [const { AtomicU32::new(0) }; 16],
         }
     }
 
     fn record_pad_hit(&self, pad: u8, vel: u8) {
-        let word = 0x8000_0000u32 | (u32::from(vel) << 8) | u32::from(pad & 0x0F);
-        self.last_pad_hit.store(word, Ordering::Release);
+        let pad_idx = usize::from(pad & 0x0F);
+        let word = 0x8000_0000u32 | (u32::from(vel.min(127)) << 8);
+        self.pad_hits[pad_idx].store(word, Ordering::Release);
     }
 
-    fn take_pad_hit(&self) -> Option<(usize, u8)> {
-        let word = self.last_pad_hit.swap(0, Ordering::AcqRel);
+    fn take_pad_hit(&self, pad_idx: usize) -> Option<u8> {
+        let slot = self.pad_hits.get(pad_idx)?;
+        let word = slot.swap(0, Ordering::AcqRel);
         if (word & 0x8000_0000) != 0 {
-            Some(((word & 0x0F) as usize, ((word >> 8) & 0x7F) as u8))
+            Some(((word >> 8) & 0x7F) as u8)
         } else {
             None
         }
@@ -5415,8 +5428,10 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
         };
 
         // K. Render expressive `LampRules` LED choreography and publish to Core 2!
-        if let Some((pad_idx, vel)) = shared_panel_cues.take_pad_hit() {
-            lamp_rules.trigger_pad_flash(pad_idx, vel, now_ms);
+        for pad_idx in 0..16 {
+            if let Some(vel) = shared_panel_cues.take_pad_hit(pad_idx) {
+                lamp_rules.trigger_pad_flash(pad_idx, vel, now_ms);
+            }
         }
         let cue_flags = shared_panel_cues.flags.load(Ordering::Relaxed);
         let held_step_raw = shared_panel_cues.held_step.load(Ordering::Relaxed);
@@ -6962,6 +6977,60 @@ mod tests {
                 if (send_a - (100.0 / 127.0)).abs() < 1e-4
                     && (send_b - (64.0 / 127.0)).abs() < 1e-4
         ));
+    }
+
+    #[test]
+    fn convert_adsr_keeps_zero_ms_instant_and_wires_curve() {
+        let mut adsr = AdsrConfig::new();
+        adsr.attack_ms = 0.0;
+        adsr.hold_ms = 0.0;
+        adsr.decay_ms = 0.0;
+        adsr.sustain = 0.25;
+        adsr.release_ms = 0.0;
+        adsr.curve = 0.65;
+        let params = convert_adsr(adsr);
+        assert_eq!(params.attack_samples, 0);
+        assert_eq!(params.hold_samples, 0);
+        assert_eq!(params.decay_samples, 0);
+        assert_eq!(params.release_samples, 0);
+        assert!((params.curve - 0.65).abs() < 1e-6);
+    }
+
+    #[test]
+    fn model_micro_offset_scales_to_sequencer_ticks_and_tie_maps_to_tie() {
+        let mut step = sp16_model::StepData::trigger(100);
+        step.micro_offset = 24;
+        assert_eq!(convert_step_data(&step).micro_offset_ticks, 119);
+        step.micro_offset = -24;
+        assert_eq!(convert_step_data(&step).micro_offset_ticks, -120);
+        step.micro_offset = 5;
+        assert_eq!(convert_step_data(&step).micro_offset_ticks, 25);
+
+        step.kind = ModelStepKind::Tie;
+        let tie_ev = convert_step_data(&step);
+        assert_eq!(tie_ev.kind, SeqStepKind::Tie);
+        assert!(tie_ev.kind.is_tie());
+        assert!(!tie_ev.kind.retriggers_voice());
+    }
+
+    #[test]
+    fn shared_panel_cues_drains_four_simultaneous_pad_hits() {
+        let cues = SharedPanelCues::new();
+        for (pad, vel) in [(1u8, 80u8), (4, 120), (9, 64), (15, 127)] {
+            cues.record_pad_hit(pad, vel);
+        }
+        let mut hits = [None; 16];
+        for (pad, slot) in hits.iter_mut().enumerate() {
+            *slot = cues.take_pad_hit(pad);
+        }
+        assert_eq!(hits[1], Some(80));
+        assert_eq!(hits[4], Some(120));
+        assert_eq!(hits[9], Some(64));
+        assert_eq!(hits[15], Some(127));
+        assert_eq!(hits[0], None);
+        for pad in 0..16 {
+            assert_eq!(cues.take_pad_hit(pad), None);
+        }
     }
 
     #[test]
