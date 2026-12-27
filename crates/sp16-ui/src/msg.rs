@@ -443,11 +443,11 @@ impl UiState {
     pub fn new() -> Self {
         Self {
             mixer_mode: MixerViewMode::Split,
-            buses_tab: BusesTab::Tracks,
-            buses_view: BusesTab::Tracks,
-            buses_subtab: BusesTab::Tracks,
-            buses_mode: BusesTab::Tracks,
-            buses_screen_tab: BusesTab::Tracks,
+            buses_tab: BusesTab::GlobalBuses,
+            buses_view: BusesTab::GlobalBuses,
+            buses_subtab: BusesTab::GlobalBuses,
+            buses_mode: BusesTab::GlobalBuses,
+            buses_screen_tab: BusesTab::GlobalBuses,
             xy_fx_open: false,
             show_xy_fx: false,
             xy_fx_view: false,
@@ -1275,6 +1275,9 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                 ui.xy_fx_view = false;
                 ui.xy_fx_active = false;
                 ui.xy_fx_screen = false;
+            }
+            if screen == ScreenId::Sequencer {
+                model.dispatch(Command::SetRackLayer(RackLayer::Sample));
             }
             if screen == ScreenId::Home && ui.home_mode == HomeViewMode::PerfStrip {
                 ui.home_mode = if model.rack_layer_view() {

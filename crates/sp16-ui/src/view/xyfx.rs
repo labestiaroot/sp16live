@@ -5,10 +5,62 @@ use sp16_model::AppSnapshot;
 
 use crate::msg::{DragKind, UiState};
 use crate::theme::{
-    ACCENT_BLUE, ACCENT_GREEN, BG_PANEL, BORDER_HAIRLINE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    with_alpha, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, BG_PANEL, BORDER_HAIRLINE, GRID_LINE,
+    SURFACE_2, SURFACE_3, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::view::{PlanBuilder, TelemetrySnapshot, BODY_Y};
 use crate::{RectI16, UiMsg, UiTextAlign, UiTextStyle};
+
+fn xy_target_label(target: XyFxTarget) -> String {
+    match target {
+        XyFxTarget::Master => "MASTER".to_owned(),
+        XyFxTarget::SendA => "SEND A".to_owned(),
+        XyFxTarget::SendB => "SEND B".to_owned(),
+        XyFxTarget::Rack(r) => format!("RACK {}", r + 1),
+        XyFxTarget::Track { rack, track } => format!("TRACK R{} T{}", rack + 1, track + 1),
+    }
+}
+
+fn prev_target(target: XyFxTarget) -> XyFxTarget {
+    match target {
+        XyFxTarget::Master => XyFxTarget::SendB,
+        XyFxTarget::SendA => XyFxTarget::Master,
+        XyFxTarget::SendB => XyFxTarget::SendA,
+        XyFxTarget::Rack(r) if r > 0 => XyFxTarget::Rack(r - 1),
+        XyFxTarget::Rack(_) => XyFxTarget::Track {
+            rack: 15,
+            track: 15,
+        },
+        XyFxTarget::Track { rack, track } if track > 0 => XyFxTarget::Track {
+            rack: rack.min(15),
+            track: track.saturating_sub(1),
+        },
+        XyFxTarget::Track { rack, .. } if rack > 0 => XyFxTarget::Track {
+            rack: rack.saturating_sub(1),
+            track: 15,
+        },
+        XyFxTarget::Track { .. } => XyFxTarget::Rack(15),
+    }
+}
+
+fn next_target(target: XyFxTarget) -> XyFxTarget {
+    match target {
+        XyFxTarget::Master => XyFxTarget::SendA,
+        XyFxTarget::SendA => XyFxTarget::SendB,
+        XyFxTarget::SendB => XyFxTarget::Rack(0),
+        XyFxTarget::Rack(r) if r < 15 => XyFxTarget::Rack(r + 1),
+        XyFxTarget::Rack(_) => XyFxTarget::Track { rack: 0, track: 0 },
+        XyFxTarget::Track { rack, track } if track < 15 => XyFxTarget::Track {
+            rack: rack.min(15),
+            track: track.saturating_add(1),
+        },
+        XyFxTarget::Track { rack, .. } if rack < 15 => XyFxTarget::Track {
+            rack: rack.saturating_add(1),
+            track: 0,
+        },
+        XyFxTarget::Track { .. } => XyFxTarget::Master,
+    }
+}
 
 pub(crate) fn render_xy_fx_body(
     b: &mut PlanBuilder,
@@ -18,66 +70,139 @@ pub(crate) fn render_xy_fx_body(
 ) {
     let xy = ui.xy_fx;
     let advanced = ui.xy_fx_advanced;
+    let mode_idx = XyFxMode::ALL
+        .iter()
+        .position(|m| *m == xy.mode)
+        .unwrap_or(0);
+    let mode_no = mode_idx + 1;
+    let prev_mode = XyFxMode::ALL[(mode_idx + XyFxMode::ALL.len() - 1) % XyFxMode::ALL.len()];
+    let next_mode = XyFxMode::ALL[(mode_idx + 1) % XyFxMode::ALL.len()];
 
-    // Sub-tabs
-    b.matte_button(
-        RectI16::new(4, BODY_Y + 4, 392, 40),
-        "PERFORM",
-        !advanced,
-        UiMsg::SetXyFxAdvanced(false),
-    );
-    b.matte_button(
-        RectI16::new(400, BODY_Y + 4, 396, 40),
-        "ADVANCED",
-        advanced,
-        UiMsg::SetXyFxAdvanced(true),
-    );
-
-    // Large tactile XY pad
-    let pad_rect = RectI16::new(12, BODY_Y + 52, 440, 300);
+    // Left XY Pad (x=8, y=58, w=388, h=350)
+    let pad_rect = RectI16::new(8, BODY_Y + 6, 388, 350);
     b.fill_rounded(pad_rect, 6, BG_PANEL);
     b.stroke_rounded(pad_rect, 6, 1, BORDER_HAIRLINE);
+
+    // 4x4 interior grid
+    for i in 1..4 {
+        let gx = pad_rect.x + ((pad_rect.w as i32 * i) / 4) as i16;
+        let gy = pad_rect.y + ((pad_rect.h as i32 * i) / 4) as i16;
+        b.fill(
+            RectI16::new(gx, pad_rect.y + 10, 1, pad_rect.h.saturating_sub(20)),
+            GRID_LINE,
+        );
+        b.fill(
+            RectI16::new(pad_rect.x + 10, gy, pad_rect.w.saturating_sub(20), 1),
+            GRID_LINE,
+        );
+    }
+
+    let cx = pad_rect.x
+        + (xy.x.clamp(0.0, 1.0) * f32::from(pad_rect.w.saturating_sub(1))).round() as i16;
+    let cy = pad_rect.y
+        + ((1.0 - xy.y.clamp(0.0, 1.0)) * f32::from(pad_rect.h.saturating_sub(1))).round() as i16;
+    let axis_color = with_alpha(ACCENT_BLUE, 140);
+    b.fill(
+        RectI16::new(cx, pad_rect.y + 6, 1, pad_rect.h.saturating_sub(12)),
+        axis_color,
+    );
+    b.fill(
+        RectI16::new(pad_rect.x + 6, cy, pad_rect.w.saturating_sub(12), 1),
+        axis_color,
+    );
+
+    // Glowing XY cursor dot
+    let glow = RectI16::new(cx - 8, cy - 8, 16, 16);
+    b.fill_rounded(glow, 8, with_alpha(ACCENT_BLUE, 70));
+    b.stroke_rounded(glow, 8, 1, with_alpha(ACCENT_BLUE, 170));
+    b.fill_rounded(RectI16::new(cx - 4, cy - 4, 8, 8), 4, ACCENT_BLUE);
+    b.fill_rounded(RectI16::new(cx - 2, cy - 2, 4, 4), 2, TEXT_PRIMARY);
+
     b.styled_text(
-        RectI16::new(pad_rect.x + 8, pad_rect.y + 8, 180, 14),
-        format!("XY PAD · X {:.2}  Y {:.2}", xy.x, xy.y),
+        RectI16::new(pad_rect.x + 10, pad_rect.y + 8, 80, 14),
+        "X/Y PAD",
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
     );
+    let status = if xy.bypass {
+        ("BYPASS", ACCENT_AMBER)
+    } else if xy.hold || xy.latch {
+        ("HOLD", ACCENT_BLUE)
+    } else if xy.touch {
+        ("ACTIVE", ACCENT_GREEN)
+    } else {
+        ("IDLE", TEXT_MUTED)
+    };
+    let status_rect = RectI16::new(pad_rect.right() as i16 - 72, pad_rect.y + 8, 62, 20);
+    b.fill_rounded(status_rect, 4, SURFACE_2);
+    b.stroke_rounded(status_rect, 4, 1, with_alpha(status.1, 160));
     b.styled_text(
-        RectI16::new(pad_rect.x + 8, pad_rect.bottom() as i16 - 20, 260, 14),
-        "K1 MODE  K2 X  K3 Y  K4 MIX  K5 HOLD  K6 TARGET",
+        status_rect,
+        status.0,
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        status.1,
+    );
+    b.styled_text(
+        RectI16::new(pad_rect.x + 10, pad_rect.bottom() as i16 - 22, 180, 14),
+        format!(
+            "X {:>3}%  Y {:>3}%",
+            (xy.x * 100.0).round() as u16,
+            (xy.y * 100.0).round() as u16
+        ),
         UiTextStyle::Caption,
         UiTextAlign::Left,
-        TEXT_MUTED,
+        TEXT_SECONDARY,
     );
     b.add_drag_target(pad_rect, DragKind::XyFxPad);
 
-    // Side control rail
-    let rail_x: i16 = 464;
-    let rail_y = BODY_Y + 52;
-    b.fill_rounded(RectI16::new(rail_x, rail_y, 324, 300), 4, BG_PANEL);
-    b.stroke_rounded(
-        RectI16::new(rail_x, rail_y, 324, 300),
-        4,
-        1,
-        BORDER_HAIRLINE,
+    // Right Control Column (x=404, y=58, w=388, h=350)
+    let col_x: i16 = 404;
+    let col_y: i16 = BODY_Y + 6;
+    let col_w: u16 = 388;
+
+    let target_pill = RectI16::new(col_x + col_w as i16 - 150, col_y, 150, 28);
+    b.fill_rounded(target_pill, 4, SURFACE_2);
+    b.stroke_rounded(target_pill, 4, 1, BORDER_HAIRLINE);
+    b.styled_text(
+        target_pill,
+        format!("TARGET: {}", xy_target_label(xy.target)),
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        TEXT_PRIMARY,
     );
 
-    let mode_idx = XyFxMode::ALL
-        .iter()
-        .position(|m| *m == xy.mode)
-        .unwrap_or(0)
-        + 1;
+    // Mode stepper row (y=92, h=42)
+    let mode_y = col_y + 34;
     b.matte_button(
-        RectI16::new(rail_x + 8, rail_y + 8, 308, 40),
-        format!("< {:02}/22  {}  >", mode_idx, xy.mode.label()),
-        true,
-        UiMsg::CycleXyFxMode,
+        RectI16::new(col_x, mode_y, 44, 42),
+        "<",
+        false,
+        UiMsg::SetXyFxMode(prev_mode),
+    );
+    let mode_mid = RectI16::new(col_x + 48, mode_y, 292, 42);
+    b.fill_rounded(mode_mid, 4, SURFACE_3);
+    b.stroke_rounded(mode_mid, 4, 1, with_alpha(ACCENT_BLUE, 180));
+    b.styled_text(
+        mode_mid,
+        format!("{mode_no:02}/22  {}", xy.mode.label()),
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Center,
+        TEXT_PRIMARY,
+    );
+    b.matte_button(
+        RectI16::new(col_x + 344, mode_y, 44, 42),
+        ">",
+        false,
+        UiMsg::SetXyFxMode(next_mode),
     );
 
-    // Toggles
-    let toggles: [(&str, bool, UiMsg); 6] = [
+    // 4-toggle row (y=142, h=42)
+    let tog_y = col_y + 84;
+    let tog_w: u16 = 92;
+    let tog_gap: i16 = 6;
+    let toggles: [(&str, bool, UiMsg); 4] = [
         (
             "HOLD",
             xy.hold,
@@ -126,74 +251,103 @@ pub(crate) fn render_xy_fx_body(
                 limiter: None,
             },
         ),
-        (
-            "WET/MIX",
-            xy.mix > 0.001,
-            UiMsg::SetXyFxToggle {
-                hold: None,
-                latch: None,
-                strip_enabled: None,
-                bypass: None,
-                reverse: None,
-                limiter: None,
-            },
-        ),
-        ("OUTPUT/ROUTING", true, UiMsg::CycleXyFxTarget),
     ];
-    for (idx, (label, active, msg)) in toggles.iter().enumerate() {
-        let col = idx % 3;
-        let row = idx / 3;
-        let x = rail_x + 8 + (col as i16) * 104;
-        let y = rail_y + 56 + (row as i16) * 48;
-        let is_output = *label == "OUTPUT/ROUTING";
-        let text = if is_output {
-            "ROUTING".to_owned()
+    for (i, (label, active, msg)) in toggles.into_iter().enumerate() {
+        let x = col_x + (i as i16) * (tog_w as i16 + tog_gap);
+        let accent = if label == "BYPASS" {
+            ACCENT_AMBER
         } else {
-            (*label).to_owned()
+            ACCENT_BLUE
         };
         b.semantic_button(
-            RectI16::new(x, y, 100, 40),
-            text,
-            *active,
-            if *active { ACCENT_GREEN } else { ACCENT_BLUE },
-            *msg,
+            RectI16::new(x, tog_y, tog_w, 42),
+            label,
+            active,
+            accent,
+            msg,
         );
     }
 
-    b.styled_text(
-        RectI16::new(rail_x + 8, rail_y + 160, 308, 16),
-        format!("WET/MIX: {}%", (xy.mix * 100.0).round() as u16),
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
-    );
-
-    let target_txt = match xy.target {
-        XyFxTarget::Master => "MASTER".to_owned(),
-        XyFxTarget::SendA => "SEND A".to_owned(),
-        XyFxTarget::SendB => "SEND B".to_owned(),
-        XyFxTarget::Rack(r) => format!("RACK {}", r + 1),
-        XyFxTarget::Track { rack, track } => format!("TRACK R{}T{}", rack + 1, track + 1),
-    };
+    // Wet/Mix stepper (y=192, h=42)
+    let mix_y = col_y + 134;
+    let mix_pct = (xy.mix.clamp(0.0, 1.0) * 100.0).round() as u16;
     b.matte_button(
-        RectI16::new(rail_x + 8, rail_y + 182, 308, 40),
-        format!("OUTPUT/ROUTING: {target_txt}"),
-        true,
-        UiMsg::CycleXyFxTarget,
-    );
-
-    b.matte_button(
-        RectI16::new(rail_x + 8, rail_y + 232, 150, 40),
-        "MODE PREV/NEXT",
+        RectI16::new(col_x, mix_y, 44, 42),
+        "-",
         false,
-        UiMsg::CycleXyFxMode,
+        UiMsg::SetXyFxMix((xy.mix - 0.05).clamp(0.0, 1.0)),
     );
+    let mix_mid = RectI16::new(col_x + 48, mix_y, 292, 42);
+    b.fill_rounded(mix_mid, 4, SURFACE_2);
+    b.stroke_rounded(mix_mid, 4, 1, BORDER_HAIRLINE);
     b.styled_text(
-        RectI16::new(rail_x + 166, rail_y + 244, 150, 16),
-        format!("{:02} / 22 · {}", mode_idx, xy.mode.label()),
+        mix_mid,
+        format!("WET / MIX  {mix_pct}%"),
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Center,
+        TEXT_PRIMARY,
+    );
+    b.matte_button(
+        RectI16::new(col_x + 344, mix_y, 44, 42),
+        "+",
+        false,
+        UiMsg::SetXyFxMix((xy.mix + 0.05).clamp(0.0, 1.0)),
+    );
+
+    // Output/Routing stepper (y=242, h=42)
+    let out_y = col_y + 184;
+    b.matte_button(
+        RectI16::new(col_x, out_y, 44, 42),
+        "-",
+        false,
+        UiMsg::SetXyFxTarget(prev_target(xy.target)),
+    );
+    let out_mid = RectI16::new(col_x + 48, out_y, 292, 42);
+    b.fill_rounded(out_mid, 4, SURFACE_2);
+    b.stroke_rounded(out_mid, 4, 1, BORDER_HAIRLINE);
+    b.styled_text(
+        out_mid,
+        format!("OUTPUT / ROUTING  {}", xy_target_label(xy.target)),
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Center,
+        TEXT_PRIMARY,
+    );
+    b.matte_button(
+        RectI16::new(col_x + 344, out_y, 44, 42),
+        "+",
+        false,
+        UiMsg::SetXyFxTarget(next_target(xy.target)),
+    );
+
+    // Help micro-copy (y=294..358)
+    b.styled_text(
+        RectI16::new(col_x + 4, col_y + 236, col_w.saturating_sub(8), 18),
+        "Touch pad: drag to move X/Y. Release posts touch off.",
         UiTextStyle::Caption,
         UiTextAlign::Left,
-        TEXT_PRIMARY,
+        TEXT_MUTED,
+    );
+    b.styled_text(
+        RectI16::new(col_x + 4, col_y + 254, col_w.saturating_sub(8), 18),
+        "Bypass suppresses XY FX processing safely.",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+
+    // Bottom mode switch (y=366, h=42)
+    let sw_y = col_y + 308;
+    b.matte_button(
+        RectI16::new(col_x, sw_y, 192, 42),
+        "PERFORM",
+        !advanced,
+        UiMsg::SetXyFxAdvanced(false),
+    );
+    b.matte_button(
+        RectI16::new(col_x + 196, sw_y, 192, 42),
+        "ADVANCED",
+        advanced,
+        UiMsg::SetXyFxAdvanced(true),
     );
 
     let _ = snap;
