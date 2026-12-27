@@ -168,10 +168,42 @@ pub fn ad7147_is_forbidden_ioctl(req: u32) -> bool {
     ffi::ad7147_is_forbidden_ioctl(req)
 }
 
-/// Decode `AD7147` touch-strip position (`(0x7F - b0) & 0x7F`) and contact flag (`(b1 >> 7) & 1`).
+/// Decode legacy `/dev/cdc_spi2.0` position (`(0x7F - b0) & 0x7F`) and contact flag (`(b1 >> 7) & 1`).
 #[inline]
 pub fn ad7147_decode_pos(b0: u8, b1: u8) -> (u8, bool) {
     ffi::ad7147_decode_pos(b0, b1)
+}
+
+/// Return `true` iff `AD7147` `DEVID` (`0x0017`) matches expected silicon ID (`(devid & 0xFFF0) == 0x1470`).
+#[inline]
+pub fn ad7147_is_valid_devid(devid: u16) -> bool {
+    ffi::ad7147_is_valid_devid(devid)
+}
+
+/// Compute `AD7147` touch-strip centroid (`0..=127`) strictly from positive
+/// `delta = max(0, cdc_results[s] - ambient[s])`, rejecting floating-HIGH bus faults
+/// (`(high_int & 0xF000) != 0`).
+pub fn ad7147_compute_centroid(
+    high_int: u16,
+    cdc_results: &[u16; 12],
+    ambient: &[u16; 12],
+) -> Result<(u8, bool), HalStatus> {
+    let (rc, pos, contact) = ffi::ad7147_compute_centroid(high_int, cdc_results, ambient);
+    HalStatus::from_raw(rc).into_result()?;
+    Ok((pos, contact))
+}
+
+/// Return `true` iff `backing_partition` is either empty `""` (LUN unbind) or a safe
+/// partition-scoped block device (`/dev/mmcblk<d>p<1..=15>` or `/dev/sd<a..=z><1..=15>`).
+pub fn is_valid_usb_lun_backing(backing_partition: &str) -> bool {
+    if backing_partition.is_empty() {
+        return ffi::is_valid_usb_lun_backing_cstr(&[0u8]);
+    }
+    let mut stack_buf = [0u8; MAX_STACK_TOKEN_LEN + 1];
+    match copy_cstr(backing_partition, &mut stack_buf) {
+        Some(len) => ffi::is_valid_usb_lun_backing_cstr(&stack_buf[..len]),
+        None => false,
+    }
 }
 
 /// Byte-swap each complete 32-bit word in-place for `SPI_CS_WORD` framing.
@@ -212,6 +244,13 @@ pub fn alsa_teardown_order() -> [&'static str; 5] {
     ffi::alsa_teardown_order()
 }
 
+/// Build a CRC-16/X-25-sealed 128-byte panel shutdown frame (`TX[102]=1`, `TX[103]=standby_ack`,
+/// `TX[110]=1`, `TX[119]=0xAA`, optionally `swab32`'d for `SPI_CS_WORD`).
+#[inline]
+pub fn build_shutdown_frame(standby_ack: bool, swab32: bool) -> [u8; 128] {
+    ffi::build_shutdown_frame(standby_ack, swab32)
+}
+
 /// Build a CRC-16/X-25-sealed 128-byte panel HardMute TX frame (`TX[102]=1`, `TX[103]=0`, `TX[119]=0xAA`).
 #[inline]
 pub fn crash_guard_build_hard_mute_frame(swab32: bool) -> [u8; 128] {
@@ -246,10 +285,30 @@ pub fn crash_guard_register_fds(
     }
 }
 
-/// Install the 64 KiB static `sigaltstack` and async-signal-safe `CrashGuard` handlers.
+/// Install the 64 KiB static `sigaltstack` and async-signal-safe `CrashGuard` handlers
+/// strictly for fatal crash signals (`SIGSEGV`, `SIGABRT`, `SIGFPE`, `SIGBUS`, `SIGILL`),
+/// plus a clean non-exiting atomic shutdown handler for `SIGTERM` and `SIGINT`.
 #[inline]
 pub fn crash_guard_install() -> Result<(), HalStatus> {
     HalStatus::from_raw(ffi::crash_guard_install()).into_result()
+}
+
+/// Returns `true` if a clean termination signal (`SIGTERM` or `SIGINT`) was received.
+#[inline]
+pub fn shutdown_requested() -> bool {
+    ffi::shutdown_requested()
+}
+
+/// Returns the signal number (`SIGTERM`/`SIGINT`) that triggered clean shutdown, or `0`.
+#[inline]
+pub fn shutdown_signal() -> i32 {
+    ffi::shutdown_signal()
+}
+
+/// Clears the latched clean shutdown flag and signal number.
+#[inline]
+pub fn shutdown_clear() {
+    ffi::shutdown_clear();
 }
 
 /// Format a deterministic, zero-heap `SP16_CRASH sig=...` summary into `out_buf`.
@@ -297,8 +356,18 @@ pub const HW_DISPLAY_WIDTH: usize = 800;
 pub const HW_DISPLAY_HEIGHT: usize = 480;
 /// Expected RGBA8888 frame size in bytes (`800 * 480 * 4`).
 pub const HW_DISPLAY_RGBA_BYTES: usize = HW_DISPLAY_WIDTH * HW_DISPLAY_HEIGHT * 4;
+/// Maximum dirty rectangles tracked per double-buffered `HwDisplay::present_rgba8888_dirty` call.
+pub const HW_MAX_DIRTY_RECTS: usize = 32;
 /// TDM256 channel count on `hw:ak4458audio,0`.
 pub const HW_ALSA_TDM16_CHANNELS: usize = 16;
+/// Stereo channel count on `hw:ak4452audio,0` and `hw:ak4452audio,1` (`2ch S24_LE`).
+pub const HW_ALSA_STEREO_CHANNELS: usize = 2;
+/// Capture stream selector for `HwAlsa::forward_capture`: `hw:ak4452audio,0c` (Line-In).
+pub const HW_ALSA_CAPTURE_LINEIN: u32 = 0;
+/// Capture stream selector for `HwAlsa::forward_capture`: `hw:ak4452audio,1c` (Prophet-6 Return).
+pub const HW_ALSA_CAPTURE_P6_RETURN: u32 = 1;
+
+pub use ffi::HwDirtyRect;
 
 fn validate_optional_path<const N: usize>(
     opt: Option<&str>,
@@ -350,13 +419,27 @@ impl HwDisplay {
         HalStatus::from_raw(self.inner.present_rgba8888(rgba)).into_result()
     }
 
+    /// Convert and copy only the specified dirty rectangles (plus age-2 double-buffer sync
+    /// rectangles on DRM dumb buffers) from an `800×480` RGBA8888 framebuffer and present it.
+    /// Passing an empty `rects` slice performs a full-screen present.
+    pub fn present_rgba8888_dirty(
+        &mut self,
+        rgba: &[u8],
+        rects: &[HwDirtyRect],
+    ) -> Result<(), HalStatus> {
+        if rgba.len() != HW_DISPLAY_RGBA_BYTES {
+            return Err(HalStatus::InvalidArg);
+        }
+        HalStatus::from_raw(self.inner.present_rgba8888_dirty(rgba, rects)).into_result()
+    }
+
     /// Return the underlying DRM or framebuffer file descriptor.
     #[inline]
     pub fn fd(&self) -> i32 {
         self.inner.fd()
     }
 
-    /// Explicitly close the display handle (drops DRM master and unmaps buffers).
+    /// Explicitly close the display handle (drops DRM master before freeing buffers).
     #[inline]
     pub fn close(self) {
         drop(self);
@@ -401,13 +484,42 @@ impl HwPanel {
         HalStatus::from_raw(self.inner.xfer(tx_in, rx_out)).into_result()
     }
 
+    /// Execute one panel exchange and return the total elapsed microseconds spent waiting
+    /// on `XREADY2` and transferring so callers can sleep only the remaining `3 ms` budget.
+    #[inline]
+    pub fn xfer_timed(
+        &mut self,
+        tx_in: &[u8; 128],
+        rx_out: &mut [u8; 128],
+    ) -> Result<u32, HalStatus> {
+        let (rc, elapsed_us) = self.inner.xfer_timed(tx_in, rx_out);
+        HalStatus::from_raw(rc).into_result()?;
+        Ok(elapsed_us)
+    }
+
     /// Return the underlying panel `spidev` file descriptor.
     #[inline]
     pub fn fd(&self) -> i32 {
         self.inner.fd()
     }
 
-    /// Send HardMute (`TX[102]=1`) and close the panel SPI + GPIO handles.
+    /// Controls whether `Drop` / `close()` preserves `Standby ACK` (`TX[103]=1`) in the final
+    /// multi-frame `XREADY2`-gated HardMute shutdown sequence during `poweroff`.
+    #[inline]
+    pub fn set_standby_on_close(&mut self, standby_ack: bool) {
+        self.inner.set_standby_on_close(standby_ack);
+    }
+
+    /// Close the panel SPI + GPIO handles with explicit `standby_ack` (`TX[103]`) selection so
+    /// `poweroff` never overwrites `TX[103]=1` with `0`.
+    #[inline]
+    pub fn close_with_standby(mut self, standby_ack: bool) {
+        self.inner.set_standby_on_close(standby_ack);
+        drop(self);
+    }
+
+    /// Send `>= 4` `XREADY2`-gated HardMute frames (`TX[102]=1`, preserving any latched `TX[103]=1`)
+    /// and close the panel handles.
     #[inline]
     pub fn close(self) {
         drop(self);
@@ -420,7 +532,8 @@ pub struct HwStrip {
 }
 
 impl HwStrip {
-    /// Open `AD7147` touch strip (`SPI_MODE_3`, 32 bpw, 1.5 MHz, 1 register per CS frame).
+    /// Open `AD7147` touch strip (`SPI_MODE_3`, 32 bpw, 1.5 MHz, 1 register per CS frame,
+    /// fail-closed `DEVID` `0x147x` verification).
     pub fn open(spidev_path: Option<&str>) -> Result<Self, HalStatus> {
         let mut spi_buf = [0u8; MAX_STACK_PATH_LEN + 1];
         let spi_len = validate_optional_path(spidev_path, &mut spi_buf)?;
@@ -431,7 +544,7 @@ impl HwStrip {
             .ok_or(HalStatus::SysError)
     }
 
-    /// Read decoded touch-strip position (`0..=127`) and contact flag via 1-reg-per-CS SPI frames.
+    /// Read ambient-delta, edge-glitch-filtered touch-strip position (`0..=127`) and contact flag.
     pub fn read_pos(&mut self) -> Result<(u8, bool), HalStatus> {
         let (rc, pos, contact) = self.inner.read_pos();
         HalStatus::from_raw(rc).into_result()?;
@@ -458,6 +571,7 @@ pub struct HwDac {
 
 impl HwDac {
     /// Open `DAC7811` (`SPI_MODE_1`, 8 bpw, 1.5 MHz) and hold `SEL_xDSF_THRU` at `0` (`ERR-11`).
+    /// Tolerates `-EBUSY` when the kernel DTS `dsf-thru-hog` already holds `SEL_xDSF_THRU=0`.
     pub fn open(
         spidev_path: Option<&str>,
         gpiochip_path: Option<&str>,
@@ -518,7 +632,8 @@ impl HwAlsa {
         hw_alsa_find_card_by_name(card_name)
     }
 
-    /// Open `ak4458audio` device `0` playback (`16ch S16_LE TDM256`) via raw kernel PCM ioctls.
+    /// Open `ak4458audio` device `0` playback (`16ch S16_LE TDM256`, blocking `RW_INTERLEAVED`,
+    /// prefilled with `periods - 1` silence blocks) via raw kernel PCM ioctls.
     pub fn open_tdm16(rate_hz: u32, period_frames: u32, periods: u32) -> Result<Self, HalStatus> {
         if rate_hz == 0 || period_frames == 0 || periods < 2 {
             return Err(HalStatus::InvalidArg);
@@ -528,7 +643,7 @@ impl HwAlsa {
             .ok_or(HalStatus::SysError)
     }
 
-    /// Optionally open unlinked `ak4452audio` streams (master `0p`/`0c` before slave `1p`/`1c`).
+    /// Open unlinked `O_NONBLOCK` `ak4452audio` streams (master `0p`/`0c` before slave `1p`/`1c`).
     #[inline]
     pub fn open_ak4452_streams(
         &mut self,
@@ -546,7 +661,30 @@ impl HwAlsa {
         .into_result()
     }
 
-    /// Write interleaved 16-channel `S16_LE` frames with automatic `-EPIPE` XRUN recovery.
+    /// Explicitly start all opened Triple-SSI ALSA streams in mandatory master-first order
+    /// (`ak4452,0p -> ak4452,0c -> ak4452,1p -> ak4452,1c -> ak4458,0p`).
+    #[inline]
+    pub fn start_streams(&mut self) -> Result<(), HalStatus> {
+        HalStatus::from_raw(self.inner.start_streams()).into_result()
+    }
+
+    /// Cap capture ring drift on `capture_stream_idx` (`HW_ALSA_CAPTURE_LINEIN` or
+    /// `HW_ALSA_CAPTURE_P6_RETURN`) to `<= max_lag_periods` (`<= 2` typical) via
+    /// `SNDRV_PCM_IOCTL_FORWARD` (or zero-syscall mapped control page), returning skipped frames.
+    #[inline]
+    pub fn forward_capture(
+        &mut self,
+        capture_stream_idx: u32,
+        max_lag_periods: u32,
+    ) -> Result<u32, HalStatus> {
+        let (rc, skipped) = self
+            .inner
+            .forward_capture(capture_stream_idx, max_lag_periods);
+        HalStatus::from_raw(rc).into_result()?;
+        Ok(skipped)
+    }
+
+    /// Write interleaved 16-channel `S16_LE` frames with automatic `-EPIPE` prefill+restart recovery.
     /// Returns the number of XRUN recoveries triggered during this write.
     pub fn write_tdm16(&mut self, interleaved: &[i16], frames: u32) -> Result<u32, HalStatus> {
         let Some(needed_samples) = (frames as usize).checked_mul(HW_ALSA_TDM16_CHANNELS) else {
@@ -556,6 +694,74 @@ impl HwAlsa {
             return Err(HalStatus::InvalidArg);
         }
         let (rc, xruns) = self.inner.write_tdm16(interleaved, frames);
+        HalStatus::from_raw(rc).into_result()?;
+        Ok(xruns)
+    }
+
+    /// Non-blocking write of stereo `S24_LE` frames to `hw:ak4452audio,0` playback (Phones).
+    pub fn write_ak4452_phones(
+        &mut self,
+        interleaved_s24: &[i32],
+        frames: u32,
+    ) -> Result<u32, HalStatus> {
+        let Some(needed_samples) = (frames as usize).checked_mul(HW_ALSA_STEREO_CHANNELS) else {
+            return Err(HalStatus::InvalidArg);
+        };
+        if interleaved_s24.len() < needed_samples {
+            return Err(HalStatus::InvalidArg);
+        }
+        let (rc, xruns) = self.inner.write_ak4452_phones(interleaved_s24, frames);
+        HalStatus::from_raw(rc).into_result()?;
+        Ok(xruns)
+    }
+
+    /// Non-blocking read of stereo `S24_LE` frames from `hw:ak4452audio,0` capture (Line-In).
+    pub fn read_ak4452_linein(
+        &mut self,
+        interleaved_s24: &mut [i32],
+        frames: u32,
+    ) -> Result<u32, HalStatus> {
+        let Some(needed_samples) = (frames as usize).checked_mul(HW_ALSA_STEREO_CHANNELS) else {
+            return Err(HalStatus::InvalidArg);
+        };
+        if interleaved_s24.len() < needed_samples {
+            return Err(HalStatus::InvalidArg);
+        }
+        let (rc, xruns) = self.inner.read_ak4452_linein(interleaved_s24, frames);
+        HalStatus::from_raw(rc).into_result()?;
+        Ok(xruns)
+    }
+
+    /// Non-blocking write of stereo `S24_LE` frames to `hw:ak4452audio,1` playback (Prophet-6 Send).
+    pub fn write_ak4452_p6_send(
+        &mut self,
+        interleaved_s24: &[i32],
+        frames: u32,
+    ) -> Result<u32, HalStatus> {
+        let Some(needed_samples) = (frames as usize).checked_mul(HW_ALSA_STEREO_CHANNELS) else {
+            return Err(HalStatus::InvalidArg);
+        };
+        if interleaved_s24.len() < needed_samples {
+            return Err(HalStatus::InvalidArg);
+        }
+        let (rc, xruns) = self.inner.write_ak4452_p6_send(interleaved_s24, frames);
+        HalStatus::from_raw(rc).into_result()?;
+        Ok(xruns)
+    }
+
+    /// Non-blocking read of stereo `S24_LE` frames from `hw:ak4452audio,1` capture (Prophet-6 Return).
+    pub fn read_ak4452_p6_return(
+        &mut self,
+        interleaved_s24: &mut [i32],
+        frames: u32,
+    ) -> Result<u32, HalStatus> {
+        let Some(needed_samples) = (frames as usize).checked_mul(HW_ALSA_STEREO_CHANNELS) else {
+            return Err(HalStatus::InvalidArg);
+        };
+        if interleaved_s24.len() < needed_samples {
+            return Err(HalStatus::InvalidArg);
+        }
+        let (rc, xruns) = self.inner.read_ak4452_p6_return(interleaved_s24, frames);
         HalStatus::from_raw(rc).into_result()?;
         Ok(xruns)
     }
@@ -571,6 +777,72 @@ impl HwAlsa {
     pub fn close(self) {
         drop(self);
     }
+}
+
+/// Resolve a `GPIO_V2` chip path and line offset by DTS `line_name` or fallback `chip_label`
+/// (e.g., `"20ac000.gpio"`), strictly enforcing `H-05` (`GPIO3_IO29` / pin 93 forbidden).
+/// Writes the resolved UTF-8 chip path into `out_chip_buf` and returns `(path_len, line_offset)`.
+pub fn hw_gpio_find_line(
+    line_name: Option<&str>,
+    fallback_label: Option<&str>,
+    fallback_offset: u32,
+    out_chip_buf: &mut [u8],
+) -> Result<(usize, u32), HalStatus> {
+    let mut name_buf = [0u8; MAX_STACK_TOKEN_LEN + 1];
+    let mut label_buf = [0u8; MAX_STACK_TOKEN_LEN + 1];
+    let name_len = match line_name {
+        None | Some("") => None,
+        Some(s) => Some(copy_cstr(s, &mut name_buf).ok_or(HalStatus::InvalidArg)?),
+    };
+    let label_len = match fallback_label {
+        None | Some("") => None,
+        Some(s) => Some(copy_cstr(s, &mut label_buf).ok_or(HalStatus::InvalidArg)?),
+    };
+    let (rc, written_len, offset) = ffi::hw_gpio_find_line_cstr(
+        name_len.map(|n| &name_buf[..n]),
+        label_len.map(|n| &label_buf[..n]),
+        fallback_offset,
+        out_chip_buf,
+    );
+    HalStatus::from_raw(rc).into_result()?;
+    Ok((written_len, offset))
+}
+
+/// Set a `GPIO_V2` output line safely, strictly enforcing `H-05` (`GPIO3_IO29` / pin 93 forbidden)
+/// and `ERR-11` (`SEL_xDSF_THRU` / `GPIO5_IO05` / pin 133 = `0` only).
+pub fn hw_gpio_set_output_line(
+    gpiochip_path: &str,
+    line: u32,
+    high: bool,
+) -> Result<(), HalStatus> {
+    let mut path_buf = [0u8; MAX_STACK_PATH_LEN + 1];
+    let Some(len) = copy_cstr(gpiochip_path, &mut path_buf) else {
+        return Err(HalStatus::InvalidArg);
+    };
+    HalStatus::from_raw(ffi::hw_gpio_set_output_line_cstr(
+        &path_buf[..len],
+        line,
+        high,
+    ))
+    .into_result()
+}
+
+/// Toggle analog input limiter `LMT_xOFF_ON` (`GPIO5_IO06` / `"LMT_xOFF_ON"`) via `GPIO_V2`.
+#[inline]
+pub fn hw_gpio_set_limiter(enabled: bool) -> Result<(), HalStatus> {
+    HalStatus::from_raw(ffi::hw_gpio_set_limiter(enabled)).into_result()
+}
+
+/// Toggle DIN MIDI THRU switch `MIDI_PASS` (`GPIO1_IO05` / `"MIDI_PASS"`) via `GPIO_V2`.
+#[inline]
+pub fn hw_gpio_set_midi_pass(enabled: bool) -> Result<(), HalStatus> {
+    HalStatus::from_raw(ffi::hw_gpio_set_midi_pass(enabled)).into_result()
+}
+
+/// Reset `MIDI_PASS` to `0` and release held `GPIO_V2` output line descriptors cleanly on exit.
+#[inline]
+pub fn hw_gpio_release_all() {
+    ffi::hw_gpio_release_all();
 }
 
 /// Pure `/proc/asound/cards` buffer parser matching `[card_name]` strictly.
@@ -616,6 +888,215 @@ pub fn hw_rt_set_fifo(prio: i32) -> Result<(), HalStatus> {
 #[inline]
 pub fn hw_sleep_us(us: u32) -> Result<(), HalStatus> {
     HalStatus::from_raw(ffi::hw_sleep_us(us)).into_result()
+}
+
+/// Pure parser for Linux thermal sysfs strings, auto-scaling degrees C (`|v| < 1000`) to
+/// millidegrees C within `[-50_000, 150_000]`.
+pub fn hw_parse_thermal_millic_buf(text: &str) -> Result<i32, HalStatus> {
+    let (rc, millic) = ffi::hw_parse_thermal_millic_buf(text.as_bytes());
+    HalStatus::from_raw(rc).into_result()?;
+    Ok(millic)
+}
+
+/// Read SoC temperature in millidegrees C from `/sys/class/thermal/thermal_zone0/temp`
+/// (or custom `sysfs_path`), auto-scaling degrees vs millidegrees.
+pub fn hw_read_thermal_millic(sysfs_path: Option<&str>) -> Result<i32, HalStatus> {
+    let mut path_buf = [0u8; MAX_STACK_PATH_LEN + 1];
+    let path_len = validate_optional_path(sysfs_path, &mut path_buf)?;
+    let path_slice = path_len.map(|n| &path_buf[..n]);
+    let (rc, millic) = ffi::hw_read_thermal_millic_cstr(path_slice);
+    HalStatus::from_raw(rc).into_result()?;
+    Ok(millic)
+}
+
+/// Passive `GPIO_V2` read of `USBPWR_OC` (`GPIO4_IO14` / `"USBPWR_OC"`, active-LOW).
+/// Returns `Ok(true)` when USB-A over-current fault is asserted.
+pub fn hw_read_usb_overcurrent(gpiochip_path: Option<&str>, line: u32) -> Result<bool, HalStatus> {
+    let mut path_buf = [0u8; MAX_STACK_PATH_LEN + 1];
+    let path_len = validate_optional_path(gpiochip_path, &mut path_buf)?;
+    let Ok(line_i32) = i32::try_from(line) else {
+        return Err(HalStatus::InvalidArg);
+    };
+    if gpio_line_is_forbidden(None, line_i32) {
+        return Err(HalStatus::ForbiddenPath);
+    }
+    let path_slice = path_len.map(|n| &path_buf[..n]);
+    let (rc, fault) = ffi::hw_read_usb_overcurrent_cstr(path_slice, line);
+    HalStatus::from_raw(rc).into_result()?;
+    Ok(fault)
+}
+
+/// RAII handle around POSIX `dlopen`/`dlsym`/`dlclose` (zero external crate dependencies).
+pub struct SysDynLib {
+    inner: ffi::SysDynLibHandle,
+}
+
+impl SysDynLib {
+    /// Load a shared library (`RTLD_NOW | (RTLD_GLOBAL | RTLD_LOCAL)`), rejecting forbidden paths.
+    pub fn open(path: &str, global_syms: bool) -> Result<Self, HalStatus> {
+        if path.is_empty() {
+            return Err(HalStatus::InvalidArg);
+        }
+        if is_forbidden_device_path(path) {
+            return Err(HalStatus::ForbiddenPath);
+        }
+        let mut path_buf = [0u8; MAX_STACK_PATH_LEN + 1];
+        let Some(len) = copy_cstr(path, &mut path_buf) else {
+            return Err(HalStatus::InvalidArg);
+        };
+        ffi::SysDynLibHandle::open(&path_buf[..len], global_syms)
+            .map(|inner| Self { inner })
+            .ok_or(HalStatus::SysError)
+    }
+
+    /// Resolve a symbol by NUL-free ASCII name via `dlsym`.
+    pub fn symbol(&self, name: &str) -> Option<core::ptr::NonNull<core::ffi::c_void>> {
+        let mut sym_buf = [0u8; MAX_STACK_TOKEN_LEN + 1];
+        let len = copy_cstr(name, &mut sym_buf)?;
+        self.inner.symbol(&sym_buf[..len])
+    }
+
+    /// Explicitly unload the dynamic library (`dlclose`).
+    #[inline]
+    pub fn close(self) {
+        drop(self);
+    }
+}
+
+/// Available and total filesystem capacity reported by `statvfs(2)`.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct FsSpaceStats {
+    pub avail_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// Query filesystem available and total capacity in bytes via `statvfs(2)`.
+pub fn sys_statvfs(path: &str) -> Result<FsSpaceStats, HalStatus> {
+    if path.is_empty() {
+        return Err(HalStatus::InvalidArg);
+    }
+    if is_forbidden_device_path(path) {
+        return Err(HalStatus::ForbiddenPath);
+    }
+    let mut path_buf = [0u8; MAX_STACK_PATH_LEN + 1];
+    let Some(len) = copy_cstr(path, &mut path_buf) else {
+        return Err(HalStatus::InvalidArg);
+    };
+    let (rc, avail_bytes, total_bytes) = ffi::sys_statvfs_bytes_cstr(&path_buf[..len]);
+    HalStatus::from_raw(rc).into_result()?;
+    Ok(FsSpaceStats {
+        avail_bytes,
+        total_bytes,
+    })
+}
+
+/// Outcome returned by `sys_futex_wait`.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum FutexWaitOutcome {
+    /// Woken by `sys_futex_wake` (or `EINTR`).
+    Woken,
+    /// Atomic word no longer matched `expected` (`EAGAIN`) before sleeping.
+    ValueChanged,
+    /// Wait exceeded `timeout_us` (`ETIMEDOUT`).
+    TimedOut,
+}
+
+/// Block on `word` while `*word == expected` via Linux `FUTEX_WAIT_PRIVATE`.
+/// Pass `timeout_us = None` (or `Some(0)`) to wait without a timeout.
+pub fn sys_futex_wait(
+    word: &core::sync::atomic::AtomicU32,
+    expected: u32,
+    timeout_us: Option<u32>,
+) -> Result<FutexWaitOutcome, HalStatus> {
+    let rc = ffi::sys_futex_wait(word, expected, timeout_us.unwrap_or(0));
+    match rc {
+        0 => Ok(FutexWaitOutcome::Woken),
+        1 => Ok(FutexWaitOutcome::ValueChanged),
+        2 => Ok(FutexWaitOutcome::TimedOut),
+        err => Err(HalStatus::from_raw(err)),
+    }
+}
+
+/// Wake up to `max_waiters` threads sleeping on `word` via Linux `FUTEX_WAKE_PRIVATE`.
+pub fn sys_futex_wake(
+    word: &core::sync::atomic::AtomicU32,
+    max_waiters: u32,
+) -> Result<u32, HalStatus> {
+    let rc = ffi::sys_futex_wake(word, max_waiters);
+    if rc >= 0 {
+        Ok(rc as u32)
+    } else {
+        Err(HalStatus::from_raw(rc))
+    }
+}
+
+/// Set calling thread scheduling policy to `SCHED_FIFO` with priority `prio` (`1..=99`).
+#[inline]
+pub fn sys_sched_set_fifo(prio: i32) -> Result<(), HalStatus> {
+    HalStatus::from_raw(ffi::sys_sched_set_fifo(prio)).into_result()
+}
+
+/// Reset calling thread scheduling policy to `SCHED_OTHER` (`priority = 0`).
+#[inline]
+pub fn sys_sched_set_other() -> Result<(), HalStatus> {
+    HalStatus::from_raw(ffi::sys_sched_set_other()).into_result()
+}
+
+/// Flush all dirty kernel filesystem caches via Linux `sync(2)`.
+#[inline]
+pub fn sys_sync_all() -> Result<(), HalStatus> {
+    HalStatus::from_raw(ffi::sys_sync_all()).into_result()
+}
+
+/// Remount `mountpoint` read-only via `mount(NULL, mountpoint, NULL, MS_REMOUNT | MS_RDONLY, NULL)`.
+pub fn sys_remount_readonly(mountpoint: &str) -> Result<(), HalStatus> {
+    let mut path_buf = [0u8; MAX_STACK_PATH_LEN + 1];
+    let Some(len) = copy_cstr(mountpoint, &mut path_buf) else {
+        return Err(HalStatus::InvalidArg);
+    };
+    HalStatus::from_raw(ffi::sys_remount_readonly_cstr(&path_buf[..len])).into_result()
+}
+
+/// Remount `mountpoint` read-write via `mount(NULL, mountpoint, NULL, MS_REMOUNT, NULL)`.
+pub fn sys_remount_readwrite(mountpoint: &str) -> Result<(), HalStatus> {
+    let mut path_buf = [0u8; MAX_STACK_PATH_LEN + 1];
+    let Some(len) = copy_cstr(mountpoint, &mut path_buf) else {
+        return Err(HalStatus::InvalidArg);
+    };
+    HalStatus::from_raw(ffi::sys_remount_readwrite_cstr(&path_buf[..len])).into_result()
+}
+
+/// Cleanly unmount `mountpoint` via `umount2(mountpoint, 0)` (NEVER lazy detach).
+pub fn sys_umount_clean(mountpoint: &str) -> Result<(), HalStatus> {
+    let mut path_buf = [0u8; MAX_STACK_PATH_LEN + 1];
+    let Some(len) = copy_cstr(mountpoint, &mut path_buf) else {
+        return Err(HalStatus::InvalidArg);
+    };
+    HalStatus::from_raw(ffi::sys_umount_clean_cstr(&path_buf[..len])).into_result()
+}
+
+/// Bind or unbind a USB Mass Storage gadget LUN backing file (`lun_file`), strictly enforcing
+/// partition-only backing (`/dev/mmcblk<d>p<1..=15>`, `/dev/sd<a..=z><1..=15>`, or `""` to unbind)
+/// and rejecting raw disks (`/dev/mmcblk0`), `boot0`/`boot1`/`rpmb`, `/dev/mtd*`, `/dev/ubi*`, `/dev/mem`.
+pub fn sys_usb_gadget_set_lun(lun_file: &str, backing_partition: &str) -> Result<(), HalStatus> {
+    let mut lun_buf = [0u8; MAX_STACK_PATH_LEN + 1];
+    let Some(lun_len) = copy_cstr(lun_file, &mut lun_buf) else {
+        return Err(HalStatus::InvalidArg);
+    };
+    let mut backing_buf = [0u8; MAX_STACK_TOKEN_LEN + 1];
+    let backing_slice: &[u8] = if backing_partition.is_empty() {
+        &[0u8]
+    } else {
+        let Some(blen) = copy_cstr(backing_partition, &mut backing_buf) else {
+            return Err(HalStatus::ForbiddenPath);
+        };
+        &backing_buf[..blen]
+    };
+    HalStatus::from_raw(ffi::sys_usb_gadget_set_lun_cstr(
+        &lun_buf[..lun_len],
+        backing_slice,
+    ))
+    .into_result()
 }
 
 #[cfg(test)]
@@ -1157,5 +1638,369 @@ mod tests {
 
         assert_eq!(hw_sleep_us(0), Ok(()));
         assert_eq!(hw_sleep_us(500), Ok(()));
+    }
+
+    #[test]
+    fn shutdown_frame_preserves_standby_ack_and_sigterm_flag_api_works() {
+        let mute_only = build_shutdown_frame(false, false);
+        assert_eq!(mute_only, crash_guard_build_hard_mute_frame(false));
+        assert_eq!(mute_only[102], 1);
+        assert_eq!(mute_only[103], 0);
+        assert_eq!(mute_only[119], 0xAA);
+
+        let standby = build_shutdown_frame(true, false);
+        assert_eq!(standby[0], 0x02);
+        assert_eq!(standby[102], 1);
+        assert_eq!(standby[103], 1);
+        assert_eq!(standby[110], 1);
+        assert_eq!(standby[119], 0xAA);
+        let crc = u16::from_le_bytes([standby[124], standby[125]]);
+        assert_eq!(crc, crc16_x25(&standby[..124]));
+
+        let mut standby_swab = build_shutdown_frame(true, true);
+        swab32_inplace(&mut standby_swab);
+        assert_eq!(standby_swab, standby);
+
+        shutdown_clear();
+        assert!(!shutdown_requested());
+        assert_eq!(shutdown_signal(), 0);
+    }
+
+    #[test]
+    fn gpio_v2_limiter_midi_and_usb_oc_enforce_h05_and_err11() {
+        // H-05: pin 93 / gpiochip2 line 29 strictly rejected.
+        assert_eq!(
+            hw_gpio_set_output_line("/dev/gpiochip2", 29, false),
+            Err(HalStatus::ForbiddenPath)
+        );
+        assert_eq!(
+            hw_gpio_set_output_line("/dev/gpiochip4", 93, false),
+            Err(HalStatus::ForbiddenPath)
+        );
+        // ERR-11: SEL_xDSF_THRU (gpiochip4 line 5 / pin 133) rejects high=true!
+        assert_eq!(
+            hw_gpio_set_output_line("/dev/gpiochip4", 5, true),
+            Err(HalStatus::ForbiddenPath)
+        );
+        assert_eq!(
+            hw_gpio_set_output_line("/dev/gpiochip0", 133, true),
+            Err(HalStatus::ForbiddenPath)
+        );
+        // ZERO-FLASH / legacy gpiodrv rejected.
+        assert_eq!(
+            hw_gpio_set_output_line("/dev/gpiodrv", 6, true), // safety-guard-literal
+            Err(HalStatus::ForbiddenPath)
+        );
+        assert_eq!(
+            hw_gpio_set_output_line("/dev/mtd0", 6, false),
+            Err(HalStatus::ForbiddenPath)
+        );
+        assert_eq!(
+            hw_gpio_set_output_line("", 6, false),
+            Err(HalStatus::InvalidArg)
+        );
+
+        // On host without physical gpiochip4/gpiochip0, limiter & MIDI pass fail gracefully.
+        let _ = hw_gpio_set_limiter(false);
+        let _ = hw_gpio_set_midi_pass(false);
+        hw_gpio_release_all();
+
+        // USB over-current probe enforces H-05 and forbidden paths.
+        assert_eq!(
+            hw_read_usb_overcurrent(Some("/dev/gpiochip2"), 29),
+            Err(HalStatus::ForbiddenPath)
+        );
+        assert_eq!(
+            hw_read_usb_overcurrent(Some("/dev/mtd0"), 14),
+            Err(HalStatus::ForbiddenPath)
+        );
+        assert_eq!(
+            hw_read_usb_overcurrent(Some("/dev/sp16_nonexistent_gpio3"), 14),
+            Err(HalStatus::SysError)
+        );
+    }
+
+    #[test]
+    fn thermal_parser_auto_scales_deg_and_millideg_and_reads_sysfs_file() {
+        assert_eq!(hw_parse_thermal_millic_buf("43400\n"), Ok(43_400));
+        assert_eq!(hw_parse_thermal_millic_buf("  52100 \r\n"), Ok(52_100));
+        assert_eq!(hw_parse_thermal_millic_buf("43\n"), Ok(43_000));
+        assert_eq!(hw_parse_thermal_millic_buf("-5\n"), Ok(-5_000));
+        assert_eq!(hw_parse_thermal_millic_buf("-12500"), Ok(-12_500));
+        assert_eq!(hw_parse_thermal_millic_buf("0"), Ok(0));
+
+        assert_eq!(hw_parse_thermal_millic_buf(""), Err(HalStatus::InvalidArg));
+        assert_eq!(
+            hw_parse_thermal_millic_buf("abc"),
+            Err(HalStatus::InvalidArg)
+        );
+        assert_eq!(
+            hw_parse_thermal_millic_buf("43400C"),
+            Err(HalStatus::InvalidArg)
+        );
+        assert_eq!(
+            hw_parse_thermal_millic_buf("200000"),
+            Err(HalStatus::InvalidArg)
+        );
+
+        assert_eq!(
+            hw_read_thermal_millic(Some("/dev/mtd0")),
+            Err(HalStatus::ForbiddenPath)
+        );
+
+        let pid = std::process::id();
+        let temp_file = std::env::temp_dir().join(std::format!("sp16_thermal_test_{pid}.txt"));
+        assert!(std::fs::write(&temp_file, "46750\n").is_ok());
+        if let Some(p) = temp_file.to_str() {
+            assert_eq!(hw_read_thermal_millic(Some(p)), Ok(46_750));
+        }
+        let _ = std::fs::remove_file(&temp_file);
+    }
+
+    #[test]
+    fn sys_os_helpers_dlopen_statvfs_futex_and_sched_work() {
+        // 1. statvfs(2) on "/" reports non-zero capacity and rejects forbidden paths.
+        assert_eq!(sys_statvfs(""), Err(HalStatus::InvalidArg));
+        assert_eq!(sys_statvfs("/dev/mtd0"), Err(HalStatus::ForbiddenPath));
+        let root_stats = sys_statvfs("/");
+        assert!(root_stats.is_ok());
+        if let Ok(stats) = root_stats {
+            assert!(stats.total_bytes > 0);
+            assert!(stats.avail_bytes <= stats.total_bytes);
+        }
+
+        // 2. dlopen/dlsym/dlclose rejects forbidden/missing paths and resolves libc symbol.
+        assert!(matches!(
+            SysDynLib::open("", false),
+            Err(HalStatus::InvalidArg)
+        ));
+        assert!(matches!(
+            SysDynLib::open("/dev/mtd0", false),
+            Err(HalStatus::ForbiddenPath)
+        ));
+        assert!(matches!(
+            SysDynLib::open("/nonexistent/libsp16_missing.so", false),
+            Err(HalStatus::SysError)
+        ));
+        let libc = SysDynLib::open("libc.so.6", false);
+        assert!(libc.is_ok());
+        if let Ok(lib) = libc {
+            assert!(lib.symbol("getpid").is_some());
+            assert!(lib.symbol("sp16_nonexistent_symbol_xyz").is_none());
+            lib.close();
+        }
+
+        // 3. Futex wait/wake: EAGAIN on mismatch, ETIMEDOUT on timeout, and cross-thread wake.
+        let word = core::sync::atomic::AtomicU32::new(7);
+        assert_eq!(
+            sys_futex_wait(&word, 99, Some(1_000)),
+            Ok(FutexWaitOutcome::ValueChanged)
+        );
+        let wait_start = std::time::Instant::now();
+        assert_eq!(
+            sys_futex_wait(&word, 7, Some(10_000)),
+            Ok(FutexWaitOutcome::TimedOut)
+        );
+        assert!(wait_start.elapsed() >= std::time::Duration::from_millis(4));
+        assert_eq!(sys_futex_wake(&word, 1), Ok(0));
+
+        let shared = std::sync::Arc::new(core::sync::atomic::AtomicU32::new(0));
+        let waiter_word = std::sync::Arc::clone(&shared);
+        let handle = std::thread::spawn(move || {
+            let mut outcome = Ok(FutexWaitOutcome::TimedOut);
+            for _ in 0..20 {
+                outcome = sys_futex_wait(&waiter_word, 0, Some(50_000));
+                if waiter_word.load(core::sync::atomic::Ordering::Acquire) != 0 {
+                    break;
+                }
+            }
+            outcome
+        });
+        let _ = hw_sleep_us(2_000);
+        shared.store(1, core::sync::atomic::Ordering::Release);
+        let _ = sys_futex_wake(&shared, 1);
+        let joined = handle.join();
+        assert!(joined.is_ok());
+        if let Ok(res) = joined {
+            assert!(matches!(
+                res,
+                Ok(FutexWaitOutcome::Woken | FutexWaitOutcome::ValueChanged)
+            ));
+        }
+
+        // 4. sched helpers validate bounds and allow SCHED_OTHER.
+        assert_eq!(sys_sched_set_fifo(0), Err(HalStatus::InvalidArg));
+        assert_eq!(sys_sched_set_fifo(100), Err(HalStatus::InvalidArg));
+        assert_eq!(sys_sched_set_other(), Ok(()));
+    }
+
+    #[test]
+    fn ad7147_devid_and_ambient_delta_centroid_reject_faults_and_baseline_bias() {
+        // DEVID check: only 0x1470..=0x147F are valid AD7147 silicon revisions.
+        assert!(ad7147_is_valid_devid(0x1470));
+        assert!(ad7147_is_valid_devid(0x1471));
+        assert!(ad7147_is_valid_devid(0x147F));
+        assert!(!ad7147_is_valid_devid(0x0000));
+        assert!(!ad7147_is_valid_devid(0xFFFF));
+        assert!(!ad7147_is_valid_devid(0x1460));
+        assert!(!ad7147_is_valid_devid(0x1480));
+
+        // Floating-HIGH MISO (0xFFFF or reserved bits 15:12 set) fails closed!
+        let zeros = [0u16; 12];
+        assert_eq!(
+            ad7147_compute_centroid(0xFFFF, &zeros, &zeros),
+            Err(HalStatus::SysError)
+        );
+        assert_eq!(
+            ad7147_compute_centroid(0x1001, &zeros, &zeros),
+            Err(HalStatus::SysError)
+        );
+
+        // No contact when mask == 0.
+        assert_eq!(
+            ad7147_compute_centroid(0x0000, &zeros, &zeros),
+            Ok((0, false))
+        );
+
+        // Large ambient baseline (~32000) with small touch delta (+500 on stage 7, +100 on stage 6):
+        // Positive delta centroid must sit near stage 7 (pos near 127, NOT crushed to midpoint ~55!).
+        let ambient = [32_000u16; 12];
+        let mut results = [32_000u16; 12];
+        results[0] = 32_000;
+        results[6] = 32_100;
+        results[7] = 32_500;
+        let top_res = ad7147_compute_centroid(0x00C0, &results, &ambient);
+        assert!(matches!(top_res, Ok((pos, true)) if pos >= 120));
+
+        // Touch strictly on stage 0 (bottom) -> pos == 0 (no bogus 0x7F - pos inversion!).
+        let mut bottom_results = [32_000u16; 12];
+        bottom_results[0] = 32_800;
+        assert_eq!(
+            ad7147_compute_centroid(0x0001, &bottom_results, &ambient),
+            Ok((0, true))
+        );
+
+        // Touch strictly on stage 7 (top of 8-stage strip) -> pos == 127.
+        let mut single_top = [32_000u16; 12];
+        single_top[7] = 32_800;
+        assert_eq!(
+            ad7147_compute_centroid(0x0080, &single_top, &ambient),
+            Ok((127, true))
+        );
+    }
+
+    #[test]
+    fn gpio_find_line_enforces_h05_and_storage_usb_lun_helpers_work() {
+        let mut chip_buf = [0u8; 64];
+        // H-05 strictly rejected before scanning any gpiochip.
+        assert_eq!(
+            hw_gpio_find_line(Some("SABRESD_POWER_OFF"), None, 0, &mut chip_buf),
+            Err(HalStatus::ForbiddenPath)
+        );
+        assert_eq!(
+            hw_gpio_find_line(Some("GPIO3_IO29"), None, 0, &mut chip_buf),
+            Err(HalStatus::ForbiddenPath)
+        );
+        assert_eq!(
+            hw_gpio_find_line(None, Some("20a4000.gpio"), 29, &mut chip_buf),
+            Err(HalStatus::ForbiddenPath)
+        );
+        assert_eq!(
+            hw_gpio_find_line(None, Some("20ac000.gpio"), 93, &mut chip_buf),
+            Err(HalStatus::ForbiddenPath)
+        );
+        assert_eq!(
+            hw_gpio_find_line(None, None, 5, &mut chip_buf),
+            Err(HalStatus::InvalidArg)
+        );
+
+        // HwDirtyRect ABI size check (4 x u16 = 8 bytes).
+        assert_eq!(core::mem::size_of::<HwDirtyRect>(), 8);
+
+        // Real sync(2) succeeds cleanly.
+        assert_eq!(sys_sync_all(), Ok(()));
+
+        // Remount / clean-umount reject forbidden paths and invalid arguments fail-closed.
+        assert_eq!(sys_remount_readonly(""), Err(HalStatus::InvalidArg));
+        assert_eq!(
+            sys_remount_readonly("relative/path"),
+            Err(HalStatus::InvalidArg)
+        );
+        assert_eq!(
+            sys_remount_readonly("/mnt/../etc"),
+            Err(HalStatus::InvalidArg)
+        );
+        assert_eq!(
+            sys_remount_readonly("/dev/mtd0"),
+            Err(HalStatus::ForbiddenPath)
+        );
+        assert_eq!(
+            sys_remount_readwrite("/dev/mmcblk0"),
+            Err(HalStatus::ForbiddenPath)
+        );
+        assert_eq!(sys_umount_clean("/dev/ubi0"), Err(HalStatus::ForbiddenPath));
+
+        // USB Mass Storage LUN backing validator & file writer.
+        assert!(is_valid_usb_lun_backing(""));
+        assert!(is_valid_usb_lun_backing("/dev/mmcblk0p1"));
+        assert!(is_valid_usb_lun_backing("/dev/mmcblk1p2"));
+        assert!(is_valid_usb_lun_backing("/dev/sda1"));
+        assert!(is_valid_usb_lun_backing("/dev/sdb15"));
+
+        for bad in [
+            "/dev/mmcblk0",
+            "/dev/mmcblk0p0",
+            "/dev/mmcblk0p16",
+            "/dev/mmcblk0boot0",
+            "/dev/mmcblk0boot1",
+            "/dev/mmcblk0rpmb",
+            "/dev/sda",
+            "/dev/sda0",
+            "/dev/mtd0",
+            "/dev/ubi0",
+            "/dev/mem",
+            "/dev/watchdog", // safety-guard-literal
+            "/dev/../dev/mmcblk0p1",
+        ] {
+            assert!(
+                !is_valid_usb_lun_backing(bad),
+                "expected USB LUN backing '{bad}' to be rejected"
+            );
+        }
+
+        // Test real file write & unbind against a temporary LUN file.
+        let pid = std::process::id();
+        let lun_path = std::env::temp_dir().join(std::format!("sp16_usb_lun_test_{pid}.txt"));
+        assert!(std::fs::write(&lun_path, "").is_ok());
+        if let Some(p) = lun_path.to_str() {
+            // Forbidden raw whole-disk export is rejected BEFORE writing!
+            assert_eq!(
+                sys_usb_gadget_set_lun(p, "/dev/mmcblk0"),
+                Err(HalStatus::ForbiddenPath)
+            );
+            assert_eq!(
+                sys_usb_gadget_set_lun(p, "/dev/mmcblk0boot0"),
+                Err(HalStatus::ForbiddenPath)
+            );
+            assert_eq!(
+                sys_usb_gadget_set_lun("/dev/mtd0", "/dev/mmcblk0p1"),
+                Err(HalStatus::ForbiddenPath)
+            );
+
+            // Valid partition bind writes exact partition path + newline.
+            assert_eq!(sys_usb_gadget_set_lun(p, "/dev/mmcblk0p1"), Ok(()));
+            assert_eq!(
+                std::fs::read_to_string(&lun_path).ok().as_deref(),
+                Some("/dev/mmcblk0p1\n")
+            );
+
+            // Empty string unbinds LUN cleanly ("\n").
+            assert_eq!(sys_usb_gadget_set_lun(p, ""), Ok(()));
+            assert_eq!(
+                std::fs::read_to_string(&lun_path).ok().as_deref(),
+                Some("\n")
+            );
+        }
+        let _ = std::fs::remove_file(&lun_path);
     }
 }

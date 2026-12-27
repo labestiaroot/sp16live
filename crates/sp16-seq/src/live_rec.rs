@@ -1,0 +1,470 @@
+use sp16_core::StepIdx;
+
+use crate::pattern::{
+    clamp_micro_offset, clamp_pitch_semitones, clamp_steps, clamp_velocity, PatternData, StepEvent,
+    StepKind, DEFAULT_STEP_DIV_PPQ, DEFAULT_VELOCITY, PPQ, STEP_TICKS,
+};
+
+pub const MAX_PRE_COUNT_BARS: u8 = 2;
+
+#[inline]
+pub const fn clamp_pre_count_bars(bars: u8) -> u8 {
+    if bars > MAX_PRE_COUNT_BARS {
+        MAX_PRE_COUNT_BARS
+    } else {
+        bars
+    }
+}
+
+/// Real-time recording step quantization grid.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+#[repr(u8)]
+pub enum RecordQuantize {
+    /// Unquantized micro-timed recording (captures exact `micro_offset_ticks` in `-120..=119`).
+    Off = 0,
+    /// Quantize to `1/4` notes (`960` ticks).
+    Quarter = 1,
+    /// Quantize to `1/8` notes (`480` ticks).
+    Eighth = 2,
+    /// Quantize to `1/16` notes (`240` ticks).
+    #[default]
+    Sixteenth = 3,
+    /// Quantize to `1/32` notes (`120` ticks; odd subdivisions stored via micro-offset on 1/16 grids).
+    ThirtySecond = 4,
+}
+
+impl RecordQuantize {
+    /// Returns quantization grid spacing in PPQ ticks, or `None` for unquantized (`Off`).
+    #[inline]
+    pub const fn grid_ticks(self) -> Option<i64> {
+        match self {
+            Self::Off => None,
+            Self::Quarter => Some(PPQ as i64),
+            Self::Eighth => Some((PPQ / 2) as i64),
+            Self::Sixteenth => Some((PPQ / 4) as i64),
+            Self::ThirtySecond => Some((PPQ / 8) as i64),
+        }
+    }
+
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::Quarter => "1/4",
+            Self::Eighth => "1/8",
+            Self::Sixteenth => "1/16",
+            Self::ThirtySecond => "1/32",
+        }
+    }
+}
+
+/// Live recording transport phase.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+#[repr(u8)]
+pub enum RecPhase {
+    #[default]
+    Idle = 0,
+    PreCount = 1,
+    Recording = 2,
+}
+
+/// Quantized step placement returned by [`quantize_tick_to_step`].
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct QuantizedStepPos {
+    pub step: StepIdx,
+    pub micro_offset_ticks: i16,
+}
+
+/// Maps an elapsed pattern-relative tick position to `(StepIdx, micro_offset_ticks)` under `quantize`.
+pub const fn quantize_tick_to_step(
+    rel_ticks: i64,
+    length_steps: u8,
+    step_div_ppq: i64,
+    quantize: RecordQuantize,
+) -> QuantizedStepPos {
+    let len = clamp_steps(length_steps) as i64;
+    let step_div = if step_div_ppq > 0 {
+        step_div_ppq
+    } else {
+        DEFAULT_STEP_DIV_PPQ
+    };
+    let pat_len = len * step_div;
+    let pos = rel_ticks.rem_euclid(pat_len);
+
+    match quantize.grid_ticks() {
+        None => {
+            // Unquantized: snap to nearest step and preserve exact signed micro-timing offset.
+            let nearest_unwrapped = (pos + (step_div / 2)) / step_div;
+            let nominal = nearest_unwrapped * step_div;
+            let raw_micro = pos - nominal;
+            let wrapped_step = nearest_unwrapped.rem_euclid(len) as u8;
+            QuantizedStepPos {
+                step: StepIdx::clamped(wrapped_step),
+                micro_offset_ticks: clamp_micro_offset(raw_micro as i16),
+            }
+        }
+        Some(q) => {
+            let mut snapped = ((pos + (q / 2)) / q) * q;
+            if snapped >= pat_len {
+                snapped = 0;
+            }
+            let step_u8 = (snapped / step_div).rem_euclid(len) as u8;
+            let rem = snapped - (step_u8 as i64) * step_div;
+            QuantizedStepPos {
+                step: StepIdx::clamped(step_u8),
+                micro_offset_ticks: clamp_micro_offset(rem as i16),
+            }
+        }
+    }
+}
+
+/// Input hit parameters captured from a live pad press or MIDI note-on.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct RecordHitInput {
+    pub velocity: u8,
+    pub pitch_semitones: i8,
+    pub gate_ticks: u16,
+}
+
+impl RecordHitInput {
+    #[inline]
+    pub const fn new(velocity: u8) -> Self {
+        Self {
+            velocity: clamp_velocity(velocity),
+            pitch_semitones: 0,
+            gate_ticks: STEP_TICKS as u16,
+        }
+    }
+
+    #[inline]
+    pub const fn with_pitch_and_gate(velocity: u8, pitch_semitones: i8, gate_ticks: u16) -> Self {
+        Self {
+            velocity: clamp_velocity(velocity),
+            pitch_semitones: clamp_pitch_semitones(pitch_semitones),
+            gate_ticks: if gate_ticks == 0 {
+                STEP_TICKS as u16
+            } else {
+                gate_ticks
+            },
+        }
+    }
+}
+
+impl Default for RecordHitInput {
+    #[inline]
+    fn default() -> Self {
+        Self::new(DEFAULT_VELOCITY)
+    }
+}
+
+/// Outcome of processing a live pad press through `LiveRecState` / `SequencerGrid`.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct RecordHitOutcome {
+    pub wrote_step: Option<StepIdx>,
+    pub erased_step: Option<StepIdx>,
+    pub started_sequencer: bool,
+    pub micro_offset_ticks: i16,
+}
+
+impl RecordHitOutcome {
+    #[inline]
+    pub const fn noop() -> Self {
+        Self {
+            wrote_step: None,
+            erased_step: None,
+            started_sequencer: false,
+            micro_offset_ticks: 0,
+        }
+    }
+}
+
+/// Pre-count countdown progress returned by [`LiveRecState::advance_precount`].
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct PreCountTickResult {
+    pub pre_count_active: bool,
+    pub beat_fired: bool,
+    pub is_downbeat: bool,
+    pub beat_in_bar: u8,
+    pub bars_remaining: u8,
+    pub recording_started: bool,
+}
+
+impl PreCountTickResult {
+    #[inline]
+    pub const fn idle() -> Self {
+        Self {
+            pre_count_active: false,
+            beat_fired: false,
+            is_downbeat: false,
+            beat_in_bar: 0,
+            bars_remaining: 0,
+            recording_started: false,
+        }
+    }
+}
+
+/// Zero-allocation `#![no_std]` live recording, quantize, overdub, hold-ERASE, pre-count,
+/// and PAD-STARTS-SEQ controller.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct LiveRecState {
+    pub armed: bool,
+    pub overdub: bool,
+    pub erase_held: bool,
+    pub quantize: RecordQuantize,
+    pub pre_count_bars: u8,
+    pub pad_starts_seq: bool,
+    pub phase: RecPhase,
+    pub pre_count_elapsed_ticks: u64,
+    pub pre_count_total_ticks: u64,
+    pub last_erased_step: Option<StepIdx>,
+}
+
+impl LiveRecState {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            armed: false,
+            overdub: true,
+            erase_held: false,
+            quantize: RecordQuantize::Sixteenth,
+            pre_count_bars: 0,
+            pad_starts_seq: false,
+            phase: RecPhase::Idle,
+            pre_count_elapsed_ticks: 0,
+            pre_count_total_ticks: 0,
+            last_erased_step: None,
+        }
+    }
+
+    #[inline]
+    pub const fn set_quantize(&mut self, quantize: RecordQuantize) {
+        self.quantize = quantize;
+    }
+
+    #[inline]
+    pub const fn set_overdub(&mut self, overdub: bool) {
+        self.overdub = overdub;
+    }
+
+    #[inline]
+    pub const fn set_erase_held(&mut self, erase_held: bool) {
+        self.erase_held = erase_held;
+        if !erase_held {
+            self.last_erased_step = None;
+        }
+    }
+
+    #[inline]
+    pub const fn set_pre_count_bars(&mut self, bars: u8) {
+        self.pre_count_bars = clamp_pre_count_bars(bars);
+    }
+
+    #[inline]
+    pub const fn set_pad_starts_seq(&mut self, enabled: bool) {
+        self.pad_starts_seq = enabled;
+    }
+
+    #[inline]
+    pub const fn arm(&mut self) {
+        self.armed = true;
+    }
+
+    #[inline]
+    pub const fn disarm(&mut self) {
+        self.armed = false;
+        self.phase = RecPhase::Idle;
+        self.pre_count_elapsed_ticks = 0;
+        self.pre_count_total_ticks = 0;
+    }
+
+    /// Starts a live recording session with `0`, `1`, or `2` bars of pre-count countdown.
+    pub const fn begin_session(&mut self, bar_length_ticks: u64) {
+        self.armed = true;
+        let bars = clamp_pre_count_bars(self.pre_count_bars);
+        let safe_bar = if bar_length_ticks == 0 {
+            (PPQ as u64) * 4
+        } else {
+            bar_length_ticks
+        };
+        if bars == 0 {
+            self.phase = RecPhase::Recording;
+            self.pre_count_elapsed_ticks = 0;
+            self.pre_count_total_ticks = 0;
+        } else {
+            self.phase = RecPhase::PreCount;
+            self.pre_count_elapsed_ticks = 0;
+            self.pre_count_total_ticks = (bars as u64) * safe_bar;
+        }
+    }
+
+    #[inline]
+    pub const fn stop_session(&mut self) {
+        self.phase = RecPhase::Idle;
+        self.pre_count_elapsed_ticks = 0;
+        self.pre_count_total_ticks = 0;
+        self.last_erased_step = None;
+    }
+
+    #[inline]
+    pub const fn is_pre_counting(&self) -> bool {
+        matches!(self.phase, RecPhase::PreCount)
+            && self.pre_count_elapsed_ticks < self.pre_count_total_ticks
+    }
+
+    #[inline]
+    pub const fn is_recording_now(&self) -> bool {
+        self.armed && matches!(self.phase, RecPhase::Recording)
+    }
+
+    #[inline]
+    pub const fn pre_count_remaining_ticks(&self) -> u64 {
+        if self.is_pre_counting() {
+            self.pre_count_total_ticks
+                .saturating_sub(self.pre_count_elapsed_ticks)
+        } else {
+            0
+        }
+    }
+
+    /// Advances the pre-count bar countdown by `delta_ticks`.
+    ///
+    /// Emits metronome beat ticks and atomically transitions into `RecPhase::Recording`
+    /// once all pre-count bars have elapsed.
+    pub const fn advance_precount(
+        &mut self,
+        delta_ticks: u64,
+        bar_length_ticks: u64,
+        beat_ticks: u64,
+    ) -> PreCountTickResult {
+        if !self.is_pre_counting() {
+            return PreCountTickResult::idle();
+        }
+        let safe_beat = if beat_ticks == 0 {
+            PPQ as u64
+        } else {
+            beat_ticks
+        };
+        let safe_bar = if bar_length_ticks == 0 {
+            safe_beat * 4
+        } else {
+            bar_length_ticks
+        };
+
+        let prev = self.pre_count_elapsed_ticks;
+        let next = prev.saturating_add(delta_ticks);
+
+        // Beat 0 fires right as pre-count starts (`prev == 0 && delta_ticks > 0`), and every
+        // subsequent beat boundary `(prev / safe_beat) < (clamped_next / safe_beat)`.
+        let clamped_next = if next > self.pre_count_total_ticks {
+            self.pre_count_total_ticks
+        } else {
+            next
+        };
+
+        let beat_fired = if prev == 0 && delta_ticks > 0 {
+            true
+        } else if clamped_next < self.pre_count_total_ticks {
+            (prev / safe_beat) < (clamped_next / safe_beat)
+        } else {
+            false
+        };
+
+        if next >= self.pre_count_total_ticks {
+            self.pre_count_elapsed_ticks = self.pre_count_total_ticks;
+            self.phase = RecPhase::Recording;
+            return PreCountTickResult {
+                pre_count_active: false,
+                beat_fired,
+                is_downbeat: true,
+                beat_in_bar: 0,
+                bars_remaining: 0,
+                recording_started: true,
+            };
+        }
+
+        self.pre_count_elapsed_ticks = next;
+        let remaining = self.pre_count_total_ticks.saturating_sub(next);
+        let bars_remaining = remaining.div_ceil(safe_bar) as u8;
+        let beat_pos = if prev == 0 { 0 } else { next / safe_beat };
+        let beats_per_bar = if safe_bar >= safe_beat {
+            safe_bar / safe_beat
+        } else {
+            4
+        };
+        let beat_in_bar = (beat_pos % beats_per_bar) as u8;
+
+        PreCountTickResult {
+            pre_count_active: true,
+            beat_fired,
+            is_downbeat: beat_in_bar == 0,
+            beat_in_bar,
+            bars_remaining,
+            recording_started: false,
+        }
+    }
+
+    /// Advances pre-count countdown by `sample_frames` at `bpm_x100` & `sample_rate`.
+    pub const fn advance_precount_frames(
+        &mut self,
+        sample_frames: u32,
+        sample_rate: u32,
+        bpm_x100: u32,
+        bar_length_ticks: u64,
+    ) -> PreCountTickResult {
+        if !self.is_pre_counting() || sample_frames == 0 || sample_rate == 0 {
+            return PreCountTickResult::idle();
+        }
+        let clamped_bpm = crate::grid::clamp_bpm_x100(bpm_x100) as u128;
+        let num = (sample_frames as u128) * clamped_bpm * (PPQ as u128);
+        let den = 6_000u128 * (sample_rate as u128);
+        let delta_ticks = (num / den) as u64;
+        self.advance_precount(delta_ticks, bar_length_ticks, PPQ as u64)
+    }
+
+    /// Writes a live-recorded step into `PatternData` & `steps_mask` with velocity, pitch,
+    /// gate, and `micro_offset_ticks`. In overdub mode, existing P-locks on that step are preserved.
+    pub fn write_step(
+        pattern: Option<&mut PatternData>,
+        track_steps_mask: &mut u64,
+        step: StepIdx,
+        micro_offset_ticks: i16,
+        hit: RecordHitInput,
+        overdub: bool,
+    ) {
+        *track_steps_mask |= 1u64 << step.get();
+        if let Some(pat) = pattern {
+            let slot = pat.step_mut(step);
+            if !overdub {
+                *slot = StepEvent::empty();
+            }
+            slot.set_kind(StepKind::Full);
+            slot.set_velocity(hit.velocity);
+            slot.set_pitch_semitones(hit.pitch_semitones);
+            slot.set_micro_offset(micro_offset_ticks);
+            slot.gate_ticks = if hit.gate_ticks == 0 {
+                STEP_TICKS as u16
+            } else {
+                hit.gate_ticks
+            };
+        }
+    }
+
+    /// Clears a step under hold-ERASE in both `PatternData` and `steps_mask`.
+    pub fn erase_step(
+        pattern: Option<&mut PatternData>,
+        track_steps_mask: &mut u64,
+        step: StepIdx,
+    ) {
+        *track_steps_mask &= !(1u64 << step.get());
+        if let Some(pat) = pattern {
+            pat.set_step(step, StepEvent::empty());
+        }
+    }
+}
+
+impl Default for LiveRecState {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}

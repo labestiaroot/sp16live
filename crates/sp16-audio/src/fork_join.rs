@@ -1,9 +1,12 @@
-//! Core 1 Lazy-Wake `ForkJoin` Parallel Rack Dispatcher (`ADR-V3 §3.1`, Chaos Domain 5).
+//! Core 1 Lazy-Wake Lock-Free `ForkJoin` Parallel Rack Dispatcher (`ADR-V3 §3.1`, Chaos Domain 5).
 //!
+//! - **100% Lock-Free (`0` `Mutex`, `0` `Condvar`):** uses pure atomic work queues and
+//!   Linux `FUTEX_WAIT_PRIVATE` / `FUTEX_WAKE_PRIVATE` via
+//!   `sp16_hal_sys::{sys_futex_wait, sys_futex_wake}` (armhf `_TIME_BITS=64` safe).
 //! - [`FORK_THRESHOLD`] = `4` active racks: below `4`, all racks execute strictly inline
 //!   on Core 3 and the helper thread is NEVER woken (`worker_wakes` does not increment).
 //! - At `>= 4` active racks, Core 3 splits active racks into lower (Core 3) and upper
-//!   (Core 1 `fork-join-w0`, `FPSCR.FZ|DN = 0x0300_0000`, `>= 1 MiB` stack) halves.
+//!   (Core 1 `fork-join-w0`, `SCHED_FIFO 80`, `FPSCR.FZ|DN = 0x0300_0000`, `>= 1 MiB` stack) halves.
 //! - Each upper-half item uses a lock-free atomic state machine
 //!   (`PENDING -> CLAIMED_WORKER | CLAIMED_INLINE -> DONE`) so if Core 1 stalls past
 //!   [`FORK_FALLBACK_TIMEOUT_US`] (`100 us`), Core 3 cleanly takes over unclaimed items
@@ -11,11 +14,12 @@
 //! - Strictly `#![deny(unsafe_code)]`, zero `unwrap`/`expect`/`panic!`, and zero RT heap allocations.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use sp16_core::RACK_COUNT;
+use sp16_hal_sys::{sys_futex_wait, sys_futex_wake};
 
 use crate::rt::{spawn_rt_thread, RtThreadConfig, RtThreadError, RtThreadRole};
 
@@ -24,6 +28,10 @@ pub const FORK_THRESHOLD: u32 = 4;
 
 /// Maximum bounded join wait (`100 us`) before Core 3 takes over remaining upper-half work inline.
 pub const FORK_FALLBACK_TIMEOUT_US: u64 = 100;
+
+/// Maximum bounded Core 3 wait (`5,000 us` = `5 ms`) for an already-claimed Core 1 rack before
+/// flagging a worker stall and continuing cleanly without hanging Core 3 infinitely.
+pub const FORK_WORKER_STALL_TIMEOUT_US: u64 = 5_000;
 
 const ITEM_PENDING: u8 = 0;
 const ITEM_CLAIMED_WORKER: u8 = 1;
@@ -60,6 +68,9 @@ pub struct ForkJoinDispatchReport {
     pub worker_processed: u32,
     pub woke_worker: bool,
     pub fallback_triggered: bool,
+    /// `true` when Core 1 was still executing an already-claimed rack past the bounded
+    /// worker-stall budget (`FORK_WORKER_STALL_TIMEOUT_US`), so Core 3 exited without hanging.
+    pub worker_stalled: bool,
 }
 
 /// Cumulative lock-free telemetry counters for [`ForkJoinPool`].
@@ -71,6 +82,7 @@ pub struct ForkJoinStats {
     pub fallback_count: u64,
     pub worker_items_completed: u64,
     pub inline_fallback_items: u64,
+    pub worker_stall_count: u64,
 }
 
 struct UpperJobSlot {
@@ -95,19 +107,20 @@ struct ForkJoinShared<T: ForkJoinTask> {
     task: Arc<T>,
     slot: UpperJobSlot,
 
-    wake_mutex: Mutex<u64>,
-    wake_cv: Condvar,
-
-    ready_mutex: Mutex<bool>,
-    ready_cv: Condvar,
+    /// Lock-free futex wake word (`FUTEX_WAIT_PRIVATE` / `FUTEX_WAKE_PRIVATE`).
+    wake_futex: AtomicU32,
+    /// Startup barrier futex word (`0` = starting, `1` = worker ready).
+    ready_futex: AtomicU32,
 
     job_gen: AtomicU64,
     worker_done_gen: AtomicU64,
     worker_busy: AtomicBool,
+    worker_stalled: AtomicBool,
     shutdown: AtomicBool,
 
     stall_inject_us: AtomicU64,
     fallback_timeout_us: AtomicU64,
+    worker_stall_timeout_us: AtomicU64,
 
     total_dispatches: AtomicU64,
     inline_only_dispatches: AtomicU64,
@@ -115,6 +128,7 @@ struct ForkJoinShared<T: ForkJoinTask> {
     fallback_count: AtomicU64,
     worker_items_completed: AtomicU64,
     inline_fallback_items: AtomicU64,
+    worker_stall_count: AtomicU64,
 
     worker_fpscr: AtomicU32,
     worker_fpscr_verified: AtomicBool,
@@ -126,22 +140,23 @@ impl<T: ForkJoinTask> ForkJoinShared<T> {
         Self {
             task,
             slot: UpperJobSlot::new(),
-            wake_mutex: Mutex::new(0),
-            wake_cv: Condvar::new(),
-            ready_mutex: Mutex::new(false),
-            ready_cv: Condvar::new(),
+            wake_futex: AtomicU32::new(0),
+            ready_futex: AtomicU32::new(0),
             job_gen: AtomicU64::new(0),
             worker_done_gen: AtomicU64::new(0),
             worker_busy: AtomicBool::new(false),
+            worker_stalled: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             stall_inject_us: AtomicU64::new(0),
             fallback_timeout_us: AtomicU64::new(FORK_FALLBACK_TIMEOUT_US),
+            worker_stall_timeout_us: AtomicU64::new(FORK_WORKER_STALL_TIMEOUT_US),
             total_dispatches: AtomicU64::new(0),
             inline_only_dispatches: AtomicU64::new(0),
             worker_wakes: AtomicU64::new(0),
             fallback_count: AtomicU64::new(0),
             worker_items_completed: AtomicU64::new(0),
             inline_fallback_items: AtomicU64::new(0),
+            worker_stall_count: AtomicU64::new(0),
             worker_fpscr: AtomicU32::new(0),
             worker_fpscr_verified: AtomicBool::new(false),
             worker_stack_bytes: AtomicUsize::new(0),
@@ -149,7 +164,7 @@ impl<T: ForkJoinTask> ForkJoinShared<T> {
     }
 }
 
-/// Core 1 lazy-wake `ForkJoin` worker pool with bounded `100 us` Core 3 fallback.
+/// Core 1 lazy-wake lock-free `ForkJoin` worker pool with bounded `100 us` Core 3 fallback.
 pub struct ForkJoinPool<T: ForkJoinTask> {
     shared: Arc<ForkJoinShared<T>>,
     worker: Option<JoinHandle<()>>,
@@ -175,31 +190,16 @@ impl<T: ForkJoinTask> ForkJoinPool<T> {
                 .worker_stack_bytes
                 .store(report.stack_size_bytes, Ordering::Release);
 
-            // Signal construction barrier that FPSCR and stack are initialized and worker is ready.
-            {
-                let mut ready = match worker_shared.ready_mutex.lock() {
-                    Ok(g) => g,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                *ready = true;
-                worker_shared.ready_cv.notify_all();
-            }
+            // Lock-free futex signal that FPSCR, stack, affinity, and FIFO setup completed.
+            worker_shared.ready_futex.store(1, Ordering::Release);
+            let _ = sys_futex_wake(&worker_shared.ready_futex, u32::MAX);
 
             worker_loop(&worker_shared);
         })?;
 
-        // Wait off-RT until the worker has recorded its FPSCR report and entered its idle loop.
-        {
-            let mut ready = match shared.ready_mutex.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            while !*ready {
-                ready = match shared.ready_cv.wait(ready) {
-                    Ok(g) => g,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-            }
+        // Wait off-RT via futex until the worker has recorded its startup report.
+        while shared.ready_futex.load(Ordering::Acquire) == 0 {
+            let _ = sys_futex_wait(&shared.ready_futex, 0, Some(10_000));
         }
 
         Ok(Self {
@@ -257,9 +257,33 @@ impl<T: ForkJoinTask> ForkJoinPool<T> {
         self.shared.fallback_timeout_us.load(Ordering::Acquire)
     }
 
+    /// Override bounded wait budget when Core 1 has already claimed a rack
+    /// (defaults to [`FORK_WORKER_STALL_TIMEOUT_US`] = `400 us`).
+    #[inline]
+    pub fn set_worker_stall_timeout_us(&self, timeout_us: u64) {
+        self.shared
+            .worker_stall_timeout_us
+            .store(timeout_us.max(1), Ordering::Release);
+    }
+
+    #[inline]
+    pub fn worker_stall_timeout_us(&self) -> u64 {
+        self.shared.worker_stall_timeout_us.load(Ordering::Acquire)
+    }
+
     #[inline]
     pub fn is_worker_busy(&self) -> bool {
         self.shared.worker_busy.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_worker_stalled(&self) -> bool {
+        self.shared.worker_stalled.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn worker_stall_count(&self) -> u64 {
+        self.shared.worker_stall_count.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -296,6 +320,7 @@ impl<T: ForkJoinTask> ForkJoinPool<T> {
             fallback_count: self.shared.fallback_count.load(Ordering::Acquire),
             worker_items_completed: self.shared.worker_items_completed.load(Ordering::Acquire),
             inline_fallback_items: self.shared.inline_fallback_items.load(Ordering::Acquire),
+            worker_stall_count: self.shared.worker_stall_count.load(Ordering::Acquire),
         }
     }
 
@@ -316,8 +341,11 @@ impl<T: ForkJoinTask> ForkJoinPool<T> {
     /// Dispatch an explicit slice of active rack indices (`0..16`, up to `16` items).
     ///
     /// - `< 4` racks: executes strictly inline on Core 3 (`worker_wakes` unchanged).
-    /// - `>= 4` racks: dispatches upper half to Core 1 with a `100 us` bounded wait;
-    ///   unclaimed upper items are taken over cleanly inline on Core 3 on timeout.
+    /// - `>= 4` racks: publishes upper half atomically and wakes Core 1 via lock-free
+    ///   `sys_futex_wake` (zero `Mutex` locks on Core 3!), with a `100 us` bounded wait;
+    ///   unclaimed upper items are taken over cleanly inline on Core 3 on timeout, and any
+    ///   in-flight claimed worker item is bounded by `worker_stall_timeout_us` so a wedged
+    ///   Core 1 worker NEVER hangs Core 3 infinitely.
     pub fn dispatch_racks(&self, active_racks: &[u8]) -> ForkJoinDispatchReport {
         self.shared.total_dispatches.fetch_add(1, Ordering::Relaxed);
 
@@ -343,6 +371,7 @@ impl<T: ForkJoinTask> ForkJoinPool<T> {
                 worker_processed: 0,
                 woke_worker: false,
                 fallback_triggered: false,
+                worker_stalled: self.shared.worker_stalled.load(Ordering::Acquire),
             };
         }
 
@@ -363,6 +392,7 @@ impl<T: ForkJoinTask> ForkJoinPool<T> {
                 worker_processed: 0,
                 woke_worker: false,
                 fallback_triggered: true,
+                worker_stalled: self.shared.worker_stalled.load(Ordering::Acquire),
             };
         }
 
@@ -386,15 +416,9 @@ impl<T: ForkJoinTask> ForkJoinPool<T> {
         self.shared.worker_busy.store(true, Ordering::Release);
         self.shared.job_gen.store(gen, Ordering::Release);
 
-        // Futex/condvar wake of lazy-parked Core 1 worker (zero heap allocation on Linux).
-        {
-            let mut wake_gen = match self.shared.wake_mutex.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            *wake_gen = gen;
-        }
-        self.shared.wake_cv.notify_one();
+        // 100% lock-free futex wake of lazy-parked Core 1 worker (zero Mutex, zero heap allocs).
+        self.shared.wake_futex.fetch_add(1, Ordering::AcqRel);
+        let _ = sys_futex_wake(&self.shared.wake_futex, 1);
         self.shared.worker_wakes.fetch_add(1, Ordering::Relaxed);
 
         // Execute lower half inline on Core 3 concurrently with Core 1 worker.
@@ -420,13 +444,19 @@ impl<T: ForkJoinTask> ForkJoinPool<T> {
                 worker_processed: upper_len as u32,
                 woke_worker: true,
                 fallback_triggered: false,
+                worker_stalled: false,
             };
         }
 
         // Bounded timeout exceeded: Core 3 takes over any ITEM_PENDING items via atomic CAS
         // so every rack executes strictly once (zero dropouts, zero double-processing).
+        // For any item already claimed by Core 1, wait strictly up to `worker_stall_timeout_us`
+        // so a wedged Core 1 worker can NEVER hang Core 3 infinitely!
         let mut inline_taken = 0u32;
         let mut worker_done_items = 0u32;
+        let mut worker_stalled_here = false;
+        let stall_budget =
+            Duration::from_micros(self.shared.worker_stall_timeout_us.load(Ordering::Acquire));
 
         for (k, &rack) in upper.iter().enumerate() {
             match self.shared.slot.item_states[k].compare_exchange(
@@ -444,10 +474,24 @@ impl<T: ForkJoinTask> ForkJoinPool<T> {
                     worker_done_items += 1;
                 }
                 Err(ITEM_CLAIMED_WORKER) => {
-                    while self.shared.slot.item_states[k].load(Ordering::Acquire) != ITEM_DONE {
+                    let wait_t0 = Instant::now();
+                    let mut finished = false;
+                    while wait_t0.elapsed() < stall_budget {
+                        if self.shared.slot.item_states[k].load(Ordering::Acquire) == ITEM_DONE {
+                            finished = true;
+                            break;
+                        }
                         core::hint::spin_loop();
                     }
-                    worker_done_items += 1;
+                    if finished {
+                        worker_done_items += 1;
+                    } else {
+                        worker_stalled_here = true;
+                        self.shared.worker_stalled.store(true, Ordering::Release);
+                        self.shared
+                            .worker_stall_count
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 Err(_) => {}
             }
@@ -464,6 +508,7 @@ impl<T: ForkJoinTask> ForkJoinPool<T> {
             worker_processed: worker_done_items,
             woke_worker: true,
             fallback_triggered: true,
+            worker_stalled: worker_stalled_here,
         }
     }
 }
@@ -471,14 +516,8 @@ impl<T: ForkJoinTask> ForkJoinPool<T> {
 impl<T: ForkJoinTask> Drop for ForkJoinPool<T> {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::Release);
-        {
-            let mut wake_gen = match self.shared.wake_mutex.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            *wake_gen = wake_gen.wrapping_add(1);
-        }
-        self.shared.wake_cv.notify_all();
+        self.shared.wake_futex.fetch_add(1, Ordering::AcqRel);
+        let _ = sys_futex_wake(&self.shared.wake_futex, u32::MAX);
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -489,29 +528,19 @@ fn worker_loop<T: ForkJoinTask>(shared: &ForkJoinShared<T>) {
     let mut last_gen = 0u64;
 
     loop {
-        // Park lazily on condvar until a new generation or shutdown arrives.
-        let target_gen = {
-            let mut guard = match shared.wake_mutex.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            while !shared.shutdown.load(Ordering::Acquire)
-                && shared.job_gen.load(Ordering::Acquire) == last_gen
-            {
-                guard = match shared.wake_cv.wait(guard) {
-                    Ok(g) => g,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-            }
+        // Lock-free lazy futex park until a new generation or shutdown arrives.
+        let target_gen = loop {
+            let wake_word = shared.wake_futex.load(Ordering::Acquire);
             if shared.shutdown.load(Ordering::Acquire) {
                 return;
             }
-            shared.job_gen.load(Ordering::Acquire)
+            let gen = shared.job_gen.load(Ordering::Acquire);
+            if gen != last_gen {
+                break gen;
+            }
+            let _ = sys_futex_wait(&shared.wake_futex, wake_word, None);
         };
 
-        if target_gen == last_gen {
-            continue;
-        }
         last_gen = target_gen;
 
         #[cfg(feature = "rt-audit")]
@@ -559,7 +588,10 @@ fn worker_loop<T: ForkJoinTask>(shared: &ForkJoinShared<T>) {
                 .fetch_add(completed_here, Ordering::Relaxed);
         }
 
-        shared.worker_done_gen.store(target_gen, Ordering::Release);
+        // Clear `worker_stalled` and `worker_busy` BEFORE publishing `worker_done_gen` so Core 3's
+        // Acquire load of `worker_done_gen == gen` happens-after `worker_busy == false`.
+        shared.worker_stalled.store(false, Ordering::Release);
         shared.worker_busy.store(false, Ordering::Release);
+        shared.worker_done_gen.store(target_gen, Ordering::Release);
     }
 }

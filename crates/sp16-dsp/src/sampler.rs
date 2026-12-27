@@ -1,17 +1,29 @@
-//! 4-point cubic Hermite sampler voice (`HermiteSamplerVoice`) with `f64` phase
-//! accumulator, OneShot/Loop/Reverse modes, semitone + fine-cent pitch, and
-//! 16-sample anti-click voice-steal ramp (`fade_out_16`).
+//! High-quality zero-allocation `#![no_std]` sampler voice (`HermiteSamplerVoice`)
+//! supporting:
+//! - Unity fast-copy path (`ratio == 1.0`, integer phase)
+//! - Block-level ARMv7 NEON 4-point cubic Hermite (`Hermite4`) and 16-tap Kaiser
+//!   windowed sinc (`Sinc16`) resampling (eliminating per-sample FFI crossings)
+//! - Independent `loop_start` + **64-frame equal-power loop-seam crossfade**
+//! - `OneShot`, `Loop`, `Reverse`, `ReverseLoop`, and `PingPong` playback modes
+//! - `trigger_region(start, end, loop_start, mode, pitch, vel)` for 64-slice playback
+//! - 16-sample anti-click voice-steal ramp (`fade_out_16`).
 
 use sp16_core::{RackId, TrackId};
 
-use crate::math::{clamp_f32, floor_f64, scrub_f32, scrub_non_finite_block, semitones_to_ratio};
+use crate::math::{
+    abs_f32, clamp_f32, equal_power_gains, floor_f64, scrub_f32, scrub_non_finite_block,
+    semitones_to_ratio,
+};
 use crate::neon_ffi;
 use crate::BLOCK_FRAMES;
 
 /// Voice-steal anti-click linear ramp duration (`16` samples).
 pub const VOICE_STEAL_FADE_SAMPLES: usize = 16;
 
-/// Playback direction and wrap mode for [`HermiteSamplerVoice`].
+/// Equal-power loop-seam crossfade span (`64` frames).
+pub const LOOP_SEAM_XFADE_FRAMES: usize = 64;
+
+/// Playback direction and loop wrap mode for [`HermiteSamplerVoice`].
 #[repr(u8)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
 pub enum PlaybackMode {
@@ -19,6 +31,17 @@ pub enum PlaybackMode {
     OneShot = 0,
     Loop = 1,
     Reverse = 2,
+    ReverseLoop = 3,
+    PingPong = 4,
+}
+
+/// Resampling interpolation quality mode for [`HermiteSamplerVoice`].
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum SamplerQuality {
+    #[default]
+    Hermite4 = 0,
+    Sinc16 = 1,
 }
 
 /// Ownership metadata binding a voice to its `16x16` grid `(RackId, TrackId)` cell.
@@ -35,16 +58,20 @@ impl VoiceOwner {
     }
 }
 
-/// Zero-allocation `#![no_std]` sample playback voice using 4-point cubic Hermite
-/// interpolation (`sp16_neon_hermite_interp_f32`).
+/// Zero-allocation `#![no_std]` sample playback voice with unity fast-copy,
+/// block-level NEON Hermite4 & 16-tap Kaiser Sinc16 resampling, independent
+/// `loop_start`, 64-frame equal-power loop-seam crossfade, `ReverseLoop`, and `PingPong`.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct HermiteSamplerVoice {
     owner: VoiceOwner,
     active: bool,
     mode: PlaybackMode,
+    quality: SamplerQuality,
     phase: f64,
     start_frame: usize,
     end_frame: usize,
+    loop_start: usize,
+    ping_pong_forward: bool,
     pitch_semitones: f32,
     fine_cents: f32,
     ratio: f64,
@@ -62,9 +89,12 @@ impl HermiteSamplerVoice {
             },
             active: false,
             mode: PlaybackMode::OneShot,
+            quality: SamplerQuality::Hermite4,
             phase: 0.0,
             start_frame: 0,
             end_frame: 0,
+            loop_start: 0,
+            ping_pong_forward: true,
             pitch_semitones: 0.0,
             fine_cents: 0.0,
             ratio: 1.0,
@@ -99,6 +129,16 @@ impl HermiteSamplerVoice {
     }
 
     #[inline]
+    pub const fn quality(&self) -> SamplerQuality {
+        self.quality
+    }
+
+    #[inline]
+    pub fn set_quality(&mut self, quality: SamplerQuality) {
+        self.quality = quality;
+    }
+
+    #[inline]
     pub const fn phase(&self) -> f64 {
         self.phase
     }
@@ -113,35 +153,79 @@ impl HermiteSamplerVoice {
         self.gain
     }
 
-    /// Trigger full-sample playback from `0..sample_len` in `mode` with `gain`.
-    pub fn trigger(&mut self, sample_len: usize, mode: PlaybackMode, gain: f32) {
-        self.trigger_region(0, sample_len, sample_len, mode, gain);
+    #[inline]
+    pub const fn start_frame(&self) -> usize {
+        self.start_frame
     }
 
-    /// Trigger playback over a clamped slice region `[start, end)` within `sample_len`.
-    pub fn trigger_region(
-        &mut self,
-        start: usize,
-        end: usize,
-        sample_len: usize,
-        mode: PlaybackMode,
-        gain: f32,
-    ) {
+    #[inline]
+    pub const fn end_frame(&self) -> usize {
+        self.end_frame
+    }
+
+    #[inline]
+    pub const fn loop_start(&self) -> usize {
+        self.loop_start
+    }
+
+    /// Set independent loop-start frame, clamped into `[start_frame, end_frame - 1]`.
+    #[inline]
+    pub fn set_loop_start(&mut self, loop_start: usize) {
+        let max_ls = self.end_frame.saturating_sub(1).max(self.start_frame);
+        self.loop_start = loop_start.clamp(self.start_frame, max_ls);
+    }
+
+    /// Trigger full-sample playback from `0..sample_len` in `mode` with `gain`,
+    /// preserving any previously configured pitch/ratio.
+    pub fn trigger(&mut self, sample_len: usize, mode: PlaybackMode, gain: f32) {
         if sample_len == 0 {
             self.stop();
             return;
         }
-        let s = start.min(sample_len - 1);
-        let e = end.clamp(s + 1, sample_len);
-        self.start_frame = s;
-        self.end_frame = e;
+        self.start_frame = 0;
+        self.end_frame = sample_len;
+        self.loop_start = 0;
         self.mode = mode;
         self.gain = clamp_f32(gain, 0.0, 2.0);
         self.fade_out_16_rem = 0;
         self.active = true;
+        self.ping_pong_forward = true;
         self.phase = match mode {
-            PlaybackMode::OneShot | PlaybackMode::Loop => s as f64,
-            PlaybackMode::Reverse => (e - 1) as f64,
+            PlaybackMode::OneShot | PlaybackMode::Loop | PlaybackMode::PingPong => 0.0,
+            PlaybackMode::Reverse | PlaybackMode::ReverseLoop => (sample_len - 1) as f64,
+        };
+    }
+
+    /// Trigger 64-slice / region playback over `[start, end)` with independent `loop_start`,
+    /// `mode`, `pitch` (semitones `-48..=+48`), and velocity gain `vel` (`0.0..=2.0`).
+    pub fn trigger_region(
+        &mut self,
+        start: usize,
+        end: usize,
+        loop_start: usize,
+        mode: PlaybackMode,
+        pitch: f32,
+        vel: f32,
+    ) {
+        if end == 0 || start >= end {
+            self.stop();
+            return;
+        }
+        let s = start;
+        let e = end;
+        let ls = loop_start.clamp(s, e - 1);
+        self.start_frame = s;
+        self.end_frame = e;
+        self.loop_start = ls;
+        self.mode = mode;
+        self.set_pitch(pitch, 0.0);
+        self.gain = clamp_f32(vel, 0.0, 2.0);
+        self.fade_out_16_rem = 0;
+        self.active = true;
+        self.ping_pong_forward = true;
+        self.phase = match mode {
+            PlaybackMode::OneShot | PlaybackMode::Loop | PlaybackMode::PingPong => s as f64,
+            PlaybackMode::Reverse | PlaybackMode::ReverseLoop => (e - 1) as f64,
         };
     }
 
@@ -185,6 +269,14 @@ impl HermiteSamplerVoice {
     }
 
     #[inline]
+    fn effective_bounds(&self, sample_len: usize) -> (usize, usize, usize) {
+        let start = self.start_frame.min(sample_len - 1);
+        let end = self.end_frame.clamp(start + 1, sample_len);
+        let loop_start = self.loop_start.clamp(start, end - 1);
+        (start, end, loop_start)
+    }
+
+    #[inline]
     fn sample_region_clamped(sample: &[f32], start: usize, end: usize, idx: isize) -> f32 {
         let lo = start as isize;
         let hi = (end - 1) as isize;
@@ -208,6 +300,63 @@ impl HermiteSamplerVoice {
         scrub_f32(sample[start + (rel as usize)])
     }
 
+    /// Evaluate a single interpolated sample at `pos` inside `[lo, hi)` using the active quality.
+    #[inline]
+    fn eval_at(&self, sample: &[f32], lo: usize, hi: usize, pos: f64, wrap: bool) -> f32 {
+        let base = floor_f64(pos);
+        let i1 = base as isize;
+        let frac = (pos - base) as f32;
+
+        // Fast path for exact integer phase.
+        if abs_f32(frac) < 1.0e-7 {
+            return if wrap {
+                Self::sample_region_wrapped(sample, lo, hi, i1)
+            } else {
+                Self::sample_region_clamped(sample, lo, hi, i1)
+            };
+        }
+
+        match self.quality {
+            SamplerQuality::Hermite4 => {
+                let (y0, y1, y2, y3) = if wrap {
+                    (
+                        Self::sample_region_wrapped(sample, lo, hi, i1 - 1),
+                        Self::sample_region_wrapped(sample, lo, hi, i1),
+                        Self::sample_region_wrapped(sample, lo, hi, i1 + 1),
+                        Self::sample_region_wrapped(sample, lo, hi, i1 + 2),
+                    )
+                } else {
+                    (
+                        Self::sample_region_clamped(sample, lo, hi, i1 - 1),
+                        Self::sample_region_clamped(sample, lo, hi, i1),
+                        Self::sample_region_clamped(sample, lo, hi, i1 + 1),
+                        Self::sample_region_clamped(sample, lo, hi, i1 + 2),
+                    )
+                };
+                neon_ffi::hermite_interp_f32(y0, y1, y2, y3, frac)
+            }
+            SamplerQuality::Sinc16 => {
+                // Evaluate 1-frame block on clamped slice [lo..hi].
+                let slice = &sample[lo..hi];
+                let rel_pos =
+                    (pos - (lo as f64)).clamp(0.0, (slice.len().saturating_sub(1)) as f64);
+                let mut single = [0.0_f32; 1];
+                let _ = neon_ffi::resample_sinc16_block_f32(slice, &mut single, rel_pos, 0.0);
+                scrub_f32(single[0])
+            }
+        }
+    }
+
+    #[inline]
+    fn is_unity_aligned(&self) -> bool {
+        let ratio_err = self.ratio - 1.0;
+        if ratio_err > 1.0e-9 || ratio_err < -1.0e-9 {
+            return false;
+        }
+        let frac = self.phase - floor_f64(self.phase);
+        frac < 1.0e-7 || frac > (1.0 - 1.0e-7)
+    }
+
     /// Render a single mono sample and advance phase; returns `None` when inactive.
     #[inline]
     pub fn next_sample(&mut self, sample: &[f32]) -> Option<f32> {
@@ -216,62 +365,99 @@ impl HermiteSamplerVoice {
             return None;
         }
 
-        let start = self.start_frame.min(sample.len() - 1);
-        let end = self.end_frame.clamp(start + 1, sample.len());
-        let region_len = end - start;
+        let (start, end, loop_start) = self.effective_bounds(sample.len());
+        let loop_len = end - loop_start;
+        let xfade_len = if loop_len >= 4 {
+            LOOP_SEAM_XFADE_FRAMES.min(loop_len / 2)
+        } else {
+            0
+        };
+
         let start_f = start as f64;
         let end_f = end as f64;
+        let loop_start_f = loop_start as f64;
+        let loop_len_f = loop_len as f64;
+        let xfade_f = xfade_len as f64;
 
         if !self.phase.is_finite() {
             self.stop();
             return None;
         }
 
-        // Check bounds before reading.
+        // Normalize / validate phase bounds before reading.
         match self.mode {
-            PlaybackMode::OneShot => {
-                if self.phase < start_f || self.phase >= end_f {
-                    self.stop();
-                    return None;
-                }
-            }
-            PlaybackMode::Reverse => {
+            PlaybackMode::OneShot | PlaybackMode::Reverse => {
                 if self.phase < start_f || self.phase >= end_f {
                     self.stop();
                     return None;
                 }
             }
             PlaybackMode::Loop => {
-                let len_f = region_len as f64;
-                if self.phase < start_f || self.phase >= end_f {
-                    let rel = self.phase - start_f;
-                    let wrapped = rel - floor_f64(rel / len_f) * len_f;
-                    self.phase = start_f + wrapped;
+                if self.phase < start_f {
+                    self.phase = start_f;
+                } else if self.phase >= end_f {
+                    let rel = self.phase - loop_start_f;
+                    let wrapped = rel - floor_f64(rel / loop_len_f) * loop_len_f;
+                    self.phase = loop_start_f + wrapped;
+                }
+            }
+            PlaybackMode::ReverseLoop => {
+                if self.phase >= end_f {
+                    self.phase = (end - 1) as f64;
+                } else if self.phase < loop_start_f {
+                    let under = loop_start_f - self.phase;
+                    let wrapped = under - floor_f64(under / loop_len_f) * loop_len_f;
+                    self.phase = (end_f - wrapped).clamp(loop_start_f, (end - 1) as f64);
+                }
+            }
+            PlaybackMode::PingPong => {
+                if loop_len <= 1 {
+                    self.phase = loop_start_f;
+                } else if self.phase < start_f {
+                    self.phase = start_f;
+                    self.ping_pong_forward = true;
+                } else if self.phase >= end_f {
+                    self.phase = (end - 1) as f64;
+                    self.ping_pong_forward = false;
                 }
             }
         }
 
-        let base = floor_f64(self.phase);
-        let i1 = base as isize;
-        let frac = (self.phase - base) as f32;
-
-        let (y0, y1, y2, y3) = if self.mode == PlaybackMode::Loop {
-            (
-                Self::sample_region_wrapped(sample, start, end, i1 - 1),
-                Self::sample_region_wrapped(sample, start, end, i1),
-                Self::sample_region_wrapped(sample, start, end, i1 + 1),
-                Self::sample_region_wrapped(sample, start, end, i1 + 2),
-            )
-        } else {
-            (
-                Self::sample_region_clamped(sample, start, end, i1 - 1),
-                Self::sample_region_clamped(sample, start, end, i1),
-                Self::sample_region_clamped(sample, start, end, i1 + 1),
-                Self::sample_region_clamped(sample, start, end, i1 + 2),
-            )
+        // Interpolate sample with 64-frame equal-power loop-seam crossfade when looping.
+        let interp = match self.mode {
+            PlaybackMode::Loop if xfade_len > 0 && self.phase >= (end_f - xfade_f) => {
+                let offset = self.phase - (end_f - xfade_f);
+                let t = clamp_f32((offset / xfade_f) as f32, 0.0, 1.0);
+                let (g_out, g_in) = equal_power_gains(t);
+                let tail = self.eval_at(sample, start, end, self.phase, false);
+                let head_pos = if loop_start >= xfade_len {
+                    ((loop_start - xfade_len) as f64) + offset
+                } else {
+                    loop_start_f + offset
+                };
+                let head = self.eval_at(sample, 0, sample.len(), head_pos, false);
+                scrub_f32(tail * g_out + head * g_in)
+            }
+            PlaybackMode::ReverseLoop if xfade_len > 0 && self.phase < (loop_start_f + xfade_f) => {
+                let offset = (loop_start_f + xfade_f) - self.phase;
+                let t = clamp_f32((offset / xfade_f) as f32, 0.0, 1.0);
+                let (g_out, g_in) = equal_power_gains(t);
+                let tail = self.eval_at(sample, loop_start, end, self.phase, false);
+                let head_pos = if end + xfade_len <= sample.len() {
+                    ((end + xfade_len) as f64 - offset).min((sample.len() - 1) as f64)
+                } else {
+                    (end_f - offset).clamp(loop_start_f, (end - 1) as f64)
+                };
+                let head = self.eval_at(sample, 0, sample.len(), head_pos, false);
+                scrub_f32(tail * g_out + head * g_in)
+            }
+            PlaybackMode::Loop | PlaybackMode::ReverseLoop => {
+                self.eval_at(sample, loop_start.min(start), end, self.phase, true)
+            }
+            PlaybackMode::OneShot | PlaybackMode::Reverse | PlaybackMode::PingPong => {
+                self.eval_at(sample, start, end, self.phase, false)
+            }
         };
-
-        let interp = neon_ffi::hermite_interp_f32(y0, y1, y2, y3, frac);
 
         // Apply voice gain and optional 16-sample anti-click voice-steal ramp.
         let mut amp = self.gain;
@@ -295,11 +481,17 @@ impl HermiteSamplerVoice {
                     }
                 }
                 PlaybackMode::Loop => {
-                    let len_f = region_len as f64;
                     let mut next = self.phase + self.ratio;
                     if next >= end_f {
-                        let rel = next - start_f;
-                        next = start_f + (rel - floor_f64(rel / len_f) * len_f);
+                        let overshoot = next - end_f;
+                        let wrap_base = if xfade_len > 0 && loop_start < xfade_len {
+                            loop_start_f + xfade_f
+                        } else {
+                            loop_start_f
+                        };
+                        let wrap_span = (end_f - wrap_base).max(1.0);
+                        next =
+                            wrap_base + (overshoot - floor_f64(overshoot / wrap_span) * wrap_span);
                     }
                     self.phase = next;
                 }
@@ -309,15 +501,150 @@ impl HermiteSamplerVoice {
                         self.active = false;
                     }
                 }
+                PlaybackMode::ReverseLoop => {
+                    let mut next = self.phase - self.ratio;
+                    if next < loop_start_f {
+                        let overshoot = loop_start_f - next;
+                        let wrap_top = if xfade_len > 0 && end + xfade_len > sample.len() {
+                            (end_f - xfade_f).max(loop_start_f + 1.0)
+                        } else {
+                            end_f
+                        };
+                        let wrap_span = (wrap_top - loop_start_f).max(1.0);
+                        let rem = overshoot - floor_f64(overshoot / wrap_span) * wrap_span;
+                        next = (wrap_top - rem).clamp(loop_start_f, (end - 1) as f64);
+                    }
+                    self.phase = next;
+                }
+                PlaybackMode::PingPong => {
+                    if loop_len <= 1 {
+                        self.phase = loop_start_f;
+                    } else if self.ping_pong_forward {
+                        let next = self.phase + self.ratio;
+                        let max_f = (end - 1) as f64;
+                        if next >= max_f {
+                            let over = next - max_f;
+                            self.ping_pong_forward = false;
+                            self.phase = (max_f - over).max(loop_start_f);
+                        } else {
+                            self.phase = next;
+                        }
+                    } else {
+                        let next = self.phase - self.ratio;
+                        if next <= loop_start_f {
+                            let over = loop_start_f - next;
+                            self.ping_pong_forward = true;
+                            self.phase = (loop_start_f + over).min((end - 1) as f64);
+                        } else {
+                            self.phase = next;
+                        }
+                    }
+                }
             }
         }
 
         Some(scrub_f32(interp * amp))
     }
 
+    /// Check if an entire `BLOCK_FRAMES` chunk can run via the zero-FFI-overhead
+    /// contiguous fast path (unity copy or block NEON Hermite4/Sinc16).
+    /// Returns `Some(signed_ratio)` if safe without boundary wrap/seam/fade crossings.
+    #[inline]
+    fn block_fast_path_ratio(&self, sample_len: usize) -> Option<(usize, usize, f64)> {
+        if !self.active || self.fade_out_16_rem > 0 || sample_len == 0 || !self.phase.is_finite() {
+            return None;
+        }
+        let (start, end, loop_start) = self.effective_bounds(sample_len);
+        let loop_len = end - loop_start;
+        let xfade_len = if loop_len >= 4 {
+            LOOP_SEAM_XFADE_FRAMES.min(loop_len / 2)
+        } else {
+            0
+        };
+        let signed_ratio = match self.mode {
+            PlaybackMode::OneShot | PlaybackMode::Loop => self.ratio,
+            PlaybackMode::Reverse | PlaybackMode::ReverseLoop => -self.ratio,
+            PlaybackMode::PingPong => {
+                if self.ping_pong_forward {
+                    self.ratio
+                } else {
+                    -self.ratio
+                }
+            }
+        };
+
+        let last_pos = self.phase + signed_ratio * ((BLOCK_FRAMES - 1) as f64);
+        let next_pos = self.phase + signed_ratio * (BLOCK_FRAMES as f64);
+
+        let (safe_lo, safe_hi) = match self.mode {
+            PlaybackMode::OneShot => (start as f64, (end as f64) - 1.0e-6),
+            PlaybackMode::Reverse => (start as f64, (end as f64) - 1.0e-6),
+            PlaybackMode::Loop => (start as f64, ((end - xfade_len) as f64) - 1.0e-6),
+            PlaybackMode::ReverseLoop => ((loop_start + xfade_len) as f64, (end as f64) - 1.0e-6),
+            PlaybackMode::PingPong => (loop_start.min(start) as f64, ((end - 1) as f64) - 1.0e-6),
+        };
+
+        if self.phase >= safe_lo
+            && self.phase <= safe_hi
+            && last_pos >= safe_lo
+            && last_pos <= safe_hi
+            && next_pos >= safe_lo
+            && next_pos <= safe_hi
+        {
+            Some((start, end, signed_ratio))
+        } else {
+            None
+        }
+    }
+
     /// Render a 64-sample mono block overwriting `out` (zero-filling any post-end tail).
     /// Returns the number of active frames rendered.
     pub fn render_block(&mut self, sample: &[f32], out: &mut [f32; BLOCK_FRAMES]) -> usize {
+        if !self.active || sample.is_empty() {
+            self.active = false;
+            out.fill(0.0);
+            return 0;
+        }
+
+        // Contiguous block fast paths: unity fast-copy OR single block NEON Hermite4/Sinc16 FFI!
+        if let Some((start, end, signed_ratio)) = self.block_fast_path_ratio(sample.len()) {
+            let gain = self.gain;
+            if signed_ratio > 0.0 && self.is_unity_aligned() {
+                let idx0 = (floor_f64(self.phase + 0.5) as usize).clamp(start, end - 1);
+                if idx0 + BLOCK_FRAMES <= end {
+                    let src_win = &sample[idx0..idx0 + BLOCK_FRAMES];
+                    for (dst, &s) in out.iter_mut().zip(src_win.iter()) {
+                        *dst = scrub_f32(scrub_f32(s) * gain);
+                    }
+                    self.phase += signed_ratio * (BLOCK_FRAMES as f64);
+                    let _ = scrub_non_finite_block(out);
+                    return BLOCK_FRAMES;
+                }
+            }
+
+            let region = &sample[start..end];
+            let rel_start = self.phase - (start as f64);
+            let (written, rel_end) = match self.quality {
+                SamplerQuality::Hermite4 => {
+                    neon_ffi::resample_hermite_block_f32(region, out, rel_start, signed_ratio)
+                }
+                SamplerQuality::Sinc16 => {
+                    neon_ffi::resample_sinc16_block_f32(region, out, rel_start, signed_ratio)
+                }
+            };
+            if written == BLOCK_FRAMES {
+                if abs_f32(gain - 1.0) > 1.0e-7 {
+                    for s in out.iter_mut() {
+                        *s = scrub_f32(*s * gain);
+                    }
+                }
+                self.phase = (start as f64) + rel_end;
+                let _ = scrub_non_finite_block(out);
+                return BLOCK_FRAMES;
+            }
+        }
+
+        // Sample-accurate fallback for boundaries, loop-seam 64-frame crossfade, and fade_out_16.
         let mut rendered = 0usize;
         for slot in out.iter_mut() {
             if let Some(v) = self.next_sample(sample) {
@@ -333,14 +660,15 @@ impl HermiteSamplerVoice {
 
     /// Render a 64-sample mono block and accumulate (`+=`) into `out`.
     pub fn render_block_add(&mut self, sample: &[f32], out: &mut [f32; BLOCK_FRAMES]) -> usize {
-        let mut rendered = 0usize;
-        for slot in out.iter_mut() {
-            if let Some(v) = self.next_sample(sample) {
-                *slot = scrub_f32(*slot + v);
-                rendered += 1;
-            } else {
-                break;
-            }
+        if !self.active || sample.is_empty() {
+            self.active = false;
+            return 0;
+        }
+
+        let mut tmp = [0.0_f32; BLOCK_FRAMES];
+        let rendered = self.render_block(sample, &mut tmp);
+        if rendered > 0 {
+            neon_ffi::mix_add_gain_f32(&mut out[..rendered], &tmp[..rendered], 1.0);
         }
         let _ = scrub_non_finite_block(out);
         rendered
@@ -358,46 +686,30 @@ impl HermiteSamplerVoice {
     ) -> usize {
         let gl = clamp_f32(pan_l, 0.0, 2.0);
         let gr = clamp_f32(pan_r, 0.0, 2.0);
-        let mut rendered = 0usize;
         let len = sample_l.len().min(sample_r.len());
         if len == 0 || !self.active {
             return 0;
         }
 
-        for i in 0..BLOCK_FRAMES {
-            if !self.active {
-                break;
-            }
-            // Snapshot state so L and R interpolate at identical fractional phase & fade step.
-            let phase_before = self.phase;
-            let fade_before = self.fade_out_16_rem;
-            let active_before = self.active;
+        // Snapshot voice state so L and R render at identical phase, direction, and fade state.
+        let saved = *self;
+        let mut tmp_l = [0.0_f32; BLOCK_FRAMES];
+        let mut tmp_r = [0.0_f32; BLOCK_FRAMES];
 
-            let Some(vl) = self.next_sample(&sample_l[..len]) else {
-                break;
-            };
+        let rendered_l = self.render_block(&sample_l[..len], &mut tmp_l);
+        let after = *self;
 
-            let phase_after = self.phase;
-            let fade_after = self.fade_out_16_rem;
-            let active_after = self.active;
+        *self = saved;
+        let _ = self.render_block(&sample_r[..len], &mut tmp_r);
+        *self = after;
 
-            self.phase = phase_before;
-            self.fade_out_16_rem = fade_before;
-            self.active = active_before;
-
-            let vr = self.next_sample(&sample_r[..len]).unwrap_or(0.0);
-
-            self.phase = phase_after;
-            self.fade_out_16_rem = fade_after;
-            self.active = active_after;
-
-            out_l[i] = scrub_f32(out_l[i] + vl * gl);
-            out_r[i] = scrub_f32(out_r[i] + vr * gr);
-            rendered += 1;
+        if rendered_l > 0 {
+            neon_ffi::mix_add_gain_f32(&mut out_l[..rendered_l], &tmp_l[..rendered_l], gl);
+            neon_ffi::mix_add_gain_f32(&mut out_r[..rendered_l], &tmp_r[..rendered_l], gr);
         }
         let _ = scrub_non_finite_block(out_l);
         let _ = scrub_non_finite_block(out_r);
-        rendered
+        rendered_l
     }
 }
 

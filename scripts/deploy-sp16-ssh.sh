@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+# Hardware-safe SSH/SCP deployment helper for SP16:LIVE v3 (Mainline Linux 6.12 LTS, armhf).
+#
+# Safety & clean-room invariants:
+# - Uses ${SP16_IP} (or --host) — zero hardcoded RFC 1918 LAN IPs (link-local fallback example: 169.254.16.16).
+# - Verifies armv7-unknown-linux-gnueabihf ELF ABI via scripts/verify-armhf-elf.sh before upload.
+# - Refuses ZERO-FLASH/raw device targets and path traversal ("..").
+# - Stages atomically (.tmp -> mv), verifies SHA-256 on the SP-16, and runs sync for FAT32 safety.
+# - On --restart, writes /run/sp16-next=sp16live and sends clean SIGTERM (never touches watchdog/flash).
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
+VERIFY_ELF="${REPO_ROOT}/scripts/verify-armhf-elf.sh"
+
+HOST="${SP16_IP:-}"
+SSH_USER="${SP16_SSH_USER:-root}"
+SSH_PORT="${SP16_SSH_PORT:-22}"
+SSH_KEY="${SP16_SSH_KEY:-}"
+REMOTE_DIR="${SP16_REMOTE_DIR:-/mnt/usb/apps/sp16live}"
+BUNDLE_DIR=""
+BINARY_PATH=""
+DRY_RUN=0
+RESTART=0
+
+usage() {
+  cat <<'EOF'
+Usage:
+  SP16_IP=<sp16-host-or-169.254.16.16> scripts/deploy-sp16-ssh.sh [options]
+  scripts/deploy-sp16-ssh.sh --host <sp16-host> [options]
+
+Options:
+      --host <addr>         Target SP-16 address or hostname (default: $SP16_IP)
+      --user <name>         SSH username (default: $SP16_SSH_USER or root)
+      --port <port>         SSH port (default: $SP16_SSH_PORT or 22)
+      --key <path>          Optional SSH private key path ($SP16_SSH_KEY)
+      --remote-dir <dir>    Remote apps/sp16live directory (default: /mnt/usb/apps/sp16live)
+      --bundle-dir <dir>    Deploy a full staged apps/sp16live bundle directory
+  -b, --binary <path>       Deploy a single armhf sp16live ELF into <remote-dir>/bin/sp16live
+                            (default: ${CARGO_TARGET_DIR:-target}/armv7-unknown-linux-gnueabihf/release/sp16live)
+      --restart             After verified sync, write /run/sp16-next=sp16live and signal clean SIGTERM
+      --dry-run             Validate inputs and print exact SSH/SCP actions without touching network
+  -h, --help                Show this help text
+EOF
+}
+
+die() {
+  echo "deploy-sp16-ssh: ERROR: $*" >&2
+  exit 1
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --host)
+      [ "$#" -ge 2 ] || die "missing value for $1"
+      HOST="$2"
+      shift 2
+      ;;
+    --user)
+      [ "$#" -ge 2 ] || die "missing value for $1"
+      SSH_USER="$2"
+      shift 2
+      ;;
+    --port)
+      [ "$#" -ge 2 ] || die "missing value for $1"
+      SSH_PORT="$2"
+      shift 2
+      ;;
+    --key)
+      [ "$#" -ge 2 ] || die "missing value for $1"
+      SSH_KEY="$2"
+      shift 2
+      ;;
+    --remote-dir)
+      [ "$#" -ge 2 ] || die "missing value for $1"
+      REMOTE_DIR="$2"
+      shift 2
+      ;;
+    --bundle-dir)
+      [ "$#" -ge 2 ] || die "missing value for $1"
+      BUNDLE_DIR="$2"
+      shift 2
+      ;;
+    -b|--binary)
+      [ "$#" -ge 2 ] || die "missing value for $1"
+      BINARY_PATH="$2"
+      shift 2
+      ;;
+    --restart)
+      RESTART=1
+      shift
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "deploy-sp16-ssh: unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+[ -n "${HOST}" ] || { usage >&2; die "target host required (set SP16_IP or pass --host)"; }
+[ -x "${VERIFY_ELF}" ] || die "missing ELF verifier: ${VERIFY_ELF}"
+
+# Enforce ZERO-FLASH / safe path invariants on remote target directory.
+FORBIDDEN_REMOTE_RE="(/dev/|/sys/|/proc/|boot""0|boot""1|rp""mb|subucom_""spi0\.0|tty""mxc1)"
+case "${REMOTE_DIR}" in
+  /*) ;;
+  *) die "--remote-dir must be an absolute path: ${REMOTE_DIR}" ;;
+esac
+case "${REMOTE_DIR}" in
+  *..*) die "--remote-dir must not contain path traversal (..): ${REMOTE_DIR}" ;;
+  /|"") die "--remote-dir must not be root (/)" ;;
+esac
+if printf '%s\n' "${REMOTE_DIR}" | grep -Eq "${FORBIDDEN_REMOTE_RE}"; then
+  die "--remote-dir rejected by ZERO-FLASH guard: ${REMOTE_DIR}"
+fi
+
+# Validate SSH port is numeric.
+if ! printf '%s\n' "${SSH_PORT}" | grep -Eq '^[0-9]{1,5}$'; then
+  die "invalid SSH port: ${SSH_PORT}"
+fi
+
+# Resolve deployment payload (full bundle vs single ELF binary).
+MODE="binary"
+ELF_TO_VERIFY=""
+if [ -n "${BUNDLE_DIR}" ]; then
+  MODE="bundle"
+  [ -d "${BUNDLE_DIR}" ] || die "bundle directory not found: ${BUNDLE_DIR}"
+  for req in app.ini launch.sh bin/sp16live SHA256SUMS.txt; do
+    [ -f "${BUNDLE_DIR}/${req}" ] || die "bundle missing required file: ${BUNDLE_DIR}/${req}"
+  done
+  ELF_TO_VERIFY="${BUNDLE_DIR}/bin/sp16live"
+else
+  if [ -z "${BINARY_PATH}" ]; then
+    TARGET_BASE="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+    BINARY_PATH="${TARGET_BASE}/armv7-unknown-linux-gnueabihf/release/sp16live"
+  fi
+  [ -f "${BINARY_PATH}" ] || die "release ELF not found: ${BINARY_PATH}"
+  ELF_TO_VERIFY="${BINARY_PATH}"
+fi
+
+# Always verify ARMv7 hard-float ABI & absence of Cortex-A9 hw-div before touching target.
+bash "${VERIFY_ELF}" "${ELF_TO_VERIFY}"
+ELF_SHA256="$(sha256sum "${ELF_TO_VERIFY}" | awk '{print $1}')"
+
+SSH_OPTS=(
+  -p "${SSH_PORT}"
+  -o BatchMode=yes
+  -o ConnectTimeout=8
+  -o StrictHostKeyChecking=accept-new
+)
+SCP_OPTS=(
+  -P "${SSH_PORT}"
+  -o BatchMode=yes
+  -o ConnectTimeout=8
+  -o StrictHostKeyChecking=accept-new
+)
+if [ -n "${SSH_KEY}" ]; then
+  [ -f "${SSH_KEY}" ] || die "SSH key file not found: ${SSH_KEY}"
+  SSH_OPTS+=(-i "${SSH_KEY}")
+  SCP_OPTS+=(-i "${SSH_KEY}")
+fi
+
+TARGET="${SSH_USER}@${HOST}"
+
+if [ "${DRY_RUN}" -eq 1 ]; then
+  echo "deploy-sp16-ssh: DRY-RUN PASS"
+  echo "  mode:       ${MODE}"
+  echo "  target:     ${TARGET}:${REMOTE_DIR} (port ${SSH_PORT})"
+  echo "  elf:        ${ELF_TO_VERIFY}"
+  echo "  elf_sha256: ${ELF_SHA256}"
+  echo "  restart:    ${RESTART}"
+  exit 0
+fi
+
+command -v ssh >/dev/null 2>&1 || die "ssh not found in PATH"
+command -v scp >/dev/null 2>&1 || die "scp not found in PATH"
+
+if [ "${MODE}" = "bundle" ]; then
+  echo "deploy-sp16-ssh: staging bundle ${BUNDLE_DIR} -> ${TARGET}:${REMOTE_DIR}"
+  ssh "${SSH_OPTS[@]}" "${TARGET}" "set -eu; mkdir -p '${REMOTE_DIR}/bin' '${REMOTE_DIR}/share/alsa'"
+  scp "${SCP_OPTS[@]}" "${BUNDLE_DIR}/app.ini" "${TARGET}:${REMOTE_DIR}/app.ini.tmp"
+  scp "${SCP_OPTS[@]}" "${BUNDLE_DIR}/launch.sh" "${TARGET}:${REMOTE_DIR}/launch.sh.tmp"
+  if [ -f "${BUNDLE_DIR}/share/alsa/alsa.conf" ]; then
+    scp "${SCP_OPTS[@]}" "${BUNDLE_DIR}/share/alsa/alsa.conf" "${TARGET}:${REMOTE_DIR}/share/alsa/alsa.conf.tmp"
+  fi
+  scp "${SCP_OPTS[@]}" "${BUNDLE_DIR}/bin/sp16live" "${TARGET}:${REMOTE_DIR}/bin/sp16live.tmp"
+  scp "${SCP_OPTS[@]}" "${BUNDLE_DIR}/SHA256SUMS.txt" "${TARGET}:${REMOTE_DIR}/SHA256SUMS.txt.tmp"
+  if [ -f "${BUNDLE_DIR}/SBOM.spdx.json" ]; then
+    scp "${SCP_OPTS[@]}" "${BUNDLE_DIR}/SBOM.spdx.json" "${TARGET}:${REMOTE_DIR}/SBOM.spdx.json.tmp"
+  fi
+  if [ -d "${BUNDLE_DIR}/lib" ]; then
+    ssh "${SSH_OPTS[@]}" "${TARGET}" "set -eu; mkdir -p '${REMOTE_DIR}/lib'"
+    for lib_file in "${BUNDLE_DIR}"/lib/*; do
+      [ -f "${lib_file}" ] || continue
+      base_lib="$(basename -- "${lib_file}")"
+      scp "${SCP_OPTS[@]}" "${lib_file}" "${TARGET}:${REMOTE_DIR}/lib/${base_lib}.tmp"
+      ssh "${SSH_OPTS[@]}" "${TARGET}" "set -eu; mv -f '${REMOTE_DIR}/lib/${base_lib}.tmp' '${REMOTE_DIR}/lib/${base_lib}'"
+    done
+    ssh "${SSH_OPTS[@]}" "${TARGET}" "set -eu; [ -f '${REMOTE_DIR}/lib/ld-linux-armhf.so.3' ] && chmod 0755 '${REMOTE_DIR}/lib/ld-linux-armhf.so.3' || true"
+  fi
+
+  ssh "${SSH_OPTS[@]}" "${TARGET}" "set -eu
+    mv -f '${REMOTE_DIR}/app.ini.tmp' '${REMOTE_DIR}/app.ini'
+    mv -f '${REMOTE_DIR}/launch.sh.tmp' '${REMOTE_DIR}/launch.sh'
+    chmod 0755 '${REMOTE_DIR}/launch.sh'
+    if [ -f '${REMOTE_DIR}/share/alsa/alsa.conf.tmp' ]; then
+      mv -f '${REMOTE_DIR}/share/alsa/alsa.conf.tmp' '${REMOTE_DIR}/share/alsa/alsa.conf'
+    fi
+    mv -f '${REMOTE_DIR}/bin/sp16live.tmp' '${REMOTE_DIR}/bin/sp16live'
+    chmod 0755 '${REMOTE_DIR}/bin/sp16live'
+    if [ -f '${REMOTE_DIR}/SBOM.spdx.json.tmp' ]; then
+      mv -f '${REMOTE_DIR}/SBOM.spdx.json.tmp' '${REMOTE_DIR}/SBOM.spdx.json'
+    fi
+    mv -f '${REMOTE_DIR}/SHA256SUMS.txt.tmp' '${REMOTE_DIR}/SHA256SUMS.txt'
+    sync
+    cd '${REMOTE_DIR}'
+    if command -v sha256sum >/dev/null 2>&1; then
+      sha256sum -c SHA256SUMS.txt
+    fi
+  "
+else
+  echo "deploy-sp16-ssh: staging ELF ${BINARY_PATH} -> ${TARGET}:${REMOTE_DIR}/bin/sp16live"
+  ssh "${SSH_OPTS[@]}" "${TARGET}" "set -eu; mkdir -p '${REMOTE_DIR}/bin'"
+  scp "${SCP_OPTS[@]}" "${BINARY_PATH}" "${TARGET}:${REMOTE_DIR}/bin/sp16live.tmp"
+  ssh "${SSH_OPTS[@]}" "${TARGET}" "set -eu
+    if command -v sha256sum >/dev/null 2>&1; then
+      got=\$(sha256sum '${REMOTE_DIR}/bin/sp16live.tmp' | awk '{print \$1}')
+      if [ \"\${got}\" != '${ELF_SHA256}' ]; then
+        rm -f '${REMOTE_DIR}/bin/sp16live.tmp'
+        echo 'remote SHA-256 mismatch' >&2
+        exit 1
+      fi
+    fi
+    chmod 0755 '${REMOTE_DIR}/bin/sp16live.tmp'
+    mv -f '${REMOTE_DIR}/bin/sp16live.tmp' '${REMOTE_DIR}/bin/sp16live'
+    sync
+  "
+fi
+
+if [ "${RESTART}" -eq 1 ]; then
+  echo "deploy-sp16-ssh: requesting clean restart on ${TARGET} (/run/sp16-next=sp16live + SIGTERM)"
+  ssh "${SSH_OPTS[@]}" "${TARGET}" "set -eu
+    if [ -d /run ] && [ -w /run ]; then
+      printf 'sp16live\n' > /run/sp16-next.tmp
+      mv -f /run/sp16-next.tmp /run/sp16-next
+    fi
+    sync
+    if command -v pidof >/dev/null 2>&1; then
+      pids=\$(pidof sp16live 2>/dev/null || true)
+      if [ -n \"\${pids}\" ]; then
+        kill -TERM \${pids}
+      fi
+    fi
+  "
+fi
+
+echo "deploy-sp16-ssh: PASS (${TARGET}:${REMOTE_DIR}, sha256=${ELF_SHA256})"

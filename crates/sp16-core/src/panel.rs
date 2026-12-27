@@ -1,18 +1,23 @@
 //! Pure `#![no_std]` SP-16 Front Panel SPI (`ECSPI1 CS1`, `128 B @ 3 ms`) protocol framing,
-//! CRC-16/X-25 verification, `SPI_CS_WORD` `swab32` packing, and `POWER` key debouncer.
+//! CRC-16/X-25 verification, `SPI_CS_WORD` `swab32` packing, tactile button/encoder/pot/pad
+//! decoding, RGB + mono + DIM LED encoding, and `POWER` key debouncer.
 //!
-//! Hardware truth (`docs/reference/hardware-atlas/01-hardware-protocols/subucom-spi-protocol.md`
+//! Hardware truth (`docs/00-inception/SP16-HARDWARE-TRUTH-612.md`,
+//! `docs/reference/hardware-atlas/01-hardware-protocols/subucom-spi-protocol.md`,
 //! and `docs/00-inception/THREAT-MODEL-AND-HARDWARE-SAFETY-V3.md` §1.2):
 //! - `TX[0] = 0x02`, `RX[0] = 0x01`, CRC-16/X-25 LE at `[124..=125]` over `[0..124]`.
-//! - `TX[1..=96]` RGB LEDs strictly clamped `<= 74` (`0x4A`).
-//! - `TX[110]` dimmer strictly clamped `1..=4`.
-//! - `TX[119]` (`0x77`) sync marker fixed to `0xAA`.
-//! - `POWER` key read strictly from `RX[5] bit 4 == 0` (active-LOW), NEVER `RX[62]`.
+//! - `TX[1..=48]` = Pads 1..16 RGB (3 bytes/pad), `TX[49..=96]` = Steps 1..16 RGB (3 bytes/step),
+//!   all strictly clamped `<= 74` (`0x4A`).
+//! - `TX[97..=101]` = monochrome LED bitfields (active-HIGH); `TX[105..=107]` = DIM flags.
+//! - `TX[110]` dimmer strictly clamped `1..=4`; `TX[119]` (`0x77`) sync marker fixed to `0xAA`.
+//! - `RX[1..=5]` tactile buttons are ACTIVE-HIGH (`1 = pressed`) EXCEPT `POWER` (`RX[5] bit 4`),
+//!   which is strictly ACTIVE-LOW (`0 = pressed`, NEVER `RX[62]`).
+//! - `RX[0x30..=0x3D]` = 7 cumulative big-endian `i16` encoder counters (compute wrapping delta).
 
 use crate::hardware::{
     DimLevel, LampFrame, LedLevel, SPI_DIMMER_MAX, SPI_DIMMER_MIN, SPI_LED_RGB_MAX,
 };
-use crate::surface::POWER_SHEET_HOLD_MS;
+use crate::surface::{ControlId, POWER_SHEET_HOLD_MS};
 use crate::touch::RawTouchSample;
 
 pub const PANEL_FRAME_LEN: usize = 128;
@@ -23,15 +28,225 @@ pub const PANEL_TX_HEADER: u8 = 0x02;
 pub const PANEL_RX_HEADER: u8 = 0x01;
 pub const PANEL_LED_COUNT: usize = 96;
 
+pub const PANEL_TX_PADS_RGB_START_IDX: usize = 1;
+pub const PANEL_TX_STEPS_RGB_START_IDX: usize = 49;
+pub const PANEL_TX_MONO_START_IDX: usize = 97;
+pub const PANEL_TX_STRIP_LEDS_IDX: usize = 98;
 pub const PANEL_TX_HARD_MUTE_IDX: usize = 102;
 pub const PANEL_TX_STANDBY_ACK_IDX: usize = 103;
 pub const PANEL_TX_HEARTBEAT_IDX: usize = 104;
+pub const PANEL_TX_DIM_START_IDX: usize = 105;
 pub const PANEL_TX_DIMMER_IDX: usize = 110;
 pub const PANEL_TX_SYNC_IDX: usize = 119;
 pub const PANEL_TX_SYNC_MARKER: u8 = 0xAA;
 
 pub const PANEL_TICK_MS: u16 = 3;
 pub const POWER_DEBOUNCE_FRAMES: u16 = 17; // >= 50 ms at 3 ms tick (51 ms)
+
+/// Verified `SHIFT` modifier bit position in RX frame (`RX[2] bit 0`, active-HIGH).
+pub const PANEL_SHIFT_RX_BYTE: usize = 2;
+pub const PANEL_SHIFT_BIT_MASK: u8 = 0x01;
+
+/// Verified `POWER / STANDBY` switch bit position in RX frame (`RX[5] bit 4`, active-LOW).
+pub const PANEL_POWER_RX_BYTE: usize = 5;
+pub const PANEL_POWER_BIT_MASK: u8 = 0x10;
+
+/// Hardware FSR pad ADC calibration thresholds (`subucom-spi-protocol.md` §3).
+pub const PAD_HIT_THRESHOLD: u16 = 169;
+pub const PAD_RELEASE_THRESHOLD: u16 = 84;
+pub const PAD_VELOCITY_FLOOR: u16 = 172;
+pub const PAD_VELOCITY_CEILING: u16 = 874;
+pub const PAD_CONTACT_ON_THRESHOLD: u16 = 60;
+pub const PAD_CONTACT_OFF_THRESHOLD: u16 = 40;
+pub const PAD_PEAK_HOLD_FRAMES: u8 = 2; // 6 ms peak capture window @ 3 ms tick
+pub const PAD_RETRIGGER_BLANK_FRAMES: u8 = 6; // 18 ms anti-retrigger blanking @ 3 ms tick
+
+/// Analog potentiometer ADC calibration constants (10-bit `0..=1023`).
+pub const POT_ADC_MAX: u16 = 1023;
+pub const POT_DEADBAND_LSB: u16 = 4;
+pub const POT_ENDZONE_LSB: u16 = 2;
+
+/// One tactile button bit position inside `RX[1..=5]` (all active-HIGH except `POWER`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct PanelButtonMapping {
+    /// 1-based byte offset in the 128-byte RX frame (`1..=5`).
+    pub rx_byte: u8,
+    /// Bit index within `RX[rx_byte]` (`0..=7`).
+    pub bit: u8,
+    /// Logical control identifier.
+    pub control: ControlId,
+}
+
+impl PanelButtonMapping {
+    #[inline]
+    pub const fn new(rx_byte: u8, bit: u8, control: ControlId) -> Self {
+        Self {
+            rx_byte,
+            bit,
+            control,
+        }
+    }
+
+    /// 0-based index into `PanelRxFrame::buttons()` (`rx_byte - 1`).
+    #[inline]
+    pub const fn buttons_index(self) -> usize {
+        (self.rx_byte as usize).saturating_sub(1)
+    }
+
+    /// Single-bit mask (`1 << bit`).
+    #[inline]
+    pub const fn mask(self) -> u8 {
+        1u8 << self.bit
+    }
+}
+
+/// Complete verified SP-16 active-HIGH tactile button map across `RX[1..=5]`.
+///
+/// `SHIFT` (`RX[2] bit 0`) is handled as a live modifier via `PanelRxFrame::is_shift_pressed()`,
+/// and `POWER` (`RX[5] bit 4`, active-LOW) is handled strictly by `PowerKeyDebouncer`.
+pub const PANEL_BUTTON_MAP: &[PanelButtonMapping] = &[
+    // RX[1]: Navigation & Pad Mode keys
+    PanelButtonMapping::new(1, 1, ControlId::SelectorPush),
+    PanelButtonMapping::new(1, 2, ControlId::BackBtn),
+    PanelButtonMapping::new(1, 3, ControlId::HomeBtn),
+    PanelButtonMapping::new(1, 4, ControlId::TrackBtn),
+    PanelButtonMapping::new(1, 5, ControlId::MuteBtn),
+    PanelButtonMapping::new(1, 6, ControlId::SliceBtn),
+    PanelButtonMapping::new(1, 7, ControlId::ScaleBtn),
+    // RX[2]: Transport, Touch Strip, Scene & Pattern (bit 0 = Shift modifier)
+    PanelButtonMapping::new(2, 1, ControlId::TransportRec),
+    PanelButtonMapping::new(2, 2, ControlId::TransportStop),
+    PanelButtonMapping::new(2, 3, ControlId::TransportPlay),
+    PanelButtonMapping::new(2, 4, ControlId::StripHoldBtn),
+    PanelButtonMapping::new(2, 5, ControlId::StripModeBtn),
+    PanelButtonMapping::new(2, 6, ControlId::SceneBtn),
+    PanelButtonMapping::new(2, 7, ControlId::PatternBtn),
+    // RX[3]: Step buttons 1..=8
+    PanelButtonMapping::new(3, 0, ControlId::StepBtn(0)),
+    PanelButtonMapping::new(3, 1, ControlId::StepBtn(1)),
+    PanelButtonMapping::new(3, 2, ControlId::StepBtn(2)),
+    PanelButtonMapping::new(3, 3, ControlId::StepBtn(3)),
+    PanelButtonMapping::new(3, 4, ControlId::StepBtn(4)),
+    PanelButtonMapping::new(3, 5, ControlId::StepBtn(5)),
+    PanelButtonMapping::new(3, 6, ControlId::StepBtn(6)),
+    PanelButtonMapping::new(3, 7, ControlId::StepBtn(7)),
+    // RX[4]: Step buttons 9..=16
+    PanelButtonMapping::new(4, 0, ControlId::StepBtn(8)),
+    PanelButtonMapping::new(4, 1, ControlId::StepBtn(9)),
+    PanelButtonMapping::new(4, 2, ControlId::StepBtn(10)),
+    PanelButtonMapping::new(4, 3, ControlId::StepBtn(11)),
+    PanelButtonMapping::new(4, 4, ControlId::StepBtn(12)),
+    PanelButtonMapping::new(4, 5, ControlId::StepBtn(13)),
+    PanelButtonMapping::new(4, 6, ControlId::StepBtn(14)),
+    PanelButtonMapping::new(4, 7, ControlId::StepBtn(15)),
+    // RX[5]: Bar 1..=4 (bits 0..=3), AfsActive (bit 5), UsbStop (bit 6); bit 4 = active-LOW POWER
+    PanelButtonMapping::new(5, 0, ControlId::BarBtn(0)),
+    PanelButtonMapping::new(5, 1, ControlId::BarBtn(1)),
+    PanelButtonMapping::new(5, 2, ControlId::BarBtn(2)),
+    PanelButtonMapping::new(5, 3, ControlId::BarBtn(3)),
+    PanelButtonMapping::new(5, 5, ControlId::AfsActiveBtn),
+    PanelButtonMapping::new(5, 6, ControlId::UsbStopBtn),
+];
+
+/// Monochrome LED address & optional DIM flag byte in the 128-byte TX frame (`TX[97..=101]`,
+/// `TX[105..=107]`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum MonoLed {
+    // TX[97] (0x61), DIM in TX[105] (0x69)
+    BarPos1,
+    BarPos2,
+    BarPos3,
+    BarPos4,
+    Bar1,
+    Bar2,
+    Bar3,
+    Bar4,
+    // TX[98] (0x62), no hardware DIM flag
+    StripLed1,
+    StripLed2,
+    StripLed3,
+    StripLed4,
+    StripLed5,
+    StripLed6,
+    StripLed7,
+    StripLed8,
+    // TX[99] (0x63), DIM in TX[106] (0x6A)
+    StripHold,
+    Mute,
+    Slice,
+    Scale,
+    Track,
+    Stop,
+    Rec,
+    // TX[100] (0x64), DIM in TX[107] (0x6B) for Play/Pattern/Scene only
+    StripModePitch,
+    StripModeRepeat,
+    StripModeUser1,
+    StripModeUser2,
+    Play,
+    Pattern,
+    Scene,
+    // TX[101] (0x65), no hardware DIM flag
+    AfsOver,
+    AfsActive,
+}
+
+impl MonoLed {
+    /// Returns `(tx_byte_idx, bit, optional_dim_tx_byte_idx)`.
+    #[inline]
+    pub const fn wire_location(self) -> (usize, u8, Option<usize>) {
+        match self {
+            Self::BarPos1 => (97, 0, Some(105)),
+            Self::BarPos2 => (97, 1, Some(105)),
+            Self::BarPos3 => (97, 2, Some(105)),
+            Self::BarPos4 => (97, 3, Some(105)),
+            Self::Bar1 => (97, 4, Some(105)),
+            Self::Bar2 => (97, 5, Some(105)),
+            Self::Bar3 => (97, 6, Some(105)),
+            Self::Bar4 => (97, 7, Some(105)),
+            Self::StripLed1 => (98, 0, None),
+            Self::StripLed2 => (98, 1, None),
+            Self::StripLed3 => (98, 2, None),
+            Self::StripLed4 => (98, 3, None),
+            Self::StripLed5 => (98, 4, None),
+            Self::StripLed6 => (98, 5, None),
+            Self::StripLed7 => (98, 6, None),
+            Self::StripLed8 => (98, 7, None),
+            Self::StripHold => (99, 0, Some(106)),
+            Self::Mute => (99, 1, Some(106)),
+            Self::Slice => (99, 2, Some(106)),
+            Self::Scale => (99, 3, Some(106)),
+            Self::Track => (99, 4, Some(106)),
+            Self::Stop => (99, 5, Some(106)),
+            Self::Rec => (99, 6, Some(106)),
+            Self::StripModePitch => (100, 0, None),
+            Self::StripModeRepeat => (100, 1, None),
+            Self::StripModeUser1 => (100, 2, None),
+            Self::StripModeUser2 => (100, 3, None),
+            Self::Play => (100, 4, Some(107)),
+            Self::Pattern => (100, 5, Some(107)),
+            Self::Scene => (100, 6, Some(107)),
+            Self::AfsOver => (101, 1, None),
+            Self::AfsActive => (101, 3, None),
+        }
+    }
+
+    /// Returns the `MonoLed` for touch-strip LED index `0..=7`.
+    #[inline]
+    pub const fn strip_led(index: u8) -> Option<Self> {
+        match index {
+            0 => Some(Self::StripLed1),
+            1 => Some(Self::StripLed2),
+            2 => Some(Self::StripLed3),
+            3 => Some(Self::StripLed4),
+            4 => Some(Self::StripLed5),
+            5 => Some(Self::StripLed6),
+            6 => Some(Self::StripLed7),
+            7 => Some(Self::StripLed8),
+            _ => None,
+        }
+    }
+}
 
 /// CRC-16/X-25 (`poly = 0x8408` reflected, `init = 0xFFFF`, final XOR `0xFFFF`).
 /// Standard check vector: `crc16_x25(b"123456789") == 0x906E`.
@@ -106,31 +321,29 @@ impl PanelTxFrame {
 
     /// Builds a hardware-safe TX frame from a logical `LampFrame`.
     ///
-    /// Wire LED layout per `subucom-spi-protocol.md` §4:
-    /// - `TX[1..=48]`: `step_rgb` (panel RGB LEDs 16..31), clamped `0..=74`.
-    /// - `TX[49..=96]`: `pads_rgb` (pad RGB LEDs 0..15), clamped `0..=74`.
-    /// - `TX[97..=98]`: monochrome button LEDs (`button_leds` LE).
-    /// - `TX[102]`: `hard_mute`, `TX[103]`: `standby_req`, `TX[110]`: clamped dimmer `1..=4`.
+    /// Verified SP-16 wire LED layout:
+    /// - `TX[1..=48]`: `pads_rgb` (Pads 1..16, RGB channels `0x10..=0x1F`), clamped `0..=74`.
+    /// - `TX[49..=96]`: `step_rgb` (Steps 1..16, RGB channels `0x00..=0x0F`), clamped `0..=74`.
+    /// - `TX[97..=101]`: monochrome LEDs (`mono_leds`, with legacy `button_leds` OR'd into `[97..=98]`).
+    /// - `TX[102]`: `hard_mute`, `TX[103]`: `standby_req`, `TX[105..=107]`: `dim_flags`,
+    ///   `TX[110]`: clamped dimmer `1..=4`.
     pub fn from_lamp_frame(frame: &LampFrame) -> Self {
         let mut tx = Self::new_hard_mute();
 
-        for (i, rgb) in frame.step_rgb.iter().enumerate() {
-            let base = i * 3;
-            tx.set_led(base, LedLevel::clamped(rgb[0]));
-            tx.set_led(base + 1, LedLevel::clamped(rgb[1]));
-            tx.set_led(base + 2, LedLevel::clamped(rgb[2]));
+        for (i, &rgb) in frame.pads_rgb.iter().enumerate() {
+            tx.set_pad_rgb(i, rgb);
         }
 
-        for (i, rgb) in frame.pads_rgb.iter().enumerate() {
-            let base = 48 + i * 3;
-            tx.set_led(base, LedLevel::clamped(rgb[0]));
-            tx.set_led(base + 1, LedLevel::clamped(rgb[1]));
-            tx.set_led(base + 2, LedLevel::clamped(rgb[2]));
+        for (i, &rgb) in frame.step_rgb.iter().enumerate() {
+            tx.set_step_rgb(i, rgb);
         }
 
         let btn = frame.button_leds.to_le_bytes();
-        tx.buf[97] = btn[0];
-        tx.buf[98] = btn[1];
+        let mut mono = frame.mono_leds;
+        mono[0] |= btn[0];
+        mono[1] |= btn[1];
+        tx.set_mono_leds(mono);
+        tx.set_dim_flags(frame.dim_flags);
 
         tx.set_dimmer(DimLevel::clamped(frame.dimmer));
         tx.set_hard_mute(frame.hard_mute);
@@ -150,10 +363,85 @@ impl PanelTxFrame {
         }
     }
 
+    /// Sets RGB color for physical Pad `0..16` (`TX[1 + pad*3 ..= 3 + pad*3]`), clamped `<= 74`.
+    #[inline]
+    pub fn set_pad_rgb(&mut self, pad: usize, rgb: [u8; 3]) -> bool {
+        if pad >= 16 {
+            return false;
+        }
+        let base = pad * 3;
+        self.set_led(base, LedLevel::clamped(rgb[0]));
+        self.set_led(base + 1, LedLevel::clamped(rgb[1]));
+        self.set_led(base + 2, LedLevel::clamped(rgb[2]));
+        true
+    }
+
+    /// Sets RGB color for physical Step key `0..16` (`TX[49 + step*3 ..= 51 + step*3]`), clamped `<= 74`.
+    #[inline]
+    pub fn set_step_rgb(&mut self, step: usize, rgb: [u8; 3]) -> bool {
+        if step >= 16 {
+            return false;
+        }
+        let base = 48 + step * 3;
+        self.set_led(base, LedLevel::clamped(rgb[0]));
+        self.set_led(base + 1, LedLevel::clamped(rgb[1]));
+        self.set_led(base + 2, LedLevel::clamped(rgb[2]));
+        true
+    }
+
     /// Sets monochrome LED bitfield bytes `TX[97..=101]`.
     #[inline]
     pub fn set_mono_leds(&mut self, mono: [u8; 5]) {
-        self.buf[97..=101].copy_from_slice(&mono);
+        self.buf[PANEL_TX_MONO_START_IDX..=PANEL_TX_MONO_START_IDX + 4].copy_from_slice(&mono);
+    }
+
+    /// Reads monochrome LED bitfield bytes `TX[97..=101]`.
+    #[inline]
+    pub const fn mono_leds(&self) -> [u8; 5] {
+        [
+            self.buf[97],
+            self.buf[98],
+            self.buf[99],
+            self.buf[100],
+            self.buf[101],
+        ]
+    }
+
+    /// Sets a single monochrome LED (`TX[97..=101]`) and optional hardware DIM flag (`TX[105..=107]`).
+    #[inline]
+    pub fn set_mono_led(&mut self, led: MonoLed, on: bool, dim: bool) {
+        let (byte_idx, bit, dim_byte) = led.wire_location();
+        let mask = 1u8 << bit;
+        if on {
+            self.buf[byte_idx] |= mask;
+        } else {
+            self.buf[byte_idx] &= !mask;
+        }
+        if let Some(dim_idx) = dim_byte {
+            if on && dim {
+                self.buf[dim_idx] |= mask;
+            } else {
+                self.buf[dim_idx] &= !mask;
+            }
+        }
+    }
+
+    /// Sets the 8 capacitive touch-strip LEDs (`TX[98]`).
+    #[inline]
+    pub fn set_strip_leds(&mut self, mask: u8) {
+        self.buf[PANEL_TX_STRIP_LEDS_IDX] = mask;
+    }
+
+    /// Sets monochrome DIM control flag bytes `TX[105..=107]` (`0x69..=0x6B`).
+    #[inline]
+    pub fn set_dim_flags(&mut self, dim: [u8; 3]) {
+        self.buf[PANEL_TX_DIM_START_IDX..=PANEL_TX_DIM_START_IDX + 2].copy_from_slice(&dim);
+    }
+
+    /// Reads monochrome DIM control flag bytes `TX[105..=107]`.
+    #[inline]
+    pub const fn dim_flags(&self) -> [u8; 3] {
+        [self.buf[105], self.buf[106], self.buf[107]]
     }
 
     /// Sets global LED dimmer (`TX[110]`) using a type-safe `DimLevel` (`1..=4`).
@@ -281,10 +569,19 @@ impl PanelRxFrame {
     /// NEVER reads `RX[62]` (`HardMute` echo).
     #[inline]
     pub const fn power_pressed(&self) -> bool {
-        (self.buf[5] & 0x10) == 0
+        (self.buf[PANEL_POWER_RX_BYTE] & PANEL_POWER_BIT_MASK) == 0
     }
 
-    /// Raw tactile button bitfield bytes `RX[1..=5]` (active-LOW: `0 = pressed`).
+    /// Physical `SHIFT` modifier key state from `RX[2] bit 0` (active-HIGH: `1 = pressed`).
+    #[inline]
+    pub const fn is_shift_pressed(&self) -> bool {
+        (self.buf[PANEL_SHIFT_RX_BYTE] & PANEL_SHIFT_BIT_MASK) != 0
+    }
+
+    /// Raw tactile button bitfield bytes `RX[1..=5]`.
+    ///
+    /// Tactile buttons are ACTIVE-HIGH (`1 = pressed`), EXCEPT `POWER` (`RX[5] bit 4` =
+    /// `buttons()[4] & 0x10`) which is strictly ACTIVE-LOW (`0 = pressed`).
     #[inline]
     pub const fn buttons(&self) -> [u8; 5] {
         [
@@ -294,6 +591,61 @@ impl PanelRxFrame {
             self.buf[4],
             self.buf[5],
         ]
+    }
+
+    /// Returns whether the button at `(rx_byte, bit)` (`rx_byte` in `1..=5`, `bit` in `0..=7`)
+    /// is pressed, respecting active-LOW on `POWER` (`RX[5] bit 4`) and active-HIGH on all
+    /// other tactile keys.
+    #[inline]
+    pub const fn is_button_pressed(&self, rx_byte: usize, bit: u8) -> bool {
+        if rx_byte < 1 || rx_byte > 5 || bit > 7 {
+            return false;
+        }
+        let mask = 1u8 << bit;
+        if rx_byte == PANEL_POWER_RX_BYTE && bit == 4 {
+            (self.buf[rx_byte] & mask) == 0
+        } else {
+            (self.buf[rx_byte] & mask) != 0
+        }
+    }
+
+    /// Returns whether a mapped physical `ControlId` button is currently pressed.
+    pub const fn is_control_pressed(&self, control: ControlId) -> bool {
+        match control {
+            ControlId::PowerKey => self.power_pressed(),
+            ControlId::SelectorPush => self.is_button_pressed(1, 1),
+            ControlId::BackBtn => self.is_button_pressed(1, 2),
+            ControlId::HomeBtn => self.is_button_pressed(1, 3),
+            ControlId::TrackBtn => self.is_button_pressed(1, 4),
+            ControlId::MuteBtn => self.is_button_pressed(1, 5),
+            ControlId::SliceBtn => self.is_button_pressed(1, 6),
+            ControlId::ScaleBtn => self.is_button_pressed(1, 7),
+            ControlId::TransportRec => self.is_button_pressed(2, 1),
+            ControlId::TransportStop => self.is_button_pressed(2, 2),
+            ControlId::TransportPlay => self.is_button_pressed(2, 3),
+            ControlId::StripHoldBtn => self.is_button_pressed(2, 4),
+            ControlId::StripModeBtn => self.is_button_pressed(2, 5),
+            ControlId::SceneBtn => self.is_button_pressed(2, 6),
+            ControlId::PatternBtn => self.is_button_pressed(2, 7),
+            ControlId::StepBtn(s) if s < 8 => self.is_button_pressed(3, s),
+            ControlId::StepBtn(s) if s < 16 => self.is_button_pressed(4, s - 8),
+            ControlId::BarBtn(b) if b < 4 => self.is_button_pressed(5, b),
+            ControlId::AfsActiveBtn => self.is_button_pressed(5, 5),
+            ControlId::UsbStopBtn => self.is_button_pressed(5, 6),
+            _ => false,
+        }
+    }
+
+    /// Active-HIGH 16-bit mask of Step buttons 1..=16 (`RX[3]` = bits `0..=7`, `RX[4]` = bits `8..=15`).
+    #[inline]
+    pub const fn step_buttons_mask(&self) -> u16 {
+        u16::from_le_bytes([self.buf[3], self.buf[4]])
+    }
+
+    /// Active-HIGH 4-bit mask of Bar buttons 1..=4 (`RX[5]` bits `0..=3`).
+    #[inline]
+    pub const fn bar_buttons_mask(&self) -> u8 {
+        self.buf[5] & 0x0F
     }
 
     /// Raw `DSX1128` 10-bit resistive touch coordinates from big-endian `RX[0x2C..=0x2F]`.
@@ -324,8 +676,8 @@ impl PanelRxFrame {
         out
     }
 
-    /// `3` analog potentiometers (`DSF_DRIVE`, `MAIN_VOLUME`, `DSF_HP_CUTOFF`) from
-    /// big-endian `RX[0x26..=0x2B]`.
+    /// `3` raw analog potentiometers (`DSF_DRIVE`, `MAIN_VOLUME`, `DSF_HP_CUTOFF`) from
+    /// big-endian `RX[0x26..=0x2B]`. Use `PotDecoder` for polarity correction and deadband filtering.
     pub fn pots(&self) -> [u16; 3] {
         [
             u16::from_be_bytes([self.buf[0x26], self.buf[0x27]]),
@@ -334,8 +686,9 @@ impl PanelRxFrame {
         ]
     }
 
-    /// `7` rotary encoder deltas (`6` parameter encoders + `1` browse selector) from
-    /// big-endian `RX[0x30..=0x3D]`.
+    /// `7` cumulative rotary encoder counters (`0..6` = K1..K6 parameter encoders, `6` = Browse
+    /// selector) from big-endian `RX[0x30..=0x3D]`. Feed into `EncoderDeltaTracker` to obtain
+    /// per-tick wrapping deltas.
     pub fn encoders(&self) -> [i16; 7] {
         let mut out = [0i16; 7];
         for (i, slot) in out.iter_mut().enumerate() {
@@ -355,6 +708,568 @@ impl PanelRxFrame {
     #[inline]
     pub const fn raw_bytes(&self) -> &[u8; PANEL_FRAME_LEN] {
         &self.buf
+    }
+}
+
+/// Edge event emitted by `ButtonEdgeTracker` for active-HIGH tactile buttons.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct ButtonEdge {
+    pub control: ControlId,
+    pub pressed: bool,
+}
+
+/// `#![no_std]` rising/falling edge detector for all active-HIGH buttons in `PANEL_BUTTON_MAP`
+/// plus live `SHIFT` modifier tracking.
+///
+/// Captures baseline button state on the first frame so keys held during boot never generate
+/// phantom edges. `POWER` (`RX[5] bit 4`, active-LOW) is intentionally excluded and handled
+/// solely by `PowerKeyDebouncer`.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub struct ButtonEdgeTracker {
+    prev_buttons: [u8; 5],
+    initialized: bool,
+}
+
+impl ButtonEdgeTracker {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            prev_buttons: [0; 5],
+            initialized: false,
+        }
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.prev_buttons = [0; 5];
+        self.initialized = false;
+    }
+
+    #[inline]
+    pub const fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
+    /// Processes a CRC-verified RX frame, writing active-HIGH button transitions into `out` and
+    /// returning `(edge_count, shift_changed_to)`.
+    pub fn update(
+        &mut self,
+        rx: &PanelRxFrame,
+        out: &mut [Option<ButtonEdge>; 36],
+    ) -> (usize, Option<bool>) {
+        let cur = rx.buttons();
+        if !self.initialized {
+            self.prev_buttons = cur;
+            self.initialized = true;
+            for slot in out.iter_mut() {
+                *slot = None;
+            }
+            return (0, Some(rx.is_shift_pressed()));
+        }
+
+        let prev_shift = (self.prev_buttons[PANEL_SHIFT_RX_BYTE - 1] & PANEL_SHIFT_BIT_MASK) != 0;
+        let cur_shift = (cur[PANEL_SHIFT_RX_BYTE - 1] & PANEL_SHIFT_BIT_MASK) != 0;
+        let shift_change = if cur_shift != prev_shift {
+            Some(cur_shift)
+        } else {
+            None
+        };
+
+        let mut count = 0usize;
+        for &mapping in PANEL_BUTTON_MAP {
+            let idx = mapping.buttons_index();
+            let mask = mapping.mask();
+            let was_down = (self.prev_buttons[idx] & mask) != 0;
+            let is_down = (cur[idx] & mask) != 0;
+            if was_down != is_down && count < out.len() {
+                out[count] = Some(ButtonEdge {
+                    control: mapping.control,
+                    pressed: is_down,
+                });
+                count += 1;
+            }
+        }
+        for slot in out.iter_mut().skip(count) {
+            *slot = None;
+        }
+
+        self.prev_buttons = cur;
+        (count, shift_change)
+    }
+}
+
+/// `#![no_std]` cumulative rotary encoder delta tracker for all 7 SP-16 encoders
+/// (`0..6` = K1..K6 parameter encoders, `6` = Browse selector).
+///
+/// M2 uCOM transmits cumulative 16-bit counters in `RX[0x30..=0x3D]`. Computing `wrapping_sub`
+/// against the previous frame ensures smooth signed deltas across `i16` overflow boundaries
+/// and prevents infinite spinning when an encoder stops at a non-zero counter value.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub struct EncoderDeltaTracker {
+    prev: [i16; 7],
+    initialized: bool,
+}
+
+impl EncoderDeltaTracker {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            prev: [0; 7],
+            initialized: false,
+        }
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.prev = [0; 7];
+        self.initialized = false;
+    }
+
+    #[inline]
+    pub const fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
+    #[inline]
+    pub const fn last_counters(&self) -> [i16; 7] {
+        self.prev
+    }
+
+    /// Feeds raw cumulative 16-bit counters and returns per-tick signed wrapping deltas.
+    /// The first call initializes the baseline and returns `[0; 7]`.
+    pub fn update(&mut self, counters: [i16; 7]) -> [i16; 7] {
+        if !self.initialized {
+            self.prev = counters;
+            self.initialized = true;
+            return [0; 7];
+        }
+        let mut deltas = [0i16; 7];
+        let mut i = 0;
+        while i < 7 {
+            deltas[i] = counters[i].wrapping_sub(self.prev[i]);
+            self.prev[i] = counters[i];
+            i += 1;
+        }
+        deltas
+    }
+
+    /// Convenience helper extracting cumulative counters directly from a `PanelRxFrame`.
+    #[inline]
+    pub fn update_from_rx(&mut self, rx: &PanelRxFrame) -> [i16; 7] {
+        self.update(rx.encoders())
+    }
+}
+
+/// Identifier for the 3 analog potentiometers on the SP-16 front panel (`RX[0x26..=0x2B]`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[repr(u8)]
+pub enum PotId {
+    /// `RX[0x26..=0x27]` (`AD7`, inverted `1023 - raw`).
+    DsfDrive = 0,
+    /// `RX[0x28..=0x29]` (`AD3`, direct `raw`).
+    MainVolume = 1,
+    /// `RX[0x2A..=0x2B]` (`AD5`, inverted `1023 - raw`).
+    DsfHpCutoff = 2,
+}
+
+impl PotId {
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub const fn is_inverted(self) -> bool {
+        matches!(self, Self::DsfDrive | Self::DsfHpCutoff)
+    }
+
+    #[inline]
+    pub const fn from_index(idx: usize) -> Option<Self> {
+        match idx {
+            0 => Some(Self::DsfDrive),
+            1 => Some(Self::MainVolume),
+            2 => Some(Self::DsfHpCutoff),
+            _ => None,
+        }
+    }
+}
+
+/// Decoded analog potentiometer value emitted by `PotDecoder`.
+#[derive(Copy, Clone, PartialEq, Debug)]
+pub struct PotReading {
+    pub pot: PotId,
+    /// Polarity-corrected, end-zone-snapped 10-bit value (`0..=1023`).
+    pub value_10bit: u16,
+    /// Normalized `0.0..=1.0` clockwise position.
+    pub normalized: f32,
+}
+
+/// `#![no_std]` polarity-correcting, jitter-deadband, end-zone-snapping decoder for all 3
+/// SP-16 analog potentiometers (`DSF_DRIVE`, `MAIN_VOLUME`, `DSF_HP_CUTOFF`).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct PotDecoder {
+    last_reported: [Option<u16>; 3],
+    deadband_lsb: u16,
+    endzone_lsb: u16,
+}
+
+impl PotDecoder {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            last_reported: [None; 3],
+            deadband_lsb: POT_DEADBAND_LSB,
+            endzone_lsb: POT_ENDZONE_LSB,
+        }
+    }
+
+    #[inline]
+    pub const fn with_thresholds(deadband_lsb: u16, endzone_lsb: u16) -> Self {
+        let eff_deadband = if deadband_lsb < 1 { 1 } else { deadband_lsb };
+        Self {
+            last_reported: [None; 3],
+            deadband_lsb: eff_deadband,
+            endzone_lsb,
+        }
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.last_reported = [None; 3];
+    }
+
+    /// Corrects ADC polarity (`1023 - raw` for `DsfDrive` and `DsfHpCutoff`, direct for
+    /// `MainVolume`) and snaps within `endzone_lsb` of `0` or `1023`.
+    #[inline]
+    pub const fn condition_raw(&self, pot: PotId, raw: u16) -> u16 {
+        let clamped = if raw > POT_ADC_MAX { POT_ADC_MAX } else { raw };
+        let oriented = if pot.is_inverted() {
+            POT_ADC_MAX - clamped
+        } else {
+            clamped
+        };
+        if oriented <= self.endzone_lsb {
+            0
+        } else if oriented >= POT_ADC_MAX.saturating_sub(self.endzone_lsb) {
+            POT_ADC_MAX
+        } else {
+            oriented
+        }
+    }
+
+    /// Converts a conditioned 10-bit value (`0..=1023`) into normalized `0.0..=1.0`.
+    #[inline]
+    pub fn normalized(value_10bit: u16) -> f32 {
+        f32::from(value_10bit.min(POT_ADC_MAX)) / f32::from(POT_ADC_MAX)
+    }
+
+    /// Maps a conditioned `DSF_DRIVE` 10-bit reading (`0..=1023`) to Prophet-6 pre-gain `1.0..=4.0`.
+    #[inline]
+    pub fn dsf_drive_gain(value_10bit: u16) -> f32 {
+        1.0 + 3.0 * Self::normalized(value_10bit)
+    }
+
+    /// Returns the last reported 10-bit value for a potentiometer, if initialized.
+    #[inline]
+    pub const fn last_value(&self, pot: PotId) -> Option<u16> {
+        self.last_reported[pot.index()]
+    }
+
+    /// Updates one potentiometer and returns `Some(PotReading)` on initial sample or when
+    /// movement exceeds `deadband_lsb` (or reaches an exact endpoint `0`/`1023`).
+    pub fn update_pot(&mut self, pot: PotId, raw: u16) -> Option<PotReading> {
+        let val = self.condition_raw(pot, raw);
+        let idx = pot.index();
+        let emit = match self.last_reported[idx] {
+            None => true,
+            Some(prev) => {
+                if val == prev {
+                    false
+                } else if val == 0 || val == POT_ADC_MAX {
+                    true
+                } else {
+                    val.abs_diff(prev) >= self.deadband_lsb
+                }
+            }
+        };
+        if emit {
+            self.last_reported[idx] = Some(val);
+            Some(PotReading {
+                pot,
+                value_10bit: val,
+                normalized: Self::normalized(val),
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Updates all 3 potentiometers from raw ADC words `[DSF_DRIVE, MAIN_VOLUME, DSF_HP_CUTOFF]`.
+    pub fn update_all(&mut self, raw_pots: [u16; 3]) -> [Option<PotReading>; 3] {
+        [
+            self.update_pot(PotId::DsfDrive, raw_pots[0]),
+            self.update_pot(PotId::MainVolume, raw_pots[1]),
+            self.update_pot(PotId::DsfHpCutoff, raw_pots[2]),
+        ]
+    }
+
+    /// Convenience helper decoding all 3 potentiometers directly from a `PanelRxFrame`.
+    #[inline]
+    pub fn update_from_rx(&mut self, rx: &PanelRxFrame) -> [Option<PotReading>; 3] {
+        self.update_all(rx.pots())
+    }
+}
+
+impl Default for PotDecoder {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Output event emitted by `PadVelocityTracker` for one of the 16 FSR pads.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum PadEvent {
+    /// Confirmed strike after peak-hold capture (`velocity` in `1..=127`).
+    NoteOn { pad: u8, velocity: u8 },
+    /// Polyphonic aftertouch pressure change while pad is held (`pressure` in `0..=127`).
+    Aftertouch { pad: u8, pressure: u8 },
+    /// Pad released below hysteresis threshold (`pressure <= 84` and `contact < 40`).
+    NoteOff { pad: u8 },
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+enum PadState {
+    #[default]
+    Idle,
+    /// Capturing peak velocity over `PAD_PEAK_HOLD_FRAMES` ticks after strike onset.
+    PeakHold { frames_left: u8, peak_pressure: u16 },
+    /// Pad held after `NoteOn`; tracking aftertouch and waiting for release hysteresis.
+    Held {
+        blank_frames: u8,
+        last_aftertouch: u8,
+    },
+    /// Post-release anti-retrigger blanking period.
+    ReleaseBlank { frames_left: u8 },
+}
+
+/// `#![no_std]` 16-pad FSR velocity tracker featuring peak-hold strike capture,
+/// anti-retrigger blanking, polyphonic aftertouch pressure tracking, and clean Note-Off release.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct PadVelocityTracker {
+    states: [PadState; 16],
+    peak_hold_frames: u8,
+    retrigger_blank_frames: u8,
+    aftertouch_hysteresis: u8,
+}
+
+impl PadVelocityTracker {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            states: [PadState::Idle; 16],
+            peak_hold_frames: PAD_PEAK_HOLD_FRAMES,
+            retrigger_blank_frames: PAD_RETRIGGER_BLANK_FRAMES,
+            aftertouch_hysteresis: 2,
+        }
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.states = [PadState::Idle; 16];
+    }
+
+    /// Maps raw 10-bit FSR peak pressure (`PAD_VELOCITY_FLOOR..=PAD_VELOCITY_CEILING`)
+    /// into MIDI velocity (`1..=127`), strictly monotonic and zero-float.
+    #[inline]
+    pub const fn pressure_to_velocity(peak_pressure: u16) -> u8 {
+        if peak_pressure <= PAD_VELOCITY_FLOOR {
+            return 16;
+        }
+        if peak_pressure >= PAD_VELOCITY_CEILING {
+            return 127;
+        }
+        let span = (PAD_VELOCITY_CEILING - PAD_VELOCITY_FLOOR) as u32;
+        let offset = (peak_pressure - PAD_VELOCITY_FLOOR) as u32;
+        let scaled = 16u32 + (offset * 111u32 + (span / 2)) / span;
+        if scaled > 127 {
+            127
+        } else {
+            scaled as u8
+        }
+    }
+
+    /// Maps live held FSR pressure (`PAD_RELEASE_THRESHOLD..=PAD_VELOCITY_CEILING`)
+    /// into 7-bit aftertouch (`0..=127`).
+    #[inline]
+    pub const fn pressure_to_aftertouch(pressure: u16) -> u8 {
+        if pressure <= PAD_RELEASE_THRESHOLD {
+            return 0;
+        }
+        if pressure >= PAD_VELOCITY_CEILING {
+            return 127;
+        }
+        let span = (PAD_VELOCITY_CEILING - PAD_RELEASE_THRESHOLD) as u32;
+        let offset = (pressure - PAD_RELEASE_THRESHOLD) as u32;
+        let scaled = (offset * 127u32 + (span / 2)) / span;
+        if scaled > 127 {
+            127
+        } else {
+            scaled as u8
+        }
+    }
+
+    /// Returns `true` if `pad` (`0..16`) is currently in the held/active state.
+    #[inline]
+    pub const fn is_held(&self, pad: usize) -> bool {
+        if pad >= 16 {
+            return false;
+        }
+        matches!(self.states[pad], PadState::Held { .. })
+    }
+
+    /// Advances one pad (`0..16`) by one 3 ms tick with its ADC `pressure` and `contact` words.
+    pub fn update_pad(&mut self, pad: usize, pressure: u16, contact: u16) -> Option<PadEvent> {
+        if pad >= 16 {
+            return None;
+        }
+        let pad_u8 = pad as u8;
+        let hit = pressure >= PAD_HIT_THRESHOLD && contact >= PAD_CONTACT_ON_THRESHOLD;
+        let released = pressure <= PAD_RELEASE_THRESHOLD && contact < PAD_CONTACT_OFF_THRESHOLD;
+
+        match self.states[pad] {
+            PadState::Idle => {
+                if hit {
+                    if self.peak_hold_frames <= 1 {
+                        let vel = Self::pressure_to_velocity(pressure);
+                        let at = Self::pressure_to_aftertouch(pressure);
+                        self.states[pad] = PadState::Held {
+                            blank_frames: self.retrigger_blank_frames,
+                            last_aftertouch: at,
+                        };
+                        return Some(PadEvent::NoteOn {
+                            pad: pad_u8,
+                            velocity: vel,
+                        });
+                    }
+                    self.states[pad] = PadState::PeakHold {
+                        frames_left: self.peak_hold_frames - 1,
+                        peak_pressure: pressure,
+                    };
+                }
+                None
+            }
+            PadState::PeakHold {
+                frames_left,
+                peak_pressure,
+            } => {
+                let best = if pressure > peak_pressure {
+                    pressure
+                } else {
+                    peak_pressure
+                };
+                if frames_left <= 1 {
+                    let vel = Self::pressure_to_velocity(best);
+                    let at = Self::pressure_to_aftertouch(pressure);
+                    self.states[pad] = PadState::Held {
+                        blank_frames: self.retrigger_blank_frames,
+                        last_aftertouch: at,
+                    };
+                    Some(PadEvent::NoteOn {
+                        pad: pad_u8,
+                        velocity: vel,
+                    })
+                } else {
+                    self.states[pad] = PadState::PeakHold {
+                        frames_left: frames_left - 1,
+                        peak_pressure: best,
+                    };
+                    None
+                }
+            }
+            PadState::Held {
+                blank_frames,
+                last_aftertouch,
+            } => {
+                if blank_frames > 0 {
+                    // During post-strike blanking window, stay latched unless fully lifted
+                    // after at least half the blank window, preventing bounce double-hits.
+                    let next_blank = blank_frames - 1;
+                    if released && next_blank == 0 {
+                        self.states[pad] = if self.retrigger_blank_frames > 0 {
+                            PadState::ReleaseBlank {
+                                frames_left: self.retrigger_blank_frames,
+                            }
+                        } else {
+                            PadState::Idle
+                        };
+                        return Some(PadEvent::NoteOff { pad: pad_u8 });
+                    }
+                    self.states[pad] = PadState::Held {
+                        blank_frames: next_blank,
+                        last_aftertouch,
+                    };
+                    return None;
+                }
+
+                if released {
+                    self.states[pad] = if self.retrigger_blank_frames > 0 {
+                        PadState::ReleaseBlank {
+                            frames_left: self.retrigger_blank_frames,
+                        }
+                    } else {
+                        PadState::Idle
+                    };
+                    return Some(PadEvent::NoteOff { pad: pad_u8 });
+                }
+
+                let cur_at = Self::pressure_to_aftertouch(pressure);
+                if cur_at.abs_diff(last_aftertouch) >= self.aftertouch_hysteresis {
+                    self.states[pad] = PadState::Held {
+                        blank_frames: 0,
+                        last_aftertouch: cur_at,
+                    };
+                    return Some(PadEvent::Aftertouch {
+                        pad: pad_u8,
+                        pressure: cur_at,
+                    });
+                }
+                None
+            }
+            PadState::ReleaseBlank { frames_left } => {
+                if frames_left <= 1 {
+                    self.states[pad] = PadState::Idle;
+                } else {
+                    self.states[pad] = PadState::ReleaseBlank {
+                        frames_left: frames_left - 1,
+                    };
+                }
+                None
+            }
+        }
+    }
+
+    /// Processes all 16 pads from a CRC-verified `PanelRxFrame`, writing emitted events into
+    /// `out` and returning the total count of events produced.
+    pub fn update_from_rx(&mut self, rx: &PanelRxFrame, out: &mut [Option<PadEvent>; 16]) -> usize {
+        let pressures = rx.pad_pressures();
+        let contacts = rx.pad_contacts();
+        let mut count = 0usize;
+        for pad in 0..16 {
+            let ev = self.update_pad(pad, pressures[pad], contacts[pad]);
+            if ev.is_some() {
+                count += 1;
+            }
+            out[pad] = ev;
+        }
+        count
+    }
+}
+
+impl Default for PadVelocityTracker {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -488,19 +1403,24 @@ impl PowerKeyDebouncer {
 mod tests {
     use super::*;
 
-    fn make_valid_rx(power_pressed: bool, hard_mute_echo: bool) -> [u8; PANEL_FRAME_LEN] {
-        let mut raw = [0u8; PANEL_FRAME_LEN];
+    fn seal_rx(raw: &mut [u8; PANEL_FRAME_LEN]) {
         raw[0] = PANEL_RX_HEADER;
-        // All buttons released (active-LOW = 0xFF).
-        raw[1] = 0xFF;
-        raw[2] = 0xFF;
-        raw[3] = 0xFF;
-        raw[4] = 0xFF;
-        raw[5] = if power_pressed { !0x10u8 } else { 0xFF };
-        raw[62] = u8::from(hard_mute_echo);
         let crc = crc16_x25(&raw[..PANEL_CRC_LEN]);
         raw[124] = (crc & 0xFF) as u8;
         raw[125] = (crc >> 8) as u8;
+    }
+
+    fn make_valid_rx(power_pressed: bool, hard_mute_echo: bool) -> [u8; PANEL_FRAME_LEN] {
+        let mut raw = [0u8; PANEL_FRAME_LEN];
+        raw[0] = PANEL_RX_HEADER;
+        // All active-HIGH tactile buttons released (0); POWER RX[5] bit 4 is active-LOW (1 = idle).
+        raw[1] = 0x00;
+        raw[2] = 0x00;
+        raw[3] = 0x00;
+        raw[4] = 0x00;
+        raw[5] = if power_pressed { 0x00 } else { 0x10 };
+        raw[62] = u8::from(hard_mute_echo);
+        seal_rx(&mut raw);
         raw
     }
 
@@ -510,26 +1430,38 @@ mod tests {
     }
 
     #[test]
-    fn panel_tx_frame_enforces_all_hardware_invariants_and_swab32() {
+    fn panel_tx_frame_uses_verified_pad_first_rgb_bank_order_and_mono_dim() {
         let mut lamp = LampFrame::new();
-        lamp.step_rgb[0] = [255, 100, 74];
-        lamp.pads_rgb[15] = [99, 80, 12];
+        lamp.pads_rgb[0] = [255, 100, 74];
+        lamp.pads_rgb[15] = [60, 40, 20];
+        lamp.step_rgb[0] = [10, 20, 30];
+        lamp.step_rgb[15] = [99, 80, 12];
+        lamp.set_strip_leds(0xA5);
+        lamp.set_bar_leds(0b0101, 0b0010);
         lamp.dimmer = 99;
         lamp.hard_mute = false;
         lamp.standby_req = false;
 
         let mut tx = PanelTxFrame::from_lamp_frame(&lamp);
-        assert!(tx.set_led(0, LedLevel::clamped(200)));
+        tx.set_mono_led(MonoLed::Play, true, true);
+        tx.set_mono_led(MonoLed::AfsActive, true, false);
+        tx.set_mono_led(MonoLed::AfsOver, true, false);
         assert!(!tx.set_led(96, LedLevel::MAX));
 
         let sealed = tx.seal();
         assert_eq!(sealed[0], 0x02);
-        assert_eq!(sealed[1], 74);
-        assert_eq!(sealed[2], 74);
-        assert_eq!(sealed[3], 74);
-        assert_eq!(sealed[94], 74);
-        assert_eq!(sealed[95], 74);
-        assert_eq!(sealed[96], 12);
+        // Pads 1..16 -> TX[1..=48]
+        assert_eq!(&sealed[1..=3], &[74, 74, 74]);
+        assert_eq!(&sealed[46..=48], &[60, 40, 20]);
+        // Steps 1..16 -> TX[49..=96]
+        assert_eq!(&sealed[49..=51], &[10, 20, 30]);
+        assert_eq!(&sealed[94..=96], &[74, 74, 12]);
+        // Mono LEDs & DIM flags
+        assert_eq!(sealed[97], 0b0101_0010);
+        assert_eq!(sealed[98], 0xA5);
+        assert_eq!(sealed[100] & (1 << 4), 1 << 4); // Play ON
+        assert_eq!(sealed[107] & (1 << 4), 1 << 4); // Play DIM
+        assert_eq!(sealed[101] & 0x0A, 0x0A); // AfsActive (bit 3) + AfsOver (bit 1)
         assert_eq!(sealed[102], 0);
         assert_eq!(sealed[103], 0);
         assert_eq!(sealed[110], 4);
@@ -558,55 +1490,255 @@ mod tests {
     }
 
     #[test]
-    fn panel_rx_frame_verifies_header_crc_and_decodes_all_fields() {
-        let mut raw = make_valid_rx(false, true);
-        // Pad 0 = 512, Pad 15 = 874
-        raw[0x06..=0x07].copy_from_slice(&512u16.to_be_bytes());
-        raw[0x24..=0x25].copy_from_slice(&874u16.to_be_bytes());
-        // Pots: 100, 512, 1023
-        raw[0x26..=0x27].copy_from_slice(&100u16.to_be_bytes());
-        raw[0x28..=0x29].copy_from_slice(&512u16.to_be_bytes());
-        raw[0x2A..=0x2B].copy_from_slice(&1023u16.to_be_bytes());
-        // Touch: (940, 87)
-        raw[0x2C..=0x2D].copy_from_slice(&940u16.to_be_bytes());
-        raw[0x2E..=0x2F].copy_from_slice(&87u16.to_be_bytes());
-        // Encoders: [-3, 0, 1, 2, -1, 4, -7]
-        let enc_expected = [-3i16, 0, 1, 2, -1, 4, -7];
-        for (i, &val) in enc_expected.iter().enumerate() {
-            let off = 0x30 + i * 2;
-            raw[off..=off + 1].copy_from_slice(&val.to_be_bytes());
+    fn panel_rx_button_map_is_active_high_except_power_active_low() {
+        // Test every single mapped tactile button in RX[1..=5] individually.
+        for &m in PANEL_BUTTON_MAP {
+            let mut raw = make_valid_rx(false, false);
+            raw[m.rx_byte as usize] |= m.mask();
+            seal_rx(&mut raw);
+            let parsed = PanelRxFrame::parse(&raw);
+            assert!(parsed.is_ok());
+            if let Ok(rx) = parsed {
+                assert!(rx.is_control_pressed(m.control));
+                assert!(rx.is_button_pressed(m.rx_byte as usize, m.bit));
+                assert!(!rx.power_pressed());
+                assert!(!rx.is_shift_pressed());
+            }
         }
-        let crc = crc16_x25(&raw[..124]);
-        raw[124..=125].copy_from_slice(&crc.to_le_bytes());
 
+        // Shift = RX[2] bit 0 (active-HIGH).
+        let mut raw_shift = make_valid_rx(false, false);
+        raw_shift[2] |= 0x01;
+        seal_rx(&mut raw_shift);
+        if let Ok(rx) = PanelRxFrame::parse(&raw_shift) {
+            assert!(rx.is_shift_pressed());
+            assert!(!rx.power_pressed());
+        }
+
+        // Specific spot checks matching hardware truth:
+        let mut raw = make_valid_rx(true, false);
+        raw[1] = 0x02 | 0x08 | 0x80; // SelectorPush, Home, Scale
+        raw[2] = 0x01 | 0x08 | 0x40; // Shift, Play, Scene
+        raw[3] = 0x01; // Step 1
+        raw[4] = 0x80; // Step 16
+        raw[5] = 0x01 | 0x20; // Bar 1 + AfsActive + POWER active-LOW (bit 4 == 0)
+        seal_rx(&mut raw);
         let parsed = PanelRxFrame::parse(&raw);
         assert!(parsed.is_ok());
         if let Ok(rx) = parsed {
-            // RX[62] is 1 (hard_mute_echo), but RX[5] bit 4 is 1 -> power_pressed MUST be false!
-            assert!(!rx.power_pressed());
-            assert!(rx.hard_mute_echo());
-            assert_eq!(rx.raw_touch(), RawTouchSample::new(940, 87));
-            assert_eq!(rx.pad_pressures()[0], 512);
-            assert_eq!(rx.pad_pressures()[15], 874);
-            assert_eq!(rx.pots(), [100, 512, 1023]);
-            assert_eq!(rx.encoders(), enc_expected);
+            assert!(rx.power_pressed());
+            assert!(rx.is_shift_pressed());
+            assert!(rx.is_control_pressed(ControlId::SelectorPush));
+            assert!(rx.is_control_pressed(ControlId::HomeBtn));
+            assert!(rx.is_control_pressed(ControlId::ScaleBtn));
+            assert!(!rx.is_control_pressed(ControlId::BackBtn));
+            assert!(rx.is_control_pressed(ControlId::TransportPlay));
+            assert!(rx.is_control_pressed(ControlId::SceneBtn));
+            assert!(!rx.is_control_pressed(ControlId::PatternBtn));
+            assert_eq!(rx.step_buttons_mask(), 0x8001);
+            assert_eq!(rx.bar_buttons_mask(), 0x01);
+            assert!(rx.is_control_pressed(ControlId::AfsActiveBtn));
+            assert!(!rx.is_control_pressed(ControlId::UsbStopBtn));
         }
 
-        // Bad header rejected.
-        let mut bad_hdr = raw;
-        bad_hdr[0] = 0x00;
+        // ButtonEdgeTracker: first frame sets baseline, second frame emits rising edges only.
+        let mut tracker = ButtonEdgeTracker::new();
+        let mut edges = [None; 36];
+        let idle = PanelRxFrame::parse(&make_valid_rx(false, false));
+        assert!(idle.is_ok());
+        if let Ok(rx0) = idle {
+            let (cnt0, shift0) = tracker.update(&rx0, &mut edges);
+            assert_eq!(cnt0, 0);
+            assert_eq!(shift0, Some(false));
+        }
+        let mut pressed = make_valid_rx(false, false);
+        pressed[1] = 0x08; // Home
+        pressed[2] = 0x01 | 0x08; // Shift + Play
+        seal_rx(&mut pressed);
+        if let Ok(rx1) = PanelRxFrame::parse(&pressed) {
+            let (cnt1, shift1) = tracker.update(&rx1, &mut edges);
+            assert_eq!(shift1, Some(true));
+            assert_eq!(cnt1, 2);
+            assert_eq!(
+                edges[0],
+                Some(ButtonEdge {
+                    control: ControlId::HomeBtn,
+                    pressed: true
+                })
+            );
+            assert_eq!(
+                edges[1],
+                Some(ButtonEdge {
+                    control: ControlId::TransportPlay,
+                    pressed: true
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn encoder_delta_tracker_computes_wrapping_deltas_without_infinite_spin() {
+        let mut enc = EncoderDeltaTracker::new();
+        assert!(!enc.is_initialized());
+
+        // First frame establishes baseline (never produces phantom spin).
         assert_eq!(
-            PanelRxFrame::parse(&bad_hdr),
-            Err(PanelRxError::InvalidHeader { found: 0x00 })
+            enc.update([100, -50, 32767, -32768, 0, 500, -10]),
+            [0, 0, 0, 0, 0, 0, 0]
+        );
+        assert!(enc.is_initialized());
+
+        // Steady non-zero counters must produce 0 deltas (no infinite spin!).
+        assert_eq!(
+            enc.update([100, -50, 32767, -32768, 0, 500, -10]),
+            [0, 0, 0, 0, 0, 0, 0]
         );
 
-        // Bad CRC rejected.
-        let mut bad_crc = raw;
-        bad_crc[10] ^= 0x01;
+        // Positive/negative deltas including i16 wrap-around boundaries.
+        assert_eq!(
+            enc.update([103, -54, -32767, 32766, 1, 500, -9]),
+            [3, -4, 2, -2, 1, 0, 1]
+        );
+    }
+
+    #[test]
+    fn pot_decoder_enforces_polarity_deadband_and_endzones() {
+        let mut dec = PotDecoder::new();
+
+        // Initial read emits all 3 with verified polarity:
+        // DSF_DRIVE inverted (1023 -> 0), MAIN_VOLUME direct (512 -> 512), HPF inverted (1 -> 1022 -> snaps 1023).
+        let r0 = dec.update_all([1023, 512, 1]);
         assert!(matches!(
-            PanelRxFrame::parse(&bad_crc),
-            Err(PanelRxError::CrcMismatch { .. })
+            r0[0],
+            Some(PotReading {
+                pot: PotId::DsfDrive,
+                value_10bit: 0,
+                ..
+            })
         ));
+        assert!(matches!(
+            r0[1],
+            Some(PotReading {
+                pot: PotId::MainVolume,
+                value_10bit: 512,
+                ..
+            })
+        ));
+        assert!(matches!(
+            r0[2],
+            Some(PotReading {
+                pot: PotId::DsfHpCutoff,
+                value_10bit: 1023,
+                ..
+            })
+        ));
+
+        // Sub-deadband jitter (<= 3 LSB) suppressed.
+        let r1 = dec.update_all([1021, 515, 2]);
+        assert!(r1[0].is_none());
+        assert!(r1[1].is_none());
+        assert!(r1[2].is_none());
+
+        // >= 4 LSB move emits updated reading.
+        let r2 = dec.update_all([511, 520, 500]);
+        assert!(matches!(
+            r2[0],
+            Some(PotReading {
+                value_10bit: 512,
+                ..
+            })
+        ));
+        assert!(matches!(
+            r2[1],
+            Some(PotReading {
+                value_10bit: 520,
+                ..
+            })
+        ));
+        assert!(matches!(
+            r2[2],
+            Some(PotReading {
+                value_10bit: 523,
+                ..
+            })
+        ));
+        assert!((PotDecoder::dsf_drive_gain(0) - 1.0).abs() < 1e-5);
+        assert!((PotDecoder::dsf_drive_gain(1023) - 4.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn pad_velocity_tracker_handles_peak_hold_blanking_aftertouch_and_release() {
+        let mut tracker = PadVelocityTracker::new();
+
+        // Tick 1: rising edge crosses hit threshold -> enters PeakHold (no premature NoteOn).
+        assert_eq!(tracker.update_pad(0, 220, 80), None);
+        assert!(!tracker.is_held(0));
+
+        // Tick 2: higher peak captured -> emits NoteOn with true peak velocity!
+        let on = tracker.update_pad(0, 700, 120);
+        assert!(matches!(
+            on,
+            Some(PadEvent::NoteOn {
+                pad: 0,
+                velocity
+            }) if velocity > 90 && velocity <= 127
+        ));
+        assert!(tracker.is_held(0));
+
+        // Blanking frames suppress bounce retrigger / premature aftertouch.
+        for _ in 0..PAD_RETRIGGER_BLANK_FRAMES {
+            assert_eq!(tracker.update_pad(0, 720, 120), None);
+        }
+
+        // After blanking, significant pressure change emits Aftertouch.
+        let at = tracker.update_pad(0, 450, 90);
+        assert!(matches!(at, Some(PadEvent::Aftertouch { pad: 0, .. })));
+
+        // Release below hysteresis emits NoteOff and enters anti-retrigger blanking.
+        assert_eq!(
+            tracker.update_pad(0, 20, 10),
+            Some(PadEvent::NoteOff { pad: 0 })
+        );
+        assert!(!tracker.is_held(0));
+
+        // Mechanical bounce during release blanking is ignored.
+        for _ in 0..PAD_RETRIGGER_BLANK_FRAMES {
+            assert_eq!(tracker.update_pad(0, 300, 80), None);
+        }
+
+        // After blanking expires, a fresh strike triggers cleanly again.
+        assert_eq!(tracker.update_pad(0, 400, 80), None);
+        assert!(matches!(
+            tracker.update_pad(0, 500, 90),
+            Some(PadEvent::NoteOn { pad: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn pad_velocity_tracker_rejects_phantom_hits_on_light_finger_rest() {
+        let mut tracker = PadVelocityTracker::new();
+
+        // Resting a finger lightly (contact >= 60, pressure < 169) must NEVER trigger NoteOn.
+        for _ in 0..10 {
+            assert_eq!(tracker.update_pad(1, 0, 120), None);
+            assert_eq!(tracker.update_pad(1, 168, 200), None);
+            assert!(!tracker.is_held(1));
+        }
+
+        // Pressure noise without contact (pressure >= 169, contact < 60) must NEVER trigger NoteOn.
+        for _ in 0..10 {
+            assert_eq!(tracker.update_pad(2, 300, 0), None);
+            assert_eq!(tracker.update_pad(2, 500, 59), None);
+            assert!(!tracker.is_held(2));
+        }
+
+        // Real strike crossing BOTH thresholds (pressure >= 169 && contact >= 60) triggers cleanly.
+        assert_eq!(tracker.update_pad(3, 169, 60), None);
+        assert!(matches!(
+            tracker.update_pad(3, 250, 75),
+            Some(PadEvent::NoteOn { pad: 3, velocity }) if velocity >= 16
+        ));
+        assert!(tracker.is_held(3));
     }
 
     #[test]

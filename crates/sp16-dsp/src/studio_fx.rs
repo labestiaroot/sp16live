@@ -10,13 +10,24 @@
 
 use sp16_core::{RackId, SendBusId, TrackId, RACK_COUNT, SEND_BUS_COUNT, TRACK_COUNT};
 
-use crate::fx::{FxParams, FxProcessor, TailState, SILENCE_THRESHOLD_LINEAR};
-use crate::math::{
-    abs_f32, clamp_f32, clamp_unit, cos_f32, db_to_linear, exp2_f32, floor_f32, linear_to_db,
-    map_exp_freq, one_pole_coeff, scrub_f32, scrub_non_finite_block, scrub_stereo_block, sin_f32,
-    sqrt_f32, tanh_approx_f32, time_const_coeff, TAU,
+pub use crate::flagship_fx::{
+    AutoFilterFx, BeatRepeatFx, FlangerFx, MasterLimiterFx, PhaserFx, UtilityFx, VintagePitchFx,
 };
-use crate::{biquad_process, peak_abs, NeonBiquad, BLOCK_FRAMES, SAMPLE_RATE_F32};
+pub use crate::fx_visual::{
+    DelayBuffer, DelayMode, FilterSlope, FxVisualSnapshot, TempoDivision, DELAY_4S_LEN,
+    DELAY_DIGITAL_XFADE_SAMPLES, DELAY_MAX_MS,
+};
+
+use crate::fx::{FxParams, FxProcessor, TailState, SILENCE_THRESHOLD_LINEAR};
+use crate::fx_visual::{
+    eval_eq_curve_64, eval_reverb_decay_32, read_ring_frac, walsh_hadamard_8, FX_VISUAL_BINS,
+};
+use crate::math::{
+    abs_f32, clamp_f32, clamp_unit, cos_f32, db_to_linear, equal_power_gains, exp2_f32, floor_f32,
+    linear_to_db, map_exp_freq, one_pole_coeff, scrub_f32, scrub_non_finite_block,
+    scrub_stereo_block, sin_f32, sqrt_f32, tanh_approx_f32, time_const_coeff, TAU,
+};
+use crate::{biquad_process_stereo, peak_abs, NeonBiquad, BLOCK_FRAMES, SAMPLE_RATE_F32};
 
 /// Fixed ring buffer size for [`StudioMultiDelayFx`] (`16,384` samples ~= `371.5 ms` @ `44.1 kHz`).
 pub const STUDIO_DELAY_RING_LEN: usize = 16_384;
@@ -25,13 +36,21 @@ const STUDIO_DELAY_RING_MASK: usize = STUDIO_DELAY_RING_LEN - 1;
 /// Maximum pre-delay ring length for [`StudioMultiReverbFx`] (`4,410` samples = `100 ms` @ `44.1 kHz`).
 pub const STUDIO_REVERB_PREDELAY_LEN: usize = 4_410;
 
-// Mutually prime lengths for StudioMultiReverbFx (2 input diffusers + 4-line Householder FDN).
-const MREV_AP1_LEN: usize = 179;
-const MREV_AP2_LEN: usize = 313;
-const MREV_FDN0_LEN: usize = 1_553;
-const MREV_FDN1_LEN: usize = 2_087;
-const MREV_FDN2_LEN: usize = 2_791;
-const MREV_FDN3_LEN: usize = 3_677;
+/// Maximum look-ahead length for [`StudioCompFx`] (`88` samples = `2.0 ms` @ `44.1 kHz`).
+pub const COMP_LOOKAHEAD_SAMPLES: usize = 88;
+const COMP_LOOKAHEAD_RING: usize = 128;
+const COMP_LOOKAHEAD_MASK: usize = COMP_LOOKAHEAD_RING - 1;
+/// Sliding RMS detector window length for [`StudioCompFx`] (`64` samples).
+pub const COMP_RMS_WIN_SAMPLES: usize = 64;
+/// Default hysteresis band for [`StudioCompFx`] (`+3.0 dB`).
+pub const COMP_DEFAULT_HYSTERESIS_DB: f32 = 3.0;
+
+// 4 mutually prime stereo allpass diffuser lengths + 8 mutually prime Walsh-Hadamard FDN lines.
+const MREV_AP1_LEN: usize = 137;
+const MREV_AP2_LEN: usize = 199;
+const MREV_AP3_LEN: usize = 313;
+const MREV_AP4_LEN: usize = 449;
+const MREV_FDN_LEN: [usize; 8] = [1_223, 1_451, 1_721, 2_053, 2_441, 2_903, 3_449, 4_099];
 
 /// Total addressable nodes in [`SidechainGraph`]:
 /// `256` Tracks (`16 x 16`) + `16` Racks + `4` Send Buses + `1` Master Bus = `277`.
@@ -68,8 +87,82 @@ fn sanitize_sample_rate(sample_rate: f32) -> f32 {
 // Zero-Allocation 32-Bin Hann-Windowed FFT Spectrum Analyzer
 // ============================================================================
 
+// Precomputed 32-entry unit-circle quarter/half twiddle table for 64-pt radix-2 FFT:
+// `W_64^k = cos(-2*pi*k/64) + i*sin(-2*pi*k/64)` for `k in 0..32`.
+// Zero per-block `cos_f32`/`sin_f32` calls on Cortex-A9!
+const FFT64_COS: [f32; 32] = [
+    1.000_000_0,
+    0.995_184_7,
+    0.980_785_3,
+    0.956_940_35,
+    0.923_879_5,
+    0.881_921_3,
+    0.831_469_6,
+    0.773_010_43,
+    0.707_106_77,
+    0.634_393_3,
+    0.555_570_24,
+    0.471_396_74,
+    0.382_683_43,
+    0.290_284_66,
+    0.195_090_32,
+    0.098_017_14,
+    0.000_000_0,
+    -0.098_017_14,
+    -0.195_090_32,
+    -0.290_284_66,
+    -0.382_683_43,
+    -0.471_396_74,
+    -0.555_570_24,
+    -0.634_393_3,
+    -0.707_106_77,
+    -0.773_010_43,
+    -0.831_469_6,
+    -0.881_921_3,
+    -0.923_879_5,
+    -0.956_940_35,
+    -0.980_785_3,
+    -0.995_184_7,
+];
+
+const FFT64_SIN_NEG: [f32; 32] = [
+    0.000_000_0,
+    -0.098_017_14,
+    -0.195_090_32,
+    -0.290_284_66,
+    -0.382_683_43,
+    -0.471_396_74,
+    -0.555_570_24,
+    -0.634_393_3,
+    -0.707_106_77,
+    -0.773_010_43,
+    -0.831_469_6,
+    -0.881_921_3,
+    -0.923_879_5,
+    -0.956_940_35,
+    -0.980_785_3,
+    -0.995_184_7,
+    -1.000_000_0,
+    -0.995_184_7,
+    -0.980_785_3,
+    -0.956_940_35,
+    -0.923_879_5,
+    -0.881_921_3,
+    -0.831_469_6,
+    -0.773_010_43,
+    -0.707_106_77,
+    -0.634_393_3,
+    -0.555_570_24,
+    -0.471_396_74,
+    -0.382_683_43,
+    -0.290_284_66,
+    -0.195_090_32,
+    -0.098_017_14,
+];
+
 /// Compute a zero-allocation 32-bin Hann-windowed FFT magnitude spectrum from a 64-sample block.
 ///
+/// Uses precomputed `FFT64_COS`/`FFT64_SIN_NEG` tables (zero runtime trig calls on Cortex-A9).
 /// Each bin represents magnitude in dB normalized strictly into `[0.0, 1.0]` over a
 /// `[-96 dBFS, 0 dBFS]` dynamic range, with every input and output sample scrubbed of
 /// `NaN`, `+/-Inf`, and subnormals via the `0x7F80_0000` exponent mask.
@@ -77,23 +170,29 @@ pub fn compute_spectrum_32(input: &[f32; 64]) -> [f32; 32] {
     let mut re = [0.0_f32; 64];
     let mut im = [0.0_f32; 64];
 
-    // Apply 64-point periodic Hann window and bit-reversed permutation in one pass.
+    // Apply 64-point periodic Hann window (`0.5 * (1 - cos(2*pi*n/64))`) and bit-reversed
+    // permutation in one pass using `FFT64_COS` (zero runtime trig!).
     for (n, &raw) in input.iter().enumerate() {
         let s = scrub_f32(raw);
-        let w = 0.5 * (1.0 - cos_f32(TAU * (n as f32) * (1.0 / 64.0)));
+        let c = if n < 32 {
+            FFT64_COS[n]
+        } else {
+            -FFT64_COS[n - 32]
+        };
+        let w = 0.5 * (1.0 - c);
         let rev = ((n as u8).reverse_bits() >> 2) as usize;
         re[rev] = scrub_f32(s * w);
     }
 
-    // 6-stage in-place radix-2 Cooley-Tukey decimation-in-time FFT.
+    // 6-stage in-place radix-2 Cooley-Tukey decimation-in-time FFT with precomputed twiddles.
     let mut m = 2usize;
+    let mut stride = 32usize;
     while m <= 64 {
         let half = m >> 1;
-        let inv_m = 1.0 / (m as f32);
         for j in 0..half {
-            let angle = -TAU * (j as f32) * inv_m;
-            let wr = cos_f32(angle);
-            let wi = sin_f32(angle);
+            let tw_idx = j * stride;
+            let wr = FFT64_COS[tw_idx];
+            let wi = FFT64_SIN_NEG[tw_idx];
 
             let mut k = 0usize;
             while k < 64 {
@@ -117,6 +216,7 @@ pub fn compute_spectrum_32(input: &[f32; 64]) -> [f32; 32] {
             }
         }
         m <<= 1;
+        stride >>= 1;
     }
 
     // Convert bins 0..32 to dB normalized [0.0..=1.0] across [-96 dBFS..0 dBFS].
@@ -276,6 +376,7 @@ pub struct StudioEqFx {
     right_bq: [NeonBiquad; 4],
     params: FxParams,
     mix: f32,
+    spectrum_enabled: bool,
     last_spectrum: [f32; 32],
     tail_state: TailState,
 }
@@ -297,6 +398,7 @@ impl StudioEqFx {
             right_bq: [NeonBiquad::default(); 4],
             params: FxParams([0.5, 0.5, 0.5, 0.5, 0.5, 1.0]),
             mix: 1.0,
+            spectrum_enabled: true,
             last_spectrum: [0.0; 32],
             tail_state: TailState::Sleeping,
         };
@@ -306,6 +408,18 @@ impl StudioEqFx {
 
     pub fn new_44k1() -> Self {
         Self::new(SAMPLE_RATE_F32)
+    }
+
+    /// Enable or disable per-block 64-pt FFT spectrum computation (gated to focused FX slot
+    /// in `AudioEngine` to save Cortex-A9 CPU).
+    #[inline]
+    pub fn set_spectrum_enabled(&mut self, enabled: bool) {
+        self.spectrum_enabled = enabled;
+    }
+
+    #[inline]
+    pub const fn spectrum_enabled(&self) -> bool {
+        self.spectrum_enabled
     }
 
     /// Zero-alloc 32-bin Hann-windowed FFT analyzer (`0.0..=1.0` normalized dB, NaN-scrubbed).
@@ -318,6 +432,14 @@ impl StudioEqFx {
     #[inline]
     pub const fn last_spectrum(&self) -> &[f32; 32] {
         &self.last_spectrum
+    }
+
+    /// Capture real-time 64-pt analytical EQ magnitude curve + 32-bin FFT telemetry.
+    pub fn visual_snapshot(&self) -> FxVisualSnapshot {
+        let mut snap = FxVisualSnapshot::empty();
+        snap.eq_curve = eval_eq_curve_64(&self.left_bq, self.sample_rate);
+        snap.spectrum_32 = self.last_spectrum;
+        snap
     }
 
     /// Configure a single EQ band (`0` = LowShelf, `1` = Peak1, `2` = Peak2, `3` = HighShelf).
@@ -399,7 +521,9 @@ impl FxProcessor for StudioEqFx {
         let in_peak = stereo_peak(left, right);
         if in_peak < SILENCE_THRESHOLD_LINEAR && self.tail_state.is_sleeping() {
             let _ = scrub_stereo_block(left, right);
-            self.last_spectrum.fill(0.0);
+            if self.spectrum_enabled {
+                self.last_spectrum.fill(0.0);
+            }
             return;
         }
 
@@ -412,13 +536,18 @@ impl FxProcessor for StudioEqFx {
 
         for band in 0..4 {
             if self.band_params[band].enabled && abs_f32(self.band_params[band].gain_db) >= 1.0e-3 {
-                biquad_process(&mut self.left_bq[band], &mut wet_l);
-                biquad_process(&mut self.right_bq[band], &mut wet_r);
+                biquad_process_stereo(
+                    &mut self.left_bq[band],
+                    &mut self.right_bq[band],
+                    &mut wet_l,
+                    &mut wet_r,
+                );
             }
         }
 
         let wet = self.mix;
         let dry = 1.0 - wet;
+        let run_fft = self.spectrum_enabled;
         let mut mono = [0.0_f32; BLOCK_FRAMES];
         for i in 0..BLOCK_FRAMES {
             let dl = scrub_f32(left[i]);
@@ -427,11 +556,15 @@ impl FxProcessor for StudioEqFx {
             let or = dr * dry + wet_r[i] * wet;
             left[i] = ol;
             right[i] = or;
-            mono[i] = (ol + or) * 0.5;
+            if run_fft {
+                mono[i] = (ol + or) * 0.5;
+            }
         }
 
         let _ = scrub_stereo_block(left, right);
-        self.last_spectrum = compute_spectrum_32(&mono);
+        if run_fft {
+            self.last_spectrum = compute_spectrum_32(&mono);
+        }
         let out_peak = stereo_peak(left, right);
 
         if in_peak >= SILENCE_THRESHOLD_LINEAR {
@@ -482,7 +615,7 @@ impl StudioEqFx {
 }
 
 // ============================================================================
-// 2. StudioCompFx (RMS/Peak Envelope Follower + Soft Knee + Sidechain Input)
+// 2. StudioCompFx (2 ms Look-Ahead + Hold + 3 dB Hysteresis + Windowed RMS/Peak + Metering)
 // ============================================================================
 
 /// Envelope detector topology for [`StudioCompFx`].
@@ -494,8 +627,9 @@ pub enum CompDetectorMode {
     Rms = 1,
 }
 
-/// Studio stereo dynamics compressor with RMS/Peak detection, soft knee, makeup gain,
-/// gain-reduction metering, and zero-latency external sidechain input.
+/// Studio stereo dynamics compressor with 2 ms (`88`-sample) look-ahead, hold,
+/// `+3 dB` hysteresis, 64-sample windowed RMS/Peak detection, soft knee,
+/// input/output/GR metering, and external audio sidechain input.
 ///
 /// `FxParams`: `K1` Threshold (`-48..0 dB`), `K2` Ratio (`1..20`), `K3` Attack (`0.5..100 ms`),
 /// `K4` Release (`10..1000 ms`), `K5` Makeup (`0..18 dB`), `K6` Wet/Dry Mix.
@@ -508,15 +642,30 @@ pub struct StudioCompFx {
     ratio: f32,
     attack_ms: f32,
     release_ms: f32,
+    hold_ms: f32,
+    hold_samples: u32,
+    hold_rem: u32,
+    hysteresis_db: f32,
+    engaged: bool,
     knee_db: f32,
     makeup_db: f32,
     makeup_lin: f32,
     mix: f32,
     attack_coeff: f32,
     release_coeff: f32,
-    rms_coeff: f32,
+    // 2 ms (88-sample) look-ahead stereo ring buffer
+    lookahead_samples: usize,
+    la_buf_l: [f32; COMP_LOOKAHEAD_RING],
+    la_buf_r: [f32; COMP_LOOKAHEAD_RING],
+    la_write_idx: usize,
+    // 64-sample sliding-window RMS detector ring buffer
+    rms_ring: [f32; COMP_RMS_WIN_SAMPLES],
+    rms_idx: usize,
+    rms_sum: f32,
+    rms_recalc_ctr: u16,
     env_state: f32,
-    rms_sq_state: f32,
+    input_level_db: f32,
+    output_level_db: f32,
     gain_reduction_db: f32,
     tail_state: TailState,
 }
@@ -532,15 +681,28 @@ impl StudioCompFx {
             ratio: 4.0,
             attack_ms: 10.0,
             release_ms: 120.0,
+            hold_ms: 0.0,
+            hold_samples: 0,
+            hold_rem: 0,
+            hysteresis_db: COMP_DEFAULT_HYSTERESIS_DB,
+            engaged: false,
             knee_db: 6.0,
             makeup_db: 0.0,
             makeup_lin: 1.0,
             mix: 1.0,
             attack_coeff: 0.01,
             release_coeff: 0.001,
-            rms_coeff: 0.01,
+            lookahead_samples: 0,
+            la_buf_l: [0.0; COMP_LOOKAHEAD_RING],
+            la_buf_r: [0.0; COMP_LOOKAHEAD_RING],
+            la_write_idx: 0,
+            rms_ring: [0.0; COMP_RMS_WIN_SAMPLES],
+            rms_idx: 0,
+            rms_sum: 0.0,
+            rms_recalc_ctr: 0,
             env_state: 0.0,
-            rms_sq_state: 0.0,
+            input_level_db: -120.0,
+            output_level_db: -120.0,
             gain_reduction_db: 0.0,
             tail_state: TailState::Sleeping,
         };
@@ -550,6 +712,13 @@ impl StudioCompFx {
 
     pub fn new_44k1() -> Self {
         Self::new(SAMPLE_RATE_F32)
+    }
+
+    /// Construct with `2.0 ms` (`88`-sample) look-ahead enabled out of the box.
+    pub fn new_with_lookahead(sample_rate: f32) -> Self {
+        let mut fx = Self::new(sample_rate);
+        fx.set_lookahead_ms(2.0);
+        fx
     }
 
     pub fn set_detector_mode(&mut self, mode: CompDetectorMode) {
@@ -574,6 +743,24 @@ impl StudioCompFx {
         self.update_coeffs();
     }
 
+    /// Configure peak-hold duration in milliseconds (`0.0..=250.0 ms`).
+    pub fn set_hold_ms(&mut self, hold_ms: f32) {
+        self.hold_ms = clamp_f32(hold_ms, 0.0, 250.0);
+        self.hold_samples = ((self.hold_ms * 0.001 * self.sample_rate) as u32).min(22_050);
+    }
+
+    /// Configure look-ahead delay in milliseconds (`0.0..=2.0 ms`, up to `88` samples @ `44.1 kHz`).
+    pub fn set_lookahead_ms(&mut self, lookahead_ms: f32) {
+        let ms = clamp_f32(lookahead_ms, 0.0, 2.0);
+        self.lookahead_samples =
+            ((ms * 0.001 * self.sample_rate) as usize).min(COMP_LOOKAHEAD_SAMPLES);
+    }
+
+    /// Configure threshold hysteresis in dB (`0.0..=12.0 dB`, default `+3.0 dB`).
+    pub fn set_hysteresis_db(&mut self, hysteresis_db: f32) {
+        self.hysteresis_db = clamp_f32(hysteresis_db, 0.0, 12.0);
+    }
+
     pub fn set_knee_db(&mut self, knee_db: f32) {
         self.knee_db = clamp_f32(knee_db, 0.0, 24.0);
     }
@@ -585,6 +772,33 @@ impl StudioCompFx {
 
     pub fn set_mix(&mut self, mix: f32) {
         self.mix = clamp_unit(mix);
+    }
+
+    #[inline]
+    pub const fn lookahead_samples(&self) -> usize {
+        self.lookahead_samples
+    }
+
+    #[inline]
+    pub const fn hold_ms(&self) -> f32 {
+        self.hold_ms
+    }
+
+    #[inline]
+    pub const fn hysteresis_db(&self) -> f32 {
+        self.hysteresis_db
+    }
+
+    /// Latest block input peak level in dBFS (`[-120.0..=+24.0]`).
+    #[inline]
+    pub const fn input_level_db(&self) -> f32 {
+        self.input_level_db
+    }
+
+    /// Latest block output peak level in dBFS (`[-120.0..=+24.0]`).
+    #[inline]
+    pub const fn output_level_db(&self) -> f32 {
+        self.output_level_db
     }
 
     /// Latest block peak gain reduction magnitude in dB (`>= 0.0`; `0.0` below threshold).
@@ -614,10 +828,30 @@ impl StudioCompFx {
         self.detector_mode
     }
 
+    /// Evaluate static compressor output dBFS for a given `input_db` (for UI transfer curve).
+    #[inline]
+    pub fn transfer_curve_db(&self, input_db: f32) -> f32 {
+        let gr = self.compute_gr_db(input_db);
+        clamp_f32(input_db - gr + self.makeup_db, -120.0, 24.0)
+    }
+
+    pub fn visual_snapshot(&self) -> FxVisualSnapshot {
+        let mut snap = FxVisualSnapshot::empty();
+        snap.comp_in_db = self.input_level_db;
+        snap.comp_out_db = self.output_level_db;
+        snap.comp_gr_db = self.gain_reduction_db;
+        let denom = (FX_VISUAL_BINS - 1) as f32;
+        for (i, slot) in snap.comp_transfer.iter_mut().enumerate() {
+            let in_db = -60.0 + ((i as f32) / denom) * 60.0;
+            *slot = self.transfer_curve_db(in_db);
+        }
+        snap
+    }
+
     fn update_coeffs(&mut self) {
         self.attack_coeff = time_const_coeff(self.attack_ms, self.sample_rate);
         self.release_coeff = time_const_coeff(self.release_ms, self.sample_rate);
-        self.rms_coeff = time_const_coeff(5.0, self.sample_rate);
+        self.hold_samples = ((self.hold_ms * 0.001 * self.sample_rate) as u32).min(22_050);
         self.makeup_lin = db_to_linear(self.makeup_db);
     }
 
@@ -673,23 +907,41 @@ impl StudioCompFx {
 
         if active_peak < SILENCE_THRESHOLD_LINEAR && self.tail_state.is_sleeping() {
             let _ = scrub_stereo_block(left, right);
+            self.input_level_db = -120.0;
+            self.output_level_db = -120.0;
             self.gain_reduction_db = 0.0;
             return;
         }
 
         let atk = self.attack_coeff;
         let rel = self.release_coeff;
-        let rms_c = self.rms_coeff;
         let makeup = self.makeup_lin;
         let wet = self.mix;
         let dry = 1.0 - wet;
+        let la = self.lookahead_samples;
+        let inv_rms_n = 1.0 / (COMP_RMS_WIN_SAMPLES as f32);
         let mut max_gr_db = 0.0_f32;
+        let mut out_peak = 0.0_f32;
 
         for i in 0..BLOCK_FRAMES {
-            let dl = scrub_f32(left[i]);
-            let dr = scrub_f32(right[i]);
+            let raw_l = scrub_f32(left[i]);
+            let raw_r = scrub_f32(right[i]);
             let kl = scrub_f32(sc_left[i]);
             let kr = scrub_f32(sc_right[i]);
+
+            // Optional 2 ms (up to 88-sample) look-ahead delay on audio path (sidechain is undelayed).
+            let (dl, dr) = if la > 0 {
+                self.la_buf_l[self.la_write_idx] = raw_l;
+                self.la_buf_r[self.la_write_idx] = raw_r;
+                let r_idx = self.la_write_idx.wrapping_sub(la) & COMP_LOOKAHEAD_MASK;
+                self.la_write_idx = (self.la_write_idx + 1) & COMP_LOOKAHEAD_MASK;
+                (
+                    scrub_f32(self.la_buf_l[r_idx]),
+                    scrub_f32(self.la_buf_r[r_idx]),
+                )
+            } else {
+                (raw_l, raw_r)
+            };
 
             let det_in = match self.detector_mode {
                 CompDetectorMode::Peak => {
@@ -702,15 +954,48 @@ impl StudioCompFx {
                     }
                 }
                 CompDetectorMode::Rms => {
-                    let sq = 0.5 * (kl * kl + kr * kr);
-                    self.rms_sq_state =
-                        scrub_f32(self.rms_sq_state + rms_c * (sq - self.rms_sq_state));
-                    sqrt_f32(self.rms_sq_state)
+                    // Exact 64-sample sliding window RMS with periodic drift-free recalc.
+                    let sq = scrub_f32(0.5 * (kl * kl + kr * kr));
+                    let old = self.rms_ring[self.rms_idx];
+                    self.rms_ring[self.rms_idx] = sq;
+                    self.rms_idx = (self.rms_idx + 1) & (COMP_RMS_WIN_SAMPLES - 1);
+                    self.rms_sum = (self.rms_sum - old + sq).max(0.0);
+                    self.rms_recalc_ctr = self.rms_recalc_ctr.wrapping_add(1);
+                    if (self.rms_recalc_ctr & 0xFF) == 0 {
+                        let mut sum = 0.0_f32;
+                        for &v in &self.rms_ring {
+                            sum += v;
+                        }
+                        self.rms_sum = scrub_f32(sum.max(0.0));
+                    }
+                    sqrt_f32(self.rms_sum * inv_rms_n)
                 }
             };
 
-            let coeff = if det_in > self.env_state { atk } else { rel };
-            self.env_state = scrub_f32(self.env_state + coeff * (det_in - self.env_state));
+            // +3 dB hysteresis gate prevents chatter around threshold boundary.
+            let det_db = linear_to_db(det_in);
+            let engage_thresh = self.threshold_db - self.knee_db * 0.5;
+            let release_thresh = engage_thresh - self.hysteresis_db;
+            if det_db >= engage_thresh {
+                self.engaged = true;
+            } else if det_db < release_thresh {
+                self.engaged = false;
+            }
+
+            if det_in > self.env_state {
+                self.env_state = scrub_f32(self.env_state + atk * (det_in - self.env_state));
+                self.hold_rem = self.hold_samples;
+            } else if self.hold_rem > 0 {
+                self.hold_rem -= 1;
+            } else {
+                // Smooth release; slower release inside hysteresis zone to prevent pumping chatter.
+                let eff_rel = if self.engaged && det_db >= release_thresh {
+                    rel * 0.5
+                } else {
+                    rel
+                };
+                self.env_state = scrub_f32(self.env_state + eff_rel * (det_in - self.env_state));
+            }
 
             let env_db = linear_to_db(self.env_state);
             let gr_db = self.compute_gr_db(env_db);
@@ -719,22 +1004,30 @@ impl StudioCompFx {
             }
 
             let gain = db_to_linear(-gr_db) * makeup;
-            left[i] = dl * dry + (dl * gain) * wet;
-            right[i] = dr * dry + (dr * gain) * wet;
+            let ol = dl * dry + (dl * gain) * wet;
+            let or = dr * dry + (dr * gain) * wet;
+            let pk = abs_f32(ol).max(abs_f32(or));
+            if pk > out_peak {
+                out_peak = pk;
+            }
+            left[i] = ol;
+            right[i] = or;
         }
 
         let _ = scrub_stereo_block(left, right);
+        self.input_level_db = linear_to_db(in_peak);
+        self.output_level_db = linear_to_db(out_peak);
         self.gain_reduction_db = clamp_f32(max_gr_db, 0.0, 96.0);
 
         if active_peak >= SILENCE_THRESHOLD_LINEAR {
             self.tail_state = TailState::Active;
-        } else if self.env_state < SILENCE_THRESHOLD_LINEAR {
-            self.env_state = 0.0;
-            self.rms_sq_state = 0.0;
-            self.gain_reduction_db = 0.0;
-            self.tail_state = TailState::Sleeping;
+        } else if self.env_state < SILENCE_THRESHOLD_LINEAR && out_peak < SILENCE_THRESHOLD_LINEAR {
+            self.reset();
         } else {
-            let budget = ((self.release_ms * 0.004 * self.sample_rate) as u32).clamp(256, 88_200);
+            let budget = ((self.release_ms * 0.004 * self.sample_rate) as u32)
+                .saturating_add(self.hold_samples)
+                .saturating_add(self.lookahead_samples as u32)
+                .clamp(256, 88_200);
             let current = match self.tail_state {
                 TailState::Active => TailState::TailRemaining(budget),
                 other => other,
@@ -773,8 +1066,18 @@ impl FxProcessor for StudioCompFx {
     }
 
     fn reset(&mut self) {
+        self.la_buf_l.fill(0.0);
+        self.la_buf_r.fill(0.0);
+        self.la_write_idx = 0;
+        self.rms_ring.fill(0.0);
+        self.rms_idx = 0;
+        self.rms_sum = 0.0;
+        self.rms_recalc_ctr = 0;
+        self.hold_rem = 0;
+        self.engaged = false;
         self.env_state = 0.0;
-        self.rms_sq_state = 0.0;
+        self.input_level_db = -120.0;
+        self.output_level_db = -120.0;
         self.gain_reduction_db = 0.0;
         self.tail_state = TailState::Sleeping;
     }
@@ -1360,11 +1663,23 @@ impl FxProcessor for StudioDuckerFx {
     }
 }
 
+impl StudioDuckerFx {
+    pub fn visual_snapshot(&self) -> FxVisualSnapshot {
+        let mut snap = FxVisualSnapshot::empty();
+        snap.comp_gr_db = self.gain_reduction_db;
+        snap.lfo_phase = self.beat_phase;
+        snap.lfo_value = 1.0 - self.duck_env;
+        snap
+    }
+}
+
 // ============================================================================
-// 5. StudioMultiDelayFx (Stereo Ping-Pong + Feedback LP/HP Filters)
+// 5. StudioMultiDelayFx (Up to 4,000 ms via DelayBuffer + Tempo Sync + Digital 16 ms Xfade + Tape)
 // ============================================================================
 
-/// Studio stereo ping-pong multi-tap delay with feedback LP + HP filtering and soft-saturated feedback.
+/// Studio stereo ping-pong multi-tap delay with up to `4,000 ms` external [`DelayBuffer`]
+/// support, tempo sync (`1/16..8 beats`), Digital 16 ms clickless crossfade, Tape moving-head
+/// pitch glide + saturation, and feedback LP + HP filtering.
 ///
 /// `FxParams`: `K1` Time, `K2` Feedback, `K3` Ping-Pong Cross-Mix, `K4` Feedback LP,
 /// `K5` Feedback HP, `K6` Wet Mix.
@@ -1379,9 +1694,24 @@ pub struct StudioMultiDelayFx {
     hp_l: f32,
     hp_r: f32,
     params: FxParams,
-    delay_l_samples: f32,
-    delay_r_samples: f32,
-    sub_tap_samples: f32,
+    mode: DelayMode,
+    tempo_sync: bool,
+    use_external_buffer_range: bool,
+    bpm: f32,
+    division: TempoDivision,
+    explicit_delay_ms: Option<f32>,
+    target_delay_l: f32,
+    target_delay_r: f32,
+    target_sub_tap: f32,
+    cur_delay_l: f32,
+    cur_delay_r: f32,
+    cur_sub_tap: f32,
+    xfade_from_l: f32,
+    xfade_from_r: f32,
+    xfade_from_sub: f32,
+    xfade_rem: u16,
+    tape_glide_coeff: f32,
+    tape_wow_phase: f32,
     feedback: f32,
     ping_pong: f32,
     lp_coeff: f32,
@@ -1404,9 +1734,24 @@ impl StudioMultiDelayFx {
             hp_l: 0.0,
             hp_r: 0.0,
             params: FxParams([0.35, 0.45, 0.65, 0.70, 0.15, 0.35]),
-            delay_l_samples: 4_410.0,
-            delay_r_samples: 3_307.5,
-            sub_tap_samples: 2_205.0,
+            mode: DelayMode::Digital,
+            tempo_sync: false,
+            use_external_buffer_range: false,
+            bpm: 120.0,
+            division: TempoDivision::EighthDotted,
+            explicit_delay_ms: None,
+            target_delay_l: 4_410.0,
+            target_delay_r: 3_307.5,
+            target_sub_tap: 2_205.0,
+            cur_delay_l: 4_410.0,
+            cur_delay_r: 3_307.5,
+            cur_sub_tap: 2_205.0,
+            xfade_from_l: 4_410.0,
+            xfade_from_r: 3_307.5,
+            xfade_from_sub: 2_205.0,
+            xfade_rem: 0,
+            tape_glide_coeff: one_pole_coeff(6.0, sr),
+            tape_wow_phase: 0.0,
             feedback: 0.45,
             ping_pong: 0.65,
             lp_coeff: 0.5,
@@ -1416,6 +1761,9 @@ impl StudioMultiDelayFx {
             tail_budget_samples: 44_100,
         };
         fx.apply_params();
+        fx.cur_delay_l = fx.target_delay_l;
+        fx.cur_delay_r = fx.target_delay_r;
+        fx.cur_sub_tap = fx.target_sub_tap;
         fx
     }
 
@@ -1423,34 +1771,121 @@ impl StudioMultiDelayFx {
         Self::new(SAMPLE_RATE_F32)
     }
 
-    fn apply_params(&mut self) {
-        let max_delay = (STUDIO_DELAY_RING_LEN - 4) as f32;
-        let min_delay = (self.sample_rate * 0.002).clamp(2.0, max_delay);
-        let base = min_delay + self.params.get(0) * (max_delay - min_delay);
+    pub fn set_delay_mode(&mut self, mode: DelayMode) {
+        self.mode = mode;
+    }
 
-        self.delay_l_samples = clamp_f32(base, 2.0, max_delay);
-        // Dotted-eighth right offset when ping-pong is active, narrowing toward symmetric at 0.0
+    #[inline]
+    pub const fn delay_mode(&self) -> DelayMode {
+        self.mode
+    }
+
+    /// Enable full `4,000 ms` (`DELAY_4S_LEN`) K1 delay-time range when an external
+    /// [`DelayBuffer`] is attached.
+    pub fn set_external_buffer_attached(&mut self, attached: bool) {
+        if self.use_external_buffer_range != attached {
+            self.use_external_buffer_range = attached;
+            self.apply_params();
+        }
+    }
+
+    #[inline]
+    pub const fn is_external_buffer_attached(&self) -> bool {
+        self.use_external_buffer_range
+    }
+
+    #[inline]
+    pub const fn is_tempo_sync(&self) -> bool {
+        self.tempo_sync
+    }
+
+    pub fn set_tempo_sync(&mut self, enabled: bool, bpm: f32, division: TempoDivision) {
+        if !enabled && !self.tempo_sync {
+            return;
+        }
+        self.tempo_sync = enabled;
+        self.bpm = clamp_f32(bpm, 20.0, 300.0);
+        self.division = division;
+        self.explicit_delay_ms = None;
+        self.apply_params();
+    }
+
+    pub fn set_delay_ms(&mut self, ms: f32) {
+        self.tempo_sync = false;
+        self.explicit_delay_ms = Some(clamp_f32(ms, 2.0, DELAY_MAX_MS));
+        self.apply_params();
+    }
+
+    #[inline]
+    pub fn target_delay_ms(&self) -> f32 {
+        (self.target_delay_l * 1_000.0) / self.sample_rate
+    }
+
+    pub fn visual_snapshot(&self) -> FxVisualSnapshot {
+        let mut snap = FxVisualSnapshot::empty();
+        let ms_l = (self.cur_delay_l * 1_000.0) / self.sample_rate;
+        let ms_r = (self.cur_delay_r * 1_000.0) / self.sample_rate;
+        let ms_sub = (self.cur_sub_tap * 1_000.0) / self.sample_rate;
+        snap.delay_tap_ms = [ms_sub, ms_r, ms_l, ms_l + ms_r];
+        snap.delay_tap_gain = [0.25, 0.75, 0.75, self.feedback];
+        snap.delay_feedback = self.feedback;
+        snap.delay_is_tape = self.mode == DelayMode::Tape;
+        snap
+    }
+
+    fn apply_params(&mut self) {
+        let max_4s = (DELAY_4S_LEN - 4) as f32;
+        let min_delay = (self.sample_rate * 0.002).clamp(2.0, max_4s);
+        let base = if let Some(ms) = self.explicit_delay_ms {
+            (ms * 0.001 * self.sample_rate).clamp(min_delay, max_4s)
+        } else if self.tempo_sync {
+            self.division
+                .to_samples(self.bpm, self.sample_rate)
+                .clamp(min_delay, max_4s)
+        } else {
+            let max_knob = if self.use_external_buffer_range {
+                max_4s
+            } else {
+                (STUDIO_DELAY_RING_LEN - 4) as f32
+            };
+            min_delay + self.params.get(0) * (max_knob - min_delay)
+        };
+
         let pp = self.params.get(2);
         self.ping_pong = pp;
         let r_scale = 1.0 - (0.25 * pp);
-        self.delay_r_samples = clamp_f32(base * r_scale, 2.0, max_delay);
-        self.sub_tap_samples = clamp_f32(base * 0.5, 1.0, max_delay);
+        let new_l = clamp_f32(base, 2.0, max_4s);
+        let new_r = clamp_f32(base * r_scale, 2.0, max_4s);
+        let new_sub = clamp_f32(base * 0.5, 1.0, max_4s);
+
+        let changed = abs_f32(new_l - self.target_delay_l) > 0.5
+            || abs_f32(new_r - self.target_delay_r) > 0.5;
+        if self.tail_state.is_sleeping() {
+            self.cur_delay_l = new_l;
+            self.cur_delay_r = new_r;
+            self.cur_sub_tap = new_sub;
+            self.xfade_rem = 0;
+        } else if changed && self.mode == DelayMode::Digital {
+            self.xfade_from_l = self.cur_delay_l;
+            self.xfade_from_r = self.cur_delay_r;
+            self.xfade_from_sub = self.cur_sub_tap;
+            self.cur_delay_l = new_l;
+            self.cur_delay_r = new_r;
+            self.cur_sub_tap = new_sub;
+            self.xfade_rem = DELAY_DIGITAL_XFADE_SAMPLES;
+        }
+        self.target_delay_l = new_l;
+        self.target_delay_r = new_r;
+        self.target_sub_tap = new_sub;
 
         self.feedback = clamp_f32(self.params.get(1) * 0.90, 0.0, 0.90);
-
         let lp_hz = map_exp_freq(self.params.get(3), 500.0, 18_000.0);
         self.lp_coeff = one_pole_coeff(lp_hz, self.sample_rate);
-
         let hp_hz = map_exp_freq(self.params.get(4), 20.0, 2_000.0);
         self.hp_coeff = one_pole_coeff(hp_hz, self.sample_rate);
-
         self.mix = self.params.get(5);
 
-        let max_tap = if self.delay_l_samples >= self.delay_r_samples {
-            self.delay_l_samples
-        } else {
-            self.delay_r_samples
-        };
+        let max_tap = self.target_delay_l.max(self.target_delay_r);
         let repeats = if self.feedback <= 0.01 {
             1.0
         } else {
@@ -1458,7 +1893,7 @@ impl StudioMultiDelayFx {
         };
         self.tail_budget_samples = ((max_tap * repeats) as u32)
             .saturating_add(BLOCK_FRAMES as u32 * 2)
-            .clamp(BLOCK_FRAMES as u32 * 2, 264_600);
+            .clamp(BLOCK_FRAMES as u32 * 2, 705_600);
     }
 
     #[inline]
@@ -1471,6 +1906,217 @@ impl StudioMultiDelayFx {
         let s0 = scrub_f32(buf[idx0]);
         let s1 = scrub_f32(buf[idx1]);
         scrub_f32(s0 + (s1 - s0) * frac)
+    }
+
+    /// Process a stereo block using an external 4,000 ms [`DelayBuffer`] (`176,640` stereo frames).
+    pub fn process_block_with_buffer(
+        &mut self,
+        left: &mut [f32; BLOCK_FRAMES],
+        right: &mut [f32; BLOCK_FRAMES],
+        ext_buf: &mut DelayBuffer,
+    ) {
+        if !self.use_external_buffer_range {
+            self.set_external_buffer_attached(true);
+        }
+        let mut w = ext_buf.write_idx;
+        self.process_block_with_slices(left, right, &mut ext_buf.buf_l, &mut ext_buf.buf_r, &mut w);
+        ext_buf.write_idx = w;
+    }
+
+    /// Process a stereo block using caller-owned arbitrary-length ring slices (`buf_l`, `buf_r`),
+    /// supporting up to `4,000 ms` (`176,400` frames @ `44.1 kHz`) with zero stack copies.
+    pub fn process_block_with_slices(
+        &mut self,
+        left: &mut [f32; BLOCK_FRAMES],
+        right: &mut [f32; BLOCK_FRAMES],
+        buf_l: &mut [f32],
+        buf_r: &mut [f32],
+        write_idx: &mut usize,
+    ) {
+        let cap = buf_l.len().min(buf_r.len());
+        if cap < 8 {
+            return;
+        }
+        if cap >= DELAY_4S_LEN && !self.use_external_buffer_range {
+            self.set_external_buffer_attached(true);
+        }
+        if *write_idx >= cap {
+            *write_idx = 0;
+        }
+        let in_peak = stereo_peak(left, right);
+        if in_peak < SILENCE_THRESHOLD_LINEAR && self.tail_state.is_sleeping() {
+            let _ = scrub_stereo_block(left, right);
+            return;
+        }
+
+        let fb = self.feedback;
+        let pp = self.ping_pong;
+        let straight = 1.0 - pp;
+        let lp_c = self.lp_coeff;
+        let hp_c = self.hp_coeff;
+        let wet = self.mix;
+        let dry = 1.0 - wet;
+        let is_tape = self.mode == DelayMode::Tape;
+        let glide = self.tape_glide_coeff;
+        let wow_inc = 0.65 / self.sample_rate;
+        let max_d = (cap - 4) as f32;
+
+        for i in 0..BLOCK_FRAMES {
+            let in_l = scrub_f32(left[i]);
+            let in_r = scrub_f32(right[i]);
+
+            let (tap_l, tap_r, sub_l, sub_r) = if is_tape {
+                self.cur_delay_l =
+                    scrub_f32(self.cur_delay_l + glide * (self.target_delay_l - self.cur_delay_l));
+                self.cur_delay_r =
+                    scrub_f32(self.cur_delay_r + glide * (self.target_delay_r - self.cur_delay_r));
+                self.cur_sub_tap =
+                    scrub_f32(self.cur_sub_tap + glide * (self.target_sub_tap - self.cur_sub_tap));
+                self.tape_wow_phase += wow_inc;
+                if self.tape_wow_phase >= 1.0 {
+                    self.tape_wow_phase -= 1.0;
+                }
+                let wow = sin_f32(TAU * self.tape_wow_phase) * 3.5;
+                (
+                    read_ring_frac(
+                        &buf_l[..cap],
+                        *write_idx,
+                        clamp_f32(self.cur_delay_l + wow, 1.0, max_d),
+                    ),
+                    read_ring_frac(
+                        &buf_r[..cap],
+                        *write_idx,
+                        clamp_f32(self.cur_delay_r - wow, 1.0, max_d),
+                    ),
+                    read_ring_frac(
+                        &buf_r[..cap],
+                        *write_idx,
+                        clamp_f32(self.cur_sub_tap + wow * 0.5, 1.0, max_d),
+                    ),
+                    read_ring_frac(
+                        &buf_l[..cap],
+                        *write_idx,
+                        clamp_f32(self.cur_sub_tap - wow * 0.5, 1.0, max_d),
+                    ),
+                )
+            } else if self.xfade_rem > 0 {
+                let done = DELAY_DIGITAL_XFADE_SAMPLES.saturating_sub(self.xfade_rem);
+                let t = ((done as f32) + 1.0) / (DELAY_DIGITAL_XFADE_SAMPLES as f32);
+                let (g_old, g_new) = equal_power_gains(t);
+                let ol = read_ring_frac(
+                    &buf_l[..cap],
+                    *write_idx,
+                    clamp_f32(self.xfade_from_l, 1.0, max_d),
+                );
+                let or = read_ring_frac(
+                    &buf_r[..cap],
+                    *write_idx,
+                    clamp_f32(self.xfade_from_r, 1.0, max_d),
+                );
+                let osl = read_ring_frac(
+                    &buf_r[..cap],
+                    *write_idx,
+                    clamp_f32(self.xfade_from_sub, 1.0, max_d),
+                );
+                let osr = read_ring_frac(
+                    &buf_l[..cap],
+                    *write_idx,
+                    clamp_f32(self.xfade_from_sub, 1.0, max_d),
+                );
+                let nl = read_ring_frac(
+                    &buf_l[..cap],
+                    *write_idx,
+                    clamp_f32(self.cur_delay_l, 1.0, max_d),
+                );
+                let nr = read_ring_frac(
+                    &buf_r[..cap],
+                    *write_idx,
+                    clamp_f32(self.cur_delay_r, 1.0, max_d),
+                );
+                let nsl = read_ring_frac(
+                    &buf_r[..cap],
+                    *write_idx,
+                    clamp_f32(self.cur_sub_tap, 1.0, max_d),
+                );
+                let nsr = read_ring_frac(
+                    &buf_l[..cap],
+                    *write_idx,
+                    clamp_f32(self.cur_sub_tap, 1.0, max_d),
+                );
+                self.xfade_rem -= 1;
+                (
+                    scrub_f32(ol * g_old + nl * g_new),
+                    scrub_f32(or * g_old + nr * g_new),
+                    scrub_f32(osl * g_old + nsl * g_new),
+                    scrub_f32(osr * g_old + nsr * g_new),
+                )
+            } else {
+                (
+                    read_ring_frac(
+                        &buf_l[..cap],
+                        *write_idx,
+                        clamp_f32(self.cur_delay_l, 1.0, max_d),
+                    ),
+                    read_ring_frac(
+                        &buf_r[..cap],
+                        *write_idx,
+                        clamp_f32(self.cur_delay_r, 1.0, max_d),
+                    ),
+                    read_ring_frac(
+                        &buf_r[..cap],
+                        *write_idx,
+                        clamp_f32(self.cur_sub_tap, 1.0, max_d),
+                    ),
+                    read_ring_frac(
+                        &buf_l[..cap],
+                        *write_idx,
+                        clamp_f32(self.cur_sub_tap, 1.0, max_d),
+                    ),
+                )
+            };
+
+            self.lp_l = scrub_f32(self.lp_l + lp_c * (tap_l - self.lp_l));
+            self.lp_r = scrub_f32(self.lp_r + lp_c * (tap_r - self.lp_r));
+            self.hp_l = scrub_f32(self.hp_l + hp_c * (self.lp_l - self.hp_l));
+            self.hp_r = scrub_f32(self.hp_r + hp_c * (self.lp_r - self.hp_r));
+
+            let filt_l = self.lp_l - self.hp_l;
+            let filt_r = self.lp_r - self.hp_r;
+            let sat_drive = if is_tape { 1.3 } else { 1.0 };
+            let fb_l = tanh_approx_f32((filt_l * straight + filt_r * pp) * fb * sat_drive);
+            let fb_r = tanh_approx_f32((filt_r * straight + filt_l * pp) * fb * sat_drive);
+
+            buf_l[*write_idx] = scrub_f32(in_l + fb_l);
+            buf_r[*write_idx] = scrub_f32(in_r + fb_r);
+            *write_idx += 1;
+            if *write_idx >= cap {
+                *write_idx = 0;
+            }
+            let wet_l = tap_l * 0.75 + sub_l * 0.25;
+            let wet_r = tap_r * 0.75 + sub_r * 0.25;
+            left[i] = in_l * dry + wet_l * wet;
+            right[i] = in_r * dry + wet_r * wet;
+        }
+
+        let _ = scrub_stereo_block(left, right);
+
+        if in_peak >= SILENCE_THRESHOLD_LINEAR {
+            self.tail_state = TailState::Active;
+        } else {
+            let current = match self.tail_state {
+                TailState::Active => TailState::TailRemaining(self.tail_budget_samples),
+                other => other,
+            };
+            let next = current.advance(BLOCK_FRAMES as u32);
+            if next.is_sleeping() {
+                buf_l[..cap].fill(0.0);
+                buf_r[..cap].fill(0.0);
+                *write_idx = 0;
+                self.reset();
+            } else {
+                self.tail_state = next;
+            }
+        }
     }
 }
 
@@ -1495,17 +2141,61 @@ impl FxProcessor for StudioMultiDelayFx {
         let hp_c = self.hp_coeff;
         let wet = self.mix;
         let dry = 1.0 - wet;
+        let is_tape = self.mode == DelayMode::Tape;
+        let glide = self.tape_glide_coeff;
+        let wow_inc = 0.65 / self.sample_rate;
+        let max_inline = (STUDIO_DELAY_RING_LEN - 4) as f32;
 
         for i in 0..BLOCK_FRAMES {
             let in_l = scrub_f32(left[i]);
             let in_r = scrub_f32(right[i]);
 
-            let tap_l = Self::read_frac(&self.buf_l, self.write_idx, self.delay_l_samples);
-            let tap_r = Self::read_frac(&self.buf_r, self.write_idx, self.delay_r_samples);
-            let sub_l = Self::read_frac(&self.buf_r, self.write_idx, self.sub_tap_samples);
-            let sub_r = Self::read_frac(&self.buf_l, self.write_idx, self.sub_tap_samples);
+            let (tap_l, tap_r, sub_l, sub_r) = if is_tape {
+                let tl = self.target_delay_l.min(max_inline);
+                let tr = self.target_delay_r.min(max_inline);
+                let ts = self.target_sub_tap.min(max_inline);
+                self.cur_delay_l = scrub_f32(self.cur_delay_l + glide * (tl - self.cur_delay_l));
+                self.cur_delay_r = scrub_f32(self.cur_delay_r + glide * (tr - self.cur_delay_r));
+                self.cur_sub_tap = scrub_f32(self.cur_sub_tap + glide * (ts - self.cur_sub_tap));
+                self.tape_wow_phase += wow_inc;
+                if self.tape_wow_phase >= 1.0 {
+                    self.tape_wow_phase -= 1.0;
+                }
+                let wow = sin_f32(TAU * self.tape_wow_phase) * 3.5;
+                (
+                    Self::read_frac(&self.buf_l, self.write_idx, self.cur_delay_l + wow),
+                    Self::read_frac(&self.buf_r, self.write_idx, self.cur_delay_r - wow),
+                    Self::read_frac(&self.buf_r, self.write_idx, self.cur_sub_tap + wow * 0.5),
+                    Self::read_frac(&self.buf_l, self.write_idx, self.cur_sub_tap - wow * 0.5),
+                )
+            } else if self.xfade_rem > 0 {
+                let done = DELAY_DIGITAL_XFADE_SAMPLES.saturating_sub(self.xfade_rem);
+                let t = ((done as f32) + 1.0) / (DELAY_DIGITAL_XFADE_SAMPLES as f32);
+                let (g_old, g_new) = equal_power_gains(t);
+                let ol = Self::read_frac(&self.buf_l, self.write_idx, self.xfade_from_l);
+                let or = Self::read_frac(&self.buf_r, self.write_idx, self.xfade_from_r);
+                let osl = Self::read_frac(&self.buf_r, self.write_idx, self.xfade_from_sub);
+                let osr = Self::read_frac(&self.buf_l, self.write_idx, self.xfade_from_sub);
+                let nl = Self::read_frac(&self.buf_l, self.write_idx, self.cur_delay_l);
+                let nr = Self::read_frac(&self.buf_r, self.write_idx, self.cur_delay_r);
+                let nsl = Self::read_frac(&self.buf_r, self.write_idx, self.cur_sub_tap);
+                let nsr = Self::read_frac(&self.buf_l, self.write_idx, self.cur_sub_tap);
+                self.xfade_rem -= 1;
+                (
+                    scrub_f32(ol * g_old + nl * g_new),
+                    scrub_f32(or * g_old + nr * g_new),
+                    scrub_f32(osl * g_old + nsl * g_new),
+                    scrub_f32(osr * g_old + nsr * g_new),
+                )
+            } else {
+                (
+                    Self::read_frac(&self.buf_l, self.write_idx, self.cur_delay_l),
+                    Self::read_frac(&self.buf_r, self.write_idx, self.cur_delay_r),
+                    Self::read_frac(&self.buf_r, self.write_idx, self.cur_sub_tap),
+                    Self::read_frac(&self.buf_l, self.write_idx, self.cur_sub_tap),
+                )
+            };
 
-            // Feedback LP then HP filter per channel.
             self.lp_l = scrub_f32(self.lp_l + lp_c * (tap_l - self.lp_l));
             self.lp_r = scrub_f32(self.lp_r + lp_c * (tap_r - self.lp_r));
             self.hp_l = scrub_f32(self.hp_l + hp_c * (self.lp_l - self.hp_l));
@@ -1513,9 +2203,9 @@ impl FxProcessor for StudioMultiDelayFx {
 
             let filt_l = self.lp_l - self.hp_l;
             let filt_r = self.lp_r - self.hp_r;
-
-            let fb_l = tanh_approx_f32((filt_l * straight + filt_r * pp) * fb);
-            let fb_r = tanh_approx_f32((filt_r * straight + filt_l * pp) * fb);
+            let sat_drive = if is_tape { 1.3 } else { 1.0 };
+            let fb_l = tanh_approx_f32((filt_l * straight + filt_r * pp) * fb * sat_drive);
+            let fb_r = tanh_approx_f32((filt_r * straight + filt_l * pp) * fb * sat_drive);
 
             self.buf_l[self.write_idx] = scrub_f32(in_l + fb_l);
             self.buf_r[self.write_idx] = scrub_f32(in_r + fb_r);
@@ -1533,7 +2223,9 @@ impl FxProcessor for StudioMultiDelayFx {
             self.tail_state = TailState::Active;
         } else {
             let current = match self.tail_state {
-                TailState::Active => TailState::TailRemaining(self.tail_budget_samples),
+                TailState::Active => {
+                    TailState::TailRemaining(self.tail_budget_samples.min(264_600))
+                }
                 other => other,
             };
             let next = current.advance(BLOCK_FRAMES as u32);
@@ -1551,6 +2243,7 @@ impl FxProcessor for StudioMultiDelayFx {
     }
 
     fn set_params(&mut self, p: FxParams) {
+        self.explicit_delay_ms = None;
         self.params = FxParams::normalized(p.0);
         self.apply_params();
     }
@@ -1563,12 +2256,16 @@ impl FxProcessor for StudioMultiDelayFx {
         self.lp_r = 0.0;
         self.hp_l = 0.0;
         self.hp_r = 0.0;
+        self.xfade_rem = 0;
+        self.cur_delay_l = self.target_delay_l;
+        self.cur_delay_r = self.target_delay_r;
+        self.cur_sub_tap = self.target_sub_tap;
         self.tail_state = TailState::Sleeping;
     }
 }
 
 // ============================================================================
-// 6. StudioMultiReverbFx (Room / Plate / Hall 4-Line FDN + Pre-Delay + Damping)
+// 6. StudioMultiReverbFx (8-Line Walsh-Hadamard FDN + 4 Stereo Allpass + Jot T60 + 4-LFO + Pre-Delay)
 // ============================================================================
 
 /// Acoustic space algorithm for [`StudioMultiReverbFx`].
@@ -1581,10 +2278,11 @@ pub enum ReverbAlgo {
     Hall = 2,
 }
 
-/// Studio stereo multi-algorithm reverb (`Room`, `Plate`, `Hall`) built on a 4-line
-/// orthogonal Householder FDN with pre-delay, stereo input diffusion, and LP damping.
+/// Studio stereo multi-algorithm reverb (`Room`, `Plate`, `Hall`) built on an **8-line
+/// Walsh-Hadamard FDN**, **4 stereo allpass diffusers**, **Jot per-line T60 absorbent damping**,
+/// **4-line LFO modulation**, smooth interpolated room-size glide, and `0..100 ms` pre-delay.
 ///
-/// `FxParams`: `K1` Decay, `K2` Pre-Delay (`0..100 ms`), `K3` Damping LP, `K4` Size,
+/// `FxParams`: `K1` Decay, `K2` Pre-Delay (`0..100 ms`), `K3` Damping, `K4` Size,
 /// `K5` Algorithm (`Room`/`Plate`/`Hall`), `K6` Wet Mix.
 #[derive(Clone, Debug)]
 pub struct StudioMultiReverbFx {
@@ -1597,21 +2295,35 @@ pub struct StudioMultiReverbFx {
     ap1_r: [f32; MREV_AP1_LEN],
     ap2_l: [f32; MREV_AP2_LEN],
     ap2_r: [f32; MREV_AP2_LEN],
-    ap1_idx: usize,
-    ap2_idx: usize,
-    fdn0: [f32; MREV_FDN0_LEN],
-    fdn1: [f32; MREV_FDN1_LEN],
-    fdn2: [f32; MREV_FDN2_LEN],
-    fdn3: [f32; MREV_FDN3_LEN],
-    fdn_idx: [usize; 4],
-    lp_state: [f32; 4],
-    hp_state: [f32; 4],
+    ap3_l: [f32; MREV_AP3_LEN],
+    ap3_r: [f32; MREV_AP3_LEN],
+    ap4_l: [f32; MREV_AP4_LEN],
+    ap4_r: [f32; MREV_AP4_LEN],
+    ap_idx: [usize; 4],
+    fdn0: [f32; MREV_FDN_LEN[0]],
+    fdn1: [f32; MREV_FDN_LEN[1]],
+    fdn2: [f32; MREV_FDN_LEN[2]],
+    fdn3: [f32; MREV_FDN_LEN[3]],
+    fdn4: [f32; MREV_FDN_LEN[4]],
+    fdn5: [f32; MREV_FDN_LEN[5]],
+    fdn6: [f32; MREV_FDN_LEN[6]],
+    fdn7: [f32; MREV_FDN_LEN[7]],
+    fdn_idx: [usize; 8],
+    lp_state: [f32; 8],
+    hp_state: [f32; 8],
+    jot_g_dc: [f32; 8],
+    jot_b: [f32; 8],
+    lfo_phase: [f32; 4],
+    lfo_inc: [f32; 4],
+    lfo_depth: f32,
     params: FxParams,
     pre_delay_samples: usize,
-    feedback: f32,
-    damp_coeff: f32,
+    rt60_dc_s: f32,
+    rt60_nyq_s: f32,
     hp_coeff: f32,
-    size_scale: f32,
+    target_size_scale: f32,
+    cur_size_scale: f32,
+    size_glide_coeff: f32,
     diffusion: f32,
     mix: f32,
     tail_state: TailState,
@@ -1631,27 +2343,43 @@ impl StudioMultiReverbFx {
             ap1_r: [0.0; MREV_AP1_LEN],
             ap2_l: [0.0; MREV_AP2_LEN],
             ap2_r: [0.0; MREV_AP2_LEN],
-            ap1_idx: 0,
-            ap2_idx: 0,
-            fdn0: [0.0; MREV_FDN0_LEN],
-            fdn1: [0.0; MREV_FDN1_LEN],
-            fdn2: [0.0; MREV_FDN2_LEN],
-            fdn3: [0.0; MREV_FDN3_LEN],
-            fdn_idx: [0; 4],
-            lp_state: [0.0; 4],
-            hp_state: [0.0; 4],
+            ap3_l: [0.0; MREV_AP3_LEN],
+            ap3_r: [0.0; MREV_AP3_LEN],
+            ap4_l: [0.0; MREV_AP4_LEN],
+            ap4_r: [0.0; MREV_AP4_LEN],
+            ap_idx: [0; 4],
+            fdn0: [0.0; MREV_FDN_LEN[0]],
+            fdn1: [0.0; MREV_FDN_LEN[1]],
+            fdn2: [0.0; MREV_FDN_LEN[2]],
+            fdn3: [0.0; MREV_FDN_LEN[3]],
+            fdn4: [0.0; MREV_FDN_LEN[4]],
+            fdn5: [0.0; MREV_FDN_LEN[5]],
+            fdn6: [0.0; MREV_FDN_LEN[6]],
+            fdn7: [0.0; MREV_FDN_LEN[7]],
+            fdn_idx: [0; 8],
+            lp_state: [0.0; 8],
+            hp_state: [0.0; 8],
+            jot_g_dc: [0.75; 8],
+            jot_b: [0.25; 8],
+            lfo_phase: [0.0, 0.25, 0.5, 0.75],
+            lfo_inc: [0.29 / sr, 0.43 / sr, 0.61 / sr, 0.83 / sr],
+            lfo_depth: 7.0,
             params: FxParams([0.55, 0.15, 0.65, 0.70, 0.50, 0.30]),
             pre_delay_samples: 660,
-            feedback: 0.62,
-            damp_coeff: 0.45,
+            rt60_dc_s: 2.2,
+            rt60_nyq_s: 1.1,
             hp_coeff: one_pole_coeff(45.0, sr),
-            size_scale: 0.85,
-            diffusion: 0.55,
+            target_size_scale: 0.75,
+            cur_size_scale: 0.75,
+            size_glide_coeff: one_pole_coeff(8.0, sr),
+            diffusion: 0.58,
             mix: 0.30,
             tail_state: TailState::Sleeping,
             tail_budget_samples: 88_200,
         };
         fx.apply_params();
+        fx.cur_size_scale = fx.target_size_scale;
+        fx.update_jot_coeffs(fx.cur_size_scale);
         fx
     }
 
@@ -1675,6 +2403,30 @@ impl StudioMultiReverbFx {
         self.algo
     }
 
+    pub fn visual_snapshot(&self) -> FxVisualSnapshot {
+        let mut snap = FxVisualSnapshot::empty();
+        let pre_ms = (self.pre_delay_samples as f32 * 1_000.0) / self.sample_rate;
+        snap.reverb_predelay_ms = pre_ms;
+        snap.reverb_rt60_s = self.rt60_dc_s;
+        snap.reverb_decay_env = eval_reverb_decay_32(self.rt60_dc_s, pre_ms);
+        snap
+    }
+
+    fn update_jot_coeffs(&mut self, size_scale: f32) {
+        let sr = self.sample_rate;
+        let t60_dc = self.rt60_dc_s.max(0.15);
+        let t60_nyq = self.rt60_nyq_s.clamp(0.08, t60_dc);
+        for k in 0..8 {
+            let eff_len = ((MREV_FDN_LEN[k] as f32) * size_scale).max(64.0);
+            let g_dc = clamp_f32(exp2_f32(-9.965_784 * eff_len / (sr * t60_dc)), 0.05, 0.993);
+            let g_nyq = clamp_f32(exp2_f32(-9.965_784 * eff_len / (sr * t60_nyq)), 0.02, g_dc);
+            let r = (g_nyq / g_dc).clamp(0.05, 1.0);
+            let b = clamp_f32((1.0 - r) / (1.0 + r), 0.0, 0.92);
+            self.jot_g_dc[k] = g_dc;
+            self.jot_b[k] = b;
+        }
+    }
+
     fn apply_params(&mut self) {
         let algo_val = self.params.get(4);
         self.algo = if algo_val < (1.0 / 3.0) {
@@ -1685,30 +2437,36 @@ impl StudioMultiReverbFx {
             ReverbAlgo::Hall
         };
 
-        let (size_min, size_max, diff_base, fb_max) = match self.algo {
-            ReverbAlgo::Room => (0.30, 0.65, 0.45, 0.82),
-            ReverbAlgo::Plate => (0.45, 0.85, 0.65, 0.88),
-            ReverbAlgo::Hall => (0.65, 1.00, 0.55, 0.92),
+        let (size_min, size_max, diff_base, rt60_min, rt60_max, mod_depth) = match self.algo {
+            ReverbAlgo::Room => (0.28, 0.62, 0.45, 0.20, 2.4, 3.5),
+            ReverbAlgo::Plate => (0.45, 0.85, 0.65, 0.30, 5.0, 6.5),
+            ReverbAlgo::Hall => (0.62, 0.97, 0.58, 0.40, 8.0, 9.5),
         };
 
-        self.feedback = clamp_f32(0.22 + self.params.get(0) * (fb_max - 0.22), 0.22, fb_max);
+        let k0 = self.params.get(0);
+        self.rt60_dc_s = rt60_min + (rt60_max - rt60_min) * (k0 * k0 * 0.65 + k0 * 0.35);
+        let hf_ratio = 0.15 + self.params.get(2) * 0.80;
+        self.rt60_nyq_s = (self.rt60_dc_s * hf_ratio).max(0.08);
         let pre_ms = self.params.get(1) * 100.0;
         self.pre_delay_samples =
             ((pre_ms * 0.001 * self.sample_rate) as usize).clamp(0, STUDIO_REVERB_PREDELAY_LEN - 1);
-        let damp_hz = map_exp_freq(self.params.get(2), 700.0, 18_000.0);
-        self.damp_coeff = one_pole_coeff(damp_hz, self.sample_rate);
         self.hp_coeff = one_pole_coeff(45.0, self.sample_rate);
-        self.size_scale = clamp_f32(
+        self.target_size_scale = clamp_f32(
             size_min + self.params.get(3) * (size_max - size_min),
             0.25,
-            1.0,
+            0.97,
         );
         self.diffusion = diff_base;
+        self.lfo_depth = mod_depth;
         self.mix = self.params.get(5);
 
-        let max_line = (MREV_FDN3_LEN as f32) * self.size_scale;
-        let repeats = (11.5 / (1.0 - self.feedback)).clamp(2.0, 140.0);
-        self.tail_budget_samples = ((max_line * repeats) as u32)
+        if self.tail_state.is_sleeping() {
+            self.cur_size_scale = self.target_size_scale;
+        }
+        self.update_jot_coeffs(self.cur_size_scale);
+
+        let tail_s = (self.rt60_dc_s * 1.45).clamp(0.15, 7.5);
+        self.tail_budget_samples = ((tail_s * self.sample_rate) as u32)
             .saturating_add(self.pre_delay_samples as u32)
             .clamp(4_096, 352_800);
     }
@@ -1722,15 +2480,8 @@ impl StudioMultiReverbFx {
     }
 
     #[inline]
-    fn read_scaled<const N: usize>(buf: &[f32; N], write_idx: usize, scale: f32) -> f32 {
-        let d = (((N - 1) as f32) * scale) as usize;
-        let d_clamped = d.clamp(1, N - 1);
-        let read_idx = if write_idx >= d_clamped {
-            write_idx - d_clamped
-        } else {
-            write_idx + N - d_clamped
-        };
-        scrub_f32(buf[read_idx])
+    fn read_fdn_frac<const N: usize>(buf: &[f32; N], write_idx: usize, delay: f32) -> f32 {
+        read_ring_frac(buf, write_idx, delay)
     }
 }
 
@@ -1749,19 +2500,28 @@ impl FxProcessor for StudioMultiReverbFx {
         }
 
         let pre_d = self.pre_delay_samples;
-        let fb = self.feedback;
-        let damp = self.damp_coeff;
         let hp_c = self.hp_coeff;
-        let size = self.size_scale;
         let diff = self.diffusion;
+        let mod_depth = self.lfo_depth;
+        let glide = self.size_glide_coeff;
         let wet = self.mix;
         let dry = 1.0 - wet;
 
         for i in 0..BLOCK_FRAMES {
+            if abs_f32(self.target_size_scale - self.cur_size_scale) > 1.0e-5 {
+                self.cur_size_scale = scrub_f32(
+                    self.cur_size_scale + glide * (self.target_size_scale - self.cur_size_scale),
+                );
+                if (i & 15) == 0 {
+                    self.update_jot_coeffs(self.cur_size_scale);
+                }
+            }
+            let size = self.cur_size_scale;
+
             let in_l = scrub_f32(left[i]);
             let in_r = scrub_f32(right[i]);
 
-            // Pre-delay stage.
+            // Pre-delay stage (0..100 ms).
             let (p_l, p_r) = if pre_d == 0 {
                 (in_l, in_r)
             } else {
@@ -1781,53 +2541,106 @@ impl FxProcessor for StudioMultiReverbFx {
                 (out_l, out_r)
             };
 
-            // 2-stage stereo input allpass diffusion.
-            let d1_l = Self::process_allpass(&mut self.ap1_l, self.ap1_idx, p_l, diff);
-            let d1_r = Self::process_allpass(&mut self.ap1_r, self.ap1_idx, p_r, diff);
-            self.ap1_idx += 1;
-            if self.ap1_idx >= MREV_AP1_LEN {
-                self.ap1_idx = 0;
+            // 4-stage stereo input allpass diffusion.
+            let d1_l = Self::process_allpass(&mut self.ap1_l, self.ap_idx[0], p_l, diff);
+            let d1_r = Self::process_allpass(&mut self.ap1_r, self.ap_idx[0], p_r, diff);
+            self.ap_idx[0] += 1;
+            if self.ap_idx[0] >= MREV_AP1_LEN {
+                self.ap_idx[0] = 0;
             }
 
-            let d2_l = Self::process_allpass(&mut self.ap2_l, self.ap2_idx, d1_l, diff * 0.85);
-            let d2_r = Self::process_allpass(&mut self.ap2_r, self.ap2_idx, d1_r, diff * 0.85);
-            self.ap2_idx += 1;
-            if self.ap2_idx >= MREV_AP2_LEN {
-                self.ap2_idx = 0;
+            let d2_l = Self::process_allpass(&mut self.ap2_l, self.ap_idx[1], d1_l, diff * 0.90);
+            let d2_r = Self::process_allpass(&mut self.ap2_r, self.ap_idx[1], d1_r, diff * 0.90);
+            self.ap_idx[1] += 1;
+            if self.ap_idx[1] >= MREV_AP2_LEN {
+                self.ap_idx[1] = 0;
             }
 
-            // Read 4 mutually prime FDN lines.
+            let d3_l = Self::process_allpass(&mut self.ap3_l, self.ap_idx[2], d2_l, diff * 0.80);
+            let d3_r = Self::process_allpass(&mut self.ap3_r, self.ap_idx[2], d2_r, diff * 0.80);
+            self.ap_idx[2] += 1;
+            if self.ap_idx[2] >= MREV_AP3_LEN {
+                self.ap_idx[2] = 0;
+            }
+
+            let d4_l = Self::process_allpass(&mut self.ap4_l, self.ap_idx[3], d3_l, diff * 0.70);
+            let d4_r = Self::process_allpass(&mut self.ap4_r, self.ap_idx[3], d3_r, diff * 0.70);
+            self.ap_idx[3] += 1;
+            if self.ap_idx[3] >= MREV_AP4_LEN {
+                self.ap_idx[3] = 0;
+            }
+
+            // 4-line LFO shimmer modulation
+            let mut m = [0.0_f32; 4];
+            for ch in 0..4 {
+                m[ch] = sin_f32(TAU * self.lfo_phase[ch]) * mod_depth;
+                self.lfo_phase[ch] += self.lfo_inc[ch];
+                if self.lfo_phase[ch] >= 1.0 {
+                    self.lfo_phase[ch] -= 1.0;
+                }
+            }
+
+            // Read 8 mutually prime FDN lines
             let taps = [
-                Self::read_scaled(&self.fdn0, self.fdn_idx[0], size),
-                Self::read_scaled(&self.fdn1, self.fdn_idx[1], size),
-                Self::read_scaled(&self.fdn2, self.fdn_idx[2], size),
-                Self::read_scaled(&self.fdn3, self.fdn_idx[3], size),
+                Self::read_fdn_frac(
+                    &self.fdn0,
+                    self.fdn_idx[0],
+                    (MREV_FDN_LEN[0] as f32) * size + m[0],
+                ),
+                Self::read_fdn_frac(
+                    &self.fdn1,
+                    self.fdn_idx[1],
+                    (MREV_FDN_LEN[1] as f32) * size + m[1],
+                ),
+                Self::read_fdn_frac(
+                    &self.fdn2,
+                    self.fdn_idx[2],
+                    (MREV_FDN_LEN[2] as f32) * size + m[2],
+                ),
+                Self::read_fdn_frac(
+                    &self.fdn3,
+                    self.fdn_idx[3],
+                    (MREV_FDN_LEN[3] as f32) * size + m[3],
+                ),
+                Self::read_fdn_frac(&self.fdn4, self.fdn_idx[4], (MREV_FDN_LEN[4] as f32) * size),
+                Self::read_fdn_frac(&self.fdn5, self.fdn_idx[5], (MREV_FDN_LEN[5] as f32) * size),
+                Self::read_fdn_frac(&self.fdn6, self.fdn_idx[6], (MREV_FDN_LEN[6] as f32) * size),
+                Self::read_fdn_frac(&self.fdn7, self.fdn_idx[7], (MREV_FDN_LEN[7] as f32) * size),
             ];
 
-            // Per-line LP damping + HP DC blocker.
-            let mut damped = [0.0_f32; 4];
-            for ch in 0..4 {
-                self.lp_state[ch] =
-                    scrub_f32(self.lp_state[ch] + damp * (taps[ch] - self.lp_state[ch]));
-                self.hp_state[ch] =
-                    scrub_f32(self.hp_state[ch] + hp_c * (self.lp_state[ch] - self.hp_state[ch]));
-                damped[ch] = self.lp_state[ch] - self.hp_state[ch];
+            // Jot per-line T60 absorbent LP + 45 Hz HP DC blocker
+            let mut fb_vec = [0.0_f32; 8];
+            for k in 0..8 {
+                let b = self.jot_b[k];
+                let lp = scrub_f32((1.0 - b) * taps[k] + b * self.lp_state[k]);
+                self.lp_state[k] = lp;
+                self.hp_state[k] = scrub_f32(self.hp_state[k] + hp_c * (lp - self.hp_state[k]));
+                fb_vec[k] = scrub_f32((lp - self.hp_state[k]) * self.jot_g_dc[k]);
             }
 
-            // Orthogonal Householder matrix H = I - 0.5 * 1 * 1^T.
-            let half_sum = (damped[0] + damped[1] + damped[2] + damped[3]) * 0.5;
-            self.fdn0[self.fdn_idx[0]] = scrub_f32((damped[0] - half_sum) * fb + d2_l * 0.5);
-            self.fdn1[self.fdn_idx[1]] = scrub_f32((damped[1] - half_sum) * fb + d2_r * 0.5);
-            self.fdn2[self.fdn_idx[2]] = scrub_f32((damped[2] - half_sum) * fb + d2_l * 0.5);
-            self.fdn3[self.fdn_idx[3]] = scrub_f32((damped[3] - half_sum) * fb - d2_r * 0.5);
+            // Orthogonal 8-line Walsh-Hadamard mixing matrix (H_8 / sqrt(8))
+            walsh_hadamard_8(&mut fb_vec);
 
-            self.fdn_idx[0] = (self.fdn_idx[0] + 1) % MREV_FDN0_LEN;
-            self.fdn_idx[1] = (self.fdn_idx[1] + 1) % MREV_FDN1_LEN;
-            self.fdn_idx[2] = (self.fdn_idx[2] + 1) % MREV_FDN2_LEN;
-            self.fdn_idx[3] = (self.fdn_idx[3] + 1) % MREV_FDN3_LEN;
+            let inj_l = d4_l * 0.353_553_38;
+            let inj_r = d4_r * 0.353_553_38;
+            self.fdn0[self.fdn_idx[0]] = scrub_f32(fb_vec[0] + inj_l);
+            self.fdn1[self.fdn_idx[1]] = scrub_f32(fb_vec[1] + inj_r);
+            self.fdn2[self.fdn_idx[2]] = scrub_f32(fb_vec[2] + inj_l);
+            self.fdn3[self.fdn_idx[3]] = scrub_f32(fb_vec[3] - inj_r);
+            self.fdn4[self.fdn_idx[4]] = scrub_f32(fb_vec[4] - inj_l);
+            self.fdn5[self.fdn_idx[5]] = scrub_f32(fb_vec[5] + inj_r);
+            self.fdn6[self.fdn_idx[6]] = scrub_f32(fb_vec[6] + inj_l);
+            self.fdn7[self.fdn_idx[7]] = scrub_f32(fb_vec[7] - inj_r);
 
-            let wet_l = (taps[0] + taps[2]) * 0.5;
-            let wet_r = (taps[1] - taps[3]) * 0.5;
+            for k in 0..8 {
+                self.fdn_idx[k] += 1;
+                if self.fdn_idx[k] >= MREV_FDN_LEN[k] {
+                    self.fdn_idx[k] = 0;
+                }
+            }
+
+            let wet_l = (taps[0] + taps[2] - taps[4] + taps[6]) * 0.35;
+            let wet_r = (taps[1] - taps[3] + taps[5] - taps[7]) * 0.35;
             left[i] = in_l * dry + wet_l * wet;
             right[i] = in_r * dry + wet_r * wet;
         }
@@ -1868,15 +2681,22 @@ impl FxProcessor for StudioMultiReverbFx {
         self.ap1_r.fill(0.0);
         self.ap2_l.fill(0.0);
         self.ap2_r.fill(0.0);
-        self.ap1_idx = 0;
-        self.ap2_idx = 0;
+        self.ap3_l.fill(0.0);
+        self.ap3_r.fill(0.0);
+        self.ap4_l.fill(0.0);
+        self.ap4_r.fill(0.0);
+        self.ap_idx = [0; 4];
         self.fdn0.fill(0.0);
         self.fdn1.fill(0.0);
         self.fdn2.fill(0.0);
         self.fdn3.fill(0.0);
-        self.fdn_idx = [0; 4];
-        self.lp_state = [0.0; 4];
-        self.hp_state = [0.0; 4];
+        self.fdn4.fill(0.0);
+        self.fdn5.fill(0.0);
+        self.fdn6.fill(0.0);
+        self.fdn7.fill(0.0);
+        self.fdn_idx = [0; 8];
+        self.lp_state = [0.0; 8];
+        self.hp_state = [0.0; 8];
         self.tail_state = TailState::Sleeping;
     }
 }
@@ -2092,6 +2912,18 @@ impl FxProcessor for StudioSaturatorFx {
     }
 }
 
+impl StudioSaturatorFx {
+    pub fn visual_snapshot(&self) -> FxVisualSnapshot {
+        let mut snap = FxVisualSnapshot::empty();
+        let denom = (FX_VISUAL_BINS - 1) as f32;
+        for (i, slot) in snap.comp_transfer.iter_mut().enumerate() {
+            let x = -1.0 + 2.0 * ((i as f32) / denom);
+            *slot = Self::shape(x * self.drive, self.mode, self.bias);
+        }
+        snap
+    }
+}
+
 // ============================================================================
 // Unified StudioFxKind & StudioFxInstance
 // ============================================================================
@@ -2159,6 +2991,18 @@ impl StudioFxInstance {
             Self::MultiDelay(_) => StudioFxKind::MultiDelay,
             Self::MultiReverb(_) => StudioFxKind::MultiReverb,
             Self::Saturator(_) => StudioFxKind::Saturator,
+        }
+    }
+
+    /// Capture real-time DSP telemetry snapshot for UI visualizers.
+    pub fn visual_snapshot(&self) -> FxVisualSnapshot {
+        match self {
+            Self::Eq(fx) => fx.visual_snapshot(),
+            Self::Compressor(fx) => fx.visual_snapshot(),
+            Self::Ducker(fx) => fx.visual_snapshot(),
+            Self::MultiDelay(fx) => fx.visual_snapshot(),
+            Self::MultiReverb(fx) => fx.visual_snapshot(),
+            Self::Saturator(fx) => fx.visual_snapshot(),
         }
     }
 

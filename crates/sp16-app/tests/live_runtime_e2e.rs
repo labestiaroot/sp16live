@@ -326,3 +326,150 @@ fn live_runtime_headless_boots_renders_audio_captures_4_distinct_pngs_persists_a
 
     Ok(())
 }
+
+#[test]
+fn clap_probe_cli_isolates_real_compiled_c_clap_and_hostile_crash(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::path::Path;
+
+    let temp_dir = TempDirGuard::create("clap_probe_e2e")?;
+    let root = temp_dir.path();
+
+    const HEALTHY_CLAP_C: &str = r#"
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct { uint32_t major, minor, revision; } clap_version_t;
+typedef struct {
+    clap_version_t clap_version;
+    const char *id, *name, *vendor, *url, *manual_url, *support_url, *version, *description;
+    const char *const *features;
+} clap_plugin_descriptor_t;
+typedef struct clap_plugin {
+    const clap_plugin_descriptor_t *desc;
+    void *plugin_data;
+    bool (*init)(const struct clap_plugin *);
+    void (*destroy)(const struct clap_plugin *);
+    bool (*activate)(const struct clap_plugin *, double, uint32_t, uint32_t);
+    void (*deactivate)(const struct clap_plugin *);
+    bool (*start_processing)(const struct clap_plugin *);
+    void (*stop_processing)(const struct clap_plugin *);
+    void (*reset)(const struct clap_plugin *);
+    int32_t (*process)(const struct clap_plugin *, const void *);
+    const void *(*get_extension)(const struct clap_plugin *, const char *);
+    void (*on_main_thread)(const struct clap_plugin *);
+} clap_plugin_t;
+typedef struct {
+    uint32_t (*get_plugin_count)(const void *);
+    const clap_plugin_descriptor_t *(*get_plugin_descriptor)(const void *, uint32_t);
+    const clap_plugin_t *(*create_plugin)(const void *, const void *, const char *);
+} clap_plugin_factory_t;
+typedef struct {
+    clap_version_t clap_version;
+    bool (*init)(const char *);
+    void (*deinit)(void);
+    const void *(*get_factory)(const char *);
+} clap_plugin_entry_t;
+
+static const char *k_feats[] = { "audio-effect", NULL };
+static const clap_plugin_descriptor_t k_desc = {
+    {1, 2, 2}, "org.sp16.app.probe_fx", "App Probe FX", "SP16 QA",
+    "", "", "", "1.0.0", "Out-of-process probe test", k_feats
+};
+static bool p_init(const clap_plugin_t *p) { (void)p; return true; }
+static void p_destroy(const clap_plugin_t *p) { free((void *)p); }
+static bool p_act(const clap_plugin_t *p, double sr, uint32_t a, uint32_t b) { (void)p;(void)sr;(void)a;(void)b; return true; }
+static void p_deact(const clap_plugin_t *p) { (void)p; }
+static bool p_start(const clap_plugin_t *p) { (void)p; return true; }
+static void p_stop(const clap_plugin_t *p) { (void)p; }
+static void p_reset(const clap_plugin_t *p) { (void)p; }
+static int32_t p_proc(const clap_plugin_t *p, const void *x) { (void)p;(void)x; return 1; }
+static const void *p_ext(const clap_plugin_t *p, const char *id) { (void)p;(void)id; return NULL; }
+static void p_main(const clap_plugin_t *p) { (void)p; }
+static uint32_t f_cnt(const void *f) { (void)f; return 1; }
+static const clap_plugin_descriptor_t *f_desc(const void *f, uint32_t i) { (void)f; return i == 0 ? &k_desc : NULL; }
+static const clap_plugin_t *f_create(const void *f, const void *h, const char *id) {
+    (void)f; (void)h;
+    if (!id || strcmp(id, k_desc.id) != 0) return NULL;
+    clap_plugin_t *p = (clap_plugin_t *)calloc(1, sizeof(clap_plugin_t));
+    if (!p) return NULL;
+    p->desc = &k_desc; p->init = p_init; p->destroy = p_destroy;
+    p->activate = p_act; p->deactivate = p_deact;
+    p->start_processing = p_start; p->stop_processing = p_stop;
+    p->reset = p_reset; p->process = p_proc;
+    p->get_extension = p_ext; p->on_main_thread = p_main;
+    return p;
+}
+static const clap_plugin_factory_t k_fac = { f_cnt, f_desc, f_create };
+static bool e_init(const char *p) { (void)p; return true; }
+static void e_deinit(void) {}
+static const void *e_fac(const char *id) { return (id && strcmp(id, "clap.plugin-factory") == 0) ? &k_fac : NULL; }
+__attribute__((visibility("default")))
+const clap_plugin_entry_t clap_entry = { {1, 2, 2}, e_init, e_deinit, e_fac };
+"#;
+
+    const CRASH_CLAP_C: &str = r#"
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdlib.h>
+typedef struct { uint32_t major, minor, revision; } clap_version_t;
+typedef struct {
+    clap_version_t clap_version;
+    bool (*init)(const char *);
+    void (*deinit)(void);
+    const void *(*get_factory)(const char *);
+} clap_plugin_entry_t;
+static bool bad_init(const char *p) { (void)p; abort(); return false; }
+static void bad_deinit(void) {}
+static const void *bad_fac(const char *id) { (void)id; return NULL; }
+__attribute__((visibility("default")))
+const clap_plugin_entry_t clap_entry = { {1, 2, 2}, bad_init, bad_deinit, bad_fac };
+"#;
+
+    let healthy_c = root.join("healthy.c");
+    let healthy_so = root.join("healthy.clap");
+    fs::write(&healthy_c, HEALTHY_CLAP_C)?;
+    let cc1 = Command::new("cc")
+        .args(["-shared", "-fPIC", "-O2", "-o"])
+        .arg(&healthy_so)
+        .arg(&healthy_c)
+        .status()?;
+    assert!(cc1.success(), "cc failed compiling healthy.clap");
+
+    let crash_c = root.join("crash.c");
+    let crash_so = root.join("crash.clap");
+    fs::write(&crash_c, CRASH_CLAP_C)?;
+    let cc2 = Command::new("cc")
+        .args(["-shared", "-fPIC", "-O2", "-o"])
+        .arg(&crash_so)
+        .arg(&crash_c)
+        .status()?;
+    assert!(cc2.success(), "cc failed compiling crash.clap");
+
+    // 1. Out-of-process probe of healthy compiled C .clap via `sp16live --clap-probe`
+    let bin = Path::new(BIN_PATH);
+    let ok_res = sp16_audio::probe_clap_with_binary(bin, &healthy_so, 3_000);
+    match ok_res {
+        sp16_audio::ClapProbeOutcome::Ok(descs) => {
+            assert_eq!(descs.len(), 1);
+            assert_eq!(descs[0].id, "org.sp16.app.probe_fx");
+            assert_eq!(descs[0].name, "App Probe FX");
+        }
+        other => return Err(format!("expected Ok probe outcome, got {other:?}").into()),
+    }
+
+    // 2. Out-of-process probe of hostile abort() .clap is cleanly isolated as CrashedSignal!
+    let bad_res = sp16_audio::probe_clap_with_binary(bin, &crash_so, 3_000);
+    assert!(
+        matches!(bad_res, sp16_audio::ClapProbeOutcome::CrashedSignal { .. }),
+        "expected CrashedSignal for hostile abort() .clap, got {bad_res:?}"
+    );
+    assert_eq!(
+        bad_res.quarantine_reason(),
+        Some(sp16_audio::ClapQuarantineReason::ProbeCrash)
+    );
+
+    Ok(())
+}

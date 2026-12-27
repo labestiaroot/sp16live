@@ -1,12 +1,16 @@
 use std::f32::consts::TAU;
 use std::sync::Arc;
 
+use sp16_audio::SampleBuffer;
 use sp16_audio::{
     build_test_clap_elf, run_dsp_neon_self_check, validate_armhf_clap_elf, AudioEngine,
     ClapPreflightError, CodecGroup, Prophet6Arbiter, Prophet6Owner, RecordingCodecBackend,
     RtCommand, EF_ARM_ABI_FLOAT_HARD, EF_ARM_ABI_FLOAT_SOFT, EF_ARM_EABI_VER5, ELF_CLASS_32,
     EM_ARM, ET_DYN, PIN133_LOCKED_ZERO, PROPHET6_MAX_ACTIVE, RED_09_TEARDOWN_ORDER,
     TRIPLE_SSI_OPEN_ORDER,
+};
+use sp16_core::panel::{
+    ButtonEdgeTracker, EncoderDeltaTracker, PadEvent, PadVelocityTracker, PotDecoder, PotId,
 };
 use sp16_core::{
     crc16_x25 as core_crc16_x25, encode_beat_packet, encode_keepalive_packet, encode_status_packet,
@@ -36,12 +40,17 @@ use sp16_model::{
     PRJ_MAX_INFLATE_BYTES,
 };
 use sp16_render::{
-    crc32_chunk, DamageTracker, HeadlessRenderer, RendererBackend, SoftwareRasterizer,
-    PNG_SIGNATURE,
+    crc32_chunk, ActiveRenderBackend, DamageTracker, Gles2Capabilities, Gles2Runtime,
+    HeadlessRenderer, RendererBackend, SoftwareRasterizer, PNG_SIGNATURE,
 };
 use sp16_ui::{view, SCREEN_H, SCREEN_W};
 
+use crate::lamp_rules::{LampDynamicContext, LampRules};
 use crate::lifecycle::{build_clean_exit_frame, EXPECTED_RED_09_TEARDOWN_ORDER};
+use crate::live::{
+    compute_beatgrid_steered_bpm_x100, pack_stereo_s24_le, unpack_stereo_s24_le, EncoderAccel,
+    TpdfDither, AUDIO_BLOCK_FRAMES, OUTPUT_STAGE_GAIN, TPDF_SEED_PHONES,
+};
 
 pub const SELF_CHECK_COUNT: usize = 12;
 
@@ -468,6 +477,78 @@ fn verify_panel_framing_and_power_debounce() -> Result<(), &'static str> {
         return Err("PowerKeyDebouncer failed to emit PowerSheetRequested at 1500 ms");
     }
 
+    // Wave 2B panel verification: active-HIGH ButtonEdgeTracker, EncoderDeltaTracker wrapping,
+    // EncoderAccel SHIFT disable, PotDecoder polarity, PadVelocityTracker, and LampRules <= 74.
+    let mut btn_tracker = ButtonEdgeTracker::new();
+    let mut edge_buf = [None; 36];
+    let mut rx_zero = make_rx_frame(false, false);
+    rx_zero[1] = 0x00;
+    rx_zero[2] = 0x00;
+    rx_zero[3] = 0x00;
+    rx_zero[4] = 0x00;
+    rx_zero[5] = 0x10; // POWER idle (active-LOW = 1)
+    let crc0 = core_crc16_x25(&rx_zero[..PANEL_CRC_LEN]);
+    rx_zero[124..=125].copy_from_slice(&crc0.to_le_bytes());
+    let Ok(f0) = PanelRxFrame::parse(&rx_zero) else {
+        return Err("ButtonEdgeTracker baseline frame parse failed");
+    };
+    let _ = btn_tracker.update(&f0, &mut edge_buf);
+
+    let mut rx_home = rx_zero;
+    rx_home[1] = 0x08; // HOME bit 3 active-HIGH
+    let crc1 = core_crc16_x25(&rx_home[..PANEL_CRC_LEN]);
+    rx_home[124..=125].copy_from_slice(&crc1.to_le_bytes());
+    let Ok(f1) = PanelRxFrame::parse(&rx_home) else {
+        return Err("ButtonEdgeTracker HOME frame parse failed");
+    };
+    let (n_edges, _) = btn_tracker.update(&f1, &mut edge_buf);
+    if n_edges != 1
+        || edge_buf[0].map(|e| (e.control, e.pressed)) != Some((ControlId::HomeBtn, true))
+    {
+        return Err("ButtonEdgeTracker active-HIGH HOME edge mismatch");
+    }
+
+    let mut enc_tracker = EncoderDeltaTracker::new();
+    let _ = enc_tracker.update([i16::MAX, 0, 0, 0, 0, 0, 0]);
+    if enc_tracker.update([i16::MIN, 0, 0, 0, 0, 0, 0])[0] != 1 {
+        return Err("EncoderDeltaTracker wrapping_sub overflow check failed");
+    }
+    let mut accel = EncoderAccel::new();
+    let _ = accel.apply(0, 1, 100, false);
+    if accel.apply(0, 1, 105, false) < 4 || accel.apply(0, 1, 110, true) != 1 {
+        return Err("EncoderAccel fast-turn / SHIFT-disable invariant failed");
+    }
+
+    let pots = PotDecoder::new();
+    if pots.condition_raw(PotId::DsfDrive, 0) != 1023
+        || pots.condition_raw(PotId::MainVolume, 1023) != 1023
+        || pots.condition_raw(PotId::DsfHpCutoff, 1023) != 0
+    {
+        return Err("PotDecoder polarity invariant failed");
+    }
+
+    let mut pad_vel = PadVelocityTracker::new();
+    let _ = pad_vel.update_pad(0, 500, 100);
+    if !matches!(
+        pad_vel.update_pad(0, 650, 100),
+        Some(PadEvent::NoteOn { pad: 0, velocity }) if velocity >= 16
+    ) {
+        return Err("PadVelocityTracker peak-hold NoteOn failed");
+    }
+
+    let mut lamp_rules = LampRules::new();
+    lamp_rules.trigger_pad_flash(0, 127, 500);
+    let rendered_lamp = lamp_rules.render(
+        &AppModel::new(),
+        &LampDynamicContext {
+            now_ms: 500,
+            ..LampDynamicContext::default()
+        },
+    );
+    if rendered_lamp.pads_rgb[0] != [74, 74, 74] {
+        return Err("LampRules quartic white hit-flash check failed");
+    }
+
     Ok(())
 }
 
@@ -823,7 +904,7 @@ fn verify_rt_focus_word() -> Result<(), &'static str> {
 }
 
 fn verify_memory_budget() -> Result<(), &'static str> {
-    let budget = MemoryBudget::new();
+    let budget = Arc::new(MemoryBudget::new());
     {
         let Ok(_guard) = budget.try_reserve(BudgetPool::SamplePool, 64 * MIB) else {
             return Err("MemoryBudget failed valid reserve");
@@ -837,6 +918,23 @@ fn verify_memory_budget() -> Result<(), &'static str> {
     }
     if budget.total_used() != 0 {
         return Err("MemoryBudget RAII guard failed to release on drop");
+    }
+
+    // Verify persistent `SampleBuffer::try_with_arc_budget` retains its `OwnedBudgetGuard`.
+    {
+        let pcm = [0.25f32; 512];
+        let Ok(sample_buf) = SampleBuffer::from_mono(&pcm).try_with_arc_budget(Arc::clone(&budget))
+        else {
+            return Err("SampleBuffer::try_with_arc_budget failed");
+        };
+        if sample_buf.budgeted_bytes() == 0
+            || budget.used(BudgetPool::SamplePool) != sample_buf.budgeted_bytes()
+        {
+            return Err("SampleBuffer failed to retain active SamplePool budget guard");
+        }
+    }
+    if budget.used(BudgetPool::SamplePool) != 0 {
+        return Err("SampleBuffer drop failed to release SamplePool budget guard");
     }
     Ok(())
 }
@@ -894,6 +992,21 @@ fn verify_ui_render_pipeline() -> Result<(), &'static str> {
     model.dispatch(Command::TogglePlay);
     let home_png = render_screen_png(&model)?;
 
+    // Verify `Gles2Runtime` + `FrameDiff` skips 0-damage identical idle frames!
+    let mut caps = Gles2Capabilities::probe();
+    caps.preferred_backend = ActiveRenderBackend::SoftwareAa;
+    let mut gles_rt = Gles2Runtime::with_capabilities(caps);
+    let plan = view(&model.snapshot());
+    let Ok(first) = gles_rt.submit_plan(&plan) else {
+        return Err("Gles2Runtime first FrameDiff submit failed");
+    };
+    let Ok(second) = gles_rt.submit_plan(&plan) else {
+        return Err("Gles2Runtime second FrameDiff submit failed");
+    };
+    if first.skipped_idle || !second.skipped_idle || gles_rt.idle_frames_skipped() != 1 {
+        return Err("Gles2Runtime FrameDiff failed to skip zero-damage idle frame");
+    }
+
     model.dispatch(Command::SetScreen(ScreenId::Utility));
     model.dispatch(Command::SetUtilityTab(UtilityTab::TouchCal));
     let utility_png = render_screen_png(&model)?;
@@ -949,7 +1062,8 @@ fn verify_dsp_neon_and_audio_engine_m1() -> Result<(), &'static str> {
         return Err("AudioEngine failed to enqueue M1 TriggerTrack command");
     }
 
-    let out = engine.process_block();
+    let silence = [0.0f32; AUDIO_BLOCK_FRAMES];
+    let out = engine.process_block_io(&silence, &silence, &silence, &silence);
     if out.main_l.len() != 64 || out.main_r.len() != 64 {
         return Err("AudioEngine M1 RT block frame length != 64");
     }
@@ -982,6 +1096,23 @@ fn verify_dsp_neon_and_audio_engine_m1() -> Result<(), &'static str> {
     }
     if peak_l <= 0.05 || peak_r <= 0.05 || peak_l > 1.0 || peak_r > 1.0 {
         return Err("AudioEngine M1 64-frame RT block amplitude out of expected (0.05, 1.0] range");
+    }
+
+    // Verify 24-bit ak4452 S24_LE pack/unpack round-trip under the `-0.5f` DAC output
+    // stage (polarity inversion + `-6.02 dB`, bounded `1 LSB` TPDF dither) and Pro DJ
+    // Link BeatGrid steering.
+    let mut s24_buf = [0i32; AUDIO_BLOCK_FRAMES * 2];
+    let mut rt_l = [0.0f32; AUDIO_BLOCK_FRAMES];
+    let mut rt_r = [0.0f32; AUDIO_BLOCK_FRAMES];
+    let mut probe_dither = TpdfDither::seeded(TPDF_SEED_PHONES);
+    pack_stereo_s24_le(&out.main_l, &out.main_r, &mut s24_buf, &mut probe_dither);
+    let unpacked_peak = unpack_stereo_s24_le(&s24_buf, &mut rt_l, &mut rt_r);
+    let stage_half = peak_l.max(peak_r) * OUTPUT_STAGE_GAIN.abs();
+    if unpacked_peak <= 0.02 || compute_beatgrid_steered_bpm_x100(12_800, 25.0) <= 12_800 {
+        return Err("S24_LE pack/unpack or Pro DJ Link BeatGrid steering invariant failed");
+    }
+    if (unpacked_peak - stage_half).abs() > 0.05 {
+        return Err("S24_LE pack/unpack peak must track the -0.5f DAC output stage gain");
     }
 
     verify_m2_clap_elf_preflight()?;

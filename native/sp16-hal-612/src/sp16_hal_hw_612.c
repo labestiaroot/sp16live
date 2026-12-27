@@ -30,17 +30,23 @@
 #include <string.h>
 
 #if defined(__linux__)
+#include <dlfcn.h>
 #include <drm/drm.h>
 #include <drm/drm_mode.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fb.h>
+#include <linux/futex.h>
 #include <linux/gpio.h>
 #include <linux/spi/spidev.h>
+#include <poll.h>
 #include <sched.h>
 #include <sound/asound.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -48,11 +54,48 @@
 #define SP16_HW_PATH_MAX (512u)
 #define SP16_HW_SPI_SPEED_HZ (1500000u)
 #define SP16_HW_XREADY2_POLL_STEP_US (100u)
-#define SP16_HW_XREADY2_POLL_MAX_STEPS (50u) /* 50 * 100 us = 5 ms max bound */
+#define SP16_HW_XREADY2_POLL_MAX_STEPS (11u) /* Stock subucom_spi / djs_panel: 11 * 100 us = 1.1 ms */
+#define SP16_HW_PANEL_TICK_US (3000u)
+#define SP16_HW_PANEL_SHUTDOWN_FRAMES (4u) /* >= 4 XREADY2-gated frames (>= 12 ms Trap C hold) */
+#define SP16_HW_DRM_FLIP_TIMEOUT_MS (50)
+#define SP16_HW_AD7147_REG_PWR_CONTROL (0x0000u)
+#define SP16_HW_AD7147_REG_STAGE_CAL_EN (0x0001u)
+#define SP16_HW_AD7147_REG_AMB_COMP_CTRL0 (0x0002u)
+#define SP16_HW_AD7147_REG_AMB_COMP_CTRL1 (0x0003u)
+#define SP16_HW_AD7147_REG_AMB_COMP_CTRL2 (0x0004u)
+#define SP16_HW_AD7147_REG_STAGE_LOW_INT_EN (0x0005u)
+#define SP16_HW_AD7147_REG_STAGE_HIGH_INT_EN (0x0006u)
+#define SP16_HW_AD7147_REG_STAGE_COMPLETE_INT_EN (0x0007u)
 #define SP16_HW_AD7147_REG_STAGE_HIGH_INT (0x0009u)
 #define SP16_HW_AD7147_REG_STAGE0_RESULT (0x000Bu)
+#define SP16_HW_AD7147_REG_DEVID (0x0017u)
+#define SP16_HW_AD7147_REG_STAGE0_BASE (0x0080u)
+#define SP16_HW_AD7147_REG_STAGE0_SF_AMBIENT (0x00F1u)
+#define SP16_HW_AD7147_BANK3_STRIDE (0x0024u)
 #define SP16_HW_AD7147_MAX_STAGES (12u)
+#define SP16_HW_AD7147_INIT_STAGES (8u)
+#define SP16_HW_AD7147_EDGE_GLITCH_DELTA (24)
 #define SP16_HW_ALSA_CARDS_BUF_BYTES (8192u)
+#define SP16_HW_THERMAL_DEFAULT_PATH "/sys/class/thermal/thermal_zone0/temp"
+#define SP16_HW_THERMAL_MIN_MILLIC (-50000)
+#define SP16_HW_THERMAL_MAX_MILLIC (150000)
+#define SP16_HW_GPIO_LABEL_GPIO1 "209c000.gpio"
+#define SP16_HW_GPIO_LABEL_GPIO3 "20a4000.gpio"
+#define SP16_HW_GPIO_LABEL_GPIO4 "20a8000.gpio"
+#define SP16_HW_GPIO_LABEL_GPIO5 "20ac000.gpio"
+#define SP16_HW_GPIO_MAX_CHIPS (16u)
+#define SP16_HW_GPIO_CDC_PCON_CHIP "/dev/gpiochip3"
+#define SP16_HW_GPIO_CDC_PCON_LINE (25u) /* GPIO4_IO25 = pin 121 */
+#define SP16_HW_GPIO_USB_OC_CHIP "/dev/gpiochip3"
+#define SP16_HW_GPIO_USB_OC_LINE (14u) /* GPIO4_IO14 = pin 110 */
+#define SP16_HW_GPIO_LIMITER_CHIP "/dev/gpiochip4"
+#define SP16_HW_GPIO_LIMITER_LINE (6u) /* GPIO5_IO06 = pin 134 */
+#define SP16_HW_GPIO_MIDI_PASS_CHIP "/dev/gpiochip0"
+#define SP16_HW_GPIO_MIDI_PASS_LINE (5u) /* GPIO1_IO05 = pin 5 */
+#define SP16_HW_GPIO_SEL_DSF_CHIP "/dev/gpiochip4"
+#define SP16_HW_GPIO_SEL_DSF_LINE (5u) /* GPIO5_IO05 = pin 133 */
+#define SP16_HW_GPIO_XREADY2_CHIP "/dev/gpiochip4"
+#define SP16_HW_GPIO_XREADY2_LINE (31u) /* GPIO5_IO31 = pin 159 */
 
 #define SP16_DRM_MAX_CONNECTORS (16u)
 #define SP16_DRM_MAX_CRTCS (16u)
@@ -65,6 +108,14 @@
 
 #ifndef DRM_MODE_TYPE_PREFERRED
 #define DRM_MODE_TYPE_PREFERRED (1u << 3)
+#endif
+
+#ifndef DRM_MODE_PAGE_FLIP_EVENT
+#define DRM_MODE_PAGE_FLIP_EVENT (0x01u)
+#endif
+
+#ifndef DRM_EVENT_FLIP_COMPLETE
+#define DRM_EVENT_FLIP_COMPLETE (0x02u)
 #endif
 
 #ifndef SPI_CS_WORD
@@ -95,6 +146,12 @@ struct sp16_hw_display {
     uint32_t conn_id;
     uint32_t crtc_id;
     uint32_t back_idx;
+    bool crtc_initialized;
+    bool page_flip_supported;
+    bool buf_initialized[2];
+    sp16_hw_dirty_rect_t prev_rects[SP16_HW_MAX_DIRTY_RECTS];
+    size_t prev_rect_count;
+    bool prev_was_full;
     struct drm_mode_modeinfo mode;
     sp16_drm_dumb_buf_t drm_bufs[2];
     uint8_t *fb_map;
@@ -111,12 +168,24 @@ struct sp16_hw_panel {
     int32_t spi_fd;
     int32_t gpio_line_fd;
     bool primed;
+    bool standby_ack_on_close;
     uint8_t last_xready2;
+#if defined(__linux__)
+    bool has_last_xfer_ts;
+    struct timespec last_xfer_ts;
+#endif
 };
 
 struct sp16_hw_strip {
     atomic_bool in_use;
     int32_t spi_fd;
+    int32_t pcon_gpio_fd;
+    uint16_t cached_ambient[SP16_HW_AD7147_MAX_STAGES];
+    bool ambient_cached;
+    bool in_contact;
+    int32_t last_pos;
+    bool pending_edge;
+    int32_t pending_edge_pos;
 };
 
 struct sp16_hw_dac {
@@ -125,16 +194,40 @@ struct sp16_hw_dac {
     int32_t gpio_line_fd;
 };
 
+typedef struct sp16_alsa_stream {
+    int32_t fd;
+    uint32_t channels;
+    uint32_t sample_bytes;
+    uint32_t period_frames;
+    uint32_t periods;
+    uint32_t buffer_frames;
+    unsigned long boundary;
+    unsigned long appl_ptr;
+    bool is_capture;
+    bool nonblock;
+    bool started;
+    bool use_mmap;
+    uint8_t *mmap_buf;
+    size_t mmap_bytes;
+#if defined(__linux__)
+    bool has_mapped_sc;
+    volatile struct snd_pcm_mmap_status *mmap_status;
+    volatile struct snd_pcm_mmap_control *mmap_control;
+    size_t sc_page_bytes;
+#endif
+} sp16_alsa_stream_t;
+
 struct sp16_hw_alsa {
     atomic_bool in_use;
-    int32_t fd_ak4458_0p;
-    int32_t fd_ak4452_0p;
-    int32_t fd_ak4452_0c;
-    int32_t fd_ak4452_1p;
-    int32_t fd_ak4452_1c;
+    sp16_alsa_stream_t ak4458_0p;
+    sp16_alsa_stream_t ak4452_0p;
+    sp16_alsa_stream_t ak4452_0c;
+    sp16_alsa_stream_t ak4452_1p;
+    sp16_alsa_stream_t ak4452_1c;
     uint32_t rate_hz;
     uint32_t period_frames;
     uint32_t periods;
+    bool streams_started;
 };
 
 static struct sp16_hw_display g_display_slot;
@@ -142,6 +235,10 @@ static struct sp16_hw_panel g_panel_slot;
 static struct sp16_hw_strip g_strip_slot;
 static struct sp16_hw_dac g_dac_slot;
 static struct sp16_hw_alsa g_alsa_slot;
+#if defined(__linux__)
+static int32_t g_gpio_limiter_fd = -1;
+static int32_t g_gpio_midi_pass_fd = -1;
+#endif
 
 /* -------------------------------------------------------------------------
  * Small Pure C11 Formatting & Syscall Helpers
@@ -409,6 +506,9 @@ static bool sp16_drm_try_open(const char *drm_path, struct sp16_hw_display *disp
         return false;
     }
 
+    /* Explicitly assert DRM master ownership (safe no-op if already master). */
+    (void)sp16_hw_ioctl_u32_retry(fd, DRM_IOCTL_SET_MASTER, 0u);
+
     struct drm_mode_card_res res;
     memset(&res, 0, sizeof(res));
     if (sp16_hw_ioctl_retry(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0) {
@@ -573,6 +673,8 @@ static bool sp16_drm_try_open(const char *drm_path, struct sp16_hw_display *disp
     disp->crtc_id = chosen_crtc_id;
     disp->mode = chosen_mode;
     disp->back_idx = 0u;
+    disp->crtc_initialized = false;
+    disp->page_flip_supported = true;
 
     /* Preserve previously registered panel fd and crash log path in CrashGuard. */
     sp16_hal_crash_guard_register_fds(
@@ -580,6 +682,164 @@ static bool sp16_drm_try_open(const char *drm_path, struct sp16_hw_display *disp
         fd,
         sp16_hal_crash_guard_get_log_path());
     return true;
+}
+
+static bool sp16_drm_set_crtc(struct sp16_hw_display *disp, uint32_t fb_id)
+{
+    struct drm_mode_crtc crtc;
+    memset(&crtc, 0, sizeof(crtc));
+    crtc.set_connectors_ptr = (uint64_t)(uintptr_t)&disp->conn_id;
+    crtc.count_connectors = 1u;
+    crtc.crtc_id = disp->crtc_id;
+    crtc.fb_id = fb_id;
+    crtc.x = 0u;
+    crtc.y = 0u;
+    crtc.mode_valid = 1u;
+    crtc.mode = disp->mode;
+    return sp16_hw_ioctl_retry(disp->fd, DRM_IOCTL_MODE_SETCRTC, &crtc) >= 0;
+}
+
+static int64_t sp16_monotonic_ms(void)
+{
+    struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+static bool sp16_drm_wait_flip_event(int fd)
+{
+    const int64_t start_ms = sp16_monotonic_ms();
+    int64_t remaining_ms = (int64_t)SP16_HW_DRM_FLIP_TIMEOUT_MS;
+
+    for (int iter = 0; iter < 16 && remaining_ms > 0; ++iter) {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+
+        const int prc = poll(&pfd, 1, (int)remaining_ms);
+        if (prc < 0) {
+            if (errno == EINTR) {
+                const int64_t elapsed = sp16_monotonic_ms() - start_ms;
+                remaining_ms = (int64_t)SP16_HW_DRM_FLIP_TIMEOUT_MS - elapsed;
+                continue;
+            }
+            return false;
+        }
+        if (prc == 0) {
+            return false;
+        }
+        if ((pfd.revents & POLLIN) == 0) {
+            return false;
+        }
+
+        uint8_t ev_buf[256];
+        const ssize_t n = read(fd, ev_buf, sizeof(ev_buf));
+        if (n <= 0) {
+            if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
+                const int64_t elapsed = sp16_monotonic_ms() - start_ms;
+                remaining_ms = (int64_t)SP16_HW_DRM_FLIP_TIMEOUT_MS - elapsed;
+                continue;
+            }
+            return false;
+        }
+
+        size_t off = 0u;
+        while (off + sizeof(struct drm_event) <= (size_t)n) {
+            struct drm_event ev;
+            memcpy(&ev, ev_buf + off, sizeof(ev));
+            if (ev.length < sizeof(struct drm_event) || off + (size_t)ev.length > (size_t)n) {
+                break;
+            }
+            if (ev.type == DRM_EVENT_FLIP_COMPLETE) {
+                return true;
+            }
+            off += (size_t)ev.length;
+        }
+
+        const int64_t elapsed = sp16_monotonic_ms() - start_ms;
+        remaining_ms = (int64_t)SP16_HW_DRM_FLIP_TIMEOUT_MS - elapsed;
+    }
+
+    return false;
+}
+
+static void sp16_blit_rect_rgba_to_xrgb32(
+    const uint8_t *rgba,
+    uint8_t *dst_base,
+    uint32_t dst_pitch,
+    size_t dst_size,
+    uint32_t max_w,
+    uint32_t max_h,
+    uint32_t rx,
+    uint32_t ry,
+    uint32_t rw,
+    uint32_t rh)
+{
+    if (rx >= max_w || ry >= max_h || rw == 0u || rh == 0u) {
+        return;
+    }
+    const uint32_t x_end = (rx + rw > max_w) ? max_w : (rx + rw);
+    const uint32_t y_end = (ry + rh > max_h) ? max_h : (ry + rh);
+
+    for (uint32_t y = ry; y < y_end; ++y) {
+        const size_t row_off = (size_t)y * (size_t)dst_pitch;
+        if (row_off + (size_t)x_end * 4u > dst_size) {
+            break;
+        }
+        const uint8_t *src =
+            rgba + ((size_t)y * (size_t)SP16_HW_DISPLAY_WIDTH + (size_t)rx) * 4u;
+        uint8_t *dst = dst_base + row_off + (size_t)rx * 4u;
+        const uint32_t span = x_end - rx;
+        for (uint32_t i = 0u; i < span; ++i) {
+            const uint32_t r = (uint32_t)src[i * 4u + 0u];
+            const uint32_t g = (uint32_t)src[i * 4u + 1u];
+            const uint32_t b = (uint32_t)src[i * 4u + 2u];
+            const uint32_t xrgb = (r << 16) | (g << 8) | b;
+            memcpy(dst + (size_t)i * 4u, &xrgb, sizeof(xrgb));
+        }
+    }
+}
+
+static void sp16_blit_rect_rgba_to_rgb565(
+    const uint8_t *rgba,
+    uint8_t *dst_base,
+    uint32_t dst_pitch,
+    size_t dst_size,
+    uint32_t max_w,
+    uint32_t max_h,
+    uint32_t rx,
+    uint32_t ry,
+    uint32_t rw,
+    uint32_t rh)
+{
+    if (rx >= max_w || ry >= max_h || rw == 0u || rh == 0u) {
+        return;
+    }
+    const uint32_t x_end = (rx + rw > max_w) ? max_w : (rx + rw);
+    const uint32_t y_end = (ry + rh > max_h) ? max_h : (ry + rh);
+
+    for (uint32_t y = ry; y < y_end; ++y) {
+        const size_t row_off = (size_t)y * (size_t)dst_pitch;
+        if (row_off + (size_t)x_end * 2u > dst_size) {
+            break;
+        }
+        const uint8_t *src =
+            rgba + ((size_t)y * (size_t)SP16_HW_DISPLAY_WIDTH + (size_t)rx) * 4u;
+        uint8_t *dst = dst_base + row_off + (size_t)rx * 2u;
+        const uint32_t span = x_end - rx;
+        for (uint32_t i = 0u; i < span; ++i) {
+            const uint16_t r = (uint16_t)src[i * 4u + 0u];
+            const uint16_t g = (uint16_t)src[i * 4u + 1u];
+            const uint16_t b = (uint16_t)src[i * 4u + 2u];
+            const uint16_t rgb565 =
+                (uint16_t)(((r & 0xF8u) << 8) | ((g & 0xFCu) << 3) | (b >> 3));
+            memcpy(dst + (size_t)i * 2u, &rgb565, sizeof(rgb565));
+        }
+    }
 }
 
 static bool sp16_fb_try_open(const char *fb_path, struct sp16_hw_display *disp)
@@ -651,6 +911,13 @@ sp16_hw_display_t *sp16_hw_display_open(const char *drm_path, const char *fb_pat
     g_display_slot.conn_id = 0u;
     g_display_slot.crtc_id = 0u;
     g_display_slot.back_idx = 0u;
+    g_display_slot.crtc_initialized = false;
+    g_display_slot.page_flip_supported = false;
+    g_display_slot.buf_initialized[0] = false;
+    g_display_slot.buf_initialized[1] = false;
+    memset(g_display_slot.prev_rects, 0, sizeof(g_display_slot.prev_rects));
+    g_display_slot.prev_rect_count = 0u;
+    g_display_slot.prev_was_full = true;
     memset(&g_display_slot.mode, 0, sizeof(g_display_slot.mode));
     memset(g_display_slot.drm_bufs, 0, sizeof(g_display_slot.drm_bufs));
     g_display_slot.fb_map = NULL;
@@ -674,12 +941,17 @@ sp16_hw_display_t *sp16_hw_display_open(const char *drm_path, const char *fb_pat
 #endif
 }
 
-sp16_hal_status_t sp16_hw_display_present_rgba8888(
+sp16_hal_status_t sp16_hw_display_present_rgba8888_dirty(
     sp16_hw_display_t *disp,
     const uint8_t *rgba,
-    size_t len)
+    size_t len,
+    const sp16_hw_dirty_rect_t *rects,
+    size_t rect_count)
 {
     if (disp == NULL || rgba == NULL || len != SP16_HW_DISPLAY_RGBA_BYTES) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+    if (rect_count > 0u && rects == NULL) {
         return SP16_HAL_ERR_INVALID_ARG;
     }
 
@@ -687,6 +959,9 @@ sp16_hal_status_t sp16_hw_display_present_rgba8888(
     if (disp->fd < 0) {
         return SP16_HAL_ERR_INVALID_ARG;
     }
+
+    const bool use_partial =
+        (rects != NULL && rect_count > 0u && rect_count <= SP16_HW_MAX_DIRTY_RECTS);
 
     if (disp->is_drm) {
         const uint32_t idx = disp->back_idx & 1u;
@@ -700,34 +975,99 @@ sp16_hal_status_t sp16_hw_display_present_rgba8888(
         const uint32_t copy_h =
             (buf->height < SP16_HW_DISPLAY_HEIGHT) ? buf->height : SP16_HW_DISPLAY_HEIGHT;
 
-        for (uint32_t y = 0u; y < copy_h; ++y) {
-            const size_t row_off = (size_t)y * (size_t)buf->pitch;
-            if (row_off + (size_t)copy_w * 4u > (size_t)buf->size) {
-                break;
+        /*
+         * Double-buffered dumb-buffer synchronization:
+         * - On first touch of a dumb buffer, or when the previous/current frame is full-screen,
+         *   sync the full frame once.
+         * - Otherwise, replay ONLY previous-frame dirty rects (age=2 sync) + current dirty rects,
+         *   eliminating 1.5 MB full-frame DDR copies while preventing double-buffer flicker.
+         */
+        const bool need_full =
+            (!disp->buf_initialized[idx]) || (!use_partial) || disp->prev_was_full;
+        if (need_full) {
+            sp16_blit_rect_rgba_to_xrgb32(
+                rgba,
+                buf->map,
+                buf->pitch,
+                (size_t)buf->size,
+                copy_w,
+                copy_h,
+                0u,
+                0u,
+                copy_w,
+                copy_h);
+            disp->buf_initialized[idx] = true;
+            if (!use_partial) {
+                disp->prev_was_full = true;
+                disp->prev_rect_count = 0u;
+            } else {
+                disp->prev_was_full = false;
+                disp->prev_rect_count = rect_count;
+                memcpy(disp->prev_rects, rects, rect_count * sizeof(sp16_hw_dirty_rect_t));
             }
-            const uint8_t *src = rgba + (size_t)y * (size_t)SP16_HW_DISPLAY_WIDTH * 4u;
-            uint8_t *dst = buf->map + row_off;
-            for (uint32_t x = 0u; x < copy_w; ++x) {
-                const uint32_t r = (uint32_t)src[x * 4u + 0u];
-                const uint32_t g = (uint32_t)src[x * 4u + 1u];
-                const uint32_t b = (uint32_t)src[x * 4u + 2u];
-                const uint32_t xrgb = (r << 16) | (g << 8) | b;
-                memcpy(dst + (size_t)x * 4u, &xrgb, sizeof(xrgb));
+        } else {
+            for (size_t i = 0u; i < disp->prev_rect_count; ++i) {
+                const sp16_hw_dirty_rect_t r = disp->prev_rects[i];
+                sp16_blit_rect_rgba_to_xrgb32(
+                    rgba,
+                    buf->map,
+                    buf->pitch,
+                    (size_t)buf->size,
+                    copy_w,
+                    copy_h,
+                    (uint32_t)r.x,
+                    (uint32_t)r.y,
+                    (uint32_t)r.w,
+                    (uint32_t)r.h);
+            }
+            for (size_t i = 0u; i < rect_count; ++i) {
+                const sp16_hw_dirty_rect_t r = rects[i];
+                sp16_blit_rect_rgba_to_xrgb32(
+                    rgba,
+                    buf->map,
+                    buf->pitch,
+                    (size_t)buf->size,
+                    copy_w,
+                    copy_h,
+                    (uint32_t)r.x,
+                    (uint32_t)r.y,
+                    (uint32_t)r.w,
+                    (uint32_t)r.h);
+            }
+            disp->prev_was_full = false;
+            disp->prev_rect_count = rect_count;
+            memcpy(disp->prev_rects, rects, rect_count * sizeof(sp16_hw_dirty_rect_t));
+        }
+
+        if (!disp->crtc_initialized) {
+            if (!sp16_drm_set_crtc(disp, buf->fb_id)) {
+                return SP16_HAL_ERR_SYS;
+            }
+            disp->crtc_initialized = true;
+            disp->back_idx = idx ^ 1u;
+            return SP16_HAL_OK;
+        }
+
+        if (disp->page_flip_supported) {
+            struct drm_mode_crtc_page_flip flip;
+            memset(&flip, 0, sizeof(flip));
+            flip.crtc_id = disp->crtc_id;
+            flip.fb_id = buf->fb_id;
+            flip.flags = DRM_MODE_PAGE_FLIP_EVENT;
+            flip.user_data = (uint64_t)idx;
+
+            if (sp16_hw_ioctl_retry(disp->fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip) >= 0) {
+                (void)sp16_drm_wait_flip_event(disp->fd);
+                disp->back_idx = idx ^ 1u;
+                return SP16_HAL_OK;
+            }
+
+            if (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTTY) {
+                disp->page_flip_supported = false;
             }
         }
 
-        struct drm_mode_crtc crtc;
-        memset(&crtc, 0, sizeof(crtc));
-        crtc.set_connectors_ptr = (uint64_t)(uintptr_t)&disp->conn_id;
-        crtc.count_connectors = 1u;
-        crtc.crtc_id = disp->crtc_id;
-        crtc.fb_id = buf->fb_id;
-        crtc.x = 0u;
-        crtc.y = 0u;
-        crtc.mode_valid = 1u;
-        crtc.mode = disp->mode;
-
-        if (sp16_hw_ioctl_retry(disp->fd, DRM_IOCTL_MODE_SETCRTC, &crtc) < 0) {
+        if (!sp16_drm_set_crtc(disp, buf->fb_id)) {
             return SP16_HAL_ERR_SYS;
         }
 
@@ -745,48 +1085,83 @@ sp16_hal_status_t sp16_hw_display_present_rgba8888(
         (disp->fb_height < SP16_HW_DISPLAY_HEIGHT) ? disp->fb_height : SP16_HW_DISPLAY_HEIGHT;
 
     if (disp->fb_bpp == 32u) {
-        for (uint32_t y = 0u; y < copy_h; ++y) {
-            const size_t row_off = (size_t)y * (size_t)disp->fb_pitch;
-            if (row_off + (size_t)copy_w * 4u > disp->fb_map_size) {
-                break;
+        if (use_partial) {
+            for (size_t i = 0u; i < rect_count; ++i) {
+                const sp16_hw_dirty_rect_t r = rects[i];
+                sp16_blit_rect_rgba_to_xrgb32(
+                    rgba,
+                    disp->fb_map,
+                    disp->fb_pitch,
+                    disp->fb_map_size,
+                    copy_w,
+                    copy_h,
+                    (uint32_t)r.x,
+                    (uint32_t)r.y,
+                    (uint32_t)r.w,
+                    (uint32_t)r.h);
             }
-            const uint8_t *src = rgba + (size_t)y * (size_t)SP16_HW_DISPLAY_WIDTH * 4u;
-            uint8_t *dst = disp->fb_map + row_off;
-            for (uint32_t x = 0u; x < copy_w; ++x) {
-                const uint32_t r = (uint32_t)src[x * 4u + 0u];
-                const uint32_t g = (uint32_t)src[x * 4u + 1u];
-                const uint32_t b = (uint32_t)src[x * 4u + 2u];
-                const uint32_t xrgb = (r << 16) | (g << 8) | b;
-                memcpy(dst + (size_t)x * 4u, &xrgb, sizeof(xrgb));
-            }
+        } else {
+            sp16_blit_rect_rgba_to_xrgb32(
+                rgba,
+                disp->fb_map,
+                disp->fb_pitch,
+                disp->fb_map_size,
+                copy_w,
+                copy_h,
+                0u,
+                0u,
+                copy_w,
+                copy_h);
         }
         return SP16_HAL_OK;
     }
 
     if (disp->fb_bpp == 16u) {
-        for (uint32_t y = 0u; y < copy_h; ++y) {
-            const size_t row_off = (size_t)y * (size_t)disp->fb_pitch;
-            if (row_off + (size_t)copy_w * 2u > disp->fb_map_size) {
-                break;
+        if (use_partial) {
+            for (size_t i = 0u; i < rect_count; ++i) {
+                const sp16_hw_dirty_rect_t r = rects[i];
+                sp16_blit_rect_rgba_to_rgb565(
+                    rgba,
+                    disp->fb_map,
+                    disp->fb_pitch,
+                    disp->fb_map_size,
+                    copy_w,
+                    copy_h,
+                    (uint32_t)r.x,
+                    (uint32_t)r.y,
+                    (uint32_t)r.w,
+                    (uint32_t)r.h);
             }
-            const uint8_t *src = rgba + (size_t)y * (size_t)SP16_HW_DISPLAY_WIDTH * 4u;
-            uint8_t *dst = disp->fb_map + row_off;
-            for (uint32_t x = 0u; x < copy_w; ++x) {
-                const uint16_t r = (uint16_t)src[x * 4u + 0u];
-                const uint16_t g = (uint16_t)src[x * 4u + 1u];
-                const uint16_t b = (uint16_t)src[x * 4u + 2u];
-                const uint16_t rgb565 =
-                    (uint16_t)(((r & 0xF8u) << 8) | ((g & 0xFCu) << 3) | (b >> 3));
-                memcpy(dst + (size_t)x * 2u, &rgb565, sizeof(rgb565));
-            }
+        } else {
+            sp16_blit_rect_rgba_to_rgb565(
+                rgba,
+                disp->fb_map,
+                disp->fb_pitch,
+                disp->fb_map_size,
+                copy_w,
+                copy_h,
+                0u,
+                0u,
+                copy_w,
+                copy_h);
         }
         return SP16_HAL_OK;
     }
 
     return SP16_HAL_ERR_UNSUPPORTED;
 #else
+    (void)rects;
+    (void)rect_count;
     return SP16_HAL_ERR_UNSUPPORTED;
 #endif
+}
+
+sp16_hal_status_t sp16_hw_display_present_rgba8888(
+    sp16_hw_display_t *disp,
+    const uint8_t *rgba,
+    size_t len)
+{
+    return sp16_hw_display_present_rgba8888_dirty(disp, rgba, len, NULL, 0u);
 }
 
 int32_t sp16_hw_display_fd(const sp16_hw_display_t *disp)
@@ -812,9 +1187,10 @@ void sp16_hw_display_close(sp16_hw_display_t *disp)
                     -1,
                     sp16_hal_crash_guard_get_log_path());
             }
+            /* Drop DRM master BEFORE tearing down active scanout FBs/dumb buffers. */
+            (void)sp16_hw_ioctl_u32_retry(disp->fd, DRM_IOCTL_DROP_MASTER, 0u);
             sp16_drm_destroy_dumb_buf(disp->fd, &disp->drm_bufs[0]);
             sp16_drm_destroy_dumb_buf(disp->fd, &disp->drm_bufs[1]);
-            (void)sp16_hw_ioctl_u32_retry(disp->fd, DRM_IOCTL_DROP_MASTER, 0u);
         } else if (disp->fb_map != NULL && disp->fb_map_size > 0u) {
             (void)munmap(disp->fb_map, disp->fb_map_size);
             disp->fb_map = NULL;
@@ -829,8 +1205,21 @@ void sp16_hw_display_close(sp16_hw_display_t *disp)
 }
 
 /* -------------------------------------------------------------------------
- * 2. Front Panel SPI (/dev/spidev0.1) + XREADY2 GPIO_V2 (/dev/gpiochip4)
+ * 2. GPIO_V2 Chip-Label / Line-Name Resolution (H-05 & ERR-11 Enforced)
  * ------------------------------------------------------------------------- */
+
+static bool sp16_hw_gpio_label_line_is_forbidden(const char *chip_label, uint32_t line)
+{
+    if (sp16_hal_gpio_line_is_forbidden(NULL, (int32_t)line)) {
+        return true;
+    }
+    if (chip_label != NULL &&
+        strcmp(chip_label, SP16_HW_GPIO_LABEL_GPIO3) == 0 &&
+        line == 29u) {
+        return true;
+    }
+    return false;
+}
 
 static bool sp16_hw_gpio_chip_line_is_forbidden(const char *gpiochip_path, uint32_t line)
 {
@@ -857,6 +1246,202 @@ static bool sp16_hw_gpio_chip_line_is_forbidden(const char *gpiochip_path, uint3
     return false;
 }
 
+static bool sp16_hw_build_gpiochip_path(uint32_t idx, char out_path[32])
+{
+    char num[16];
+    const size_t nlen = sp16_hw_u32_to_dec(idx, num, sizeof(num));
+    if (nlen == 0u) {
+        return false;
+    }
+    static const char prefix[] = "/dev/gpiochip";
+    const size_t plen = sizeof(prefix) - 1u;
+    if (plen + nlen + 1u > 32u) {
+        return false;
+    }
+    memcpy(out_path, prefix, plen);
+    memcpy(out_path + plen, num, nlen);
+    out_path[plen + nlen] = '\0';
+    return true;
+}
+
+sp16_hal_status_t sp16_hw_gpio_find_line(
+    const char *line_name,
+    const char *fallback_label,
+    uint32_t fallback_offset,
+    char *out_chip_path,
+    size_t out_chip_cap,
+    uint32_t *out_offset)
+{
+    if (out_chip_path == NULL || out_offset == NULL || out_chip_cap < 16u) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+    if ((line_name == NULL || line_name[0] == '\0') &&
+        (fallback_label == NULL || fallback_label[0] == '\0')) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+
+    /* Fail-closed H-05 check before opening any gpiochip node. */
+    if ((line_name != NULL && sp16_hal_gpio_line_is_forbidden(line_name, -1)) ||
+        sp16_hw_gpio_label_line_is_forbidden(fallback_label, fallback_offset)) {
+        return SP16_HAL_ERR_FORBIDDEN_PATH;
+    }
+
+#if defined(__linux__)
+    char fallback_path[32];
+    bool has_fallback = false;
+    fallback_path[0] = '\0';
+
+    for (uint32_t idx = 0u; idx < SP16_HW_GPIO_MAX_CHIPS; ++idx) {
+        char chip_path[32];
+        if (!sp16_hw_build_gpiochip_path(idx, chip_path)) {
+            continue;
+        }
+        if (sp16_hal_is_forbidden_device_path(chip_path)) {
+            continue;
+        }
+
+        const int chip_fd = open(chip_path, O_RDWR | O_CLOEXEC);
+        if (chip_fd < 0) {
+            continue;
+        }
+
+        struct gpiochip_info cinfo;
+        memset(&cinfo, 0, sizeof(cinfo));
+        if (sp16_hw_ioctl_retry(chip_fd, GPIO_GET_CHIPINFO_IOCTL, &cinfo) < 0) {
+            (void)close(chip_fd);
+            continue;
+        }
+        cinfo.label[sizeof(cinfo.label) - 1u] = '\0';
+
+        const uint32_t num_lines =
+            (cinfo.lines < GPIO_V2_LINES_MAX) ? cinfo.lines : GPIO_V2_LINES_MAX;
+
+        if (!has_fallback && fallback_label != NULL && fallback_label[0] != '\0' &&
+            strcmp(cinfo.label, fallback_label) == 0 && fallback_offset < num_lines) {
+            if (!sp16_hw_gpio_label_line_is_forbidden(cinfo.label, fallback_offset) &&
+                !sp16_hw_gpio_chip_line_is_forbidden(chip_path, fallback_offset)) {
+                memcpy(fallback_path, chip_path, strlen(chip_path) + 1u);
+                has_fallback = true;
+            }
+        }
+
+        if (line_name != NULL && line_name[0] != '\0') {
+            for (uint32_t off = 0u; off < num_lines; ++off) {
+                struct gpio_v2_line_info linfo;
+                memset(&linfo, 0, sizeof(linfo));
+                linfo.offset = off;
+                if (sp16_hw_ioctl_retry(chip_fd, GPIO_V2_GET_LINEINFO_IOCTL, &linfo) < 0) {
+                    continue;
+                }
+                linfo.name[sizeof(linfo.name) - 1u] = '\0';
+                if (strcmp(linfo.name, line_name) == 0) {
+                    if (sp16_hw_gpio_label_line_is_forbidden(cinfo.label, off) ||
+                        sp16_hw_gpio_chip_line_is_forbidden(chip_path, off) ||
+                        sp16_hal_gpio_line_is_forbidden(linfo.name, -1)) {
+                        (void)close(chip_fd);
+                        return SP16_HAL_ERR_FORBIDDEN_PATH;
+                    }
+                    const size_t plen = strlen(chip_path);
+                    if (plen + 1u > out_chip_cap) {
+                        (void)close(chip_fd);
+                        return SP16_HAL_ERR_INVALID_ARG;
+                    }
+                    memcpy(out_chip_path, chip_path, plen + 1u);
+                    *out_offset = off;
+                    (void)close(chip_fd);
+                    return SP16_HAL_OK;
+                }
+            }
+        }
+
+        (void)close(chip_fd);
+    }
+
+    if (has_fallback) {
+        const size_t plen = strlen(fallback_path);
+        if (plen + 1u > out_chip_cap) {
+            return SP16_HAL_ERR_INVALID_ARG;
+        }
+        memcpy(out_chip_path, fallback_path, plen + 1u);
+        *out_offset = fallback_offset;
+        return SP16_HAL_OK;
+    }
+
+    return SP16_HAL_ERR_SYS;
+#else
+    return SP16_HAL_ERR_UNSUPPORTED;
+#endif
+}
+
+/* -------------------------------------------------------------------------
+ * 2B. Front Panel SPI (/dev/spidev0.1) + XREADY2 GPIO_V2
+ * ------------------------------------------------------------------------- */
+
+#if defined(__linux__)
+static uint32_t sp16_timespec_diff_us(struct timespec a, struct timespec b)
+{
+    const int64_t ds = (int64_t)b.tv_sec - (int64_t)a.tv_sec;
+    const int64_t dns = (int64_t)b.tv_nsec - (int64_t)a.tv_nsec;
+    const int64_t total_us = ds * 1000000 + (dns / 1000);
+    if (total_us <= 0) {
+        return 0u;
+    }
+    if (total_us > (int64_t)UINT32_MAX) {
+        return UINT32_MAX;
+    }
+    return (uint32_t)total_us;
+}
+
+static bool sp16_hw_panel_wait_xready2(
+    int gpio_line_fd,
+    uint8_t *last_xready2,
+    uint32_t max_steps)
+{
+    if (gpio_line_fd < 0 || last_xready2 == NULL) {
+        return false;
+    }
+    for (uint32_t step = 0u; step < max_steps; ++step) {
+        struct gpio_v2_line_values vals;
+        memset(&vals, 0, sizeof(vals));
+        vals.mask = 1ULL;
+        if (sp16_hw_ioctl_retry(gpio_line_fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &vals) >= 0) {
+            const uint8_t cur = (uint8_t)(vals.bits & 1ULL);
+            if (cur != *last_xready2) {
+                *last_xready2 = cur;
+                return true;
+            }
+        }
+        (void)sp16_hw_sleep_us(SP16_HW_XREADY2_POLL_STEP_US);
+    }
+    return false;
+}
+
+static bool sp16_hw_chip_fd_line_is_forbidden(int chip_fd, uint32_t line)
+{
+    if (sp16_hal_gpio_line_is_forbidden(NULL, (int32_t)line)) {
+        return true;
+    }
+    struct gpiochip_info cinfo;
+    memset(&cinfo, 0, sizeof(cinfo));
+    if (sp16_hw_ioctl_retry(chip_fd, GPIO_GET_CHIPINFO_IOCTL, &cinfo) >= 0) {
+        cinfo.label[sizeof(cinfo.label) - 1u] = '\0';
+        if (sp16_hw_gpio_label_line_is_forbidden(cinfo.label, line)) {
+            return true;
+        }
+    }
+    struct gpio_v2_line_info linfo;
+    memset(&linfo, 0, sizeof(linfo));
+    linfo.offset = line;
+    if (sp16_hw_ioctl_retry(chip_fd, GPIO_V2_GET_LINEINFO_IOCTL, &linfo) >= 0) {
+        linfo.name[sizeof(linfo.name) - 1u] = '\0';
+        if (sp16_hal_gpio_line_is_forbidden(linfo.name, -1)) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
 sp16_hw_panel_t *sp16_hw_panel_open(
     const char *spidev_path,
     const char *gpiochip_path,
@@ -864,17 +1449,45 @@ sp16_hw_panel_t *sp16_hw_panel_open(
 {
     const char *eff_spi =
         (spidev_path != NULL && spidev_path[0] != '\0') ? spidev_path : "/dev/spidev0.1";
-    const char *eff_gpio =
-        (gpiochip_path != NULL && gpiochip_path[0] != '\0') ? gpiochip_path : "/dev/gpiochip4";
+    const bool use_default_gpio =
+        (gpiochip_path == NULL || gpiochip_path[0] == '\0') ||
+        (strcmp(gpiochip_path, SP16_HW_GPIO_XREADY2_CHIP) == 0 &&
+         xready2_line == SP16_HW_GPIO_XREADY2_LINE);
+    const char *req_gpio =
+        (gpiochip_path != NULL && gpiochip_path[0] != '\0')
+            ? gpiochip_path
+            : SP16_HW_GPIO_XREADY2_CHIP;
 
     if (sp16_hal_is_forbidden_device_path(eff_spi) ||
-        sp16_hal_is_forbidden_device_path(eff_gpio) ||
-        sp16_hw_gpio_chip_line_is_forbidden(eff_gpio, xready2_line)) {
+        sp16_hal_is_forbidden_device_path(req_gpio) ||
+        sp16_hw_gpio_chip_line_is_forbidden(req_gpio, xready2_line)) {
         return NULL;
     }
 
 #if defined(__linux__)
     if (xready2_line >= GPIO_V2_LINES_MAX) {
+        return NULL;
+    }
+
+    char resolved_chip[SP16_HW_PATH_MAX];
+    const char *eff_gpio = req_gpio;
+    uint32_t eff_line = xready2_line;
+    if (use_default_gpio) {
+        uint32_t found_off = SP16_HW_GPIO_XREADY2_LINE;
+        if (sp16_hw_gpio_find_line(
+                "XREADY2",
+                SP16_HW_GPIO_LABEL_GPIO5,
+                SP16_HW_GPIO_XREADY2_LINE,
+                resolved_chip,
+                sizeof(resolved_chip),
+                &found_off) == SP16_HAL_OK) {
+            eff_gpio = resolved_chip;
+            eff_line = found_off;
+        }
+    }
+
+    if (sp16_hal_is_forbidden_device_path(eff_gpio) ||
+        sp16_hw_gpio_chip_line_is_forbidden(eff_gpio, eff_line)) {
         return NULL;
     }
 
@@ -907,9 +1520,16 @@ sp16_hw_panel_t *sp16_hw_panel_open(
         return NULL;
     }
 
+    if (sp16_hw_chip_fd_line_is_forbidden(chip_fd, eff_line)) {
+        (void)close(chip_fd);
+        (void)close(spi_fd);
+        sp16_hw_release_slot(&g_panel_slot.in_use);
+        return NULL;
+    }
+
     struct gpio_v2_line_request req;
     memset(&req, 0, sizeof(req));
-    req.offsets[0] = xready2_line;
+    req.offsets[0] = eff_line;
     req.num_lines = 1u;
     req.config.flags = GPIO_V2_LINE_FLAG_INPUT;
     memcpy(req.consumer, "sp16-xready2", 13u);
@@ -933,23 +1553,31 @@ sp16_hw_panel_t *sp16_hw_panel_open(
     g_panel_slot.spi_fd = spi_fd;
     g_panel_slot.gpio_line_fd = req.fd;
     g_panel_slot.primed = false;
+    g_panel_slot.standby_ack_on_close = false;
     g_panel_slot.last_xready2 = init_level;
+    g_panel_slot.has_last_xfer_ts = false;
+    memset(&g_panel_slot.last_xfer_ts, 0, sizeof(g_panel_slot.last_xfer_ts));
 
     sp16_hal_crash_guard_register_fds(
         spi_fd,
         sp16_hal_crash_guard_get_drm_fd(),
         sp16_hal_crash_guard_get_log_path());
+    sp16_hal_crash_guard_register_xready2_fd(req.fd);
     return &g_panel_slot;
 #else
     return NULL;
 #endif
 }
 
-sp16_hal_status_t sp16_hw_panel_xfer(
+sp16_hal_status_t sp16_hw_panel_xfer_timed(
     sp16_hw_panel_t *panel,
     const uint8_t tx_in[128],
-    uint8_t rx_out[128])
+    uint8_t rx_out[128],
+    uint32_t *out_elapsed_us)
 {
+    if (out_elapsed_us != NULL) {
+        *out_elapsed_us = 0u;
+    }
     if (panel == NULL || tx_in == NULL || rx_out == NULL) {
         return SP16_HAL_ERR_INVALID_ARG;
     }
@@ -959,24 +1587,20 @@ sp16_hal_status_t sp16_hw_panel_xfer(
         return SP16_HAL_ERR_INVALID_ARG;
     }
 
-    /* Prime first exchange; gate subsequent exchanges on XREADY2 toggle (<= 5 ms). */
+    struct timespec t_start;
+    memset(&t_start, 0, sizeof(t_start));
+    (void)clock_gettime(CLOCK_MONOTONIC, &t_start);
+
+    /*
+     * Prime first exchange; gate subsequent exchanges on XREADY2 toggle bounded
+     * to 11 * 100 us = 1.1 ms (stock subucom_spi / djs_panel rule), avoiding
+     * 5 ms + 3 ms double-sleep cadence degradation.
+     */
     if (panel->primed) {
-        for (uint32_t step = 0u; step < SP16_HW_XREADY2_POLL_MAX_STEPS; ++step) {
-            struct gpio_v2_line_values vals;
-            memset(&vals, 0, sizeof(vals));
-            vals.mask = 1ULL;
-            if (sp16_hw_ioctl_retry(
-                    panel->gpio_line_fd,
-                    GPIO_V2_LINE_GET_VALUES_IOCTL,
-                    &vals) >= 0) {
-                const uint8_t cur = (uint8_t)(vals.bits & 1ULL);
-                if (cur != panel->last_xready2) {
-                    panel->last_xready2 = cur;
-                    break;
-                }
-            }
-            (void)sp16_hw_sleep_us(SP16_HW_XREADY2_POLL_STEP_US);
-        }
+        (void)sp16_hw_panel_wait_xready2(
+            panel->gpio_line_fd,
+            &panel->last_xready2,
+            SP16_HW_XREADY2_POLL_MAX_STEPS);
     } else {
         struct gpio_v2_line_values vals;
         memset(&vals, 0, sizeof(vals));
@@ -995,8 +1619,16 @@ sp16_hal_status_t sp16_hw_panel_xfer(
     for (size_t i = 1u; i <= 96u; ++i) {
         tx[i] = sp16_hal_clamp_led_rgb((int32_t)tx[i]);
     }
+    tx[102] &= 1u;
+    tx[103] &= 1u;
+    tx[104] &= 1u;
     tx[110] = sp16_hal_clamp_dimmer((int32_t)tx[110]);
     tx[119] = 0xAAu;
+
+    /* Latch standby_ack so panel_close never overwrites TX[103]=1 with 0 during poweroff. */
+    if (tx[103] != 0u) {
+        panel->standby_ack_on_close = true;
+    }
 
     const uint16_t crc = sp16_hal_crc16_x25(tx, 124u);
     tx[124] = (uint8_t)(crc & 0xFFu);
@@ -1021,10 +1653,28 @@ sp16_hal_status_t sp16_hw_panel_xfer(
 
     sp16_hal_swab32_inplace(rx_out, SP16_HAL_PANEL_FRAME_BYTES);
     panel->primed = true;
+
+    struct timespec t_end;
+    memset(&t_end, 0, sizeof(t_end));
+    (void)clock_gettime(CLOCK_MONOTONIC, &t_end);
+    panel->last_xfer_ts = t_end;
+    panel->has_last_xfer_ts = true;
+
+    if (out_elapsed_us != NULL) {
+        *out_elapsed_us = sp16_timespec_diff_us(t_start, t_end);
+    }
     return SP16_HAL_OK;
 #else
     return SP16_HAL_ERR_UNSUPPORTED;
 #endif
+}
+
+sp16_hal_status_t sp16_hw_panel_xfer(
+    sp16_hw_panel_t *panel,
+    const uint8_t tx_in[128],
+    uint8_t rx_out[128])
+{
+    return sp16_hw_panel_xfer_timed(panel, tx_in, rx_out, NULL);
 }
 
 int32_t sp16_hw_panel_fd(const sp16_hw_panel_t *panel)
@@ -1035,29 +1685,64 @@ int32_t sp16_hw_panel_fd(const sp16_hw_panel_t *panel)
     return panel->spi_fd;
 }
 
-void sp16_hw_panel_close(sp16_hw_panel_t *panel)
+void sp16_hw_panel_set_standby_on_close(sp16_hw_panel_t *panel, bool standby_ack)
+{
+    if (panel == NULL) {
+        return;
+    }
+    panel->standby_ack_on_close = standby_ack;
+}
+
+void sp16_hw_panel_close_with_standby(sp16_hw_panel_t *panel, bool standby_ack)
 {
     if (panel == NULL) {
         return;
     }
 
 #if defined(__linux__)
+    const bool eff_standby = standby_ack || panel->standby_ack_on_close;
     if (panel->spi_fd >= 0) {
-        /* Assert HardMute (TX[102]=1) without standby cutoff before closing panel SPI. */
+        /*
+         * Send >= 4 XREADY2-gated frames (>= 12 ms Trap C hold) with valid non-NULL
+         * rx_buf so TX[102]=1 (HardMute) and TX[103]=1 (Standby ACK) are never
+         * dropped mid-cycle by M2 uCOM.
+         */
         uint8_t mute_tx[SP16_HAL_PANEL_FRAME_BYTES];
         uint8_t mute_rx[SP16_HAL_PANEL_FRAME_BYTES];
-        sp16_hal_crash_guard_build_hard_mute_frame(mute_tx, true);
-        memset(mute_rx, 0, sizeof(mute_rx));
+        sp16_hal_build_shutdown_frame(mute_tx, eff_standby, true);
 
-        struct spi_ioc_transfer xfer;
-        memset(&xfer, 0, sizeof(xfer));
-        xfer.tx_buf = (uint64_t)(uintptr_t)mute_tx;
-        xfer.rx_buf = (uint64_t)(uintptr_t)mute_rx;
-        xfer.len = SP16_HAL_PANEL_FRAME_BYTES;
-        xfer.speed_hz = SP16_HW_SPI_SPEED_HZ;
-        xfer.bits_per_word = 32u;
-        (void)sp16_hw_ioctl_retry(panel->spi_fd, SPI_IOC_MESSAGE(1), &xfer);
-        (void)sp16_hw_sleep_us(3000u);
+        const uint32_t shutdown_frames = eff_standby ? 5u : SP16_HW_PANEL_SHUTDOWN_FRAMES;
+        for (uint32_t frame = 0u; frame < shutdown_frames; ++frame) {
+            struct timespec t0;
+            memset(&t0, 0, sizeof(t0));
+            (void)clock_gettime(CLOCK_MONOTONIC, &t0);
+
+            if (panel->gpio_line_fd >= 0 && (panel->primed || frame > 0u)) {
+                (void)sp16_hw_panel_wait_xready2(
+                    panel->gpio_line_fd,
+                    &panel->last_xready2,
+                    30u);
+            }
+
+            memset(mute_rx, 0, sizeof(mute_rx));
+            struct spi_ioc_transfer xfer;
+            memset(&xfer, 0, sizeof(xfer));
+            xfer.tx_buf = (uint64_t)(uintptr_t)mute_tx;
+            xfer.rx_buf = (uint64_t)(uintptr_t)mute_rx;
+            xfer.len = SP16_HAL_PANEL_FRAME_BYTES;
+            xfer.speed_hz = SP16_HW_SPI_SPEED_HZ;
+            xfer.bits_per_word = 32u;
+            (void)sp16_hw_ioctl_retry(panel->spi_fd, SPI_IOC_MESSAGE(1), &xfer);
+            panel->primed = true;
+
+            struct timespec t1;
+            memset(&t1, 0, sizeof(t1));
+            (void)clock_gettime(CLOCK_MONOTONIC, &t1);
+            const uint32_t elapsed_us = sp16_timespec_diff_us(t0, t1);
+            if (elapsed_us < SP16_HW_PANEL_TICK_US) {
+                (void)sp16_hw_sleep_us(SP16_HW_PANEL_TICK_US - elapsed_us);
+            }
+        }
 
         if (sp16_hal_crash_guard_get_panel_fd() == panel->spi_fd) {
             sp16_hal_crash_guard_register_fds(
@@ -1065,17 +1750,35 @@ void sp16_hw_panel_close(sp16_hw_panel_t *panel)
                 sp16_hal_crash_guard_get_drm_fd(),
                 sp16_hal_crash_guard_get_log_path());
         }
+        if (sp16_hal_crash_guard_get_xready2_fd() == panel->gpio_line_fd) {
+            sp16_hal_crash_guard_register_xready2_fd(-1);
+        }
         (void)close(panel->spi_fd);
         panel->spi_fd = -1;
     }
     if (panel->gpio_line_fd >= 0) {
+        if (sp16_hal_crash_guard_get_xready2_fd() == panel->gpio_line_fd) {
+            sp16_hal_crash_guard_register_xready2_fd(-1);
+        }
         (void)close(panel->gpio_line_fd);
         panel->gpio_line_fd = -1;
     }
     panel->primed = false;
+    panel->standby_ack_on_close = false;
     panel->last_xready2 = 0u;
+    panel->has_last_xfer_ts = false;
+#else
+    (void)standby_ack;
 #endif
     sp16_hw_release_slot(&panel->in_use);
+}
+
+void sp16_hw_panel_close(sp16_hw_panel_t *panel)
+{
+    if (panel == NULL) {
+        return;
+    }
+    sp16_hw_panel_close_with_standby(panel, panel->standby_ack_on_close);
 }
 
 /* -------------------------------------------------------------------------
@@ -1104,6 +1807,78 @@ static sp16_hal_status_t sp16_ad7147_read_reg(int spi_fd, uint16_t addr, uint16_
     *out_val = (uint16_t)(rx_word & 0xFFFFu);
     return SP16_HAL_OK;
 }
+
+static sp16_hal_status_t sp16_ad7147_write_reg(int spi_fd, uint16_t addr, uint16_t data)
+{
+    uint32_t tx_word = sp16_hal_ad7147_encode_write(addr, data);
+    uint32_t rx_word = 0u;
+
+    struct spi_ioc_transfer xfer;
+    memset(&xfer, 0, sizeof(xfer));
+    xfer.tx_buf = (uint64_t)(uintptr_t)&tx_word;
+    xfer.rx_buf = (uint64_t)(uintptr_t)&rx_word;
+    xfer.len = sizeof(tx_word);
+    xfer.speed_hz = SP16_HW_SPI_SPEED_HZ;
+    xfer.bits_per_word = 32u;
+    xfer.cs_change = 0u;
+
+    if (sp16_hw_ioctl_retry(spi_fd, SPI_IOC_MESSAGE(1), &xfer) < 0) {
+        return SP16_HAL_ERR_SYS;
+    }
+
+    return SP16_HAL_OK;
+}
+
+/*
+ * Clean-room AD7147 8-stage capacitive touch-strip register initialization
+ * (1 register per CS frame; NEVER issues the forbidden 0x40017006UL reset).
+ */
+static sp16_hal_status_t sp16_ad7147_init_stages(int spi_fd)
+{
+    /* Configure 8 stages (CIN0..CIN7 -> positive CDC input, all other CINs to bias). */
+    for (uint32_t s = 0u; s < SP16_HW_AD7147_INIT_STAGES; ++s) {
+        const uint16_t base = (uint16_t)(SP16_HW_AD7147_REG_STAGE0_BASE + s * 8u);
+        uint16_t conn_lo = 0x3FFFu;
+        uint16_t conn_hi = 0x1FFFu; /* Bits 13:12 = 01 (single-ended positive), CIN7..12 = bias */
+        if (s < 7u) {
+            conn_lo &= (uint16_t)~(1u << (s * 2u)); /* 11 (bias) -> 10 (positive CDC input) */
+        } else {
+            conn_hi &= (uint16_t)~(1u << ((s - 7u) * 2u));
+        }
+
+        const uint16_t stage_offset = 2900u;
+        const uint16_t stage_clamp = 2320u; /* 80% of offset */
+
+        if (sp16_ad7147_write_reg(spi_fd, (uint16_t)(base + 0u), conn_lo) != SP16_HAL_OK ||
+            sp16_ad7147_write_reg(spi_fd, (uint16_t)(base + 1u), conn_hi) != SP16_HAL_OK ||
+            sp16_ad7147_write_reg(spi_fd, (uint16_t)(base + 2u), 0x0100u) != SP16_HAL_OK ||
+            sp16_ad7147_write_reg(spi_fd, (uint16_t)(base + 3u), 0x2020u) != SP16_HAL_OK ||
+            sp16_ad7147_write_reg(spi_fd, (uint16_t)(base + 4u), stage_offset) != SP16_HAL_OK ||
+            sp16_ad7147_write_reg(spi_fd, (uint16_t)(base + 5u), stage_offset) != SP16_HAL_OK ||
+            sp16_ad7147_write_reg(spi_fd, (uint16_t)(base + 6u), stage_clamp) != SP16_HAL_OK ||
+            sp16_ad7147_write_reg(spi_fd, (uint16_t)(base + 7u), stage_clamp) != SP16_HAL_OK) {
+            return SP16_HAL_ERR_SYS;
+        }
+    }
+
+    /*
+     * Ambient compensation, stage high-limit interrupt enable (0x0FFF),
+     * power control (8 stages, decimation 64, full power), and calibration.
+     */
+    if (sp16_ad7147_write_reg(spi_fd, SP16_HW_AD7147_REG_AMB_COMP_CTRL0, 0x32F2u) != SP16_HAL_OK ||
+        sp16_ad7147_write_reg(spi_fd, SP16_HW_AD7147_REG_AMB_COMP_CTRL1, 0x0119u) != SP16_HAL_OK ||
+        sp16_ad7147_write_reg(spi_fd, SP16_HW_AD7147_REG_AMB_COMP_CTRL2, 0x0832u) != SP16_HAL_OK ||
+        sp16_ad7147_write_reg(spi_fd, SP16_HW_AD7147_REG_STAGE_LOW_INT_EN, 0x0000u) != SP16_HAL_OK ||
+        sp16_ad7147_write_reg(spi_fd, SP16_HW_AD7147_REG_STAGE_HIGH_INT_EN, 0x0FFFu) != SP16_HAL_OK ||
+        sp16_ad7147_write_reg(spi_fd, SP16_HW_AD7147_REG_STAGE_COMPLETE_INT_EN, 0x0080u) != SP16_HAL_OK ||
+        sp16_ad7147_write_reg(spi_fd, SP16_HW_AD7147_REG_PWR_CONTROL, 0x0270u) != SP16_HAL_OK ||
+        sp16_ad7147_write_reg(spi_fd, SP16_HW_AD7147_REG_STAGE_CAL_EN, 0x00FFu) != SP16_HAL_OK ||
+        sp16_ad7147_write_reg(spi_fd, SP16_HW_AD7147_REG_AMB_COMP_CTRL0, 0x72F2u) != SP16_HAL_OK) {
+        return SP16_HAL_ERR_SYS;
+    }
+
+    return SP16_HAL_OK;
+}
 #endif
 
 sp16_hw_strip_t *sp16_hw_strip_open(const char *spidev_path)
@@ -1120,8 +1895,29 @@ sp16_hw_strip_t *sp16_hw_strip_open(const char *spidev_path)
         return NULL;
     }
 
+    /* Power on GPIO4_IO25 (iMX_CDC_Pcon via named line / 20a8000.gpio, non-fatal if absent). */
+    int32_t pcon_fd = -1;
+    char pcon_chip[SP16_HW_PATH_MAX];
+    uint32_t pcon_line = SP16_HW_GPIO_CDC_PCON_LINE;
+    const char *eff_pcon_chip = SP16_HW_GPIO_CDC_PCON_CHIP;
+    if (sp16_hw_gpio_find_line(
+            "iMX_CDC_Pcon",
+            SP16_HW_GPIO_LABEL_GPIO4,
+            SP16_HW_GPIO_CDC_PCON_LINE,
+            pcon_chip,
+            sizeof(pcon_chip),
+            &pcon_line) == SP16_HAL_OK) {
+        eff_pcon_chip = pcon_chip;
+    }
+    if (sp16_hw_gpio_set_output_line(eff_pcon_chip, pcon_line, true, &pcon_fd) == SP16_HAL_OK) {
+        (void)sp16_hw_sleep_us(2000u);
+    }
+
     const int spi_fd = open(eff_spi, O_RDWR | O_CLOEXEC);
     if (spi_fd < 0) {
+        if (pcon_fd >= 0) {
+            (void)close(pcon_fd);
+        }
         sp16_hw_release_slot(&g_strip_slot.in_use);
         return NULL;
     }
@@ -1134,11 +1930,58 @@ sp16_hw_strip_t *sp16_hw_strip_open(const char *spidev_path)
         sp16_hw_ioctl_retry(spi_fd, SPI_IOC_WR_BITS_PER_WORD, &bpw) < 0 ||
         sp16_hw_ioctl_retry(spi_fd, SPI_IOC_WR_MAX_SPEED_HZ, &speed) < 0) {
         (void)close(spi_fd);
+        if (pcon_fd >= 0) {
+            (void)close(pcon_fd);
+        }
         sp16_hw_release_slot(&g_strip_slot.in_use);
         return NULL;
     }
 
+    /*
+     * Mandatory AD7147 silicon presence verification (DEVID reg 0x0017):
+     * fail-closed if chip is unpowered, absent, or MISO floats HIGH (0xFFFF).
+     */
+    uint16_t devid = 0u;
+    if (sp16_ad7147_read_reg(spi_fd, SP16_HW_AD7147_REG_DEVID, &devid) != SP16_HAL_OK ||
+        !sp16_hal_ad7147_is_valid_devid(devid)) {
+        (void)close(spi_fd);
+        if (pcon_fd >= 0) {
+            (void)close(pcon_fd);
+        }
+        sp16_hw_release_slot(&g_strip_slot.in_use);
+        return NULL;
+    }
+
+    /* Clean-room AD7147 stage/power initialization (1 reg/CS, zero CDC-SPI-32 stall ioctl). */
+    if (sp16_ad7147_init_stages(spi_fd) != SP16_HAL_OK) {
+        (void)close(spi_fd);
+        if (pcon_fd >= 0) {
+            (void)close(pcon_fd);
+        }
+        sp16_hw_release_slot(&g_strip_slot.in_use);
+        return NULL;
+    }
+
+    memset(g_strip_slot.cached_ambient, 0, sizeof(g_strip_slot.cached_ambient));
+    bool all_amb_ok = true;
+    for (uint32_t s = 0u; s < SP16_HW_AD7147_INIT_STAGES; ++s) {
+        const uint16_t amb_addr = (uint16_t)(
+            SP16_HW_AD7147_REG_STAGE0_SF_AMBIENT + s * SP16_HW_AD7147_BANK3_STRIDE);
+        uint16_t amb = 0u;
+        if (sp16_ad7147_read_reg(spi_fd, amb_addr, &amb) == SP16_HAL_OK) {
+            g_strip_slot.cached_ambient[s] = amb;
+        } else {
+            all_amb_ok = false;
+        }
+    }
+
     g_strip_slot.spi_fd = spi_fd;
+    g_strip_slot.pcon_gpio_fd = pcon_fd;
+    g_strip_slot.ambient_cached = all_amb_ok;
+    g_strip_slot.in_contact = false;
+    g_strip_slot.last_pos = -1;
+    g_strip_slot.pending_edge = false;
+    g_strip_slot.pending_edge_pos = 0;
     return &g_strip_slot;
 #else
     return NULL;
@@ -1167,18 +2010,29 @@ sp16_hal_status_t sp16_hw_strip_read_pos(
         return rc;
     }
 
+    /* Reject floating-HIGH MISO bus faults (bits 15:12 are always 0 on real AD7147). */
+    if ((high_int & 0xF000u) != 0u) {
+        strip->in_contact = false;
+        strip->pending_edge = false;
+        *out_pos = 0u;
+        *out_contact = false;
+        return SP16_HAL_ERR_SYS;
+    }
+
     const uint16_t touched_mask = (uint16_t)(high_int & 0x0FFFu);
     if (touched_mask == 0u) {
+        strip->in_contact = false;
+        strip->pending_edge = false;
         *out_pos = 0u;
         *out_contact = false;
         return SP16_HAL_OK;
     }
 
     const uint32_t max_stage = ((touched_mask & 0x0F00u) != 0u) ? 11u : 7u;
-    uint64_t weighted_sum = 0u;
-    uint64_t weight_total = 0u;
-    uint32_t bit_sum = 0u;
-    uint32_t bit_count = 0u;
+    uint16_t cdc_results[SP16_HW_AD7147_MAX_STAGES];
+    uint16_t ambient[SP16_HW_AD7147_MAX_STAGES];
+    memset(cdc_results, 0, sizeof(cdc_results));
+    memcpy(ambient, strip->cached_ambient, sizeof(ambient));
 
     for (uint32_t s = 0u; s <= max_stage && s < SP16_HW_AD7147_MAX_STAGES; ++s) {
         if ((touched_mask & (uint16_t)(1u << s)) == 0u) {
@@ -1192,25 +2046,61 @@ sp16_hal_status_t sp16_hw_strip_read_pos(
         if (r_rc != SP16_HAL_OK) {
             return r_rc;
         }
-        weighted_sum += (uint64_t)s * (uint64_t)cdc_val;
-        weight_total += (uint64_t)cdc_val;
-        bit_sum += s;
-        bit_count += 1u;
+        cdc_results[s] = cdc_val;
+
+        /* Read live Bank-3 STAGE_SF_AMBIENT (0x00F1 + s*0x24) for positive-delta centroid. */
+        const uint16_t amb_addr = (uint16_t)(
+            SP16_HW_AD7147_REG_STAGE0_SF_AMBIENT + s * SP16_HW_AD7147_BANK3_STRIDE);
+        uint16_t amb_val = 0u;
+        if (sp16_ad7147_read_reg(strip->spi_fd, amb_addr, &amb_val) == SP16_HAL_OK) {
+            ambient[s] = amb_val;
+            strip->cached_ambient[s] = amb_val;
+        }
     }
 
-    uint32_t raw_pos = 0u;
-    if (weight_total > 0u) {
-        const uint64_t denom = weight_total * (uint64_t)max_stage;
-        raw_pos = (uint32_t)((weighted_sum * 127u + (denom / 2u)) / denom);
-    } else if (bit_count > 0u) {
-        const uint32_t denom = bit_count * max_stage;
-        raw_pos = (bit_sum * 127u + (denom / 2u)) / denom;
-    }
-    if (raw_pos > 127u) {
-        raw_pos = 127u;
+    uint8_t raw_pos = 0u;
+    bool contact = false;
+    const sp16_hal_status_t c_rc =
+        sp16_hal_ad7147_compute_centroid(high_int, cdc_results, ambient, &raw_pos, &contact);
+    if (c_rc != SP16_HAL_OK || !contact) {
+        strip->in_contact = false;
+        strip->pending_edge = false;
+        *out_pos = 0u;
+        *out_contact = false;
+        return c_rc;
     }
 
-    *out_pos = sp16_hal_ad7147_decode_pos((uint8_t)raw_pos, 0x80u, out_contact);
+    /* Edge-glitch spike filter: hold single-frame jumps >= 24 to extremes 0 or 127. */
+    int32_t final_pos = (int32_t)raw_pos;
+    if (strip->in_contact && strip->last_pos >= 0 && (final_pos == 0 || final_pos == 127)) {
+        const int32_t diff =
+            (final_pos >= strip->last_pos) ? (final_pos - strip->last_pos)
+                                           : (strip->last_pos - final_pos);
+        if (diff >= SP16_HW_AD7147_EDGE_GLITCH_DELTA) {
+            const int32_t pend_diff =
+                (final_pos >= strip->pending_edge_pos)
+                    ? (final_pos - strip->pending_edge_pos)
+                    : (strip->pending_edge_pos - final_pos);
+            if (strip->pending_edge && pend_diff < SP16_HW_AD7147_EDGE_GLITCH_DELTA) {
+                strip->pending_edge = false;
+                strip->last_pos = final_pos;
+            } else {
+                strip->pending_edge = true;
+                strip->pending_edge_pos = final_pos;
+                final_pos = strip->last_pos;
+            }
+        } else {
+            strip->pending_edge = false;
+            strip->last_pos = final_pos;
+        }
+    } else {
+        strip->in_contact = true;
+        strip->pending_edge = false;
+        strip->last_pos = final_pos;
+    }
+
+    *out_pos = (uint8_t)final_pos;
+    *out_contact = true;
     return SP16_HAL_OK;
 #else
     return SP16_HAL_ERR_UNSUPPORTED;
@@ -1236,6 +2126,15 @@ void sp16_hw_strip_close(sp16_hw_strip_t *strip)
         (void)close(strip->spi_fd);
         strip->spi_fd = -1;
     }
+    if (strip->pcon_gpio_fd >= 0) {
+        (void)close(strip->pcon_gpio_fd);
+        strip->pcon_gpio_fd = -1;
+    }
+    strip->ambient_cached = false;
+    strip->in_contact = false;
+    strip->last_pos = -1;
+    strip->pending_edge = false;
+    strip->pending_edge_pos = 0;
 #endif
     sp16_hw_release_slot(&strip->in_use);
 }
@@ -1251,23 +2150,51 @@ sp16_hw_dac_t *sp16_hw_dac_open(
 {
     const char *eff_spi =
         (spidev_path != NULL && spidev_path[0] != '\0') ? spidev_path : "/dev/spidev4.0";
-    const char *eff_gpio =
-        (gpiochip_path != NULL && gpiochip_path[0] != '\0') ? gpiochip_path : "/dev/gpiochip4";
+    const bool use_default_gpio =
+        (gpiochip_path == NULL || gpiochip_path[0] == '\0') ||
+        (strcmp(gpiochip_path, SP16_HW_GPIO_SEL_DSF_CHIP) == 0 &&
+         sel_dsf_thru_line == SP16_HW_GPIO_SEL_DSF_LINE);
+    const char *req_gpio =
+        (gpiochip_path != NULL && gpiochip_path[0] != '\0')
+            ? gpiochip_path
+            : SP16_HW_GPIO_SEL_DSF_CHIP;
 
     if (sp16_hal_is_forbidden_device_path(eff_spi) ||
-        sp16_hal_is_forbidden_device_path(eff_gpio)) {
+        sp16_hal_is_forbidden_device_path(req_gpio)) {
         return NULL;
     }
 
     /* Enforce H-05 and ERR-11 (SEL_xDSF_THRU pin 133 held strictly at 0). */
     if (sp16_hal_gpio_line_is_forbidden("SEL_xDSF_THRU", 133) ||
-        sp16_hw_gpio_chip_line_is_forbidden(eff_gpio, sel_dsf_thru_line) ||
+        sp16_hw_gpio_chip_line_is_forbidden(req_gpio, sel_dsf_thru_line) ||
         !sp16_hal_gpio_sel_dsf_thru_allowed_value(0u)) {
         return NULL;
     }
 
 #if defined(__linux__)
     if (sel_dsf_thru_line >= GPIO_V2_LINES_MAX) {
+        return NULL;
+    }
+
+    char resolved_chip[SP16_HW_PATH_MAX];
+    const char *eff_gpio = req_gpio;
+    uint32_t eff_line = sel_dsf_thru_line;
+    if (use_default_gpio) {
+        uint32_t found_off = SP16_HW_GPIO_SEL_DSF_LINE;
+        if (sp16_hw_gpio_find_line(
+                "SEL_xDSF_THRU",
+                SP16_HW_GPIO_LABEL_GPIO5,
+                SP16_HW_GPIO_SEL_DSF_LINE,
+                resolved_chip,
+                sizeof(resolved_chip),
+                &found_off) == SP16_HAL_OK) {
+            eff_gpio = resolved_chip;
+            eff_line = found_off;
+        }
+    }
+
+    if (sp16_hal_is_forbidden_device_path(eff_gpio) ||
+        sp16_hw_gpio_chip_line_is_forbidden(eff_gpio, eff_line)) {
         return NULL;
     }
 
@@ -1293,6 +2220,7 @@ sp16_hw_dac_t *sp16_hw_dac_open(
         return NULL;
     }
 
+    int32_t gpio_line_fd = -1;
     const int chip_fd = open(eff_gpio, O_RDWR | O_CLOEXEC);
     if (chip_fd < 0) {
         (void)close(spi_fd);
@@ -1300,9 +2228,16 @@ sp16_hw_dac_t *sp16_hw_dac_open(
         return NULL;
     }
 
+    if (sp16_hw_chip_fd_line_is_forbidden(chip_fd, eff_line)) {
+        (void)close(chip_fd);
+        (void)close(spi_fd);
+        sp16_hw_release_slot(&g_dac_slot.in_use);
+        return NULL;
+    }
+
     struct gpio_v2_line_request req;
     memset(&req, 0, sizeof(req));
-    req.offsets[0] = sel_dsf_thru_line;
+    req.offsets[0] = eff_line;
     req.num_lines = 1u;
     req.config.flags = GPIO_V2_LINE_FLAG_OUTPUT;
     req.config.num_attrs = 1u;
@@ -1312,15 +2247,24 @@ sp16_hw_dac_t *sp16_hw_dac_open(
     memcpy(req.consumer, "sp16-sel-dsf", 13u);
 
     const int line_rc = sp16_hw_ioctl_retry(chip_fd, GPIO_V2_GET_LINE_IOCTL, &req);
+    const int line_errno = errno;
     (void)close(chip_fd);
-    if (line_rc < 0 || req.fd < 0) {
+    if (line_rc >= 0 && req.fd >= 0) {
+        gpio_line_fd = req.fd;
+    } else if (line_errno == EBUSY) {
+        /*
+         * DTS dsf-thru-hog (on kernels without patch 0016 release-after-init) already
+         * holds SEL_xDSF_THRU=0 in hardware; keep /dev/spidev4.0 open for DAC7811 CV!
+         */
+        gpio_line_fd = -1;
+    } else {
         (void)close(spi_fd);
         sp16_hw_release_slot(&g_dac_slot.in_use);
         return NULL;
     }
 
     g_dac_slot.spi_fd = spi_fd;
-    g_dac_slot.gpio_line_fd = req.fd;
+    g_dac_slot.gpio_line_fd = gpio_line_fd;
     return &g_dac_slot;
 #else
     return NULL;
@@ -1385,6 +2329,169 @@ void sp16_hw_dac_close(sp16_hw_dac_t *dac)
     }
 #endif
     sp16_hw_release_slot(&dac->in_use);
+}
+
+/* -------------------------------------------------------------------------
+ * 3C. GPIO_V2 Safe Output Helpers (LMT_xOFF_ON, MIDI_PASS; H-05 & ERR-11)
+ * ------------------------------------------------------------------------- */
+
+static bool sp16_hw_gpio_chip_line_is_sel_dsf_thru(const char *gpiochip_path, uint32_t line)
+{
+    if (line == 133u) {
+        return true;
+    }
+    if (gpiochip_path == NULL) {
+        return false;
+    }
+    const char *base = strrchr(gpiochip_path, '/');
+    base = (base != NULL) ? (base + 1) : gpiochip_path;
+    static const char prefix[] = "gpiochip";
+    const size_t prefix_len = sizeof(prefix) - 1u;
+    if (strncmp(base, prefix, prefix_len) == 0) {
+        uint32_t bank = 0u;
+        const char *num = base + prefix_len;
+        if (sp16_hw_parse_u32(num, strlen(num), &bank) && bank == 4u && line == 5u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+sp16_hal_status_t sp16_hw_gpio_set_output_line(
+    const char *gpiochip_path,
+    uint32_t line,
+    bool high,
+    int32_t *in_out_fd)
+{
+    if (gpiochip_path == NULL || gpiochip_path[0] == '\0') {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+    if (sp16_hal_is_forbidden_device_path(gpiochip_path) ||
+        sp16_hw_gpio_chip_line_is_forbidden(gpiochip_path, line)) {
+        return SP16_HAL_ERR_FORBIDDEN_PATH;
+    }
+    /* ERR-11: SEL_xDSF_THRU (GPIO5_IO05 = pin 133) must stay 0 permanently. */
+    if (sp16_hw_gpio_chip_line_is_sel_dsf_thru(gpiochip_path, line) &&
+        !sp16_hal_gpio_sel_dsf_thru_allowed_value(high ? 1u : 0u)) {
+        return SP16_HAL_ERR_FORBIDDEN_PATH;
+    }
+
+#if defined(__linux__)
+    if (line >= GPIO_V2_LINES_MAX) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+
+    if (in_out_fd != NULL && *in_out_fd >= 0) {
+        struct gpio_v2_line_values vals;
+        memset(&vals, 0, sizeof(vals));
+        vals.mask = 1ULL;
+        vals.bits = high ? 1ULL : 0ULL;
+        if (sp16_hw_ioctl_retry(*in_out_fd, GPIO_V2_LINE_SET_VALUES_IOCTL, &vals) < 0) {
+            return SP16_HAL_ERR_SYS;
+        }
+        return SP16_HAL_OK;
+    }
+
+    const int chip_fd = open(gpiochip_path, O_RDWR | O_CLOEXEC);
+    if (chip_fd < 0) {
+        return SP16_HAL_ERR_SYS;
+    }
+
+    if (sp16_hw_chip_fd_line_is_forbidden(chip_fd, line)) {
+        (void)close(chip_fd);
+        return SP16_HAL_ERR_FORBIDDEN_PATH;
+    }
+
+    struct gpio_v2_line_request req;
+    memset(&req, 0, sizeof(req));
+    req.offsets[0] = line;
+    req.num_lines = 1u;
+    req.config.flags = GPIO_V2_LINE_FLAG_OUTPUT;
+    req.config.num_attrs = 1u;
+    req.config.attrs[0].attr.id = GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES;
+    req.config.attrs[0].attr.values = high ? 1ULL : 0ULL;
+    req.config.attrs[0].mask = 1ULL;
+    memcpy(req.consumer, "sp16-gpio", 10u);
+
+    const int line_rc = sp16_hw_ioctl_retry(chip_fd, GPIO_V2_GET_LINE_IOCTL, &req);
+    (void)close(chip_fd);
+    if (line_rc < 0 || req.fd < 0) {
+        return SP16_HAL_ERR_SYS;
+    }
+
+    if (in_out_fd != NULL) {
+        *in_out_fd = req.fd;
+    } else {
+        (void)close(req.fd);
+    }
+    return SP16_HAL_OK;
+#else
+    (void)high;
+    (void)in_out_fd;
+    return SP16_HAL_ERR_UNSUPPORTED;
+#endif
+}
+
+sp16_hal_status_t sp16_hw_gpio_set_limiter(bool enabled)
+{
+#if defined(__linux__)
+    char chip_path[SP16_HW_PATH_MAX];
+    uint32_t line = SP16_HW_GPIO_LIMITER_LINE;
+    const char *eff_chip = SP16_HW_GPIO_LIMITER_CHIP;
+    if (g_gpio_limiter_fd < 0 &&
+        sp16_hw_gpio_find_line(
+            "LMT_xOFF_ON",
+            SP16_HW_GPIO_LABEL_GPIO5,
+            SP16_HW_GPIO_LIMITER_LINE,
+            chip_path,
+            sizeof(chip_path),
+            &line) == SP16_HAL_OK) {
+        eff_chip = chip_path;
+    }
+    return sp16_hw_gpio_set_output_line(eff_chip, line, enabled, &g_gpio_limiter_fd);
+#else
+    (void)enabled;
+    return SP16_HAL_ERR_UNSUPPORTED;
+#endif
+}
+
+sp16_hal_status_t sp16_hw_gpio_set_midi_pass(bool enabled)
+{
+#if defined(__linux__)
+    char chip_path[SP16_HW_PATH_MAX];
+    uint32_t line = SP16_HW_GPIO_MIDI_PASS_LINE;
+    const char *eff_chip = SP16_HW_GPIO_MIDI_PASS_CHIP;
+    if (g_gpio_midi_pass_fd < 0 &&
+        sp16_hw_gpio_find_line(
+            "MIDI_PASS",
+            SP16_HW_GPIO_LABEL_GPIO1,
+            SP16_HW_GPIO_MIDI_PASS_LINE,
+            chip_path,
+            sizeof(chip_path),
+            &line) == SP16_HAL_OK) {
+        eff_chip = chip_path;
+    }
+    return sp16_hw_gpio_set_output_line(eff_chip, line, enabled, &g_gpio_midi_pass_fd);
+#else
+    (void)enabled;
+    return SP16_HAL_ERR_UNSUPPORTED;
+#endif
+}
+
+void sp16_hw_gpio_release_all(void)
+{
+#if defined(__linux__)
+    if (g_gpio_midi_pass_fd >= 0) {
+        /* Reset MIDI_PASS to 0 before releasing line on exit. */
+        (void)sp16_hw_gpio_set_midi_pass(false);
+        (void)close(g_gpio_midi_pass_fd);
+        g_gpio_midi_pass_fd = -1;
+    }
+    if (g_gpio_limiter_fd >= 0) {
+        (void)close(g_gpio_limiter_fd);
+        g_gpio_limiter_fd = -1;
+    }
+#endif
 }
 
 /* -------------------------------------------------------------------------
@@ -1524,29 +2631,148 @@ static void sp16_alsa_interval_set_exact(
     iv->empty = 0u;
 }
 
-static int sp16_alsa_open_and_configure_pcm(
-    int32_t card_idx,
-    uint32_t dev_idx,
-    char dir_ch,
+static const uint8_t SP16_ALSA_ZERO_CHUNK[4096];
+
+static void sp16_alsa_stream_reset(sp16_alsa_stream_t *s)
+{
+    if (s == NULL) {
+        return;
+    }
+    s->fd = -1;
+    s->channels = 0u;
+    s->sample_bytes = 0u;
+    s->period_frames = 0u;
+    s->periods = 0u;
+    s->buffer_frames = 0u;
+    s->boundary = 0u;
+    s->appl_ptr = 0u;
+    s->is_capture = false;
+    s->nonblock = false;
+    s->started = false;
+    s->use_mmap = false;
+    s->mmap_buf = NULL;
+    s->mmap_bytes = 0u;
+    s->has_mapped_sc = false;
+    s->mmap_status = NULL;
+    s->mmap_control = NULL;
+    s->sc_page_bytes = 0u;
+}
+
+static void sp16_alsa_unmap_stream(sp16_alsa_stream_t *s)
+{
+    if (s == NULL) {
+        return;
+    }
+    if (s->mmap_buf != NULL && s->mmap_bytes > 0u) {
+        (void)munmap(s->mmap_buf, s->mmap_bytes);
+        s->mmap_buf = NULL;
+        s->mmap_bytes = 0u;
+    }
+    if (s->mmap_status != NULL && s->sc_page_bytes > 0u) {
+        (void)munmap((void *)(uintptr_t)s->mmap_status, s->sc_page_bytes);
+        s->mmap_status = NULL;
+    }
+    if (s->mmap_control != NULL && s->sc_page_bytes > 0u) {
+        (void)munmap((void *)(uintptr_t)s->mmap_control, s->sc_page_bytes);
+        s->mmap_control = NULL;
+    }
+    s->has_mapped_sc = false;
+    s->sc_page_bytes = 0u;
+}
+
+static bool sp16_alsa_prefill_playback(sp16_alsa_stream_t *s)
+{
+    if (s == NULL || s->fd < 0 || s->is_capture || s->period_frames == 0u) {
+        return false;
+    }
+    const uint32_t prefill_periods = (s->periods > 1u) ? (s->periods - 1u) : 1u;
+    uint32_t remaining = prefill_periods * s->period_frames;
+    if (remaining > s->buffer_frames) {
+        remaining = s->buffer_frames;
+    }
+
+    if (s->use_mmap && s->has_mapped_sc && s->mmap_buf != NULL && s->mmap_control != NULL) {
+        memset(s->mmap_buf, 0, s->mmap_bytes);
+        atomic_thread_fence(memory_order_release);
+        s->mmap_control->appl_ptr = (snd_pcm_uframes_t)remaining;
+        s->appl_ptr = (unsigned long)remaining;
+        return true;
+    }
+
+    const size_t frame_bytes = (size_t)s->channels * (size_t)s->sample_bytes;
+    if (frame_bytes == 0u) {
+        return false;
+    }
+    const uint32_t max_chunk = (uint32_t)(sizeof(SP16_ALSA_ZERO_CHUNK) / frame_bytes);
+    if (max_chunk == 0u) {
+        return false;
+    }
+
+    while (remaining > 0u) {
+        const uint32_t chunk = (remaining < max_chunk) ? remaining : max_chunk;
+        struct snd_xferi xfer;
+        memset(&xfer, 0, sizeof(xfer));
+        xfer.buf = (void *)(uintptr_t)SP16_ALSA_ZERO_CHUNK;
+        xfer.frames = (snd_pcm_uframes_t)chunk;
+        xfer.result = 0;
+
+        const int rc = ioctl(s->fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xfer);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (xfer.result <= 0) {
+            return false;
+        }
+        const uint32_t done = (uint32_t)xfer.result;
+        if (done > remaining) {
+            remaining = 0u;
+        } else {
+            remaining -= done;
+        }
+    }
+
+    s->appl_ptr = (unsigned long)(prefill_periods * s->period_frames);
+    return true;
+}
+
+static bool sp16_alsa_verify_mmap_interleaved(
+    int fd,
+    uint32_t channels,
+    uint32_t sample_bytes)
+{
+    const unsigned int expected_step = channels * sample_bytes * 8u;
+    for (uint32_t ch = 0u; ch < channels; ++ch) {
+        struct snd_pcm_channel_info ci;
+        memset(&ci, 0, sizeof(ci));
+        ci.channel = ch;
+        if (sp16_hw_ioctl_retry(fd, SNDRV_PCM_IOCTL_CHANNEL_INFO, &ci) < 0) {
+            return false;
+        }
+        if (ci.offset != 0u ||
+            ci.first != ch * sample_bytes * 8u ||
+            ci.step != expected_step) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool sp16_alsa_try_configure_mode(
+    int fd,
+    bool nonblock,
+    bool try_mmap,
+    bool is_capture,
     unsigned int format,
     uint32_t channels,
+    uint32_t sample_bytes,
     uint32_t rate_hz,
     uint32_t period_frames,
-    uint32_t periods)
+    uint32_t periods,
+    sp16_alsa_stream_t *out_stream)
 {
-    char pcm_path[SP16_HW_PATH_MAX];
-    if (!sp16_hw_build_pcm_path(card_idx, dev_idx, dir_ch, pcm_path)) {
-        return -1;
-    }
-    if (sp16_hal_is_forbidden_device_path(pcm_path)) {
-        return -1;
-    }
-
-    const int fd = open(pcm_path, O_RDWR | O_CLOEXEC);
-    if (fd < 0) {
-        return -1;
-    }
-
     struct snd_pcm_hw_params hw;
     memset(&hw, 0, sizeof(hw));
 
@@ -1570,7 +2796,8 @@ static int sp16_alsa_open_and_configure_pcm(
     sp16_alsa_mask_set_single(
         &hw,
         SNDRV_PCM_HW_PARAM_ACCESS,
-        (unsigned int)SNDRV_PCM_ACCESS_RW_INTERLEAVED);
+        (unsigned int)(try_mmap ? SNDRV_PCM_ACCESS_MMAP_INTERLEAVED
+                                : SNDRV_PCM_ACCESS_RW_INTERLEAVED));
     sp16_alsa_mask_set_single(&hw, SNDRV_PCM_HW_PARAM_FORMAT, format);
     sp16_alsa_mask_set_single(
         &hw,
@@ -1583,8 +2810,7 @@ static int sp16_alsa_open_and_configure_pcm(
     sp16_alsa_interval_set_exact(&hw, SNDRV_PCM_HW_PARAM_PERIODS, periods);
 
     if (sp16_hw_ioctl_retry(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &hw) < 0) {
-        (void)close(fd);
-        return -1;
+        return false;
     }
 
     const snd_pcm_uframes_t eff_period =
@@ -1596,38 +2822,554 @@ static int sp16_alsa_open_and_configure_pcm(
                                         SNDRV_PCM_HW_PARAM_FIRST_INTERVAL]
             .min;
 
+    const uint32_t final_period = (eff_period > 0u) ? (uint32_t)eff_period : period_frames;
+    const uint32_t final_buffer =
+        (eff_buffer > 0u) ? (uint32_t)eff_buffer : (period_frames * periods);
+    const uint32_t final_periods =
+        (final_period > 0u && final_buffer >= final_period) ? (final_buffer / final_period)
+                                                            : periods;
+
+    /* Pass 1 SW_PARAMS: query kernel-computed ring boundary. */
     struct snd_pcm_sw_params sw;
     memset(&sw, 0, sizeof(sw));
     sw.tstamp_mode = SNDRV_PCM_TSTAMP_NONE;
     sw.period_step = 1u;
-    sw.avail_min = (eff_period > 0u) ? eff_period : (snd_pcm_uframes_t)period_frames;
+    sw.avail_min = (snd_pcm_uframes_t)final_period;
     sw.xfer_align = 1u;
-    sw.start_threshold = sw.avail_min;
-    sw.stop_threshold =
-        (eff_buffer > 0u) ? eff_buffer : (snd_pcm_uframes_t)(period_frames * periods);
+    sw.start_threshold = (snd_pcm_uframes_t)final_buffer;
+    sw.stop_threshold = (snd_pcm_uframes_t)final_buffer;
     sw.silence_threshold = 0u;
     sw.silence_size = 0u;
 
     if (sp16_hw_ioctl_retry(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &sw) < 0) {
-        (void)close(fd);
-        return -1;
+        return false;
+    }
+
+    /*
+     * Pass 2 SW_PARAMS: set start_threshold = boundary (explicit master-first
+     * SNDRV_PCM_IOCTL_START after prefill) and enable playback auto-silence.
+     */
+    const unsigned long boundary =
+        (sw.boundary > 0u) ? (unsigned long)sw.boundary : (unsigned long)final_buffer;
+    sw.start_threshold = (snd_pcm_uframes_t)boundary;
+    sw.stop_threshold = (snd_pcm_uframes_t)final_buffer;
+    if (!is_capture) {
+        sw.silence_threshold = 0u;
+        sw.silence_size = (snd_pcm_uframes_t)boundary;
+    }
+    if (sp16_hw_ioctl_retry(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &sw) < 0) {
+        return false;
+    }
+
+    uint8_t *mmap_buf = NULL;
+    size_t mmap_bytes = 0u;
+    volatile struct snd_pcm_mmap_status *mmap_status = NULL;
+    volatile struct snd_pcm_mmap_control *mmap_control = NULL;
+    size_t sc_page_bytes = 0u;
+    bool has_mapped_sc = false;
+
+    if (try_mmap) {
+        if (!sp16_alsa_verify_mmap_interleaved(fd, channels, sample_bytes)) {
+            return false;
+        }
+        const size_t frame_bytes = (size_t)channels * (size_t)sample_bytes;
+        if (final_buffer == 0u || frame_bytes == 0u ||
+            (size_t)final_buffer > (SIZE_MAX / frame_bytes)) {
+            return false;
+        }
+        const long page_sz = sysconf(_SC_PAGESIZE);
+        if (page_sz <= 0) {
+            return false;
+        }
+        sc_page_bytes = (size_t)page_sz;
+
+        /*
+         * Only engage MMAP when BOTH status & control pages map cleanly (newkernel
+         * patch 0154 -> 0 syscalls/block in steady state). Otherwise fall back to
+         * RW_INTERLEAVED (1 syscall/stream <= 5 syscalls/block, never 2x SYNC_PTR).
+         */
+        void *st_map = mmap(
+            NULL,
+            sc_page_bytes,
+            PROT_READ,
+            MAP_SHARED,
+            fd,
+            (off_t)(uint32_t)SNDRV_PCM_MMAP_OFFSET_STATUS);
+        if (st_map == MAP_FAILED) {
+            return false;
+        }
+        void *ct_map = mmap(
+            NULL,
+            sc_page_bytes,
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED,
+            fd,
+            (off_t)(uint32_t)SNDRV_PCM_MMAP_OFFSET_CONTROL);
+        if (ct_map == MAP_FAILED) {
+            (void)munmap(st_map, sc_page_bytes);
+            return false;
+        }
+
+        mmap_bytes = (size_t)final_buffer * frame_bytes;
+        void *mapped = mmap(
+            NULL,
+            mmap_bytes,
+            is_capture ? PROT_READ : (PROT_READ | PROT_WRITE),
+            MAP_SHARED,
+            fd,
+            0);
+        if (mapped == MAP_FAILED) {
+            (void)munmap(ct_map, sc_page_bytes);
+            (void)munmap(st_map, sc_page_bytes);
+            return false;
+        }
+        mmap_buf = (uint8_t *)mapped;
+        mmap_status = (volatile struct snd_pcm_mmap_status *)st_map;
+        mmap_control = (volatile struct snd_pcm_mmap_control *)ct_map;
+        has_mapped_sc = true;
     }
 
     if (sp16_hw_ioctl_u32_retry(fd, SNDRV_PCM_IOCTL_PREPARE, 0u) < 0) {
-        (void)close(fd);
-        return -1;
+        if (mmap_buf != NULL && mmap_bytes > 0u) {
+            (void)munmap(mmap_buf, mmap_bytes);
+        }
+        if (mmap_control != NULL && sc_page_bytes > 0u) {
+            (void)munmap((void *)(uintptr_t)mmap_control, sc_page_bytes);
+        }
+        if (mmap_status != NULL && sc_page_bytes > 0u) {
+            (void)munmap((void *)(uintptr_t)mmap_status, sc_page_bytes);
+        }
+        return false;
     }
 
-    return fd;
+    out_stream->fd = fd;
+    out_stream->channels = channels;
+    out_stream->sample_bytes = sample_bytes;
+    out_stream->period_frames = final_period;
+    out_stream->periods = final_periods;
+    out_stream->buffer_frames = final_buffer;
+    out_stream->boundary = boundary;
+    out_stream->appl_ptr = 0u;
+    out_stream->is_capture = is_capture;
+    out_stream->nonblock = nonblock;
+    out_stream->started = false;
+    out_stream->use_mmap = try_mmap && has_mapped_sc;
+    out_stream->mmap_buf = mmap_buf;
+    out_stream->mmap_bytes = mmap_bytes;
+    out_stream->has_mapped_sc = has_mapped_sc;
+    out_stream->mmap_status = mmap_status;
+    out_stream->mmap_control = mmap_control;
+    out_stream->sc_page_bytes = sc_page_bytes;
+
+    /* Prefill (periods - 1) silence blocks ahead of explicit master-first START. */
+    if (!is_capture && !sp16_alsa_prefill_playback(out_stream)) {
+        sp16_alsa_unmap_stream(out_stream);
+        sp16_alsa_stream_reset(out_stream);
+        return false;
+    }
+
+    return true;
 }
 
-static void sp16_alsa_drop_and_close_fd(int32_t *fd_slot)
+static bool sp16_alsa_open_and_configure_stream(
+    int32_t card_idx,
+    uint32_t dev_idx,
+    char dir_ch,
+    bool nonblock,
+    bool allow_mmap,
+    unsigned int format,
+    uint32_t channels,
+    uint32_t sample_bytes,
+    uint32_t rate_hz,
+    uint32_t period_frames,
+    uint32_t periods,
+    sp16_alsa_stream_t *out_stream)
 {
-    if (fd_slot != NULL && *fd_slot >= 0) {
-        (void)sp16_hw_ioctl_u32_retry(*fd_slot, SNDRV_PCM_IOCTL_DROP, 0u);
-        (void)close(*fd_slot);
-        *fd_slot = -1;
+    sp16_alsa_stream_reset(out_stream);
+
+    char pcm_path[SP16_HW_PATH_MAX];
+    if (!sp16_hw_build_pcm_path(card_idx, dev_idx, dir_ch, pcm_path)) {
+        return false;
     }
+    if (sp16_hal_is_forbidden_device_path(pcm_path)) {
+        return false;
+    }
+
+    const bool is_capture = (dir_ch == 'c');
+    const int open_flags = O_RDWR | O_CLOEXEC | (nonblock ? O_NONBLOCK : 0);
+    const int first_pass = allow_mmap ? 0 : 1;
+
+    for (int mode_pass = first_pass; mode_pass < 2; ++mode_pass) {
+        const bool try_mmap = (mode_pass == 0);
+        const int fd = open(pcm_path, open_flags);
+        if (fd < 0) {
+            return false;
+        }
+        if (sp16_alsa_try_configure_mode(
+                fd,
+                nonblock,
+                try_mmap,
+                is_capture,
+                format,
+                channels,
+                sample_bytes,
+                rate_hz,
+                period_frames,
+                periods,
+                out_stream)) {
+            return true;
+        }
+        (void)close(fd);
+    }
+
+    return false;
+}
+
+static sp16_hal_status_t sp16_alsa_recover_xrun(sp16_alsa_stream_t *s, uint32_t *out_xruns)
+{
+    if (out_xruns != NULL) {
+        *out_xruns += 1u;
+    }
+    if (sp16_hw_ioctl_u32_retry(s->fd, SNDRV_PCM_IOCTL_PREPARE, 0u) < 0) {
+        s->started = false;
+        return SP16_HAL_ERR_SYS;
+    }
+    s->appl_ptr = 0u;
+    if (s->has_mapped_sc && s->mmap_control != NULL) {
+        s->mmap_control->appl_ptr = 0u;
+    }
+    if (!s->is_capture) {
+        (void)sp16_alsa_prefill_playback(s);
+    }
+    const int start_rc = sp16_hw_ioctl_u32_retry(s->fd, SNDRV_PCM_IOCTL_START, 0u);
+    if (start_rc < 0 && errno != EBADFD && errno != EALREADY) {
+        s->started = false;
+        return SP16_HAL_ERR_SYS;
+    }
+    s->started = true;
+    return SP16_HAL_OK;
+}
+
+static sp16_hal_status_t sp16_alsa_stream_write_mmap_sc(
+    sp16_alsa_stream_t *s,
+    const uint8_t *src_bytes,
+    uint32_t frames,
+    uint32_t *out_xruns)
+{
+    const size_t frame_bytes = (size_t)s->channels * (size_t)s->sample_bytes;
+    atomic_thread_fence(memory_order_acquire);
+
+    const snd_pcm_state_t state = s->mmap_status->state;
+    if (state == SNDRV_PCM_STATE_XRUN) {
+        (void)sp16_alsa_recover_xrun(s, out_xruns);
+        return SP16_HAL_OK;
+    }
+    if (state == SNDRV_PCM_STATE_PREPARED) {
+        (void)sp16_hw_ioctl_u32_retry(s->fd, SNDRV_PCM_IOCTL_START, 0u);
+        s->started = true;
+    }
+
+    const unsigned long hw_ptr = (unsigned long)s->mmap_status->hw_ptr;
+    const unsigned long appl_ptr = (unsigned long)s->mmap_control->appl_ptr;
+    const unsigned long used = (appl_ptr >= hw_ptr)
+                                   ? (appl_ptr - hw_ptr)
+                                   : (s->boundary - hw_ptr + appl_ptr);
+    const unsigned long avail =
+        (used < (unsigned long)s->buffer_frames)
+            ? ((unsigned long)s->buffer_frames - used)
+            : 0u;
+
+    /* Non-blocking auxiliary ring full: drop cleanly without stalling Core 3. */
+    if (avail < (unsigned long)frames) {
+        return SP16_HAL_OK;
+    }
+
+    const uint32_t ring_pos = (uint32_t)(appl_ptr % (unsigned long)s->buffer_frames);
+    const uint32_t first = (ring_pos + frames <= s->buffer_frames)
+                               ? frames
+                               : (s->buffer_frames - ring_pos);
+    const uint32_t second = frames - first;
+
+    memcpy(
+        s->mmap_buf + (size_t)ring_pos * frame_bytes,
+        src_bytes,
+        (size_t)first * frame_bytes);
+    if (second > 0u) {
+        memcpy(
+            s->mmap_buf,
+            src_bytes + (size_t)first * frame_bytes,
+            (size_t)second * frame_bytes);
+    }
+
+    unsigned long next_appl = appl_ptr + (unsigned long)frames;
+    if (next_appl >= s->boundary) {
+        next_appl -= s->boundary;
+    }
+    atomic_thread_fence(memory_order_release);
+    s->mmap_control->appl_ptr = (snd_pcm_uframes_t)next_appl;
+    s->appl_ptr = next_appl;
+    return SP16_HAL_OK;
+}
+
+static sp16_hal_status_t sp16_alsa_stream_read_mmap_sc(
+    sp16_alsa_stream_t *s,
+    uint8_t *dst_bytes,
+    uint32_t frames,
+    uint32_t *out_xruns)
+{
+    const size_t frame_bytes = (size_t)s->channels * (size_t)s->sample_bytes;
+    const size_t total_bytes = (size_t)frames * frame_bytes;
+    atomic_thread_fence(memory_order_acquire);
+
+    const snd_pcm_state_t state = s->mmap_status->state;
+    if (state == SNDRV_PCM_STATE_XRUN) {
+        (void)sp16_alsa_recover_xrun(s, out_xruns);
+        memset(dst_bytes, 0, total_bytes);
+        return SP16_HAL_OK;
+    }
+    if (state == SNDRV_PCM_STATE_PREPARED) {
+        (void)sp16_hw_ioctl_u32_retry(s->fd, SNDRV_PCM_IOCTL_START, 0u);
+        s->started = true;
+    }
+
+    const unsigned long hw_ptr = (unsigned long)s->mmap_status->hw_ptr;
+    unsigned long appl_ptr = (unsigned long)s->mmap_control->appl_ptr;
+    unsigned long avail = (hw_ptr >= appl_ptr)
+                              ? (hw_ptr - appl_ptr)
+                              : (s->boundary - appl_ptr + hw_ptr);
+
+    /* Cap capture lag <= 2 periods (zero syscalls via mapped control page). */
+    const unsigned long max_lag = 2UL * (unsigned long)s->period_frames;
+    if (avail > max_lag) {
+        const unsigned long skip = avail - max_lag;
+        appl_ptr += skip;
+        if (appl_ptr >= s->boundary) {
+            appl_ptr -= s->boundary;
+        }
+        avail = max_lag;
+    }
+
+    if (avail < (unsigned long)frames) {
+        memset(dst_bytes, 0, total_bytes);
+        return SP16_HAL_OK;
+    }
+
+    const uint32_t ring_pos = (uint32_t)(appl_ptr % (unsigned long)s->buffer_frames);
+    const uint32_t first = (ring_pos + frames <= s->buffer_frames)
+                               ? frames
+                               : (s->buffer_frames - ring_pos);
+    const uint32_t second = frames - first;
+
+    memcpy(
+        dst_bytes,
+        s->mmap_buf + (size_t)ring_pos * frame_bytes,
+        (size_t)first * frame_bytes);
+    if (second > 0u) {
+        memcpy(
+            dst_bytes + (size_t)first * frame_bytes,
+            s->mmap_buf,
+            (size_t)second * frame_bytes);
+    }
+
+    unsigned long next_appl = appl_ptr + (unsigned long)frames;
+    if (next_appl >= s->boundary) {
+        next_appl -= s->boundary;
+    }
+    atomic_thread_fence(memory_order_release);
+    s->mmap_control->appl_ptr = (snd_pcm_uframes_t)next_appl;
+    s->appl_ptr = next_appl;
+    return SP16_HAL_OK;
+}
+
+static sp16_hal_status_t sp16_alsa_stream_write(
+    sp16_alsa_stream_t *s,
+    const void *interleaved,
+    uint32_t frames,
+    uint32_t *out_xruns)
+{
+    if (s == NULL || interleaved == NULL || s->fd < 0 || s->is_capture) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+    if (frames == 0u) {
+        return SP16_HAL_OK;
+    }
+
+    const uint8_t *src_bytes = (const uint8_t *)interleaved;
+    if (s->use_mmap && s->has_mapped_sc && s->mmap_buf != NULL) {
+        return sp16_alsa_stream_write_mmap_sc(s, src_bytes, frames, out_xruns);
+    }
+
+    const size_t frame_bytes = (size_t)s->channels * (size_t)s->sample_bytes;
+
+    /* Non-blocking ak4452 auxiliary stream: single ioctl, never spin/poll on EAGAIN. */
+    if (s->nonblock) {
+        struct snd_xferi xfer;
+        memset(&xfer, 0, sizeof(xfer));
+        xfer.buf = (void *)(uintptr_t)(const void *)src_bytes;
+        xfer.frames = (snd_pcm_uframes_t)frames;
+        xfer.result = 0;
+
+        const int rc = ioctl(s->fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xfer);
+        if (rc < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                return SP16_HAL_OK;
+            }
+            if (errno == EPIPE) {
+                (void)sp16_alsa_recover_xrun(s, out_xruns);
+                return SP16_HAL_OK;
+            }
+            return SP16_HAL_ERR_SYS;
+        }
+        return SP16_HAL_OK;
+    }
+
+    /* Blocking pacing master (ak4458_0p TDM16): single RW_INTERLEAVED pacing transfer. */
+    uint32_t written = 0u;
+    uint32_t remaining = frames;
+    int xrun_recoveries = 0;
+
+    while (remaining > 0u) {
+        struct snd_xferi xfer;
+        memset(&xfer, 0, sizeof(xfer));
+        const uint8_t *chunk = src_bytes + (size_t)written * frame_bytes;
+        xfer.buf = (void *)(uintptr_t)(const void *)chunk;
+        xfer.frames = (snd_pcm_uframes_t)remaining;
+        xfer.result = 0;
+
+        const int rc = ioctl(s->fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xfer);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EPIPE && xrun_recoveries < 4) {
+                ++xrun_recoveries;
+                if (sp16_alsa_recover_xrun(s, out_xruns) != SP16_HAL_OK) {
+                    return SP16_HAL_ERR_SYS;
+                }
+                continue;
+            }
+            return SP16_HAL_ERR_SYS;
+        }
+
+        if (xfer.result <= 0) {
+            return SP16_HAL_ERR_SYS;
+        }
+        const uint32_t done = (uint32_t)xfer.result;
+        if (done > remaining) {
+            return SP16_HAL_ERR_SYS;
+        }
+        written += done;
+        remaining -= done;
+    }
+
+    return SP16_HAL_OK;
+}
+
+static sp16_hal_status_t sp16_alsa_stream_read(
+    sp16_alsa_stream_t *s,
+    void *interleaved,
+    uint32_t frames,
+    uint32_t *out_xruns)
+{
+    if (s == NULL || interleaved == NULL || s->fd < 0 || !s->is_capture) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+    if (frames == 0u) {
+        return SP16_HAL_OK;
+    }
+
+    uint8_t *dst_bytes = (uint8_t *)interleaved;
+    if (s->use_mmap && s->has_mapped_sc && s->mmap_buf != NULL) {
+        return sp16_alsa_stream_read_mmap_sc(s, dst_bytes, frames, out_xruns);
+    }
+
+    const size_t frame_bytes = (size_t)s->channels * (size_t)s->sample_bytes;
+    const size_t total_bytes = (size_t)frames * frame_bytes;
+
+    /* Non-blocking ak4452 capture stream: single ioctl, silence on EAGAIN/EPIPE. */
+    if (s->nonblock) {
+        struct snd_xferi xfer;
+        memset(&xfer, 0, sizeof(xfer));
+        xfer.buf = (void *)dst_bytes;
+        xfer.frames = (snd_pcm_uframes_t)frames;
+        xfer.result = 0;
+
+        const int rc = ioctl(s->fd, SNDRV_PCM_IOCTL_READI_FRAMES, &xfer);
+        if (rc < 0) {
+            memset(dst_bytes, 0, total_bytes);
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                return SP16_HAL_OK;
+            }
+            if (errno == EPIPE) {
+                (void)sp16_alsa_recover_xrun(s, out_xruns);
+                return SP16_HAL_OK;
+            }
+            return SP16_HAL_ERR_SYS;
+        }
+        if (xfer.result < 0) {
+            memset(dst_bytes, 0, total_bytes);
+            return SP16_HAL_OK;
+        }
+        const uint32_t done = (uint32_t)xfer.result;
+        if (done < frames) {
+            memset(dst_bytes + (size_t)done * frame_bytes, 0, (size_t)(frames - done) * frame_bytes);
+        }
+        return SP16_HAL_OK;
+    }
+
+    uint32_t copied = 0u;
+    uint32_t remaining = frames;
+    int xrun_recoveries = 0;
+
+    while (remaining > 0u) {
+        struct snd_xferi xfer;
+        memset(&xfer, 0, sizeof(xfer));
+        uint8_t *chunk = dst_bytes + (size_t)copied * frame_bytes;
+        xfer.buf = (void *)chunk;
+        xfer.frames = (snd_pcm_uframes_t)remaining;
+        xfer.result = 0;
+
+        const int rc = ioctl(s->fd, SNDRV_PCM_IOCTL_READI_FRAMES, &xfer);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EPIPE && xrun_recoveries < 4) {
+                ++xrun_recoveries;
+                if (sp16_alsa_recover_xrun(s, out_xruns) != SP16_HAL_OK) {
+                    return SP16_HAL_ERR_SYS;
+                }
+                continue;
+            }
+            return SP16_HAL_ERR_SYS;
+        }
+
+        if (xfer.result <= 0) {
+            return SP16_HAL_ERR_SYS;
+        }
+        const uint32_t done = (uint32_t)xfer.result;
+        if (done > remaining) {
+            return SP16_HAL_ERR_SYS;
+        }
+        copied += done;
+        remaining -= done;
+    }
+
+    return SP16_HAL_OK;
+}
+
+static void sp16_alsa_drop_and_close_stream(sp16_alsa_stream_t *s)
+{
+    if (s == NULL) {
+        return;
+    }
+    sp16_alsa_unmap_stream(s);
+    if (s->fd >= 0) {
+        (void)sp16_hw_ioctl_u32_retry(s->fd, SNDRV_PCM_IOCTL_DROP, 0u);
+        (void)close(s->fd);
+        s->fd = -1;
+    }
+    sp16_alsa_stream_reset(s);
 }
 #endif
 
@@ -1650,30 +3392,37 @@ sp16_hw_alsa_t *sp16_hw_alsa_open_tdm16(
         return NULL;
     }
 
-    g_alsa_slot.fd_ak4458_0p = -1;
-    g_alsa_slot.fd_ak4452_0p = -1;
-    g_alsa_slot.fd_ak4452_0c = -1;
-    g_alsa_slot.fd_ak4452_1p = -1;
-    g_alsa_slot.fd_ak4452_1c = -1;
+    sp16_alsa_stream_reset(&g_alsa_slot.ak4458_0p);
+    sp16_alsa_stream_reset(&g_alsa_slot.ak4452_0p);
+    sp16_alsa_stream_reset(&g_alsa_slot.ak4452_0c);
+    sp16_alsa_stream_reset(&g_alsa_slot.ak4452_1p);
+    sp16_alsa_stream_reset(&g_alsa_slot.ak4452_1c);
     g_alsa_slot.rate_hz = rate_hz;
     g_alsa_slot.period_frames = period_frames;
     g_alsa_slot.periods = periods;
+    g_alsa_slot.streams_started = false;
 
-    const int fd = sp16_alsa_open_and_configure_pcm(
-        card_idx,
-        0u,
-        'p',
-        (unsigned int)SNDRV_PCM_FORMAT_S16_LE,
-        SP16_HW_ALSA_TDM16_CHANNELS,
-        rate_hz,
-        period_frames,
-        periods);
-    if (fd < 0) {
+    /*
+     * ak4458_0p (SSI1 TDM16): sole Core 3 pacing master — blocking RW_INTERLEAVED
+     * strictly (never MMAP on TDM16), prefilled with (periods - 1) silence blocks.
+     */
+    if (!sp16_alsa_open_and_configure_stream(
+            card_idx,
+            0u,
+            'p',
+            false,
+            false,
+            (unsigned int)SNDRV_PCM_FORMAT_S16_LE,
+            SP16_HW_ALSA_TDM16_CHANNELS,
+            sizeof(int16_t),
+            rate_hz,
+            period_frames,
+            periods,
+            &g_alsa_slot.ak4458_0p)) {
         sp16_hw_release_slot(&g_alsa_slot.in_use);
         return NULL;
     }
 
-    g_alsa_slot.fd_ak4458_0p = fd;
     return &g_alsa_slot;
 #else
     return NULL;
@@ -1692,14 +3441,14 @@ sp16_hal_status_t sp16_hw_alsa_open_ak4452_streams(
     }
 
 #if defined(__linux__)
-    if (alsa->fd_ak4458_0p < 0) {
+    if (alsa->ak4458_0p.fd < 0) {
         return SP16_HAL_ERR_INVALID_ARG;
     }
 
     /* Slave SSI3 (dev 1) requires master SSI2 (dev 0) running first. */
     if ((open_slave_1p || open_slave_1c) &&
         !open_master_0p && !open_master_0c &&
-        alsa->fd_ak4452_0p < 0 && alsa->fd_ak4452_0c < 0) {
+        alsa->ak4452_0p.fd < 0 && alsa->ak4452_0c.fd < 0) {
         return SP16_HAL_ERR_INVALID_ARG;
     }
 
@@ -1708,62 +3457,75 @@ sp16_hal_status_t sp16_hw_alsa_open_ak4452_streams(
         return SP16_HAL_ERR_SYS;
     }
 
-    if (open_master_0p && alsa->fd_ak4452_0p < 0) {
-        alsa->fd_ak4452_0p = sp16_alsa_open_and_configure_pcm(
-            card_idx,
-            0u,
-            'p',
-            (unsigned int)SNDRV_PCM_FORMAT_S24_LE,
-            2u,
-            alsa->rate_hz,
-            alsa->period_frames,
-            alsa->periods);
-        if (alsa->fd_ak4452_0p < 0) {
+    /* All 4 unlinked ak4452 streams open O_NONBLOCK so Core 3 never stalls on phase drift. */
+    if (open_master_0p && alsa->ak4452_0p.fd < 0) {
+        if (!sp16_alsa_open_and_configure_stream(
+                card_idx,
+                0u,
+                'p',
+                true,
+                true,
+                (unsigned int)SNDRV_PCM_FORMAT_S24_LE,
+                SP16_HW_ALSA_STEREO_CHANNELS,
+                sizeof(int32_t),
+                alsa->rate_hz,
+                alsa->period_frames,
+                alsa->periods,
+                &alsa->ak4452_0p)) {
             return SP16_HAL_ERR_SYS;
         }
     }
 
-    if (open_master_0c && alsa->fd_ak4452_0c < 0) {
-        alsa->fd_ak4452_0c = sp16_alsa_open_and_configure_pcm(
-            card_idx,
-            0u,
-            'c',
-            (unsigned int)SNDRV_PCM_FORMAT_S24_LE,
-            2u,
-            alsa->rate_hz,
-            alsa->period_frames,
-            alsa->periods);
-        if (alsa->fd_ak4452_0c < 0) {
+    if (open_master_0c && alsa->ak4452_0c.fd < 0) {
+        if (!sp16_alsa_open_and_configure_stream(
+                card_idx,
+                0u,
+                'c',
+                true,
+                true,
+                (unsigned int)SNDRV_PCM_FORMAT_S24_LE,
+                SP16_HW_ALSA_STEREO_CHANNELS,
+                sizeof(int32_t),
+                alsa->rate_hz,
+                alsa->period_frames,
+                alsa->periods,
+                &alsa->ak4452_0c)) {
             return SP16_HAL_ERR_SYS;
         }
     }
 
-    if (open_slave_1p && alsa->fd_ak4452_1p < 0) {
-        alsa->fd_ak4452_1p = sp16_alsa_open_and_configure_pcm(
-            card_idx,
-            1u,
-            'p',
-            (unsigned int)SNDRV_PCM_FORMAT_S24_LE,
-            2u,
-            alsa->rate_hz,
-            alsa->period_frames,
-            alsa->periods);
-        if (alsa->fd_ak4452_1p < 0) {
+    if (open_slave_1p && alsa->ak4452_1p.fd < 0) {
+        if (!sp16_alsa_open_and_configure_stream(
+                card_idx,
+                1u,
+                'p',
+                true,
+                true,
+                (unsigned int)SNDRV_PCM_FORMAT_S24_LE,
+                SP16_HW_ALSA_STEREO_CHANNELS,
+                sizeof(int32_t),
+                alsa->rate_hz,
+                alsa->period_frames,
+                alsa->periods,
+                &alsa->ak4452_1p)) {
             return SP16_HAL_ERR_SYS;
         }
     }
 
-    if (open_slave_1c && alsa->fd_ak4452_1c < 0) {
-        alsa->fd_ak4452_1c = sp16_alsa_open_and_configure_pcm(
-            card_idx,
-            1u,
-            'c',
-            (unsigned int)SNDRV_PCM_FORMAT_S24_LE,
-            2u,
-            alsa->rate_hz,
-            alsa->period_frames,
-            alsa->periods);
-        if (alsa->fd_ak4452_1c < 0) {
+    if (open_slave_1c && alsa->ak4452_1c.fd < 0) {
+        if (!sp16_alsa_open_and_configure_stream(
+                card_idx,
+                1u,
+                'c',
+                true,
+                true,
+                (unsigned int)SNDRV_PCM_FORMAT_S24_LE,
+                SP16_HW_ALSA_STEREO_CHANNELS,
+                sizeof(int32_t),
+                alsa->rate_hz,
+                alsa->period_frames,
+                alsa->periods,
+                &alsa->ak4452_1c)) {
             return SP16_HAL_ERR_SYS;
         }
     }
@@ -1774,6 +3536,131 @@ sp16_hal_status_t sp16_hw_alsa_open_ak4452_streams(
     (void)open_master_0c;
     (void)open_slave_1p;
     (void)open_slave_1c;
+    return SP16_HAL_ERR_UNSUPPORTED;
+#endif
+}
+
+sp16_hal_status_t sp16_hw_alsa_start_streams(sp16_hw_alsa_t *alsa)
+{
+    if (alsa == NULL) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+#if defined(__linux__)
+    if (alsa->ak4458_0p.fd < 0) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+
+    /* Mandatory master-first bring-up: ak4452,0p -> 0c -> 1p -> 1c -> ak4458,0p. */
+    sp16_alsa_stream_t *order[5] = {
+        &alsa->ak4452_0p,
+        &alsa->ak4452_0c,
+        &alsa->ak4452_1p,
+        &alsa->ak4452_1c,
+        &alsa->ak4458_0p
+    };
+
+    for (size_t i = 0u; i < 5u; ++i) {
+        sp16_alsa_stream_t *s = order[i];
+        if (s->fd < 0 || s->started) {
+            continue;
+        }
+        const int rc = sp16_hw_ioctl_u32_retry(s->fd, SNDRV_PCM_IOCTL_START, 0u);
+        if (rc < 0 && errno != EBADFD && errno != EALREADY) {
+            return SP16_HAL_ERR_SYS;
+        }
+        s->started = true;
+    }
+
+    alsa->streams_started = true;
+    return SP16_HAL_OK;
+#else
+    return SP16_HAL_ERR_UNSUPPORTED;
+#endif
+}
+
+sp16_hal_status_t sp16_hw_alsa_forward_capture(
+    sp16_hw_alsa_t *alsa,
+    uint32_t capture_stream_idx,
+    uint32_t max_lag_periods,
+    uint32_t *out_skipped_frames)
+{
+    if (out_skipped_frames != NULL) {
+        *out_skipped_frames = 0u;
+    }
+    if (alsa == NULL || capture_stream_idx > SP16_HW_ALSA_CAPTURE_P6_RETURN) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+
+#if defined(__linux__)
+    sp16_alsa_stream_t *s = (capture_stream_idx == SP16_HW_ALSA_CAPTURE_LINEIN)
+                                ? &alsa->ak4452_0c
+                                : &alsa->ak4452_1c;
+    if (s->fd < 0 || !s->is_capture || s->period_frames == 0u) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+
+    const uint32_t eff_periods = (max_lag_periods == 0u) ? 2u : max_lag_periods;
+    const unsigned long max_lag_frames = (unsigned long)eff_periods * (unsigned long)s->period_frames;
+
+    if (s->use_mmap && s->has_mapped_sc && s->mmap_status != NULL && s->mmap_control != NULL) {
+        atomic_thread_fence(memory_order_acquire);
+        if (s->mmap_status->state == SNDRV_PCM_STATE_XRUN) {
+            (void)sp16_alsa_recover_xrun(s, NULL);
+            return SP16_HAL_OK;
+        }
+        const unsigned long hw_ptr = (unsigned long)s->mmap_status->hw_ptr;
+        const unsigned long appl_ptr = (unsigned long)s->mmap_control->appl_ptr;
+        const unsigned long avail = (hw_ptr >= appl_ptr)
+                                        ? (hw_ptr - appl_ptr)
+                                        : (s->boundary - appl_ptr + hw_ptr);
+        if (avail > max_lag_frames) {
+            const unsigned long skip = avail - max_lag_frames;
+            unsigned long next_appl = appl_ptr + skip;
+            if (next_appl >= s->boundary) {
+                next_appl -= s->boundary;
+            }
+            atomic_thread_fence(memory_order_release);
+            s->mmap_control->appl_ptr = (snd_pcm_uframes_t)next_appl;
+            s->appl_ptr = next_appl;
+            if (out_skipped_frames != NULL) {
+                *out_skipped_frames = (uint32_t)skip;
+            }
+        }
+        return SP16_HAL_OK;
+    }
+
+    struct snd_pcm_sync_ptr sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.flags = SNDRV_PCM_SYNC_PTR_HWSYNC | SNDRV_PCM_SYNC_PTR_APPL;
+    if (sp16_hw_ioctl_retry(s->fd, SNDRV_PCM_IOCTL_SYNC_PTR, &sp) < 0) {
+        return SP16_HAL_ERR_SYS;
+    }
+    if (sp.s.status.state == SNDRV_PCM_STATE_XRUN) {
+        (void)sp16_alsa_recover_xrun(s, NULL);
+        return SP16_HAL_OK;
+    }
+
+    const unsigned long hw_ptr = (unsigned long)sp.s.status.hw_ptr;
+    const unsigned long appl_ptr = (unsigned long)sp.c.control.appl_ptr;
+    const unsigned long avail = (hw_ptr >= appl_ptr)
+                                    ? (hw_ptr - appl_ptr)
+                                    : (s->boundary - appl_ptr + hw_ptr);
+    if (avail > max_lag_frames) {
+        snd_pcm_uframes_t skip = (snd_pcm_uframes_t)(avail - max_lag_frames);
+        if (sp16_hw_ioctl_retry(s->fd, SNDRV_PCM_IOCTL_FORWARD, &skip) < 0) {
+            if (errno == EPIPE) {
+                (void)sp16_alsa_recover_xrun(s, NULL);
+                return SP16_HAL_OK;
+            }
+            return SP16_HAL_ERR_SYS;
+        }
+        if (out_skipped_frames != NULL) {
+            *out_skipped_frames = (uint32_t)skip;
+        }
+    }
+    return SP16_HAL_OK;
+#else
+    (void)max_lag_periods;
     return SP16_HAL_ERR_UNSUPPORTED;
 #endif
 }
@@ -1790,58 +3677,118 @@ sp16_hal_status_t sp16_hw_alsa_write_tdm16(
     if (frames == 0u) {
         return SP16_HAL_OK;
     }
-
 #if defined(__linux__)
-    if (alsa->fd_ak4458_0p < 0) {
+    if (!alsa->streams_started) {
+        const sp16_hal_status_t st = sp16_hw_alsa_start_streams(alsa);
+        if (st != SP16_HAL_OK) {
+            return st;
+        }
+    }
+    return sp16_alsa_stream_write(&alsa->ak4458_0p, interleaved, frames, out_xruns);
+#else
+    (void)out_xruns;
+    return SP16_HAL_ERR_UNSUPPORTED;
+#endif
+}
+
+sp16_hal_status_t sp16_hw_alsa_write_ak4452_phones(
+    sp16_hw_alsa_t *alsa,
+    const int32_t *interleaved_s24,
+    uint32_t frames,
+    uint32_t *out_xruns)
+{
+    if (alsa == NULL || interleaved_s24 == NULL) {
         return SP16_HAL_ERR_INVALID_ARG;
     }
-
-    uint32_t written = 0u;
-    uint32_t remaining = frames;
-    int xrun_recoveries = 0;
-
-    while (remaining > 0u) {
-        struct snd_xferi xfer;
-        memset(&xfer, 0, sizeof(xfer));
-        const int16_t *chunk =
-            interleaved + (size_t)written * (size_t)SP16_HW_ALSA_TDM16_CHANNELS;
-        xfer.buf = (void *)(uintptr_t)(const void *)chunk;
-        xfer.frames = (snd_pcm_uframes_t)remaining;
-        xfer.result = 0;
-
-        const int rc = ioctl(alsa->fd_ak4458_0p, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xfer);
-        if (rc < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            if (errno == EPIPE && xrun_recoveries < 4) {
-                ++xrun_recoveries;
-                if (out_xruns != NULL) {
-                    *out_xruns += 1u;
-                }
-                if (sp16_hw_ioctl_u32_retry(
-                        alsa->fd_ak4458_0p,
-                        SNDRV_PCM_IOCTL_PREPARE,
-                        0u) < 0) {
-                    return SP16_HAL_ERR_SYS;
-                }
-                continue;
-            }
-            return SP16_HAL_ERR_SYS;
-        }
-
-        if (xfer.result <= 0) {
-            return SP16_HAL_ERR_SYS;
-        }
-        const uint32_t done = (uint32_t)xfer.result;
-        if (done > remaining) {
-            return SP16_HAL_ERR_SYS;
-        }
-        written += done;
-        remaining -= done;
+    if (frames == 0u) {
+        return SP16_HAL_OK;
     }
+#if defined(__linux__)
+    if (!alsa->streams_started) {
+        const sp16_hal_status_t st = sp16_hw_alsa_start_streams(alsa);
+        if (st != SP16_HAL_OK) {
+            return st;
+        }
+    }
+    return sp16_alsa_stream_write(&alsa->ak4452_0p, interleaved_s24, frames, out_xruns);
+#else
+    (void)out_xruns;
+    return SP16_HAL_ERR_UNSUPPORTED;
+#endif
+}
 
-    return SP16_HAL_OK;
+sp16_hal_status_t sp16_hw_alsa_read_ak4452_linein(
+    sp16_hw_alsa_t *alsa,
+    int32_t *interleaved_s24,
+    uint32_t frames,
+    uint32_t *out_xruns)
+{
+    if (alsa == NULL || interleaved_s24 == NULL) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+    if (frames == 0u) {
+        return SP16_HAL_OK;
+    }
+#if defined(__linux__)
+    if (!alsa->streams_started) {
+        const sp16_hal_status_t st = sp16_hw_alsa_start_streams(alsa);
+        if (st != SP16_HAL_OK) {
+            return st;
+        }
+    }
+    return sp16_alsa_stream_read(&alsa->ak4452_0c, interleaved_s24, frames, out_xruns);
+#else
+    (void)out_xruns;
+    return SP16_HAL_ERR_UNSUPPORTED;
+#endif
+}
+
+sp16_hal_status_t sp16_hw_alsa_write_ak4452_p6_send(
+    sp16_hw_alsa_t *alsa,
+    const int32_t *interleaved_s24,
+    uint32_t frames,
+    uint32_t *out_xruns)
+{
+    if (alsa == NULL || interleaved_s24 == NULL) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+    if (frames == 0u) {
+        return SP16_HAL_OK;
+    }
+#if defined(__linux__)
+    if (!alsa->streams_started) {
+        const sp16_hal_status_t st = sp16_hw_alsa_start_streams(alsa);
+        if (st != SP16_HAL_OK) {
+            return st;
+        }
+    }
+    return sp16_alsa_stream_write(&alsa->ak4452_1p, interleaved_s24, frames, out_xruns);
+#else
+    (void)out_xruns;
+    return SP16_HAL_ERR_UNSUPPORTED;
+#endif
+}
+
+sp16_hal_status_t sp16_hw_alsa_read_ak4452_p6_return(
+    sp16_hw_alsa_t *alsa,
+    int32_t *interleaved_s24,
+    uint32_t frames,
+    uint32_t *out_xruns)
+{
+    if (alsa == NULL || interleaved_s24 == NULL) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+    if (frames == 0u) {
+        return SP16_HAL_OK;
+    }
+#if defined(__linux__)
+    if (!alsa->streams_started) {
+        const sp16_hal_status_t st = sp16_hw_alsa_start_streams(alsa);
+        if (st != SP16_HAL_OK) {
+            return st;
+        }
+    }
+    return sp16_alsa_stream_read(&alsa->ak4452_1c, interleaved_s24, frames, out_xruns);
 #else
     (void)out_xruns;
     return SP16_HAL_ERR_UNSUPPORTED;
@@ -1853,7 +3800,7 @@ int32_t sp16_hw_alsa_fd(const sp16_hw_alsa_t *alsa)
     if (alsa == NULL) {
         return -1;
     }
-    return alsa->fd_ak4458_0p;
+    return alsa->ak4458_0p.fd;
 }
 
 void sp16_hw_alsa_close(sp16_hw_alsa_t *alsa)
@@ -1866,15 +3813,16 @@ void sp16_hw_alsa_close(sp16_hw_alsa_t *alsa)
     /* Mandatory RED-09 slave-first teardown order:
      * ak4452,1c -> ak4452,1p -> ak4452,0c -> ak4452,0p -> ak4458,0p.
      */
-    sp16_alsa_drop_and_close_fd(&alsa->fd_ak4452_1c);
-    sp16_alsa_drop_and_close_fd(&alsa->fd_ak4452_1p);
-    sp16_alsa_drop_and_close_fd(&alsa->fd_ak4452_0c);
-    sp16_alsa_drop_and_close_fd(&alsa->fd_ak4452_0p);
-    sp16_alsa_drop_and_close_fd(&alsa->fd_ak4458_0p);
+    sp16_alsa_drop_and_close_stream(&alsa->ak4452_1c);
+    sp16_alsa_drop_and_close_stream(&alsa->ak4452_1p);
+    sp16_alsa_drop_and_close_stream(&alsa->ak4452_0c);
+    sp16_alsa_drop_and_close_stream(&alsa->ak4452_0p);
+    sp16_alsa_drop_and_close_stream(&alsa->ak4458_0p);
 #endif
     alsa->rate_hz = 0u;
     alsa->period_frames = 0u;
     alsa->periods = 0u;
+    alsa->streams_started = false;
     sp16_hw_release_slot(&alsa->in_use);
 }
 
@@ -1964,7 +3912,7 @@ sp16_hal_status_t sp16_hw_backlight_set_step(const char *dir_path, uint8_t step)
 }
 
 /* -------------------------------------------------------------------------
- * 6. Real-Time SCHED_FIFO Scheduling & Monotonic Microsecond Sleep
+ * 6. Real-Time SCHED_FIFO, Sleep, Thermal & USB Over-Current Telemetry
  * ------------------------------------------------------------------------- */
 
 sp16_hal_status_t sp16_hw_rt_set_fifo(int32_t prio)
@@ -2015,6 +3963,557 @@ sp16_hal_status_t sp16_hw_sleep_us(uint32_t us)
             req = rem;
             continue;
         }
+        return SP16_HAL_ERR_SYS;
+    }
+    return SP16_HAL_OK;
+#else
+    return SP16_HAL_ERR_UNSUPPORTED;
+#endif
+}
+
+sp16_hal_status_t sp16_hw_parse_thermal_millic_buf(
+    const char *buf,
+    size_t len,
+    int32_t *out_millic)
+{
+    if (buf == NULL || out_millic == NULL || len == 0u) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+
+    size_t i = 0u;
+    while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) {
+        ++i;
+    }
+    if (i >= len) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+
+    bool neg = false;
+    if (buf[i] == '-') {
+        neg = true;
+        ++i;
+    } else if (buf[i] == '+') {
+        ++i;
+    }
+
+    if (i >= len || buf[i] < '0' || buf[i] > '9') {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+
+    int64_t acc = 0;
+    while (i < len && buf[i] >= '0' && buf[i] <= '9') {
+        acc = acc * 10 + (int64_t)(buf[i] - '0');
+        if (acc > 1000000) {
+            return SP16_HAL_ERR_INVALID_ARG;
+        }
+        ++i;
+    }
+
+    while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) {
+        ++i;
+    }
+    if (i < len) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+
+    int64_t val = neg ? -acc : acc;
+    /* Auto-scale whole degrees C (|val| < 1000) to millidegrees C. */
+    if (val > -1000 && val < 1000) {
+        val *= 1000;
+    }
+    if (val < (int64_t)SP16_HW_THERMAL_MIN_MILLIC ||
+        val > (int64_t)SP16_HW_THERMAL_MAX_MILLIC) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+
+    *out_millic = (int32_t)val;
+    return SP16_HAL_OK;
+}
+
+sp16_hal_status_t sp16_hw_read_thermal_millic(
+    const char *sysfs_path,
+    int32_t *out_millic)
+{
+    if (out_millic == NULL) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+    const char *eff_path =
+        (sysfs_path != NULL && sysfs_path[0] != '\0') ? sysfs_path : SP16_HW_THERMAL_DEFAULT_PATH;
+    if (sp16_hal_is_forbidden_device_path(eff_path)) {
+        return SP16_HAL_ERR_FORBIDDEN_PATH;
+    }
+
+#if defined(__linux__)
+    const int fd = open(eff_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return SP16_HAL_ERR_SYS;
+    }
+    char buf[64];
+    const ssize_t n = sp16_hw_read_bounded(fd, buf, sizeof(buf) - 1u);
+    (void)close(fd);
+    if (n <= 0) {
+        return SP16_HAL_ERR_SYS;
+    }
+    return sp16_hw_parse_thermal_millic_buf(buf, (size_t)n, out_millic);
+#else
+    return SP16_HAL_ERR_UNSUPPORTED;
+#endif
+}
+
+sp16_hal_status_t sp16_hw_read_usb_overcurrent(
+    const char *gpiochip_path,
+    uint32_t line,
+    bool *out_fault)
+{
+    if (out_fault == NULL) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+    const bool use_default_gpio = (gpiochip_path == NULL || gpiochip_path[0] == '\0');
+    const char *req_chip = use_default_gpio ? SP16_HW_GPIO_USB_OC_CHIP : gpiochip_path;
+    const uint32_t req_line = use_default_gpio ? SP16_HW_GPIO_USB_OC_LINE : line;
+
+    if (sp16_hal_is_forbidden_device_path(req_chip) ||
+        sp16_hw_gpio_chip_line_is_forbidden(req_chip, req_line)) {
+        return SP16_HAL_ERR_FORBIDDEN_PATH;
+    }
+
+#if defined(__linux__)
+    if (req_line >= GPIO_V2_LINES_MAX) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+
+    char resolved_chip[SP16_HW_PATH_MAX];
+    const char *eff_chip = req_chip;
+    uint32_t eff_line = req_line;
+    if (use_default_gpio) {
+        uint32_t found_off = SP16_HW_GPIO_USB_OC_LINE;
+        if (sp16_hw_gpio_find_line(
+                "USBPWR_OC",
+                SP16_HW_GPIO_LABEL_GPIO4,
+                SP16_HW_GPIO_USB_OC_LINE,
+                resolved_chip,
+                sizeof(resolved_chip),
+                &found_off) == SP16_HAL_OK) {
+            eff_chip = resolved_chip;
+            eff_line = found_off;
+        }
+    }
+
+    if (sp16_hal_is_forbidden_device_path(eff_chip) ||
+        sp16_hw_gpio_chip_line_is_forbidden(eff_chip, eff_line)) {
+        return SP16_HAL_ERR_FORBIDDEN_PATH;
+    }
+
+    const int chip_fd = open(eff_chip, O_RDWR | O_CLOEXEC);
+    if (chip_fd < 0) {
+        return SP16_HAL_ERR_SYS;
+    }
+
+    if (sp16_hw_chip_fd_line_is_forbidden(chip_fd, eff_line)) {
+        (void)close(chip_fd);
+        return SP16_HAL_ERR_FORBIDDEN_PATH;
+    }
+
+    struct gpio_v2_line_request req;
+    memset(&req, 0, sizeof(req));
+    req.offsets[0] = eff_line;
+    req.num_lines = 1u;
+    req.config.flags = GPIO_V2_LINE_FLAG_INPUT;
+    memcpy(req.consumer, "sp16-usb-oc", 12u);
+
+    const int line_rc = sp16_hw_ioctl_retry(chip_fd, GPIO_V2_GET_LINE_IOCTL, &req);
+    (void)close(chip_fd);
+    if (line_rc < 0 || req.fd < 0) {
+        return SP16_HAL_ERR_SYS;
+    }
+
+    struct gpio_v2_line_values vals;
+    memset(&vals, 0, sizeof(vals));
+    vals.mask = 1ULL;
+    const int get_rc = sp16_hw_ioctl_retry(req.fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &vals);
+    (void)close(req.fd);
+    if (get_rc < 0) {
+        return SP16_HAL_ERR_SYS;
+    }
+
+    /* IC502 TPS2557DRB USBPWR_OC (GPIO4_IO14 pin 110) is active-LOW fault (0 = over-current). */
+    *out_fault = ((vals.bits & 1ULL) == 0ULL);
+    return SP16_HAL_OK;
+#else
+    return SP16_HAL_ERR_UNSUPPORTED;
+#endif
+}
+
+/* -------------------------------------------------------------------------
+ * 7. Zero-Dependency Linux OS System Helpers (dlopen, statvfs, futex, sched)
+ * ------------------------------------------------------------------------- */
+
+void *sp16_sys_dlopen(const char *path, bool global_syms)
+{
+    if (path == NULL || path[0] == '\0') {
+        return NULL;
+    }
+    if (sp16_hal_is_forbidden_device_path(path)) {
+        return NULL;
+    }
+#if defined(__linux__)
+    const int flags = RTLD_NOW | (global_syms ? RTLD_GLOBAL : RTLD_LOCAL);
+    return dlopen(path, flags);
+#else
+    (void)global_syms;
+    return NULL;
+#endif
+}
+
+void *sp16_sys_dlsym(void *handle, const char *symbol)
+{
+    if (handle == NULL || symbol == NULL || symbol[0] == '\0') {
+        return NULL;
+    }
+#if defined(__linux__)
+    return dlsym(handle, symbol);
+#else
+    return NULL;
+#endif
+}
+
+sp16_hal_status_t sp16_sys_dlclose(void *handle)
+{
+    if (handle == NULL) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+#if defined(__linux__)
+    return (dlclose(handle) == 0) ? SP16_HAL_OK : SP16_HAL_ERR_SYS;
+#else
+    return SP16_HAL_ERR_UNSUPPORTED;
+#endif
+}
+
+sp16_hal_status_t sp16_sys_statvfs_bytes(
+    const char *path,
+    uint64_t *out_avail_bytes,
+    uint64_t *out_total_bytes)
+{
+    if (path == NULL || path[0] == '\0' ||
+        (out_avail_bytes == NULL && out_total_bytes == NULL)) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+    if (sp16_hal_is_forbidden_device_path(path)) {
+        return SP16_HAL_ERR_FORBIDDEN_PATH;
+    }
+
+#if defined(__linux__)
+    struct statvfs st;
+    memset(&st, 0, sizeof(st));
+    if (statvfs(path, &st) != 0) {
+        return SP16_HAL_ERR_SYS;
+    }
+
+    const uint64_t unit = (st.f_frsize > 0u) ? (uint64_t)st.f_frsize : (uint64_t)st.f_bsize;
+    if (out_avail_bytes != NULL) {
+        const uint64_t bavail = (uint64_t)st.f_bavail;
+        if (unit > 0u && bavail > (UINT64_MAX / unit)) {
+            *out_avail_bytes = UINT64_MAX;
+        } else {
+            *out_avail_bytes = bavail * unit;
+        }
+    }
+    if (out_total_bytes != NULL) {
+        const uint64_t blocks = (uint64_t)st.f_blocks;
+        if (unit > 0u && blocks > (UINT64_MAX / unit)) {
+            *out_total_bytes = UINT64_MAX;
+        } else {
+            *out_total_bytes = blocks * unit;
+        }
+    }
+    return SP16_HAL_OK;
+#else
+    return SP16_HAL_ERR_UNSUPPORTED;
+#endif
+}
+
+int32_t sp16_sys_futex_wait(
+    const uint32_t *word,
+    uint32_t expected,
+    uint32_t timeout_us)
+{
+    if (word == NULL) {
+        return (int32_t)SP16_HAL_ERR_INVALID_ARG;
+    }
+#if defined(__linux__)
+    long rc = -1;
+#if defined(SYS_futex_time64)
+    struct {
+        int64_t tv_sec;
+        int64_t tv_nsec;
+    } ts64;
+    const void *ts64_ptr = NULL;
+    if (timeout_us > 0u) {
+        ts64.tv_sec = (int64_t)(timeout_us / 1000000u);
+        ts64.tv_nsec = (int64_t)((timeout_us % 1000000u) * 1000u);
+        ts64_ptr = &ts64;
+    }
+    rc = syscall(
+        SYS_futex_time64,
+        (uint32_t *)(uintptr_t)word,
+        FUTEX_WAIT_PRIVATE,
+        expected,
+        ts64_ptr,
+        NULL,
+        0);
+#if defined(SYS_futex)
+    if (rc < 0 && errno == ENOSYS) {
+        struct {
+            long tv_sec;
+            long tv_nsec;
+        } ts32;
+        const void *ts32_ptr = NULL;
+        if (timeout_us > 0u) {
+            ts32.tv_sec = (long)(timeout_us / 1000000u);
+            ts32.tv_nsec = (long)((timeout_us % 1000000u) * 1000u);
+            ts32_ptr = &ts32;
+        }
+        rc = syscall(
+            SYS_futex,
+            (uint32_t *)(uintptr_t)word,
+            FUTEX_WAIT_PRIVATE,
+            expected,
+            ts32_ptr,
+            NULL,
+            0);
+    }
+#endif
+#elif defined(SYS_futex)
+    struct {
+        long tv_sec;
+        long tv_nsec;
+    } ts;
+    const void *ts_ptr = NULL;
+    if (timeout_us > 0u) {
+        ts.tv_sec = (long)(timeout_us / 1000000u);
+        ts.tv_nsec = (long)((timeout_us % 1000000u) * 1000u);
+        ts_ptr = &ts;
+    }
+    rc = syscall(
+        SYS_futex,
+        (uint32_t *)(uintptr_t)word,
+        FUTEX_WAIT_PRIVATE,
+        expected,
+        ts_ptr,
+        NULL,
+        0);
+#else
+    (void)expected;
+    (void)timeout_us;
+    return (int32_t)SP16_HAL_ERR_UNSUPPORTED;
+#endif
+    if (rc == 0) {
+        return SP16_FUTEX_WOKEN;
+    }
+    if (errno == EAGAIN) {
+        return SP16_FUTEX_VALUE_CHANGED;
+    }
+    if (errno == ETIMEDOUT) {
+        return SP16_FUTEX_TIMED_OUT;
+    }
+    if (errno == EINTR) {
+        return SP16_FUTEX_WOKEN;
+    }
+    return (int32_t)SP16_HAL_ERR_SYS;
+#else
+    (void)expected;
+    (void)timeout_us;
+    return (int32_t)SP16_HAL_ERR_UNSUPPORTED;
+#endif
+}
+
+int32_t sp16_sys_futex_wake(const uint32_t *word, uint32_t max_waiters)
+{
+    if (word == NULL) {
+        return (int32_t)SP16_HAL_ERR_INVALID_ARG;
+    }
+    if (max_waiters == 0u) {
+        return 0;
+    }
+#if defined(__linux__)
+    const int capped = (max_waiters > (uint32_t)INT32_MAX) ? INT32_MAX : (int)max_waiters;
+    long rc = -1;
+#if defined(SYS_futex_time64)
+    rc = syscall(
+        SYS_futex_time64,
+        (uint32_t *)(uintptr_t)word,
+        FUTEX_WAKE_PRIVATE,
+        capped,
+        NULL,
+        NULL,
+        0);
+#if defined(SYS_futex)
+    if (rc < 0 && errno == ENOSYS) {
+        rc = syscall(
+            SYS_futex,
+            (uint32_t *)(uintptr_t)word,
+            FUTEX_WAKE_PRIVATE,
+            capped,
+            NULL,
+            NULL,
+            0);
+    }
+#endif
+#elif defined(SYS_futex)
+    rc = syscall(
+        SYS_futex,
+        (uint32_t *)(uintptr_t)word,
+        FUTEX_WAKE_PRIVATE,
+        capped,
+        NULL,
+        NULL,
+        0);
+#else
+    (void)capped;
+    return (int32_t)SP16_HAL_ERR_UNSUPPORTED;
+#endif
+    if (rc < 0) {
+        return (int32_t)SP16_HAL_ERR_SYS;
+    }
+    return (int32_t)rc;
+#else
+    return (int32_t)SP16_HAL_ERR_UNSUPPORTED;
+#endif
+}
+
+sp16_hal_status_t sp16_sys_sched_set_fifo(int32_t prio)
+{
+    return sp16_hw_rt_set_fifo(prio);
+}
+
+sp16_hal_status_t sp16_sys_sched_set_other(void)
+{
+#if defined(__linux__)
+    struct sched_param sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.sched_priority = 0;
+    if (sched_setscheduler(0, SCHED_OTHER, &sp) != 0) {
+        return SP16_HAL_ERR_SYS;
+    }
+    return SP16_HAL_OK;
+#else
+    return SP16_HAL_ERR_UNSUPPORTED;
+#endif
+}
+
+static sp16_hal_status_t sp16_sys_validate_mountpoint(const char *mountpoint)
+{
+    if (mountpoint == NULL || mountpoint[0] != '/') {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+    const size_t len = strlen(mountpoint);
+    if (len == 0u || len >= SP16_HW_PATH_MAX || strstr(mountpoint, "..") != NULL) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+    if (sp16_hal_is_forbidden_device_path(mountpoint)) {
+        return SP16_HAL_ERR_FORBIDDEN_PATH;
+    }
+    return SP16_HAL_OK;
+}
+
+sp16_hal_status_t sp16_sys_sync_all(void)
+{
+#if defined(__linux__)
+    sync();
+    return SP16_HAL_OK;
+#else
+    return SP16_HAL_ERR_UNSUPPORTED;
+#endif
+}
+
+sp16_hal_status_t sp16_sys_remount_readonly(const char *mountpoint)
+{
+    const sp16_hal_status_t v = sp16_sys_validate_mountpoint(mountpoint);
+    if (v != SP16_HAL_OK) {
+        return v;
+    }
+#if defined(__linux__)
+    if (mount(NULL, mountpoint, NULL, (unsigned long)(MS_REMOUNT | MS_RDONLY), NULL) != 0) {
+        return SP16_HAL_ERR_SYS;
+    }
+    return SP16_HAL_OK;
+#else
+    return SP16_HAL_ERR_UNSUPPORTED;
+#endif
+}
+
+sp16_hal_status_t sp16_sys_remount_readwrite(const char *mountpoint)
+{
+    const sp16_hal_status_t v = sp16_sys_validate_mountpoint(mountpoint);
+    if (v != SP16_HAL_OK) {
+        return v;
+    }
+#if defined(__linux__)
+    if (mount(NULL, mountpoint, NULL, (unsigned long)MS_REMOUNT, NULL) != 0) {
+        return SP16_HAL_ERR_SYS;
+    }
+    return SP16_HAL_OK;
+#else
+    return SP16_HAL_ERR_UNSUPPORTED;
+#endif
+}
+
+sp16_hal_status_t sp16_sys_umount_clean(const char *mountpoint)
+{
+    const sp16_hal_status_t v = sp16_sys_validate_mountpoint(mountpoint);
+    if (v != SP16_HAL_OK) {
+        return v;
+    }
+#if defined(__linux__)
+    /* Clean umount ONLY (flags == 0); lazy detach is strictly prohibited on FAT32/eMMC. */
+    if (umount2(mountpoint, 0) != 0) {
+        return SP16_HAL_ERR_SYS;
+    }
+    return SP16_HAL_OK;
+#else
+    return SP16_HAL_ERR_UNSUPPORTED;
+#endif
+}
+
+sp16_hal_status_t sp16_sys_usb_gadget_set_lun(
+    const char *lun_file,
+    const char *backing_partition)
+{
+    if (lun_file == NULL || lun_file[0] != '/' || backing_partition == NULL) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+    const size_t lun_len = strlen(lun_file);
+    if (lun_len == 0u || lun_len >= SP16_HW_PATH_MAX || strstr(lun_file, "..") != NULL) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+    if (sp16_hal_is_forbidden_device_path(lun_file)) {
+        return SP16_HAL_ERR_FORBIDDEN_PATH;
+    }
+    /* Strictly validate backing partition (empty "" = unbind, else partition-only /dev/mmcblkNpM or /dev/sdXN). */
+    if (!sp16_hal_is_valid_usb_lun_backing(backing_partition)) {
+        return SP16_HAL_ERR_FORBIDDEN_PATH;
+    }
+
+#if defined(__linux__)
+    const int fd = open(lun_file, O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return SP16_HAL_ERR_SYS;
+    }
+
+    char payload[80];
+    const size_t blen = strlen(backing_partition);
+    if (blen + 1u > sizeof(payload)) {
+        (void)close(fd);
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+    if (blen > 0u) {
+        memcpy(payload, backing_partition, blen);
+    }
+    payload[blen] = '\n';
+
+    const bool ok = sp16_hw_write_all(fd, payload, blen + 1u);
+    const int close_rc = close(fd);
+    if (!ok || close_rc != 0) {
         return SP16_HAL_ERR_SYS;
     }
     return SP16_HAL_OK;

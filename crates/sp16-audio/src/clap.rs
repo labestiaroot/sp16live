@@ -582,6 +582,24 @@ pub trait ClapProcessor: Send {
     /// Release a MIDI note (`Instrument` plugins).
     fn note_off(&mut self, _note: u8) {}
 
+    /// Update live host transport (`tempo_bpm`, `is_playing`, `song_pos_beats`) before `process()` (zero alloc).
+    fn set_transport(&mut self, _tempo_bpm: f64, _is_playing: bool, _song_pos_beats: f64) {}
+
+    /// Invoke pending `on_main_thread()` / flush callbacks requested via `ClapHost` (strictly off-RT!).
+    fn pump_main_thread_callbacks(&mut self) -> bool {
+        false
+    }
+
+    /// Returns `true` when this plugin currently has an active ringing tail or sustaining note
+    /// (prevents muted-rack zero-cost gate from prematurely sleeping an active CLAP tail!).
+    fn has_active_tail(&self) -> bool {
+        false
+    }
+
+    /// Lock-free notification invoked immediately when the plugin is quarantined so its backing
+    /// DSO can be permanently pinned against `entry.deinit()` / `dlclose()`.
+    fn on_quarantined(&mut self) {}
+
     /// Reset internal DSP state without allocating.
     fn reset(&mut self) {}
 
@@ -763,6 +781,38 @@ impl ClapSlotRuntime {
         self.overrun_threshold_us = threshold_us.max(1);
     }
 
+    /// Update live host transport (`tempo_bpm`, `is_playing`, `song_pos_beats`) on the plugin (0 allocs).
+    #[inline]
+    pub fn set_transport(&mut self, tempo_bpm: f64, is_playing: bool, song_pos_beats: f64) {
+        if self.bypassed || self.auto_bypassed || self.quarantined {
+            return;
+        }
+        if let Some(proc_box) = self.processor.as_mut() {
+            proc_box.set_transport(tempo_bpm, is_playing, song_pos_beats);
+        }
+    }
+
+    /// Dispatch any pending `request_callback -> on_main_thread()` callbacks (strictly off-RT!).
+    pub fn pump_main_thread_callbacks(&mut self) -> bool {
+        if self.quarantined {
+            return false;
+        }
+        self.processor
+            .as_mut()
+            .is_some_and(|proc_box| proc_box.pump_main_thread_callbacks())
+    }
+
+    /// Returns `true` when this hosted plugin is active and currently has a ringing tail/note.
+    #[inline]
+    pub fn has_active_tail(&self) -> bool {
+        if self.bypassed || self.auto_bypassed || self.quarantined {
+            return false;
+        }
+        self.processor
+            .as_ref()
+            .is_some_and(|proc_box| proc_box.has_active_tail())
+    }
+
     /// Snapshot opaque `clap.state` bytes (off-RT). Returns preserved placeholder bytes if missing.
     pub fn snapshot_state(&mut self) -> &[u8] {
         if let Some(proc_box) = self.processor.as_ref() {
@@ -833,7 +883,8 @@ impl ClapSlotRuntime {
         let Some(reason) = self.quarantine_reason else {
             return Ok(false);
         };
-        if let Some(proc_box) = self.processor.take() {
+        if let Some(mut proc_box) = self.processor.take() {
+            proc_box.on_quarantined();
             ledger.quarantine_processor(
                 budget,
                 self.plugin_id.clone(),
@@ -955,6 +1006,9 @@ impl ClapSlotRuntime {
         }
 
         if newly_quarantined {
+            if let Some(proc_box) = self.processor.as_mut() {
+                proc_box.on_quarantined();
+            }
             *left = dry_l;
             *right = dry_r;
             return ClapBlockOutcome {
@@ -1083,6 +1137,10 @@ impl ClapProcessor for ClapSynthOsc {
 
     fn note_off(&mut self, _note: u8) {
         self.gate = false;
+    }
+
+    fn has_active_tail(&self) -> bool {
+        self.gate || self.env > 1e-6
     }
 
     fn reset(&mut self) {
@@ -1276,5 +1334,505 @@ impl ClapProcessor for ClapFaultyPlugin {
             ClapFaultMode::BlockOverrunUs(us) => Some(us),
             _ => None,
         }
+    }
+}
+
+// ============================================================================
+// Disjoint Per-Rack & Global Bus Lock-Free CLAP Host Pool (`0` Global Spinlock!)
+// ============================================================================
+
+/// Maximum simultaneously hosted live CLAP plugin instances (Instruments + FX) inside `AudioEngine`.
+pub const MAX_CLAP_SLOTS: usize = 32;
+
+const GLOBAL_BUS_CLAP_SLOTS: usize = 10; // Send A (0..3) + Send B (3..6) + Master (6..10)
+const RACK_KEY_EMPTY: u16 = 0xFFFF;
+
+/// Binding address of a hosted [`ClapSlotRuntime`] inside [`ClapHostPool`].
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum ClapSlotBinding {
+    TrackInstrument {
+        rack: sp16_core::RackId,
+        track: sp16_core::TrackId,
+    },
+    Fx(sp16_core::FxSlotTarget),
+}
+
+#[inline]
+const fn encode_rack_local_key(binding: ClapSlotBinding) -> Option<(usize, u16)> {
+    match binding {
+        ClapSlotBinding::TrackInstrument { rack, track } => {
+            Some((rack.index(), (1u16 << 8) | (track.get() as u16)))
+        }
+        ClapSlotBinding::Fx(sp16_core::FxSlotTarget::Track { rack, track, slot }) => Some((
+            rack.index(),
+            (2u16 << 8) | ((track.get() as u16) << 2) | ((slot.get() as u16) & 0x3),
+        )),
+        ClapSlotBinding::Fx(sp16_core::FxSlotTarget::RackBus { rack, slot }) => {
+            Some((rack.index(), (3u16 << 8) | ((slot.get() as u16) & 0x3)))
+        }
+        ClapSlotBinding::Fx(sp16_core::FxSlotTarget::SendBus { .. })
+        | ClapSlotBinding::Fx(sp16_core::FxSlotTarget::Master { .. }) => None,
+    }
+}
+
+#[inline]
+const fn global_bus_slot_index(binding: ClapSlotBinding) -> Option<usize> {
+    match binding {
+        ClapSlotBinding::Fx(sp16_core::FxSlotTarget::SendBus { bus, slot }) => {
+            let b = bus.get() as usize;
+            let s = slot.get() as usize;
+            if b < 2 && s < 3 {
+                Some(b * 3 + s)
+            } else {
+                None
+            }
+        }
+        ClapSlotBinding::Fx(sp16_core::FxSlotTarget::Master { slot }) => {
+            let s = slot.get() as usize;
+            if s < 4 {
+                Some(6 + s)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Strictly rack-local CLAP bank ensuring Core 3 and Core 1 `ForkJoin` workers processing
+/// disjoint racks NEVER contend on any shared spinlock or binding array!
+struct RackClapBank {
+    active_count: std::sync::atomic::AtomicUsize,
+    inst_mask: std::sync::atomic::AtomicU16,
+    track_fx_mask: [std::sync::atomic::AtomicU8; sp16_core::TRACK_COUNT],
+    rack_fx_mask: std::sync::atomic::AtomicU8,
+    slot_keys: [std::sync::atomic::AtomicU16; MAX_CLAP_SLOTS],
+    slots: Box<[crate::rack_cell::RackCell<Option<ClapSlotRuntime>>]>,
+}
+
+impl RackClapBank {
+    fn new() -> Self {
+        let mut slots = Vec::with_capacity(MAX_CLAP_SLOTS);
+        for _ in 0..MAX_CLAP_SLOTS {
+            slots.push(crate::rack_cell::RackCell::new(None));
+        }
+        Self {
+            active_count: std::sync::atomic::AtomicUsize::new(0),
+            inst_mask: std::sync::atomic::AtomicU16::new(0),
+            track_fx_mask: core::array::from_fn(|_| std::sync::atomic::AtomicU8::new(0)),
+            rack_fx_mask: std::sync::atomic::AtomicU8::new(0),
+            slot_keys: core::array::from_fn(|_| std::sync::atomic::AtomicU16::new(RACK_KEY_EMPTY)),
+            slots: slots.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn has_binding_fast(&self, binding: ClapSlotBinding) -> bool {
+        use std::sync::atomic::Ordering;
+        if self.active_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        match binding {
+            ClapSlotBinding::TrackInstrument { track, .. } => {
+                (self.inst_mask.load(Ordering::Acquire) & (1u16 << track.index())) != 0
+            }
+            ClapSlotBinding::Fx(sp16_core::FxSlotTarget::Track { track, slot, .. }) => {
+                (self.track_fx_mask[track.index()].load(Ordering::Acquire) & (1u8 << slot.get()))
+                    != 0
+            }
+            ClapSlotBinding::Fx(sp16_core::FxSlotTarget::RackBus { slot, .. }) => {
+                (self.rack_fx_mask.load(Ordering::Acquire) & (1u8 << slot.get())) != 0
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn set_mask_bit(&self, binding: ClapSlotBinding, present: bool) {
+        use std::sync::atomic::Ordering;
+        match binding {
+            ClapSlotBinding::TrackInstrument { track, .. } => {
+                let bit = 1u16 << track.index();
+                if present {
+                    self.inst_mask.fetch_or(bit, Ordering::Release);
+                } else {
+                    self.inst_mask.fetch_and(!bit, Ordering::Release);
+                }
+            }
+            ClapSlotBinding::Fx(sp16_core::FxSlotTarget::Track { track, slot, .. }) => {
+                let bit = 1u8 << slot.get();
+                if present {
+                    self.track_fx_mask[track.index()].fetch_or(bit, Ordering::Release);
+                } else {
+                    self.track_fx_mask[track.index()].fetch_and(!bit, Ordering::Release);
+                }
+            }
+            ClapSlotBinding::Fx(sp16_core::FxSlotTarget::RackBus { slot, .. }) => {
+                let bit = 1u8 << slot.get();
+                if present {
+                    self.rack_fx_mask.fetch_or(bit, Ordering::Release);
+                } else {
+                    self.rack_fx_mask.fetch_and(!bit, Ordering::Release);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn find_key(&self, key: u16) -> Option<usize> {
+        use std::sync::atomic::Ordering;
+        for (i, k) in self.slot_keys.iter().enumerate() {
+            if k.load(Ordering::Acquire) == key {
+                return Some(i);
+            }
+        }
+        None
+    }
+}
+
+/// Pre-allocated lock-free pool of up to [`MAX_CLAP_SLOTS`] live CLAP plugin instances
+/// partitioned into **16 disjoint per-rack banks + a direct-indexed Send/Master bus bank**
+/// (zero global spinlock contention between Core 3 and Core 1, O(1) bitmask skip, 0 RT allocs!).
+pub struct ClapHostPool {
+    rack_banks: Box<[RackClapBank]>,
+    bus_slots: Box<[crate::rack_cell::RackCell<Option<ClapSlotRuntime>>]>,
+    bus_active_mask: std::sync::atomic::AtomicU16,
+    active_count: std::sync::atomic::AtomicUsize,
+}
+
+impl ClapHostPool {
+    pub fn new() -> Self {
+        let mut rack_banks = Vec::with_capacity(sp16_core::RACK_COUNT);
+        for _ in 0..sp16_core::RACK_COUNT {
+            rack_banks.push(RackClapBank::new());
+        }
+        let mut bus_slots = Vec::with_capacity(GLOBAL_BUS_CLAP_SLOTS);
+        for _ in 0..GLOBAL_BUS_CLAP_SLOTS {
+            bus_slots.push(crate::rack_cell::RackCell::new(None));
+        }
+        Self {
+            rack_banks: rack_banks.into_boxed_slice(),
+            bus_slots: bus_slots.into_boxed_slice(),
+            bus_active_mask: std::sync::atomic::AtomicU16::new(0),
+            active_count: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub const fn capacity(&self) -> usize {
+        MAX_CLAP_SLOTS
+    }
+
+    #[inline]
+    pub fn active_count(&self) -> usize {
+        self.active_count.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn rack_active_count(&self, rack: sp16_core::RackId) -> usize {
+        self.rack_banks[rack.index()]
+            .active_count
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn find_binding(&self, binding: ClapSlotBinding) -> Option<usize> {
+        if let Some((r, key)) = encode_rack_local_key(binding) {
+            let bank = &self.rack_banks[r];
+            if !bank.has_binding_fast(binding) {
+                return None;
+            }
+            return bank.find_key(key);
+        }
+        let b_idx = global_bus_slot_index(binding)?;
+        let mask = self
+            .bus_active_mask
+            .load(std::sync::atomic::Ordering::Acquire);
+        if (mask & (1u16 << b_idx)) != 0 {
+            Some(b_idx)
+        } else {
+            None
+        }
+    }
+
+    /// Install or replace a [`ClapSlotRuntime`] at `binding`, returning any displaced
+    /// old `ClapSlotRuntime` so callers can push it to `AudioEngine::retired_ring` instead of
+    /// dropping it on Core 3!
+    #[allow(clippy::result_large_err)]
+    pub fn insert_replacing(
+        &self,
+        binding: ClapSlotBinding,
+        runtime: ClapSlotRuntime,
+    ) -> Result<(usize, Option<ClapSlotRuntime>), ClapSlotRuntime> {
+        use std::sync::atomic::Ordering;
+
+        if let Some((r, key)) = encode_rack_local_key(binding) {
+            let bank = &self.rack_banks[r];
+            if let Some(existing_idx) = bank.find_key(key) {
+                let old = bank.slots[existing_idx]
+                    .borrow_mut_lockfree()
+                    .replace(runtime);
+                return Ok((existing_idx, old));
+            }
+            if self.active_count.load(Ordering::Acquire) >= MAX_CLAP_SLOTS {
+                return Err(runtime);
+            }
+            for i in 0..MAX_CLAP_SLOTS {
+                if bank.slot_keys[i].load(Ordering::Acquire) == RACK_KEY_EMPTY {
+                    *bank.slots[i].borrow_mut_lockfree() = Some(runtime);
+                    bank.slot_keys[i].store(key, Ordering::Release);
+                    bank.set_mask_bit(binding, true);
+                    bank.active_count.fetch_add(1, Ordering::AcqRel);
+                    self.active_count.fetch_add(1, Ordering::AcqRel);
+                    return Ok((i, None));
+                }
+            }
+            return Err(runtime);
+        }
+
+        let Some(b_idx) = global_bus_slot_index(binding) else {
+            return Err(runtime);
+        };
+        let mask = self.bus_active_mask.load(Ordering::Acquire);
+        let replacing = (mask & (1u16 << b_idx)) != 0;
+        if !replacing && self.active_count.load(Ordering::Acquire) >= MAX_CLAP_SLOTS {
+            return Err(runtime);
+        }
+        let old = self.bus_slots[b_idx].borrow_mut_lockfree().replace(runtime);
+        if !replacing {
+            self.bus_active_mask
+                .fetch_or(1u16 << b_idx, Ordering::Release);
+            self.active_count.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok((b_idx, old))
+    }
+
+    /// Install or replace a [`ClapSlotRuntime`] at `binding` (off-RT).
+    /// Returns the bank-local slot index or `None` if global pool capacity (`MAX_CLAP_SLOTS`) is full.
+    pub fn insert(&self, binding: ClapSlotBinding, runtime: ClapSlotRuntime) -> Option<usize> {
+        self.insert_replacing(binding, runtime)
+            .ok()
+            .map(|(idx, _old)| idx)
+    }
+
+    /// Remove and return the [`ClapSlotRuntime`] bound at `binding` (off-RT or zero-drop RT).
+    pub fn remove(&self, binding: ClapSlotBinding) -> Option<ClapSlotRuntime> {
+        use std::sync::atomic::Ordering;
+
+        if let Some((r, key)) = encode_rack_local_key(binding) {
+            let bank = &self.rack_banks[r];
+            let idx = bank.find_key(key)?;
+            bank.set_mask_bit(binding, false);
+            bank.slot_keys[idx].store(RACK_KEY_EMPTY, Ordering::Release);
+            bank.active_count.fetch_sub(1, Ordering::AcqRel);
+            self.active_count.fetch_sub(1, Ordering::AcqRel);
+            return bank.slots[idx].borrow_mut_lockfree().take();
+        }
+
+        let b_idx = global_bus_slot_index(binding)?;
+        let bit = 1u16 << b_idx;
+        if (self.bus_active_mask.load(Ordering::Acquire) & bit) == 0 {
+            return None;
+        }
+        self.bus_active_mask.fetch_and(!bit, Ordering::Release);
+        self.active_count.fetch_sub(1, Ordering::AcqRel);
+        self.bus_slots[b_idx].borrow_mut_lockfree().take()
+    }
+
+    /// Lock-free per-slot access strictly partitioned by rack/bus:
+    /// - O(1) atomic bitmask fast-skip (`0` cell touches when empty!)
+    /// - Zero global spinlock contention across Core 3 and Core 1 disjoint racks!
+    pub fn with_slot_lockfree<R>(
+        &self,
+        binding: ClapSlotBinding,
+        f: impl FnOnce(&mut ClapSlotRuntime) -> R,
+    ) -> Option<R> {
+        use std::sync::atomic::Ordering;
+
+        if let Some((r, key)) = encode_rack_local_key(binding) {
+            let bank = &self.rack_banks[r];
+            if !bank.has_binding_fast(binding) {
+                return None;
+            }
+            let idx = bank.find_key(key)?;
+            let mut guard = bank.slots[idx].borrow_mut_lockfree();
+            return guard.as_mut().map(f);
+        }
+
+        let b_idx = global_bus_slot_index(binding)?;
+        if (self.bus_active_mask.load(Ordering::Acquire) & (1u16 << b_idx)) == 0 {
+            return None;
+        }
+        let mut guard = self.bus_slots[b_idx].borrow_mut_lockfree();
+        guard.as_mut().map(f)
+    }
+
+    /// Update one remote-control knob (`0..6`) lock-free on the RT thread (zero alloc).
+    #[inline]
+    pub fn set_param(&self, binding: ClapSlotBinding, knob: u8, value: f32) -> bool {
+        self.with_slot_lockfree(binding, |rt| {
+            rt.set_remote_control(usize::from(knob), value)
+        })
+        .unwrap_or(false)
+    }
+
+    /// Update all 6 remote-control knobs lock-free on the RT thread (zero alloc).
+    #[inline]
+    pub fn set_params(&self, binding: ClapSlotBinding, values: [f32; 6]) -> bool {
+        self.with_slot_lockfree(binding, |rt| rt.set_remote_controls(values))
+            .is_some()
+    }
+
+    /// Toggle bypass lock-free on the RT thread (zero alloc).
+    #[inline]
+    pub fn set_bypass(&self, binding: ClapSlotBinding, bypassed: bool) -> bool {
+        self.with_slot_lockfree(binding, |rt| rt.set_bypass(bypassed))
+            .is_some()
+    }
+
+    /// Returns `true` iff NO hosted CLAP Instrument or FX on `rack` currently has an active
+    /// ringing tail or sustaining note (used by Muted-Rack Zero-Cost Gate `INV-V3-02`).
+    pub fn all_rack_tails_sleeping(&self, rack: sp16_core::RackId) -> bool {
+        use std::sync::atomic::Ordering;
+        let bank = &self.rack_banks[rack.index()];
+        if bank.active_count.load(Ordering::Acquire) == 0 {
+            return true;
+        }
+        for i in 0..MAX_CLAP_SLOTS {
+            if bank.slot_keys[i].load(Ordering::Acquire) != RACK_KEY_EMPTY {
+                if let Some(rt) = bank.slots[i].borrow_mut_lockfree().as_ref() {
+                    if rt.has_active_tail() {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Pump pending `on_main_thread()` callbacks across all active hosted CLAP instances
+    /// (call periodically from Core 0 main/UI thread, NEVER from Core 3!).
+    pub fn pump_all_main_thread_callbacks(&self) -> usize {
+        use std::sync::atomic::Ordering;
+        if self.active_count() == 0 {
+            return 0;
+        }
+        let mut pumped = 0usize;
+        for bank in self.rack_banks.iter() {
+            if bank.active_count.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            for i in 0..MAX_CLAP_SLOTS {
+                if bank.slot_keys[i].load(Ordering::Acquire) != RACK_KEY_EMPTY {
+                    if let Some(mut guard) = bank.slots[i].try_borrow_mut() {
+                        if let Some(rt) = guard.as_mut() {
+                            if rt.pump_main_thread_callbacks() {
+                                pumped += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let bmask = self.bus_active_mask.load(Ordering::Acquire);
+        if bmask != 0 {
+            for i in 0..GLOBAL_BUS_CLAP_SLOTS {
+                if (bmask & (1u16 << i)) != 0 {
+                    if let Some(mut guard) = self.bus_slots[i].try_borrow_mut() {
+                        if let Some(rt) = guard.as_mut() {
+                            if rt.pump_main_thread_callbacks() {
+                                pumped += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pumped
+    }
+
+    /// Reset all active CLAP instances (zero alloc).
+    pub fn reset_all(&self) {
+        use std::sync::atomic::Ordering;
+        for bank in self.rack_banks.iter() {
+            if bank.active_count.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            for i in 0..MAX_CLAP_SLOTS {
+                if bank.slot_keys[i].load(Ordering::Acquire) != RACK_KEY_EMPTY {
+                    if let Some(rt) = bank.slots[i].borrow_mut_lockfree().as_mut() {
+                        rt.reset();
+                    }
+                }
+            }
+        }
+        let bmask = self.bus_active_mask.load(Ordering::Acquire);
+        if bmask != 0 {
+            for i in 0..GLOBAL_BUS_CLAP_SLOTS {
+                if (bmask & (1u16 << i)) != 0 {
+                    if let Some(rt) = self.bus_slots[i].borrow_mut_lockfree().as_mut() {
+                        rt.reset();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Move all faulted/quarantined CLAP processors out of live slots into `ledger`'s
+    /// immortal `ManuallyDrop` store (off-RT), leaving their slots safely auto-bypassed.
+    pub fn sweep_quarantined(
+        &self,
+        ledger: &mut ClapQuarantineLedger,
+        budget: &MemoryBudget,
+        default_footprint_bytes: usize,
+    ) -> usize {
+        use std::sync::atomic::Ordering;
+        let mut moved = 0usize;
+        for bank in self.rack_banks.iter() {
+            if bank.active_count.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            for i in 0..MAX_CLAP_SLOTS {
+                if bank.slot_keys[i].load(Ordering::Acquire) != RACK_KEY_EMPTY {
+                    if let Some(rt) = bank.slots[i].borrow_mut_lockfree().as_mut() {
+                        if rt.is_quarantined()
+                            && !rt.is_missing()
+                            && matches!(
+                                rt.transfer_to_quarantine(ledger, budget, default_footprint_bytes),
+                                Ok(true)
+                            )
+                        {
+                            moved += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let bmask = self.bus_active_mask.load(Ordering::Acquire);
+        if bmask != 0 {
+            for i in 0..GLOBAL_BUS_CLAP_SLOTS {
+                if (bmask & (1u16 << i)) != 0 {
+                    if let Some(rt) = self.bus_slots[i].borrow_mut_lockfree().as_mut() {
+                        if rt.is_quarantined()
+                            && !rt.is_missing()
+                            && matches!(
+                                rt.transfer_to_quarantine(ledger, budget, default_footprint_bytes),
+                                Ok(true)
+                            )
+                        {
+                            moved += 1;
+                        }
+                    }
+                }
+            }
+        }
+        moved
+    }
+}
+
+impl Default for ClapHostPool {
+    fn default() -> Self {
+        Self::new()
     }
 }

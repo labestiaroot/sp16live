@@ -1,32 +1,54 @@
 #![no_std]
 #![deny(unsafe_code)]
 
+pub mod analysis;
 pub mod crossfade;
 pub mod envelope;
+pub mod flagship_fx;
 pub mod fx;
+pub mod fx_visual;
 pub mod lfo;
 pub mod math;
 pub mod mod_matrix;
 mod neon_ffi;
 pub mod prophet6;
 pub mod sampler;
+pub mod stretch;
 pub mod studio_fx;
 pub mod svf;
 pub mod wave_edit;
+pub mod xy_fx;
+pub use xy_fx::XyFxProcessor;
 
+pub use analysis::{
+    compute_overview_peaks, compute_overview_peaks_range, snap_to_zero_crossing, BpmDetector,
+    BpmEstimate, OnsetEnvelope, WaveformPeak, BPM_DETECT_MAX, BPM_DETECT_MIN, BPM_MAX_ONSET_FRAMES,
+    ONSET_HOP_SAMPLES, ONSET_WIN_SAMPLES,
+};
 pub use crossfade::{
     EqualPowerCrossfade, SelectorFade, FX_REORDER_XFADE_SAMPLES, SELECTOR_FADE_SAMPLES,
 };
 pub use envelope::{AhdsrEnvelope, AhdsrParams, AhdsrStage};
-pub use fx::{
-    FxParams, FxProcessor, FxSlotBinding, StockBitcrusherFx, StockChorusFx, StockDelayFx,
-    StockDriveFx, StockFilterFx, StockFxInstance, StockFxKind, StockReverbFx, StockStereoWidthFx,
-    TailState, CHORUS_RING_LEN, DELAY_RING_LEN, SILENCE_THRESHOLD_LINEAR,
+pub use flagship_fx::{
+    AutoFilterFx, BeatRepeatFx, FlangerFx, MasterLimiterFx, PhaserFx, UtilityFx, VintagePitchFx,
+    BEAT_REPEAT_RING_LEN, FLANGER_RING_LEN, LIMITER_LOOKAHEAD_SAMPLES, LIMITER_RING_LEN,
+    PHASER_STAGES, VINTAGE_PITCH_RING_LEN,
 };
-pub use lfo::{Lfo, LfoShape, LFO_MAX_RATE_HZ, LFO_MIN_RATE_HZ};
+pub use fx::{
+    CrusherFilterPos, FxParams, FxProcessor, FxSlotBinding, StockBitcrusherFx, StockChorusFx,
+    StockDelayFx, StockDriveFx, StockFilterFx, StockFxInstance, StockFxKind, StockReverbFx,
+    StockStereoWidthFx, TailState, CHORUS_RING_LEN, DELAY_RING_LEN, SILENCE_THRESHOLD_LINEAR,
+    STOCK_REVERB_PREDELAY_LEN,
+};
+pub use fx_visual::{
+    biquad_mag_db, eval_eq_curve_64, eval_reverb_decay_32, eval_svf_curve_64, walsh_hadamard_8,
+    DelayBuffer, DelayMode, FilterSlope, FxVisualSnapshot, TempoDivision, DELAY_4S_LEN,
+    DELAY_DIGITAL_XFADE_SAMPLES, DELAY_MAX_MS, FX_VISUAL_BINS, FX_VISUAL_CURVE_POINTS,
+};
+pub use lfo::{Lfo, LfoMode, LfoShape, LFO_DEFAULT_SMOOTH_HZ, LFO_MAX_RATE_HZ, LFO_MIN_RATE_HZ};
 pub use math::{
-    db_to_linear, equal_power_gains, linear_to_db, scrub_f32, scrub_non_finite_block,
-    scrub_stereo_block, semitones_to_ratio, F32_ABS_MASK, F32_EXP_MASK,
+    atan2_f32, db_to_linear, equal_power_gains, linear_to_db, scrub_f32, scrub_non_finite_block,
+    scrub_stereo_block, semitones_to_ratio, wrap_pi_f32, F32_ABS_MASK, F32_EXP_MASK,
 };
 pub use mod_matrix::{
     ModDest, ModEvalOutput, ModMatrixGrid, ModSlot, ModSource, ModSourcesInput, TrackModMatrix,
@@ -38,14 +60,22 @@ pub use prophet6::{
     recover_return_block, recover_return_block_in_place, signed_ping_correlation,
     Prophet6HandoffFade, P6_HANDOFF_SAMPLES, P6_LAG_SAMPLES, P6_RETURN_GAIN, P6_SEND_GAIN,
 };
-pub use sampler::{HermiteSamplerVoice, PlaybackMode, VoiceOwner, VOICE_STEAL_FADE_SAMPLES};
+pub use sampler::{
+    HermiteSamplerVoice, PlaybackMode, SamplerQuality, VoiceOwner, LOOP_SEAM_XFADE_FRAMES,
+    VOICE_STEAL_FADE_SAMPLES,
+};
 pub use sp16_core::{FxSlotId, FxSlotTarget, RackId, SendBusId, SoundTarget, TrackId};
+pub use stretch::{
+    fft_1024_in_place, PvocStretcher, ScratchScrubber, WsolaStretcher, PVOC_BINS, PVOC_FFT_SIZE,
+    PVOC_SYNTH_HOP, SCRATCH_DIR_XFADE_FRAMES, STRETCH_MAX_RATIO, STRETCH_MIN_RATIO,
+    WSOLA_SEARCH_DELTA, WSOLA_SYNTH_HOP, WSOLA_WIN_SIZE,
+};
 pub use studio_fx::{
     compute_spectrum_32, CompDetectorMode, DuckerMode, EqBandKind, EqBandParams, ReverbAlgo,
     SaturatorMode, SidechainCycleError, SidechainGraph, SidechainNode, StudioCompFx,
     StudioDuckerFx, StudioEqFx, StudioFxInstance, StudioFxKind, StudioMultiDelayFx,
-    StudioMultiReverbFx, StudioSaturatorFx, SIDECHAIN_NODE_COUNT, STUDIO_DELAY_RING_LEN,
-    STUDIO_REVERB_PREDELAY_LEN,
+    StudioMultiReverbFx, StudioSaturatorFx, COMP_DEFAULT_HYSTERESIS_DB, COMP_LOOKAHEAD_SAMPLES,
+    COMP_RMS_WIN_SAMPLES, SIDECHAIN_NODE_COUNT, STUDIO_DELAY_RING_LEN, STUDIO_REVERB_PREDELAY_LEN,
 };
 pub use svf::{SvfFilter, SvfMode, SVF_MAX_FREQ_HZ, SVF_MAX_RES, SVF_MIN_FREQ_HZ, SVF_MIN_RES};
 pub use wave_edit::{
@@ -175,6 +205,31 @@ pub fn biquad_process(state: &mut NeonBiquad, buf: &mut [f32]) {
     neon_ffi::biquad_block_f32(state, buf);
 }
 
+/// Process a stereo pair of buffers in-place through 2 parallel DF2T biquads using
+/// ARMv7 NEON 2-lane SIMD (with exact C11 scalar fallback).
+#[inline]
+pub fn biquad_process_stereo(
+    st_l: &mut NeonBiquad,
+    st_r: &mut NeonBiquad,
+    buf_l: &mut [f32],
+    buf_r: &mut [f32],
+) {
+    neon_ffi::biquad_stereo_block_f32(st_l, st_r, buf_l, buf_r);
+}
+
+/// Process 4 independent buffers in-place through 4 parallel DF2T biquads using
+/// ARMv7 NEON 4-lane SIMD (with exact C11 scalar fallback).
+#[inline]
+pub fn biquad_process_quad(
+    states: &mut [NeonBiquad; 4],
+    ch0: &mut [f32],
+    ch1: &mut [f32],
+    ch2: &mut [f32],
+    ch3: &mut [f32],
+) {
+    neon_ffi::biquad_quad_block_f32(states, ch0, ch1, ch2, ch3);
+}
+
 /// Single-sample 4-point cubic Hermite interpolation via `sp16_neon_hermite_interp_f32`.
 #[inline]
 pub fn hermite_interp(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
@@ -185,6 +240,30 @@ pub fn hermite_interp(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
 #[inline]
 pub fn resample_hermite(src: &[f32], dst: &mut [f32], start_pos: f64, ratio: f64) -> (usize, f64) {
     neon_ffi::resample_hermite_f32(src, dst, start_pos, ratio)
+}
+
+/// Block-level 4-point cubic Hermite resampler (supports bidirectional positive/negative ratio)
+/// using ARMv7 NEON 4-wide SIMD (with exact C11 scalar fallback).
+#[inline]
+pub fn resample_hermite_block(
+    src: &[f32],
+    dst: &mut [f32],
+    start_pos: f64,
+    ratio: f64,
+) -> (usize, f64) {
+    neon_ffi::resample_hermite_block_f32(src, dst, start_pos, ratio)
+}
+
+/// Block-level 16-tap Kaiser-windowed (`beta=6.5`) polyphase sinc16 resampler (supports
+/// bidirectional positive/negative ratio) using ARMv7 NEON 4x4 vector dot-product SIMD.
+#[inline]
+pub fn resample_sinc16_block(
+    src: &[f32],
+    dst: &mut [f32],
+    start_pos: f64,
+    ratio: f64,
+) -> (usize, f64) {
+    neon_ffi::resample_sinc16_block_f32(src, dst, start_pos, ratio)
 }
 
 #[cfg(test)]
@@ -594,6 +673,10 @@ mod tests {
                 StockFxKind::Reverb => FxParams([0.1, 0.6, 0.5, 0.5, 0.8, 0.5]),
                 StockFxKind::Chorus => FxParams([0.3, 0.5, 0.2, 0.1, 0.5, 0.5]),
                 StockFxKind::StereoWidth => FxParams([0.8, 0.5, 0.5, 0.2, 0.5, 1.0]),
+                StockFxKind::Flanger => FxParams([0.2, 0.75, 0.2, 0.6, 0.5, 0.5]),
+                StockFxKind::VintagePitch => FxParams([0.65, 0.5, 0.2, 0.3, 0.4, 0.5]),
+                StockFxKind::MasterLimiter => FxParams([0.1, 0.9, 0.1, 0.2, 1.0, 0.5]),
+                StockFxKind::BeatRepeat => FxParams([0.0, 0.2, 0.8, 0.1, 0.1, 0.5]),
                 _ => FxParams([0.5, 0.3, 0.1, 0.5, 0.5, 1.0]),
             };
             fx.set_params(params);
@@ -1252,5 +1335,451 @@ mod tests {
             wave_resample_scale(&ramp, &mut scaled, f64::NAN, ResampleQuality::Hermite),
             0
         );
+        let w_sinc = wave_resample_scale(&ramp, &mut scaled, 2.0, ResampleQuality::Sinc16);
+        assert_eq!(w_sinc, 32);
+        assert_block_clean(&scaled[..w_sinc]);
+    }
+
+    #[test]
+    fn neon_stereo_quad_biquad_and_block_hermite_sinc16_resamplers_match_and_scrub() {
+        // Stereo 2-lane biquad matches independent mono biquad bit-for-bit.
+        let mut st_l = NeonBiquad {
+            b0: 0.25,
+            b1: 0.5,
+            b2: 0.25,
+            a1: -0.2,
+            a2: 0.05,
+            z1: 0.0,
+            z2: 0.0,
+        };
+        let mut st_r = st_l;
+        let mut ref_l = st_l;
+        let mut ref_r = st_r;
+
+        let mut bl = [0.0f32; 64];
+        let mut br = [0.0f32; 64];
+        for i in 0..64 {
+            bl[i] = sin_f32(TAU * 440.0 * (i as f32) / SAMPLE_RATE_F32);
+            br[i] = sin_f32(TAU * 880.0 * (i as f32) / SAMPLE_RATE_F32);
+        }
+        bl[3] = f32::NAN;
+        br[7] = f32::INFINITY;
+        let mut ref_bl = bl;
+        let mut ref_br = br;
+
+        biquad_process_stereo(&mut st_l, &mut st_r, &mut bl, &mut br);
+        biquad_process(&mut ref_l, &mut ref_bl);
+        biquad_process(&mut ref_r, &mut ref_br);
+        assert_block_clean(&bl);
+        assert_block_clean(&br);
+        for i in 0..64 {
+            assert!(abs_f32(bl[i] - ref_bl[i]) < 1e-6);
+            assert!(abs_f32(br[i] - ref_br[i]) < 1e-6);
+        }
+
+        // Quad 4-lane biquad matches independent lanes.
+        let mut quad = [NeonBiquad {
+            b0: 0.3,
+            b1: 0.4,
+            b2: 0.3,
+            a1: -0.15,
+            a2: 0.04,
+            z1: 0.0,
+            z2: 0.0,
+        }; 4];
+        let mut c0 = [0.5f32; 32];
+        let mut c1 = [-0.5f32; 32];
+        let mut c2 = [0.25f32; 32];
+        let mut c3 = [f32::NAN; 32];
+        biquad_process_quad(&mut quad, &mut c0, &mut c1, &mut c2, &mut c3);
+        assert_block_clean(&c0);
+        assert_block_clean(&c1);
+        assert_block_clean(&c2);
+        assert_block_clean(&c3);
+        assert!(abs_f32(c0[31] + c1[31]) < 1e-5);
+        assert_eq!(c3[31], 0.0);
+
+        // Block Hermite4 and 16-tap Kaiser sinc16 preserve low-frequency sine accurately.
+        let mut src = [0.0f32; 256];
+        for (i, s) in src.iter_mut().enumerate() {
+            *s = sin_f32(TAU * 500.0 * (i as f32) / SAMPLE_RATE_F32);
+        }
+        let mut dst_h = [0.0f32; 64];
+        let mut dst_s = [0.0f32; 64];
+        let (wh, end_h) = resample_hermite_block(&src, &mut dst_h, 20.3, 1.25);
+        let (ws, end_s) = resample_sinc16_block(&src, &mut dst_s, 20.3, 1.25);
+        assert_eq!(wh, 64);
+        assert_eq!(ws, 64);
+        assert!((end_h - end_s).abs() < 1e-9);
+        assert_block_clean(&dst_h);
+        assert_block_clean(&dst_s);
+        for i in 0..64 {
+            let expected =
+                sin_f32(TAU * 500.0 * ((20.3 + (i as f64) * 1.25) as f32) / SAMPLE_RATE_F32);
+            assert!(abs_f32(dst_s[i] - expected) < 2e-3, "sinc16 err at {i}");
+            assert!(abs_f32(dst_h[i] - expected) < 5e-3, "hermite4 err at {i}");
+        }
+    }
+
+    #[test]
+    fn upgraded_sampler_sinc16_loop_seam_xfade_reverse_loop_pingpong_and_trigger_region() {
+        let mut sample = [0.0f32; 512];
+        for (i, s) in sample.iter_mut().enumerate() {
+            *s = sin_f32(TAU * 440.0 * (i as f32) / SAMPLE_RATE_F32);
+        }
+
+        // trigger_region + Sinc16 + ReverseLoop
+        let mut v = HermiteSamplerVoice::new();
+        v.set_quality(SamplerQuality::Sinc16);
+        v.trigger_region(64, 384, 128, PlaybackMode::ReverseLoop, 0.0, 0.9);
+        assert_eq!(v.start_frame(), 64);
+        assert_eq!(v.end_frame(), 384);
+        assert_eq!(v.loop_start(), 128);
+        let mut out = [0.0f32; BLOCK_FRAMES];
+        for _ in 0..10 {
+            assert_eq!(v.render_block(&sample, &mut out), BLOCK_FRAMES);
+            assert!(v.is_active());
+            assert_block_clean(&out);
+        }
+
+        // PingPong oscillates cleanly inside [loop_start, end)
+        v.set_quality(SamplerQuality::Hermite4);
+        v.trigger_region(0, 200, 40, PlaybackMode::PingPong, 5.0, 1.0);
+        for _ in 0..12 {
+            assert_eq!(v.render_block(&sample, &mut out), BLOCK_FRAMES);
+            assert!(v.is_active());
+            assert_block_clean(&out);
+            assert!(v.phase() >= 0.0 && v.phase() < 200.0);
+        }
+    }
+
+    #[test]
+    fn wsola_pvoc_and_scratch_scrubber_produce_clean_continuous_audio() {
+        let mut src = [0.0f32; 4_096];
+        for (i, s) in src.iter_mut().enumerate() {
+            *s = 0.6 * sin_f32(TAU * 330.0 * (i as f32) / SAMPLE_RATE_F32)
+                + 0.3 * sin_f32(TAU * 660.0 * (i as f32) / SAMPLE_RATE_F32);
+        }
+
+        // WSOLA 1.5x time stretch + +3 st pitch
+        let mut wsola = WsolaStretcher::new();
+        wsola.set_time_stretch(1.5);
+        wsola.set_pitch_semitones(3.0);
+        wsola.trigger(0, src.len(), true);
+        let mut out_l = [0.0f32; BLOCK_FRAMES];
+        let mut out_r = [0.0f32; BLOCK_FRAMES];
+        let mut w_energy = 0.0f32;
+        for _ in 0..24 {
+            let n = wsola.process_block(&src, &src, &mut out_l, &mut out_r);
+            assert_eq!(n, BLOCK_FRAMES);
+            assert_block_clean(&out_l);
+            assert_block_clean(&out_r);
+            w_energy = w_energy.max(peak_abs(&out_l));
+        }
+        assert!(w_energy > 0.15, "WSOLA output silent: {w_energy}");
+
+        // Phase Vocoder (1024-pt FFT + Laroche-Dolson IPL) 2.0x time stretch
+        let mut pvoc = PvocStretcher::new();
+        pvoc.set_time_stretch(2.0);
+        pvoc.set_pitch_ratio(1.0);
+        pvoc.trigger(0, src.len(), true);
+        let mut p_energy = 0.0f32;
+        for _ in 0..24 {
+            let n = pvoc.process_block(&src, &src, &mut out_l, &mut out_r);
+            assert_eq!(n, BLOCK_FRAMES);
+            assert_block_clean(&out_l);
+            assert_block_clean(&out_r);
+            p_energy = p_energy.max(peak_abs(&out_l));
+        }
+        assert!(p_energy > 0.15, "PVoc output silent: {p_energy}");
+
+        // ScratchScrubber bidirectional reversal with inertia
+        let mut scratch = ScratchScrubber::new_44k1();
+        scratch.set_region(0, src.len(), true);
+        scratch.set_inertia(0.2);
+        scratch.touch_down(0.5);
+        scratch.touch_move(0.8, 128.0);
+        scratch.process_block(&src, &src, &mut out_l, &mut out_r);
+        assert_block_clean(&out_l);
+        // Reverse direction cleanly
+        scratch.set_velocity(-2.0);
+        for _ in 0..6 {
+            scratch.process_block(&src, &src, &mut out_l, &mut out_r);
+            assert_block_clean(&out_l);
+            assert_block_clean(&out_r);
+        }
+        assert!(scratch.velocity() < 0.0);
+        scratch.touch_release();
+        for _ in 0..16 {
+            scratch.process_block(&src, &src, &mut out_l, &mut out_r);
+            assert_block_clean(&out_l);
+        }
+        assert!(scratch.velocity() > 0.0);
+    }
+
+    #[test]
+    fn flagship_fx_suite_4s_delay_lookahead_comp_limiter_and_visual_snapshots() {
+        // 1. MasterLimiterFx: 2 ms look-ahead brickwall enforces -1.0 dBFS ceiling on hot input.
+        let mut lim = MasterLimiterFx::new_44k1();
+        lim.set_input_gain_db(12.0);
+        lim.set_ceiling_db(-1.0);
+        lim.set_release_ms(40.0);
+        let ceil_lin = db_to_linear(-1.0);
+        let mut max_out = 0.0f32;
+        for blk in 0..12 {
+            let mut l = [0.0f32; BLOCK_FRAMES];
+            let mut r = [0.0f32; BLOCK_FRAMES];
+            for i in 0..BLOCK_FRAMES {
+                let n = (blk * BLOCK_FRAMES + i) as f32;
+                let s = 0.9 * sin_f32(TAU * 1_000.0 * n / SAMPLE_RATE_F32);
+                l[i] = s;
+                r[i] = s;
+            }
+            lim.process_block(&mut l, &mut r);
+            assert_block_clean(&l);
+            assert_block_clean(&r);
+            max_out = max_out.max(peak_abs(&l)).max(peak_abs(&r));
+        }
+        assert!(
+            max_out <= ceil_lin + 1e-4,
+            "Limiter exceeded ceiling: {max_out} > {ceil_lin}"
+        );
+        assert!(lim.gain_reduction_db() > 6.0);
+        assert!(lim.visual_snapshot().comp_gr_db > 6.0);
+
+        // 2. StudioCompFx with 2 ms (88-sample) look-ahead, hold, and IN/OUT/GR metering.
+        let mut comp = StudioCompFx::new_with_lookahead(SAMPLE_RATE_F32);
+        assert_eq!(comp.lookahead_samples(), COMP_LOOKAHEAD_SAMPLES);
+        comp.set_threshold_db(-18.0);
+        comp.set_ratio(6.0);
+        comp.set_hold_ms(10.0);
+        for _ in 0..8 {
+            let mut l = [0.7f32; BLOCK_FRAMES];
+            let mut r = [0.7f32; BLOCK_FRAMES];
+            comp.process_block(&mut l, &mut r);
+            assert_block_clean(&l);
+        }
+        assert!(comp.input_level_db() > -6.0);
+        assert!(comp.gain_reduction_db() > 5.0);
+        let comp_snap = comp.visual_snapshot();
+        assert!(comp_snap.comp_transfer[31] < 0.0);
+
+        // 3. UtilityFx: phase correlation (+1 for mono, -1 for inverted L/R).
+        let mut util = UtilityFx::new_44k1();
+        util.set_dc_block(false);
+        for _ in 0..20 {
+            let mut l = [0.0f32; BLOCK_FRAMES];
+            let mut r = [0.0f32; BLOCK_FRAMES];
+            for i in 0..BLOCK_FRAMES {
+                let s = 0.5 * sin_f32(TAU * 440.0 * (i as f32) / SAMPLE_RATE_F32);
+                l[i] = s;
+                r[i] = s;
+            }
+            util.process_block(&mut l, &mut r);
+        }
+        assert!(util.correlation() > 0.95);
+        util.set_phase_invert(true, false);
+        for _ in 0..80 {
+            let mut l = [0.0f32; BLOCK_FRAMES];
+            let mut r = [0.0f32; BLOCK_FRAMES];
+            for i in 0..BLOCK_FRAMES {
+                let s = 0.5 * sin_f32(TAU * 440.0 * (i as f32) / SAMPLE_RATE_F32);
+                l[i] = s;
+                r[i] = s;
+            }
+            util.process_block(&mut l, &mut r);
+        }
+        assert!(util.correlation() < -0.7);
+
+        // 4. StockFilterFx 24 dB/oct + visual response curve
+        let mut filt = StockFilterFx::new_44k1();
+        filt.set_slope(FilterSlope::Slope24Db);
+        filt.set_params(FxParams([0.25, 0.3, 0.0, 0.0, 0.5, 1.0]));
+        let fsnap = filt.visual_snapshot();
+        assert!(fsnap.filter_slope_24db);
+        assert!(fsnap.filter_curve[0] > fsnap.filter_curve[63] + 20.0);
+
+        // 5. StockBitcrusherFx Pre/Post resonant SVF + preamp drive
+        let mut bc = StockBitcrusherFx::new_44k1();
+        bc.set_filter_pos(CrusherFilterPos::Pre);
+        bc.set_filter_config(SvfMode::BandPass, 0.5);
+        bc.set_preamp_drive(4.0);
+        let mut bcl = [0.5f32; BLOCK_FRAMES];
+        let mut bcr = [-0.5f32; BLOCK_FRAMES];
+        bc.process_block(&mut bcl, &mut bcr);
+        assert_block_clean(&bcl);
+        assert_block_clean(&bcr);
+
+        // 6. StockDelayFx Tape mode & TempoSync + 16 ms Digital xfade
+        let mut dly = StockDelayFx::new_44k1();
+        dly.set_tempo_sync(true, 120.0, TempoDivision::Quarter);
+        assert!(abs_f32(dly.target_delay_ms() - 500.0) < 1.0);
+        dly.set_delay_mode(DelayMode::Tape);
+        let mut dl = [0.0f32; BLOCK_FRAMES];
+        let mut dr = [0.0f32; BLOCK_FRAMES];
+        dl[0] = 0.8;
+        dr[0] = 0.8;
+        dly.process_block(&mut dl, &mut dr);
+        assert_block_clean(&dl);
+        assert!(dly.visual_snapshot().delay_is_tape);
+
+        // 7. Flanger, Phaser, VintagePitch, AutoFilter, BeatRepeat visual snapshots & audio
+        let mut flg = FlangerFx::new_44k1();
+        flg.set_tempo_sync(true, 128.0, TempoDivision::Bar1);
+        let mut phs = PhaserFx::new_44k1();
+        phs.set_tempo_sync(true, 128.0, TempoDivision::Half);
+        let mut vpt = VintagePitchFx::new_44k1();
+        vpt.set_pitch(7.0, 0.0);
+        vpt.set_age(0.8);
+        let mut af = AutoFilterFx::new_44k1();
+        af.set_slope(FilterSlope::Slope24Db);
+        let mut br = BeatRepeatFx::new_44k1();
+        br.set_bpm(120.0);
+        br.set_division(TempoDivision::Sixteenth);
+        for blk in 0..8 {
+            let mut l = [0.5f32; BLOCK_FRAMES];
+            let mut r = [0.5f32; BLOCK_FRAMES];
+            if blk == 4 {
+                br.set_repeat_active(true);
+            }
+            flg.process_block(&mut l, &mut r);
+            phs.process_block(&mut l, &mut r);
+            vpt.process_block(&mut l, &mut r);
+            af.process_block(&mut l, &mut r);
+            br.process_block(&mut l, &mut r);
+            assert_block_clean(&l);
+            assert_block_clean(&r);
+        }
+        assert!(vpt.visual_snapshot().pitch_ratio > 1.4);
+        assert!(af.visual_snapshot().filter_slope_24db);
+        assert!(br.is_repeating());
+    }
+
+    #[test]
+    fn upgraded_8_shape_lfo_and_bpm_analysis_and_waveform_pyramid() {
+        // 1. All 8 LFO shapes + OneShot mode + tempo sync
+        let mut lfo = Lfo::new_44k1();
+        assert_eq!(LfoShape::ALL.len(), 8);
+        for shape in LfoShape::ALL {
+            lfo.set_shape(shape);
+            lfo.set_rate_hz(8.0);
+            lfo.reset();
+            for _ in 0..4_000 {
+                let v = lfo.next_sample();
+                assert!(is_strictly_clean(v));
+                assert!((-1.0..=1.0).contains(&v));
+            }
+        }
+        lfo.set_tempo_sync(true, 120.0, 1.0);
+        assert!(abs_f32(lfo.rate_hz() - 2.0) < 1e-4);
+        lfo.set_mode(LfoMode::OneShot);
+        lfo.set_rate_hz(20.0);
+        lfo.trigger();
+        assert!(!lfo.is_finished());
+        for _ in 0..3_000 {
+            let _ = lfo.next_sample();
+        }
+        assert!(lfo.is_finished());
+
+        // 2. BpmDetector on synthetic 120 BPM click track (3.5 seconds @ 44.1 kHz)
+        let mut click = [0.0f32; 154_350];
+        let beat_samples = 22_050usize; // 120 BPM exact
+        let mut pos = 0usize;
+        while pos + 256 < click.len() {
+            for k in 0..256 {
+                let env = 1.0 - (k as f32) / 256.0;
+                click[pos + k] = env * sin_f32(TAU * 150.0 * (k as f32) / SAMPLE_RATE_F32);
+            }
+            pos += beat_samples;
+        }
+        let mut detector = BpmDetector::new_44k1();
+        let est = detector.detect(&click);
+        assert!(est.is_some(), "BPM detector returned None on 120 BPM track");
+        if let Some(e) = est {
+            assert!(
+                abs_f32(e.bpm - 120.0) < 2.5,
+                "expected ~120 BPM, got {}",
+                e.bpm
+            );
+            assert!(e.confidence > 0.3);
+        }
+
+        // 3. snap_to_zero_crossing & compute_overview_peaks
+        let mut sine = [0.0f32; 256];
+        for (i, s) in sine.iter_mut().enumerate() {
+            *s = sin_f32(TAU * 4.0 * (i as f32) / 256.0);
+        }
+        let snapped = snap_to_zero_crossing(&sine, 62, 10);
+        assert!(
+            abs_f32(sine[snapped]) < 0.06,
+            "snapped={snapped} val={}",
+            sine[snapped]
+        );
+
+        let mut peaks = [WaveformPeak::default(); 32];
+        let written = compute_overview_peaks(&sine, &mut peaks);
+        assert_eq!(written, 32);
+        let max_p = peaks.iter().fold(0.0f32, |a, p| a.max(p.max));
+        let min_p = peaks.iter().fold(0.0f32, |a, p| a.min(p.min));
+        assert!(max_p > 0.9 && min_p < -0.9);
+    }
+
+    #[test]
+    fn delay_buffer_4000ms_exact_echo_timing_on_stock_and_studio_delay() {
+        extern crate alloc;
+        use alloc::vec;
+
+        // Verify full 4,000 ms (176,400 samples @ 44.1 kHz) echo timing with zero stack blowup.
+        let mut buf_l = vec![0.0_f32; DELAY_4S_LEN];
+        let mut buf_r = vec![0.0_f32; DELAY_4S_LEN];
+        let mut w_idx = 0usize;
+
+        let mut dly = StockDelayFx::new_44k1();
+        dly.set_params(FxParams([0.0, 0.0, 1.0, 0.0, 0.0, 1.0]));
+        dly.set_delay_ms(4_000.0);
+
+        let mut l = [0.0f32; BLOCK_FRAMES];
+        let mut r = [0.0f32; BLOCK_FRAMES];
+        l[0] = 1.0;
+        r[0] = 1.0;
+        dly.process_block_with_slices(&mut l, &mut r, &mut buf_l, &mut buf_r, &mut w_idx);
+
+        // 176,400 / 64 = 2,756 blocks + 16 samples offset.
+        let mut echo_peak_frame = None;
+        for blk in 1..2_765usize {
+            let mut sl = [0.0f32; BLOCK_FRAMES];
+            let mut sr = [0.0f32; BLOCK_FRAMES];
+            dly.process_block_with_slices(&mut sl, &mut sr, &mut buf_l, &mut buf_r, &mut w_idx);
+            for (k, &v) in sl.iter().enumerate() {
+                if v > 0.5 && echo_peak_frame.is_none() {
+                    echo_peak_frame = Some(blk * BLOCK_FRAMES + k);
+                }
+            }
+        }
+        assert_eq!(echo_peak_frame, Some(176_400));
+
+        // StudioMultiDelayFx with 4,000 ms external slices.
+        buf_l.fill(0.0);
+        buf_r.fill(0.0);
+        w_idx = 0;
+        let mut sdly = StudioMultiDelayFx::new_44k1();
+        sdly.set_params(FxParams([0.0, 0.0, 0.0, 1.0, 0.0, 1.0]));
+        sdly.set_delay_ms(4_000.0);
+        l = [0.0f32; BLOCK_FRAMES];
+        r = [0.0f32; BLOCK_FRAMES];
+        l[0] = 1.0;
+        r[0] = 1.0;
+        sdly.process_block_with_slices(&mut l, &mut r, &mut buf_l, &mut buf_r, &mut w_idx);
+        let mut studio_echo_found = false;
+        for _ in 1..2_765usize {
+            let mut sl = [0.0f32; BLOCK_FRAMES];
+            let mut sr = [0.0f32; BLOCK_FRAMES];
+            sdly.process_block_with_slices(&mut sl, &mut sr, &mut buf_l, &mut buf_r, &mut w_idx);
+            if peak_abs(&sl) > 0.2 {
+                studio_echo_found = true;
+            }
+        }
+        assert!(studio_echo_found, "StudioMultiDelayFx 4000ms echo missing");
     }
 }
+

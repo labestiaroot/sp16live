@@ -105,6 +105,31 @@ void sp16_neon_dsf_condition_f32(
 void sp16_neon_biquad_block_f32(sp16_neon_biquad_t *st, float *buf, size_t len);
 
 /*
+ * Process a stereo pair of buffers in-place through 2 parallel DF2T biquads
+ * using ARMv7 NEON 2-lane float32x2_t SIMD (or exact C11 scalar fallback).
+ */
+void sp16_neon_biquad_stereo_block_f32(
+    sp16_neon_biquad_t *st_l,
+    sp16_neon_biquad_t *st_r,
+    float *buf_l,
+    float *buf_r,
+    size_t len
+);
+
+/*
+ * Process 4 independent buffers in-place through 4 parallel DF2T biquads
+ * using ARMv7 NEON 4-lane float32x4_t SIMD (or exact C11 scalar fallback).
+ */
+void sp16_neon_biquad_quad_block_f32(
+    sp16_neon_biquad_t states[4],
+    float *ch0,
+    float *ch1,
+    float *ch2,
+    float *ch3,
+    size_t len
+);
+
+/*
  * Single-sample 4-point cubic Hermite (Catmull-Rom) interpolation with
  * IEEE-754 NaN/Inf/subnormal scrub on inputs and output.
  * Fractional position t is clamped to [0.0f, 1.0f].
@@ -116,6 +141,36 @@ float sp16_neon_hermite_interp_f32(float y0, float y1, float y2, float y3, float
  * Returns number of output samples written to dst and updates *out_end_pos.
  */
 size_t sp16_neon_resample_hermite_f32(
+    const float *src,
+    size_t src_len,
+    float *dst,
+    size_t dst_len,
+    double start_pos,
+    double ratio,
+    double *out_end_pos
+);
+
+/*
+ * Block-level 4-point cubic Hermite (Catmull-Rom) resampler supporting
+ * positive, zero, and negative playback ratios with ARMv7 NEON 4-wide SIMD
+ * (and exact C11 scalar fallback).
+ */
+size_t sp16_neon_resample_hermite_block_f32(
+    const float *src,
+    size_t src_len,
+    float *dst,
+    size_t dst_len,
+    double start_pos,
+    double ratio,
+    double *out_end_pos
+);
+
+/*
+ * Block-level 16-tap Kaiser-windowed (beta=6.5) polyphase sinc16 resampler
+ * supporting positive, zero, and negative playback ratios with ARMv7 NEON
+ * 4x4 vector dot-product SIMD (and exact C11 scalar fallback).
+ */
+size_t sp16_neon_resample_sinc16_block_f32(
     const float *src,
     size_t src_len,
     float *dst,

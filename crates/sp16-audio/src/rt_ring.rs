@@ -143,9 +143,11 @@ impl<T, const N: usize> RtRing<T, N> {
         }
 
         let idx = Self::slot_index(w);
-        // SAFETY: `dist(w, r) < N` proves slot `idx` is not readable by the consumer,
-        // and `write.busy` guarantees exclusive producer ownership of `idx`.
-        unsafe {
+    // SAFETY: SPSC single-producer/single-consumer invariant — slot `idx` is not readable
+    // by the consumer because `dist(w, r) < N` proves the producer has not yet published
+    // it, and `write.busy` (Acquire/Release) grants this producer exclusive ownership of
+    // `idx` for the duration of the write. No other producer may touch the slot.
+    unsafe {
             (*self.slots[idx].get()).write(value);
         }
 
@@ -180,10 +182,11 @@ impl<T, const N: usize> RtRing<T, N> {
         }
 
         let idx = Self::slot_index(r);
-        // SAFETY: `w != r` with Acquire ordering guarantees the producer finished
-        // writing slot `idx` before releasing `write.pos`, and `read.busy` ensures
-        // exclusive consumer ownership of `idx`.
-        let value = unsafe { (*self.slots[idx].get()).assume_init_read() };
+    // SAFETY: SPSC single-producer/single-consumer invariant — `w != r` with Acquire
+    // ordering on `write.pos` (Release) guarantees the producer finished writing slot
+    // `idx` before publishing it, and `read.busy` (Acquire/Release) grants this consumer
+    // exclusive ownership of `idx` for the duration of the read.
+    let value = unsafe { (*self.slots[idx].get()).assume_init_read() };
 
         self.read.pos.store(Self::advance(r), Ordering::Release);
         self.read.busy.store(false, Ordering::Release);
@@ -301,5 +304,50 @@ impl<T, const N: usize> RtRingConsumer<T, N> {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.ring.is_empty()
+    }
+}
+
+/// Capacity of `AudioEngine::retired_ring` for zero-drop Core 3 resource retirement.
+pub const RETIRED_RING_CAPACITY: usize = 128;
+
+/// Heap- or DSO-backed audio engine resource retired by Core 3 without executing
+/// `free()`, `munmap()`, or `dlclose()` on the real-time thread (`TM-V3-09`, `INV-V3-13`).
+///
+/// Core 0 drains these off-RT via `AudioEngine::pop_retired()` so all deallocations,
+/// budget releases, and CLAP plugin teardowns execute strictly off Core 3.
+pub enum RetiredObject {
+    Sample(crate::voice::SampleBuffer),
+    Pattern(Box<sp16_seq::PatternData>),
+    ArrangerSections(Vec<sp16_seq::ArrangerRtSection>),
+    ClapSlot(crate::clap::ClapSlotRuntime),
+    FxProcessor(Box<crate::fx_pool::FxSlotProcessor>),
+    DiskStreamer(Box<crate::disk_streamer::DiskStreamer>),
+}
+
+impl std::fmt::Debug for RetiredObject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sample(s) => f
+                .debug_tuple("RetiredObject::Sample")
+                .field(&s.len())
+                .finish(),
+            Self::Pattern(_) => f.write_str("RetiredObject::Pattern(..)"),
+            Self::ArrangerSections(v) => f
+                .debug_tuple("RetiredObject::ArrangerSections")
+                .field(&v.len())
+                .finish(),
+            Self::ClapSlot(rt) => f
+                .debug_tuple("RetiredObject::ClapSlot")
+                .field(&rt.plugin_id())
+                .finish(),
+            Self::FxProcessor(fx) => f
+                .debug_tuple("RetiredObject::FxProcessor")
+                .field(&fx.kind())
+                .finish(),
+            Self::DiskStreamer(ds) => f
+                .debug_tuple("RetiredObject::DiskStreamer")
+                .field(&ds.total_frames())
+                .finish(),
+        }
     }
 }

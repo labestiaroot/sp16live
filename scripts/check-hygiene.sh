@@ -33,6 +33,7 @@ TEXT_EXTENSIONS = {
     ".cpp",
     ".hpp",
     ".sh",
+    ".ps1",
     ".py",
     ".yml",
     ".yaml",
@@ -42,6 +43,10 @@ TEXT_EXTENSIONS = {
     ".conf",
     ".txt",
     ".json",
+    ".html",
+    ".css",
+    ".js",
+    ".svg",
 }
 
 
@@ -72,12 +77,17 @@ def read_text_utf8(path: pathlib.Path) -> str | None:
 
 
 # ---------------------------------------------------------------------------
-# 1. Pure LF line endings across scripts/, .github/, packaging/
+# 1. Pure LF line endings across scripts/, .github/, packaging/, crates/,
+#    native/, docs/, and site/ (all text files; binary media skipped cleanly)
 # ---------------------------------------------------------------------------
-for lf_dir in ("scripts", ".github", "packaging"):
+for lf_dir in ("scripts", ".github", "packaging", "crates", "native", "docs", "site"):
     base = repo_root / lf_dir
     for path in iter_repo_files(base):
+        if path.suffix.lower() not in TEXT_EXTENSIONS and path.name not in {"Dockerfile", "Makefile"}:
+            continue
         raw = path.read_bytes()
+        if b"\x00" in raw:
+            continue
         if b"\r" in raw:
             rel = path.relative_to(repo_root).as_posix()
             errors.append(f"lf-check: CR/CRLF byte detected in {rel}")
@@ -270,7 +280,7 @@ for crate_name in NO_STD_CRATES:
 
 
 # ---------------------------------------------------------------------------
-# 4. Zero forbidden SP-16 hardware patterns in crates/ and native/
+# 4. Zero forbidden SP-16 hardware patterns in crates/, native/, scripts/, packaging/
 # ---------------------------------------------------------------------------
 SAFETY_ALLOW_MARKER = "safety-guard-literal"
 _mcl_future = "MCL" + "_FUTURE"
@@ -280,7 +290,25 @@ _gpio_dev = "/dev/" + "gpiodrv"
 _rdonly = "O_" + "RDONLY"
 _wronly = "O_" + "WRONLY"
 _rdwr = "O_" + "RDWR"
-HW_FORBIDDEN: tuple[tuple[str, re.Pattern[str]], ...] = (
+_zero_flash_devs = (
+    r"(?:"
+    + "/dev/" + r"mtd(?:block)?\d*"
+    + r"|" + "/dev/" + r"ubi[0-9_a-z]*"
+    + r"|" + "/dev/" + r"mmcblk0(?:boot\d+|rpmb)?(?![a-zA-Z0-9_])"
+    + r"|" + "/dev/" + r"subucom_spi0\.0\b"
+    + r"|" + "/dev/" + r"ttymxc1\b"
+    + r"|" + "/dev/" + r"(?:k?mem|port)\b"
+    + r")"
+)
+_code_io_verbs = (
+    r"(?:(?<![:.\w])\bopen(?:64|at)?\s*\(|\bOpenOptions\b|\bFile::(?:open|create)\b"
+    + r"|\bfs::(?:write|read)\b|\bfopen\s*\()"
+)
+_shell_io_verbs = (
+    r"(?:\bdd\s+[^\n]*\bof=|\bmkfs(?:\.\w+)?\b|\btee\s+|\bcat\s+[^\n]*>|(?:^|[\s;])>>?\s*"
+    + r"|\bSet-Content\b|\bOut-File\b)"
+)
+HW_FORBIDDEN_COMMON: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("mcl_future", re.compile(r"\b" + _mcl_future + r"\b")),
     ("sysfs_backlight_oops", re.compile(re.escape(_sys_bl))),
     ("cdc_wr_reset_stall", re.compile(r"0x0*40017006\b", re.IGNORECASE)),
@@ -302,36 +330,72 @@ HW_FORBIDDEN: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     (
-        "gpiodrv_rdonly",
+        "gpiodrv_rdonly_or_rdwr",
         re.compile(
-            r"(?:" + _gpio_dev + r"[^\n]*" + _rdonly + r"|" + _rdonly + r"[^\n]*" + _gpio_dev + r")"
+            r"(?:"
+            + _gpio_dev
+            + r"[^\n]*(?:"
+            + _rdonly
+            + r"|"
+            + _rdwr
+            + r")|(?:"
+            + _rdonly
+            + r"|"
+            + _rdwr
+            + r")[^\n]*"
+            + _gpio_dev
+            + r")"
+        ),
+    ),
+    (
+        "h05_power_cut_pin93",
+        re.compile(
+            r"\b(?:gpioget|gpioset)\b[^\n]*(?:"
+            + "GPIO3" + "_IO29"
+            + r"|" + "SABRESD_" + "POWER_OFF"
+            + r"|gpiochip2\s+29\b|\b93\b)"
         ),
     ),
 )
+ZERO_FLASH_CODE_RE = re.compile(_code_io_verbs + r"[^\n]*" + _zero_flash_devs)
+ZERO_FLASH_SHELL_RE = re.compile(_shell_io_verbs + r"[^\n]*" + _zero_flash_devs)
 
-for hw_dir in ("crates", "native"):
+for hw_dir in ("crates", "native", "scripts", "packaging"):
     for path in iter_repo_files(repo_root / hw_dir):
-        if path.suffix.lower() not in {".rs", ".c", ".h", ".cc", ".cpp", ".hpp", ".sh"}:
+        ext = path.suffix.lower()
+        if ext not in {".rs", ".c", ".h", ".cc", ".cpp", ".hpp", ".sh", ".ps1"}:
             continue
         text = read_text_utf8(path)
         if text is None:
             continue
         rel = path.relative_to(repo_root).as_posix()
+        is_shell = ext in {".sh", ".ps1"}
         for line_no, line in enumerate(text.splitlines(), start=1):
             if SAFETY_ALLOW_MARKER in line:
                 continue
-            for rule_id, pat in HW_FORBIDDEN:
+            for rule_id, pat in HW_FORBIDDEN_COMMON:
                 if pat.search(line):
                     errors.append(
                         f"hw-safety: {rel}:{line_no} forbidden hardware pattern ({rule_id})"
+                    )
+            stripped = line.lstrip()
+            if is_shell:
+                if not stripped.startswith("#") and ZERO_FLASH_SHELL_RE.search(line):
+                    errors.append(
+                        f"hw-safety: {rel}:{line_no} forbidden hardware pattern (zero_flash_shell_io)"
+                    )
+            else:
+                if not stripped.startswith(("//", "/*", "*")) and ZERO_FLASH_CODE_RE.search(line):
+                    errors.append(
+                        f"hw-safety: {rel}:{line_no} forbidden hardware pattern (zero_flash_device_io)"
                     )
 
 
 # ---------------------------------------------------------------------------
 # 5. Zero INV-FW-03 violations across workspace
 # ---------------------------------------------------------------------------
-win_users_lit = "C:" + "\\Users\\"
-home_root_lit = "/home/" + "root"
+win_users_re = re.compile(r"\b[A-Za-z]:\\" + "Users" + r"\\", re.IGNORECASE)
+posix_home_re = re.compile(r"(?<![A-Za-z0-9_])/(?:" + "home" + r"|" + "Users" + r")/[A-Za-z0-9._-]+")
 aes_key_lit = "aes256" + ".key"
 legacy_proj_re = re.compile(r"\b" + "free" + "sp" + r"(?:16)?\b", re.IGNORECASE)
 rfc1918_re = re.compile(
@@ -356,10 +420,10 @@ for path in iter_repo_files(repo_root):
         continue
     rel = path.relative_to(repo_root).as_posix()
     for line_no, line in enumerate(text.splitlines(), start=1):
-        if win_users_lit.lower() in line.lower():
+        if win_users_re.search(line):
             errors.append(f"INV-FW-03: {rel}:{line_no} Windows user host path leak")
-        if home_root_lit in line:
-            errors.append(f"INV-FW-03: {rel}:{line_no} POSIX root home host path leak")
+        if posix_home_re.search(line):
+            errors.append(f"INV-FW-03: {rel}:{line_no} POSIX user home host path leak")
         if aes_key_lit in line.lower() or priv_key_re.search(line):
             errors.append(f"INV-FW-03: {rel}:{line_no} cryptographic key material/filename leak")
         if legacy_proj_re.search(line) and rel != ".agents/rules/sp16-ecosystem-naming.md":
@@ -374,5 +438,5 @@ if errors:
     print(f"check-hygiene: FAILED with {len(errors)} violation(s)", file=sys.stderr)
     sys.exit(1)
 
-print("check-hygiene: PASS (LF, rules CSV, no_std, SP-16 hardware safety, INV-FW-03 clean)")
+print("check-hygiene: PASS (LF, rules CSV, no_std, SP-16 ZERO-FLASH/H-05 hardware safety, INV-FW-03 clean)")
 PY

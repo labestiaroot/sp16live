@@ -35,8 +35,41 @@ extern "C" {
         len: usize,
     );
     fn sp16_neon_biquad_block_f32(st: *mut NeonBiquad, buf: *mut f32, len: usize);
+    fn sp16_neon_biquad_stereo_block_f32(
+        st_l: *mut NeonBiquad,
+        st_r: *mut NeonBiquad,
+        buf_l: *mut f32,
+        buf_r: *mut f32,
+        len: usize,
+    );
+    fn sp16_neon_biquad_quad_block_f32(
+        states: *mut NeonBiquad,
+        ch0: *mut f32,
+        ch1: *mut f32,
+        ch2: *mut f32,
+        ch3: *mut f32,
+        len: usize,
+    );
     fn sp16_neon_hermite_interp_f32(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32;
     fn sp16_neon_resample_hermite_f32(
+        src: *const f32,
+        src_len: usize,
+        dst: *mut f32,
+        dst_len: usize,
+        start_pos: f64,
+        ratio: f64,
+        out_end_pos: *mut f64,
+    ) -> usize;
+    fn sp16_neon_resample_hermite_block_f32(
+        src: *const f32,
+        src_len: usize,
+        dst: *mut f32,
+        dst_len: usize,
+        start_pos: f64,
+        ratio: f64,
+        out_end_pos: *mut f64,
+    ) -> usize;
+    fn sp16_neon_resample_sinc16_block_f32(
         src: *const f32,
         src_len: usize,
         dst: *mut f32,
@@ -133,6 +166,40 @@ pub(crate) fn biquad_block_f32(state: &mut NeonBiquad, buf: &mut [f32]) {
     unsafe { sp16_neon_biquad_block_f32(state, buf.as_mut_ptr(), buf.len()) }
 }
 
+pub(crate) fn biquad_stereo_block_f32(
+    st_l: &mut NeonBiquad,
+    st_r: &mut NeonBiquad,
+    buf_l: &mut [f32],
+    buf_r: &mut [f32],
+) {
+    let len = buf_l.len().min(buf_r.len());
+    // SAFETY: Both biquad states are valid and both slices have at least len mutable elements.
+    unsafe {
+        sp16_neon_biquad_stereo_block_f32(st_l, st_r, buf_l.as_mut_ptr(), buf_r.as_mut_ptr(), len);
+    }
+}
+
+pub(crate) fn biquad_quad_block_f32(
+    states: &mut [NeonBiquad; 4],
+    ch0: &mut [f32],
+    ch1: &mut [f32],
+    ch2: &mut [f32],
+    ch3: &mut [f32],
+) {
+    let len = ch0.len().min(ch1.len()).min(ch2.len()).min(ch3.len());
+    // SAFETY: states has 4 initialized NeonBiquad entries and all 4 slices have >= len elements.
+    unsafe {
+        sp16_neon_biquad_quad_block_f32(
+            states.as_mut_ptr(),
+            ch0.as_mut_ptr(),
+            ch1.as_mut_ptr(),
+            ch2.as_mut_ptr(),
+            ch3.as_mut_ptr(),
+            len,
+        );
+    }
+}
+
 pub(crate) fn hermite_interp_f32(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
     // SAFETY: Pure scalar/value C11 math routine with zero pointers or shared state.
     unsafe { sp16_neon_hermite_interp_f32(y0, y1, y2, y3, t) }
@@ -148,6 +215,50 @@ pub(crate) fn resample_hermite_f32(
     // SAFETY: src and dst slices are valid for their lengths and end_pos is a valid stack slot.
     let written = unsafe {
         sp16_neon_resample_hermite_f32(
+            src.as_ptr(),
+            src.len(),
+            dst.as_mut_ptr(),
+            dst.len(),
+            start_pos,
+            ratio,
+            &mut end_pos,
+        )
+    };
+    (written, end_pos)
+}
+
+pub(crate) fn resample_hermite_block_f32(
+    src: &[f32],
+    dst: &mut [f32],
+    start_pos: f64,
+    ratio: f64,
+) -> (usize, f64) {
+    let mut end_pos = start_pos;
+    // SAFETY: src and dst slices are valid for their lengths and end_pos is a valid stack slot.
+    let written = unsafe {
+        sp16_neon_resample_hermite_block_f32(
+            src.as_ptr(),
+            src.len(),
+            dst.as_mut_ptr(),
+            dst.len(),
+            start_pos,
+            ratio,
+            &mut end_pos,
+        )
+    };
+    (written, end_pos)
+}
+
+pub(crate) fn resample_sinc16_block_f32(
+    src: &[f32],
+    dst: &mut [f32],
+    start_pos: f64,
+    ratio: f64,
+) -> (usize, f64) {
+    let mut end_pos = start_pos;
+    // SAFETY: src and dst slices are valid for their lengths and end_pos is a valid stack slot.
+    let written = unsafe {
+        sp16_neon_resample_sinc16_block_f32(
             src.as_ptr(),
             src.len(),
             dst.as_mut_ptr(),

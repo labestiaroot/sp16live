@@ -1,4 +1,4 @@
-# SP16:LIVE v3 — `BOOT-CONTRACT v0.2` Release Bundle (`v1.0.0`)
+# SP16:LIVE v3 — `BOOT-CONTRACT v0.2` Release Bundle (`v2.0.0`)
 
 Target runtime: **Pioneer DJ TORAIZ SP-16** on **Mainline Linux 6.12 LTS** (`armv7-unknown-linux-gnueabihf` / `armhf`).
 
@@ -8,24 +8,24 @@ Generated deterministically by `scripts/package-bundle.sh`:
 
 ```text
 apps/sp16live/
-  app.ini               # BOOT-CONTRACT v0.2 metadata (id=sp16live, kernel=6.12, exe=launch.sh, data=sp16live)
-  launch.sh             # POSIX sh entrypoint (GLES2/GBM/ALSA env, bundled ld-linux-armhf.so.3, /run/sp16-next guard)
+  app.ini               # BOOT-CONTRACT v0.2 metadata (id=sp16live, version=2.0.0, kernel=6.12, exe=launch.sh, data=sp16live)
+  launch.sh             # POSIX sh entrypoint (GLES2/GBM/ALSA env, `exec` via bundled ld-linux-armhf.so.3)
   bin/sp16live          # Stripped release ARMv7 hard-float ELF (verified via scripts/verify-armhf-elf.sh)
   share/alsa/alsa.conf  # Minimal hw:<card>,<dev> ALSA config for initramfs without /usr/share/alsa
   SBOM.spdx.json        # SPDX 2.3 JSON SBOM (sp16live, 10 workspace crates, libsp16_hal.a, libsp16_neon.a, AGPL-3.0-only)
   SHA256SUMS.txt        # Deterministically sorted SHA-256 manifest of all bundle files
 ```
 
-Optional self-contained Bookworm `armhf` runtime libraries (for bare `initramfs` rootfs without glibc/Mesa in `/lib`, supplied via `--sysroot-lib`):
+Self-contained `armhf` runtime libraries (for bare `initramfs` rootfs without glibc/libstdc++ in `/lib`, supplied via `--auto-sysroot` or `--sysroot-lib`):
 
 ```text
 apps/sp16live/
   lib/
     ld-linux-armhf.so.3
     libc.so.6
-    ...
-    dri/
-      etnaviv_dri.so
+    libm.so.6
+    libgcc_s.so.1
+    libstdc++.so.6
 ```
 
 ## Building the Release Bundle
@@ -33,21 +33,23 @@ apps/sp16live/
 ```sh
 scripts/package-bundle.sh \
   "${CARGO_TARGET_DIR}/armv7-unknown-linux-gnueabihf/release/sp16live" \
-  /path/to/staging-out
+  /path/to/staging-out \
+  --auto-sysroot \
+  --verify-qemu
 ```
 
 Optional flags:
-- `--version <semver>` (default: `1.0.0`)
-- `--sysroot-lib <dir>` (bundles Bookworm `armhf` `lib/ld-linux-armhf.so.3`, shared libraries, and `lib/dri/etnaviv_dri.so`)
+- `--version <semver>` (default: `2.0.0`, stamped directly into staged `app.ini` and `SBOM.spdx.json`)
+- `--auto-sysroot` / `--sysroot-lib <dir>` (bundles `armhf` `lib/ld-linux-armhf.so.3`, `libc.so.6`, `libm.so.6`, `libgcc_s.so.1`, `libstdc++.so.6`, and optional `lib/dri/etnaviv_dri.so`)
 - `--archive` (also emits reproducible `.tar.gz` and `.zip` archives alongside `apps/sp16live/`)
 
 ## How `launch.sh` Resolves Execution & Exit
 
-1. Exports `LIBGL_DRIVERS_PATH="${APP_DIR}/lib/dri"`, `EGL_PLATFORM="gbm"`, `ALSA_CONFIG_PATH="${APP_DIR}/share/alsa/alsa.conf"`, and `SP16LIVE_DATA_DIR="${APP_DIR}/data"` when unset.
-2. Resolves `bin/sp16live` (with legacy `${APP_DIR}/sp16live` and `$PATH` fallback).
-3. If `lib/ld-linux-armhf.so.3` is bundled and executable, launches `bin/sp16live` through the bundled dynamic linker with `--library-path`.
+1. Exports `LIBGL_DRIVERS_PATH="${APP_DIR}/lib/dri"`, `EGL_PLATFORM="gbm"`, `ALSA_CONFIG_PATH="${APP_DIR}/share/alsa/alsa.conf"`, and `SP16LIVE_DATA_DIR` (defaulting to `"${HOME}"` when `BOOTMENU_KERNEL=6.12` or `BOOTMENU_STICK` is set, otherwise `"${APP_DIR}/data"`) when unset.
+2. Resolves `bin/sp16live` (with legacy `${APP_DIR}/sp16live` and `$PATH` fallback); if missing, writes `menu` to `/run/sp16-next` and exits `127`.
+3. If `lib/ld-linux-armhf.so.3` is bundled and executable, `exec`s `bin/sp16live` directly through the bundled dynamic linker with `--library-path` so PID 1 `sp16-app-init.sh` `APP_PID` and `SIGTERM` target `sp16live` directly.
 4. Never opens the watchdog device (owned exclusively by PID 1 `sp16-wdog`) and never invokes `alsactl`.
-5. On abnormal exit or missing `/run/sp16-next`, logs diagnostics to `STDERR` and atomically commits `menu` to `/run/sp16-next` so `sp16-app-init.sh` returns cleanly to `sp16boot`.
+5. `sp16live` writes `/run/sp16-next` (`menu` or `poweroff`) on clean exit, and `sp16-app-init.sh` defaults cleanly to `menu` if `/run/sp16-next` is absent.
 
 ## Integrity & SBOM Verification
 

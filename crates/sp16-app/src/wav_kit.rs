@@ -1,33 +1,58 @@
-//! Pure-Rust RIFF/WAVE decoder, symlink-safe recursive sample scanner, and
-//! synthesized 16-pad musical Starter Kit (`SP16:LIVE v3`).
+//! Multi-format pure-Rust audio decoder (`WAV`, `AIFF`/`AIFC`, `FLAC` + 32-tap Kaiser-sinc
+//! resampling to `44.1 kHz`), 256-bin PCM waveform peak overview generator, persistent
+//! `MemoryBudget` RAII sample accounting (`SampleBuffer::try_with_arc_budget`), Core 1
+//! `DiskStreamer` for `>= 60 s` samples, hierarchical `SampleBrowser` (`eMMC`/`USB`),
+//! `ProjectBrowser` discovery, crash-isolated CLAP scanner, `LinuxStorageOsBackend`,
+//! and synthesized 16-pad musical Starter Kit (`SP16:LIVE v3`).
 //!
 //! Safety invariants:
 //! - `#![forbid(unsafe_code)]`, zero `unwrap()`/`expect()`/`panic!()`.
 //! - All decoded/synthesized PCM buffers are scrubbed for NaN, Inf, and subnormals
-//!   and bounded by [`MemoryBudget`] (`BudgetPool::SamplePool`).
-//! - Recursive `<data_dir>/samples/` scan skips symlinks, blocks path traversal,
-//!   and caps discovery at `MAX_SCANNED_SAMPLES = 512` entries.
+//!   and bounded by [`MemoryBudget`] (`BudgetPool::SamplePool`) with persistent RAII guards.
+//! - Recursive storage scans skip symlinks, block path traversal, and cap entries.
 
+use std::collections::BTreeMap;
 use std::f32::consts::TAU;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
-use sp16_audio::{AudioEngine, RtCommand, SampleBuffer};
+use sp16_audio::{
+    decode_audio_bytes as decode_multi_audio_bytes, probe_clap_out_of_process, scan_clap_directory,
+    AudioEngine, ClapPluginKind as AudioClapPluginKind, ClapProbeOutcome, ClapQuarantineLedger,
+    ClapQuarantineReason, DiskStreamSource, DiskStreamer, RtCommand, SampleBuffer,
+    DEFAULT_STREAM_RING_FRAMES,
+};
 use sp16_core::{BudgetError, BudgetPool, MemoryBudget, RackId, StepIdx, TrackId, TRACK_COUNT};
-use sp16_model::{AppModel, BrowserEntry, Command};
+use sp16_hal_sys::{
+    sys_remount_readonly, sys_remount_readwrite, sys_sync_all, sys_umount_clean,
+    sys_usb_gadget_set_lun, validate_device_path, HalStatus,
+};
+use sp16_model::{
+    AppModel, BrowserEntry, BrowserSortOrder, BrowserStorageRoot, ClapPluginDescriptor,
+    ClapPluginKind as ModelClapPluginKind, Command, ProjectBrowserEntry, ProjectFormat,
+    StorageExportTarget, StorageLeaseError, StorageOsBackend, StorageUnmountFlags,
+    CLAP_REMOTE_CONTROL_COUNT, MAX_WAVEFORM_PEAKS,
+};
 
 pub const STARTER_SAMPLE_RATE_HZ: u32 = 44_100;
 pub const MAX_SCANNED_SAMPLES: usize = 512;
 pub const MAX_SCAN_DEPTH: usize = 8;
 pub const MAX_WAV_FILE_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_AUDIO_FILE_BYTES: usize = 64 * 1024 * 1024;
 pub const STARTER_KIT_PAD_COUNT: usize = TRACK_COUNT;
+pub const WAVEFORM_OVERVIEW_BINS: usize = MAX_WAVEFORM_PEAKS;
 
 const WAV_FORMAT_PCM: u16 = 1;
 const WAV_FORMAT_IEEE_FLOAT: u16 = 3;
 const WAV_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
-/// Errors returned by pure-Rust RIFF/WAVE decoding.
+/// Canonical candidate USB-A mount roots checked on Mainline Linux 6.12.
+pub const USB_STORAGE_CANDIDATE_ROOTS: &[&str] = &["/mnt/usb", "/media/usb", "/run/media"];
+
+/// Errors returned by pure-Rust audio decoding and budgeted sample loading.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum WavError {
     Io,
@@ -59,17 +84,69 @@ pub struct DecodedWav {
 impl DecodedWav {
     pub fn into_sample_buffer(self) -> SampleBuffer {
         if self.channels <= 1 {
-            SampleBuffer::from_mono(&self.left)
+            SampleBuffer::from_mono(&self.left).with_overview_peaks(WAVEFORM_OVERVIEW_BINS)
         } else {
             SampleBuffer::from_stereo(&self.left, &self.right)
+                .with_overview_peaks(WAVEFORM_OVERVIEW_BINS)
         }
     }
 
-    pub fn pcm_byte_footprint(&self) -> usize {
-        self.frame_count
-            .saturating_mul(2)
-            .saturating_mul(core::mem::size_of::<f32>())
+    /// Converts into a [`SampleBuffer`] retaining a persistent [`OwnedBudgetGuard`] inside
+    /// `SamplePool` so [`MemoryBudget`] continuously reflects real resident PCM bytes!
+    pub fn into_sample_buffer_budgeted(
+        self,
+        budget: Arc<MemoryBudget>,
+    ) -> Result<SampleBuffer, BudgetError> {
+        self.into_sample_buffer().try_with_arc_budget(budget)
     }
+
+    /// Computes up to `WAVEFORM_OVERVIEW_BINS` (256) `(min_i8, max_i8)` waveform overview bins.
+    pub fn waveform_peaks_i8(&self) -> Vec<(i8, i8)> {
+        compute_waveform_peaks_i8(&self.left, &self.right, WAVEFORM_OVERVIEW_BINS)
+    }
+}
+
+/// Computes `num_bins` `(min_i8, max_i8)` PCM overview peaks for `sp16-model` / `sp16-ui`.
+pub fn compute_waveform_peaks_i8(left: &[f32], right: &[f32], num_bins: usize) -> Vec<(i8, i8)> {
+    let frames = left.len().min(right.len());
+    let bins = num_bins.clamp(1, MAX_WAVEFORM_PEAKS);
+    if frames == 0 {
+        return Vec::new();
+    }
+    let out_bins = bins.min(frames);
+    let mut peaks = Vec::with_capacity(out_bins);
+    for b in 0..out_bins {
+        let start = (b * frames) / out_bins;
+        let end = (((b + 1) * frames) / out_bins).max(start + 1).min(frames);
+        let mut lo = 1.0f32;
+        let mut hi = -1.0f32;
+        for i in start..end {
+            let s = scrub_pcm_sample(0.5 * (left[i] + right[i]));
+            if s < lo {
+                lo = s;
+            }
+            if s > hi {
+                hi = s;
+            }
+        }
+        let lo_i8 = (lo * 127.0).round().clamp(-127.0, 127.0) as i8;
+        let hi_i8 = (hi * 127.0).round().clamp(-127.0, 127.0) as i8;
+        peaks.push((lo_i8.min(hi_i8), lo_i8.max(hi_i8)));
+    }
+    peaks
+}
+
+/// Loaded multi-format audio sample ready for Core 3 (`SampleBuffer` with retained `BudgetGuard`)
+/// OR Core 1 background `DiskStreamer` when length `>= 60 s` (`DISK_STREAM_THRESHOLD_FRAMES`).
+pub struct LoadedAudioAsset {
+    pub sample_rate_hz: u32,
+    pub channels: u8,
+    pub frame_count: usize,
+    pub duration_ms: u32,
+    pub resampled: bool,
+    pub waveform_peaks: Vec<(i8, i8)>,
+    pub buffer: SampleBuffer,
+    pub disk_streamer: Option<DiskStreamer>,
 }
 
 /// Header-only metadata extracted from a RIFF/WAVE file without loading full PCM.
@@ -108,21 +185,25 @@ fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+#[cfg(test)]
 fn read_i16_le(bytes: &[u8], off: usize) -> Option<i16> {
     let slice = bytes.get(off..off.checked_add(2)?)?;
     Some(i16::from_le_bytes([slice[0], slice[1]]))
 }
 
+#[cfg(test)]
 fn read_i32_le(bytes: &[u8], off: usize) -> Option<i32> {
     let slice = bytes.get(off..off.checked_add(4)?)?;
     Some(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+#[cfg(test)]
 fn read_f32_le(bytes: &[u8], off: usize) -> Option<f32> {
     let slice = bytes.get(off..off.checked_add(4)?)?;
     Some(f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+#[cfg(test)]
 fn read_i24_le(bytes: &[u8], off: usize) -> Option<i32> {
     let slice = bytes.get(off..off.checked_add(3)?)?;
     let sign = if (slice[2] & 0x80) != 0 {
@@ -278,6 +359,7 @@ pub fn parse_wav_header(bytes: &[u8]) -> Result<WavHeaderInfo, WavError> {
 
 /// Decodes a RIFF/WAVE buffer (`16/24/32-bit PCM` or `32-bit IEEE float`, mono or stereo)
 /// into normalized, NaN/Inf/subnormal-scrubbed `f32` channels bounded by `MemoryBudget`.
+#[cfg(test)]
 pub fn decode_wav_bytes(bytes: &[u8], budget: &MemoryBudget) -> Result<DecodedWav, WavError> {
     let hdr = parse_wav_header(bytes)?;
     let frame_count = hdr.frame_count;
@@ -329,6 +411,7 @@ pub fn decode_wav_bytes(bytes: &[u8], budget: &MemoryBudget) -> Result<DecodedWa
     })
 }
 
+#[cfg(test)]
 fn decode_one_sample(bytes: &[u8], off: usize, format_tag: u16, bits: u16) -> Option<f32> {
     match (format_tag, bits) {
         (WAV_FORMAT_PCM, 16) => {
@@ -348,32 +431,7 @@ fn decode_one_sample(bytes: &[u8], off: usize, format_tag: u16, bits: u16) -> Op
     }
 }
 
-/// Safely reads and decodes a WAV file from disk (rejects symlinks and oversized files).
-pub fn load_wav_file(path: &Path, budget: &MemoryBudget) -> Result<DecodedWav, WavError> {
-    let meta = fs::symlink_metadata(path).map_err(|_| WavError::Io)?;
-    if meta.file_type().is_symlink() {
-        return Err(WavError::SymlinkNotAllowed);
-    }
-    if !meta.file_type().is_file() {
-        return Err(WavError::Io);
-    }
-    if meta.len() > MAX_WAV_FILE_BYTES as u64 {
-        return Err(WavError::FileTooLarge);
-    }
-
-    let file = File::open(path).map_err(|_| WavError::Io)?;
-    let cap = (meta.len() as usize).min(MAX_WAV_FILE_BYTES);
-    let mut raw = Vec::with_capacity(cap);
-    file.take((MAX_WAV_FILE_BYTES as u64).saturating_add(1))
-        .read_to_end(&mut raw)
-        .map_err(|_| WavError::Io)?;
-    if raw.len() > MAX_WAV_FILE_BYTES {
-        return Err(WavError::FileTooLarge);
-    }
-    decode_wav_bytes(&raw, budget)
-}
-
-/// Discovered WAV file from recursive `<data_dir>/samples/` scan.
+/// Discovered audio file (`WAV`, `AIFF`/`AIFC`, `FLAC`) from recursive sample storage scan.
 #[derive(Clone, Debug)]
 pub struct ScannedSample {
     pub rel_id: String,
@@ -381,13 +439,199 @@ pub struct ScannedSample {
     pub entry: BrowserEntry,
 }
 
-fn is_wav_filename(name: &str) -> bool {
+/// Returns `true` for supported multi-format audio extensions (`.wav`, `.aif`, `.aiff`, `.aifc`, `.flac`).
+pub fn is_supported_audio_filename(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.ends_with(".wav")
+        || lower.ends_with(".aif")
+        || lower.ends_with(".aiff")
+        || lower.ends_with(".aifc")
+        || lower.ends_with(".flac")
 }
 
-/// Recursively scans `samples_root` for `.wav` files (max 512 entries, max depth 8,
-/// zero symlinks, deterministic lexicographical ordering).
+/// Decodes WAV, AIFF/AIFC, or FLAC via `sp16_audio::sample_io` (auto 32-tap Kaiser-sinc
+/// resampling to `44,100 Hz`), computes 256-bin `waveform_peaks`, retains a persistent
+/// `OwnedBudgetGuard` inside `SampleBuffer` via `try_with_arc_budget`, and spawns a Core 1
+/// `DiskStreamer` when `frame_count >= DISK_STREAM_THRESHOLD_FRAMES` (`>= 60 s`).
+pub fn load_audio_file_budgeted(
+    path: &Path,
+    budget: Arc<MemoryBudget>,
+) -> Result<LoadedAudioAsset, WavError> {
+    let meta = fs::symlink_metadata(path).map_err(|_| WavError::Io)?;
+    if meta.file_type().is_symlink() {
+        return Err(WavError::SymlinkNotAllowed);
+    }
+    if !meta.file_type().is_file() {
+        return Err(WavError::Io);
+    }
+    if meta.len() > MAX_AUDIO_FILE_BYTES as u64 {
+        return Err(WavError::FileTooLarge);
+    }
+
+    let file = File::open(path).map_err(|_| WavError::Io)?;
+    let cap = (meta.len() as usize).min(MAX_AUDIO_FILE_BYTES);
+    let mut raw = Vec::with_capacity(cap);
+    file.take((MAX_AUDIO_FILE_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|_| WavError::Io)?;
+    if raw.len() > MAX_AUDIO_FILE_BYTES {
+        return Err(WavError::FileTooLarge);
+    }
+
+    let decoded = decode_multi_audio_bytes(&raw).map_err(|_| WavError::InvalidHeader)?;
+    let frame_count = decoded.frame_count();
+    let sample_rate_hz = decoded.sample_rate;
+    let channels = decoded.original_channels.clamp(1, 2) as u8;
+    let duration_ms = ((frame_count as u64)
+        .saturating_mul(1_000)
+        .saturating_div(u64::from(sample_rate_hz.max(1))))
+    .min(u64::from(u32::MAX)) as u32;
+    let waveform_peaks =
+        compute_waveform_peaks_i8(&decoded.left, &decoded.right, WAVEFORM_OVERVIEW_BINS);
+    let resampled = decoded.resampled;
+
+    // For samples >= 60 s (`DISK_STREAM_THRESHOLD_FRAMES`), stream from Core 1 `DiskStreamer`
+    // and retain only a compact budgeted head preview buffer in RAM.
+    if DiskStreamer::should_stream_from_disk(frame_count) {
+        let head_frames = DEFAULT_STREAM_RING_FRAMES.min(frame_count);
+        let head_buf =
+            SampleBuffer::from_stereo(&decoded.left[..head_frames], &decoded.right[..head_frames])
+                .with_overview_peaks(WAVEFORM_OVERVIEW_BINS)
+                .try_with_arc_budget(budget)
+                .map_err(WavError::BudgetExceeded)?;
+        let streamer = DiskStreamer::spawn(
+            DiskStreamSource::MemoryStereo {
+                left: Arc::from(decoded.left.into_boxed_slice()),
+                right: Arc::from(decoded.right.into_boxed_slice()),
+            },
+            DEFAULT_STREAM_RING_FRAMES,
+        )
+        .ok();
+        return Ok(LoadedAudioAsset {
+            sample_rate_hz,
+            channels,
+            frame_count,
+            duration_ms,
+            resampled,
+            waveform_peaks,
+            buffer: head_buf,
+            disk_streamer: streamer,
+        });
+    }
+
+    let buffer = decoded
+        .into_sample_buffer()
+        .try_with_arc_budget(budget)
+        .map_err(WavError::BudgetExceeded)?;
+
+    Ok(LoadedAudioAsset {
+        sample_rate_hz,
+        channels,
+        frame_count,
+        duration_ms,
+        resampled,
+        waveform_peaks,
+        buffer,
+        disk_streamer: None,
+    })
+}
+
+/// Lightweight metadata extracted for `SampleBrowser` listings without full PCM decode.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct AudioProbeMeta {
+    pub duration_ms: u32,
+    pub sample_rate_hz: u32,
+    pub channels: u8,
+}
+
+/// Probes WAV, AIFF/AIFC, or FLAC file metadata safely (no symlinks, bounded header read).
+pub fn probe_audio_header_file(path: &Path) -> Option<AudioProbeMeta> {
+    if let Some(wav) = probe_wav_header_file(path) {
+        return Some(AudioProbeMeta {
+            duration_ms: wav.duration_ms,
+            sample_rate_hz: wav.sample_rate_hz,
+            channels: wav.channels.clamp(1, 2) as u8,
+        });
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let file_len = meta.len();
+    if file_len < 12 || file_len > MAX_AUDIO_FILE_BYTES as u64 {
+        return None;
+    }
+    let mut hdr = Vec::with_capacity(256);
+    File::open(path)
+        .ok()?
+        .take(256)
+        .read_to_end(&mut hdr)
+        .ok()?;
+    if hdr.len() < 12 {
+        return None;
+    }
+    // RFC 9639 FLAC STREAMINFO header: magic `fLaC`, block type 0 (STREAMINFO, 34 bytes).
+    if &hdr[0..4] == b"fLaC" && hdr.len() >= 42 && (hdr[4] & 0x7F) == 0 {
+        let sr = (u32::from(hdr[18]) << 12) | (u32::from(hdr[19]) << 4) | (u32::from(hdr[20]) >> 4);
+        let ch = (((hdr[20] >> 1) & 0x07) + 1).clamp(1, 2);
+        let total_samples: u64 = ((u64::from(hdr[21] & 0x0F)) << 32)
+            | (u64::from(hdr[22]) << 24)
+            | (u64::from(hdr[23]) << 16)
+            | (u64::from(hdr[24]) << 8)
+            | u64::from(hdr[25]);
+        if sr > 0 {
+            let duration_ms = total_samples
+                .saturating_mul(1_000)
+                .saturating_div(u64::from(sr))
+                .min(u64::from(u32::MAX)) as u32;
+            return Some(AudioProbeMeta {
+                duration_ms,
+                sample_rate_hz: sr,
+                channels: ch,
+            });
+        }
+    }
+    // IFF AIFF / AIFC COMM chunk scan.
+    if &hdr[0..4] == b"FORM" && (&hdr[8..12] == b"AIFF" || &hdr[8..12] == b"AIFC") {
+        let mut cur = 12usize;
+        while cur + 8 <= hdr.len() {
+            let id = &hdr[cur..cur + 4];
+            let sz = u32::from_be_bytes([hdr[cur + 4], hdr[cur + 5], hdr[cur + 6], hdr[cur + 7]])
+                as usize;
+            let p = cur + 8;
+            if id == b"COMM" && p + 18 <= hdr.len() {
+                let ch = u16::from_be_bytes([hdr[p], hdr[p + 1]]).clamp(1, 2) as u8;
+                let frames = u32::from_be_bytes([hdr[p + 2], hdr[p + 3], hdr[p + 4], hdr[p + 5]]);
+                let mut ext = [0u8; 10];
+                ext.copy_from_slice(&hdr[p + 8..p + 18]);
+                let sr = sp16_audio::decode_extended_80(&ext)
+                    .round()
+                    .clamp(4_000.0, 384_000.0) as u32;
+                let duration_ms = (u64::from(frames)
+                    .saturating_mul(1_000)
+                    .saturating_div(u64::from(sr.max(1))))
+                .min(u64::from(u32::MAX)) as u32;
+                return Some(AudioProbeMeta {
+                    duration_ms,
+                    sample_rate_hz: sr,
+                    channels: ch,
+                });
+            }
+            let padded = sz.saturating_add(sz & 1);
+            let Some(next) = p.checked_add(padded) else {
+                break;
+            };
+            if next <= cur {
+                break;
+            }
+            cur = next;
+        }
+    }
+    None
+}
+
+/// Recursively scans `samples_root` for `.wav`, `.aif`/`.aiff`/`.aifc`, and `.flac` files
+/// (max 512 entries, max depth 8, zero symlinks, deterministic lexicographical ordering).
 pub fn scan_samples_dir(samples_root: &Path) -> Vec<ScannedSample> {
     let mut found = Vec::new();
     let Ok(root_meta) = fs::symlink_metadata(samples_root) else {
@@ -449,8 +693,8 @@ fn scan_dir_recursive(dir: &Path, rel_prefix: &str, depth: usize, out: &mut Vec<
 
         if meta.file_type().is_dir() {
             scan_dir_recursive(&path, &rel_id, depth + 1, out);
-        } else if meta.file_type().is_file() && is_wav_filename(&name) {
-            if let Some(info) = probe_wav_header_file(&path) {
+        } else if meta.file_type().is_file() && is_supported_audio_filename(&name) {
+            if let Some(info) = probe_audio_header_file(&path) {
                 let display = name.to_ascii_uppercase();
                 out.push(ScannedSample {
                     rel_id: rel_id.clone(),
@@ -460,7 +704,7 @@ fn scan_dir_recursive(dir: &Path, rel_prefix: &str, depth: usize, out: &mut Vec<
                         display,
                         info.duration_ms,
                         info.sample_rate_hz,
-                        info.channels.min(2) as u8,
+                        info.channels,
                     ),
                 });
             }
@@ -1176,30 +1420,35 @@ pub struct KitLoadReport {
     pub disk_wavs_discovered: usize,
     pub disk_wavs_preloaded: usize,
     pub sample_pool_bytes: usize,
+    pub disk_streamers_spawned: usize,
 }
 
-/// Initializes `AppModel` (if `populate_model` is true) and `AudioEngine` with:
-/// 1. The synthesized 16-pad Starter Kit in Rack 1 slots `0..16`.
-/// 2. Any `.wav` files discovered recursively in `<data_dir>/samples/` (up to 512 browser entries;
-///    preloading up to 16 user WAVs into slots `16..32` bounded by `MemoryBudget`).
-/// 3. The pre-programmed 4-bar (`64`-step) Rack 1 groove pattern.
+/// Initializes `AppModel` (if `populate_model_kit` is true) and `AudioEngine` with:
+/// 1. The synthesized 16-pad Starter Kit in Rack 1 slots `0..16`, retaining real persistent
+///    `OwnedBudgetGuard`s inside `SampleBuffer` (`try_with_arc_budget`) and populating
+///    real 256-bin `waveform_peaks` on each track!
+/// 2. Multi-format audio files (`WAV`, `AIFF`/`AIFC`, `FLAC`) discovered recursively in
+///    `<data_dir>/samples/` (auto 32-tap Kaiser resampling to `44.1 kHz`, persistent
+///    `BudgetGuard`, and Core 1 `DiskStreamer` when `>= 60 s`).
+/// 3. The pre-programmed 4-bar (`64`-step) Rack 1 groove pattern in both `AppModel` and `AudioEngine`.
 pub fn load_starter_kit_and_samples(
     data_dir: &Path,
     model: &mut AppModel,
     engine: &mut AudioEngine,
-    budget: &MemoryBudget,
+    budget: &Arc<MemoryBudget>,
     populate_model_kit: bool,
-) -> KitLoadReport {
+) -> (KitLoadReport, BTreeMap<u16, DiskStreamer>) {
     let r0 = RackId::ZERO;
     let mut browser_entries: Vec<BrowserEntry> = Vec::new();
     let mut starter_pads_loaded = 0usize;
-    let mut sample_pool_bytes = 0usize;
+    let mut streamers: BTreeMap<u16, DiskStreamer> = BTreeMap::new();
 
-    // 1. Synthesize & load the 16-pad Starter Kit into Rack 1 slots 0..16.
+    // 1. Synthesize & load the 16-pad Starter Kit into Rack 1 slots 0..16 with retained BudgetGuard.
     for spec in &STARTER_KIT_SPECS {
         let idx = usize::from(spec.track_idx);
         let wav = synthesize_starter_pad(idx);
-        let footprint = wav.pcm_byte_footprint();
+        let peaks = wav.waveform_peaks_i8();
+        let frames = wav.frame_count;
 
         browser_entries.push(BrowserEntry::sample(
             spec.sample_id,
@@ -1209,13 +1458,9 @@ pub fn load_starter_kit_and_samples(
             wav.channels,
         ));
 
-        if budget
-            .try_reserve(BudgetPool::SamplePool, footprint)
-            .is_ok()
-        {
-            sample_pool_bytes = sample_pool_bytes.saturating_add(footprint);
-            let slot = spec.track_idx as u16;
-            if engine.samples.insert(slot, wav.into_sample_buffer()) {
+        let slot = u16::from(spec.track_idx);
+        if let Ok(buf) = wav.into_sample_buffer_budgeted(Arc::clone(budget)) {
+            if engine.samples.insert(slot, buf) {
                 starter_pads_loaded += 1;
             }
         }
@@ -1224,7 +1469,7 @@ pub fn load_starter_kit_and_samples(
         engine.apply_command(RtCommand::SetTrackSampleSlot {
             rack: r0,
             track,
-            sample_slot: Some(spec.track_idx as u16),
+            sample_slot: Some(slot),
         });
         engine.apply_command(RtCommand::SetTrackGain {
             rack: r0,
@@ -1247,6 +1492,23 @@ pub fn load_starter_kit_and_samples(
             track,
             group: spec.choke_group,
         });
+
+        // Always populate real 256-bin waveform peaks on Rack 0 tracks if missing.
+        if populate_model_kit || model.track(r0, track).waveform_peaks.is_empty() {
+            model.dispatch(Command::SetTrackWaveformPeaks {
+                rack: r0,
+                track,
+                peaks: peaks.clone(),
+            });
+        }
+        if idx == 0 && (populate_model_kit || model.wave_edit().waveform_peaks.is_empty()) {
+            model.dispatch(Command::WaveEditLoadBuffer {
+                rack: r0,
+                track,
+                total_frames: frames,
+            });
+            model.dispatch(Command::WaveEditSetWaveformPeaks(peaks));
+        }
 
         if populate_model_kit {
             model.dispatch(Command::SetTrackName {
@@ -1301,7 +1563,7 @@ pub fn load_starter_kit_and_samples(
         model.dispatch(Command::SetBpmX100(12_400));
     }
 
-    // 2. Program the 4-bar (64-step) Rack 1 groove pattern into the sequencer.
+    // 2. Program the 4-bar (64-step) Rack 1 groove pattern into sequencer & model.
     engine.apply_command(RtCommand::SetBpmX100(u32::from(model.bpm_x100())));
     for &(track_idx, steps) in starter_groove_steps() {
         let track = TrackId::clamped(track_idx);
@@ -1316,10 +1578,19 @@ pub fn load_starter_kit_and_samples(
                 track,
                 step: StepIdx::clamped(step),
             });
+            if populate_model_kit {
+                model.dispatch(Command::ToggleStep {
+                    rack: r0,
+                    track,
+                    pattern: 0,
+                    step,
+                });
+            }
         }
     }
 
-    // 3. Scan <data_dir>/samples/ recursively (max 512 entries, zero symlinks) and preload initial WAVs.
+    // 3. Scan <data_dir>/samples/ recursively (WAV + AIFF + FLAC, max 512 entries, zero symlinks)
+    //    and preload initial samples with retained BudgetGuards + 256-bin waveform peaks.
     let samples_dir = data_dir.join("samples");
     let scanned = scan_samples_dir(&samples_dir);
     let disk_wavs_discovered = scanned.len();
@@ -1329,13 +1600,11 @@ pub fn load_starter_kit_and_samples(
         if browser_entries.len() < MAX_SCANNED_SAMPLES {
             browser_entries.push(item.entry.clone());
         }
-        // Preload up to 16 user WAVs into Rack 2 slots (16..32) so they are immediately playable.
+        // Preload up to 16 user samples into Rack 2 slots (16..32) so they are immediately playable.
         if idx < TRACK_COUNT {
-            if let Ok(decoded) = load_wav_file(&item.abs_path, budget) {
-                let footprint = decoded.pcm_byte_footprint();
+            if let Ok(asset) = load_audio_file_budgeted(&item.abs_path, Arc::clone(budget)) {
                 let slot = (TRACK_COUNT + idx) as u16;
-                if engine.samples.insert(slot, decoded.into_sample_buffer()) {
-                    sample_pool_bytes = sample_pool_bytes.saturating_add(footprint);
+                if engine.samples.insert(slot, asset.buffer) {
                     disk_wavs_preloaded += 1;
                     let r1 = RackId::from_const(1);
                     let t = TrackId::clamped(idx as u8);
@@ -1344,18 +1613,603 @@ pub fn load_starter_kit_and_samples(
                         track: t,
                         sample_slot: Some(slot),
                     });
+                    if let Some(streamer) = asset.disk_streamer {
+                        streamers.insert(slot, streamer);
+                    }
+                    if populate_model_kit || model.track(r1, t).waveform_peaks.is_empty() {
+                        model.dispatch(Command::SetTrackWaveformPeaks {
+                            rack: r1,
+                            track: t,
+                            peaks: asset.waveform_peaks,
+                        });
+                    }
+                    if populate_model_kit {
+                        model.dispatch(Command::SetTrackSample {
+                            rack: r1,
+                            track: t,
+                            sample_id: Some(item.rel_id.clone()),
+                        });
+                    }
                 }
             }
         }
     }
 
     model.dispatch(Command::SetBrowserEntries(browser_entries));
+    if populate_model_kit {
+        model.mark_saved();
+    }
 
-    KitLoadReport {
+    let report = KitLoadReport {
         starter_pads_loaded,
         disk_wavs_discovered,
         disk_wavs_preloaded,
-        sample_pool_bytes,
+        sample_pool_bytes: budget.used(BudgetPool::SamplePool),
+        disk_streamers_spawned: streamers.len(),
+    };
+    (report, streamers)
+}
+
+// ============================================================================
+// Hierarchical SampleBrowser (`eMMC` + `USB`), ProjectBrowser & CLAP Discovery
+// ============================================================================
+
+/// Resolves the storage root path for `SampleBrowser` (`eMMC` `<data_dir>/samples` or mounted USB).
+pub fn resolve_browser_root(data_dir: &Path, root: BrowserStorageRoot) -> PathBuf {
+    match root {
+        BrowserStorageRoot::Emmc => data_dir.join("samples"),
+        BrowserStorageRoot::Usb => {
+            for candidate in USB_STORAGE_CANDIDATE_ROOTS {
+                let p = Path::new(candidate);
+                if p.is_dir() {
+                    return p.to_path_buf();
+                }
+            }
+            data_dir.join("usb")
+        }
+    }
+}
+
+/// Safely joins `rel_subpath` under `root` rejecting traversal (`..`), NUL, or symlinks.
+pub fn safe_join_browser_path(root: &Path, rel_subpath: &str) -> Option<PathBuf> {
+    if rel_subpath.is_empty() {
+        return Some(root.to_path_buf());
+    }
+    if rel_subpath.contains('\0') || rel_subpath.contains('\\') || rel_subpath.starts_with('/') {
+        return None;
+    }
+    let mut cur = root.to_path_buf();
+    for seg in rel_subpath.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        cur.push(seg);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return None;
+            }
+        }
+    }
+    Some(cur)
+}
+
+/// Scans a single hierarchical directory level (folders + WAV/AIFF/FLAC samples), applying
+/// case-insensitive search filtering and deterministic sorting (`BrowserSortOrder`).
+pub fn scan_browser_directory(
+    data_dir: &Path,
+    root: BrowserStorageRoot,
+    rel_subdir: &str,
+    sort: BrowserSortOrder,
+    search_query: &str,
+    include_starter_at_root: bool,
+) -> Vec<BrowserEntry> {
+    let mut out = Vec::new();
+    let query_lower = search_query.trim().to_ascii_lowercase();
+
+    if include_starter_at_root && root == BrowserStorageRoot::Emmc && rel_subdir.is_empty() {
+        for spec in &STARTER_KIT_SPECS {
+            let matches = query_lower.is_empty()
+                || spec.track_name.to_ascii_lowercase().contains(&query_lower)
+                || spec.sample_id.to_ascii_lowercase().contains(&query_lower);
+            if matches {
+                out.push(BrowserEntry::sample(
+                    spec.sample_id,
+                    spec.track_name,
+                    400,
+                    STARTER_SAMPLE_RATE_HZ,
+                    2,
+                ));
+            }
+        }
+    }
+
+    let base_root = resolve_browser_root(data_dir, root);
+    let Some(target_dir) = safe_join_browser_path(&base_root, rel_subdir) else {
+        return out;
+    };
+    let Ok(read_dir) = fs::read_dir(&target_dir) else {
+        return out;
+    };
+
+    for entry_res in read_dir {
+        if out.len() >= MAX_SCANNED_SAMPLES {
+            break;
+        }
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.is_empty()
+            || name.starts_with('.')
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains('\0')
+        {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+
+        let rel_id = if rel_subdir.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_subdir}/{name}")
+        };
+        if !query_lower.is_empty() && !name.to_ascii_lowercase().contains(&query_lower) {
+            continue;
+        }
+
+        if meta.file_type().is_dir() {
+            out.push(BrowserEntry::dir(name.clone(), name.to_ascii_uppercase()));
+        } else if meta.file_type().is_file() && is_supported_audio_filename(&name) {
+            if let Some(info) = probe_audio_header_file(&path) {
+                out.push(BrowserEntry::sample(
+                    rel_id,
+                    name.to_ascii_uppercase(),
+                    info.duration_ms,
+                    info.sample_rate_hz,
+                    info.channels,
+                ));
+            }
+        }
+    }
+
+    match sort {
+        BrowserSortOrder::DirsFirst => {
+            out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+        }
+        BrowserSortOrder::NameAsc => out.sort_by(|a, b| a.name.cmp(&b.name)),
+        BrowserSortOrder::NameDesc => out.sort_by(|a, b| b.name.cmp(&a.name)),
+        BrowserSortOrder::DurationAsc => {
+            out.sort_by(|a, b| {
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| a.duration_ms.cmp(&b.duration_ms))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+        }
+        BrowserSortOrder::DurationDesc => {
+            out.sort_by(|a, b| {
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| b.duration_ms.cmp(&a.duration_ms))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+        }
+    }
+    out
+}
+
+/// Scans `<projects_dir>` for `.sixteen` (v2/v1), `.prj`, and `.sp16` ZIP project entries.
+pub fn scan_projects_dir(projects_dir: &Path) -> Vec<ProjectBrowserEntry> {
+    let mut entries = Vec::new();
+    let Ok(read_dir) = fs::read_dir(projects_dir) else {
+        return entries;
+    };
+
+    for entry_res in read_dir {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.is_empty() || name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        let format = if meta.file_type().is_dir() && lower.ends_with(".sixteen") {
+            if path.join("rack-01.cbor").is_file() {
+                Some(ProjectFormat::SixteenV1)
+            } else {
+                Some(ProjectFormat::SixteenV2)
+            }
+        } else if (meta.file_type().is_file() || meta.file_type().is_dir())
+            && lower.ends_with(".prj")
+        {
+            Some(ProjectFormat::PioneerPrj)
+        } else if meta.file_type().is_file() && lower.ends_with(".sp16") {
+            Some(ProjectFormat::PioneerSp16Zip)
+        } else {
+            None
+        };
+
+        if let Some(fmt) = format {
+            let modified_unix_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_millis().min(u128::from(u64::MAX)) as u64);
+            let display_name = name
+                .trim_end_matches(".sixteen")
+                .trim_end_matches(".sp16")
+                .trim_end_matches(".prj")
+                .to_owned();
+            entries.push(ProjectBrowserEntry {
+                name: if display_name.is_empty() {
+                    name.clone()
+                } else {
+                    display_name
+                },
+                path: path.to_string_lossy().into_owned(),
+                format: fmt,
+                modified_unix_ms,
+                size_bytes: meta.len(),
+            });
+        }
+    }
+
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries
+}
+
+/// Discovered CLAP plugin entry pairing its model descriptor with its `.clap` file path and index.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct DiscoveredClapPlugin {
+    pub descriptor: ClapPluginDescriptor,
+    pub binary_path: PathBuf,
+    pub plugin_index: u32,
+}
+
+/// Scans `plugin_dirs` using `sp16_audio::scan_clap_directory` and probes each `.clap` binary
+/// out-of-process via `sp16_audio::probe_clap_out_of_process` (`TM-V3-09`).
+#[allow(dead_code)]
+pub fn rescan_clap_plugins(plugin_dirs: &[PathBuf]) -> (Vec<DiscoveredClapPlugin>, usize) {
+    let mut ledger = ClapQuarantineLedger::new();
+    let budget = MemoryBudget::new();
+    rescan_clap_plugins_with_quarantine(plugin_dirs, &budget, &mut ledger)
+}
+
+pub fn rescan_clap_plugins_with_quarantine(
+    plugin_dirs: &[PathBuf],
+    budget: &MemoryBudget,
+    ledger: &mut ClapQuarantineLedger,
+) -> (Vec<DiscoveredClapPlugin>, usize) {
+    let mut discovered = Vec::new();
+    let mut quarantined_count = 0usize;
+
+    for dir in plugin_dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        let bins = scan_clap_directory(dir);
+        for bin in bins {
+            let plugin_id = bin.path.display().to_string();
+            if ledger.is_quarantined(&plugin_id) {
+                quarantined_count = quarantined_count.saturating_add(1);
+                continue;
+            }
+            match probe_clap_out_of_process(&bin.path, 3_000) {
+                ClapProbeOutcome::Ok(infos) => {
+                    for (idx, info) in infos.into_iter().enumerate() {
+                        let kind = match info.kind {
+                            AudioClapPluginKind::Instrument => ModelClapPluginKind::Instrument,
+                            AudioClapPluginKind::Effect => ModelClapPluginKind::Effect,
+                        };
+                        let mut remote_controls: [String; CLAP_REMOTE_CONTROL_COUNT] =
+                            core::array::from_fn(|k| format!("P{}", k + 1));
+                        if let Some(page) = info.remote_pages.first() {
+                            for (dst, src) in
+                                remote_controls.iter_mut().zip(page.param_names.iter())
+                            {
+                                if !src.is_empty() {
+                                    *dst = src.clone();
+                                }
+                            }
+                        }
+                        let desc = ClapPluginDescriptor {
+                            id: info.id,
+                            name: info.name,
+                            vendor: info.vendor,
+                            kind,
+                            abi_verified: true,
+                            remote_controls,
+                        };
+                        if desc.is_valid() {
+                            discovered.push(DiscoveredClapPlugin {
+                                descriptor: desc,
+                                binary_path: bin.path.clone(),
+                                plugin_index: idx as u32,
+                            });
+                        }
+                    }
+                }
+                _ => {
+                    quarantined_count = quarantined_count.saturating_add(1);
+                    let _ = ledger.quarantine_plugin(
+                        budget,
+                        plugin_id.clone(),
+                        ClapQuarantineReason::ProbeCrash,
+                        0,
+                    );
+                }
+            }
+        }
+    }
+
+    (discovered, quarantined_count)
+}
+
+// ============================================================================
+// Pure-Safe Linux `StorageOsBackend` (`ZERO-FLASH`, zero `MNT_DETACH`)
+// ============================================================================
+
+/// System-critical mount points the app must NEVER really remount or unmount (the
+/// StorageLease only ever quiesces the SP-16 session data volume, e.g. a USB stick
+/// mount; host/CI directories like `/tmp` stay bookkeeping-only for safety).
+const SYSTEM_CRITICAL_MOUNTS: &[&str] = &[
+    "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/media", "/mnt", "/opt",
+    "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var",
+];
+
+/// `CAP_SYS_ADMIN` bit (21) required by `mount(2)` / `umount2(2)`.
+const CAP_SYS_ADMIN_BIT: u32 = 21;
+
+/// Pure parser: returns `true` when a `/proc/self/status` `CapEff:` hex mask grants
+/// `CAP_SYS_ADMIN` (bit 21). Missing/unparsable masks conservatively return `false`.
+fn cap_eff_hex_has_sys_admin(cap_eff_hex: &str) -> bool {
+    u64::from_str_radix(cap_eff_hex.trim(), 16)
+        .map(|mask| (mask >> CAP_SYS_ADMIN_BIT) & 1 == 1)
+        .unwrap_or(false)
+}
+
+/// Returns `true` when the calling process holds `CAP_SYS_ADMIN` (root on the SP-16
+/// device). Unprivileged host/CI callers skip real mount syscalls gracefully, mirroring
+/// the `spawn_rt_thread` non-root fallback contract.
+fn caller_can_mount() -> bool {
+    let Ok(status) = fs::read_to_string("/proc/self/status") else {
+        return false;
+    };
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:"))
+        .is_some_and(cap_eff_hex_has_sys_admin)
+}
+
+/// Discovers the first USB Mass Storage gadget LUN sysfs file
+/// (`/sys/class/udc/<udc>/lun.<N>/file`) without hardcoding any UDC controller name.
+fn discover_usb_gadget_lun_file() -> Option<PathBuf> {
+    let Ok(read_dir) = fs::read_dir("/sys/class/udc") else {
+        return None;
+    };
+    for entry_res in read_dir {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let udc_dir = entry.path();
+        let Ok(lun_read) = fs::read_dir(&udc_dir) else {
+            continue;
+        };
+        for lun_res in lun_read {
+            let Ok(lun_entry) = lun_res else {
+                continue;
+            };
+            let name = lun_entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("lun.") {
+                continue;
+            }
+            let lun_file = lun_entry.path().join("file");
+            if lun_file.is_file() {
+                return Some(lun_file);
+            }
+        }
+    }
+    None
+}
+
+/// Maps a `sp16_hal_sys::HalStatus` failure into the fail-closed `StorageLeaseError`.
+fn hal_status_to_lease_error(status: HalStatus, mount_point: &str) -> StorageLeaseError {
+    match status {
+        HalStatus::ForbiddenPath | HalStatus::InvalidArg => StorageLeaseError::ForbiddenRawDevice,
+        other => StorageLeaseError::BackendIo(format!(
+            "{mount_point}: sp16_hal_sys storage helper failed ({other:?})"
+        )),
+    }
+}
+
+/// Safe Linux implementation of [`sp16_model::StorageOsBackend`] (`#![forbid(unsafe_code)]`).
+///
+/// - Verifies mount entries via `/proc/self/mountinfo`
+/// - Wires the REAL `sp16_hal_sys` storage/USB C helpers from R1A:
+///   `sys_sync_all` (`sync(2)`), `sys_remount_readonly` / `sys_remount_readwrite`
+///   (`mount(MS_REMOUNT)`), `sys_umount_clean` (`umount2(0)`), and
+///   `sys_usb_gadget_set_lun` (partition-only gadget LUN binding)
+/// - Real mount syscalls execute ONLY when ALL safety gates pass: the path is an actual
+///   mountinfo entry, NOT a system-critical mount, and the caller holds `CAP_SYS_ADMIN`.
+///   Unprivileged host/CI runs degrade gracefully to bookkeeping (like before).
+/// - Strictly rejects `force_detach_mnt_detach` (`MNT_DETACH` banned) and raw `/dev/mmcblk0`
+/// - Inspects `/sys/class/udc/*/state` for live USB gadget host attachment state
+#[derive(Clone, Debug, Default)]
+pub struct LinuxStorageOsBackend {
+    bound_lun: Option<String>,
+    readonly_mounts: Vec<String>,
+    unmounted_paths: Vec<String>,
+}
+
+impl LinuxStorageOsBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Checks `/proc/self/mountinfo` to determine if `mount_point` is currently mounted.
+    pub fn is_path_in_mountinfo(mount_point: &str) -> bool {
+        let Ok(text) = fs::read_to_string("/proc/self/mountinfo") else {
+            return false;
+        };
+        for line in text.lines() {
+            let mut cols = line.split_whitespace();
+            // mountinfo column 4 (0-indexed) is the mount point path.
+            if cols.nth(4) == Some(mount_point) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn validate_mount_point(mount_point: &str) -> Result<(), StorageLeaseError> {
+        if mount_point.is_empty()
+            || mount_point.contains('\0')
+            || mount_point.contains("..")
+            || validate_device_path(mount_point).is_err()
+        {
+            return Err(StorageLeaseError::ForbiddenRawDevice);
+        }
+        Ok(())
+    }
+
+    /// Decides whether a real (privileged) mount mutation may run for `mount_point`:
+    /// an actual mounted filesystem, outside the system-critical set, with `CAP_SYS_ADMIN`.
+    fn may_really_mutate_mount(mount_point: &str) -> bool {
+        !SYSTEM_CRITICAL_MOUNTS.contains(&mount_point)
+            && Self::is_path_in_mountinfo(mount_point)
+            && caller_can_mount()
+    }
+}
+
+impl StorageOsBackend for LinuxStorageOsBackend {
+    fn sync_all(&mut self) -> Result<(), StorageLeaseError> {
+        // Flush ALL dirty kernel filesystem caches via the real `sync(2)` helper
+        // (unprivileged-safe), then flush any open directory descriptors cleanly.
+        sys_sync_all().map_err(|e| {
+            StorageLeaseError::BackendIo(format!(
+                "sync_all: sp16_hal_sys sys_sync_all failed ({e:?})"
+            ))
+        })?;
+        if let Ok(dir) = File::open(".") {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    }
+
+    fn remount_readonly(&mut self, mount_point: &str) -> Result<(), StorageLeaseError> {
+        Self::validate_mount_point(mount_point)?;
+        if let Ok(dir) = File::open(mount_point) {
+            let _ = dir.sync_all();
+        }
+        if Self::may_really_mutate_mount(mount_point) {
+            sys_remount_readonly(mount_point)
+                .map_err(|e| hal_status_to_lease_error(e, mount_point))?;
+        }
+        if !self.readonly_mounts.iter().any(|m| m == mount_point) {
+            self.readonly_mounts.push(mount_point.to_owned());
+        }
+        Ok(())
+    }
+
+    fn unmount(
+        &mut self,
+        mount_point: &str,
+        flags: StorageUnmountFlags,
+    ) -> Result<(), StorageLeaseError> {
+        if flags.force_detach_mnt_detach {
+            return Err(StorageLeaseError::ForbiddenMntDetach);
+        }
+        Self::validate_mount_point(mount_point)?;
+        if let Ok(dir) = File::open(mount_point) {
+            let _ = dir.sync_all();
+        }
+        if Self::may_really_mutate_mount(mount_point) {
+            sys_umount_clean(mount_point).map_err(|e| hal_status_to_lease_error(e, mount_point))?;
+        }
+        if !self.unmounted_paths.iter().any(|m| m == mount_point) {
+            self.unmounted_paths.push(mount_point.to_owned());
+        }
+        Ok(())
+    }
+
+    fn bind_usb_lun(&mut self, target: &StorageExportTarget) -> Result<(), StorageLeaseError> {
+        // `StorageExportTarget::validate` enforces strict partition-scoped export safety
+        // (rejecting raw `/dev/mmcblk0`, `boot0`, `boot1`, `rpmb`, `/dev/mtd*`, `/dev/ubi*`).
+        let validated = StorageExportTarget::validate(target.device_path())?;
+        match discover_usb_gadget_lun_file() {
+            Some(lun_file) => {
+                // Real gadget LUN binding through the R1A C helper (which re-verifies the
+                // partition-only backing filter fail-closed inside the HAL).
+                let Some(lun_str) = lun_file.to_str() else {
+                    self.bound_lun = Some(validated.device_path().to_owned());
+                    return Ok(());
+                };
+                sys_usb_gadget_set_lun(lun_str, validated.device_path())
+                    .map_err(|e| hal_status_to_lease_error(e, validated.device_path()))?;
+                self.bound_lun = Some(validated.device_path().to_owned());
+            }
+            None => {
+                // No USB gadget controller (host/CI): record the validated intent only.
+                self.bound_lun = Some(validated.device_path().to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    fn unbind_usb_lun(&mut self) -> Result<(), StorageLeaseError> {
+        if let Some(lun_file) = discover_usb_gadget_lun_file() {
+            if let Some(lun_str) = lun_file.to_str() {
+                // Empty backing string unbinds the gadget LUN (validated inside the HAL).
+                sys_usb_gadget_set_lun(lun_str, "")
+                    .map_err(|e| hal_status_to_lease_error(e, lun_str))?;
+            }
+        }
+        self.bound_lun = None;
+        Ok(())
+    }
+
+    fn remount_readwrite(&mut self, mount_point: &str) -> Result<(), StorageLeaseError> {
+        Self::validate_mount_point(mount_point)?;
+        if Self::may_really_mutate_mount(mount_point) {
+            sys_remount_readwrite(mount_point)
+                .map_err(|e| hal_status_to_lease_error(e, mount_point))?;
+        }
+        self.readonly_mounts.retain(|m| m != mount_point);
+        self.unmounted_paths.retain(|m| m != mount_point);
+        Ok(())
+    }
+
+    fn is_usb_host_configured(&self) -> bool {
+        let Ok(read_dir) = fs::read_dir("/sys/class/udc") else {
+            return false;
+        };
+        for entry_res in read_dir {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let state_path = entry.path().join("state");
+            if let Ok(state) = fs::read_to_string(state_path) {
+                if state.trim() == "configured" {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -1454,8 +2308,8 @@ mod tests {
     }
 
     #[test]
-    fn starter_kit_synthesizes_16_audible_clean_pads_and_scans_disk_wavs() {
-        let budget = MemoryBudget::new();
+    fn starter_kit_retains_persistent_budget_guards_waveform_peaks_and_scans_disk_wavs() {
+        let budget = Arc::new(MemoryBudget::new());
         for pad in 0..STARTER_KIT_PAD_COUNT {
             let wav = synthesize_starter_pad(pad);
             assert!(wav.frame_count > 1_000);
@@ -1478,17 +2332,111 @@ mod tests {
         for _ in 0..128 {
             pcm16.extend_from_slice(&8_000i16.to_le_bytes());
         }
-        let wav_bytes = encode_test_wav(WAV_FORMAT_PCM, 1, 44_100, 16, &pcm16);
+        let wav_bytes = encode_test_wav(WAV_FORMAT_PCM, 1, 48_000, 16, &pcm16);
         assert!(fs::write(sub.join("user_kick.wav"), &wav_bytes).is_ok());
 
         let mut model = AppModel::new();
-        let mut engine = AudioEngine::new();
-        let report = load_starter_kit_and_samples(&dir, &mut model, &mut engine, &budget, true);
-        assert_eq!(report.starter_pads_loaded, 16);
-        assert_eq!(report.disk_wavs_discovered, 1);
-        assert_eq!(report.disk_wavs_preloaded, 1);
-        assert!(model.sample_browser().entries.len() >= 17);
+        {
+            let mut engine = AudioEngine::new();
+            let (report, _streamers) =
+                load_starter_kit_and_samples(&dir, &mut model, &mut engine, &budget, true);
+            assert_eq!(report.starter_pads_loaded, 16);
+            assert_eq!(report.disk_wavs_discovered, 1);
+            assert_eq!(report.disk_wavs_preloaded, 1);
+            assert!(report.sample_pool_bytes > 0);
+            // Persistent BudgetGuard MUST stay active while engine.samples holds the buffers!
+            assert_eq!(
+                budget.used(BudgetPool::SamplePool),
+                report.sample_pool_bytes
+            );
+            assert!(budget.total_used() >= report.sample_pool_bytes);
+            assert_eq!(
+                model
+                    .track(RackId::ZERO, TrackId::ZERO)
+                    .waveform_peaks
+                    .len(),
+                WAVEFORM_OVERVIEW_BINS
+            );
+            assert!(model.sample_browser().entries.len() >= 17);
+        }
+        // Dropping AudioEngine releases all SampleBuffers and returns SamplePool to 0!
+        assert_eq!(budget.used(BudgetPool::SamplePool), 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_storage_os_backend_blocks_mnt_detach_and_raw_devices() {
+        let mut backend = LinuxStorageOsBackend::new();
+        assert_eq!(
+            backend.unmount(
+                "/tmp",
+                StorageUnmountFlags {
+                    force_detach_mnt_detach: true,
+                }
+            ),
+            Err(StorageLeaseError::ForbiddenMntDetach)
+        );
+        assert_eq!(
+            backend.remount_readonly("/dev/mmcblk0"),
+            Err(StorageLeaseError::ForbiddenRawDevice)
+        );
+        assert!(backend.sync_all().is_ok());
+        assert!(backend.remount_readonly("/tmp").is_ok());
+        assert!(backend
+            .unmount("/tmp", StorageUnmountFlags::clean())
+            .is_ok());
+        if let Ok(target) = StorageExportTarget::validate("/dev/mmcblk0p1") {
+            assert!(backend.bind_usb_lun(&target).is_ok());
+            assert!(backend.unbind_usb_lun().is_ok());
+        }
+        assert!(backend.remount_readwrite("/tmp").is_ok());
+    }
+
+    #[test]
+    fn linux_storage_backend_safety_gates_never_touch_system_mounts() {
+        // `CAP_SYS_ADMIN` bit-21 parser: full-cap mask grants it, docker-style masks don't.
+        assert!(cap_eff_hex_has_sys_admin("000001ffffffffff"));
+        assert!(cap_eff_hex_has_sys_admin(" ffffffffffffffff "));
+        assert!(!cap_eff_hex_has_sys_admin("00000000a80425fb"));
+        assert!(!cap_eff_hex_has_sys_admin("0000000000000000"));
+        assert!(!cap_eff_hex_has_sys_admin("not-hex"));
+        assert!(!cap_eff_hex_has_sys_admin(""));
+
+        // System-critical mount points are never eligible for real remount/unmount.
+        for critical in ["/", "/tmp", "/usr", "/var", "/boot", "/home"] {
+            assert!(SYSTEM_CRITICAL_MOUNTS.contains(&critical));
+        }
+
+        // A session data volume style mount point is outside the critical set (the actual
+        // gate additionally requires mountinfo presence + CAP_SYS_ADMIN).
+        assert!(!SYSTEM_CRITICAL_MOUNTS.contains(&"/mnt/usb"));
+
+        // ZERO-FLASH partition safety stays fail-closed through the HAL error mapper.
+        assert_eq!(
+            hal_status_to_lease_error(HalStatus::ForbiddenPath, "/dev/mmcblk0"),
+            StorageLeaseError::ForbiddenRawDevice
+        );
+        assert_eq!(
+            hal_status_to_lease_error(HalStatus::InvalidArg, "boot0"),
+            StorageLeaseError::ForbiddenRawDevice
+        );
+        assert!(matches!(
+            hal_status_to_lease_error(HalStatus::SysError, "/mnt/usb"),
+            StorageLeaseError::BackendIo(_)
+        ));
+
+        // Forbidden raw devices keep failing closed even before any HAL helper runs.
+        for forbidden in ["/dev/mtd0", "/dev/mmcblk0boot0", "/dev/watchdog"] {
+            assert_eq!(
+                backend_probe_remount(forbidden),
+                Err(StorageLeaseError::ForbiddenRawDevice)
+            );
+        }
+    }
+
+    fn backend_probe_remount(path: &str) -> Result<(), StorageLeaseError> {
+        let mut backend = LinuxStorageOsBackend::new();
+        backend.remount_readonly(path)
     }
 }

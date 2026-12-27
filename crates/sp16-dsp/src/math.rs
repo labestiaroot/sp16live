@@ -365,3 +365,45 @@ pub fn sqrt_f64(x: f64) -> f64 {
         0.0
     }
 }
+
+/// Wrap any angle in radians strictly into `[-PI, PI]`.
+#[inline]
+pub fn wrap_pi_f32(angle: f32) -> f32 {
+    let a = scrub_f32(angle);
+    let k = floor_f32(a * INV_TAU + 0.5);
+    clamp_f32(a - k * TAU, -PI, PI)
+}
+
+/// Pure `#![no_std]` four-quadrant `atan2(y, x)` (`max abs err < 3e-5 rad`).
+#[inline]
+pub fn atan2_f32(y: f32, x: f32) -> f32 {
+    let sy = scrub_f32(y);
+    let sx = scrub_f32(x);
+    let ay = abs_f32(sy);
+    let ax = abs_f32(sx);
+    if ax == 0.0 && ay == 0.0 {
+        return 0.0;
+    }
+
+    // Reduce z = min(|x|, |y|) / max(|x|, |y|) into [0, 1]
+    let swap = ay > ax;
+    let z = if swap { ax / ay } else { ay / ax };
+    let z2 = z * z;
+    // 9th-order minimax polynomial for atan(z) on [0, 1] (max err < 2e-5)
+    let mut a = z
+        * (0.999_977_26
+            + z2 * (-0.332_623_47
+                + z2 * (0.193_543_46
+                    + z2 * (-0.116_432_87 + z2 * (0.052_653_32 - 0.011_721_2 * z2)))));
+
+    if swap {
+        a = HALF_PI - a;
+    }
+    if sx < 0.0 {
+        a = PI - a;
+    }
+    if sy < 0.0 {
+        a = -a;
+    }
+    clamp_f32(a, -PI, PI)
+}

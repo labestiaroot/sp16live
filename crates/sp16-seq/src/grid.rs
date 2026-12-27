@@ -1,10 +1,17 @@
 use sp16_core::{PatternId, RackId, StepIdx, TrackId, RACK_COUNT, TRACK_COUNT};
 
+use crate::arranger_rt::{
+    ArrangerAdvanceEvent, ArrangerRtSection, ArrangerRtState, ArrangerStopRestore,
+};
 use crate::latch::{ArmMuteLatch, CommitReport, LaunchQuantize, PatternLaunchScope};
+use crate::live_rec::{
+    quantize_tick_to_step, LiveRecState, RecPhase, RecordHitInput, RecordHitOutcome,
+};
 use crate::pattern::{
-    clamp_choke_group, clamp_micro_offset, clamp_steps, clamp_swing_pct, swing_offset_ticks,
-    PatternData, StepEvent, DEFAULT_PATTERN_STEPS, DEFAULT_STEP_DIV_PPQ, DEFAULT_VELOCITY,
-    MIN_SWING_PCT, MOTION_LANE_COUNT, PLOCK_PARAM_COUNT, PPQ,
+    clamp_choke_group, clamp_micro_offset, clamp_steps, clamp_swing_pct, euclidean_mask,
+    rotate_step_mask, swing_offset_ticks, PatternData, StepEvent, StepKind, DEFAULT_PATTERN_STEPS,
+    DEFAULT_STEP_DIV_PPQ, DEFAULT_VELOCITY, MIN_SWING_PCT, MOTION_LANE_COUNT, PLOCK_PARAM_COUNT,
+    PPQ,
 };
 use crate::rng::SeqRng;
 
@@ -141,6 +148,25 @@ impl TrackSeqState {
         ((self.steps_mask >> step.get()) & 1) != 0
     }
 
+    /// Cyclically rotates `steps_mask` within `0..length_steps` by `delta` (`+` right, `-` left).
+    #[inline]
+    pub const fn rotate_steps(&mut self, delta: i8) {
+        self.steps_mask = rotate_step_mask(self.steps_mask, self.length_steps, delta);
+    }
+
+    /// Writes a Bjorklund Euclidean rhythm into `steps_mask` for `0..length_steps`.
+    #[inline]
+    pub const fn apply_euclidean(&mut self, pulses: u8, rotation: u8) -> u64 {
+        let mask = euclidean_mask(self.length_steps, pulses, rotation);
+        self.steps_mask = mask;
+        mask
+    }
+
+    #[inline]
+    pub const fn clear_steps(&mut self) {
+        self.steps_mask = 0;
+    }
+
     #[inline]
     pub(crate) const fn sync_cursor_to_tick(&mut self, global_tick: u64) {
         let elapsed = (global_tick as i64).saturating_sub(self.pattern_start_ppq);
@@ -170,6 +196,7 @@ pub struct SeqTrigger {
     pub track: TrackId,
     pub pattern: PatternId,
     pub step: StepIdx,
+    pub step_kind: StepKind,
     pub sample_offset: u16,
     pub tick: u64,
     pub velocity: u8,
@@ -192,6 +219,7 @@ impl SeqTrigger {
             track: TrackId::ZERO,
             pattern: PatternId::ZERO,
             step: StepIdx::ZERO,
+            step_kind: StepKind::Full,
             sample_offset: 0,
             tick: 0,
             velocity: DEFAULT_VELOCITY,
@@ -205,6 +233,18 @@ impl SeqTrigger {
             motion_values: [0; MOTION_LANE_COUNT],
             audible: true,
         }
+    }
+
+    /// Returns `true` when this event applies P-locks/motion ONLY without retriggering a voice.
+    #[inline]
+    pub const fn is_param_only(&self) -> bool {
+        matches!(self.step_kind, StepKind::ParamOnly)
+    }
+
+    /// Returns `true` when this event triggers/retriggers a sample or MIDI voice.
+    #[inline]
+    pub const fn retriggers_voice(&self) -> bool {
+        self.step_kind.retriggers_voice()
     }
 }
 
@@ -222,6 +262,7 @@ pub struct BlockAdvanceReport {
     pub dropped_triggers: usize,
     pub commit_report: Option<CommitReport>,
     pub patterns_switched: u16,
+    pub arranger_event: ArrangerAdvanceEvent,
     pub start_tick: u64,
     pub end_tick: u64,
 }
@@ -234,6 +275,7 @@ impl BlockAdvanceReport {
             dropped_triggers: 0,
             commit_report: None,
             patterns_switched: 0,
+            arranger_event: ArrangerAdvanceEvent::None,
             start_tick: tick,
             end_tick: tick,
         }
@@ -279,6 +321,9 @@ pub struct SequencerGrid {
     pub rack_muted_mask: u16,
     pub rack_solo_mask: u16,
     pub arm_mute: ArmMuteLatch,
+    pub arranger: ArrangerRtState,
+    pub live_rec: LiveRecState,
+    pub fill_active: bool,
     pub rng: SeqRng,
     tick_frac_rem: u64,
     tick_frac_sample_rate: u32,
@@ -298,6 +343,9 @@ impl SequencerGrid {
             rack_muted_mask: 0,
             rack_solo_mask: 0,
             arm_mute: ArmMuteLatch::new(),
+            arranger: ArrangerRtState::new(),
+            live_rec: LiveRecState::new(),
+            fill_active: false,
             rng: SeqRng::new(crate::rng::DEFAULT_RNG_SEED),
             tick_frac_rem: 0,
             tick_frac_sample_rate: 0,
@@ -582,6 +630,138 @@ impl SequencerGrid {
         }
     }
 
+    /// Enables or disables Fill mode for `TrigCondition::Fill` and `TrigCondition::NotFill`.
+    #[inline]
+    pub const fn set_fill_active(&mut self, active: bool) {
+        self.fill_active = active;
+    }
+
+    #[inline]
+    pub const fn is_fill_active(&self) -> bool {
+        self.fill_active
+    }
+
+    /// Starts Song Mode playback from `section_idx`, saving pre-song racks & BPM for deterministic
+    /// restoration on stop (prevents legacy Bug #4).
+    pub fn start_song_from(&mut self, section_idx: usize) -> Option<ArrangerRtSection> {
+        self.start_song_from_with_patterns(section_idx, |_r, _t, _p| None)
+    }
+
+    /// Starts Song Mode from `section_idx` and syncs track pattern metadata via `pattern_lookup`.
+    pub fn start_song_from_with_patterns<'a, F>(
+        &mut self,
+        section_idx: usize,
+        mut pattern_lookup: F,
+    ) -> Option<ArrangerRtSection>
+    where
+        F: FnMut(RackId, TrackId, u8) -> Option<&'a PatternData>,
+    {
+        let current_active_racks_mask = !self.rack_muted_mask;
+        let current_bpm = self.effective_bpm_x100();
+        let sec = self.arranger.start_from_section(
+            section_idx,
+            current_active_racks_mask,
+            current_bpm,
+        )?;
+        let _ = self.apply_arranger_section(
+            sec.active_racks_mask,
+            &sec.rack_patterns,
+            sec.bpm_override,
+            self.global_tick,
+            &mut pattern_lookup,
+        );
+        self.play();
+        Some(sec)
+    }
+
+    /// Stops Song Mode and deterministically restores `pre_song_racks_mask` & `pre_song_bpm_x100`
+    /// (prevents legacy Bug #4).
+    pub fn stop_song(&mut self) -> Option<ArrangerStopRestore> {
+        self.stop();
+        let restore = self.arranger.stop()?;
+        self.rack_muted_mask = restore.rack_muted_mask();
+        self.bpm_x100 = clamp_bpm_x100(restore.restore_bpm_x100);
+        Some(restore)
+    }
+
+    /// Processes a live pad press under `self.live_rec`:
+    /// - Starts the sequencer automatically when `pad_starts_seq` is enabled and transport is stopped.
+    /// - Clears the playhead step when `erase_held` is active.
+    /// - Quantizes (1/4, 1/8, 1/16, 1/32, or OFF micro-timed) and writes step velocity, pitch,
+    ///   gate, and `micro_offset_ticks` when recording is active.
+    pub fn record_pad_hit(
+        &mut self,
+        rack: RackId,
+        track: TrackId,
+        hit: RecordHitInput,
+        pattern: Option<&mut PatternData>,
+    ) -> RecordHitOutcome {
+        let mut outcome = RecordHitOutcome::noop();
+
+        if self.live_rec.pad_starts_seq && !self.playing {
+            self.play();
+            outcome.started_sequencer = true;
+            if self.live_rec.armed && matches!(self.live_rec.phase, RecPhase::Idle) {
+                self.live_rec.phase = RecPhase::Recording;
+            }
+        }
+
+        if self.live_rec.erase_held {
+            let step = self.step_at(rack, track, self.global_tick as i64);
+            let st = &mut self.tracks[rack.index()][track.index()];
+            LiveRecState::erase_step(pattern, &mut st.steps_mask, step);
+            self.live_rec.last_erased_step = Some(step);
+            outcome.erased_step = Some(step);
+            return outcome;
+        }
+
+        if !self.playing || !self.live_rec.is_recording_now() {
+            return outcome;
+        }
+
+        let st = &mut self.tracks[rack.index()][track.index()];
+        let rel_ticks = (self.global_tick as i64).saturating_sub(st.pattern_start_ppq);
+        let len_steps = if let Some(ref pat) = pattern {
+            pat.clamped_length()
+        } else {
+            st.length_steps
+        };
+        let q = quantize_tick_to_step(
+            rel_ticks,
+            len_steps,
+            st.effective_step_div(),
+            self.live_rec.quantize,
+        );
+        LiveRecState::write_step(
+            pattern,
+            &mut st.steps_mask,
+            q.step,
+            q.micro_offset_ticks,
+            hit,
+            self.live_rec.overdub,
+        );
+        outcome.wrote_step = Some(q.step);
+        outcome.micro_offset_ticks = q.micro_offset_ticks;
+        outcome
+    }
+
+    /// Hold-ERASE helper: clears the step currently under the playhead for `(rack, track)`.
+    pub fn erase_playhead_step(
+        &mut self,
+        rack: RackId,
+        track: TrackId,
+        pattern: Option<&mut PatternData>,
+    ) -> Option<StepIdx> {
+        if !self.live_rec.erase_held {
+            return None;
+        }
+        let step = self.step_at(rack, track, self.global_tick as i64);
+        let st = &mut self.tracks[rack.index()][track.index()];
+        LiveRecState::erase_step(pattern, &mut st.steps_mask, step);
+        self.live_rec.last_erased_step = Some(step);
+        Some(step)
+    }
+
     /// Advances the `16×16` sequencer grid by one audio block using built-in `TrackSeqState` masks.
     ///
     /// Returns the number of `SeqTrigger` events written into `out_events`.
@@ -601,8 +781,9 @@ impl SequencerGrid {
     ///
     /// Zero heap allocations, `#![no_std]`, sample-accurate `sample_offset`, exact rational
     /// sub-tick accumulation (zero drift), polymeter `1..=64`, quantized 3-scope pattern switches,
-    /// swing, micro-timing, probability, ratchets, P-locks, motion lanes, and atomic
-    /// `ArmMuteLatch` commits on the exact bar/beat boundary.
+    /// swing, micro-timing, probability, trig conditions (`Fill`, `NotFill`, `First`, `Pre`, `NotPre`,
+    /// `Ratio`), `StepKind` (`Full`/`Half`/`ParamOnly`), ratchets, P-locks, motion lanes,
+    /// Song Arranger RT progression, and atomic `ArmMuteLatch` commits on the exact bar/beat boundary.
     pub fn advance_block_with_patterns<'a, F>(
         &mut self,
         sample_frames: u32,
@@ -624,25 +805,25 @@ impl SequencerGrid {
         }
         self.tick_frac_sample_rate = sample_rate;
 
-        let bpm = self.effective_bpm_x100();
+        let mut bpm = self.effective_bpm_x100();
         let denom = 6_000u128 * u128::from(sample_rate);
-        let ticks_per_frame_num = u128::from(bpm) * u128::from(PPQ);
+        let mut ticks_per_frame_num = u128::from(bpm) * u128::from(PPQ);
 
         let start_tick = self.global_tick;
         let start_rem = u128::from(self.tick_frac_rem).min(denom - 1);
         let start_pos = u128::from(start_tick) * denom + start_rem;
         let block_advance_num = u128::from(sample_frames) * ticks_per_frame_num;
-        let end_pos = start_pos.saturating_add(block_advance_num);
+        let mut end_pos = start_pos.saturating_add(block_advance_num);
 
-        let end_tick = (end_pos / denom) as u64;
-        let end_rem = (end_pos % denom) as u64;
+        let mut end_tick = (end_pos / denom) as u64;
+        let mut end_rem = (end_pos % denom) as u64;
 
         let t_first = if start_rem == 0 {
             start_tick
         } else {
             start_tick.saturating_add(1)
         };
-        let t_last_excl = if end_rem == 0 {
+        let mut t_last_excl = if end_rem == 0 {
             end_tick
         } else {
             end_tick.saturating_add(1)
@@ -655,11 +836,76 @@ impl SequencerGrid {
         let mut dropped = 0usize;
         let mut commit_report: Option<CommitReport> = None;
         let mut patterns_switched = 0u16;
+        let mut arranger_event = ArrangerAdvanceEvent::None;
+        let mut seg_origin_pos = start_pos;
+        let mut seg_origin_frame = 0u128;
 
         let mut cursor = t_first;
         while cursor < t_last_excl {
             let is_bar = cursor > 0 && (cursor % bar_len) == 0;
             let is_beat = cursor > 0 && (cursor % beat_len) == 0;
+
+            if is_bar && self.arranger.playing {
+                let ev = self.arranger.advance_bar();
+                arranger_event = ev;
+                match ev {
+                    ArrangerAdvanceEvent::SectionChanged {
+                        active_racks_mask,
+                        rack_patterns,
+                        bpm_override,
+                        ..
+                    } => {
+                        patterns_switched =
+                            patterns_switched.saturating_add(self.apply_arranger_section(
+                                active_racks_mask,
+                                &rack_patterns,
+                                bpm_override,
+                                cursor,
+                                &mut pattern_lookup,
+                            ));
+                        let new_bpm = self.effective_bpm_x100();
+                        if new_bpm != bpm {
+                            let boundary_pos = u128::from(cursor) * denom;
+                            let consumed = boundary_pos.saturating_sub(seg_origin_pos);
+                            let total_rem_frames =
+                                u128::from(sample_frames).saturating_sub(seg_origin_frame);
+                            let rem_old =
+                                (total_rem_frames * ticks_per_frame_num).saturating_sub(consumed);
+                            let new_tpf = u128::from(new_bpm) * u128::from(PPQ);
+                            let rem_new = (rem_old * new_tpf) / ticks_per_frame_num;
+                            let elapsed_frames = consumed / ticks_per_frame_num;
+                            seg_origin_frame = seg_origin_frame
+                                .saturating_add(elapsed_frames)
+                                .min(u128::from(sample_frames));
+                            seg_origin_pos = boundary_pos;
+                            bpm = new_bpm;
+                            ticks_per_frame_num = new_tpf;
+                            end_pos = boundary_pos.saturating_add(rem_new);
+                            end_tick = (end_pos / denom) as u64;
+                            end_rem = (end_pos % denom) as u64;
+                            t_last_excl = if end_rem == 0 {
+                                end_tick
+                            } else {
+                                end_tick.saturating_add(1)
+                            };
+                        }
+                    }
+                    ArrangerAdvanceEvent::SongEnded {
+                        restore_racks_mask,
+                        restore_bpm_x100,
+                    } => {
+                        self.rack_muted_mask = !restore_racks_mask;
+                        self.bpm_x100 = clamp_bpm_x100(restore_bpm_x100);
+                        self.playing = false;
+                        end_tick = cursor;
+                        end_rem = 0;
+                        break;
+                    }
+                    ArrangerAdvanceEvent::None
+                    | ArrangerAdvanceEvent::BarAdvanced { .. }
+                    | ArrangerAdvanceEvent::RepeatAdvanced { .. } => {}
+                }
+            }
 
             if self.should_commit_arm_mute(is_bar, is_beat) {
                 let report = self.apply_arm_mute_commit(cursor);
@@ -705,7 +951,8 @@ impl SequencerGrid {
                         pat_opt,
                         cursor,
                         seg_end,
-                        start_pos,
+                        seg_origin_pos,
+                        seg_origin_frame,
                         denom,
                         ticks_per_frame_num,
                         sample_frames,
@@ -742,9 +989,49 @@ impl SequencerGrid {
             dropped_triggers: dropped,
             commit_report,
             patterns_switched,
+            arranger_event,
             start_tick,
             end_tick,
         }
+    }
+
+    fn apply_arranger_section<'a, F>(
+        &mut self,
+        active_racks_mask: u16,
+        rack_patterns: &[u8; RACK_COUNT],
+        bpm_override: Option<u16>,
+        now_tick: u64,
+        pattern_lookup: &mut F,
+    ) -> u16
+    where
+        F: FnMut(RackId, TrackId, u8) -> Option<&'a PatternData>,
+    {
+        self.rack_muted_mask = !active_racks_mask;
+        self.bpm_x100 = match bpm_override {
+            Some(ov) => clamp_bpm_x100(u32::from(ov)),
+            None => clamp_bpm_x100(self.arranger.pre_song_bpm_x100),
+        };
+
+        let mut switched = 0u16;
+        let now_ppq = now_tick as i64;
+        for (r, rack_tracks) in self.tracks.iter_mut().enumerate() {
+            let rack = RackId::clamped(r as u8);
+            let target_pat = PatternId::clamped(rack_patterns[r]);
+            for (t, st) in rack_tracks.iter_mut().enumerate() {
+                let track_id = TrackId::clamped(t as u8);
+                let new_len = if let Some(pat) = pattern_lookup(rack, track_id, target_pat.get()) {
+                    let len = pat.clamped_length();
+                    st.swing_pct = pat.clamped_swing_pct();
+                    st.steps_mask = pat.active_steps_mask();
+                    len
+                } else {
+                    st.length_steps
+                };
+                st.switch_pattern(target_pat, new_len, now_ppq);
+                switched = switched.saturating_add(1);
+            }
+        }
+        switched
     }
 
     #[inline]
@@ -852,6 +1139,94 @@ impl SequencerGrid {
         switched
     }
 
+    /// Pure, block-size-invariant evaluation of `TrigCondition` (including `Pre`/`NotPre` chains)
+    /// and deterministic xorshift64 step probability for step index `k`.
+    #[allow(clippy::too_many_arguments)]
+    fn step_condition_and_prob_pass(
+        &self,
+        rack: RackId,
+        track_id: TrackId,
+        pat_idx: u8,
+        pat_opt: Option<&PatternData>,
+        step_ev: &StepEvent,
+        k: i64,
+        len_steps: i64,
+        pattern_start_ppq: i64,
+    ) -> bool {
+        let loop_iter = k.div_euclid(len_steps) as u64;
+        let cond = step_ev.condition.sanitized();
+
+        let cond_pass = if !cond.depends_on_prev() {
+            cond.evaluate(loop_iter, self.fill_active, false)
+        } else if let Some(pat) = pat_opt {
+            // Resolve `Pre`/`NotPre` purely by scanning backwards up to `len_steps` steps for the
+            // nearest active conditional/probability anchor, then walking forward through any
+            // intervening `Pre`/`NotPre` chain. Zero mutable state => 100% block-size invariant.
+            let lookback_start = (k - len_steps).max(0);
+            let mut anchor_k: Option<i64> = None;
+            let mut scan = k - 1;
+            while scan >= lookback_start {
+                let s_idx = StepIdx::clamped(scan.rem_euclid(len_steps) as u8);
+                let prev_ev = pat.steps[s_idx.index()];
+                if prev_ev.effective_kind().is_active()
+                    && prev_ev.has_condition_or_prob()
+                    && !prev_ev.condition.depends_on_prev()
+                {
+                    anchor_k = Some(scan);
+                    break;
+                }
+                scan -= 1;
+            }
+
+            let mut prev_passed = false;
+            let walk_start = match anchor_k {
+                Some(a) => a,
+                None => lookback_start,
+            };
+            let mut cur = walk_start;
+            while cur < k {
+                let s_idx = StepIdx::clamped(cur.rem_euclid(len_steps) as u8);
+                let cur_ev = pat.steps[s_idx.index()];
+                if cur_ev.effective_kind().is_active() && cur_ev.has_condition_or_prob() {
+                    let cur_loop = cur.div_euclid(len_steps) as u64;
+                    let cur_cond = cur_ev.condition.sanitized();
+                    let c_ok = cur_cond.evaluate(cur_loop, self.fill_active, prev_passed);
+                    let p_ok = if c_ok {
+                        self.rng.step_probability_pass(
+                            rack,
+                            track_id,
+                            pat_idx,
+                            cur as u64,
+                            pattern_start_ppq,
+                            cur_ev.clamped_probability(),
+                        )
+                    } else {
+                        false
+                    };
+                    prev_passed = p_ok;
+                }
+                cur += 1;
+            }
+
+            cond.evaluate(loop_iter, self.fill_active, prev_passed)
+        } else {
+            cond.evaluate(loop_iter, self.fill_active, false)
+        };
+
+        if !cond_pass {
+            return false;
+        }
+
+        self.rng.step_probability_pass(
+            rack,
+            track_id,
+            pat_idx,
+            k as u64,
+            pattern_start_ppq,
+            step_ev.clamped_probability(),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_track_triggers_in_window(
         &self,
@@ -862,6 +1237,7 @@ impl SequencerGrid {
         seg_start: u64,
         seg_end: u64,
         start_pos: u128,
+        start_frame: u128,
         denom: u128,
         ticks_per_frame_num: u128,
         sample_frames: u32,
@@ -907,7 +1283,7 @@ impl SequencerGrid {
 
             let (step_ev, motion_values) = if let Some(pat) = pat_opt {
                 let ev = pat.steps[step_idx.index()];
-                if !ev.active {
+                if !ev.effective_kind().is_active() {
                     k += 1;
                     continue;
                 }
@@ -942,24 +1318,36 @@ impl SequencerGrid {
                 continue;
             }
 
-            let prob = step_ev.clamped_probability();
-            if !self.rng.step_probability_pass(
+            if !self.step_condition_and_prob_pass(
                 rack,
                 track_id,
                 pat_idx,
-                k as u64,
+                pat_opt,
+                &step_ev,
+                k,
+                len_steps,
                 pattern_start_ppq,
-                prob,
             ) {
                 k += 1;
                 continue;
             }
 
-            let ratchet = step_ev.clamped_ratchet();
-            let sub_gate = if ratchet > 1 && step_ev.gate_ticks > 0 {
-                (step_ev.gate_ticks / u16::from(ratchet)).max(1)
-            } else {
-                step_ev.gate_ticks
+            let step_kind = step_ev.effective_kind();
+            let (ratchet, sub_gate, emit_velocity) = match step_kind {
+                StepKind::Off => {
+                    k += 1;
+                    continue;
+                }
+                StepKind::ParamOnly => (1u8, 0u16, 0u8),
+                StepKind::Full | StepKind::Half => {
+                    let r = step_ev.clamped_ratchet();
+                    let sg = if r > 1 && step_ev.gate_ticks > 0 {
+                        (step_ev.gate_ticks / u16::from(r)).max(1)
+                    } else {
+                        step_ev.gate_ticks
+                    };
+                    (r, sg, step_ev.effective_velocity())
+                }
             };
 
             let mut j = 0u8;
@@ -969,8 +1357,9 @@ impl SequencerGrid {
                 if sub_tick >= seg_start && sub_tick < seg_end {
                     let event_pos = u128::from(sub_tick) * denom;
                     let delta_pos = event_pos.saturating_sub(start_pos);
-                    let sample_offset =
-                        (delta_pos / ticks_per_frame_num).min(max_frame_u128) as u16;
+                    let sample_offset = start_frame
+                        .saturating_add(delta_pos / ticks_per_frame_num)
+                        .min(max_frame_u128) as u16;
 
                     if *written < out_events.len() {
                         out_events[*written] = SeqTrigger {
@@ -978,9 +1367,10 @@ impl SequencerGrid {
                             track: track_id,
                             pattern: PatternId::clamped(pat_idx),
                             step: step_idx,
+                            step_kind,
                             sample_offset,
                             tick: sub_tick,
-                            velocity: step_ev.clamped_velocity(),
+                            velocity: emit_velocity,
                             pitch_semitones: step_ev.clamped_pitch(),
                             gate_ticks: sub_gate,
                             choke_group,

@@ -175,4 +175,15 @@ impl StreamRing {
         self.read_ack.store(ack.wrapping_add(n), Ordering::Release);
         n
     }
+
+    /// Consumer-side SPSC flush discarding all currently buffered unread frames (zero alloc).
+    #[inline]
+    pub fn discard_available(&self) -> usize {
+        let w = self.write_pos.load(Ordering::Acquire);
+        let ack = self.read_ack.load(Ordering::Relaxed);
+        let discarded = w.wrapping_sub(ack);
+        self.read_pos.store(w, Ordering::Release);
+        self.read_ack.store(w, Ordering::Release);
+        discarded
+    }
 }

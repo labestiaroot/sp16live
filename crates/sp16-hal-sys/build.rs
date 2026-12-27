@@ -34,6 +34,29 @@ fn main() {
             .flag("-pedantic")
             .flag("-ffp-contract=off")
             .flag("-fno-fast-math");
+
+        if env::var("TARGET").as_deref() == Ok("armv7-unknown-linux-gnueabihf") {
+            let opt_flag = match env::var("OPT_LEVEL").as_deref() {
+                Ok("0") => "-O0",
+                Ok("1") => "-O1",
+                Ok("2") => "-O2",
+                Ok("3") => "-O3",
+                Ok("s") => "-Os",
+                Ok("z") => "-Oz",
+                _ => "-O2",
+            };
+            // Avoid cc's default `-march=armv7-a -mfpu=vfpv3-d16`, which conflicts with
+            // `-mcpu=cortex-a9` under GCC 13 `-Werror`.
+            build
+                .no_default_flags(true)
+                .flag(opt_flag)
+                .flag("-fPIC")
+                .flag("-ffunction-sections")
+                .flag("-fdata-sections")
+                .flag("-mcpu=cortex-a9")
+                .flag("-mfpu=neon")
+                .flag("-mfloat-abi=hard");
+        }
     }
 
     if let Err(err) = build.try_compile("sp16_hal_612") {

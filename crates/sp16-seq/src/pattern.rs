@@ -24,6 +24,10 @@ pub const MAX_PITCH_SEMITONES: i8 = 24;
 pub const MIN_SWING_PCT: u8 = 50;
 pub const MAX_SWING_PCT: u8 = 75;
 pub const MAX_CHOKE_GROUP: u8 = 8;
+pub const MIN_RATIO_DENOM: u8 = 1;
+pub const MAX_RATIO_DENOM: u8 = 8;
+pub const BAR_STEPS: usize = 16;
+pub const MAX_BAR_INDEX: u8 = 3;
 
 #[inline]
 pub const fn clamp_steps(steps: u8) -> u8 {
@@ -123,6 +127,220 @@ pub const fn swing_offset_ticks(step_in_pattern: u8, swing_pct: u8, step_div_ppq
     (delta * 2 * step_div_ppq) / 100
 }
 
+/// Generates a 64-bit Euclidean rhythm bitmask using the Bjorklund algorithm.
+///
+/// - `steps` is clamped to `1..=64` (bits `0..steps` are used; bits `>= steps` are always `0`).
+/// - `pulses` is clamped to `0..=steps`.
+/// - `rotation` shifts pulses right (forward in time) modulo `steps`.
+/// - Bit `i` (`1u64 << i`) is `1` when step `i` has a pulse.
+pub const fn euclidean_mask(steps: u8, pulses: u8, rotation: u8) -> u64 {
+    let n = clamp_steps(steps) as usize;
+    let k = if (pulses as usize) > n {
+        n
+    } else {
+        pulses as usize
+    };
+    if k == 0 {
+        return 0;
+    }
+    if k == n {
+        return if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+    }
+
+    // Bjorklund grouping over fixed-capacity arrays (zero heap allocation, const-safe).
+    // Each group `g` stores its bit sequence in `bits[g]` (MSB-first within `lens[g]` bits).
+    let mut seq_bits = [0u64; STEP_COUNT];
+    let mut seq_lens = [0u8; STEP_COUNT];
+
+    let mut i = 0usize;
+    while i < k {
+        seq_bits[i] = 1;
+        seq_lens[i] = 1;
+        i += 1;
+    }
+    while i < n {
+        seq_bits[i] = 0;
+        seq_lens[i] = 1;
+        i += 1;
+    }
+
+    let mut front = k;
+    let mut rem = n - k;
+
+    while rem > 1 {
+        let pairs = if front < rem { front } else { rem };
+        let mut p = 0usize;
+        while p < pairs {
+            let src = front + p;
+            let shift = seq_lens[src] as u32;
+            seq_bits[p] = (seq_bits[p] << shift) | seq_bits[src];
+            seq_lens[p] += seq_lens[src];
+            p += 1;
+        }
+
+        if rem > front {
+            // Leftover remainder items shift down right after `pairs`.
+            let leftover = rem - pairs;
+            let mut m = 0usize;
+            while m < leftover {
+                seq_bits[pairs + m] = seq_bits[front + pairs + m];
+                seq_lens[pairs + m] = seq_lens[front + pairs + m];
+                m += 1;
+            }
+            front = pairs;
+            rem = leftover;
+        } else {
+            // Leftover front items stay in place at `pairs..front` and become the new remainder.
+            let leftover = front - pairs;
+            front = pairs;
+            rem = leftover;
+        }
+    }
+
+    // Flatten groups `0..(front + rem)` into step positions `0..n`.
+    let group_count = front + rem;
+    let rot = (rotation as usize) % n;
+    let mut mask = 0u64;
+    let mut pos = 0usize;
+    let mut g = 0usize;
+    while g < group_count {
+        let gl = seq_lens[g] as usize;
+        let gb = seq_bits[g];
+        let mut b = 0usize;
+        while b < gl {
+            let bit = (gb >> (gl - 1 - b)) & 1;
+            if bit != 0 {
+                let dst = (pos + rot) % n;
+                mask |= 1u64 << dst;
+            }
+            pos += 1;
+            b += 1;
+        }
+        g += 1;
+    }
+
+    mask
+}
+
+/// Rotates the lower `length_steps` bits of a 64-bit step mask by `delta` (`+` right, `-` left).
+#[inline]
+pub const fn rotate_step_mask(mask: u64, length_steps: u8, delta: i8) -> u64 {
+    let len = clamp_steps(length_steps) as usize;
+    if len <= 1 || delta == 0 {
+        return mask;
+    }
+    let shift = (delta as isize).rem_euclid(len as isize) as usize;
+    if shift == 0 {
+        return mask;
+    }
+    let active_domain = if len == 64 {
+        u64::MAX
+    } else {
+        (1u64 << len) - 1
+    };
+    let preserved_high = mask & !active_domain;
+    let low = mask & active_domain;
+    let rotated = ((low << shift) | (low >> (len - shift))) & active_domain;
+    preserved_high | rotated
+}
+
+/// Per-step trigger classification.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+#[repr(u8)]
+pub enum StepKind {
+    /// Inactive step (no trigger, no P-lock emission).
+    #[default]
+    Off = 0,
+    /// Full-velocity sample/MIDI trigger plus P-locks and motion lanes.
+    Full = 1,
+    /// Half-velocity ghost/accent trigger plus P-locks and motion lanes.
+    Half = 2,
+    /// Parameter-lock-only step: applies P-locks and motion lanes WITHOUT retriggering the voice.
+    ParamOnly = 3,
+}
+
+impl StepKind {
+    #[inline]
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    #[inline]
+    pub const fn retriggers_voice(self) -> bool {
+        matches!(self, Self::Full | Self::Half)
+    }
+}
+
+/// Conditional trigger evaluation rule (Elektron-grade conditional trigs).
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub enum TrigCondition {
+    /// Fires on every loop iteration.
+    #[default]
+    Always,
+    /// Fires only while Fill mode is held/active.
+    Fill,
+    /// Fires only while Fill mode is NOT active.
+    NotFill,
+    /// Fires only on the first pattern pass (`loop_iteration == 0`).
+    First,
+    /// Fires only if the most recently evaluated conditional step on this track fired.
+    Pre,
+    /// Fires only if the most recently evaluated conditional step on this track did NOT fire.
+    NotPre,
+    /// `A:B` cycle ratio (`1 <= A <= B <= 8`): fires on loop `A` of every `B` loops.
+    Ratio(u8, u8),
+}
+
+impl TrigCondition {
+    #[inline]
+    pub const fn sanitized(self) -> Self {
+        match self {
+            Self::Ratio(a, b) => {
+                let denom = if b < MIN_RATIO_DENOM {
+                    MIN_RATIO_DENOM
+                } else if b > MAX_RATIO_DENOM {
+                    MAX_RATIO_DENOM
+                } else {
+                    b
+                };
+                let num = if a < 1 {
+                    1
+                } else if a > denom {
+                    denom
+                } else {
+                    a
+                };
+                Self::Ratio(num, denom)
+            }
+            other => other,
+        }
+    }
+
+    #[inline]
+    pub const fn is_conditional(self) -> bool {
+        !matches!(self, Self::Always)
+    }
+
+    #[inline]
+    pub const fn depends_on_prev(self) -> bool {
+        matches!(self, Self::Pre | Self::NotPre)
+    }
+
+    /// Evaluates non-`Pre`/`NotPre` conditions directly; for `Pre`/`NotPre`, uses `prev_passed`.
+    #[inline]
+    pub const fn evaluate(self, loop_iteration: u64, fill_active: bool, prev_passed: bool) -> bool {
+        match self.sanitized() {
+            Self::Always => true,
+            Self::Fill => fill_active,
+            Self::NotFill => !fill_active,
+            Self::First => loop_iteration == 0,
+            Self::Pre => prev_passed,
+            Self::NotPre => !prev_passed,
+            Self::Ratio(a, b) => ((loop_iteration % (b as u64)) + 1) == (a as u64),
+        }
+    }
+}
+
 #[inline]
 fn sanitize_plock_value(v: f32) -> f32 {
     if v.is_finite() {
@@ -132,10 +350,12 @@ fn sanitize_plock_value(v: f32) -> f32 {
     }
 }
 
-/// Per-step sequencer trigger, micro-timing, probability, ratchet, and K1..K6 P-lock record.
+/// Per-step sequencer trigger, micro-timing, probability, ratchet, condition, and K1..K6 P-lock record.
 #[derive(Copy, Clone, PartialEq, Debug)]
 pub struct StepEvent {
     pub active: bool,
+    pub kind: StepKind,
+    pub condition: TrigCondition,
     pub velocity: u8,
     pub probability: u8,
     pub micro_offset_ticks: i16,
@@ -151,6 +371,8 @@ impl StepEvent {
     pub const fn empty() -> Self {
         Self {
             active: false,
+            kind: StepKind::Off,
+            condition: TrigCondition::Always,
             velocity: DEFAULT_VELOCITY,
             probability: MAX_PROBABILITY,
             micro_offset_ticks: 0,
@@ -166,13 +388,72 @@ impl StepEvent {
     pub const fn trigger(velocity: u8) -> Self {
         let mut ev = Self::empty();
         ev.active = true;
+        ev.kind = StepKind::Full;
         ev.velocity = clamp_velocity(velocity);
         ev
+    }
+
+    /// Creates a half-velocity ghost/accent step trigger.
+    #[inline]
+    pub const fn half_trigger(velocity: u8) -> Self {
+        let mut ev = Self::empty();
+        ev.active = true;
+        ev.kind = StepKind::Half;
+        ev.velocity = clamp_velocity(velocity);
+        ev
+    }
+
+    /// Creates a P-lock-only step that applies parameter locks without retriggering the sample.
+    #[inline]
+    pub const fn param_only() -> Self {
+        let mut ev = Self::empty();
+        ev.active = true;
+        ev.kind = StepKind::ParamOnly;
+        ev
+    }
+
+    /// Resolves effective `StepKind` while keeping direct `active = true` mutations 100% compatible.
+    #[inline]
+    pub const fn effective_kind(&self) -> StepKind {
+        if !self.active {
+            StepKind::Off
+        } else if matches!(self.kind, StepKind::Off) {
+            StepKind::Full
+        } else {
+            self.kind
+        }
+    }
+
+    #[inline]
+    pub const fn set_kind(&mut self, kind: StepKind) {
+        self.kind = kind;
+        self.active = kind.is_active();
+    }
+
+    #[inline]
+    pub const fn set_condition(&mut self, condition: TrigCondition) {
+        self.condition = condition.sanitized();
+    }
+
+    /// Returns true if this step participates in conditional (`Pre`/`NotPre`) tracking.
+    #[inline]
+    pub const fn has_condition_or_prob(&self) -> bool {
+        self.condition.is_conditional() || self.clamped_probability() < MAX_PROBABILITY
     }
 
     #[inline]
     pub const fn clamped_velocity(&self) -> u8 {
         clamp_velocity(self.velocity)
+    }
+
+    /// Returns the effective trigger velocity taking `StepKind::Half` / `StepKind::ParamOnly` into account.
+    #[inline]
+    pub const fn effective_velocity(&self) -> u8 {
+        match self.effective_kind() {
+            StepKind::Off | StepKind::ParamOnly => 0,
+            StepKind::Full => self.clamped_velocity(),
+            StepKind::Half => clamp_velocity(self.clamped_velocity() / 2),
+        }
     }
 
     #[inline]
@@ -261,8 +542,11 @@ impl StepEvent {
             plock_values[i] = sanitize_plock_value(self.plock_values[i]);
             i += 1;
         }
+        let kind = self.effective_kind();
         Self {
-            active: self.active,
+            active: kind.is_active(),
+            kind,
+            condition: self.condition.sanitized(),
             velocity: self.clamped_velocity(),
             probability: self.clamped_probability(),
             micro_offset_ticks: self.clamped_micro_offset(),
@@ -276,6 +560,54 @@ impl StepEvent {
 }
 
 impl Default for StepEvent {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+/// Fixed-size clipboard snapshot of a single step (trigger + P-locks + 6 motion lanes).
+#[derive(Copy, Clone, PartialEq, Debug)]
+pub struct StepClipboard {
+    pub event: StepEvent,
+    pub motion: [u8; MOTION_LANE_COUNT],
+}
+
+impl StepClipboard {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            event: StepEvent::empty(),
+            motion: [0; MOTION_LANE_COUNT],
+        }
+    }
+}
+
+impl Default for StepClipboard {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+/// Fixed-size clipboard snapshot of one 16-step bar (`steps[0..16]` + 6 motion lanes).
+#[derive(Copy, Clone, PartialEq, Debug)]
+pub struct BarClipboard {
+    pub steps: [StepEvent; BAR_STEPS],
+    pub motion: [[u8; BAR_STEPS]; MOTION_LANE_COUNT],
+}
+
+impl BarClipboard {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            steps: [StepEvent::empty(); BAR_STEPS],
+            motion: [[0; BAR_STEPS]; MOTION_LANE_COUNT],
+        }
+    }
+}
+
+impl Default for BarClipboard {
     #[inline]
     fn default() -> Self {
         Self::empty()
@@ -340,7 +672,13 @@ impl PatternData {
     #[inline]
     pub const fn toggle_step(&mut self, idx: StepIdx) {
         let i = idx.index();
-        self.steps[i].active = !self.steps[i].active;
+        if self.steps[i].active {
+            self.steps[i].active = false;
+            self.steps[i].kind = StepKind::Off;
+        } else {
+            self.steps[i].active = true;
+            self.steps[i].kind = StepKind::Full;
+        }
     }
 
     #[inline]
@@ -354,6 +692,174 @@ impl PatternData {
             i += 1;
         }
         mask
+    }
+
+    /// Generates and writes a Euclidean rhythm across the active `0..length_steps` range.
+    ///
+    /// Preserves P-locks on already-active steps that remain pulsed; clears non-pulsed steps.
+    pub const fn apply_euclidean(&mut self, pulses: u8, rotation: u8, velocity: u8) -> u64 {
+        let len = self.clamped_length();
+        let mask = euclidean_mask(len, pulses, rotation);
+        let vel = clamp_velocity(velocity);
+        let mut i = 0usize;
+        while i < (len as usize) {
+            if ((mask >> i) & 1) != 0 {
+                if !self.steps[i].active
+                    || matches!(self.steps[i].kind, StepKind::Off | StepKind::ParamOnly)
+                {
+                    self.steps[i].set_kind(StepKind::Full);
+                    self.steps[i].velocity = vel;
+                }
+            } else {
+                self.steps[i] = StepEvent::empty();
+            }
+            i += 1;
+        }
+        mask
+    }
+
+    /// Cyclically rotates steps and motion lanes within `0..length_steps` by `delta`.
+    ///
+    /// Positive `delta` shifts steps forward (right); negative `delta` shifts backward (left).
+    pub const fn rotate_steps(&mut self, delta: i8) {
+        let len = self.clamped_length() as usize;
+        if len <= 1 || delta == 0 {
+            return;
+        }
+        let shift = (delta as isize).rem_euclid(len as isize) as usize;
+        if shift == 0 {
+            return;
+        }
+
+        let mut tmp_steps = [StepEvent::empty(); STEP_COUNT];
+        let mut i = 0usize;
+        while i < len {
+            let dst = (i + shift) % len;
+            tmp_steps[dst] = self.steps[i];
+            i += 1;
+        }
+        let mut j = 0usize;
+        while j < len {
+            self.steps[j] = tmp_steps[j];
+            j += 1;
+        }
+
+        let mut lane = 0usize;
+        while lane < MOTION_LANE_COUNT {
+            let mut tmp_motion = [0u8; STEP_COUNT];
+            let mut s = 0usize;
+            while s < len {
+                let dst = (s + shift) % len;
+                tmp_motion[dst] = self.motion_lanes[lane][s];
+                s += 1;
+            }
+            let mut w = 0usize;
+            while w < len {
+                self.motion_lanes[lane][w] = tmp_motion[w];
+                w += 1;
+            }
+            lane += 1;
+        }
+    }
+
+    #[inline]
+    pub const fn copy_step(&self, idx: StepIdx) -> StepEvent {
+        self.steps[idx.index()]
+    }
+
+    #[inline]
+    pub const fn paste_step(&mut self, idx: StepIdx, event: StepEvent) {
+        self.steps[idx.index()] = event;
+    }
+
+    #[inline]
+    pub const fn copy_step_with_motion(&self, idx: StepIdx) -> StepClipboard {
+        StepClipboard {
+            event: self.steps[idx.index()],
+            motion: self.motion_snapshot(idx),
+        }
+    }
+
+    #[inline]
+    pub const fn paste_step_with_motion(&mut self, idx: StepIdx, clip: &StepClipboard) {
+        let s = idx.index();
+        self.steps[s] = clip.event;
+        let mut lane = 0usize;
+        while lane < MOTION_LANE_COUNT {
+            self.motion_lanes[lane][s] = clip.motion[lane];
+            lane += 1;
+        }
+    }
+
+    /// Copies one 16-step bar (`bar_index` clamped to `0..=3`) including all 6 motion lanes.
+    pub const fn copy_bar(&self, bar_index: u8) -> BarClipboard {
+        let bar = if bar_index > MAX_BAR_INDEX {
+            MAX_BAR_INDEX
+        } else {
+            bar_index
+        } as usize;
+        let base = bar * BAR_STEPS;
+        let mut out = BarClipboard::empty();
+        let mut i = 0usize;
+        while i < BAR_STEPS {
+            out.steps[i] = self.steps[base + i];
+            let mut lane = 0usize;
+            while lane < MOTION_LANE_COUNT {
+                out.motion[lane][i] = self.motion_lanes[lane][base + i];
+                lane += 1;
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Pastes a 16-step bar clipboard into `bar_index` (`0..=3`) including all 6 motion lanes.
+    pub const fn paste_bar(&mut self, bar_index: u8, clip: &BarClipboard) {
+        let bar = if bar_index > MAX_BAR_INDEX {
+            MAX_BAR_INDEX
+        } else {
+            bar_index
+        } as usize;
+        let base = bar * BAR_STEPS;
+        let mut i = 0usize;
+        while i < BAR_STEPS {
+            self.steps[base + i] = clip.steps[i];
+            let mut lane = 0usize;
+            while lane < MOTION_LANE_COUNT {
+                self.motion_lanes[lane][base + i] = clip.motion[lane][i];
+                lane += 1;
+            }
+            i += 1;
+        }
+    }
+
+    /// Clears all step triggers across all 64 steps (preserving motion lanes).
+    pub const fn clear_triggers(&mut self) {
+        let mut i = 0usize;
+        while i < STEP_COUNT {
+            self.steps[i] = StepEvent::empty();
+            i += 1;
+        }
+    }
+
+    /// Clears all K1..K6 parameter locks across all 64 steps while preserving active triggers.
+    pub const fn clear_all_plocks(&mut self) {
+        let mut i = 0usize;
+        while i < STEP_COUNT {
+            self.steps[i].clear_all_plocks();
+            i += 1;
+        }
+    }
+
+    /// Clears all 6 motion lanes across all 64 steps while preserving step triggers & P-locks.
+    pub const fn clear_motion(&mut self) {
+        self.motion_lanes = [[0; STEP_COUNT]; MOTION_LANE_COUNT];
+    }
+
+    /// Clears all triggers, P-locks, and motion lanes across all 64 steps.
+    pub const fn clear_all(&mut self) {
+        self.clear_triggers();
+        self.clear_motion();
     }
 
     #[inline]

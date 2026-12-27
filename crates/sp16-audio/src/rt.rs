@@ -13,7 +13,7 @@ use std::io;
 use std::thread::{Builder, JoinHandle};
 
 use sp16_dsp::set_fpscr_fz_dn;
-use sp16_hal_sys::{mlock_current_only, rt_set_cpu_affinity, HalStatus};
+use sp16_hal_sys::{mlock_current_only, rt_set_cpu_affinity, sys_sched_set_fifo, HalStatus};
 
 /// Minimum guaranteed thread stack size for all RT/DSP threads (`1 MiB`).
 pub const MIN_RT_STACK_BYTES: usize = 1024 * 1024;
@@ -125,6 +125,9 @@ pub struct RtThreadStartReport {
     pub mlock_result: Option<Result<(), HalStatus>>,
     pub affinity_result: Option<Result<(), HalStatus>>,
     pub requested_fifo_priority: Option<u8>,
+    /// Outcome of `sp16_hal_sys::sys_sched_set_fifo(prio)` when `fifo_priority > 0`
+    /// (gracefully records `Err(HalStatus::SysError)` on unprivileged hosts without failing).
+    pub fifo_result: Option<Result<(), HalStatus>>,
 }
 
 /// Failure modes when spawning an RT thread.
@@ -159,8 +162,9 @@ pub const fn verify_fpscr_fz_dn(fpscr: u32) -> bool {
 /// Sole authorized constructor for all RT/DSP threads (`P0-3`, `ERR-12`).
 ///
 /// Enforces `>= 1 MiB` stack, sets `FPSCR.FZ | FPSCR.DN`, invokes
-/// `sp16_hal_sys::mlock_current_only()` (`ERR-12` current-only lock), and applies
-/// CPU core affinity with graceful non-root fallback on host/CI.
+/// `sp16_hal_sys::mlock_current_only()` (`ERR-12` current-only lock), applies
+/// CPU core affinity, and requests `SCHED_FIFO` priority via `sys_sched_set_fifo`
+/// with graceful non-root fallback on host/CI.
 pub fn spawn_rt_thread<F, T>(config: RtThreadConfig, f: F) -> Result<JoinHandle<T>, RtThreadError>
 where
     F: FnOnce(RtThreadStartReport) -> T + Send + 'static,
@@ -197,6 +201,12 @@ where
             // 3. Pin CPU core affinity gracefully (host/CI non-root safe).
             let affinity_result = config.core_index.map(rt_set_cpu_affinity);
 
+            // 4. Request real-time SCHED_FIFO priority (non-fatal if EPERM on unprivileged host).
+            let fifo_result = match config.fifo_priority {
+                Some(prio) if prio > 0 => Some(sys_sched_set_fifo(i32::from(prio))),
+                _ => None,
+            };
+
             let report = RtThreadStartReport {
                 fpscr,
                 fpscr_fz_dn_verified,
@@ -204,6 +214,7 @@ where
                 mlock_result,
                 affinity_result,
                 requested_fifo_priority: config.fifo_priority,
+                fifo_result,
             };
 
             f(report)

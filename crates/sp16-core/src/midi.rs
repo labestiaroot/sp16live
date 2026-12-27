@@ -569,3 +569,329 @@ mod tests {
         assert_eq!(wrap_filter.dropped_count(), 1);
     }
 }
+
+/// 14-bit NRPN message encoded as 4 Control Changes (`CC 99/98/6/38`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub struct NrpnMessage {
+    pub channel: u8,
+    pub param: u16,
+    pub value: u16,
+}
+
+impl NrpnMessage {
+    #[inline]
+    pub const fn param_msb(&self) -> u8 {
+        ((self.param >> 7) & 0x7F) as u8
+    }
+
+    #[inline]
+    pub const fn param_lsb(&self) -> u8 {
+        (self.param & 0x7F) as u8
+    }
+
+    #[inline]
+    pub const fn value_msb(&self) -> u8 {
+        ((self.value >> 7) & 0x7F) as u8
+    }
+
+    #[inline]
+    pub const fn value_lsb(&self) -> u8 {
+        (self.value & 0x7F) as u8
+    }
+
+    #[inline]
+    pub const fn cc_messages(&self) -> [MidiMessage; 4] {
+        let ch = self.channel & 0x0F;
+        [
+            MidiMessage::ControlChange {
+                ch,
+                cc: 99,
+                val: self.param_msb(),
+            },
+            MidiMessage::ControlChange {
+                ch,
+                cc: 98,
+                val: self.param_lsb(),
+            },
+            MidiMessage::ControlChange {
+                ch,
+                cc: 6,
+                val: self.value_msb(),
+            },
+            MidiMessage::ControlChange {
+                ch,
+                cc: 38,
+                val: self.value_lsb(),
+            },
+        ]
+    }
+
+    #[inline]
+    pub const fn to_ccs(&self) -> [MidiMessage; 4] {
+        self.cc_messages()
+    }
+
+    #[inline]
+    pub const fn encode(&self) -> [MidiMessage; 4] {
+        self.cc_messages()
+    }
+
+    #[inline]
+    pub const fn messages(&self) -> [MidiMessage; 4] {
+        self.cc_messages()
+    }
+
+    #[inline]
+    pub const fn as_ccs(&self) -> [MidiMessage; 4] {
+        self.cc_messages()
+    }
+
+    #[inline]
+    pub const fn to_cc_pairs(&self) -> [(u8, u8); 4] {
+        [
+            (99, self.param_msb()),
+            (98, self.param_lsb()),
+            (6, self.value_msb()),
+            (38, self.value_lsb()),
+        ]
+    }
+
+    #[inline]
+    pub const fn to_bytes(&self) -> [u8; 12] {
+        let ch = self.channel & 0x0F;
+        let status = 0xB0 | ch;
+        [
+            status,
+            99,
+            self.param_msb(),
+            status,
+            98,
+            self.param_lsb(),
+            status,
+            6,
+            self.value_msb(),
+            status,
+            38,
+            self.value_lsb(),
+        ]
+    }
+}
+
+/// Stateful assembler for incoming NRPN CC 99/98/6/38 streams.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct NrpnAssembler {
+    channel: u8,
+    have_channel: bool,
+    param_msb: u8,
+    param_lsb: u8,
+    have_param_msb: bool,
+    have_param_lsb: bool,
+    value_msb: u8,
+    value_lsb: u8,
+    have_value_msb: bool,
+    have_value_lsb: bool,
+    last: Option<NrpnMessage>,
+}
+
+impl NrpnAssembler {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            channel: 0,
+            have_channel: false,
+            param_msb: 0,
+            param_lsb: 0,
+            have_param_msb: false,
+            have_param_lsb: false,
+            value_msb: 0,
+            value_lsb: 0,
+            have_value_msb: false,
+            have_value_lsb: false,
+            last: None,
+        }
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.have_channel = false;
+        self.have_param_msb = false;
+        self.have_param_lsb = false;
+        self.have_value_msb = false;
+        self.have_value_lsb = false;
+        self.last = None;
+    }
+
+    #[inline]
+    pub const fn channel(&self) -> u8 {
+        self.channel
+    }
+
+    #[inline]
+    pub const fn param(&self) -> Option<u16> {
+        if self.have_param_msb && self.have_param_lsb {
+            Some(((self.param_msb as u16) << 7) | self.param_lsb as u16)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn value(&self) -> Option<u16> {
+        if self.have_value_msb || self.have_value_lsb {
+            Some(((self.value_msb as u16) << 7) | self.value_lsb as u16)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn last(&self) -> Option<NrpnMessage> {
+        self.last
+    }
+
+    #[inline]
+    pub const fn message(&self) -> Option<NrpnMessage> {
+        self.last
+    }
+
+    #[inline]
+    pub const fn assembled(&self) -> Option<NrpnMessage> {
+        self.last
+    }
+
+    pub fn feed(&mut self, msg: MidiMessage) -> Option<NrpnMessage> {
+        match msg {
+            MidiMessage::ControlChange { ch, cc, val } => self.feed_cc(ch, cc, val),
+            _ => None,
+        }
+    }
+
+    pub fn feed_cc(&mut self, channel: u8, cc: u8, value: u8) -> Option<NrpnMessage> {
+        if self.have_channel && channel != self.channel {
+            self.reset();
+        }
+        self.channel = channel;
+        self.have_channel = true;
+
+        match cc {
+            99 => {
+                self.param_msb = value & 0x7F;
+                self.have_param_msb = true;
+                None
+            }
+            98 => {
+                self.param_lsb = value & 0x7F;
+                self.have_param_lsb = true;
+                None
+            }
+            6 => {
+                self.value_msb = value & 0x7F;
+                self.have_value_msb = true;
+                None
+            }
+            38 => {
+                self.value_lsb = value & 0x7F;
+                self.have_value_lsb = true;
+                if self.have_param_msb && self.have_param_lsb {
+                    let param = ((self.param_msb as u16) << 7) | self.param_lsb as u16;
+                    let value = ((self.value_msb as u16) << 7) | self.value_lsb as u16;
+                    let msg = NrpnMessage {
+                        channel: self.channel & 0x0F,
+                        param,
+                        value,
+                    };
+                    self.last = Some(msg);
+                    Some(msg)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, msg: MidiMessage) -> Option<NrpnMessage> {
+        self.feed(msg)
+    }
+
+    #[inline]
+    pub fn push_cc(&mut self, channel: u8, cc: u8, value: u8) -> Option<NrpnMessage> {
+        self.feed_cc(channel, cc, value)
+    }
+
+    #[inline]
+    pub fn process(&mut self, msg: MidiMessage) -> Option<NrpnMessage> {
+        self.feed(msg)
+    }
+
+    #[inline]
+    pub fn process_cc(&mut self, channel: u8, cc: u8, value: u8) -> Option<NrpnMessage> {
+        self.feed_cc(channel, cc, value)
+    }
+
+    #[inline]
+    pub fn update(&mut self, msg: MidiMessage) -> Option<NrpnMessage> {
+        self.feed(msg)
+    }
+
+    #[inline]
+    pub fn update_cc(&mut self, channel: u8, cc: u8, value: u8) -> Option<NrpnMessage> {
+        self.feed_cc(channel, cc, value)
+    }
+
+    #[inline]
+    pub fn assemble(&mut self, channel: u8, cc: u8, value: u8) -> Option<NrpnMessage> {
+        self.feed_cc(channel, cc, value)
+    }
+
+    #[inline]
+    pub fn feed_raw(&mut self, channel: u8, cc: u8, value: u8) -> Option<NrpnMessage> {
+        self.feed_cc(channel, cc, value)
+    }
+
+    #[inline]
+    pub fn feed_control_change(&mut self, channel: u8, cc: u8, value: u8) -> Option<NrpnMessage> {
+        self.feed_cc(channel, cc, value)
+    }
+}
+
+impl Default for NrpnAssembler {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod nrpn_roundtrip_tests {
+    use super::*;
+
+    #[test]
+    fn nrpn_message_round_trips_through_assembler() {
+        let msg = NrpnMessage {
+            channel: 3,
+            param: 0x1234 & 0x3FFF,
+            value: 0x1ABC & 0x3FFF,
+        };
+        let mut asm = NrpnAssembler::new();
+        for cc in msg.cc_messages() {
+            if let MidiMessage::ControlChange { ch, cc, val } = cc {
+                let _ = asm.feed_cc(ch, cc, val);
+            }
+        }
+        // feed last CC again? assembler emits on CC38; ensure last message captured
+        assert_eq!(asm.last(), Some(msg));
+    }
+
+    #[test]
+    fn nrpn_four_cc_encoding() {
+        let msg = NrpnMessage {
+            channel: 1,
+            param: 1000,
+            value: 5000,
+        };
+        let ccs = msg.cc_messages();
+        assert_eq!(ccs.len(), 4);
+    }
+}

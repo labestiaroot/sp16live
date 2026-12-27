@@ -1,60 +1,111 @@
 //! Real 4-Core Live Hardware Runtime for SP16:LIVE v3 (Mainline Linux `6.12 LTS`).
 //!
 //! Thread topology (`ADR-V3 §3.1`):
-//! - **Core 0 (`ui-main`, `SCHED_OTHER`):** Pro DJ Link UDP (`50000..=50002`), Elm/TEA UI
-//!   state reducer (`sp16_ui::update`), `800×480` rasterizer (`SoftwareRasterizer`), DRM/KMS
-//!   dumb-buffer / `fb0` presentation (`HwDisplay`), PNG capture, `AtomicFs` autosave, and
+//! - **Core 0 (`ui-main`, `SCHED_OTHER`):** Elm/TEA UI reducer (`sp16_ui::update_ui`),
+//!   `800×480` `FrameDiff` + `Gles2Runtime` / `SoftwareRasterizer` partial dirty-rect presenter
+//!   (skipping zero-damage idle frames), DRM/KMS dumb-buffer / `fb0` presentation (`HwDisplay`),
+//!   expressive `LampRules` LED synthesis, full `ModelAudioBridge`, periodic `AtomicFs` autosave,
+//!   thermal (`>= 80 °C`) & USB-OC polling, clean `SIGTERM` handling, `ResumeGuard`, and
 //!   `BOOT-CONTRACT v0.2` exit (`/run/sp16-next`).
-//! - **Core 1 (`ForkJoin` worker):** Lazy-wake parallel rack DSP inside `AudioEngine` when
-//!   `>= 4` racks are active (leaving Core 1 free for `sp16-audio-irqs` SDMA/SSI IRQs).
-//! - **Core 2 (`panel-io`, `SCHED_FIFO 90` + bounded `3 ms` sleep):** Front panel SPI
-//!   (`HwPanel`, `ECSPI1 CS1` `SPI_CS_WORD` + `XREADY2`), `DSX1128` 4-sample debounced touch,
-//!   `POWER` key `RX[5] bit 4` debouncer, `AD7147` touch strip (`HwStrip`), `DAC7811`
-//!   Prophet-6 cutoff slew (`>= 50 ms`, `HwDac` with `SEL_xDSF_THRU=0`), and non-blocking
-//!   RawMIDI (`/dev/snd/midiC*D*`) through `RawMidiParser` + `StaleMidiFilter` (`50 ms`).
+//! - **Core 1 (`ForkJoin` + `DiskStreamer`):** Lazy-wake parallel rack DSP inside `AudioEngine`
+//!   plus Core 1 background `DiskStreamer` for samples `>= 60 s`.
+//! - **Core 2 (`panel-io`, `SCHED_FIFO 90` + bounded `3 ms` sleep):** Verified active-HIGH
+//!   37-button `ButtonEdgeTracker` + active-LOW `POWER` `PowerKeyDebouncer`, `Tap`/`Hold`/
+//!   `DoubleTap`/`LongPress` gesture FSM, `EncoderDeltaTracker` + `EncoderAccel`, mode-aware
+//!   `PadVelocityTracker` (+ Aftertouch & Note-Off), `PotDecoder` (all 3 pots), `DSX1128`
+//!   `Down`/`Move`/`Up` touch drag, 5-mode `AD7147` Touch Strip, `DAC7811` Prophet-6 cutoff
+//!   slew (`>= 50 ms`, `SEL_xDSF_THRU=0`), and frame-0 `HardMute` held until Core 3 flags
+//!   `audio_ready` (pop-free boot). ZERO `/dev/snd/` scanning or MIDI I/O on this thread!
+//! - **Core 2 (`sp16-midi`, `SCHED_FIFO 75` + bounded `2.5 ms` sleep):** ALL bidirectional
+//!   DIN/USB RawMIDI (`O_RDWR | O_NONBLOCK`, `/proc/asound/card{N}/id` DIN-vs-USB
+//!   classification, hotplug rescan, real `event_ts_us` `StaleMidiFilter`,
+//!   `midi_out_ring` drain) isolated from the `FIFO 90` panel SPI thread.
 //! - **Core 3 (`audio-rt`, `SCHED_FIFO 95`, `nohz_full=3`):** `spawn_rt_thread` trampoline
-//!   (`FPSCR.FZ|DN = 0x0300_0000`, `mlockall(MCL_CURRENT)`, `>= 1 MiB` stack), lock-free
-//!   `RtRing` command drain, `AudioEngine::process_block` (`64` frames @ `44.1 kHz`), 16-ch
-//!   TDM256 `S16_LE` packing into `HwAlsa::write_tdm16`, and strict `RED-09` slave-first Drop.
+//!   (`FPSCR.FZ|DN = 0x0300_0000`, `mlockall(MCL_CURRENT)`, `>= 1 MiB` stack), full 5-stream
+//!   Triple-SSI ALSA (`ak4458` TDM16 + `ak4452` `0p`/`0c`/`1p`/`1c` `S24_LE`), `process_block_io`,
+//!   real hardware Prophet-6 ping calibration, and strict `RED-09` slave-first Drop.
+//! - **Non-RT Network Thread (`prodjlink-net`, Core 0 `SCHED_OTHER`):** Dedicated UDP
+//!   `50000..=50002` Pro DJ Link listener with 5 s peer expiry, `SyncGuard`, BPM + Beat-Grid
+//!   phase steering, and SP-16 KeepAlive TX stamped with the live `eth0` IPv4 address.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::net::UdpSocket;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use sp16_audio::offline_render;
 use sp16_audio::{
-    spawn_rt_thread, AudioEngine, BlockOutput, OutputRoute as AudioOutputRoute,
-    Prophet6Owner as AudioProphet6Owner, RtCommand, RtRing, RtTelemetry, RtThreadConfig,
-    RtThreadRole, TrackAudioConfig, TDM_CHANNELS,
+    spawn_rt_thread, AudioEngine, BlockOutput, ClapQuarantineLedger,
+    ClapSlotRuntime, DiskStreamer, DynClapPlugin, LiveSamplerSource, MidiOutEvent,
+    OffRtBpmAnalyzer, OutputRoute as AudioOutputRoute, OwnedBudgetGuard,
+    Prophet6Owner as AudioProphet6Owner, Prophet6PingReport, RetiredObject, RtCommand, RtRing,
+    RtTelemetry, RtThreadConfig, RtThreadRole, SampleBuffer, SliceRegion,
+    StretchMode as AudioStretchMode, TrackAudioConfig, BPM_ANALYSIS_RING_CHUNKS,
+    BPM_BLOCK_DOWNSAMPLED_SAMPLES, TDM_CHANNELS,
+};
+use sp16_core::panel::{
+    ButtonEdge, ButtonEdgeTracker, EncoderDeltaTracker, PadEvent, PadVelocityTracker, PotDecoder,
+    PotId, PANEL_BUTTON_MAP,
 };
 use sp16_core::{
-    modifier, parse_packet, ControlId, Dsx1128Debouncer, GestureTrigger, InputRouter, LampFrame,
-    MemoryBudget, MidiMessage, PanelRxFrame, PanelTxFrame, PowerKeyDebouncer, PowerKeyEvent,
-    ProDjLinkPacket, RackId, RawMidiParser, RtFocusWord, ScreenId, SendBusId, StaleMidiFilter,
-    SyncGuard, TouchCalibration, TouchEvent, TrackId, PANEL_FRAME_LEN, PRO_DJ_LINK_BEAT_PORT,
-    PRO_DJ_LINK_KEEPALIVE_PORT, PRO_DJ_LINK_MAX_PACKET_LEN, PRO_DJ_LINK_STATUS_PORT, RACK_COUNT,
-    TRACK_COUNT,
+    encode_keepalive_packet, modifier, parse_packet, BudgetPool, ControlId, Dsx1128Debouncer,
+    FxSlotId, FxSlotTarget as CoreFxSlotTarget, GestureTrigger, InputRouter, LampFrame,
+    MemoryBudget, MidiMessage, PadMode, PanelRxFrame, PanelTxFrame, PatternId, PowerKeyDebouncer,
+    PowerKeyEvent, ProDjLinkPacket, RackId, RawMidiParser, RtFocusWord, ScreenId, SendBusId,
+    StaleMidiFilter, StepIdx, SyncGuard, TouchCalibration, TouchEvent, TouchPoint, TrackId, MIB,
+    PANEL_FRAME_LEN, PRO_DJ_LINK_BEAT_LEN, PRO_DJ_LINK_BEAT_PORT, PRO_DJ_LINK_KEEPALIVE_PORT,
+    PRO_DJ_LINK_MAX_PACKET_LEN, PRO_DJ_LINK_STATUS_PORT, RACK_COUNT, TRACK_COUNT,
+};
+use sp16_dsp::{
+    AhdsrParams, DelayMode, FxParams, LfoMode as DspLfoMode, LfoShape as DspLfoShape, ModDest,
+    ModSource as DspModSource, ModSourcesInput, PlaybackMode, SamplerQuality, SidechainNode,
+    StockFxKind, StudioFxKind, SvfMode, TempoDivision,
 };
 use sp16_hal_sys::{
     crash_guard_install, crash_guard_register_fds, dac7811_lut_code, dac7811_slew_step,
-    hw_backlight_set_step, hw_rt_set_fifo, hw_sleep_us, is_valid_next_target, validate_device_path,
-    write_next_target, HwAlsa, HwDac, HwDisplay, HwPanel, HwStrip,
+    hw_backlight_set_step, hw_gpio_release_all, hw_gpio_set_limiter, hw_gpio_set_midi_pass,
+    hw_read_thermal_millic, hw_read_usb_overcurrent, hw_rt_set_fifo, hw_sleep_us,
+    is_valid_next_target, rt_set_cpu_affinity, shutdown_clear, shutdown_requested,
+    sys_sched_set_other, sys_statvfs, validate_device_path, write_next_target, HalStatus, HwAlsa,
+    HwDac, HwDirtyRect, HwDisplay, HwPanel, HwStrip, HW_MAX_DIRTY_RECTS,
 };
 use sp16_model::{
-    AppModel, AtomicFs, Command, ExitRequest, OutputRoute as ModelOutputRoute, PlatformConfig,
-    Prophet6Owner as ModelProphet6Owner,
+    export_pioneer_prj, export_pioneer_sp16_zip, import_pioneer_prj_into, import_pioneer_sp16_zip,
+    register_statvfs_hook, AdsrConfig, AppModel, AtomicFs, BundleError, ChordMode, Command,
+    ExitRequest, FxDescriptorId, FxPreset, FxSlotState, FxSlotTarget, LfoConfig, LfoDest, LfoMode as ModelLfoMode,
+    LfoShape as ModelLfoShape, MidiConfig, ModMatrixSlot, ModSource as ModelModSource,
+    OutputRoute as ModelOutputRoute, PatternLaunchScope as ModelLaunchScope, PlatformConfig,
+    ProjectBrowserAction, Prophet6Owner as ModelProphet6Owner, PresetStore, RenderBitDepth, RenderMode, RenderTailMode,
+    ResumeDecision, ResumeGuard, ScaleChordConfig, ScaleType, StepKind as ModelStepKind,
+    StorageLease, StorageLeasePhase, StorageOsBackend, StorageUnmountFlags,
+    StretchMode as ModelStretchMode, TouchStripMode, TrigCondition as ModelTrigCondition,
+    MASTER_FX_SLOT_COUNT, MOD_MATRIX_SLOT_COUNT, PRJ_MAX_INFLATE_BYTES, PROPHET6_PARAM_DRIVE,
+    RACK_FX_SLOT_COUNT, SEND_FX_SLOT_COUNT, TRACK_FX_SLOT_COUNT,
 };
-use sp16_render::{encode_png_rgba8, DamageTracker, RendererBackend, SoftwareRasterizer};
-use sp16_ui::{update, view_with_telemetry, TelemetrySnapshot, UiMsg, SCREEN_H, SCREEN_W};
+use sp16_render::{encode_png_rgba8, ActiveRenderBackend, Gles2Capabilities, Gles2Runtime};
+use sp16_seq::{
+    ArrangerRtSection, ChordType, LaunchQuantize, PatternLaunchScope as SeqLaunchScope, ScaleKind,
+    StepEvent, StepKind as SeqStepKind, TrigCondition as SeqTrigCondition,
+};
+use sp16_ui::{
+    update_ui, view_ui, FxVisualSnapshot as UiFxVisualSnapshot, RectI16, TelemetrySnapshot,
+    UiEffects, UiMsg, UiState, SCREEN_H, SCREEN_W,
+};
 
-use crate::lifecycle::{build_clean_exit_frame, DEFAULT_NEXT_PATH};
-use crate::wav_kit::load_starter_kit_and_samples;
+use crate::lamp_rules::{LampDynamicContext, LampRules};
+use crate::lifecycle::DEFAULT_NEXT_PATH;
+use crate::wav_kit::{
+    load_audio_file_budgeted, load_starter_kit_and_samples, rescan_clap_plugins_with_quarantine,
+    resolve_browser_root, safe_join_browser_path, scan_browser_directory, scan_projects_dir,
+    synthesize_starter_pad, DiscoveredClapPlugin, LinuxStorageOsBackend, STARTER_KIT_SPECS,
+};
 
 pub const AUDIO_BLOCK_FRAMES: usize = 64;
 pub const AUDIO_SAMPLE_RATE_HZ: u32 = 44_100;
@@ -62,26 +113,58 @@ const PANEL_TICK_SLEEP_US: u32 = 3_000;
 const AUDIO_HEADLESS_SLEEP_US: u32 = 1_451;
 const UI_CHANNEL_CAPACITY: usize = 256;
 const O_NONBLOCK_LINUX: i32 = 0o4000;
+/// Dedicated DSP modulation slot for per-track `LfoConfig::dest` (slot 4, outside user
+/// `mod_matrix[0..MOD_MATRIX_SLOT_COUNT]` = `0..=3` so it never clobbers slot 3!).
+const LFO_DEDICATED_MOD_SLOT: u8 = MOD_MATRIX_SLOT_COUNT as u8;
 
-// Hardware FSR pad trigger thresholds (`subucom-spi-protocol.md` §3).
-const PAD_HIT_THRESHOLD: u16 = 169;
-const PAD_RELEASE_THRESHOLD: u16 = 84;
-const PAD_FLOOR: u16 = 172;
-const PAD_CEILING: u16 = 874;
-const POT_DEADBAND_LSB: u16 = 4;
+// Hardware & Safety intervals (`SP16-HARDWARE-TRUTH-612.md`, `THREAT-MODEL-AND-HARDWARE-SAFETY-V3.md`).
+const AUTOSAVE_IDLE_INTERVAL_MS: u64 = 60_000;
+const AUTOSAVE_PLAYING_INTERVAL_MS: u64 = 300_000;
+const HEALTH_POLL_INTERVAL_MS: u64 = 2_000;
+const THERMAL_CAUTION_MILLIC: i32 = 80_000; // 80.0 °C
+const RESUME_GOOD_RUNTIME_MS: u64 = 10_000;
+const MIDI_TICK_SLEEP_US: u32 = 2_500; // bounded `sp16-midi` tick (`SCHED_FIFO 75`)
+const MIDI_RESCAN_INTERVAL_TICKS: u32 = 800; // ~2 s @ 2.5 ms MIDI tick
+const PRODJLINK_PEER_EXPIRY_US: u64 = 5_000_000; // 5 s peer expiry
+const PRODJLINK_KEEPALIVE_INTERVAL_US: u64 = 1_500_000; // 1.5 s KeepAlive TX
+pub(crate) const USB_OVERCURRENT_GPIO_LINE: u32 = 14; // GPIO4_IO14 -> /dev/gpiochip3 line 14
+/// Frame-0 panel `HardMute` smooth release ramp: `~24 ms` of LED fade-in over 8 ticks
+/// after Core 3 `audio-rt` flags `audio_ready` (first clean ALSA block).
+const STARTUP_MUTE_RELEASE_TICKS: u32 = 8;
+/// SP-16 Pro DJ Link link-local IPv4 fallback (`169.254.16.16`, the canonical
+/// `sp16_core` KeepAlive address; NEVER an RFC 1918 private address per `INV-FW-03`).
+const PRODJLINK_LINKLOCAL_IPV4: [u8; 4] = [169, 254, 16, 16];
+/// AK4458/AK4452 DAC output-stage gain applied before quantization: `-6.02 dB` (`0.5x`)
+/// with `180°` polarity inversion matching the analog output stage calibration
+/// (`SP16-HARDWARE-TRUTH-612.md` Prophet-6 DSF polarity contract).
+pub(crate) const OUTPUT_STAGE_GAIN: f32 = -0.5;
+/// Deterministic xorshift32 seed for Core 3 TDM16 TPDF dither (golden-ratio derived).
+pub(crate) const TPDF_SEED_TDM: u32 = 0x6D2B_79F5;
+/// Deterministic xorshift32 seed for `ak4452audio,0` (Phones) TPDF dither.
+pub(crate) const TPDF_SEED_PHONES: u32 = 0x9E37_79B9;
+/// Deterministic xorshift32 seed for `ak4452audio,1` (Prophet-6 Send) TPDF dither.
+pub(crate) const TPDF_SEED_P6_SEND: u32 = 0x2545_F491;
 
 // Canonical Linux 6.12 hardware device paths (`SP16-HARDWARE-TRUTH-612.md`).
-const DRM_CARD_PATH: &str = "/dev/dri/card0";
-const FB0_PATH: &str = "/dev/fb0";
-const PANEL_SPIDEV_PATH: &str = "/dev/spidev0.1";
-const PANEL_GPIOCHIP_PATH: &str = "/dev/gpiochip4";
-const PANEL_XREADY2_LINE: u32 = 31;
-const STRIP_SPIDEV_PATH: &str = "/dev/spidev2.0";
-const DAC_SPIDEV_PATH: &str = "/dev/spidev4.0";
-const DAC_GPIOCHIP_PATH: &str = "/dev/gpiochip4";
-const DAC_SEL_DSF_THRU_LINE: u32 = 5;
-const BACKLIGHT_PRIMARY_DIR: &str = "/sys/class/backlight/pwm-backlight";
-const BACKLIGHT_ALT_DIR: &str = "/sys/class/backlight/pwm-backlight.1";
+pub(crate) const DRM_CARD_PATH: &str = "/dev/dri/card0";
+pub(crate) const FB0_PATH: &str = "/dev/fb0";
+pub(crate) const PANEL_SPIDEV_PATH: &str = "/dev/spidev0.1";
+pub(crate) const PANEL_GPIOCHIP_PATH: &str = "/dev/gpiochip4";
+pub(crate) const PANEL_XREADY2_LINE: u32 = 31;
+pub(crate) const STRIP_SPIDEV_PATH: &str = "/dev/spidev2.0";
+pub(crate) const DAC_SPIDEV_PATH: &str = "/dev/spidev4.0";
+pub(crate) const DAC_GPIOCHIP_PATH: &str = "/dev/gpiochip4";
+pub(crate) const DAC_SEL_DSF_THRU_LINE: u32 = 5;
+pub(crate) const BACKLIGHT_PRIMARY_DIR: &str = "/sys/class/backlight/pwm-backlight";
+pub(crate) const BACKLIGHT_ALT_DIR: &str = "/sys/class/backlight/pwm-backlight.1";
+
+// Gesture timing thresholds (milliseconds).
+const GESTURE_HOLD_MS: u64 = 300;
+const GESTURE_DOUBLE_TAP_MS: u64 = 280;
+const GESTURE_LONG_PRESS_MS: u64 = 600;
+
+// Preview sample slot reserved at top of `SampleBank` (slot 511).
+const PREVIEW_SAMPLE_SLOT: u16 = 511;
 
 /// Runtime configuration parsed from CLI flags or environment defaults.
 #[derive(Clone, Eq, PartialEq, Debug)]
@@ -129,19 +212,237 @@ pub struct LiveRunSummary {
     pub exit_target: Option<String>,
 }
 
+/// Safe `statvfs` hook registered once into `sp16_model::register_statvfs_hook` at boot.
+fn hal_statvfs_hook(path: &Path) -> Result<u64, BundleError> {
+    let Some(path_str) = path.to_str() else {
+        return Err(BundleError::InvalidPath);
+    };
+    match sys_statvfs(path_str) {
+        Ok(stats) => Ok(stats.avail_bytes),
+        Err(HalStatus::ForbiddenPath) => Err(BundleError::ForbiddenPath),
+        Err(_) => Err(BundleError::Io(ErrorKind::Unsupported)),
+    }
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis().min(u128::from(u64::MAX)) as u64)
+}
+
+// ============================================================================
+// PCM Packing / Unpacking (TDM16 `S16_LE` + `ak4452` Stereo `S24_LE`)
+// ============================================================================
+
+/// Deterministic lock-free xorshift32 TPDF dither generator (`1 LSB` triangular amplitude).
+///
+/// Each call to [`TpdfDither::next_lsb`] returns the sum of two uniform `[-0.5, 0.5)` LSB
+/// samples (triangular over `[-1, 1)` LSB). State is owned per calling thread (no atomics,
+/// no locks) and advances across blocks, so identical seeds yield reproducible sequences
+/// while consecutive audio blocks stay decorrelated.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct TpdfDither {
+    state: u32,
+}
+
+impl TpdfDither {
+    /// Creates a generator from `seed` (any non-zero fallback applied for the
+    /// degenerate all-zero xorshift32 fixed point).
+    #[inline]
+    pub const fn seeded(seed: u32) -> Self {
+        Self {
+            state: if seed == 0 { 0x9E37_79B9 } else { seed },
+        }
+    }
+
+    #[inline]
+    fn next_u32(&mut self) -> u32 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.state = x;
+        x
+    }
+
+    /// One TPDF dither sample in `[-1.0, 1.0)` LSB (sum of two uniform `[-0.5, 0.5)` LSBs).
+    #[inline]
+    pub fn next_lsb(&mut self) -> f32 {
+        const INV_U32: f32 = 1.0 / u32::MAX as f32;
+        let a = (self.next_u32() as f32) * INV_U32 - 0.5;
+        let b = (self.next_u32() as f32) * INV_U32 - 0.5;
+        a + b
+    }
+
+    /// Current raw xorshift32 state (deterministic-seed verification for tests).
+    #[cfg(test)]
+    #[inline]
+    pub const fn state_snapshot(&self) -> u32 {
+        self.state
+    }
+}
+
+/// Scrubs a non-finite sample to silence, applies the AK4458/AK4452 DAC output-stage gain
+/// (`-0.5f` = `-6.02 dB` + `180°` polarity inversion), and quantizes with `1 LSB` TPDF
+/// dither into `i16` (clamped to the signed 16-bit range).
+#[inline]
+fn quantize_s16_dithered(sample: f32, dither: &mut TpdfDither) -> i16 {
+    let clean = if sample.is_finite() {
+        sample.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let scaled = clean * OUTPUT_STAGE_GAIN * 32_767.0 + dither.next_lsb();
+    scaled.round().clamp(-32_768.0, 32_767.0) as i16
+}
+
+/// Scrubs a non-finite sample to silence, applies the AK4458/AK4452 DAC output-stage gain
+/// (`-0.5f` = `-6.02 dB` + `180°` polarity inversion), and quantizes with `1 LSB` TPDF
+/// dither into signed 24-bit (clamped to `[-8_388_608, +8_388_607]`).
+#[inline]
+fn quantize_s24_dithered(sample: f32, dither: &mut TpdfDither) -> i32 {
+    const SCALE_24: f32 = 8_388_607.0;
+    let clean = if sample.is_finite() {
+        sample.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let scaled = clean * OUTPUT_STAGE_GAIN * SCALE_24 + dither.next_lsb();
+    scaled.round().clamp(-8_388_608.0, 8_388_607.0) as i32
+}
+
 /// Packs a 64-frame, 16-channel floating-point `BlockOutput::tdm` into an
-/// interleaved `S16_LE` TDM256 buffer (`[i16; 64 * 16]`), scrubbing non-finite values.
-pub fn pack_tdm16_s16le(out: &BlockOutput, dst: &mut [i16; AUDIO_BLOCK_FRAMES * TDM_CHANNELS]) {
+/// interleaved `S16_LE` TDM256 buffer (`[i16; 64 * 16]`), scrubbing non-finite values,
+/// applying the `-0.5f` DAC output-stage polarity/gain, and adding deterministic `1 LSB`
+/// TPDF dither (xorshift32 state passed in) before quantization.
+pub fn pack_tdm16_s16le(
+    out: &BlockOutput,
+    dst: &mut [i16; AUDIO_BLOCK_FRAMES * TDM_CHANNELS],
+    dither: &mut TpdfDither,
+) {
     for (frame, frame_out) in dst.chunks_exact_mut(TDM_CHANNELS).enumerate() {
         for (ch, slot) in frame_out.iter_mut().enumerate() {
-            let s = out.tdm[ch][frame];
-            let clamped = if s.is_finite() {
-                s.clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
-            *slot = (clamped * 32_767.0) as i16;
+            *slot = quantize_s16_dithered(out.tdm[ch][frame], dither);
         }
+    }
+}
+
+/// Packs 64-frame stereo `f32` channels into interleaved `S24_LE` (`i32` container,
+/// signed 24-bit range `[-8_388_607, +8_388_607]`) for `hw:ak4452audio,0p` / `1p`,
+/// scrubbing non-finite values, applying the `-0.5f` DAC output-stage polarity/gain,
+/// and adding deterministic `1 LSB` TPDF dither before quantization.
+pub fn pack_stereo_s24_le(
+    left: &[f32; AUDIO_BLOCK_FRAMES],
+    right: &[f32; AUDIO_BLOCK_FRAMES],
+    dst: &mut [i32; AUDIO_BLOCK_FRAMES * 2],
+    dither: &mut TpdfDither,
+) {
+    for i in 0..AUDIO_BLOCK_FRAMES {
+        dst[i * 2] = quantize_s24_dithered(left[i], dither);
+        dst[i * 2 + 1] = quantize_s24_dithered(right[i], dither);
+    }
+}
+
+/// Unpacks interleaved `S24_LE` (`i32` container) from `hw:ak4452audio,0c` / `1c`
+/// into NaN/subnormal-free stereo `f32` buffers, returning the block's peak amplitude.
+pub fn unpack_stereo_s24_le(
+    src: &[i32; AUDIO_BLOCK_FRAMES * 2],
+    left: &mut [f32; AUDIO_BLOCK_FRAMES],
+    right: &mut [f32; AUDIO_BLOCK_FRAMES],
+) -> f32 {
+    const INV_SCALE_24: f32 = 1.0 / 8_388_608.0;
+    let mut peak = 0.0f32;
+    for i in 0..AUDIO_BLOCK_FRAMES {
+        // Sign-extend lower 24 bits safely in case ALSA leaves upper byte dirty.
+        let raw_l = (src[i * 2] << 8) >> 8;
+        let raw_r = (src[i * 2 + 1] << 8) >> 8;
+        let l = ((raw_l as f32) * INV_SCALE_24).clamp(-1.0, 1.0);
+        let r = ((raw_r as f32) * INV_SCALE_24).clamp(-1.0, 1.0);
+        left[i] = if l.abs() < f32::MIN_POSITIVE { 0.0 } else { l };
+        right[i] = if r.abs() < f32::MIN_POSITIVE { 0.0 } else { r };
+        peak = peak.max(left[i].abs()).max(right[i].abs());
+    }
+    peak
+}
+
+// ============================================================================
+// Stereo Peak-Hold Telemetry Converter (`RtTelemetry` -> `TelemetrySnapshot`)
+// ============================================================================
+
+/// Tracks decaying stereo peak-hold markers and live system telemetry across UI frames.
+struct TelemetryAggregator {
+    rack_hold: [u8; RACK_COUNT],
+    track_hold: [u8; TRACK_COUNT],
+    master_hold: u8,
+    thermal_c: f32,
+    ram_used_mib: u16,
+    detected_input_bpm: Option<f32>,
+}
+
+impl Default for TelemetryAggregator {
+    fn default() -> Self {
+        Self {
+            rack_hold: [0; RACK_COUNT],
+            track_hold: [0; TRACK_COUNT],
+            master_hold: 0,
+            thermal_c: 42.5,
+            ram_used_mib: 0,
+            detected_input_bpm: None,
+        }
+    }
+}
+
+impl TelemetryAggregator {
+    fn build(&mut self, rt: &RtTelemetry, model: &AppModel) -> TelemetrySnapshot {
+        let mut ui = rt_to_ui_telemetry(rt);
+
+        for (i, meter) in rt.rack_vu.iter().enumerate() {
+            let l = peak_to_pct(meter.peak_l);
+            let r = peak_to_pct(meter.peak_r);
+            let peak = l.max(r);
+            self.rack_hold[i] = self.rack_hold[i].saturating_sub(2).max(peak);
+            ui.rack_vu[i] = l;
+            ui.rack_vu_r[i] = r;
+            ui.rack_peak_hold[i] = self.rack_hold[i];
+        }
+        for (i, meter) in rt.active_rack_track_vu.iter().enumerate() {
+            let l = peak_to_pct(meter.peak_l);
+            let r = peak_to_pct(meter.peak_r);
+            let peak = l.max(r);
+            self.track_hold[i] = self.track_hold[i].saturating_sub(2).max(peak);
+            ui.track_vu[i] = l;
+            ui.track_vu_r[i] = r;
+            ui.track_peak_hold[i] = self.track_hold[i];
+        }
+        let ml = peak_to_pct(rt.master_vu.peak_l);
+        let mr = peak_to_pct(rt.master_vu.peak_r);
+        self.master_hold = self.master_hold.saturating_sub(2).max(ml.max(mr));
+        ui.master_vu = ml;
+        ui.master_vu_r = mr;
+        ui.master_peak_hold = self.master_hold;
+
+        // Compute deterministic Bar:Beat:Step playhead from audio block clock & BPM.
+        let bpm = (f64::from(model.bpm_x100()) / 100.0).clamp(20.0, 300.0);
+        let frames_per_step = (f64::from(AUDIO_SAMPLE_RATE_HZ) * 60.0 / bpm) / 4.0;
+        let total_frames = rt
+            .blocks_processed
+            .saturating_mul(AUDIO_BLOCK_FRAMES as u64) as f64;
+        let abs_step = if model.is_playing() && frames_per_step > 1.0 {
+            (total_frames / frames_per_step) as u64
+        } else {
+            0
+        };
+        let step_in_64 = (abs_step % 64) as u8;
+        ui.playhead_step = step_in_64;
+        ui.bar = ((abs_step / 16) + 1).min(999) as u16;
+        ui.beat = (((abs_step / 4) % 4) + 1) as u8;
+        ui.step = ((abs_step % 4) + 1) as u8;
+
+        ui.thermal_c = self.thermal_c;
+        ui.ram_used_mib = self.ram_used_mib;
+        ui.ram_budget_mib = 832;
+        self.detected_input_bpm = rt.detected_input_bpm;
+        ui
     }
 }
 
@@ -149,12 +450,18 @@ pub fn pack_tdm16_s16le(out: &BlockOutput, dst: &mut [i16; AUDIO_BLOCK_FRAMES * 
 pub fn rt_to_ui_telemetry(rt: &RtTelemetry) -> TelemetrySnapshot {
     let mut ui = TelemetrySnapshot::default();
     for (i, meter) in rt.rack_vu.iter().enumerate() {
-        ui.rack_vu[i] = peak_to_pct(meter.max_peak());
+        ui.rack_vu[i] = peak_to_pct(meter.peak_l);
+        ui.rack_vu_r[i] = peak_to_pct(meter.peak_r);
+        ui.rack_peak_hold[i] = peak_to_pct(meter.max_peak());
     }
     for (i, meter) in rt.active_rack_track_vu.iter().enumerate() {
-        ui.track_vu[i] = peak_to_pct(meter.max_peak());
+        ui.track_vu[i] = peak_to_pct(meter.peak_l);
+        ui.track_vu_r[i] = peak_to_pct(meter.peak_r);
+        ui.track_peak_hold[i] = peak_to_pct(meter.max_peak());
     }
-    ui.master_vu = peak_to_pct(rt.master_vu.max_peak());
+    ui.master_vu = peak_to_pct(rt.master_vu.peak_l);
+    ui.master_vu_r = peak_to_pct(rt.master_vu.peak_r);
+    ui.master_peak_hold = peak_to_pct(rt.master_vu.max_peak());
     ui.muted_zero_cost_mask = !rt.active_racks_mask;
     ui.dsp_load_pct = if rt.dsp_load_pct.is_finite() {
         rt.dsp_load_pct.clamp(0.0, 100.0) as u8
@@ -162,6 +469,28 @@ pub fn rt_to_ui_telemetry(rt: &RtTelemetry) -> TelemetrySnapshot {
         0
     };
     ui.eq_spectrum = rt.last_eq_spectrum;
+
+    let fv = &rt.focused_fx_visual;
+    ui.fx_visual = UiFxVisualSnapshot {
+        input_level: db_to_unit_level(fv.comp_in_db),
+        output_level: db_to_unit_level(fv.comp_out_db),
+        gain_reduction_db: if fv.comp_gr_db.is_finite() {
+            fv.comp_gr_db.clamp(0.0, 24.0)
+        } else {
+            0.0
+        },
+        lfo_phase_01: if fv.lfo_phase.is_finite() {
+            fv.lfo_phase.clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+        stereo_corr: if fv.stereo_correlation.is_finite() {
+            fv.stereo_correlation.clamp(-1.0, 1.0)
+        } else {
+            0.85
+        },
+        sidechain_env: (fv.comp_gr_db.max(0.0) / 24.0).clamp(0.0, 1.0),
+    };
     ui
 }
 
@@ -172,6 +501,18 @@ fn peak_to_pct(peak: f32) -> u8 {
     }
     (peak.clamp(0.0, 1.0) * 100.0).round() as u8
 }
+
+#[inline]
+fn db_to_unit_level(db: f32) -> f32 {
+    if !db.is_finite() || db <= -60.0 {
+        return 0.0;
+    }
+    ((db + 60.0) / 60.0).clamp(0.0, 1.0)
+}
+
+// ============================================================================
+// Type Converters (`sp16-model` <-> `sp16-dsp` / `sp16-seq` / `sp16-audio`)
+// ============================================================================
 
 #[inline]
 fn convert_output_route(route: ModelOutputRoute) -> AudioOutputRoute {
@@ -195,6 +536,214 @@ fn convert_prophet6_owner(owner: ModelProphet6Owner) -> AudioProphet6Owner {
     }
 }
 
+fn map_fx_descriptor(id: FxDescriptorId) -> Option<MappedFxKind> {
+    match id {
+        FxDescriptorId::STOCK_FILTER | FxDescriptorId::STOCK_FORMANT_FILTER => {
+            Some(MappedFxKind::Stock(StockFxKind::Filter))
+        }
+        FxDescriptorId::STOCK_DELAY | FxDescriptorId::STOCK_TAPE_ECHO => {
+            Some(MappedFxKind::Stock(StockFxKind::Delay))
+        }
+        FxDescriptorId::STOCK_REVERB | FxDescriptorId::STOCK_SHIMMER_REVERB => {
+            Some(MappedFxKind::Stock(StockFxKind::Reverb))
+        }
+        FxDescriptorId::STOCK_DRIVE => Some(MappedFxKind::Stock(StockFxKind::Drive)),
+        FxDescriptorId::STOCK_BITCRUSHER | FxDescriptorId::STOCK_LOFI_VINYL => {
+            Some(MappedFxKind::Stock(StockFxKind::Bitcrusher))
+        }
+        FxDescriptorId::STOCK_CHORUS => Some(MappedFxKind::Stock(StockFxKind::Chorus)),
+        FxDescriptorId::STOCK_STEREO_WIDTH | FxDescriptorId::STOCK_MID_SIDE_EQ => {
+            Some(MappedFxKind::Stock(StockFxKind::StereoWidth))
+        }
+        FxDescriptorId::STOCK_PHASER => Some(MappedFxKind::Stock(StockFxKind::Phaser)),
+        FxDescriptorId::STOCK_FLANGER => Some(MappedFxKind::Stock(StockFxKind::Flanger)),
+        FxDescriptorId::STOCK_RING_MOD => Some(MappedFxKind::Stock(StockFxKind::VintagePitch)),
+        FxDescriptorId::STOCK_TREMOLO => Some(MappedFxKind::Stock(StockFxKind::AutoFilter)),
+        FxDescriptorId::STOCK_ISOLATOR => Some(MappedFxKind::Stock(StockFxKind::Utility)),
+        FxDescriptorId::STOCK_LIMITER
+        | FxDescriptorId::STOCK_TRANSIENT_SHAPER
+        | FxDescriptorId::STOCK_MULTIBAND_COMP => {
+            Some(MappedFxKind::Stock(StockFxKind::MasterLimiter))
+        }
+        FxDescriptorId::STUDIO_EQ | FxDescriptorId::STUDIO_MID_SIDE_EQ => {
+            Some(MappedFxKind::Studio(StudioFxKind::Eq))
+        }
+        FxDescriptorId::STUDIO_COMP
+        | FxDescriptorId::STUDIO_TRANSIENT_SHAPER
+        | FxDescriptorId::STUDIO_MULTIBAND_COMP => {
+            Some(MappedFxKind::Studio(StudioFxKind::Compressor))
+        }
+        FxDescriptorId::STUDIO_DUCKER => Some(MappedFxKind::Studio(StudioFxKind::Ducker)),
+        FxDescriptorId::STUDIO_MULTI_DELAY | FxDescriptorId::STUDIO_TAPE_ECHO => {
+            Some(MappedFxKind::Studio(StudioFxKind::MultiDelay))
+        }
+        FxDescriptorId::STUDIO_REVERB | FxDescriptorId::STUDIO_SHIMMER_REVERB => {
+            Some(MappedFxKind::Studio(StudioFxKind::MultiReverb))
+        }
+        FxDescriptorId::STUDIO_SATURATOR | FxDescriptorId::STUDIO_FORMANT_FILTER => {
+            Some(MappedFxKind::Studio(StudioFxKind::Saturator))
+        }
+        FxDescriptorId::STUDIO_LIMITER => Some(MappedFxKind::Stock(StockFxKind::MasterLimiter)),
+        other if other.is_plugin() => Some(MappedFxKind::Plugin(other)),
+        _ => None,
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum MappedFxKind {
+    Stock(StockFxKind),
+    Studio(StudioFxKind),
+    Plugin(FxDescriptorId),
+}
+
+fn convert_adsr(adsr: AdsrConfig) -> AhdsrParams {
+    let ms_to_samples = |ms: f32| -> u32 {
+        ((ms.clamp(0.0, 10_000.0) * (AUDIO_SAMPLE_RATE_HZ as f32) / 1_000.0).round() as u32).max(1)
+    };
+    AhdsrParams::new(
+        ms_to_samples(adsr.attack_ms),
+        (adsr.hold_ms.clamp(0.0, 10_000.0) * (AUDIO_SAMPLE_RATE_HZ as f32) / 1_000.0).round()
+            as u32,
+        ms_to_samples(adsr.decay_ms),
+        adsr.sustain.clamp(0.0, 1.0),
+        ms_to_samples(adsr.release_ms),
+    )
+}
+
+fn convert_lfo_shape(shape: ModelLfoShape) -> DspLfoShape {
+    match shape {
+        ModelLfoShape::Sine => DspLfoShape::Sine,
+        ModelLfoShape::Triangle => DspLfoShape::Triangle,
+        ModelLfoShape::SawUp => DspLfoShape::Saw,
+        ModelLfoShape::SawDown => DspLfoShape::SawDown,
+        ModelLfoShape::Square => DspLfoShape::Square,
+        ModelLfoShape::SampleAndHold | ModelLfoShape::RandomSmooth => DspLfoShape::SampleHold,
+        ModelLfoShape::Exponential => DspLfoShape::Pulse25,
+    }
+}
+
+fn convert_lfo_mode(mode: ModelLfoMode) -> DspLfoMode {
+    match mode {
+        ModelLfoMode::Free | ModelLfoMode::Sync => DspLfoMode::Free,
+        ModelLfoMode::Trigger => DspLfoMode::Trigger,
+        ModelLfoMode::OneShot => DspLfoMode::OneShot,
+    }
+}
+
+fn convert_mod_source(src: ModelModSource) -> DspModSource {
+    match src {
+        ModelModSource::Lfo1 => DspModSource::Lfo1,
+        ModelModSource::Env1 => DspModSource::Ahdsr,
+        ModelModSource::Velocity => DspModSource::Velocity,
+        ModelModSource::TouchStrip => DspModSource::TouchStrip,
+        ModelModSource::Aftertouch | ModelModSource::ModWheel => DspModSource::Macro1,
+        ModelModSource::KeyTrack | ModelModSource::Random => DspModSource::Macro2,
+    }
+}
+
+fn convert_mod_dest(dest: LfoDest) -> Option<ModDest> {
+    match dest {
+        LfoDest::None => None,
+        LfoDest::Pitch => Some(ModDest::Pitch),
+        LfoDest::Cutoff => Some(ModDest::Cutoff),
+        LfoDest::Resonance => Some(ModDest::Resonance),
+        LfoDest::Volume => Some(ModDest::Level),
+        LfoDest::Pan => Some(ModDest::Pan),
+        LfoDest::SendA => Some(ModDest::SendA),
+        LfoDest::SendB => Some(ModDest::SendB),
+        LfoDest::SampleStart | LfoDest::Fx1Param1 => Some(ModDest::FxParam(0)),
+    }
+}
+
+fn convert_stretch_mode(mode: ModelStretchMode) -> AudioStretchMode {
+    match mode {
+        ModelStretchMode::Off => AudioStretchMode::Off,
+        ModelStretchMode::Wsola => AudioStretchMode::Wsola,
+        ModelStretchMode::Pvoc => AudioStretchMode::Pvoc,
+    }
+}
+
+fn convert_scale_kind(scale: ScaleType) -> ScaleKind {
+    match scale {
+        ScaleType::Chromatic => ScaleKind::Chromatic,
+        ScaleType::Major => ScaleKind::Major,
+        ScaleType::Minor => ScaleKind::NaturalMinor,
+        ScaleType::HarmonicMinor => ScaleKind::HarmonicMinor,
+        ScaleType::MelodicMinor => ScaleKind::MelodicMinor,
+        ScaleType::Dorian => ScaleKind::Dorian,
+        ScaleType::Phrygian => ScaleKind::Phrygian,
+        ScaleType::Lydian => ScaleKind::Lydian,
+        ScaleType::Mixolydian => ScaleKind::Mixolydian,
+        ScaleType::Locrian => ScaleKind::Locrian,
+        ScaleType::PentatonicMajor => ScaleKind::PentatonicMajor,
+        ScaleType::PentatonicMinor => ScaleKind::PentatonicMinor,
+        ScaleType::Blues => ScaleKind::Blues,
+        ScaleType::WholeTone => ScaleKind::WholeTone,
+        ScaleType::Diminished => ScaleKind::PhrygianDominant,
+        ScaleType::Hirajoshi => ScaleKind::Hirajoshi,
+    }
+}
+
+fn convert_chord_type(mode: ChordMode) -> ChordType {
+    match mode {
+        ChordMode::Off => ChordType::Off,
+        ChordMode::Triad => ChordType::Triad,
+        ChordMode::Seventh => ChordType::Seventh,
+        ChordMode::Ninth => ChordType::Ninth,
+        ChordMode::Sus2 => ChordType::Sus2,
+        ChordMode::Sus4 => ChordType::Sus4,
+        ChordMode::Power => ChordType::Power,
+        ChordMode::Octave => ChordType::Octave,
+    }
+}
+
+/// Converts a model `StepData` into the RT `sp16_seq::StepEvent`:
+/// `Trigger -> Full`, `Accent -> Full (+24 velocity)`, `Tie -> ParamOnly` (sustain, no retrigger),
+/// `Skip`/`Off -> Off`. Neighbour conditions map onto the closest per-track `Pre`/`NotPre` rule.
+fn convert_step_data(step: &sp16_model::StepData) -> StepEvent {
+    let mut ev = StepEvent::empty();
+    let (active, kind, vel_boost) = if !step.active {
+        (false, SeqStepKind::Off, 0u8)
+    } else {
+        match step.kind {
+            ModelStepKind::Off | ModelStepKind::Skip => (false, SeqStepKind::Off, 0),
+            ModelStepKind::Trigger => (true, SeqStepKind::Full, 0),
+            ModelStepKind::Accent => (true, SeqStepKind::Full, 24),
+            ModelStepKind::Tie => (true, SeqStepKind::ParamOnly, 0),
+        }
+    };
+    ev.active = active;
+    ev.kind = kind;
+    ev.velocity = step.velocity.saturating_add(vel_boost).clamp(1, 127);
+    ev.probability = step.probability.min(100);
+    ev.micro_offset_ticks = i16::from(step.micro_offset.clamp(-24, 24));
+    ev.ratchet = step.ratchet.clamp(1, 8);
+    ev.pitch_semitones = step.pitch.clamp(-24, 24);
+    ev.gate_ticks = step.gate_ticks.clamp(1, 3_840);
+    ev.condition = match step.condition {
+        ModelTrigCondition::Always => SeqTrigCondition::Always,
+        ModelTrigCondition::First => SeqTrigCondition::First,
+        ModelTrigCondition::Fill => SeqTrigCondition::Fill,
+        ModelTrigCondition::NotFill => SeqTrigCondition::NotFill,
+        ModelTrigCondition::Pre | ModelTrigCondition::Nei => SeqTrigCondition::Pre,
+        ModelTrigCondition::NotPre | ModelTrigCondition::NotNei => SeqTrigCondition::NotPre,
+        ModelTrigCondition::Ratio { num, den } => {
+            SeqTrigCondition::Ratio(num.clamp(1, 8), den.clamp(1, 8))
+        }
+    };
+    for (k, &val) in step.p_locks.iter().enumerate() {
+        if let Some(v) = val {
+            let _ = ev.set_plock(k, v);
+        }
+    }
+    ev.sanitized()
+}
+
+fn sync_div_to_beats(sync_div: u8) -> f32 {
+    const TABLE: [f32; 8] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
+    TABLE[usize::from(sync_div) % TABLE.len()]
+}
+
 fn apply_backlight_gracefully(step: u8) {
     if hw_backlight_set_step(BACKLIGHT_PRIMARY_DIR, step).is_ok() {
         return;
@@ -202,22 +751,461 @@ fn apply_backlight_gracefully(step: u8) {
     let _ = hw_backlight_set_step(BACKLIGHT_ALT_DIR, step);
 }
 
-/// Pushes a complete initial sync of `AppModel` mix/routing/transport parameters
-/// into `AudioEngine` off-RT before launching the Core 3 thread.
+// ============================================================================
+// Core 2 -> Core 0 Event Bus & Persistent `StorageLease` Synchronization
+// ============================================================================
+
+/// Events sent from Core 2 (`panel-io`) to Core 0 (`ui-main`), preserving absolute
+/// potentiometer readings and relative step p-lock deltas accurately.
+#[derive(Clone, Debug)]
+enum Core2Event {
+    Ui(UiMsg),
+    /// Absolute normalized `PotId::DsfDrive` (`0.0..=1.0`) -> `Command::Prophet6SetParam { index: 1, value }`.
+    SetDsfDrive(f32),
+    /// Relative `HOLD STEP + Turn Knob` p-lock increment accumulated against current `step.p_locks[col]`.
+    AdjustStepPLock {
+        step: u8,
+        param_idx: u8,
+        delta: i16,
+        fine: bool,
+    },
+}
+
+/// Applies one Core 2 event onto `AppModel` + `UiState` cleanly on Core 0.
+fn apply_core2_event(event: Core2Event, model: &mut AppModel, ui_state: &mut UiState) -> UiEffects {
+    match event {
+        Core2Event::Ui(msg) => update_ui(model, ui_state, msg),
+        Core2Event::SetDsfDrive(norm) => {
+            let value = if norm.is_finite() {
+                norm.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            model.dispatch(Command::Prophet6SetParam {
+                index: PROPHET6_PARAM_DRIVE,
+                value,
+            });
+            UiEffects::default()
+        }
+        Core2Event::AdjustStepPLock {
+            step,
+            param_idx,
+            delta,
+            fine,
+        } => {
+            let focus = model.focus();
+            let rack_idx = focus.focused_rack.index();
+            let active_pat = model.racks()[rack_idx].active_pattern;
+            let s_idx = usize::from(step.min(63));
+            let p_idx = usize::from(param_idx.min(5));
+            let current = model
+                .track(focus.focused_rack, focus.selected_track)
+                .pattern_or_default(active_pat)
+                .steps[s_idx]
+                .p_locks[p_idx]
+                .unwrap_or(0.5);
+            let step_inc = if fine { 0.005f32 } else { 0.025f32 };
+            let next = (current + f32::from(delta) * step_inc).clamp(0.0, 1.0);
+            update_ui(
+                model,
+                ui_state,
+                UiMsg::SetStepPLock {
+                    step: s_idx as u8,
+                    param_idx: p_idx as u8,
+                    value: Some(next),
+                },
+            )
+        }
+    }
+}
+
+/// Synchronizes the persistent Core 0 `live_lease: StorageLease` and `LinuxStorageOsBackend`
+/// across ticks whenever `model.storage_lease().phase()` advances (covering both UI Utility
+/// buttons and physical `UsbStopBtn` -> `SurfaceAction::UsbSafeEject`).
+fn sync_storage_lease_phase(
+    model: &AppModel,
+    mount_point: &str,
+    live_lease: &mut StorageLease,
+    backend: &mut dyn StorageOsBackend,
+) {
+    let model_lease = model.storage_lease();
+    let target = model_lease.phase();
+    live_lease.set_stage_lock(model.pro_dj_link().stage_lock);
+    live_lease.set_host_configured(backend.is_usb_host_configured());
+
+    let current = live_lease.phase();
+    if current == target {
+        return;
+    }
+
+    match (current, target) {
+        (StorageLeasePhase::LiveMounted, StorageLeasePhase::Quiescing) => {
+            if live_lease.begin_quiesce().is_ok() {
+                if let Err(err) = backend.sync_all() {
+                    live_lease.fail_closed(format!("sync_all failed: {err}"));
+                }
+            }
+        }
+        (StorageLeasePhase::Quiescing, StorageLeasePhase::Synced) => {
+            match backend.remount_readonly(mount_point) {
+                Ok(()) => {
+                    let _ = live_lease.mark_synced();
+                }
+                Err(err) => {
+                    live_lease.fail_closed(format!("remount_readonly failed: {err}"));
+                }
+            }
+        }
+        (StorageLeasePhase::Synced, StorageLeasePhase::Unmounted) => {
+            let flags = StorageUnmountFlags::clean();
+            match backend.unmount(mount_point, flags) {
+                Ok(()) => {
+                    let _ = live_lease.unmount(flags);
+                }
+                Err(err) => {
+                    live_lease.fail_closed(format!("unmount failed: {err}"));
+                }
+            }
+        }
+        (StorageLeasePhase::LiveMounted, StorageLeasePhase::Unmounted) => {
+            let _ = live_lease.safe_eject_with_backend(mount_point, backend);
+        }
+        (StorageLeasePhase::Unmounted, StorageLeasePhase::UsbExported) => {
+            if let Some(exp) = model_lease.exported_target() {
+                match backend.bind_usb_lun(exp) {
+                    Ok(()) => {
+                        let _ = live_lease.export_usb(exp.device_path());
+                    }
+                    Err(err) => {
+                        live_lease.fail_closed(format!("bind_usb_lun failed: {err}"));
+                    }
+                }
+            }
+        }
+        (StorageLeasePhase::LiveMounted, StorageLeasePhase::UsbExported) => {
+            if let Some(exp) = model_lease.exported_target() {
+                let _ = live_lease.export_usb_with_backend(
+                    mount_point,
+                    exp.device_path(),
+                    false,
+                    backend,
+                );
+            }
+        }
+        (
+            StorageLeasePhase::UsbExported | StorageLeasePhase::Unmounted,
+            StorageLeasePhase::Reclaiming,
+        ) => {
+            if let Err(err) = backend.unbind_usb_lun() {
+                live_lease.fail_closed(format!("unbind_usb_lun failed: {err}"));
+            } else {
+                let _ = live_lease.begin_reclaim();
+            }
+        }
+        (StorageLeasePhase::Reclaiming, StorageLeasePhase::LiveMounted) => {
+            match backend.remount_readwrite(mount_point) {
+                Ok(()) => {
+                    let _ = live_lease.complete_remount();
+                }
+                Err(err) => {
+                    live_lease.fail_closed(format!("remount_readwrite failed: {err}"));
+                }
+            }
+        }
+        (
+            StorageLeasePhase::UsbExported | StorageLeasePhase::Unmounted,
+            StorageLeasePhase::LiveMounted,
+        ) => {
+            let _ = live_lease.reclaim_with_backend(mount_point, backend);
+        }
+        (
+            StorageLeasePhase::Quiescing | StorageLeasePhase::Synced,
+            StorageLeasePhase::LiveMounted,
+        ) => {
+            let _ = backend.remount_readwrite(mount_point);
+            let _ = live_lease.cancel_quiesce();
+        }
+        (StorageLeasePhase::Faulted, StorageLeasePhase::LiveMounted) => {
+            let _ = backend.remount_readwrite(mount_point);
+            let _ = live_lease.recover_from_fault();
+        }
+        (_, StorageLeasePhase::Faulted) => {
+            live_lease.fail_closed(
+                model_lease
+                    .fault_reason()
+                    .unwrap_or("storage lease faulted"),
+            );
+        }
+        _ => {}
+    }
+}
+
+// ============================================================================
+// Off-RT Non-Copy Audio Control Queue (Samples, CLAP Load, Patterns, Arranger)
+// ============================================================================
+
+enum AudioControlMsg {
+    InsertSample {
+        slot: u16,
+        buffer: SampleBuffer,
+        assign_to: Option<(RackId, TrackId)>,
+        trigger_preview: bool,
+    },
+    /// CLAP plugin already `dlopen`ed + armhf-verified OFF-RT on Core 0 (never on Core 3!).
+    LoadClapFx {
+        target: CoreFxSlotTarget,
+        runtime: Box<ClapSlotRuntime>,
+    },
+    RemoveClapFx {
+        target: CoreFxSlotTarget,
+    },
+    /// Lossless bulk 64-step pattern upload (avoids overflowing the 256-slot `RtRing`!).
+    SyncTrackPattern {
+        rack: RackId,
+        track: TrackId,
+        length_steps: u8,
+        steps: Box<[StepEvent; 64]>,
+    },
+    SyncArrangerSections {
+        sections: Vec<ArrangerRtSection>,
+    },
+}
+
+/// Lock-free-checked control queue: Core 3 checks `pending` (`AtomicBool::Acquire`) and ONLY
+/// touches `queue.try_lock()` when an off-RT mutation was actually enqueued!
+struct AudioControlChannel {
+    queue: RtRing<AudioControlMsg, 256>,
+}
+
+impl AudioControlChannel {
+    fn new() -> Self {
+        Self {
+            queue: RtRing::new(),
+        }
+    }
+
+    fn push(&self, msg: AudioControlMsg) {
+        // Lock-free SPSC push; payloads are dropped here (off-RT) only if the ring is full.
+        let _ = self.queue.try_push(msg);
+    }
+
+    fn drain_into(&self, engine: &mut AudioEngine) {
+        while let Some(msg) = self.queue.try_pop() {
+            match msg {
+                AudioControlMsg::InsertSample {
+                    slot,
+                    buffer,
+                    assign_to,
+                    trigger_preview,
+                } => {
+                    let _ = engine.samples.insert(slot, buffer);
+                    if let Some((rack, track)) = assign_to {
+                        engine.apply_command(RtCommand::SetTrackSampleSlot {
+                            rack,
+                            track,
+                            sample_slot: Some(slot),
+                        });
+                    }
+                    if trigger_preview {
+                        let r = RackId::ZERO;
+                        let t = TrackId::from_const(15);
+                        engine.apply_command(RtCommand::SetTrackSampleSlot {
+                            rack: r,
+                            track: t,
+                            sample_slot: Some(slot),
+                        });
+                        engine.apply_command(RtCommand::TriggerTrack {
+                            rack: r,
+                            track: t,
+                            velocity: 112,
+                            pitch_semitones: 0,
+                            sample_offset: 0,
+                        });
+                    }
+                }
+                AudioControlMsg::LoadClapFx { target, runtime } => {
+                    let _ = engine.load_clap_fx(target, *runtime);
+                }
+                AudioControlMsg::RemoveClapFx { target } => {
+                    let _ = engine.remove_clap_fx(target);
+                }
+                AudioControlMsg::SyncTrackPattern {
+                    rack,
+                    track,
+                    length_steps,
+                    steps,
+                } => {
+                    engine.apply_command(RtCommand::SetPatternLength {
+                        rack,
+                        track,
+                        length_steps,
+                    });
+                    for (s_idx, &event) in steps.iter().enumerate() {
+                        engine.apply_command(RtCommand::SetStepEvent {
+                            rack,
+                            track,
+                            step: StepIdx::clamped(s_idx as u8),
+                            event,
+                        });
+                    }
+                }
+                AudioControlMsg::SyncArrangerSections { sections } => {
+                    engine.seq.arranger.clear_sections();
+                    for sec in sections {
+                        let _ = engine.seq.arranger.push_section(sec);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Full `ModelAudioBridge` (Syncing ALL Model / UI Edits -> Core 3 `AudioEngine`)
+// ============================================================================
+
+#[derive(Clone, PartialEq)]
+struct TrackSyncCache {
+    mute: bool,
+    solo: bool,
+    volume: f32,
+    pan: f32,
+    send_a: f32,
+    send_b: f32,
+    choke_group: u8,
+    output_route: ModelOutputRoute,
+    pattern_length: u8,
+    reverse: bool,
+    loop_start: usize,
+    loop_end: usize,
+    stretch_mode: ModelStretchMode,
+    stretch_ratio: f32,
+    sidechain_source: Option<(u8, u8)>,
+    sampler_sinc16: bool,
+    adsr: AdsrConfig,
+    lfo: LfoConfig,
+    mod_matrix: [ModMatrixSlot; MOD_MATRIX_SLOT_COUNT],
+    fx_slots: [FxSlotState; TRACK_FX_SLOT_COUNT],
+    pattern_hash: u64,
+}
+
+struct ModelAudioBridge {
+    playing: bool,
+    bpm_x100: u16,
+    focused_rack: RackId,
+    selected_track: TrackId,
+    focused_fx_target: CoreFxSlotTarget,
+    knobs: [i32; 6],
+    rack_mutes: [bool; RACK_COUNT],
+    rack_solos: [bool; RACK_COUNT],
+    rack_vols: [f32; RACK_COUNT],
+    rack_active_pattern: [u8; RACK_COUNT],
+    rack_queued_pattern: [Option<u8>; RACK_COUNT],
+    rack_fx: [[FxSlotState; RACK_FX_SLOT_COUNT]; RACK_COUNT],
+    tracks: Box<[[TrackSyncCache; TRACK_COUNT]; RACK_COUNT]>,
+    send_a_fx: [FxSlotState; SEND_FX_SLOT_COUNT],
+    send_b_fx: [FxSlotState; SEND_FX_SLOT_COUNT],
+    master_fx: [FxSlotState; MASTER_FX_SLOT_COUNT],
+    send_a_vol: u8,
+    send_b_vol: u8,
+    master_vol_u8: u8,
+    send_a_ret: f32,
+    send_b_ret: f32,
+    master_vol: f32,
+    p6_owner: ModelProphet6Owner,
+    p6_bypass: bool,
+    p6_cutoff: f32,
+    p6_drive: f32,
+    xy_fx: sp16_model::XyFxParams,
+    scale_chord: ScaleChordConfig,
+    arranger_playing: bool,
+    arranger_section_count: usize,
+    arranger_hash: u64,
+    wave_recording: bool,
+    wave_resample_armed: bool,
+    analog_limiter: bool,
+    midi_pass: bool,
+}
+
+fn hash_track_pattern(pat: &sp16_model::TrackPatternData) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    let mix = |h: &mut u64, b: u8| {
+        *h ^= u64::from(b);
+        *h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    };
+    mix(&mut h, pat.length);
+    for step in &pat.steps {
+        mix(&mut h, u8::from(step.active));
+        mix(&mut h, step.velocity);
+        mix(&mut h, step.probability);
+        mix(&mut h, step.micro_offset as u8);
+        mix(&mut h, step.ratchet);
+        mix(&mut h, step.pitch as u8);
+        for p in &step.p_locks {
+            if let Some(v) = *p {
+                for b in v.to_bits().to_le_bytes() {
+                    mix(&mut h, b);
+                }
+            } else {
+                mix(&mut h, 0xFF);
+            }
+        }
+    }
+    for lane in &pat.motion_lanes {
+        for &v in lane {
+            mix(&mut h, v);
+        }
+    }
+    h
+}
+
+fn hash_arranger(arr: &sp16_model::ArrangerState) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    };
+    mix(&mut h, arr.sections.len() as u64);
+    for s in &arr.sections {
+        mix(&mut h, u64::from(s.bars));
+        mix(&mut h, u64::from(s.rack_mask));
+        mix(&mut h, u64::from(s.tempo_override_x100.unwrap_or(0)));
+        for &p in &s.rack_patterns {
+            mix(&mut h, u64::from(p));
+        }
+    }
+    h
+}
+
+/// Pushes a complete initial sync of `AppModel` mix/routing/DSP/FX/patterns into `AudioEngine`.
 fn sync_full_model_to_engine(model: &AppModel, engine: &mut AudioEngine) {
     engine.apply_command(RtCommand::SetBpmX100(u32::from(model.bpm_x100())));
     engine.apply_command(RtCommand::SetFocusedRack(model.focus().focused_rack));
+    engine.apply_command(RtCommand::SetFocusedFxTarget(
+        model.focus().selected_fx_slot,
+    ));
     engine.apply_command(RtCommand::SetMasterGain {
-        gain: model.global_buses().master_volume,
+        gain: sp16_model::bus_vol_u8_to_linear(model.master_vol()),
     });
     engine.apply_command(RtCommand::SetSendReturnGain {
         bus: SendBusId::from_const(0),
-        gain: model.global_buses().send_a_return,
+        gain: sp16_model::bus_vol_u8_to_linear(model.send_a_vol()),
     });
     engine.apply_command(RtCommand::SetSendReturnGain {
         bus: SendBusId::from_const(1),
-        gain: model.global_buses().send_b_return,
+        gain: sp16_model::bus_vol_u8_to_linear(model.send_b_vol()),
     });
+
+    let sc = model.scale_chord();
+    engine.apply_command(RtCommand::SetScale {
+        kind: convert_scale_kind(sc.scale),
+        root: sc.root_note,
+        octave_shift: sc.octave.saturating_sub(3),
+        chord: convert_chord_type(sc.chord_mode),
+        inversion: 0,
+    });
+
+    engine.apply_command(RtCommand::SetXyFx(*model.xy_fx()));
 
     for (r_idx, rack) in model.racks().iter().enumerate() {
         let r = RackId::clamped(r_idx as u8);
@@ -233,6 +1221,16 @@ fn sync_full_model_to_engine(model: &AppModel, engine: &mut AudioEngine) {
             rack: r,
             solo: rack.solo,
         });
+
+        for (s_idx, fx) in rack.fx_slots.iter().enumerate() {
+            if let Some(desc) = fx.descriptor {
+                let target = CoreFxSlotTarget::RackBus {
+                    rack: r,
+                    slot: FxSlotId::clamped(s_idx as u8),
+                };
+                apply_fx_slot_direct(engine, target, desc, fx);
+            }
+        }
 
         for (t_idx, trk) in rack.tracks.iter().enumerate() {
             let t = TrackId::clamped(t_idx as u8);
@@ -272,6 +1270,160 @@ fn sync_full_model_to_engine(model: &AppModel, engine: &mut AudioEngine) {
                 track: t,
                 route: convert_output_route(trk.output_route),
             });
+            engine.apply_command(RtCommand::SetTrackEnv {
+                rack: r,
+                track: t,
+                params: convert_adsr(trk.adsr),
+            });
+            let init_pb_mode = if trk.reverse {
+                PlaybackMode::Reverse
+            } else if trk.loop_end > trk.loop_start {
+                PlaybackMode::Loop
+            } else {
+                PlaybackMode::OneShot
+            };
+            engine.apply_command(RtCommand::SetTrackPlaybackMode {
+                rack: r,
+                track: t,
+                mode: init_pb_mode,
+            });
+            let init_region = if trk.loop_end > trk.loop_start {
+                SliceRegion {
+                    start_frame: trk.loop_start,
+                    end_frame: trk.loop_end,
+                    loop_start: trk.loop_start,
+                }
+            } else {
+                SliceRegion::FULL
+            };
+            engine.apply_command(RtCommand::SetTrackRegion {
+                rack: r,
+                track: t,
+                region: init_region,
+            });
+            engine.apply_command(RtCommand::SetTrackStretch {
+                rack: r,
+                track: t,
+                mode: convert_stretch_mode(trk.stretch_mode),
+                ratio: 1.0,
+            });
+            engine.apply_command(RtCommand::SetTrackLfo {
+                rack: r,
+                track: t,
+                lfo_index: 0,
+                shape: convert_lfo_shape(trk.lfo.shape),
+                mode: convert_lfo_mode(trk.lfo.mode),
+                rate_hz: trk.lfo.rate_hz,
+                tempo_sync: trk.lfo.sync,
+                beats_per_cycle: sync_div_to_beats(trk.lfo.sync_div),
+            });
+            if let Some(dest) = convert_mod_dest(trk.lfo.dest) {
+                if trk.lfo.depth.abs() > 1e-4 {
+                    engine.apply_command(RtCommand::SetModSlot {
+                        rack: r,
+                        track: t,
+                        slot_idx: LFO_DEDICATED_MOD_SLOT,
+                        source: DspModSource::Lfo1,
+                        dest,
+                        depth: trk.lfo.depth,
+                        enabled: true,
+                    });
+                } else {
+                    engine.apply_command(RtCommand::ClearModSlot {
+                        rack: r,
+                        track: t,
+                        slot_idx: LFO_DEDICATED_MOD_SLOT,
+                    });
+                }
+            } else {
+                engine.apply_command(RtCommand::ClearModSlot {
+                    rack: r,
+                    track: t,
+                    slot_idx: LFO_DEDICATED_MOD_SLOT,
+                });
+            }
+            for (slot_i, m) in trk.mod_matrix.iter().enumerate() {
+                if m.enabled {
+                    if let Some(dest) = convert_mod_dest(m.dest) {
+                        engine.apply_command(RtCommand::SetModSlot {
+                            rack: r,
+                            track: t,
+                            slot_idx: slot_i as u8,
+                            source: convert_mod_source(m.source),
+                            dest,
+                            depth: m.amount,
+                            enabled: true,
+                        });
+                    }
+                }
+            }
+            for (s_idx, fx) in trk.fx_slots.iter().enumerate() {
+                if let Some(desc) = fx.descriptor {
+                    let target = CoreFxSlotTarget::Track {
+                        rack: r,
+                        track: t,
+                        slot: FxSlotId::clamped(s_idx as u8),
+                    };
+                    apply_fx_slot_direct(engine, target, desc, fx);
+                }
+            }
+            if let Some(pat) = trk.pattern(rack.active_pattern) {
+                engine.apply_command(RtCommand::SetPatternLength {
+                    rack: r,
+                    track: t,
+                    length_steps: trk.pattern_length,
+                });
+                for (s_idx, step) in pat.steps.iter().enumerate() {
+                    if !step.is_default_empty() {
+                        engine.apply_command(RtCommand::SetStepEvent {
+                            rack: r,
+                            track: t,
+                            step: StepIdx::clamped(s_idx as u8),
+                            event: convert_step_data(step),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let gb = model.global_buses();
+    for (s_idx, fx) in gb.send_a_fx.iter().enumerate() {
+        if let Some(desc) = fx.descriptor {
+            apply_fx_slot_direct(
+                engine,
+                CoreFxSlotTarget::SendBus {
+                    bus: SendBusId::from_const(0),
+                    slot: FxSlotId::clamped(s_idx as u8),
+                },
+                desc,
+                fx,
+            );
+        }
+    }
+    for (s_idx, fx) in gb.send_b_fx.iter().enumerate() {
+        if let Some(desc) = fx.descriptor {
+            apply_fx_slot_direct(
+                engine,
+                CoreFxSlotTarget::SendBus {
+                    bus: SendBusId::from_const(1),
+                    slot: FxSlotId::clamped(s_idx as u8),
+                },
+                desc,
+                fx,
+            );
+        }
+    }
+    for (s_idx, fx) in gb.master_fx.iter().enumerate() {
+        if let Some(desc) = fx.descriptor {
+            apply_fx_slot_direct(
+                engine,
+                CoreFxSlotTarget::Master {
+                    slot: FxSlotId::clamped(s_idx as u8),
+                },
+                desc,
+                fx,
+            );
         }
     }
 
@@ -282,26 +1434,37 @@ fn sync_full_model_to_engine(model: &AppModel, engine: &mut AudioEngine) {
     engine.apply_command(RtCommand::SetProphet6Bypass(p6.bypassed));
 }
 
-/// Tracks key `AppModel` deltas across UI messages so Core 0 pushes only changed
-/// lock-free `RtCommand`s to Core 3.
-struct ModelAudioBridge {
-    playing: bool,
-    bpm_x100: u16,
-    focused_rack: RackId,
-    selected_track: TrackId,
-    cutoff_knob: i32,
-    rack_mutes: [bool; RACK_COUNT],
-    rack_solos: [bool; RACK_COUNT],
-    rack_vols: [f32; RACK_COUNT],
-    track_mutes: [[bool; TRACK_COUNT]; RACK_COUNT],
-    track_solos: [[bool; TRACK_COUNT]; RACK_COUNT],
-    track_vols: [[f32; TRACK_COUNT]; RACK_COUNT],
-    track_pans: [[f32; TRACK_COUNT]; RACK_COUNT],
-    track_routes: [[ModelOutputRoute; TRACK_COUNT]; RACK_COUNT],
-    p6_owner: ModelProphet6Owner,
-    p6_bypass: bool,
-    p6_cutoff: f32,
-    master_vol: f32,
+fn apply_fx_slot_direct(
+    engine: &mut AudioEngine,
+    target: CoreFxSlotTarget,
+    desc: FxDescriptorId,
+    fx: &FxSlotState,
+) {
+    match map_fx_descriptor(desc) {
+        Some(MappedFxKind::Stock(kind)) => {
+            engine.apply_command(RtCommand::AssignFx { target, kind });
+            engine.apply_command(RtCommand::SetFxParams {
+                target,
+                params: FxParams::normalized(fx.params),
+            });
+            engine.apply_command(RtCommand::SetFxBypass {
+                target,
+                bypassed: fx.bypassed,
+            });
+        }
+        Some(MappedFxKind::Studio(kind)) => {
+            engine.apply_command(RtCommand::AssignStudioFx { target, kind });
+            engine.apply_command(RtCommand::SetFxParams {
+                target,
+                params: FxParams::normalized(fx.params),
+            });
+            engine.apply_command(RtCommand::SetFxBypass {
+                target,
+                bypassed: fx.bypassed,
+            });
+        }
+        Some(MappedFxKind::Plugin(_)) | None => {}
+    }
 }
 
 impl ModelAudioBridge {
@@ -309,52 +1472,103 @@ impl ModelAudioBridge {
         let mut rack_mutes = [false; RACK_COUNT];
         let mut rack_solos = [false; RACK_COUNT];
         let mut rack_vols = [1.0f32; RACK_COUNT];
-        let mut track_mutes = [[false; TRACK_COUNT]; RACK_COUNT];
-        let mut track_solos = [[false; TRACK_COUNT]; RACK_COUNT];
-        let mut track_vols = [[1.0f32; TRACK_COUNT]; RACK_COUNT];
-        let mut track_pans = [[0.0f32; TRACK_COUNT]; RACK_COUNT];
-        let mut track_routes = [[ModelOutputRoute::Main; TRACK_COUNT]; RACK_COUNT];
+        let mut rack_active_pattern = [0u8; RACK_COUNT];
+        let mut rack_queued_pattern = [None; RACK_COUNT];
+        let mut rack_fx = [[FxSlotState::empty(); RACK_FX_SLOT_COUNT]; RACK_COUNT];
+
+        let tracks = Box::new(core::array::from_fn(|r| {
+            let rack = &model.racks()[r];
+            core::array::from_fn(|t| {
+                let trk = &rack.tracks[t];
+                TrackSyncCache {
+                    mute: trk.mute,
+                    solo: trk.solo,
+                    volume: trk.volume,
+                    pan: trk.pan,
+                    send_a: trk.send_a,
+                    send_b: trk.send_b,
+                    choke_group: trk.choke_group,
+                    output_route: trk.output_route,
+                    pattern_length: trk.pattern_length,
+                    reverse: trk.reverse,
+                    loop_start: trk.loop_start,
+                    loop_end: trk.loop_end,
+                    stretch_mode: trk.stretch_mode,
+                    stretch_ratio: trk.stretch_ratio,
+                    sidechain_source: trk.sidechain_source,
+                    sampler_sinc16: trk.sampler_sinc16,
+                    adsr: trk.adsr,
+                    lfo: trk.lfo,
+                    mod_matrix: trk.mod_matrix,
+                    fx_slots: trk.fx_slots,
+                    pattern_hash: hash_track_pattern(trk.pattern_or_default(rack.active_pattern)),
+                }
+            })
+        }));
 
         for (r, rack) in model.racks().iter().enumerate() {
             rack_mutes[r] = rack.mute;
             rack_solos[r] = rack.solo;
             rack_vols[r] = rack.volume;
-            for (t, trk) in rack.tracks.iter().enumerate() {
-                track_mutes[r][t] = trk.mute;
-                track_solos[r][t] = trk.solo;
-                track_vols[r][t] = trk.volume;
-                track_pans[r][t] = trk.pan;
-                track_routes[r][t] = trk.output_route;
-            }
+            rack_active_pattern[r] = rack.active_pattern;
+            rack_queued_pattern[r] = rack.queued_pattern;
+            rack_fx[r] = rack.fx_slots;
         }
+
+        let knobs = core::array::from_fn(|i| model.knobs()[i].value);
+        let gb = model.global_buses();
+        let arr = model.arranger();
 
         Self {
             playing: model.is_playing(),
             bpm_x100: model.bpm_x100(),
             focused_rack: model.focus().focused_rack,
             selected_track: model.focus().selected_track,
-            cutoff_knob: model.knobs()[4].value,
+            focused_fx_target: model.focus().selected_fx_slot,
+            knobs,
             rack_mutes,
             rack_solos,
             rack_vols,
-            track_mutes,
-            track_solos,
-            track_vols,
-            track_pans,
-            track_routes,
+            rack_active_pattern,
+            rack_queued_pattern,
+            rack_fx,
+            tracks,
+            send_a_fx: gb.send_a_fx,
+            send_b_fx: gb.send_b_fx,
+            master_fx: gb.master_fx,
+            send_a_vol: model.send_a_vol(),
+            send_b_vol: model.send_b_vol(),
+            master_vol_u8: model.master_vol(),
+            send_a_ret: gb.send_a_return,
+            send_b_ret: gb.send_b_return,
+            master_vol: gb.master_volume,
             p6_owner: model.prophet6().owner,
             p6_bypass: model.prophet6().bypassed,
             p6_cutoff: model.prophet6().cutoff,
-            master_vol: model.global_buses().master_volume,
+            p6_drive: model.prophet6().drive,
+            xy_fx: *model.xy_fx(),
+            scale_chord: *model.scale_chord(),
+            arranger_playing: arr.playing_song,
+            arranger_section_count: arr.sections.len(),
+            arranger_hash: hash_arranger(arr),
+            wave_recording: model.wave_edit().recording,
+            wave_resample_armed: model.wave_edit().resample_armed,
+            analog_limiter: model.config().analog_limiter,
+            midi_pass: model.config().midi_pass,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sync_diff(
         &mut self,
         model: &AppModel,
         cmd_ring: &RtRing<RtCommand, 256>,
+        ctrl_chan: &AudioControlChannel,
+        clap_registry: &BTreeMap<FxDescriptorId, DiscoveredClapPlugin>,
         shared_dac_target: &AtomicU32,
+        headless: bool,
     ) {
+        // 1. Transport, BPM, Focus & Focused FX target (drives live `FxVisualSnapshot`!).
         if model.is_playing() != self.playing {
             self.playing = model.is_playing();
             let _ = cmd_ring.try_push(if self.playing {
@@ -372,28 +1586,177 @@ impl ModelAudioBridge {
             let _ = cmd_ring.try_push(RtCommand::SetFocusedRack(self.focused_rack));
         }
         self.selected_track = model.focus().selected_track;
+        if model.focus().selected_fx_slot != self.focused_fx_target {
+            self.focused_fx_target = model.focus().selected_fx_slot;
+            let _ = cmd_ring.try_push(RtCommand::SetFocusedFxTarget(self.focused_fx_target));
+        }
 
-        // K5 CUTOFF knob -> live SVF low-pass filter cutoff on focused (rack, track).
-        let cur_cutoff_knob = model.knobs()[4].value;
-        if cur_cutoff_knob != self.cutoff_knob {
-            self.cutoff_knob = cur_cutoff_knob;
-            let norm = (cur_cutoff_knob.clamp(0, 127) as f32) / 127.0;
-            let cutoff_hz = 60.0 * (20_000.0f32 / 60.0).powf(norm);
-            let lp_mode = TrackAudioConfig::with_default_slot(0).filter_mode;
-            let _ = cmd_ring.try_push(RtCommand::SetTrackFilter {
-                rack: self.focused_rack,
-                track: self.selected_track,
-                mode: lp_mode,
-                cutoff_hz,
-                resonance: 0.15,
+        // 2. Dynamic K1..K6 rotary knobs matching `DEFAULT_HOME_KNOBS`:
+        //    K1 = RACK VOL (0..=127), K2 = PAN (-64..=64), K3 = SEND A (0..=127),
+        //    K4 = SEND B (0..=127), K5 = CUTOFF (0..=127), K6 = SWING (handled by seq).
+        let lp_mode = TrackAudioConfig::with_default_slot(0).filter_mode;
+        let focused_rack_idx = self.focused_rack.index();
+        let selected_track_idx = self.selected_track.index();
+        for col in 0..6usize {
+            let cur = model.knobs()[col].value;
+            if cur != self.knobs[col] {
+                self.knobs[col] = cur;
+                match col {
+                    0 => {
+                        let gain = (cur.clamp(0, 127) as f32 / 100.0).clamp(0.0, 1.5);
+                        self.rack_vols[focused_rack_idx] = gain;
+                        let _ = cmd_ring.try_push(RtCommand::SetRackGain {
+                            rack: self.focused_rack,
+                            gain,
+                        });
+                    }
+                    1 => {
+                        let pan = (cur.clamp(-64, 64) as f32 / 64.0).clamp(-1.0, 1.0);
+                        self.tracks[focused_rack_idx][selected_track_idx].pan = pan;
+                        let _ = cmd_ring.try_push(RtCommand::SetTrackPan {
+                            rack: self.focused_rack,
+                            track: self.selected_track,
+                            pan,
+                        });
+                    }
+                    2 => {
+                        let send_a = (cur.clamp(0, 127) as f32 / 127.0).clamp(0.0, 1.0);
+                        let cur_send_b = self.tracks[focused_rack_idx][selected_track_idx].send_b;
+                        self.tracks[focused_rack_idx][selected_track_idx].send_a = send_a;
+                        let _ = cmd_ring.try_push(RtCommand::SetTrackSends {
+                            rack: self.focused_rack,
+                            track: self.selected_track,
+                            send_a,
+                            send_b: cur_send_b,
+                        });
+                    }
+                    3 => {
+                        let send_b = (cur.clamp(0, 127) as f32 / 127.0).clamp(0.0, 1.0);
+                        let cur_send_a = self.tracks[focused_rack_idx][selected_track_idx].send_a;
+                        self.tracks[focused_rack_idx][selected_track_idx].send_b = send_b;
+                        let _ = cmd_ring.try_push(RtCommand::SetTrackSends {
+                            rack: self.focused_rack,
+                            track: self.selected_track,
+                            send_a: cur_send_a,
+                            send_b,
+                        });
+                    }
+                    4 => {
+                        let norm = (cur.clamp(0, 127) as f32) / 127.0;
+                        let cutoff_hz = 60.0 * (20_000.0f32 / 60.0).powf(norm);
+                        let _ = cmd_ring.try_push(RtCommand::SetTrackFilter {
+                            rack: self.focused_rack,
+                            track: self.selected_track,
+                            mode: lp_mode,
+                            cutoff_hz,
+                            resonance: 0.18,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 3. Global buses (Master / Send A / Send B + Bus FX slots).
+        let gb = model.global_buses();
+        let cur_master_vol = model.master_vol();
+        if cur_master_vol != self.master_vol_u8 || (gb.master_volume - self.master_vol).abs() > 1e-4
+        {
+            let gain = if cur_master_vol != self.master_vol_u8 {
+                sp16_model::bus_vol_u8_to_linear(cur_master_vol)
+            } else {
+                gb.master_volume
+            };
+            self.master_vol_u8 = cur_master_vol;
+            self.master_vol = gain;
+            let _ = cmd_ring.try_push(RtCommand::SetMasterGain { gain });
+        }
+        let cur_send_a_vol = model.send_a_vol();
+        if cur_send_a_vol != self.send_a_vol || (gb.send_a_return - self.send_a_ret).abs() > 1e-4 {
+            let gain = if cur_send_a_vol != self.send_a_vol {
+                sp16_model::bus_vol_u8_to_linear(cur_send_a_vol)
+            } else {
+                gb.send_a_return
+            };
+            self.send_a_vol = cur_send_a_vol;
+            self.send_a_ret = gain;
+            let _ = cmd_ring.try_push(RtCommand::SetSendReturnGain {
+                bus: SendBusId::from_const(0),
+                gain,
+            });
+        }
+        let cur_send_b_vol = model.send_b_vol();
+        if cur_send_b_vol != self.send_b_vol || (gb.send_b_return - self.send_b_ret).abs() > 1e-4 {
+            let gain = if cur_send_b_vol != self.send_b_vol {
+                sp16_model::bus_vol_u8_to_linear(cur_send_b_vol)
+            } else {
+                gb.send_b_return
+            };
+            self.send_b_vol = cur_send_b_vol;
+            self.send_b_ret = gain;
+            let _ = cmd_ring.try_push(RtCommand::SetSendReturnGain {
+                bus: SendBusId::from_const(1),
+                gain,
+            });
+        }
+        for s_idx in 0..SEND_FX_SLOT_COUNT {
+            sync_fx_slot_diff(
+                CoreFxSlotTarget::SendBus {
+                    bus: SendBusId::from_const(0),
+                    slot: FxSlotId::clamped(s_idx as u8),
+                },
+                &mut self.send_a_fx[s_idx],
+                &gb.send_a_fx[s_idx],
+                cmd_ring,
+                ctrl_chan,
+                clap_registry,
+            );
+            sync_fx_slot_diff(
+                CoreFxSlotTarget::SendBus {
+                    bus: SendBusId::from_const(1),
+                    slot: FxSlotId::clamped(s_idx as u8),
+                },
+                &mut self.send_b_fx[s_idx],
+                &gb.send_b_fx[s_idx],
+                cmd_ring,
+                ctrl_chan,
+                clap_registry,
+            );
+        }
+        for s_idx in 0..MASTER_FX_SLOT_COUNT {
+            sync_fx_slot_diff(
+                CoreFxSlotTarget::Master {
+                    slot: FxSlotId::clamped(s_idx as u8),
+                },
+                &mut self.master_fx[s_idx],
+                &gb.master_fx[s_idx],
+                cmd_ring,
+                ctrl_chan,
+                clap_registry,
+            );
+        }
+
+        // 4. Scale / Chord engine config.
+        let cur_scale = *model.scale_chord();
+        if cur_scale != self.scale_chord {
+            self.scale_chord = cur_scale;
+            let _ = cmd_ring.try_push(RtCommand::SetScale {
+                kind: convert_scale_kind(cur_scale.scale),
+                root: cur_scale.root_note,
+                octave_shift: cur_scale.octave.saturating_sub(3),
+                chord: convert_chord_type(cur_scale.chord_mode),
+                inversion: 0,
             });
         }
 
-        let mst = model.global_buses().master_volume;
-        if (mst - self.master_vol).abs() > 1e-4 {
-            self.master_vol = mst;
-            let _ = cmd_ring.try_push(RtCommand::SetMasterGain { gain: mst });
-        }
+        // 5. All 16 Racks + 256 Tracks (mix, sends, routes, ADSR, LFO, ModMatrix, FX, Stretch, Patterns).
+        let launch_scope = match model.pattern_launch_scope() {
+            ModelLaunchScope::All => SeqLaunchScope::All,
+            ModelLaunchScope::Rack => SeqLaunchScope::Rack(self.focused_rack),
+            ModelLaunchScope::Track => {
+                SeqLaunchScope::Track(self.focused_rack, self.selected_track)
+            }
+        };
 
         for (r_idx, rack) in model.racks().iter().enumerate() {
             let r = RackId::clamped(r_idx as u8);
@@ -418,52 +1781,348 @@ impl ModelAudioBridge {
                     gain: rack.volume,
                 });
             }
+            if rack.queued_pattern != self.rack_queued_pattern[r_idx] {
+                self.rack_queued_pattern[r_idx] = rack.queued_pattern;
+                if let Some(pat) = rack.queued_pattern {
+                    let _ = cmd_ring.try_push(RtCommand::QueuePatternLaunch {
+                        scope: launch_scope,
+                        pattern: PatternId::clamped(pat),
+                        quantize: LaunchQuantize::Bar,
+                    });
+                }
+            }
+            let pattern_switched = rack.active_pattern != self.rack_active_pattern[r_idx];
+            if pattern_switched {
+                self.rack_active_pattern[r_idx] = rack.active_pattern;
+            }
+
+            for s_idx in 0..RACK_FX_SLOT_COUNT {
+                sync_fx_slot_diff(
+                    CoreFxSlotTarget::RackBus {
+                        rack: r,
+                        slot: FxSlotId::clamped(s_idx as u8),
+                    },
+                    &mut self.rack_fx[r_idx][s_idx],
+                    &rack.fx_slots[s_idx],
+                    cmd_ring,
+                    ctrl_chan,
+                    clap_registry,
+                );
+            }
 
             for (t_idx, trk) in rack.tracks.iter().enumerate() {
                 let t = TrackId::clamped(t_idx as u8);
-                if trk.mute != self.track_mutes[r_idx][t_idx] {
-                    self.track_mutes[r_idx][t_idx] = trk.mute;
+                let cache = &mut self.tracks[r_idx][t_idx];
+
+                if trk.mute != cache.mute {
+                    cache.mute = trk.mute;
                     let _ = cmd_ring.try_push(RtCommand::SetTrackMute {
                         rack: r,
                         track: t,
                         muted: trk.mute,
                     });
                 }
-                if trk.solo != self.track_solos[r_idx][t_idx] {
-                    self.track_solos[r_idx][t_idx] = trk.solo;
+                if trk.solo != cache.solo {
+                    cache.solo = trk.solo;
                     let _ = cmd_ring.try_push(RtCommand::SetTrackSolo {
                         rack: r,
                         track: t,
                         solo: trk.solo,
                     });
                 }
-                if (trk.volume - self.track_vols[r_idx][t_idx]).abs() > 1e-4 {
-                    self.track_vols[r_idx][t_idx] = trk.volume;
+                if (trk.volume - cache.volume).abs() > 1e-4 {
+                    cache.volume = trk.volume;
                     let _ = cmd_ring.try_push(RtCommand::SetTrackGain {
                         rack: r,
                         track: t,
                         gain: trk.volume,
                     });
                 }
-                if (trk.pan - self.track_pans[r_idx][t_idx]).abs() > 1e-4 {
-                    self.track_pans[r_idx][t_idx] = trk.pan;
+                if (trk.pan - cache.pan).abs() > 1e-4 {
+                    cache.pan = trk.pan;
                     let _ = cmd_ring.try_push(RtCommand::SetTrackPan {
                         rack: r,
                         track: t,
                         pan: trk.pan,
                     });
                 }
-                if trk.output_route != self.track_routes[r_idx][t_idx] {
-                    self.track_routes[r_idx][t_idx] = trk.output_route;
+                if (trk.send_a - cache.send_a).abs() > 1e-4
+                    || (trk.send_b - cache.send_b).abs() > 1e-4
+                {
+                    cache.send_a = trk.send_a;
+                    cache.send_b = trk.send_b;
+                    let _ = cmd_ring.try_push(RtCommand::SetTrackSends {
+                        rack: r,
+                        track: t,
+                        send_a: trk.send_a,
+                        send_b: trk.send_b,
+                    });
+                }
+                if trk.choke_group != cache.choke_group {
+                    cache.choke_group = trk.choke_group;
+                    let _ = cmd_ring.try_push(RtCommand::SetTrackChokeGroup {
+                        rack: r,
+                        track: t,
+                        group: trk.choke_group,
+                    });
+                }
+                if trk.output_route != cache.output_route {
+                    cache.output_route = trk.output_route;
                     let _ = cmd_ring.try_push(RtCommand::SetTrackOutputRoute {
                         rack: r,
                         track: t,
                         route: convert_output_route(trk.output_route),
                     });
                 }
+                if trk.pattern_length != cache.pattern_length {
+                    cache.pattern_length = trk.pattern_length;
+                    let _ = cmd_ring.try_push(RtCommand::SetPatternLength {
+                        rack: r,
+                        track: t,
+                        length_steps: trk.pattern_length,
+                    });
+                }
+                if trk.reverse != cache.reverse
+                    || trk.loop_start != cache.loop_start
+                    || trk.loop_end != cache.loop_end
+                {
+                    cache.reverse = trk.reverse;
+                    cache.loop_start = trk.loop_start;
+                    cache.loop_end = trk.loop_end;
+                    let mode = if trk.reverse {
+                        PlaybackMode::Reverse
+                    } else if trk.loop_end > trk.loop_start {
+                        PlaybackMode::Loop
+                    } else {
+                        PlaybackMode::OneShot
+                    };
+                    let _ = cmd_ring.try_push(RtCommand::SetTrackPlaybackMode {
+                        rack: r,
+                        track: t,
+                        mode,
+                    });
+                    let region = if trk.loop_end > trk.loop_start {
+                        SliceRegion {
+                            start_frame: trk.loop_start,
+                            end_frame: trk.loop_end,
+                            loop_start: trk.loop_start,
+                        }
+                    } else {
+                        SliceRegion::FULL
+                    };
+                    let _ = cmd_ring.try_push(RtCommand::SetTrackRegion {
+                        rack: r,
+                        track: t,
+                        region,
+                    });
+                }
+                if trk.stretch_mode != cache.stretch_mode
+                    || (trk.stretch_ratio - cache.stretch_ratio).abs() > 1e-6
+                {
+                    cache.stretch_mode = trk.stretch_mode;
+                    cache.stretch_ratio = trk.stretch_ratio;
+                    let _ = cmd_ring.try_push(RtCommand::SetTrackStretch {
+                        rack: r,
+                        track: t,
+                        mode: convert_stretch_mode(trk.stretch_mode),
+                        ratio: trk.stretch_ratio,
+                    });
+                }
+                if trk.sidechain_source != cache.sidechain_source {
+                    if let Some((src_rack, src_track)) = cache.sidechain_source {
+                        let _ = cmd_ring.try_push(RtCommand::DisconnectSidechain {
+                            src: SidechainNode::Track {
+                                rack: RackId::clamped(src_rack),
+                                track: TrackId::clamped(src_track),
+                            },
+                            dst: SidechainNode::Track { rack: r, track: t },
+                        });
+                    }
+                    cache.sidechain_source = trk.sidechain_source;
+                    if let Some((src_rack, src_track)) = trk.sidechain_source {
+                        let _ = cmd_ring.try_push(RtCommand::ConnectSidechain {
+                            src: SidechainNode::Track {
+                                rack: RackId::clamped(src_rack),
+                                track: TrackId::clamped(src_track),
+                            },
+                            dst: SidechainNode::Track { rack: r, track: t },
+                        });
+                    }
+                }
+                if trk.sampler_sinc16 != cache.sampler_sinc16 {
+                    cache.sampler_sinc16 = trk.sampler_sinc16;
+                    let _ = cmd_ring.try_push(RtCommand::SetTrackSamplerQuality {
+                        rack: r,
+                        track: t,
+                        quality: if trk.sampler_sinc16 {
+                            SamplerQuality::Sinc16
+                        } else {
+                            SamplerQuality::Hermite4
+                        },
+                    });
+                }
+                if trk.adsr != cache.adsr {
+                    cache.adsr = trk.adsr;
+                    let _ = cmd_ring.try_push(RtCommand::SetTrackEnv {
+                        rack: r,
+                        track: t,
+                        params: convert_adsr(trk.adsr),
+                    });
+                }
+                if trk.lfo != cache.lfo {
+                    cache.lfo = trk.lfo;
+                    let _ = cmd_ring.try_push(RtCommand::SetTrackLfo {
+                        rack: r,
+                        track: t,
+                        lfo_index: 0,
+                        shape: convert_lfo_shape(trk.lfo.shape),
+                        mode: convert_lfo_mode(trk.lfo.mode),
+                        rate_hz: trk.lfo.rate_hz,
+                        tempo_sync: trk.lfo.sync,
+                        beats_per_cycle: sync_div_to_beats(trk.lfo.sync_div),
+                    });
+                    if let Some(dest) = convert_mod_dest(trk.lfo.dest) {
+                        if trk.lfo.depth.abs() > 1e-4 {
+                            let _ = cmd_ring.try_push(RtCommand::SetModSlot {
+                                rack: r,
+                                track: t,
+                                slot_idx: LFO_DEDICATED_MOD_SLOT,
+                                source: DspModSource::Lfo1,
+                                dest,
+                                depth: trk.lfo.depth,
+                                enabled: true,
+                            });
+                        } else {
+                            let _ = cmd_ring.try_push(RtCommand::ClearModSlot {
+                                rack: r,
+                                track: t,
+                                slot_idx: LFO_DEDICATED_MOD_SLOT,
+                            });
+                        }
+                    } else {
+                        let _ = cmd_ring.try_push(RtCommand::ClearModSlot {
+                            rack: r,
+                            track: t,
+                            slot_idx: LFO_DEDICATED_MOD_SLOT,
+                        });
+                    }
+                }
+                for slot_i in 0..MOD_MATRIX_SLOT_COUNT {
+                    if trk.mod_matrix[slot_i] != cache.mod_matrix[slot_i] {
+                        cache.mod_matrix[slot_i] = trk.mod_matrix[slot_i];
+                        let m = trk.mod_matrix[slot_i];
+                        if m.enabled {
+                            if let Some(dest) = convert_mod_dest(m.dest) {
+                                let _ = cmd_ring.try_push(RtCommand::SetModSlot {
+                                    rack: r,
+                                    track: t,
+                                    slot_idx: slot_i as u8,
+                                    source: convert_mod_source(m.source),
+                                    dest,
+                                    depth: m.amount,
+                                    enabled: true,
+                                });
+                            }
+                        } else {
+                            let _ = cmd_ring.try_push(RtCommand::ClearModSlot {
+                                rack: r,
+                                track: t,
+                                slot_idx: slot_i as u8,
+                            });
+                        }
+                    }
+                }
+                for s_idx in 0..TRACK_FX_SLOT_COUNT {
+                    sync_fx_slot_diff(
+                        CoreFxSlotTarget::Track {
+                            rack: r,
+                            track: t,
+                            slot: FxSlotId::clamped(s_idx as u8),
+                        },
+                        &mut cache.fx_slots[s_idx],
+                        &trk.fx_slots[s_idx],
+                        cmd_ring,
+                        ctrl_chan,
+                        clap_registry,
+                    );
+                }
+
+                // Sync 64-step pattern edits/p-locks/motion losslessly via `AudioControlChannel`
+                // so full-rack pattern switches / project loads NEVER overflow the 256-slot `RtRing`!
+                let pat = trk.pattern_or_default(rack.active_pattern);
+                let pat_h = hash_track_pattern(pat);
+                if pattern_switched || pat_h != cache.pattern_hash {
+                    cache.pattern_hash = pat_h;
+                    let steps = Box::new(core::array::from_fn(|s_idx| {
+                        convert_step_data(&pat.steps[s_idx])
+                    }));
+                    ctrl_chan.push(AudioControlMsg::SyncTrackPattern {
+                        rack: r,
+                        track: t,
+                        length_steps: trk.pattern_length,
+                        steps,
+                    });
+                }
             }
         }
 
+        // 6. Arranger sections & Song Playback.
+        let arr = model.arranger();
+        let arr_h = hash_arranger(arr);
+        if arr.sections.len() != self.arranger_section_count || arr_h != self.arranger_hash {
+            self.arranger_section_count = arr.sections.len();
+            self.arranger_hash = arr_h;
+            let rt_sections: Vec<ArrangerRtSection> = arr
+                .sections
+                .iter()
+                .map(|s| {
+                    ArrangerRtSection::with_config(
+                        s.bars,
+                        1,
+                        s.rack_mask,
+                        s.rack_patterns,
+                        s.tempo_override_x100.map(|v| v.min(30_000) as u16),
+                    )
+                })
+                .collect();
+            ctrl_chan.push(AudioControlMsg::SyncArrangerSections {
+                sections: rt_sections,
+            });
+        }
+        if arr.playing_song != self.arranger_playing {
+            self.arranger_playing = arr.playing_song;
+            if self.arranger_playing {
+                let start_idx = arr.active_section.min(u8::MAX as usize) as u8;
+                let _ = cmd_ring.try_push(RtCommand::StartSongFromSection(start_idx));
+            } else {
+                let _ = cmd_ring.try_push(RtCommand::StopSong);
+            }
+        }
+
+        // 7. LiveSampler rec/resample state from WaveEdit.
+        let we = model.wave_edit();
+        if we.resample_armed != self.wave_resample_armed {
+            self.wave_resample_armed = we.resample_armed;
+            let src = if we.resample_armed {
+                LiveSamplerSource::MasterResample
+            } else {
+                LiveSamplerSource::LineIn
+            };
+            let _ = cmd_ring.try_push(RtCommand::SetLiveSamplerSource(src));
+        }
+        if we.recording != self.wave_recording {
+            self.wave_recording = we.recording;
+            let _ = cmd_ring.try_push(RtCommand::SetLiveRecArmed(we.recording));
+            if we.recording {
+                let _ = cmd_ring.try_push(RtCommand::StartLiveSamplerNow {
+                    target_frames: None,
+                });
+            } else {
+                let _ = cmd_ring.try_push(RtCommand::StopLiveSampler);
+            }
+        }
+
+        // 8. Prophet-6 AFS owner, bypass & cutoff DAC7811 target.
         let p6 = model.prophet6();
         if p6.owner != self.p6_owner {
             self.p6_owner = p6.owner;
@@ -483,44 +2142,487 @@ impl ModelAudioBridge {
             let raw_10bit = (self.p6_cutoff.clamp(0.0, 1.0) * 1023.0).round() as u32;
             shared_dac_target.store(raw_10bit, Ordering::Relaxed);
         }
+        if (p6.drive - self.p6_drive).abs() > 1e-4 {
+            self.p6_drive = p6.drive;
+            let _ = cmd_ring.try_push(RtCommand::SetProphet6Drive(p6.drive));
+        }
+
+        if *model.xy_fx() != self.xy_fx {
+            self.xy_fx = *model.xy_fx();
+            let _ = cmd_ring.try_push(RtCommand::SetXyFx(self.xy_fx));
+        }
+
+        // 9. Hardware GPIO_V2 output sync (`LMT_xOFF_ON` & `MIDI_PASS`).
+        let cfg = model.config();
+        if cfg.analog_limiter != self.analog_limiter {
+            self.analog_limiter = cfg.analog_limiter;
+            if !headless {
+                let _ = hw_gpio_set_limiter(self.analog_limiter);
+            }
+        }
+        if cfg.midi_pass != self.midi_pass {
+            self.midi_pass = cfg.midi_pass;
+            if !headless {
+                let _ = hw_gpio_set_midi_pass(self.midi_pass);
+            }
+        }
     }
 }
 
-/// Maps active-LOW panel button byte/bit positions (`RX[1..=5]`) to `ControlId`.
-///
-/// Verified hardware bits (`subucom-spi-protocol.md` & `THREAT-MODEL §1.2`):
-/// - `RX[1] bit 3` (`0x08`) = `HOME`
-/// - `RX[5] bit 4` (`0x10`) = `POWER / STANDBY` (handled exclusively by `PowerKeyDebouncer`!)
-/// - `RX[5] bit 6` (`0x40`) = `USB STOP`
-const PANEL_BUTTON_MAP: &[(usize, u8, ControlId)] = &[
-    (0, 0x01, ControlId::SceneBtn),
-    (0, 0x02, ControlId::TrackBtn),
-    (0, 0x04, ControlId::PatternBtn),
-    (0, 0x08, ControlId::HomeBtn),
-    (0, 0x10, ControlId::MuteBtn),
-    (0, 0x20, ControlId::SliceBtn),
-    (0, 0x40, ControlId::ScaleBtn),
-    (0, 0x80, ControlId::BackBtn),
-    (1, 0x01, ControlId::TransportPlay),
-    (1, 0x02, ControlId::TransportStop),
-    (1, 0x04, ControlId::TransportRec),
-    (1, 0x08, ControlId::SelectorPush),
-    (1, 0x10, ControlId::StripModeBtn),
-    (1, 0x20, ControlId::StripHoldBtn),
-    (1, 0x40, ControlId::AfsActiveBtn),
-    (4, 0x40, ControlId::UsbStopBtn),
-];
+fn sync_fx_slot_diff(
+    target: CoreFxSlotTarget,
+    cached: &mut FxSlotState,
+    current: &FxSlotState,
+    cmd_ring: &RtRing<RtCommand, 256>,
+    ctrl_chan: &AudioControlChannel,
+    clap_registry: &BTreeMap<FxDescriptorId, DiscoveredClapPlugin>,
+) {
+    if cached == current {
+        return;
+    }
+    let desc_changed = cached.descriptor != current.descriptor;
+    let prev_was_plugin = cached.descriptor.is_some_and(FxDescriptorId::is_plugin);
+    let tempo_sync_changed = cached.tempo_sync != current.tempo_sync;
+    let tape_mode_changed = cached.tape_mode != current.tape_mode;
+    *cached = *current;
 
-// Active-LOW SHIFT bit in `RX[2]` (`buttons[1] bit 7`).
-const PANEL_SHIFT_BYTE_IDX: usize = 1;
-const PANEL_SHIFT_BIT_MASK: u8 = 0x80;
+    if desc_changed {
+        if prev_was_plugin {
+            ctrl_chan.push(AudioControlMsg::RemoveClapFx { target });
+        }
+        match current.descriptor.and_then(map_fx_descriptor) {
+            None => {
+                let _ = cmd_ring.try_push(RtCommand::RemoveFx { target });
+                return;
+            }
+            Some(MappedFxKind::Stock(kind)) => {
+                let _ = cmd_ring.try_push(RtCommand::AssignFx { target, kind });
+            }
+            Some(MappedFxKind::Studio(kind)) => {
+                let _ = cmd_ring.try_push(RtCommand::AssignStudioFx { target, kind });
+            }
+            Some(MappedFxKind::Plugin(desc_id)) => {
+                if let Some(info) = clap_registry.get(&desc_id) {
+                    // Open & activate CLAP DSO off-RT on Core 0; hand ready ClapSlotRuntime to Core 3!
+                    if let Ok(plugin) = DynClapPlugin::open(&info.binary_path, info.plugin_index) {
+                        ctrl_chan.push(AudioControlMsg::LoadClapFx {
+                            target,
+                            runtime: Box::new(ClapSlotRuntime::new(Box::new(plugin))),
+                        });
+                    }
+                }
+            }
+        }
+    }
 
-/// Scans `/dev/snd/` for ALSA RawMIDI nodes (`midiC*D*`) and opens them non-blocking (`O_NONBLOCK`).
-fn open_rawmidi_inputs() -> Vec<File> {
-    let mut handles = Vec::new();
-    let Ok(read_dir) = fs::read_dir("/dev/snd") else {
-        return handles;
+    if let Some(desc_id) = current.descriptor {
+        if desc_id.is_plugin() {
+            let _ = cmd_ring.try_push(RtCommand::SetClapParams {
+                target,
+                values: current.params,
+            });
+            let _ = cmd_ring.try_push(RtCommand::SetClapBypass {
+                target,
+                bypassed: current.bypassed,
+            });
+        } else {
+            let _ = cmd_ring.try_push(RtCommand::SetFxParams {
+                target,
+                params: FxParams::normalized(current.params),
+            });
+            let _ = cmd_ring.try_push(RtCommand::SetFxBypass {
+                target,
+                bypassed: current.bypassed,
+            });
+        }
+    }
+
+    if tempo_sync_changed {
+        let _ = cmd_ring.try_push(RtCommand::SetFxTempoSync {
+            target,
+            enabled: current.tempo_sync,
+            division: TempoDivision::default(),
+        });
+    }
+    if tape_mode_changed {
+        let _ = cmd_ring.try_push(RtCommand::SetFxDelayMode {
+            target,
+            mode: if current.tape_mode {
+                DelayMode::Tape
+            } else {
+                DelayMode::Digital
+            },
+        });
+    }
+}
+
+// ============================================================================
+// Core 2 Gesture State Machine & Velocity-Sensitive `EncoderAccel`
+// ============================================================================
+
+/// Velocity-sensitive rotary encoder accelerator (`1x`, `2x`, `4x`, `8x`),
+/// unconditionally disabled (`1x` fine precision) whenever `SHIFT` is held!
+#[derive(Copy, Clone, Debug, Default)]
+pub struct EncoderAccel {
+    last_turn_ms: [u64; 7],
+}
+
+impl EncoderAccel {
+    pub const fn new() -> Self {
+        Self {
+            last_turn_ms: [0; 7],
+        }
+    }
+
+    /// Accelerates raw signed detent delta `raw_delta` for encoder `idx` (`0..7`).
+    /// When `shift_held` is `true`, returns `raw_delta` unmodified (`1x` fine mode).
+    pub fn apply(&mut self, idx: usize, raw_delta: i16, now_ms: u64, shift_held: bool) -> i16 {
+        if raw_delta == 0 || idx >= 7 {
+            return 0;
+        }
+        let prev = self.last_turn_ms[idx];
+        self.last_turn_ms[idx] = now_ms;
+        if shift_held || prev == 0 {
+            return raw_delta;
+        }
+        let dt = now_ms.saturating_sub(prev);
+        let mult: i16 = if dt < 12 {
+            8
+        } else if dt < 30 {
+            4
+        } else if dt < 80 {
+            2
+        } else {
+            1
+        };
+        raw_delta.saturating_mul(mult).clamp(-64, 64)
+    }
+}
+
+/// Gesture event emitted by [`PanelGestureState`] for tactile panel buttons.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum PanelGestureEvent {
+    Tap(ControlId),
+    DoubleTap(ControlId),
+    LongPress(ControlId),
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+struct ButtonTrackSlot {
+    down: bool,
+    down_ms: u64,
+    last_tap_ms: u64,
+    long_emitted: bool,
+    consumed_as_modifier: bool,
+}
+
+/// Stateful `Tap` / `Hold` / `DoubleTap` / `LongPress` gesture state machine for all
+/// active-HIGH SP-16 panel keys (`PANEL_BUTTON_MAP`), preserving `INV-V3-04` (zero hidden
+/// timers on `HomeBtn`: immediate Tap on press!).
+#[derive(Clone, Debug)]
+pub struct PanelGestureState {
+    slots: [ButtonTrackSlot; 36],
+}
+
+impl Default for PanelGestureState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PanelGestureState {
+    pub const fn new() -> Self {
+        Self {
+            slots: [ButtonTrackSlot {
+                down: false,
+                down_ms: 0,
+                last_tap_ms: 0,
+                long_emitted: false,
+                consumed_as_modifier: false,
+            }; 36],
+        }
+    }
+
+    fn slot_index(control: ControlId) -> Option<usize> {
+        PANEL_BUTTON_MAP
+            .iter()
+            .position(|m| m.control == control)
+            .filter(|&i| i < 36)
+    }
+
+    /// Returns `true` if `control` is currently physically held down.
+    pub fn is_down(&self, control: ControlId) -> bool {
+        Self::slot_index(control).is_some_and(|i| self.slots[i].down)
+    }
+
+    /// Returns `true` if `control` has been held down for at least `GESTURE_HOLD_MS` (or is
+    /// actively down when used as an instant combo modifier such as `HOLD SCENE + Pad`).
+    pub fn is_held_modifier(&self, control: ControlId) -> bool {
+        self.is_down(control)
+    }
+
+    /// Returns the first currently held physical `StepBtn(0..15)` (for `HOLD STEP + Turn Knob` p-lock).
+    pub fn held_step(&self) -> Option<u8> {
+        (0..16u8).find(|&s| self.is_down(ControlId::StepBtn(s)))
+    }
+
+    /// Marks `control` as consumed by a combo (`HOLD SCENE + Pad`, `HOLD STEP + Knob`, etc.)
+    /// so releasing it does NOT trigger a stray `Tap` action!
+    pub fn consume_modifier(&mut self, control: ControlId) {
+        if let Some(i) = Self::slot_index(control) {
+            self.slots[i].consumed_as_modifier = true;
+        }
+    }
+
+    /// Feeds one `ButtonEdge` from `ButtonEdgeTracker` at timestamp `now_ms`.
+    pub fn on_edge(&mut self, edge: ButtonEdge, now_ms: u64) -> Option<PanelGestureEvent> {
+        let idx = Self::slot_index(edge.control)?;
+        let slot = &mut self.slots[idx];
+
+        // `INV-V3-04`: `HomeBtn` fires immediately on press with ZERO timers/double-tap!
+        if edge.control == ControlId::HomeBtn {
+            slot.down = edge.pressed;
+            slot.down_ms = now_ms;
+            return if edge.pressed {
+                Some(PanelGestureEvent::Tap(ControlId::HomeBtn))
+            } else {
+                None
+            };
+        }
+
+        // Immediate-response transport/bar/nav controls fire on press; combo-capable modifier
+        // buttons (`SceneBtn`, `TrackBtn`, `PatternBtn`, `MuteBtn`, `StepBtn(_)`) fire on release
+        // unless consumed as a combo modifier!
+        let is_combo_modifier = matches!(
+            edge.control,
+            ControlId::SceneBtn
+                | ControlId::TrackBtn
+                | ControlId::PatternBtn
+                | ControlId::MuteBtn
+                | ControlId::StepBtn(_)
+        );
+
+        if edge.pressed {
+            slot.down = true;
+            slot.down_ms = now_ms;
+            slot.long_emitted = false;
+            slot.consumed_as_modifier = false;
+            if !is_combo_modifier {
+                let is_double = slot.last_tap_ms > 0
+                    && now_ms.saturating_sub(slot.last_tap_ms) <= GESTURE_DOUBLE_TAP_MS;
+                slot.last_tap_ms = now_ms;
+                return Some(if is_double {
+                    PanelGestureEvent::DoubleTap(edge.control)
+                } else {
+                    PanelGestureEvent::Tap(edge.control)
+                });
+            }
+            None
+        } else {
+            let was_consumed = slot.consumed_as_modifier || slot.long_emitted;
+            slot.down = false;
+            slot.consumed_as_modifier = false;
+            slot.long_emitted = false;
+            if is_combo_modifier && !was_consumed {
+                let is_double = slot.last_tap_ms > 0
+                    && now_ms.saturating_sub(slot.last_tap_ms) <= GESTURE_DOUBLE_TAP_MS;
+                slot.last_tap_ms = now_ms;
+                return Some(if is_double {
+                    PanelGestureEvent::DoubleTap(edge.control)
+                } else {
+                    PanelGestureEvent::Tap(edge.control)
+                });
+            }
+            None
+        }
+    }
+
+    /// Polls held buttons for `LongPress` (`>= GESTURE_LONG_PRESS_MS`), skipping `HomeBtn` (`INV-V3-04`).
+    pub fn poll_long_presses(
+        &mut self,
+        now_ms: u64,
+        out: &mut [Option<PanelGestureEvent>; 4],
+    ) -> usize {
+        let mut n = 0usize;
+        for (idx, mapping) in PANEL_BUTTON_MAP.iter().enumerate() {
+            if idx >= self.slots.len() || n >= out.len() {
+                break;
+            }
+            if mapping.control == ControlId::HomeBtn {
+                continue;
+            }
+            let slot = &mut self.slots[idx];
+            if slot.down
+                && !slot.long_emitted
+                && !slot.consumed_as_modifier
+                && now_ms.saturating_sub(slot.down_ms) >= GESTURE_LONG_PRESS_MS
+            {
+                slot.long_emitted = true;
+                out[n] = Some(PanelGestureEvent::LongPress(mapping.control));
+                n += 1;
+            }
+        }
+        for slot in out.iter_mut().skip(n) {
+            *slot = None;
+        }
+        n
+    }
+
+    /// Returns whether `control` has been held past `GESTURE_HOLD_MS`.
+    pub fn held_duration_ms(&self, control: ControlId, now_ms: u64) -> u64 {
+        Self::slot_index(control)
+            .filter(|&i| self.slots[i].down)
+            .map_or(0, |i| now_ms.saturating_sub(self.slots[i].down_ms))
+    }
+}
+
+// ============================================================================
+// Bidirectional RawMIDI (Hotplug Rescan, Real `event_ts_us`, MIDI Out Encoding)
+// ============================================================================
+
+struct MidiPortHandle {
+    path: PathBuf,
+    is_usb: bool,
+    file: File,
+    writable: bool,
+}
+
+/// Encodes one [`MidiOutEvent`] into wire MIDI bytes `(bytes, len)`.
+pub fn encode_midi_out_event(ev: MidiOutEvent) -> ([u8; 12], usize) {
+    let mut bytes = [0u8; 12];
+    match ev {
+        MidiOutEvent::NoteOn {
+            channel,
+            note,
+            velocity,
+            ..
+        } => {
+            bytes[0] = 0x90 | (channel & 0x0F);
+            bytes[1] = note & 0x7F;
+            bytes[2] = velocity & 0x7F;
+            (bytes, 3)
+        }
+        MidiOutEvent::NoteOff { channel, note, .. } => {
+            bytes[0] = 0x80 | (channel & 0x0F);
+            bytes[1] = note & 0x7F;
+            bytes[2] = 0;
+            (bytes, 3)
+        }
+        MidiOutEvent::ControlChange {
+            channel, cc, value, ..
+        } => {
+            bytes[0] = 0xB0 | (channel & 0x0F);
+            bytes[1] = cc & 0x7F;
+            bytes[2] = value & 0x7F;
+            (bytes, 3)
+        }
+        MidiOutEvent::Clock { .. } => {
+            bytes[0] = 0xF8;
+            (bytes, 1)
+        }
+        MidiOutEvent::Start => {
+            bytes[0] = 0xFA;
+            (bytes, 1)
+        }
+        MidiOutEvent::Continue => {
+            bytes[0] = 0xFB;
+            (bytes, 1)
+        }
+        MidiOutEvent::Stop => {
+            bytes[0] = 0xFC;
+            (bytes, 1)
+        }
+        MidiOutEvent::SongPositionPointer { beats_16th } => {
+            let lsb = (beats_16th & 0x7F) as u8;
+            let msb = ((beats_16th >> 7) & 0x7F) as u8;
+            bytes[0] = 0xF2;
+            bytes[1] = lsb;
+            bytes[2] = msb;
+            (bytes, 3)
+        }
+        MidiOutEvent::SongPosition { beats16 } => {
+            let lsb = (beats16 & 0x7F) as u8;
+            let msb = ((beats16 >> 7) & 0x7F) as u8;
+            bytes[0] = 0xF2;
+            bytes[1] = lsb;
+            bytes[2] = msb;
+            (bytes, 3)
+        }
+        MidiOutEvent::Nrpn {
+            channel, param, value,
+        } => {
+            let ch = channel & 0x0F;
+            let status = 0xB0 | ch;
+            let mut i = 0;
+            // CC 99 param MSB
+            bytes[i] = status; bytes[i+1] = 99; bytes[i+2] = ((param >> 7) & 0x7F) as u8; i += 3;
+            // CC 98 param LSB
+            bytes[i] = status; bytes[i+1] = 98; bytes[i+2] = (param & 0x7F) as u8; i += 3;
+            // CC 6 data MSB
+            bytes[i] = status; bytes[i+1] = 6; bytes[i+2] = ((value >> 7) & 0x7F) as u8; i += 3;
+            // CC 38 data LSB
+            bytes[i] = status; bytes[i+1] = 38; bytes[i+2] = (value & 0x7F) as u8; i += 3;
+            (bytes, i)
+        }
+        MidiOutEvent::BankProgram {
+            channel,
+            bank_msb,
+            bank_lsb,
+            program,
+        } => {
+            let ch = channel & 0x0F;
+            let status = 0xB0 | ch;
+            bytes[0] = status; bytes[1] = 0; bytes[2] = bank_msb & 0x7F;
+            bytes[3] = status; bytes[4] = 32; bytes[5] = bank_lsb & 0x7F;
+            bytes[6] = 0xC0 | ch; bytes[7] = program & 0x7F;
+            (bytes, 8)
+        }
+    }
+}
+
+/// Extracts the ALSA card index from a RawMIDI node name (`midiC{card}D{device}`).
+pub fn midi_card_index_from_dev_name(name: &str) -> Option<u32> {
+    let card_str = name.strip_prefix("midiC")?;
+    let card_str = card_str.split('D').next()?;
+    card_str.parse::<u32>().ok()
+}
+
+/// Pure classifier: returns `true` when an ALSA card id identifies the SP-16 UART DIN-MIDI
+/// card (`imxaudiomidi` / any `imx*` / `sp16*` kernel card id). USB MIDI adapters enumerate
+/// under their own vendor card ids and classify as USB.
+pub fn midi_card_id_is_din(card_id: &str) -> bool {
+    let id = card_id.trim().to_ascii_lowercase();
+    id == "imxaudiomidi" || id.starts_with("imx") || id.starts_with("sp16")
+}
+
+/// Classifies a `/dev/snd/midiC{card}D{device}` RawMIDI node as DIN vs USB by reading the
+/// owning card identity from `/proc/asound/card{N}/id` (NEVER a hardcoded `midiC0D0`
+/// device index). Unresolvable nodes classify conservatively as USB.
+fn rawmidi_port_is_din(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
     };
+    let Some(card) = midi_card_index_from_dev_name(name) else {
+        return false;
+    };
+    let id_path = Path::new("/proc/asound")
+        .join(format!("card{card}"))
+        .join("id");
+    let Ok(card_id) = fs::read_to_string(id_path) else {
+        return false;
+    };
+    midi_card_id_is_din(&card_id)
+}
+
+/// Scans `/dev/snd/` for ALSA RawMIDI nodes (`midiC*D*`) and opens them `O_RDWR | O_NONBLOCK`
+/// (gracefully falling back to `O_RDONLY | O_NONBLOCK` if write-protected). Each port is
+/// classified DIN vs USB via `/proc/asound/card{N}/id` (see [`rawmidi_port_is_din`]).
+fn rescan_rawmidi_ports(ports: &mut Vec<MidiPortHandle>) {
+    let Ok(read_dir) = fs::read_dir("/dev/snd") else {
+        ports.clear();
+        return;
+    };
+    let mut present: Vec<PathBuf> = Vec::new();
     for entry_res in read_dir {
         let Ok(entry) = entry_res else {
             continue;
@@ -535,112 +2637,481 @@ fn open_rawmidi_inputs() -> Vec<File> {
                 continue;
             }
         }
+        present.push(path);
+    }
+
+    // Remove unplugged handles.
+    ports.retain(|h| present.contains(&h.path));
+
+    // Open newly plugged RawMIDI devices (capped at 4).
+    for path in present {
+        if ports.len() >= 4 {
+            break;
+        }
+        if ports.iter().any(|h| h.path == path) {
+            continue;
+        }
+        let is_usb = !rawmidi_port_is_din(&path);
         if let Ok(file) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(O_NONBLOCK_LINUX)
+            .open(&path)
+        {
+            ports.push(MidiPortHandle {
+                path,
+                is_usb,
+                file,
+                writable: true,
+            });
+        } else if let Ok(file) = OpenOptions::new()
             .read(true)
             .custom_flags(O_NONBLOCK_LINUX)
             .open(&path)
         {
-            handles.push(file);
-            if handles.len() >= 4 {
-                break;
-            }
-        }
-    }
-    handles
-}
-
-/// Non-blocking Pro DJ Link UDP listener (`50000`, `50001`, `50002`).
-struct ProDjLinkListener {
-    sockets: Vec<(u16, UdpSocket)>,
-    guard: SyncGuard,
-    seen_peers: BTreeSet<u8>,
-}
-
-impl ProDjLinkListener {
-    fn bind(initial_bpm_x100: u16) -> Self {
-        let mut sockets = Vec::with_capacity(3);
-        for port in [
-            PRO_DJ_LINK_KEEPALIVE_PORT,
-            PRO_DJ_LINK_BEAT_PORT,
-            PRO_DJ_LINK_STATUS_PORT,
-        ] {
-            if let Ok(sock) = UdpSocket::bind(("0.0.0.0", port)) {
-                if sock.set_nonblocking(true).is_ok() {
-                    sockets.push((port, sock));
-                }
-            }
-        }
-        Self {
-            sockets,
-            guard: SyncGuard::new(initial_bpm_x100),
-            seen_peers: BTreeSet::new(),
-        }
-    }
-
-    fn bound_count(&self) -> usize {
-        self.sockets.len()
-    }
-
-    fn poll(&mut self, model: &mut AppModel, cmd_ring: &RtRing<RtCommand, 256>, now_us: u64) {
-        let cfg = *model.pro_dj_link();
-        self.guard.set_stage_lock(cfg.stage_lock);
-        self.guard.set_sync_guard_enabled(cfg.sync_guard);
-        if !cfg.enabled || self.sockets.is_empty() {
-            return;
-        }
-
-        let mut buf = [0u8; PRO_DJ_LINK_MAX_PACKET_LEN];
-        let mut updated = false;
-        let mut latest_beat_phase = cfg.beat_phase;
-
-        for (port, sock) in &self.sockets {
-            for _ in 0..8 {
-                match sock.recv(&mut buf) {
-                    Ok(n) if n > 0 => {
-                        let Ok(pkt) = parse_packet(*port, &buf[..n]) else {
-                            continue;
-                        };
-                        match pkt {
-                            ProDjLinkPacket::KeepAlive { device_num, .. } => {
-                                self.seen_peers.insert(device_num);
-                                updated = true;
-                            }
-                            ProDjLinkPacket::Beat {
-                                device_num,
-                                beat_in_bar,
-                                ..
-                            } => {
-                                self.seen_peers.insert(device_num);
-                                latest_beat_phase = beat_in_bar.saturating_sub(1).min(3);
-                                updated = true;
-                            }
-                            ProDjLinkPacket::Status { device_num, .. } => {
-                                self.seen_peers.insert(device_num);
-                                updated = true;
-                            }
-                        }
-
-                        if let Ok(Some(new_bpm)) = self.guard.evaluate_packet(&pkt, now_us) {
-                            model.dispatch(Command::SetBpmX100(new_bpm));
-                            let _ = cmd_ring.try_push(RtCommand::SetBpmX100(u32::from(new_bpm)));
-                        }
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    _ => break,
-                }
-            }
-        }
-
-        if updated {
-            let peers = self.seen_peers.len().min(usize::from(u8::MAX)) as u8;
-            model.dispatch(Command::UpdateProDjLinkTelemetry {
-                peer_count: peers,
-                master_bpm_x100: u32::from(self.guard.current_bpm_x100()),
-                beat_phase: latest_beat_phase,
+            ports.push(MidiPortHandle {
+                path,
+                is_usb,
+                file,
+                writable: false,
             });
         }
     }
 }
+
+/// Shared runtime mirror of Core 0 `MidiConfig` & `TouchStripConfig` read lock-free by Core 2.
+struct SharedPanelConfig {
+    strip_mode: AtomicU8,
+    strip_hold: AtomicBool,
+    seq_page: AtomicU8,
+    midi_flags: AtomicU8, // bit0=din_in, 1=din_out, 2=usb_in, 3=usb_out, 4=clk_tx, 5=clk_rx
+    rack_layer_view: AtomicBool,
+    live_rec_armed: AtomicBool,
+    xy_strip_enabled: AtomicBool,
+    xy_fx: Mutex<sp16_model::XyFxParams>,
+}
+
+impl SharedPanelConfig {
+    fn from_model(model: &AppModel) -> Self {
+        let s = Self {
+            strip_mode: AtomicU8::new(model.touch_strip().mode.as_u8()),
+            strip_hold: AtomicBool::new(model.touch_strip().hold),
+            seq_page: AtomicU8::new(0),
+            midi_flags: AtomicU8::new(pack_midi_flags(model.midi())),
+            rack_layer_view: AtomicBool::new(model.rack_layer_view()),
+            live_rec_armed: AtomicBool::new(false),
+            xy_strip_enabled: AtomicBool::new(model.xy_fx().strip_enabled),
+            xy_fx: Mutex::new(*model.xy_fx()),
+        };
+        s
+    }
+
+    fn update(&self, model: &AppModel, seq_page: u8, live_rec_armed: bool) {
+        self.strip_mode
+            .store(model.touch_strip().mode.as_u8(), Ordering::Relaxed);
+        self.strip_hold
+            .store(model.touch_strip().hold, Ordering::Relaxed);
+        self.seq_page.store(seq_page.min(3), Ordering::Relaxed);
+        self.midi_flags
+            .store(pack_midi_flags(model.midi()), Ordering::Relaxed);
+        self.rack_layer_view
+            .store(model.rack_layer_view(), Ordering::Relaxed);
+        self.live_rec_armed.store(live_rec_armed, Ordering::Relaxed);
+        self.xy_strip_enabled.store(model.xy_fx().strip_enabled, Ordering::Relaxed);
+        if let Ok(mut g) = self.xy_fx.lock() {
+            *g = *model.xy_fx();
+        }
+    }
+
+    fn midi_config(&self) -> MidiConfig {
+        let f = self.midi_flags.load(Ordering::Relaxed);
+        MidiConfig {
+            din_in: (f & 0x01) != 0,
+            din_out: (f & 0x02) != 0,
+            usb_b_in: (f & 0x04) != 0,
+            usb_b_out: (f & 0x08) != 0,
+            clock_tx: (f & 0x10) != 0,
+            clock_rx: (f & 0x20) != 0,
+        }
+    }
+}
+
+#[inline]
+fn pack_midi_flags(m: &MidiConfig) -> u8 {
+    u8::from(m.din_in)
+        | (u8::from(m.din_out) << 1)
+        | (u8::from(m.usb_b_in) << 2)
+        | (u8::from(m.usb_b_out) << 3)
+        | (u8::from(m.clock_tx) << 4)
+        | (u8::from(m.clock_rx) << 5)
+}
+
+/// Shared panel telemetry cues pushed from Core 2 -> Core 0 for expressive `LampRules`.
+struct SharedPanelCues {
+    /// Bitmask of held modifier keys: bit0=scene, 1=track, 2=pattern, 3=mute, 4=strip_contact.
+    flags: AtomicU8,
+    /// Currently held physical step (`0..=15`) or `0xFF` when none.
+    held_step: AtomicU8,
+    /// Last touch-strip 7-bit position (`0..=127`).
+    strip_pos: AtomicU8,
+    /// Last pad hit packed as `(vel << 8) | pad_idx | 0x8000_0000` (cleared on read).
+    last_pad_hit: AtomicU32,
+}
+
+impl SharedPanelCues {
+    const fn new() -> Self {
+        Self {
+            flags: AtomicU8::new(0),
+            held_step: AtomicU8::new(0xFF),
+            strip_pos: AtomicU8::new(64),
+            last_pad_hit: AtomicU32::new(0),
+        }
+    }
+
+    fn record_pad_hit(&self, pad: u8, vel: u8) {
+        let word = 0x8000_0000u32 | (u32::from(vel) << 8) | u32::from(pad & 0x0F);
+        self.last_pad_hit.store(word, Ordering::Release);
+    }
+
+    fn take_pad_hit(&self) -> Option<(usize, u8)> {
+        let word = self.last_pad_hit.swap(0, Ordering::AcqRel);
+        if (word & 0x8000_0000) != 0 {
+            Some(((word & 0x0F) as usize, ((word >> 8) & 0x7F) as u8))
+        } else {
+            None
+        }
+    }
+}
+
+// ============================================================================
+// Dedicated Low-Priority Non-RT Pro DJ Link `BeatGrid` Thread (Core 0, `SCHED_OTHER`)
+// ============================================================================
+
+/// Pure parser: extracts the first usable non-loopback IPv4 `A.B.C.D` host address from a
+/// `/proc/net/fib_trie` dump, preferring the Pro DJ Link link-local `169.254.x.x` segment.
+pub fn parse_fib_trie_local_ipv4(fib_trie_text: &str) -> Option<[u8; 4]> {
+    let mut link_local: Option<[u8; 4]> = None;
+    let mut other: Option<[u8; 4]> = None;
+    for line in fib_trie_text.lines() {
+        // Local host addresses appear as `-- A.B.C.D` entries followed by `/32 host LOCAL`.
+        let Some(rest) = line.trim_start().strip_prefix("|-- ") else {
+            continue;
+        };
+        let addr_str = rest.trim();
+        let mut parts = addr_str.split('.');
+        let Some(a) = parts.next().and_then(|p| p.parse::<u8>().ok()) else {
+            continue;
+        };
+        let (Some(b), Some(c), Some(d), None) = (
+            parts.next().and_then(|p| p.parse::<u8>().ok()),
+            parts.next().and_then(|p| p.parse::<u8>().ok()),
+            parts.next().and_then(|p| p.parse::<u8>().ok()),
+            parts.next(),
+        ) else {
+            continue;
+        };
+        // Skip loopback (127.0.0.0/8) and the unspecified address.
+        if a == 127 || (a == 0 && b == 0 && c == 0 && d == 0) {
+            continue;
+        }
+        let octets = [a, b, c, d];
+        if a == 169 && b == 254 {
+            // Pro DJ Link operates on the IPv4 link-local segment: prefer it.
+            link_local = Some(octets);
+        } else if other.is_none() {
+            other = Some(octets);
+        }
+    }
+    link_local.or(other)
+}
+
+/// Discovers the live IPv4 address of `eth0` for Pro DJ Link KeepAlive packets:
+///
+/// 1. `UDP connect` probe (no packets transmitted — `connect(2)` only consults the kernel
+///    routing table) against the Pro DJ Link link-local segment, which selects `eth0`'s
+///    source address on the SP-16.
+/// 2. `/proc/net/fib_trie` local-host fallback (see [`parse_fib_trie_local_ipv4`]).
+/// 3. Canonical `sp16_core` link-local constant `169.254.16.16` (NEVER a hardcoded
+///    RFC 1918 private address, per `INV-FW-03`).
+pub fn discover_eth0_ipv4() -> [u8; 4] {
+    // Only discover when `eth0` actually exists and is administratively up.
+    let eth0_dir = Path::new("/sys/class/net/eth0");
+    if !eth0_dir.exists() {
+        return PRODJLINK_LINKLOCAL_IPV4;
+    }
+    let flags_raw = fs::read_to_string(eth0_dir.join("flags"))
+        .ok()
+        .and_then(|text| u32::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok());
+    const IFF_UP: u32 = 0x1;
+    if let Some(flags) = flags_raw {
+        if flags & IFF_UP == 0 {
+            return PRODJLINK_LINKLOCAL_IPV4;
+        }
+    }
+
+    // UDP connect trick: connecting a datagram socket never transmits a packet but binds
+    // the route's preferred source address (eth0 on the link-local Pro DJ Link segment).
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        if sock
+            .connect((
+                std::net::Ipv4Addr::new(169, 254, 255, 255),
+                PRO_DJ_LINK_KEEPALIVE_PORT,
+            ))
+            .is_ok()
+        {
+            if let Ok(addr) = sock.local_addr() {
+                if let std::net::IpAddr::V4(v4) = addr.ip() {
+                    let octets = v4.octets();
+                    if !(octets[0] == 127 || octets == [0, 0, 0, 0]) {
+                        return octets;
+                    }
+                }
+            }
+        }
+    }
+
+    // `/proc/net/fib_trie` fallback: first local host address (link-local preferred).
+    if let Ok(fib) = fs::read_to_string("/proc/net/fib_trie") {
+        if let Some(found) = parse_fib_trie_local_ipv4(&fib) {
+            return found;
+        }
+    }
+
+    PRODJLINK_LINKLOCAL_IPV4
+}
+
+/// Shared Pro DJ Link config + live BeatGrid telemetry exchanged atomically between Core 0
+/// and the dedicated `prodjlink-net` thread.
+struct SharedProDjLink {
+    /// bit0=enabled, bit1=sync_guard, bit2=stage_lock
+    config_flags: AtomicU8,
+    /// Packed telemetry: bits 0..16 = master_bpm_x100, bits 16..24 = peer_count, bits 24..28 = beat_phase, bit 31 = dirty
+    telemetry_word: AtomicU32,
+    /// Steered BPM x100 applied to AudioEngine (0 = unchanged).
+    steered_bpm_x100: AtomicU32,
+}
+
+impl SharedProDjLink {
+    fn new(enabled: bool, sync_guard: bool, stage_lock: bool) -> Self {
+        let flags = u8::from(enabled) | (u8::from(sync_guard) << 1) | (u8::from(stage_lock) << 2);
+        Self {
+            config_flags: AtomicU8::new(flags),
+            telemetry_word: AtomicU32::new(0),
+            steered_bpm_x100: AtomicU32::new(0),
+        }
+    }
+
+    fn set_config(&self, enabled: bool, sync_guard: bool, stage_lock: bool) {
+        let flags = u8::from(enabled) | (u8::from(sync_guard) << 1) | (u8::from(stage_lock) << 2);
+        self.config_flags.store(flags, Ordering::Relaxed);
+    }
+
+    fn publish_telemetry(&self, peer_count: u8, master_bpm_x100: u16, beat_phase: u8) {
+        let word = 0x8000_0000u32
+            | (u32::from(beat_phase & 0x0F) << 24)
+            | (u32::from(peer_count) << 16)
+            | u32::from(master_bpm_x100);
+        self.telemetry_word.store(word, Ordering::Release);
+    }
+
+    fn take_telemetry(&self) -> Option<(u8, u32, u8)> {
+        let word = self.telemetry_word.swap(0, Ordering::AcqRel);
+        if (word & 0x8000_0000) == 0 {
+            return None;
+        }
+        let bpm = word & 0xFFFF;
+        let peers = ((word >> 16) & 0xFF) as u8;
+        let phase = ((word >> 24) & 0x0F) as u8;
+        Some((peers, bpm, phase))
+    }
+}
+
+/// Computes smooth Beat-Grid phase-steered BPM (`x100`) from master BPM and measured
+/// phase error in milliseconds (clamped to `+-2.00 BPM` gentle proportional pull).
+pub fn compute_beatgrid_steered_bpm_x100(master_bpm_x100: u16, phase_error_ms: f32) -> u16 {
+    if !phase_error_ms.is_finite() {
+        return master_bpm_x100;
+    }
+    // Gentle P-controller: 0.8 BPM per 100 ms phase offset, clamped to +/- 2.00 BPM (+/- 200 x100).
+    let nudge = (phase_error_ms * 0.8).clamp(-200.0, 200.0).round() as i32;
+    (i32::from(master_bpm_x100) + nudge).clamp(2_000, 30_000) as u16
+}
+
+/// Expires Pro DJ Link peers silent for `>= PRODJLINK_PEER_EXPIRY_US` (`5 s`).
+pub fn prune_expired_peers(peers: &mut BTreeMap<u8, u64>, now_us: u64) -> usize {
+    let before = peers.len();
+    peers.retain(|_, &mut last_seen| now_us.saturating_sub(last_seen) < PRODJLINK_PEER_EXPIRY_US);
+    before.saturating_sub(peers.len())
+}
+
+fn spawn_prodjlink_thread(
+    initial_bpm_x100: u16,
+    shared: Arc<SharedProDjLink>,
+    cmd_ring: Arc<RtRing<RtCommand, 256>>,
+    shutdown: Arc<AtomicBool>,
+    headless: bool,
+) -> Option<thread::JoinHandle<()>> {
+    thread::Builder::new()
+        .name("prodjlink-net".to_owned())
+        .spawn(move || {
+            // Pin to Core 0 (`SCHED_OTHER`) per `ADR-V3 §3.1` (UI/Store/Net core), mirroring
+            // the `sp16_hal_sys` affinity helper used by `spawn_rt_thread` (graceful on host).
+            let _ = rt_set_cpu_affinity(0);
+            let _ = sys_sched_set_other();
+            let mut sockets: Vec<(u16, UdpSocket)> = Vec::with_capacity(3);
+            if !headless {
+                for port in [
+                    PRO_DJ_LINK_KEEPALIVE_PORT,
+                    PRO_DJ_LINK_BEAT_PORT,
+                    PRO_DJ_LINK_STATUS_PORT,
+                ] {
+                    if let Ok(sock) = UdpSocket::bind(("0.0.0.0", port)) {
+                        let _ = sock.set_nonblocking(true);
+                        if port == PRO_DJ_LINK_KEEPALIVE_PORT {
+                            let _ = sock.set_broadcast(true);
+                        }
+                        sockets.push((port, sock));
+                    }
+                }
+            }
+            // Stamp KeepAlive packets with the LIVE `eth0` IPv4 (never a hardcoded RFC 1918
+            // address; falls back to the canonical link-local constant when offline).
+            let local_ipv4 = discover_eth0_ipv4();
+            eprintln!(
+                "sp16live: pro dj link thread active on Core 0 ({}/3 UDP sockets, ip={}.{}.{}.{})",
+                sockets.len(),
+                local_ipv4[0],
+                local_ipv4[1],
+                local_ipv4[2],
+                local_ipv4[3]
+            );
+
+            let mut guard = SyncGuard::new(initial_bpm_x100);
+            let mut peers: BTreeMap<u8, u64> = BTreeMap::new();
+            let mut last_beat_phase = 0u8;
+            let mut last_beat_rx_us = 0u64;
+            let mut last_keepalive_tx_us = 0u64;
+            let mut rx_buf = [0u8; PRO_DJ_LINK_MAX_PACKET_LEN];
+            let mut tx_ka_buf = [0u8; PRO_DJ_LINK_BEAT_LEN];
+            let start = Instant::now();
+
+            while !shutdown.load(Ordering::Acquire) {
+                let flags = shared.config_flags.load(Ordering::Relaxed);
+                let enabled = (flags & 0x01) != 0;
+                let sync_guard = (flags & 0x02) != 0;
+                let stage_lock = (flags & 0x04) != 0;
+                guard.set_sync_guard_enabled(sync_guard);
+                guard.set_stage_lock(stage_lock);
+
+                let now_us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+
+                if enabled && !sockets.is_empty() {
+                    let mut changed = prune_expired_peers(&mut peers, now_us) > 0;
+
+                    // Periodic SP-16 KeepAlive TX on UDP 50000 every 1.5 s.
+                    if now_us.saturating_sub(last_keepalive_tx_us)
+                        >= PRODJLINK_KEEPALIVE_INTERVAL_US
+                    {
+                        last_keepalive_tx_us = now_us;
+                        if let Ok(len) =
+                            encode_keepalive_packet(&mut tx_ka_buf, 6, local_ipv4, b"TORAIZ SP-16")
+                        {
+                            if let Some((_, ka_sock)) = sockets.first() {
+                                let _ = ka_sock.send_to(
+                                    &tx_ka_buf[..len],
+                                    ("255.255.255.255", PRO_DJ_LINK_KEEPALIVE_PORT),
+                                );
+                            }
+                        }
+                    }
+
+                    for (port, sock) in &sockets {
+                        for _ in 0..8 {
+                            match sock.recv(&mut rx_buf) {
+                                Ok(n) if n > 0 => {
+                                    let Ok(pkt) = parse_packet(*port, &rx_buf[..n]) else {
+                                        continue;
+                                    };
+                                    let mut beat_next_ms: Option<u32> = None;
+                                    match pkt {
+                                        ProDjLinkPacket::KeepAlive { device_num, .. } => {
+                                            peers.insert(device_num, now_us);
+                                            changed = true;
+                                        }
+                                        ProDjLinkPacket::Beat {
+                                            device_num,
+                                            beat_in_bar,
+                                            next_beat_ms,
+                                            ..
+                                        } => {
+                                            peers.insert(device_num, now_us);
+                                            last_beat_phase = beat_in_bar.saturating_sub(1).min(3);
+                                            beat_next_ms = Some(next_beat_ms);
+                                            changed = true;
+                                        }
+                                        ProDjLinkPacket::Status { device_num, .. } => {
+                                            peers.insert(device_num, now_us);
+                                            changed = true;
+                                        }
+                                    }
+
+                                    if let Ok(Some(master_bpm)) =
+                                        guard.evaluate_packet(&pkt, now_us)
+                                    {
+                                        // Beat-grid phase error calculation: compare elapsed interval
+                                        // since previous master beat against expected beat duration.
+                                        let steered_bpm = if let Some(next_ms) = beat_next_ms {
+                                            let expected_ms = (6_000_000.0f32
+                                                / f32::from(master_bpm.max(2_000)))
+                                            .max(200.0);
+                                            let err_ms = if last_beat_rx_us > 0 {
+                                                let actual_ms =
+                                                    (now_us.saturating_sub(last_beat_rx_us) as f32)
+                                                        * 0.001;
+                                                let beat_delta = expected_ms - actual_ms;
+                                                let next_delta = (next_ms as f32) - expected_ms;
+                                                0.5 * (beat_delta + next_delta)
+                                            } else {
+                                                0.0
+                                            };
+                                            last_beat_rx_us = now_us;
+                                            compute_beatgrid_steered_bpm_x100(master_bpm, err_ms)
+                                        } else {
+                                            master_bpm
+                                        };
+                                        shared
+                                            .steered_bpm_x100
+                                            .store(u32::from(steered_bpm), Ordering::Release);
+                                        let _ = cmd_ring.try_push(RtCommand::SetBpmX100(
+                                            u32::from(steered_bpm),
+                                        ));
+                                    }
+                                }
+                                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                                _ => break,
+                            }
+                        }
+                    }
+
+                    if changed {
+                        let peer_count = peers.len().min(usize::from(u8::MAX)) as u8;
+                        shared.publish_telemetry(
+                            peer_count,
+                            guard.current_bpm_x100(),
+                            last_beat_phase,
+                        );
+                    }
+                }
+
+                thread::sleep(Duration::from_millis(10));
+            }
+        })
+        .ok()
+}
+
+// ============================================================================
+// Offline Render, Project Manager, Sample Browser Load & StorageLease Helpers
+// ============================================================================
 
 fn save_capture_png(capture_dir: &Path, filename: &str, rgba: &[u8]) -> Result<PathBuf, String> {
     fs::create_dir_all(capture_dir).map_err(|e| {
@@ -657,6 +3128,330 @@ fn save_capture_png(capture_dir: &Path, filename: &str, rgba: &[u8]) -> Result<P
     Ok(dest)
 }
 
+fn execute_offline_render(
+    data_dir: &Path,
+    model: &mut AppModel,
+    budget: &Arc<MemoryBudget>,
+) -> Result<PathBuf, String> {
+    let cfg = model.offline_render().clone();
+    let renders_dir = data_dir.join("renders");
+    fs::create_dir_all(&renders_dir).map_err(|e| format!("create renders dir failed: {e}"))?;
+
+    model.dispatch(Command::SetOfflineRenderProgress {
+        active: true,
+        progress_pct: 10,
+    });
+
+    let mut offline_engine = AudioEngine::new();
+    let _ = load_starter_kit_and_samples(data_dir, model, &mut offline_engine, budget, false);
+    sync_full_model_to_engine(model, &mut offline_engine);
+    offline_engine.apply_command(RtCommand::Play);
+
+    let bpm = (f64::from(model.bpm_x100()) / 100.0).clamp(20.0, 300.0);
+    let bars = u64::from(
+        cfg.end_bar
+            .saturating_sub(cfg.start_bar)
+            .saturating_add(1)
+            .clamp(1, 32),
+    );
+    let secs = (bars as f64) * 4.0 * 60.0 / bpm;
+    let _total_frames = ((secs * f64::from(AUDIO_SAMPLE_RATE_HZ)).round() as usize)
+        .clamp(AUDIO_BLOCK_FRAMES, (AUDIO_SAMPLE_RATE_HZ as usize) * 120);
+
+    let new_mode = match cfg.mode {
+        RenderMode::MasterMix => offline_render::OfflineRenderMode::MasterMix,
+        RenderMode::RackStems => {
+            let mut m = 0u16;
+            for (r, rack) in model.racks().iter().enumerate() {
+                if !rack.mute {
+                    m |= 1u16 << r;
+                }
+            }
+            offline_render::OfflineRenderMode::PerRackStems(m)
+        }
+        RenderMode::TrackStems => offline_render::OfflineRenderMode::PerTrackStems {
+            rack: 0,
+            track_mask: 0xFFFF,
+        },
+    };
+    let new_bit_depth = match cfg.bit_depth {
+        RenderBitDepth::Pcm16 => offline_render::WavBitDepth::Pcm16Tpdf,
+        RenderBitDepth::Pcm24 => offline_render::WavBitDepth::Pcm24,
+        RenderBitDepth::Float32 => offline_render::WavBitDepth::Float32,
+    };
+    let new_tail = match cfg.tail_mode {
+        RenderTailMode::CutAtEnd => offline_render::RenderTailMode::Cut,
+        RenderTailMode::WrapAround => offline_render::RenderTailMode::Wrap,
+        RenderTailMode::LeaveTail { max_tail_secs } => {
+            offline_render::RenderTailMode::Leave {
+                max_tail_seconds: max_tail_secs as f32,
+                silence_threshold_db: -60.0,
+            }
+        }
+    };
+    let new_cfg = offline_render::OfflineRenderConfig {
+        mode: new_mode,
+        bit_depth: new_bit_depth,
+        tail_mode: new_tail,
+        normalize: cfg.normalize,
+        bars: bars as u32,
+        sample_rate: 44100,
+        output_dir: renders_dir.clone(),
+        base_name: cfg.output_name.clone(),
+    };
+
+    let report = offline_render::render_offline(&mut offline_engine, &new_cfg, |pct| {
+        model.dispatch(Command::SetOfflineRenderProgress {
+            active: true,
+            progress_pct: (pct * 100.0).clamp(0.0, 100.0) as u8,
+        });
+    })
+    .map_err(|e| format!("offline render failed: {e}"))?;
+
+    model.dispatch(Command::SetOfflineRenderProgress {
+        active: false,
+        progress_pct: 100,
+    });
+    let out = match report.files.into_iter().next() {
+        Some(p) => p,
+        None => renders_dir.join("render.wav"),
+    };
+    Ok(out)
+}
+
+#[allow(dead_code)]
+fn fx_presets_dir(data_dir: &Path, fx_id: &str) -> PathBuf {
+    data_dir.join("presets").join("fx").join(fx_id)
+}
+
+#[allow(dead_code)]
+fn clap_presets_dir(data_dir: &Path, plugin_id: &str) -> PathBuf {
+    data_dir.join("presets").join("clap").join(plugin_id)
+}
+
+#[allow(dead_code)]
+fn refresh_fx_presets(model: &mut AppModel, data_dir: &Path, fx_id: &str) {
+    let dir = fx_presets_dir(data_dir, fx_id);
+    if let Ok(entries) = PresetStore::list_presets(&dir) {
+        model.dispatch(Command::SetFxPresetsList(entries));
+    }
+}
+
+#[allow(dead_code)]
+fn load_and_apply_fx_preset(
+    data_dir: &Path,
+    model: &mut AppModel,
+    fx_id: &str,
+    filename: &str,
+    target: FxSlotTarget,
+) -> Result<(), String> {
+    let dir = fx_presets_dir(data_dir, fx_id);
+    let preset = PresetStore::load_preset(&dir.join(filename)).map_err(|e| format!("{e:?}"))?;
+    model.dispatch(Command::ApplyLoadedFxPreset { target, preset });
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn save_fx_preset_to_disk(data_dir: &Path, preset: &FxPreset) -> Result<PathBuf, String> {
+    let fx_id = preset.descriptor.raw().to_string();
+    let dir = fx_presets_dir(data_dir, &fx_id);
+    PresetStore::save_preset(&dir, preset).map_err(|e| format!("{e:?}"))
+}
+
+#[allow(dead_code)]
+fn delete_fx_preset_from_disk(
+    data_dir: &Path,
+    fx_id: &str,
+    filename: &str,
+) -> Result<(), String> {
+    let dir = fx_presets_dir(data_dir, fx_id);
+    PresetStore::delete_preset(&dir, filename).map_err(|e| format!("{e:?}"))
+}
+
+#[allow(dead_code)]
+fn rename_fx_preset_on_disk(
+    data_dir: &Path,
+    fx_id: &str,
+    old_filename: &str,
+    new_name: &str,
+) -> Result<PathBuf, String> {
+    let dir = fx_presets_dir(data_dir, fx_id);
+    PresetStore::rename_preset(&dir, old_filename, new_name).map_err(|e| format!("{e:?}"))
+}
+
+fn handle_project_browser_action(
+    action: ProjectBrowserAction,
+    projects_dir: &Path,
+    model: &mut AppModel,
+    atomic_fs: &AtomicFs,
+) {
+    match action {
+        ProjectBrowserAction::New(name) => {
+            if model.try_dispatch(Command::ResetProject).is_ok() {
+                model.dispatch(Command::SetProjectName(name));
+            }
+        }
+        ProjectBrowserAction::Open(path_str) => {
+            let p = PathBuf::from(&path_str);
+            let lower = path_str.to_ascii_lowercase();
+            if lower.ends_with(".sixteen") {
+                if let Ok(bundle) = AtomicFs::load_bundle(&p) {
+                    let _ = model.try_replace_project(bundle.model);
+                }
+            } else if lower.ends_with(".sp16") {
+                if let Ok(loaded) = import_pioneer_sp16_zip(&p, PRJ_MAX_INFLATE_BYTES) {
+                    let _ = model.try_replace_project(loaded);
+                }
+            } else if lower.ends_with(".prj") {
+                let _ = import_pioneer_prj_into(model, &p);
+            }
+        }
+        ProjectBrowserAction::SaveAs(name) => {
+            let clean: String = name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .take(48)
+                .collect();
+            let stem = if clean.is_empty() {
+                "project".to_owned()
+            } else {
+                clean
+            };
+            model.dispatch(Command::SetProjectName(stem.clone()));
+            let dest = projects_dir.join(format!("{stem}.sixteen"));
+            if atomic_fs.save_bundle_and_mark(model, &dest).is_ok() {
+                model.mark_saved();
+            }
+        }
+        ProjectBrowserAction::Rename { from, to } => {
+            let src = PathBuf::from(&from);
+            let dst = projects_dir.join(format!("{to}.sixteen"));
+            if src.starts_with(projects_dir) && dst.starts_with(projects_dir) {
+                let _ = fs::rename(&src, &dst);
+            }
+        }
+        ProjectBrowserAction::Delete(path_str) => {
+            if !model.pro_dj_link().stage_lock {
+                let p = PathBuf::from(&path_str);
+                if p.starts_with(projects_dir) {
+                    if p.is_dir() {
+                        let _ = fs::remove_dir_all(&p);
+                    } else if p.is_file() {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+    }
+    model.dispatch(Command::ClearProjectAction);
+    let entries = scan_projects_dir(projects_dir);
+    model.dispatch(Command::SetProjectBrowserEntries {
+        root_dir: projects_dir.to_string_lossy().into_owned(),
+        entries,
+    });
+}
+
+fn load_browser_selection_into_audio(
+    data_dir: &Path,
+    model: &mut AppModel,
+    budget: &Arc<MemoryBudget>,
+    ctrl_chan: &AudioControlChannel,
+    streamers: &mut BTreeMap<u16, DiskStreamer>,
+    preview_only: bool,
+) {
+    let browser = model.sample_browser().clone();
+    let Some(entry) = browser.selected_entry() else {
+        return;
+    };
+    if entry.is_dir {
+        return;
+    }
+
+    let target = browser.target;
+    let slot = if preview_only {
+        PREVIEW_SAMPLE_SLOT
+    } else {
+        (target.rack.index() * TRACK_COUNT + target.track.index()) as u16
+    };
+
+    // Check embedded starter kit sample IDs first.
+    if let Some(spec_idx) = STARTER_KIT_SPECS
+        .iter()
+        .position(|s| s.sample_id == entry.id)
+    {
+        let wav = synthesize_starter_pad(spec_idx);
+        let peaks = wav.waveform_peaks_i8();
+        let frames = wav.frame_count;
+        if let Ok(buf) = wav.into_sample_buffer_budgeted(Arc::clone(budget)) {
+            if !preview_only {
+                model.dispatch(Command::SetTrackWaveformPeaks {
+                    rack: target.rack,
+                    track: target.track,
+                    peaks: peaks.clone(),
+                });
+                model.dispatch(Command::WaveEditLoadBuffer {
+                    rack: target.rack,
+                    track: target.track,
+                    total_frames: frames,
+                });
+                model.dispatch(Command::WaveEditSetWaveformPeaks(peaks));
+            }
+            ctrl_chan.push(AudioControlMsg::InsertSample {
+                slot,
+                buffer: buf,
+                assign_to: if preview_only {
+                    None
+                } else {
+                    Some((target.rack, target.track))
+                },
+                trigger_preview: preview_only,
+            });
+        }
+        return;
+    }
+
+    let root_dir = resolve_browser_root(data_dir, browser.root);
+    let Some(abs_path) = safe_join_browser_path(&root_dir, &entry.id) else {
+        return;
+    };
+    if let Ok(asset) = load_audio_file_budgeted(&abs_path, Arc::clone(budget)) {
+        eprintln!(
+            "sp16live: loaded sample '{}' ({} Hz, {} ch, {} ms, resampled={})",
+            entry.id, asset.sample_rate_hz, asset.channels, asset.duration_ms, asset.resampled
+        );
+        if let Some(streamer) = asset.disk_streamer {
+            streamers.insert(slot, streamer);
+        }
+        if !preview_only {
+            model.dispatch(Command::SetTrackWaveformPeaks {
+                rack: target.rack,
+                track: target.track,
+                peaks: asset.waveform_peaks.clone(),
+            });
+            model.dispatch(Command::WaveEditLoadBuffer {
+                rack: target.rack,
+                track: target.track,
+                total_frames: asset.frame_count,
+            });
+            model.dispatch(Command::WaveEditSetWaveformPeaks(asset.waveform_peaks));
+        }
+        ctrl_chan.push(AudioControlMsg::InsertSample {
+            slot,
+            buffer: asset.buffer,
+            assign_to: if preview_only {
+                None
+            } else {
+                Some((target.rack, target.track))
+            },
+            trigger_preview: preview_only,
+        });
+    }
+}
+
+// ============================================================================
+// Main Live 4-Core Hardware Entry Point (`run_live`)
+// ============================================================================
+
 /// Boots and runs the live 4-Core SP16:LIVE v3 hardware runtime (or bounded
 /// `--headless-live-frames N` live-boot verification on host / QEMU `armhf`).
 pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
@@ -670,7 +3465,11 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
         ));
     }
 
-    // 1. Install async-signal-safe CrashGuard (64 KiB static sigaltstack).
+    // 0. Register zero-fork `sp16_hal_sys::sys_statvfs` hook into `sp16-model`!
+    let _ = register_statvfs_hook(hal_statvfs_hook);
+    shutdown_clear();
+
+    // 1. Install async-signal-safe CrashGuard (64 KiB static sigaltstack) + clean SIGTERM/SIGINT.
     match crash_guard_install() {
         Ok(()) => eprintln!("sp16live: crash_guard installed"),
         Err(status) => eprintln!("sp16live: crash_guard install skipped ({status:?})"),
@@ -680,9 +3479,11 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
     let config_dir = opts.data_dir.join("config");
     let projects_dir = opts.data_dir.join("projects");
     let samples_dir = opts.data_dir.join("samples");
+    let plugins_dir = opts.data_dir.join("plugins");
     let _ = fs::create_dir_all(&config_dir);
     let _ = fs::create_dir_all(&projects_dir);
     let _ = fs::create_dir_all(&samples_dir);
+    let _ = fs::create_dir_all(&plugins_dir);
 
     let config_path = config_dir.join("sp16live.cbor");
     let autosave_path = projects_dir.join("autosave.sixteen");
@@ -706,35 +3507,81 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
         }
     };
 
-    // 3. Apply backlight step cleanly (INV-MS-BL; graceful no-op on host/QEMU).
+    // 3. Apply backlight step & GPIO_V2 output lines cleanly (graceful no-op on host/QEMU).
     if !headless {
         apply_backlight_gracefully(cfg.backlight_level);
+        let _ = hw_gpio_set_limiter(cfg.analog_limiter);
+        let _ = hw_gpio_set_midi_pass(cfg.midi_pass);
     }
 
-    // 4. Load autosave.sixteen via AtomicFs (runs pre-read recover()!) or start fresh Starter Kit.
-    let mut model = AppModel::with_config(cfg);
-    let atomic_fs = AtomicFs::new();
-    let loaded_autosave = match AtomicFs::load_bundle(&autosave_path) {
-        Ok(bundle) => {
+    // 4. Crash-Loop `ResumeGuard` check at boot (`resuming/` + `crashed/` quarantine)!
+    let resume_quarantined = match ResumeGuard::begin_session(
+        &opts.data_dir,
+        &autosave_path,
+        current_unix_ms(),
+    ) {
+        Ok(ResumeDecision::Quarantined {
+            quarantined_to,
+            crash_count,
+            ..
+        }) => {
             eprintln!(
-                "sp16live: loaded autosave '{}' (recovery={:?})",
-                bundle.manifest.project_name, bundle.recovery.outcome
+                "sp16live: ResumeGuard quarantined crash-looping autosave (crashes={crash_count}) -> {}",
+                quarantined_to.display()
             );
-            // Temporarily ensure stage_lock is off during boot load, then restore user's config.
-            model.dispatch(Command::SetStageLock(false));
-            let _ = model.try_replace_project(bundle.model);
             true
         }
-        Err(_) => {
-            eprintln!("sp16live: no autosave found; initializing 16-pad Starter Kit");
+        Ok(ResumeDecision::ResumeProject { crash_count, .. }) => {
+            eprintln!("sp16live: ResumeGuard resuming project (prior early exits={crash_count})");
             false
+        }
+        Ok(ResumeDecision::CleanStart) | Err(_) => false,
+    };
+
+    // 5. Load autosave.sixteen via AtomicFs (pre-read recover()!) unless quarantined, else Starter Kit.
+    let mut model = AppModel::with_config(cfg);
+    let atomic_fs = AtomicFs::new();
+    let loaded_autosave = if resume_quarantined {
+        false
+    } else {
+        match AtomicFs::load_bundle(&autosave_path) {
+            Ok(bundle) => {
+                eprintln!(
+                    "sp16live: loaded autosave '{}' (recovery={:?})",
+                    bundle.manifest.project_name, bundle.recovery.outcome
+                );
+                model.dispatch(Command::SetStageLock(false));
+                let _ = model.try_replace_project(bundle.model);
+                true
+            }
+            Err(_) => {
+                eprintln!("sp16live: no autosave found; initializing 16-pad Starter Kit");
+                false
+            }
         }
     };
 
-    // 5. Initialize MemoryBudget, AudioEngine, Starter Kit, and recursive samples/ scan.
+    // 6. Initialize MemoryBudget, AudioEngine, Starter Kit (with retained BudgetGuards &
+    //    256-bin waveform peaks), multi-format samples scan, and ProjectBrowser entries.
     let budget = Arc::new(MemoryBudget::new());
+    // Retain OwnedBudgetGuard reservations for active non-sample pools so RAM telemetry
+    // reflects all pools within the 832 MiB App budget.
+    let mut _pool_guards: Vec<OwnedBudgetGuard> = Vec::new();
+    for (pool, bytes) in [
+        (BudgetPool::Ui, 1usize),
+        (BudgetPool::Fx, 1usize),
+        (BudgetPool::Clap, 1usize),
+        (BudgetPool::Undo, 1usize),
+        (BudgetPool::Core, 1usize),
+        (BudgetPool::Import, 1usize),
+    ] {
+        if let Ok(g) = OwnedBudgetGuard::try_reserve(Arc::clone(&budget), pool, bytes) {
+            _pool_guards.push(g);
+        }
+    }
+    let mut clap_quarantine_ledger = ClapQuarantineLedger::new();
     let mut engine = AudioEngine::new();
-    let kit_report = load_starter_kit_and_samples(
+    let (kit_report, mut disk_streamers) = load_starter_kit_and_samples(
         &opts.data_dir,
         &mut model,
         &mut engine,
@@ -743,20 +3590,28 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
     );
     sync_full_model_to_engine(&model, &mut engine);
 
+    let proj_entries = scan_projects_dir(&projects_dir);
+    model.dispatch(Command::SetProjectBrowserEntries {
+        root_dir: projects_dir.to_string_lossy().into_owned(),
+        entries: proj_entries,
+    });
+
     eprintln!(
-        "sp16live: kit ready (starter_pads={}, disk_wavs={}, preloaded={}, sample_pool={} B)",
+        "sp16live: kit ready (starter_pads={}, disk_wavs={}, preloaded={}, sample_pool={} B, streamers={})",
         kit_report.starter_pads_loaded,
         kit_report.disk_wavs_discovered,
         kit_report.disk_wavs_preloaded,
-        kit_report.sample_pool_bytes
+        kit_report.sample_pool_bytes,
+        kit_report.disk_streamers_spawned
     );
 
-    // 6. Open Mainline Linux 6.12 hardware handles cleanly (skipped in headless-live mode).
+    // 7. Open Mainline Linux 6.12 hardware handles cleanly (skipped in headless-live mode).
     let mut hw_display: Option<HwDisplay> = None;
     let mut hw_panel: Option<HwPanel> = None;
     let mut hw_strip: Option<HwStrip> = None;
     let mut hw_dac: Option<HwDac> = None;
     let mut hw_alsa: Option<HwAlsa> = None;
+    let mut ak4452_streams_open = false;
 
     if !headless {
         hw_display = match HwDisplay::open(Some(DRM_CARD_PATH), Some(FB0_PATH)) {
@@ -815,12 +3670,21 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
             u32::from(cfg.buffer_frames.frames()),
             4,
         ) {
-            Ok(a) => {
-                eprintln!(
-                    "sp16live: hw alsa ak4458 TDM16 opened (fd={}, period={})",
-                    a.fd(),
-                    cfg.buffer_frames.frames()
-                );
+            Ok(mut a) => {
+                match a.open_ak4452_streams(true, true, true, true) {
+                    Ok(()) => {
+                        ak4452_streams_open = true;
+                        eprintln!(
+                            "sp16live: hw alsa 5-stream Triple-SSI opened (ak4458 TDM16 + ak4452 0p/0c/1p/1c, period={})",
+                            cfg.buffer_frames.frames()
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "sp16live: hw alsa ak4458 TDM16 opened (ak4452 optional streams unavailable: {e:?})"
+                        );
+                    }
+                }
                 Some(a)
             }
             Err(e) => {
@@ -841,60 +3705,226 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
         );
     }
 
-    // 7. Create shared lock-free queues and state across Cores 0, 2, 3.
+    // 8. Create shared lock-free queues & state across Cores 0, 2, 3, and prodjlink-net.
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_standby_ack = Arc::new(AtomicBool::new(false));
     let ui_audio_ring = Arc::new(RtRing::<RtCommand, 256>::new());
     let panel_audio_ring = Arc::new(RtRing::<RtCommand, 128>::new());
+    let midi_audio_ring = Arc::new(RtRing::<RtCommand, 128>::new());
+    let pdjl_audio_ring = Arc::new(RtRing::<RtCommand, 256>::new());
     let telemetry_ring = Arc::new(RtRing::<RtTelemetry, 64>::new());
+    let shared_midi_out_ring = Arc::new(RtRing::<MidiOutEvent, 256>::new());
+    let ping_report_ring = Arc::new(RtRing::<Prophet6PingReport, 4>::new());
+    let audio_ctrl = Arc::new(AudioControlChannel::new());
     let audio_blocks_counter = Arc::new(AtomicU64::new(0));
     let alsa_xruns_counter = Arc::new(AtomicU64::new(0));
+    let afs_overload_flag = Arc::new(AtomicBool::new(false));
+    // Frame-0 panel `HardMute` release flag: set by Core 3 after its first clean ALSA block
+    // (or on pending exit) so Core 2 can lift the boot-time output mute pop-free.
+    let audio_ready_flag = Arc::new(AtomicBool::new(false));
     let rt_focus = Arc::new(RtFocusWord::new(model.focus().to_rt_snapshot()));
     let shared_lamp = Arc::new(Mutex::new(LampFrame::new()));
     let shared_touch_cal = Arc::new(Mutex::new(model.config().touch_calibration));
+    let shared_slice_markers = Arc::new(Mutex::new(Vec::<usize>::new()));
     let shared_dac_target = Arc::new(AtomicU32::new(
         (model.prophet6().cutoff.clamp(0.0, 1.0) * 1023.0).round() as u32,
     ));
     let is_touch_cal_active = Arc::new(AtomicBool::new(false));
-    let (ui_tx, ui_rx) = mpsc::sync_channel::<UiMsg>(UI_CHANNEL_CAPACITY);
+    let shared_panel_cfg = Arc::new(SharedPanelConfig::from_model(&model));
+    let shared_panel_cues = Arc::new(SharedPanelCues::new());
+    let shared_pdjl = Arc::new(SharedProDjLink::new(
+        model.pro_dj_link().enabled,
+        model.pro_dj_link().sync_guard,
+        model.pro_dj_link().stage_lock,
+    ));
+    let (ui_tx, ui_rx) = mpsc::sync_channel::<Core2Event>(UI_CHANNEL_CAPACITY);
 
-    // 8. Launch Thread 1 — Core 3 (`audio-rt` via `sp16_audio::spawn_rt_thread`).
+    // 9. Launch Dedicated Non-RT Pro DJ Link `BeatGrid` Thread.
+    let pdjl_handle = spawn_prodjlink_thread(
+        model.bpm_x100(),
+        Arc::clone(&shared_pdjl),
+        Arc::clone(&pdjl_audio_ring),
+        Arc::clone(&shutdown),
+        headless,
+    );
+
+    // 10. Launch Thread 1 — Core 3 (`audio-rt` via `sp16_audio::spawn_rt_thread`).
     let audio_shutdown = Arc::clone(&shutdown);
     let audio_ui_ring = Arc::clone(&ui_audio_ring);
     let audio_panel_ring = Arc::clone(&panel_audio_ring);
+    let audio_midi_ring = Arc::clone(&midi_audio_ring);
+    let audio_pdjl_ring = Arc::clone(&pdjl_audio_ring);
     let audio_tel_ring = Arc::clone(&telemetry_ring);
+    let audio_midi_out = Arc::clone(&shared_midi_out_ring);
+    let audio_ping_ring = Arc::clone(&ping_report_ring);
+    let audio_ctrl_rx = Arc::clone(&audio_ctrl);
+    let audio_clap_pool = engine.clap_pool.clone();
+    let audio_retired_ring = Arc::new(RtRing::<RetiredObject, 128>::new());
+    let audio_bpm_ring = Arc::new(RtRing::<
+        [f32; BPM_BLOCK_DOWNSAMPLED_SAMPLES],
+        BPM_ANALYSIS_RING_CHUNKS,
+    >::new());
+    let core0_clap_pool = Arc::clone(&audio_clap_pool);
+    let core0_retired_ring = Arc::clone(&audio_retired_ring);
+    let core0_bpm_ring = Arc::clone(&audio_bpm_ring);
     let audio_blocks = Arc::clone(&audio_blocks_counter);
     let audio_xruns = Arc::clone(&alsa_xruns_counter);
+    let audio_afs_over = Arc::clone(&afs_overload_flag);
+    let audio_ready = Arc::clone(&audio_ready_flag);
 
     let audio_handle = spawn_rt_thread(
         RtThreadConfig::for_role(RtThreadRole::AudioRt),
         move |rep| {
             let _ = hw_rt_set_fifo(95);
             let mut tdm_pcm = [0i16; AUDIO_BLOCK_FRAMES * TDM_CHANNELS];
+            let mut phones_s24 = [0i32; AUDIO_BLOCK_FRAMES * 2];
+            let mut line_in_s24 = [0i32; AUDIO_BLOCK_FRAMES * 2];
+            let mut p6_send_s24 = [0i32; AUDIO_BLOCK_FRAMES * 2];
+            let mut p6_ret_s24 = [0i32; AUDIO_BLOCK_FRAMES * 2];
+            let mut line_in_l = [0.0f32; AUDIO_BLOCK_FRAMES];
+            let mut line_in_r = [0.0f32; AUDIO_BLOCK_FRAMES];
+            let mut p6_ret_l = [0.0f32; AUDIO_BLOCK_FRAMES];
+            let mut p6_ret_r = [0.0f32; AUDIO_BLOCK_FRAMES];
+            // Deterministic per-stream TPDF dither states (decorrelated across streams).
+            let mut tdm_dither = TpdfDither::seeded(TPDF_SEED_TDM);
+            let mut phones_dither = TpdfDither::seeded(TPDF_SEED_PHONES);
+            let mut p6_send_dither = TpdfDither::seeded(TPDF_SEED_P6_SEND);
+            let mut audio_first_clean_block = false;
+            let mut last_ping_reported: Option<Prophet6PingReport> = engine.prophet6.last_ping();
 
             while !audio_shutdown.load(Ordering::Acquire) {
+                audio_ctrl_rx.drain_into(&mut engine);
+
                 while let Some(cmd) = audio_ui_ring.try_pop() {
                     engine.apply_command(cmd);
                 }
                 while let Some(cmd) = audio_panel_ring.try_pop() {
                     engine.apply_command(cmd);
                 }
+                while let Some(cmd) = audio_midi_ring.try_pop() {
+                    engine.apply_command(cmd);
+                }
+                while let Some(cmd) = audio_pdjl_ring.try_pop() {
+                    engine.apply_command(cmd);
+                }
 
-                let out = engine.process_block();
-                pack_tdm16_s16le(out, &mut tdm_pcm);
+                // Read 2x ak4452 capture streams (Line In `0c` & Prophet-6 Return `1c`) when open.
+                let mut p6_peak = 0.0f32;
+                if ak4452_streams_open {
+                    if let Some(alsa) = hw_alsa.as_mut() {
+                        if let Ok(x) =
+                            alsa.read_ak4452_linein(&mut line_in_s24, AUDIO_BLOCK_FRAMES as u32)
+                        {
+                            if x > 0 {
+                                audio_xruns.fetch_add(u64::from(x), Ordering::Relaxed);
+                            }
+                            let _ =
+                                unpack_stereo_s24_le(&line_in_s24, &mut line_in_l, &mut line_in_r);
+                        } else {
+                            line_in_l.fill(0.0);
+                            line_in_r.fill(0.0);
+                        }
+                        if let Ok(x) =
+                            alsa.read_ak4452_p6_return(&mut p6_ret_s24, AUDIO_BLOCK_FRAMES as u32)
+                        {
+                            if x > 0 {
+                                audio_xruns.fetch_add(u64::from(x), Ordering::Relaxed);
+                            }
+                            p6_peak =
+                                unpack_stereo_s24_le(&p6_ret_s24, &mut p6_ret_l, &mut p6_ret_r);
+                        } else {
+                            p6_ret_l.fill(0.0);
+                            p6_ret_r.fill(0.0);
+                        }
+                    }
+                } else {
+                    line_in_l.fill(0.0);
+                    line_in_r.fill(0.0);
+                    p6_ret_l.fill(0.0);
+                    p6_ret_r.fill(0.0);
+                }
+                audio_afs_over.store(p6_peak >= 0.95, Ordering::Relaxed);
 
+                // Full 5-stream Triple-SSI DSP processing block!
+                // Forward retired resources + BPM chunks to shared off-RT rings (Core 0) without dropping on Core 3.
+                while let Some(obj) = engine.pop_retired() {
+                    let _ = audio_retired_ring.try_push(obj);
+                }
+                while let Some(chunk) = engine.pop_bpm_analysis_chunk() {
+                    let _ = audio_bpm_ring.try_push(chunk);
+                }
+
+                let out = engine.process_block_io(&line_in_l, &line_in_r, &p6_ret_l, &p6_ret_r);
+                pack_tdm16_s16le(out, &mut tdm_pcm, &mut tdm_dither);
+                if ak4452_streams_open {
+                    pack_stereo_s24_le(&out.cue_l, &out.cue_r, &mut phones_s24, &mut phones_dither);
+                    pack_stereo_s24_le(
+                        &out.p6_send_l,
+                        &out.p6_send_r,
+                        &mut p6_send_s24,
+                        &mut p6_send_dither,
+                    );
+                }
+
+                // Write 3x playback streams (`ak4458` TDM16 + `ak4452` Phones `0p` + `ak4452` P6 Send `1p`).
+                let mut block_written_clean = false;
                 if let Some(alsa) = hw_alsa.as_mut() {
+                    if ak4452_streams_open {
+                        if let Ok(x) =
+                            alsa.write_ak4452_p6_send(&p6_send_s24, AUDIO_BLOCK_FRAMES as u32)
+                        {
+                            if x > 0 {
+                                audio_xruns.fetch_add(u64::from(x), Ordering::Relaxed);
+                            }
+                        }
+                        if let Ok(x) =
+                            alsa.write_ak4452_phones(&phones_s24, AUDIO_BLOCK_FRAMES as u32)
+                        {
+                            if x > 0 {
+                                audio_xruns.fetch_add(u64::from(x), Ordering::Relaxed);
+                            }
+                        }
+                    }
                     match alsa.write_tdm16(&tdm_pcm, AUDIO_BLOCK_FRAMES as u32) {
                         Ok(xruns) if xruns > 0 => {
                             audio_xruns.fetch_add(u64::from(xruns), Ordering::Relaxed);
+                            block_written_clean = true;
                         }
-                        Ok(_) => {}
+                        Ok(_) => {
+                            block_written_clean = true;
+                        }
                         Err(_) => {
                             let _ = hw_sleep_us(AUDIO_HEADLESS_SLEEP_US);
                         }
                     }
                 } else {
+                    // Paced headless audio clock: every completed block is clean.
+                    block_written_clean = true;
                     let _ = hw_sleep_us(AUDIO_HEADLESS_SLEEP_US);
+                }
+
+                // Flag `audio_ready` after the first cleanly written block so Core 2 can
+                // release the frame-0 panel `HardMute` pop-free (Task H-02 boot contract).
+                if !audio_first_clean_block && block_written_clean {
+                    audio_first_clean_block = true;
+                    audio_ready.store(true, Ordering::Release);
+                }
+
+                // Drain RT MIDI Out events into shared ring for Core 2 DIN/USB MIDI TX.
+                while let Some(midi_ev) = engine.pop_midi_out() {
+                    if audio_midi_out.try_push(midi_ev).is_err() {
+                        let _ = audio_midi_out.try_pop();
+                        let _ = audio_midi_out.try_push(midi_ev);
+                    }
+                }
+
+                // Publish newly completed hardware Prophet-6 ping calibration report back to Core 0!
+                let cur_ping = engine.prophet6.last_ping();
+                if cur_ping != last_ping_reported {
+                    last_ping_reported = cur_ping;
+                    if let Some(report) = cur_ping {
+                        let _ = audio_ping_ring.try_push(report);
+                    }
                 }
 
                 audio_blocks.fetch_add(1, Ordering::Relaxed);
@@ -905,23 +3935,159 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                 }
             }
 
-            // Strict RED-09 slave-first close order on Drop!
+            // Release the frame-0 panel `HardMute` on pending exit too (never stuck muted),
+            // then close ALSA in strict RED-09 slave-first order on Drop
+            // (`ak4452,1c -> 1p -> 0c -> 0p -> ak4458,0p`)!
+            audio_ready.store(true, Ordering::Release);
             drop(hw_alsa);
             rep
         },
     )
     .map_err(|e| format!("failed to spawn Core 3 audio-rt thread: {e:?}"))?;
 
-    // 9. Launch Thread 2 — Core 2 (`panel-io`, `SCHED_FIFO 90` + bounded `3 ms` sleep).
+    // 10b. Launch Thread 2b — Core 2 (`sp16-midi`, `SCHED_FIFO 75` + bounded `2.5 ms` sleep).
+    //      ALL RawMIDI hotplug rescan, DIN/USB classification, MIDI IN parsing/routing, and
+    //      MIDI OUT ring draining live here so the Panel `FIFO 90` thread performs ZERO
+    //      `/dev/snd/` scanning or MIDI I/O (`ADR-V3 §3.1` Core 2 `MidiIo` role).
+    let midi_shutdown = Arc::clone(&shutdown);
+    let midi_cmd_tx = Arc::clone(&midi_audio_ring);
+    let midi_out_rx = Arc::clone(&shared_midi_out_ring);
+    let midi_focus = Arc::clone(&rt_focus);
+    let midi_cfg_shared = Arc::clone(&shared_panel_cfg);
+
+    let midi_handle = spawn_rt_thread(RtThreadConfig::for_role(RtThreadRole::MidiIo), move |rep| {
+        let _ = hw_rt_set_fifo(75);
+
+        let mut midi_parser = RawMidiParser::new();
+        let mut midi_filter = StaleMidiFilter::new();
+        let mut midi_ports: Vec<MidiPortHandle> = Vec::new();
+        if !headless {
+            rescan_rawmidi_ports(&mut midi_ports);
+            eprintln!(
+                "sp16live: sp16-midi thread active ({} RawMIDI ports, {} DIN)",
+                midi_ports.len(),
+                midi_ports.iter().filter(|p| !p.is_usb).count()
+            );
+        }
+        let mut midi_buf = [0u8; 64];
+        let mut midi_msg_start_us: Option<u64> = None;
+        let mut midi_clock_prev_us: u64 = 0;
+        let mut midi_clock_ema_us: f64 = 0.0;
+        let mut midi_rack_sends: [(f32, f32); RACK_COUNT] = [(0.0, 0.0); RACK_COUNT];
+        let mut tick_count: u32 = 0;
+        let start_instant = Instant::now();
+
+        while !midi_shutdown.load(Ordering::Acquire) {
+            let focus_snap = midi_focus.load();
+
+            // Hotplug rescan every ~2 s (`/dev/snd/` never touched from the panel thread!).
+            tick_count = tick_count.wrapping_add(1);
+            if !headless && (tick_count % MIDI_RESCAN_INTERVAL_TICKS) == 0 {
+                rescan_rawmidi_ports(&mut midi_ports);
+            }
+            let midi_cfg = midi_cfg_shared.midi_config();
+
+            // MIDI IN: read, timestamp, parse, stale-filter, and route to Core 3.
+            for port in &mut midi_ports {
+                let rx_enabled = if port.is_usb {
+                    midi_cfg.usb_b_in
+                } else {
+                    midi_cfg.din_in
+                };
+                if !rx_enabled {
+                    continue;
+                }
+                if let Ok(n) = port.file.read(&mut midi_buf) {
+                    let read_ts_us = start_instant
+                        .elapsed()
+                        .as_micros()
+                        .min(u128::from(u64::MAX)) as u64;
+                    for (byte_idx, &byte) in midi_buf[..n].iter().enumerate() {
+                        if (0x80..0xF8).contains(&byte) {
+                            // Record real arrival timestamp of the message's status byte.
+                            let byte_offset_us = (byte_idx as u64).saturating_mul(320);
+                            midi_msg_start_us = Some(read_ts_us.saturating_sub(byte_offset_us));
+                        }
+                        let Some(msg) = midi_parser.feed(byte) else {
+                            continue;
+                        };
+                        let event_ts_us = midi_msg_start_us.take().unwrap_or(read_ts_us);
+                        let dispatch_now_us = start_instant
+                            .elapsed()
+                            .as_micros()
+                            .min(u128::from(u64::MAX))
+                            as u64;
+                        let Some(fresh) = midi_filter.filter(msg, event_ts_us, dispatch_now_us)
+                        else {
+                            continue;
+                        };
+                        route_incoming_midi(
+                            fresh,
+                            focus_snap.selected_track,
+                            midi_cfg.clock_rx,
+                            dispatch_now_us,
+                            &mut midi_clock_prev_us,
+                            &mut midi_clock_ema_us,
+                            &mut midi_rack_sends,
+                            &midi_cmd_tx,
+                        );
+                    }
+                }
+            }
+
+            // MIDI OUT: drain Core 3 `midi_out_ring` into every enabled DIN/USB port.
+            while let Some(ev) = midi_out_rx.try_pop() {
+                let is_clock_or_transport = matches!(
+                    ev,
+                    MidiOutEvent::Clock { .. }
+                        | MidiOutEvent::Start
+                        | MidiOutEvent::Continue
+                        | MidiOutEvent::Stop
+                        | MidiOutEvent::SongPositionPointer { .. }
+                        | MidiOutEvent::SongPosition { .. }
+                );
+                if is_clock_or_transport && !midi_cfg.clock_tx {
+                    continue;
+                }
+                let (bytes, len) = encode_midi_out_event(ev);
+                for port in &mut midi_ports {
+                    if !port.writable {
+                        continue;
+                    }
+                    let tx_enabled = if port.is_usb {
+                        midi_cfg.usb_b_out
+                    } else {
+                        midi_cfg.din_out
+                    };
+                    if tx_enabled {
+                        let _ = port.file.write(&bytes[..len]);
+                    }
+                }
+            }
+
+            // Mandatory bounded sleep (`2.5 ms`, inside `[500, 10_000] us`).
+            let _ = hw_sleep_us(MIDI_TICK_SLEEP_US);
+        }
+
+        rep
+    })
+    .map_err(|e| format!("failed to spawn Core 2 sp16-midi thread: {e:?}"))?;
+
+    // 11. Launch Thread 2 — Core 2 (`panel-io`, `SCHED_FIFO 90` + bounded `3 ms` sleep).
+    //     ZERO `/dev/snd/` scanning or MIDI I/O on this thread (all RawMIDI lives in `sp16-midi`)!
     let panel_shutdown = Arc::clone(&shutdown);
     let panel_standby = Arc::clone(&shutdown_standby_ack);
     let panel_cmd_tx = Arc::clone(&panel_audio_ring);
     let panel_focus = Arc::clone(&rt_focus);
     let panel_lamp = Arc::clone(&shared_lamp);
     let panel_tcal = Arc::clone(&shared_touch_cal);
+    let panel_slices = Arc::clone(&shared_slice_markers);
     let panel_dac_target = Arc::clone(&shared_dac_target);
     let panel_tcal_active = Arc::clone(&is_touch_cal_active);
-    let panel_ui_tx: SyncSender<UiMsg> = ui_tx;
+    let panel_cfg = Arc::clone(&shared_panel_cfg);
+    let panel_cues = Arc::clone(&shared_panel_cues);
+    let panel_audio_ready = Arc::clone(&audio_ready_flag);
+    let panel_ui_tx: SyncSender<Core2Event> = ui_tx;
 
     let panel_handle = spawn_rt_thread(
         RtThreadConfig::for_role(RtThreadRole::PanelSpi),
@@ -930,29 +4096,38 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
 
             let router = InputRouter::new();
             let mut power_debouncer = PowerKeyDebouncer::new();
+            let mut button_edges = ButtonEdgeTracker::new();
+            let mut gesture_fsm = PanelGestureState::new();
+            let mut encoder_tracker = EncoderDeltaTracker::new();
+            let mut encoder_accel = EncoderAccel::new();
+            let mut pad_tracker = PadVelocityTracker::new();
+            let mut pot_decoder = PotDecoder::new();
+
             let initial_cal = panel_tcal
                 .try_lock()
                 .map(|g| *g)
                 .unwrap_or_else(|_| TouchCalibration::factory_default());
             let mut touch_debouncer = Dsx1128Debouncer::new(initial_cal);
-            let mut midi_parser = RawMidiParser::new();
-            let mut midi_filter = StaleMidiFilter::new();
-            let mut midi_files = if headless {
-                Vec::new()
-            } else {
-                open_rawmidi_inputs()
-            };
-            let mut midi_buf = [0u8; 64];
 
-            let mut prev_buttons = [0xFFu8; 5];
-            let mut prev_shift_held = false;
-            let mut pad_latched = [false; TRACK_COUNT];
-            let mut last_hpf_pot = 0xFFFFu16;
-            let mut last_strip_pos = 0xFFu8;
+            let mut shift_held = false;
+            let mut erase_held_active = false;
+            let mut strip_was_touching = false;
+            let mut last_strip_pos = 64u8;
+            let mut repeat_last_trig_ms = 0u64;
             let mut dac_current = 3276.0f32;
             let mut last_dac_sent = 3276i32;
+            // Frame-0 `HardMute`: every transmitted panel frame starts fully muted
+            // (`TX[102]=1`, all-dark LEDs) until Core 3 `audio-rt` flags `audio_ready`
+            // after its first clean ALSA block (or on pending exit), then releases
+            // smoothly via a short LED fade-in ramp (pop-free boot).
+            let mut startup_hard_mute = true;
+            let mut startup_release_ramp: u32 = 0;
             let start_instant = Instant::now();
-            let lp_mode = TrackAudioConfig::with_default_slot(0).filter_mode;
+
+            let mut last_touch_pt = TouchPoint::new_clamped(0, 0);
+            let mut edge_scratch: [Option<ButtonEdge>; 36] = [None; 36];
+            let mut lp_scratch: [Option<PanelGestureEvent>; 4] = [None; 4];
+            let mut pad_scratch: [Option<PadEvent>; 16] = [None; 16];
 
             while !panel_shutdown.load(Ordering::Acquire) {
                 let focus_snap = panel_focus.load();
@@ -960,31 +4135,70 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                     .elapsed()
                     .as_micros()
                     .min(u128::from(u64::MAX)) as u64;
+                let now_ms = now_us / 1_000;
+                let seq_page = panel_cfg.seq_page.load(Ordering::Relaxed).min(3);
+                let rack_layer_view = panel_cfg.rack_layer_view.load(Ordering::Relaxed);
+                let live_rec_armed = panel_cfg.live_rec_armed.load(Ordering::Relaxed);
 
                 // A. Front Panel SPI (ECSPI1 CS1, 128 B @ 3 ms, XREADY2 gated inside HwPanel::xfer).
                 if let Some(panel) = hw_panel.as_mut() {
-                    let lamp = panel_lamp
+                    let mut lamp = panel_lamp
                         .try_lock()
                         .map(|g| *g)
                         .unwrap_or_else(|_| LampFrame::new());
+
+                    // Frame-0 `HardMute` overlay (mute amps while Core 3 warms up).
+                    if startup_hard_mute {
+                        if panel_audio_ready.load(Ordering::Acquire)
+                            || panel_shutdown.load(Ordering::Acquire)
+                        {
+                            // Smooth release: fade LED brightness in from 25% over
+                            // `STARTUP_MUTE_RELEASE_TICKS` (~24 ms) while clearing `TX[102]`.
+                            startup_release_ramp = startup_release_ramp.saturating_add(1);
+                            if startup_release_ramp >= STARTUP_MUTE_RELEASE_TICKS {
+                                startup_hard_mute = false;
+                            } else {
+                                let t = f32::from(startup_release_ramp.min(u8::MAX as u32) as u8)
+                                    / f32::from(
+                                        STARTUP_MUTE_RELEASE_TICKS.min(u8::MAX as u32) as u8
+                                    );
+                                let scale = 0.25 + 0.75 * t;
+                                for rgb in lamp.pads_rgb.iter_mut().chain(lamp.step_rgb.iter_mut())
+                                {
+                                    for ch in rgb.iter_mut() {
+                                        *ch = ((f32::from(*ch) * scale).round()) as u8;
+                                    }
+                                }
+                            }
+                        } else {
+                            // Hold the boot mute: all-dark fail-safe frame with `TX[102]=1`.
+                            lamp.pads_rgb = [[0; 3]; 16];
+                            lamp.step_rgb = [[0; 3]; 16];
+                            lamp.mono_leds = [0; 5];
+                            lamp.button_leds = 0;
+                            lamp.dim_flags = [0; 3];
+                            lamp.hard_mute = true;
+                        }
+                    }
+
                     let tx_bytes = PanelTxFrame::from_lamp_frame(&lamp).seal();
                     let mut rx_bytes = [0u8; PANEL_FRAME_LEN];
 
                     if panel.xfer(&tx_bytes, &mut rx_bytes).is_ok() {
                         if let Ok(rx) = PanelRxFrame::parse(&rx_bytes) {
-                            // 1. Power key (`RX[5] bit 4`, >= 50 ms debounce, >= 1500 ms -> PowerSheet).
+                            // 1. Active-LOW POWER key (`RX[5] bit 4`, >= 50 ms debounce, >= 1500 ms -> PowerSheet).
                             if power_debouncer.update_3ms(&rx) == PowerKeyEvent::PowerSheetRequested
                             {
-                                let _ = panel_ui_tx.try_send(UiMsg::OpenPowerSheet);
+                                let _ = panel_ui_tx.try_send(Core2Event::Ui(UiMsg::OpenPowerSheet));
                             }
 
-                            // 2. Tactile buttons (active-LOW, falling edge).
-                            let buttons = rx.buttons();
-                            let shift_held =
-                                (buttons[PANEL_SHIFT_BYTE_IDX] & PANEL_SHIFT_BIT_MASK) == 0;
-                            if shift_held != prev_shift_held {
-                                prev_shift_held = shift_held;
-                                let _ = panel_ui_tx.try_send(UiMsg::SetShift(shift_held));
+                            // 2. All 37 active-HIGH tactile buttons via `ButtonEdgeTracker` + `PanelGestureState`.
+                            let (edge_count, shift_change) =
+                                button_edges.update(&rx, &mut edge_scratch);
+                            if let Some(next_shift) = shift_change {
+                                shift_held = next_shift;
+                                let _ = panel_ui_tx
+                                    .try_send(Core2Event::Ui(UiMsg::SetShift(shift_held)));
                             }
                             let active_mods = if shift_held {
                                 modifier::SHIFT
@@ -993,116 +4207,509 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                             };
                             let pad_mode = focus_snap.pad_mode;
 
-                            for &(byte_idx, mask, control) in PANEL_BUTTON_MAP {
-                                let was_up = (prev_buttons[byte_idx] & mask) != 0;
-                                let is_down = (buttons[byte_idx] & mask) == 0;
-                                if was_up && is_down {
-                                    if let Some(action) = router.resolve(
-                                        control,
-                                        GestureTrigger::Tap,
+                            for edge in edge_scratch[..edge_count].iter().flatten().copied() {
+                                // Instant combo: HOLD PATTERN + Step(0..15) -> Queue Pattern!
+                                if edge.pressed {
+                                    if let ControlId::StepBtn(step_local) = edge.control {
+                                        if gesture_fsm.is_held_modifier(ControlId::PatternBtn) {
+                                            gesture_fsm.consume_modifier(ControlId::PatternBtn);
+                                            gesture_fsm.consume_modifier(edge.control);
+                                            let _ = panel_ui_tx.try_send(Core2Event::Ui(
+                                                UiMsg::QueuePattern(step_local),
+                                            ));
+                                            continue;
+                                        }
+                                    }
+                                    if let ControlId::BarBtn(bar_idx) = edge.control {
+                                        let _ = panel_ui_tx.try_send(Core2Event::Ui(
+                                            UiMsg::SetSequencerPage(bar_idx.min(3)),
+                                        ));
+                                        continue;
+                                    }
+                                }
+
+                                if let Some(gest) = gesture_fsm.on_edge(edge, now_ms) {
+                                    dispatch_panel_gesture(
+                                        gest,
+                                        &router,
                                         active_mods,
                                         pad_mode,
-                                    ) {
-                                        let _ = panel_ui_tx.try_send(UiMsg::Surface(action));
-                                    } else if control == ControlId::SelectorPush && !shift_held {
-                                        let _ = panel_ui_tx.try_send(UiMsg::SelectorPush);
+                                        shift_held,
+                                        seq_page,
+                                        &panel_ui_tx,
+                                    );
+                                }
+                            }
+
+                            // Poll LongPresses (`>= 600 ms`, never on `HomeBtn`).
+                            let lp_count = gesture_fsm.poll_long_presses(now_ms, &mut lp_scratch);
+                            for gest in lp_scratch[..lp_count].iter().flatten().copied() {
+                                dispatch_panel_gesture(
+                                    gest,
+                                    &router,
+                                    active_mods,
+                                    pad_mode,
+                                    shift_held,
+                                    seq_page,
+                                    &panel_ui_tx,
+                                );
+                            }
+
+                            // HOLD BACK (Erase) while LiveRec armed -> LiveRec erase mode.
+                            let next_erase = live_rec_armed
+                                && gesture_fsm.held_duration_ms(ControlId::BackBtn, now_ms)
+                                    >= GESTURE_HOLD_MS;
+                            if next_erase != erase_held_active {
+                                erase_held_active = next_erase;
+                                let _ = panel_cmd_tx
+                                    .try_push(RtCommand::SetLiveRecEraseHeld(next_erase));
+                            }
+
+                            // 3. 7 Cumulative Rotary Encoders via `EncoderDeltaTracker` + `EncoderAccel`.
+                            let raw_deltas = encoder_tracker.update_from_rx(&rx);
+                            let held_step = gesture_fsm.held_step();
+                            for (col, &raw_delta) in raw_deltas[..6].iter().enumerate() {
+                                if raw_delta != 0 {
+                                    let accel_delta =
+                                        encoder_accel.apply(col, raw_delta, now_ms, shift_held);
+                                    if let Some(step_local) = held_step {
+                                        // HOLD STEP + Turn Knob -> Relative Step Parameter Lock accumulation!
+                                        gesture_fsm
+                                            .consume_modifier(ControlId::StepBtn(step_local));
+                                        let abs_step = seq_page * 16 + step_local;
+                                        let _ = panel_ui_tx.try_send(Core2Event::AdjustStepPLock {
+                                            step: abs_step,
+                                            param_idx: col as u8,
+                                            delta: accel_delta,
+                                            fine: shift_held,
+                                        });
+                                    } else {
+                                        let _ =
+                                            panel_ui_tx.try_send(Core2Event::Ui(UiMsg::TurnKnob {
+                                                col: col as u8,
+                                                delta: accel_delta,
+                                            }));
                                     }
                                 }
                             }
-                            prev_buttons = buttons;
-
-                            // 3. 7 Rotary Encoders (0..6 = K1..K6, 6 = Browse Selector).
-                            let encs = rx.encoders();
-                            for (col, &delta) in encs[..6].iter().enumerate() {
-                                if delta != 0 {
-                                    let _ = panel_ui_tx.try_send(UiMsg::TurnKnob {
-                                        col: col as u8,
-                                        delta,
-                                    });
-                                }
-                            }
-                            if encs[6] != 0 {
-                                let step = encs[6].clamp(-127, 127) as i8;
-                                let _ = panel_ui_tx.try_send(UiMsg::SelectorStep(step));
+                            if raw_deltas[6] != 0 {
+                                let accel_sel =
+                                    encoder_accel.apply(6, raw_deltas[6], now_ms, shift_held);
+                                let step = accel_sel.clamp(-127, 127) as i8;
+                                let _ =
+                                    panel_ui_tx.try_send(Core2Event::Ui(UiMsg::SelectorStep(step)));
                             }
 
-                            // 4. 16 FSR Pads (direct Core 2 -> Core 3 RT trigger + UI highlight).
-                            let pressures = rx.pad_pressures();
-                            let contacts = rx.pad_contacts();
+                            // 4. 16 FSR Pads via `PadVelocityTracker` (Mode-Aware + Aftertouch + NoteOff).
+                            let _ = pad_tracker.update_from_rx(&rx, &mut pad_scratch);
                             let rack = focus_snap.focused_rack;
-                            for pad in 0..TRACK_COUNT {
-                                let pressure = pressures[pad];
-                                let contact = contacts[pad];
-                                if !pad_latched[pad]
-                                    && (pressure >= PAD_HIT_THRESHOLD || contact >= 60)
-                                {
-                                    pad_latched[pad] = true;
-                                    let clamped_p = pressure.clamp(PAD_FLOOR, PAD_CEILING);
-                                    let vel_norm = f32::from(clamped_p.saturating_sub(PAD_FLOOR))
-                                        / f32::from(PAD_CEILING - PAD_FLOOR);
-                                    let velocity = ((vel_norm * 111.0).round() as u8)
-                                        .saturating_add(16)
-                                        .min(127);
-                                    let _ = panel_cmd_tx.try_push(RtCommand::TriggerTrack {
-                                        rack,
-                                        track: TrackId::clamped(pad as u8),
-                                        velocity,
-                                        pitch_semitones: 0,
-                                        sample_offset: 0,
-                                    });
-                                    let _ = panel_ui_tx.try_send(UiMsg::TapMatrixCell(pad as u8));
-                                } else if pad_latched[pad]
-                                    && pressure <= PAD_RELEASE_THRESHOLD
-                                    && contact < 40
-                                {
-                                    pad_latched[pad] = false;
+                            for ev in pad_scratch.iter().flatten().copied() {
+                                match ev {
+                                    PadEvent::NoteOn { pad, velocity } => {
+                                        panel_cues.record_pad_hit(pad, velocity);
+
+                                        // Check 1-hand physical hold modifiers first!
+                                        if gesture_fsm.is_held_modifier(ControlId::SceneBtn) {
+                                            gesture_fsm.consume_modifier(ControlId::SceneBtn);
+                                            let _ = panel_ui_tx.try_send(Core2Event::Ui(
+                                                UiMsg::SelectMiniRack(RackId::clamped(pad)),
+                                            ));
+                                            continue;
+                                        }
+                                        if gesture_fsm.is_held_modifier(ControlId::TrackBtn) {
+                                            gesture_fsm.consume_modifier(ControlId::TrackBtn);
+                                            let _ = panel_ui_tx.try_send(Core2Event::Ui(
+                                                UiMsg::SelectTrack(TrackId::clamped(pad)),
+                                            ));
+                                            continue;
+                                        }
+                                        if gesture_fsm.is_held_modifier(ControlId::MuteBtn) {
+                                            gesture_fsm.consume_modifier(ControlId::MuteBtn);
+                                            if rack_layer_view {
+                                                let _ = panel_ui_tx.try_send(Core2Event::Ui(
+                                                    UiMsg::ToggleRackMute(RackId::clamped(pad)),
+                                                ));
+                                            } else {
+                                                let _ = panel_ui_tx.try_send(Core2Event::Ui(
+                                                    UiMsg::ToggleTrackMute(TrackId::clamped(pad)),
+                                                ));
+                                            }
+                                            continue;
+                                        }
+
+                                        if focus_snap.pads_captured {
+                                            continue;
+                                        }
+
+                                        // Respect `rack_layer_view` / `RackSelect` / `Scene` mode.
+                                        if rack_layer_view
+                                            || matches!(
+                                                pad_mode,
+                                                PadMode::RackSelect | PadMode::Scene
+                                            )
+                                        {
+                                            let _ = panel_ui_tx.try_send(Core2Event::Ui(
+                                                UiMsg::SelectMiniRack(RackId::clamped(pad)),
+                                            ));
+                                            continue;
+                                        }
+
+                                        // Silent track-select mode (`pads_silent`).
+                                        if focus_snap.pads_silent {
+                                            let _ = panel_ui_tx.try_send(Core2Event::Ui(
+                                                UiMsg::SelectTrack(TrackId::clamped(pad)),
+                                            ));
+                                            continue;
+                                        }
+
+                                        match pad_mode {
+                                            PadMode::Mute => {
+                                                let _ = panel_ui_tx.try_send(Core2Event::Ui(
+                                                    UiMsg::ToggleTrackMute(TrackId::clamped(pad)),
+                                                ));
+                                            }
+                                            PadMode::Pattern => {
+                                                let _ = panel_ui_tx.try_send(Core2Event::Ui(
+                                                    UiMsg::QueuePattern(pad),
+                                                ));
+                                            }
+                                            PadMode::Slice => {
+                                                let sel_t = focus_snap.selected_track;
+                                                if let Ok(markers) = panel_slices.try_lock() {
+                                                    // 64-slice access across 4 banks via BAR 1..4 (`seq_page`).
+                                                    let idx = usize::from(seq_page) * TRACK_COUNT
+                                                        + usize::from(pad);
+                                                    if let Some(&start_f) = markers.get(idx) {
+                                                        let end_f = markers
+                                                            .get(idx + 1)
+                                                            .copied()
+                                                            .unwrap_or(0);
+                                                        let _ = panel_cmd_tx.try_push(
+                                                            RtCommand::SetTrackRegion {
+                                                                rack,
+                                                                track: sel_t,
+                                                                region: SliceRegion {
+                                                                    start_frame: start_f,
+                                                                    end_frame: end_f,
+                                                                    loop_start: start_f,
+                                                                },
+                                                            },
+                                                        );
+                                                    }
+                                                }
+                                                let _ = panel_cmd_tx.try_push(
+                                                    RtCommand::TriggerTrack {
+                                                        rack,
+                                                        track: sel_t,
+                                                        velocity,
+                                                        pitch_semitones: 0,
+                                                        sample_offset: 0,
+                                                    },
+                                                );
+                                            }
+                                            PadMode::Chromatic => {
+                                                let _ = panel_cmd_tx.try_push(
+                                                    RtCommand::TriggerScalePad {
+                                                        rack,
+                                                        track: focus_snap.selected_track,
+                                                        pad_index: pad,
+                                                        velocity,
+                                                    },
+                                                );
+                                            }
+                                            PadMode::StepSelect => {
+                                                let _ = panel_ui_tx.try_send(Core2Event::Ui(
+                                                    UiMsg::ToggleSeqStep(seq_page * 16 + pad),
+                                                ));
+                                            }
+                                            PadMode::TrackTrigger
+                                            | PadMode::Scene
+                                            | PadMode::RackSelect => {
+                                                let track = TrackId::clamped(pad);
+                                                if live_rec_armed {
+                                                    let _ = panel_cmd_tx.try_push(
+                                                        RtCommand::RecordPadHit {
+                                                            rack,
+                                                            track,
+                                                            velocity,
+                                                            pitch_semitones: 0,
+                                                        },
+                                                    );
+                                                } else {
+                                                    let _ = panel_cmd_tx.try_push(
+                                                        RtCommand::TriggerTrack {
+                                                            rack,
+                                                            track,
+                                                            velocity,
+                                                            pitch_semitones: 0,
+                                                            sample_offset: 0,
+                                                        },
+                                                    );
+                                                }
+                                                let _ = panel_ui_tx.try_send(Core2Event::Ui(
+                                                    UiMsg::TapMatrixCell(pad),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    PadEvent::Aftertouch { pad, pressure } => {
+                                        let norm_at = f32::from(pressure) / 127.0;
+                                        let target_track = if pad_mode == PadMode::TrackTrigger {
+                                            TrackId::clamped(pad)
+                                        } else {
+                                            focus_snap.selected_track
+                                        };
+                                        let inputs = ModSourcesInput {
+                                            macro1: norm_at,
+                                            ..ModSourcesInput::default()
+                                        };
+                                        let _ =
+                                            panel_cmd_tx.try_push(RtCommand::SetTrackModSources {
+                                                rack,
+                                                track: target_track,
+                                                inputs,
+                                            });
+                                        let _ =
+                                            panel_cmd_tx.try_push(RtCommand::SetTrackAftertouch {
+                                                rack,
+                                                track: target_track,
+                                                pressure: norm_at,
+                                            });
+                                    }
+                                    PadEvent::NoteOff { pad } => {
+                                        // Only release gated voices when pads are in a playing mode
+                                        // (never cut audio on Mute/Pattern/Scene/RackSelect/StepSelect!).
+                                        let is_playing_pad_mode = !rack_layer_view
+                                            && matches!(
+                                                pad_mode,
+                                                PadMode::TrackTrigger
+                                                    | PadMode::Chromatic
+                                                    | PadMode::Slice
+                                            );
+                                        if !focus_snap.pads_captured
+                                            && !focus_snap.pads_silent
+                                            && is_playing_pad_mode
+                                        {
+                                            let target_track = match pad_mode {
+                                                PadMode::Chromatic | PadMode::Slice => {
+                                                    focus_snap.selected_track
+                                                }
+                                                _ => TrackId::clamped(pad),
+                                            };
+                                            let _ =
+                                                panel_cmd_tx.try_push(RtCommand::ReleaseTrack {
+                                                    rack,
+                                                    track: target_track,
+                                                });
+                                        }
+                                    }
                                 }
                             }
 
-                            // 5. Analog DSF HPF Cutoff pot (`RX[0x2A..=0x2B]`, inverted 10-bit ADC).
-                            let pots = rx.pots();
-                            let hpf_raw = 1023u16.saturating_sub(pots[2].min(1023));
-                            if last_hpf_pot == 0xFFFF
-                                || hpf_raw.abs_diff(last_hpf_pot) >= POT_DEADBAND_LSB
-                            {
-                                last_hpf_pot = hpf_raw;
-                                panel_dac_target.store(u32::from(hpf_raw), Ordering::Relaxed);
+                            // 5. All 3 Analog Potentiometers via `PotDecoder` (`DSF_DRIVE`, `MAIN_VOLUME`, `DSF_HP_CUTOFF`).
+                            let pot_readings = pot_decoder.update_from_rx(&rx);
+                            for reading in pot_readings.into_iter().flatten() {
+                                match reading.pot {
+                                    PotId::DsfDrive => {
+                                        let _ = panel_ui_tx
+                                            .try_send(Core2Event::SetDsfDrive(reading.normalized));
+                                    }
+                                    PotId::MainVolume => {
+                                        let _ = panel_cmd_tx.try_push(RtCommand::SetMasterGain {
+                                            gain: reading.normalized * 1.5,
+                                        });
+                                    }
+                                    PotId::DsfHpCutoff => {
+                                        panel_dac_target.store(
+                                            u32::from(reading.value_10bit),
+                                            Ordering::Relaxed,
+                                        );
+                                    }
+                                }
                             }
 
-                            // 6. DSX1128 4-wire resistive touch (`RX[0x2C..=0x2F]`, 4-sample debounce).
+                            // 6. DSX1128 4-wire resistive touch (`Down`, `Move`, `Up` -> fluid dragging!).
                             if let Ok(cal_guard) = panel_tcal.try_lock() {
                                 touch_debouncer.set_calibration(*cal_guard);
                             }
                             let raw_touch = rx.raw_touch();
-                            if let TouchEvent::Down(pt) = touch_debouncer.process(raw_touch) {
-                                if panel_tcal_active.load(Ordering::Acquire) {
-                                    let _ =
-                                        panel_ui_tx.try_send(UiMsg::TouchCalRawSample(raw_touch));
-                                } else {
-                                    let _ = panel_ui_tx.try_send(UiMsg::TouchDown(pt));
+                            let tcal_mode = panel_tcal_active.load(Ordering::Acquire);
+                            match touch_debouncer.process(raw_touch) {
+                                TouchEvent::Down(pt) => {
+                                    last_touch_pt = pt;
+                                    if tcal_mode {
+                                        let _ = panel_ui_tx.try_send(Core2Event::Ui(
+                                            UiMsg::TouchCalRawSample(raw_touch),
+                                        ));
+                                    } else {
+                                        let _ = panel_ui_tx
+                                            .try_send(Core2Event::Ui(UiMsg::TouchDown(pt)));
+                                    }
+                                }
+                                TouchEvent::Move(pt) => {
+                                    last_touch_pt = pt;
+                                    if !tcal_mode {
+                                        let _ = panel_ui_tx
+                                            .try_send(Core2Event::Ui(UiMsg::TouchMove(pt)));
+                                    }
+                                }
+                                TouchEvent::Up => {
+                                    if !tcal_mode {
+                                        let _ = panel_ui_tx.try_send(Core2Event::Ui(
+                                            UiMsg::TouchUp(last_touch_pt),
+                                        ));
+                                    }
+                                }
+                                TouchEvent::None => {}
+                            }
+                        }
+                    }
+                }
+
+                // B. AD7147 Capacitive Touch Strip across ALL 5 modes (`Pitch`, `Repeat`, `Scratch`, `User1`, `User2`, `Hold`).
+                if let Some(strip) = hw_strip.as_mut() {
+                    if let Ok((pos, contact)) = strip.read_pos() {
+                        let mode =
+                            TouchStripMode::from_u8(panel_cfg.strip_mode.load(Ordering::Relaxed));
+                        let hold = panel_cfg.strip_hold.load(Ordering::Relaxed);
+                        let norm = f32::from(pos.min(127)) / 127.0;
+
+                        if contact {
+                            let just_touched = !strip_was_touching;
+                            let pos_changed = pos != last_strip_pos;
+                            strip_was_touching = true;
+                            last_strip_pos = pos;
+                            panel_cues.strip_pos.store(pos.min(127), Ordering::Relaxed);
+
+                            if panel_cfg.xy_strip_enabled.load(Ordering::Relaxed) {
+                                let base = panel_cfg.xy_fx.lock().map(|g| *g).unwrap_or_default();
+                                let mut xy = base;
+                                xy.x = norm;
+                                xy.touch = true;
+                                let _ = panel_cmd_tx.try_push(RtCommand::SetXyFx(xy));
+                            }
+
+                            match mode {
+                                TouchStripMode::Pitch => {
+                                    if just_touched || pos_changed {
+                                        let bend_semi = (norm * 2.0 - 1.0) * 12.0;
+                                        let _ = panel_cmd_tx.try_push(RtCommand::SetTrackPitch {
+                                            rack: focus_snap.focused_rack,
+                                            track: focus_snap.selected_track,
+                                            semitones: bend_semi,
+                                            fine_cents: 0.0,
+                                        });
+                                        let _ = panel_ui_tx.try_send(Core2Event::Ui(
+                                            UiMsg::SetTouchStripPosition(norm),
+                                        ));
+                                    }
+                                }
+                                TouchStripMode::Repeat => {
+                                    // Map strip 0..1 to repeat periods: 250, 125, 83, 62, 42 ms.
+                                    let div_idx = ((norm * 4.99) as usize).min(4);
+                                    const REPEAT_PERIODS_MS: [u64; 5] = [250, 125, 83, 62, 42];
+                                    let period = REPEAT_PERIODS_MS[div_idx];
+                                    if just_touched
+                                        || now_ms.saturating_sub(repeat_last_trig_ms) >= period
+                                    {
+                                        repeat_last_trig_ms = now_ms;
+                                        let _ = panel_cmd_tx.try_push(RtCommand::TriggerTrack {
+                                            rack: focus_snap.focused_rack,
+                                            track: focus_snap.selected_track,
+                                            velocity: 112,
+                                            pitch_semitones: 0,
+                                            sample_offset: 0,
+                                        });
+                                    }
+                                    if just_touched || pos_changed {
+                                        let _ = panel_ui_tx.try_send(Core2Event::Ui(
+                                            UiMsg::SetTouchStripPosition(norm),
+                                        ));
+                                    }
+                                }
+                                TouchStripMode::Scratch => {
+                                    if just_touched {
+                                        let _ =
+                                            panel_cmd_tx.try_push(RtCommand::ScratchTouchDown {
+                                                rack: focus_snap.focused_rack,
+                                                track: focus_snap.selected_track,
+                                                norm_pos: norm,
+                                            });
+                                    } else if pos_changed {
+                                        let _ =
+                                            panel_cmd_tx.try_push(RtCommand::ScratchTouchMove {
+                                                rack: focus_snap.focused_rack,
+                                                track: focus_snap.selected_track,
+                                                norm_pos: norm,
+                                            });
+                                    }
+                                    if just_touched || pos_changed {
+                                        let _ = panel_ui_tx.try_send(Core2Event::Ui(
+                                            UiMsg::SetTouchStripPosition(norm),
+                                        ));
+                                    }
+                                }
+                                TouchStripMode::User1 | TouchStripMode::User2 => {
+                                    if just_touched || pos_changed {
+                                        let _ =
+                                            panel_cmd_tx.try_push(RtCommand::SetTrackTouchStrip {
+                                                rack: focus_snap.focused_rack,
+                                                track: focus_snap.selected_track,
+                                                value: norm,
+                                            });
+                                        let _ = panel_ui_tx.try_send(Core2Event::Ui(
+                                            UiMsg::SetTouchStripPosition(norm),
+                                        ));
+                                    }
+                                }
+                            }
+                        } else if strip_was_touching {
+                            strip_was_touching = false;
+                            if panel_cfg.xy_strip_enabled.load(Ordering::Relaxed) {
+                                let base = panel_cfg.xy_fx.lock().map(|g| *g).unwrap_or_default();
+                                let mut xy = base;
+                                xy.touch = false;
+                                let _ = panel_cmd_tx.try_push(RtCommand::SetXyFx(xy));
+                            }
+                            if !hold {
+                                match mode {
+                                    TouchStripMode::Pitch => {
+                                        let _ = panel_cmd_tx.try_push(RtCommand::SetTrackPitch {
+                                            rack: focus_snap.focused_rack,
+                                            track: focus_snap.selected_track,
+                                            semitones: 0.0,
+                                            fine_cents: 0.0,
+                                        });
+                                        let _ = panel_ui_tx.try_send(Core2Event::Ui(
+                                            UiMsg::SetTouchStripPosition(0.5),
+                                        ));
+                                    }
+                                    TouchStripMode::Scratch => {
+                                        let _ =
+                                            panel_cmd_tx.try_push(RtCommand::ScratchTouchRelease {
+                                                rack: focus_snap.focused_rack,
+                                                track: focus_snap.selected_track,
+                                            });
+                                    }
+                                    TouchStripMode::Repeat
+                                    | TouchStripMode::User1
+                                    | TouchStripMode::User2 => {}
                                 }
                             }
                         }
                     }
                 }
 
-                // B. AD7147 Capacitive Touch Strip -> real-time active track cutoff modulation.
-                if let Some(strip) = hw_strip.as_mut() {
-                    if let Ok((pos, contact)) = strip.read_pos() {
-                        if contact && pos != last_strip_pos {
-                            last_strip_pos = pos;
-                            let norm = f32::from(pos.min(127)) / 127.0;
-                            let cutoff_hz = 80.0 * (18_000.0f32 / 80.0).powf(norm);
-                            let _ = panel_cmd_tx.try_push(RtCommand::SetTrackFilter {
-                                rack: focus_snap.focused_rack,
-                                track: focus_snap.selected_track,
-                                mode: lp_mode,
-                                cutoff_hz,
-                                resonance: 0.25,
-                            });
-                        }
-                    }
-                }
+                // Publish held modifier & strip contact cues to Core 0 `LampRules`.
+                let cue_flags = u8::from(gesture_fsm.is_down(ControlId::SceneBtn))
+                    | (u8::from(gesture_fsm.is_down(ControlId::TrackBtn)) << 1)
+                    | (u8::from(gesture_fsm.is_down(ControlId::PatternBtn)) << 2)
+                    | (u8::from(gesture_fsm.is_down(ControlId::MuteBtn)) << 3)
+                    | (u8::from(strip_was_touching) << 4);
+                panel_cues.flags.store(cue_flags, Ordering::Relaxed);
+                panel_cues
+                    .held_step
+                    .store(gesture_fsm.held_step().unwrap_or(0xFF), Ordering::Relaxed);
 
                 // C. Prophet-6 DAC7811 cutoff slew (`>= 50 ms`, `SEL_xDSF_THRU=0` held by HwDac).
                 if let Some(dac) = hw_dac.as_mut() {
@@ -1115,87 +4722,18 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                     }
                 }
 
-                // D. Non-blocking RawMIDI (`/dev/snd/midiC*D*`) through RawMidiParser + 50 ms StaleMidiFilter.
-                for file in &mut midi_files {
-                    if let Ok(n) = file.read(&mut midi_buf) {
-                        for &byte in &midi_buf[..n] {
-                            let Some(msg) = midi_parser.feed(byte) else {
-                                continue;
-                            };
-                            let Some(fresh) = midi_filter.filter(msg, now_us, now_us) else {
-                                continue;
-                            };
-                            match fresh {
-                                MidiMessage::NoteOn {
-                                    ch,
-                                    note,
-                                    vel: vel @ 1..=u8::MAX,
-                                } => {
-                                    let rack = RackId::clamped(ch);
-                                    let track = if (36..=51).contains(&note) {
-                                        TrackId::clamped(note - 36)
-                                    } else {
-                                        focus_snap.selected_track
-                                    };
-                                    let pitch = if (36..=51).contains(&note) {
-                                        0i8
-                                    } else {
-                                        (i16::from(note) - 60).clamp(-48, 48) as i8
-                                    };
-                                    let _ = panel_cmd_tx.try_push(RtCommand::TriggerTrack {
-                                        rack,
-                                        track,
-                                        velocity: vel.min(127),
-                                        pitch_semitones: pitch,
-                                        sample_offset: 0,
-                                    });
-                                }
-                                MidiMessage::NoteOff { ch, note, .. }
-                                | MidiMessage::NoteOn { ch, note, vel: 0 } => {
-                                    let track = if (36..=51).contains(&note) {
-                                        TrackId::clamped(note - 36)
-                                    } else {
-                                        focus_snap.selected_track
-                                    };
-                                    let _ = panel_cmd_tx.try_push(RtCommand::ReleaseTrack {
-                                        rack: RackId::clamped(ch),
-                                        track,
-                                    });
-                                }
-                                MidiMessage::Start | MidiMessage::Continue => {
-                                    let _ = panel_cmd_tx.try_push(RtCommand::Play);
-                                }
-                                MidiMessage::Stop => {
-                                    let _ = panel_cmd_tx.try_push(RtCommand::Stop);
-                                }
-                                MidiMessage::ControlChange { .. }
-                                | MidiMessage::ProgramChange { .. }
-                                | MidiMessage::Clock => {}
-                            }
-                        }
-                    }
-                }
+                // D. (All bidirectional RawMIDI lives on the dedicated Core 2 `sp16-midi`
+                //    `FIFO 75` thread — the Panel `FIFO 90` thread NEVER touches `/dev/snd/`.)
 
                 // Mandatory bounded sleep (`3 ms`, inside `[500, 10_000] us` per `SP16_WDOG_CPU_SILENT`).
                 let _ = hw_sleep_us(PANEL_TICK_SLEEP_US);
             }
 
-            // Clean panel exit: transmit HardMute (`TX[102]=1`) + Standby ACK (`TX[103]`) + Trap C flush.
-            if let Some(mut panel) = hw_panel {
-                let target = if panel_standby.load(Ordering::Acquire) {
-                    "poweroff"
-                } else {
-                    "menu"
-                };
-                if let Ok((sealed, _swab, _crc)) = build_clean_exit_frame(target) {
-                    let mut rx_dummy = [0u8; PANEL_FRAME_LEN];
-                    let _ = panel.xfer(&sealed, &mut rx_dummy);
-                    // Trap C: >= 8 ms flush window using bounded 3 ms sleeps (4 * 3 ms = 12 ms).
-                    for _ in 0..4 {
-                        let _ = hw_sleep_us(PANEL_TICK_SLEEP_US);
-                    }
-                }
-                drop(panel);
+            // Clean panel exit: `close_with_standby(is_poweroff)` guarantees `TX[102]=1` +
+            // preserves `TX[103]=1` on `poweroff` (NEVER clobbering `TX[103]` with `0`!).
+            if let Some(panel) = hw_panel {
+                let is_poweroff = panel_standby.load(Ordering::Acquire);
+                panel.close_with_standby(is_poweroff);
             }
             drop(hw_strip);
             drop(hw_dac);
@@ -1204,30 +4742,45 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
     )
     .map_err(|e| format!("failed to spawn Core 2 panel-io thread: {e:?}"))?;
 
-    // 10. Thread 0 — Core 0 (`ui-main`, `SCHED_OTHER`).
-    let mut pdjl = ProDjLinkListener::bind(model.bpm_x100());
-    eprintln!(
-        "sp16live: pro dj link UDP sockets bound ({}/3)",
-        pdjl.bound_count()
-    );
-
+    // 12. Thread 0 — Core 0 (`ui-main`, `SCHED_OTHER`).
     let mut bridge = ModelAudioBridge::from_model(&model);
-    let mut rasterizer = SoftwareRasterizer::new();
-    let mut damage = DamageTracker::new();
+    let mut ui_state = UiState::new();
+    let mut lamp_rules = LampRules::new();
+    let mut tel_agg = TelemetryAggregator::default();
+    let mut storage_os_backend = LinuxStorageOsBackend::new();
+    let mut live_storage_lease = StorageLease::new();
+    let mut clap_registry: BTreeMap<FxDescriptorId, DiscoveredClapPlugin> = BTreeMap::new();
+
+    // Use `Gles2Runtime` with `FrameDiff` + partial dirty-rect rendering (ZERO `mark_full_screen()`!)
+    // keeping `SoftwareAa` rasterizer synchronized for DRM dumb-buffer presentation & PNG captures.
+    let mut gles_caps = Gles2Capabilities::probe();
+    gles_caps.preferred_backend = ActiveRenderBackend::SoftwareAa;
+    let mut gles_runtime = Gles2Runtime::with_capabilities(gles_caps);
+
     let mut latest_rt_tel = RtTelemetry::default();
     let mut seen_rt_tel = false;
     let mut pending_exit_target: Option<&'static str> = None;
     let mut captures_written = 0usize;
     let mut captured_screens = [false; 4]; // Home, Mixer, TrackView, Arranger
     let mut frames_rendered = 0u32;
+    let mut resume_marked_healthy = false;
+    let mut last_autosave_ms = 0u64;
+    let mut last_health_poll_ms = 0u64;
+    let mut offrt_bpm = OffRtBpmAnalyzer::new();
     let loop_start = Instant::now();
 
     // In headless-live mode, engage playback on frame 0 so Core 3 renders live Starter Kit audio
     // and real VU meter telemetry for verification!
     if headless && !model.is_playing() {
-        let _ = update(&mut model, UiMsg::TogglePlay);
-        bridge.sync_diff(&model, &ui_audio_ring, &shared_dac_target);
-        // Trigger Kick + Rhodes on beat 0 for immediate live waveform/VU presence.
+        let _ = update_ui(&mut model, &mut ui_state, UiMsg::TogglePlay);
+        bridge.sync_diff(
+            &model,
+            &ui_audio_ring,
+            &audio_ctrl,
+            &clap_registry,
+            &shared_dac_target,
+            headless,
+        );
         let _ = ui_audio_ring.try_push(RtCommand::TriggerTrack {
             rack: RackId::ZERO,
             track: TrackId::from_const(0),
@@ -1245,50 +4798,143 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
     }
 
     loop {
-        let now_us = loop_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        let now_ms = loop_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
-        // A. Poll Pro DJ Link UDP (50000..=50002).
-        pdjl.poll(&mut model, &ui_audio_ring, now_us);
+        // A. Poll clean `SIGTERM` / `SIGINT` termination flag (`sp16_hal_sys::shutdown_requested`).
+        if shutdown_requested() {
+            eprintln!("sp16live: clean termination signal received; initiating graceful shutdown");
+            pending_exit_target = pending_exit_target.or(Some("menu"));
+            break;
+        }
 
-        // B. In headless-live capture mode, tour key live screens so all 4 canonical screenshots
-        //    are genuinely rendered by the Core 0 rasterizer with live Core 3 telemetry!
+        // B. Mark session healthy after stable live runtime (`>= 10 s`) so `ResumeGuard` clears.
+        if !resume_marked_healthy && now_ms >= RESUME_GOOD_RUNTIME_MS {
+            let _ = ResumeGuard::mark_healthy(&opts.data_dir);
+            resume_marked_healthy = true;
+        }
+
+        // C. Sync Pro DJ Link config & drain telemetry from dedicated `prodjlink-net` thread.
+        let pdjl_cfg = *model.pro_dj_link();
+        shared_pdjl.set_config(pdjl_cfg.enabled, pdjl_cfg.sync_guard, pdjl_cfg.stage_lock);
+        if let Some((peer_count, master_bpm_x100, beat_phase)) = shared_pdjl.take_telemetry() {
+            model.dispatch(Command::UpdateProDjLinkTelemetry {
+                peer_count,
+                master_bpm_x100,
+                beat_phase,
+            });
+        }
+        let steered = shared_pdjl.steered_bpm_x100.swap(0, Ordering::AcqRel);
+        if (2_000..=30_000).contains(&steered) {
+            model.dispatch(Command::SetBpmX100(steered as u16));
+        }
+
+        // D. Drain completed hardware Prophet-6 ping calibration report from Core 3!
+        while let Some(report) = ping_report_ring.try_pop() {
+            let _ = update_ui(
+                &mut model,
+                &mut ui_state,
+                UiMsg::RunProphet6Calibration {
+                    lag_samples: report.measured_lag_samples.min(usize::from(u16::MAX)) as u16,
+                    signed_corr: report.signed_correlation,
+                    polarity_ok: report.inverted_return_valid,
+                },
+            );
+        }
+
+        // E. In headless-live capture mode, tour key live screens so all 4 canonical screenshots
+        //    are genuinely rendered by Core 0 with live Core 3 telemetry!
         if headless && opts.capture_dir.is_some() {
             match frames_rendered {
                 4 => {
-                    let _ = update(&mut model, UiMsg::NavScreen(ScreenId::Mixer));
+                    let _ = update_ui(&mut model, &mut ui_state, UiMsg::NavScreen(ScreenId::Mixer));
                 }
                 8 => {
-                    let _ = update(&mut model, UiMsg::NavScreen(ScreenId::TrackView));
+                    let _ = update_ui(
+                        &mut model,
+                        &mut ui_state,
+                        UiMsg::NavScreen(ScreenId::TrackView),
+                    );
                 }
                 12 => {
-                    let _ = update(&mut model, UiMsg::NavScreen(ScreenId::Arranger));
+                    let _ = update_ui(
+                        &mut model,
+                        &mut ui_state,
+                        UiMsg::NavScreen(ScreenId::Arranger),
+                    );
                 }
                 16 => {
-                    let _ = update(&mut model, UiMsg::NavScreen(ScreenId::Home));
+                    let _ = update_ui(&mut model, &mut ui_state, UiMsg::NavScreen(ScreenId::Home));
                 }
                 _ => {}
             }
         }
 
-        // C. Drain incoming UiMsgs from Core 2 (`panel-io`).
-        while let Ok(msg) = ui_rx.try_recv() {
-            let fx = update(&mut model, msg);
-            if fx.request_panic {
-                let _ = ui_audio_ring.try_push(RtCommand::GlobalPanic);
+        // F. Drain incoming Core 2 (`panel-io`) events and execute all `UiEffects`!
+        let mount_point_str = opts.data_dir.to_string_lossy().into_owned();
+        while let Ok(ev) = ui_rx.try_recv() {
+            let is_browser_load = matches!(ev, Core2Event::Ui(UiMsg::BrowserLoadSelected));
+            let is_browser_preview = matches!(ev, Core2Event::Ui(UiMsg::ToggleBrowserPreview));
+            let fx = apply_core2_event(ev, &mut model, &mut ui_state);
+
+            if is_browser_load {
+                load_browser_selection_into_audio(
+                    &opts.data_dir,
+                    &mut model,
+                    &budget,
+                    &audio_ctrl,
+                    &mut disk_streamers,
+                    false,
+                );
             }
-            if fx.save_config {
-                let cur_cfg = *model.config();
-                if !headless {
-                    apply_backlight_gracefully(cur_cfg.backlight_level);
-                }
-                if let Ok(mut guard) = shared_touch_cal.lock() {
-                    *guard = cur_cfg.touch_calibration;
-                }
-                let _ = cur_cfg.save_atomic(&config_path);
+            if is_browser_preview && model.sample_browser().preview_active {
+                load_browser_selection_into_audio(
+                    &opts.data_dir,
+                    &mut model,
+                    &budget,
+                    &audio_ctrl,
+                    &mut disk_streamers,
+                    true,
+                );
             }
-            if let Some(target) = fx.write_next_target {
-                pending_exit_target = Some(target);
-            }
+
+            // Keep persistent `live_storage_lease` & `LinuxStorageOsBackend` synced across every
+            // phase transition (Utility StorageLease buttons AND physical `UsbStopBtn` eject!).
+            sync_storage_lease_phase(
+                &model,
+                &mount_point_str,
+                &mut live_storage_lease,
+                &mut storage_os_backend,
+            );
+
+            handle_ui_effects(
+                fx,
+                &opts.data_dir,
+                &config_path,
+                &projects_dir,
+                &plugins_dir,
+                &mut model,
+                &atomic_fs,
+                &budget,
+                &ui_audio_ring,
+                &shared_touch_cal,
+                &mut clap_registry,
+                &mut clap_quarantine_ledger,
+                &mut pending_exit_target,
+                headless,
+            );
+        }
+
+        // Also sync persistent `live_storage_lease` even if phase changed outside `ui_rx`.
+        sync_storage_lease_phase(
+            &model,
+            &mount_point_str,
+            &mut live_storage_lease,
+            &mut storage_os_backend,
+        );
+
+        // Handle pending `ProjectBrowserAction` (New/Open/SaveAs/Rename/Delete).
+        if let Some(proj_action) = model.project_browser().pending_action.clone() {
+            handle_project_browser_action(proj_action, &projects_dir, &mut model, &atomic_fs);
         }
 
         // Also check pending_exit set by PowerSheet state.
@@ -1300,42 +4946,181 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
             };
         }
 
-        // D. Forward model deltas to Core 3 AudioEngine & publish RtFocusWord to Core 2.
-        bridge.sync_diff(&model, &ui_audio_ring, &shared_dac_target);
+        // G. Poll thermal sensor (`>= 80 °C` caution) & USB over-current every 2 s (`!headless`),
+        //    and update live `MemoryBudget` usage readout.
+        if now_ms.saturating_sub(last_health_poll_ms) >= HEALTH_POLL_INTERVAL_MS {
+            last_health_poll_ms = now_ms;
+            tel_agg.ram_used_mib = (budget.total_used() / MIB).min(usize::from(u16::MAX)) as u16;
+            if !headless {
+                if let Ok(millic) = hw_read_thermal_millic(None) {
+                    tel_agg.thermal_c = (millic as f32) / 1_000.0;
+                    if millic >= THERMAL_CAUTION_MILLIC {
+                        eprintln!(
+                            "sp16live: THERMAL CAUTION {:.1} C (>= 80.0 C)",
+                            tel_agg.thermal_c
+                        );
+                    }
+                }
+                if let Ok(true) = hw_read_usb_overcurrent(None, USB_OVERCURRENT_GPIO_LINE) {
+                    eprintln!("sp16live: USB-A OVER-CURRENT FAULT DETECTED (USBPWR_OC)");
+                }
+            }
+        }
+
+        // H. Periodic background `Autosave` (60 s idle / 5 min playing) when dirty & unlocked!
+        let autosave_interval = if model.is_playing() {
+            AUTOSAVE_PLAYING_INTERVAL_MS
+        } else {
+            AUTOSAVE_IDLE_INTERVAL_MS
+        };
+        if !headless
+            && model.is_dirty()
+            && !model.pro_dj_link().stage_lock
+            && now_ms.saturating_sub(last_autosave_ms) >= autosave_interval
+        {
+            last_autosave_ms = now_ms;
+            if atomic_fs
+                .save_bundle_and_mark(&mut model, &autosave_path)
+                .is_ok()
+            {
+                model.mark_saved();
+                eprintln!("sp16live: periodic autosave committed");
+            }
+        }
+
+        // Off-RT drains: retired objects, CLAP main-thread callbacks, BPM analysis.
+        while let Some(obj) = core0_retired_ring.try_pop() {
+            drop(obj);
+        }
+        let _ = core0_clap_pool.pump_all_main_thread_callbacks();
+        let _ = core0_clap_pool.sweep_quarantined(
+            &mut clap_quarantine_ledger,
+            budget.as_ref(),
+            16 * MIB,
+        );
+        while let Some(chunk) = core0_bpm_ring.try_pop() {
+            offrt_bpm.push_samples(&chunk);
+        }
+        if let Some(est) = offrt_bpm.analyze() {
+            let _ = ui_audio_ring.try_push(RtCommand::SetDetectedInputBpm(Some(est.bpm)));
+        }
+
+        // I. Forward model deltas to Core 3 AudioEngine & publish focus/slice/config to Core 2.
+        bridge.sync_diff(
+            &model,
+            &ui_audio_ring,
+            &audio_ctrl,
+            &clap_registry,
+            &shared_dac_target,
+            headless,
+        );
         rt_focus.store(model.focus());
         is_touch_cal_active.store(
             model.active_screen() == ScreenId::TouchCal,
             Ordering::Release,
         );
+        let seq_page = (ui_state.seq_selected_step / 16).min(3);
+        shared_panel_cfg.update(&model, seq_page, latest_rt_tel.live_rec_active);
+        if let Ok(mut slice_guard) = shared_slice_markers.try_lock() {
+            let cur_track = model.track(model.focus().focused_rack, model.focus().selected_track);
+            if *slice_guard != cur_track.slice_markers {
+                *slice_guard = cur_track.slice_markers.clone();
+            }
+        }
 
-        // E. Drain latest RT telemetry from Core 3.
+        // J. Drain latest RT telemetry from Core 3 and build stereo peak-hold `TelemetrySnapshot`.
         while let Some(tel) = telemetry_ring.try_pop() {
             latest_rt_tel = tel;
             seen_rt_tel = true;
         }
-
+        tel_agg.ram_used_mib = (budget.total_used() / MIB).min(usize::from(u16::MAX)) as u16;
         let snap = model.snapshot();
         let ui_tel = if seen_rt_tel {
-            rt_to_ui_telemetry(&latest_rt_tel)
+            tel_agg.build(&latest_rt_tel, &model)
         } else {
-            TelemetrySnapshot::from_snapshot(&snap)
+            let mut t = TelemetrySnapshot::from_snapshot(&snap);
+            t.ram_used_mib = tel_agg.ram_used_mib;
+            t.thermal_c = tel_agg.thermal_c;
+            t
         };
 
-        // F. Project RenderPlan via pure `sp16_ui::view_with_telemetry` and publish LampFrame.
-        let plan = view_with_telemetry(&snap, &ui_tel);
+        // K. Render expressive `LampRules` LED choreography and publish to Core 2!
+        if let Some((pad_idx, vel)) = shared_panel_cues.take_pad_hit() {
+            lamp_rules.trigger_pad_flash(pad_idx, vel, now_ms);
+        }
+        let cue_flags = shared_panel_cues.flags.load(Ordering::Relaxed);
+        let held_step_raw = shared_panel_cues.held_step.load(Ordering::Relaxed);
+        let lamp_ctx = LampDynamicContext {
+            now_ms,
+            playhead_step: ui_tel.playhead_step,
+            seq_page,
+            held_step: if held_step_raw < 16 {
+                Some(held_step_raw)
+            } else {
+                None
+            },
+            scene_held: (cue_flags & 0x01) != 0,
+            track_held: (cue_flags & 0x02) != 0,
+            pattern_held: (cue_flags & 0x04) != 0,
+            mute_held: (cue_flags & 0x08) != 0,
+            live_rec_active: latest_rt_tel.live_rec_active,
+            afs_overload: afs_overload_flag.load(Ordering::Relaxed),
+            strip_contact: (cue_flags & 0x10) != 0,
+            strip_pos_01: f32::from(shared_panel_cues.strip_pos.load(Ordering::Relaxed)) / 127.0,
+            hard_mute: pending_exit_target.is_some(),
+            standby_req: pending_exit_target == Some("poweroff"),
+        };
+        let choreographed_lamp = lamp_rules.render(&model, &lamp_ctx);
         if let Ok(mut lamp_guard) = shared_lamp.try_lock() {
-            *lamp_guard = plan.lamp_frame;
+            *lamp_guard = choreographed_lamp;
         }
 
-        // G. Rasterize 800×480 RGBA8888 and present to HwDisplay (DRM/KMS or fb0).
-        damage.clear();
-        damage.mark_full_screen();
-        let _ = rasterizer.submit(&plan, damage.rects());
-        if let Some(display) = hw_display.as_mut() {
-            let _ = display.present_rgba8888(rasterizer.framebuffer());
+        // L. Project RenderPlan via pure `sp16_ui::view_ui` and submit via `FrameDiff` + `Gles2Runtime`!
+        //    Zero-damage idle frames are skipped completely (NO present call on idle!), and
+        //    partial-damage frames present ONLY their dirty rectangles to the DRM dumb buffer.
+        let plan = view_ui(&snap, &ui_tel, &ui_state);
+        if let Ok(frame_out) = gles_runtime.submit_plan(&plan) {
+            if !frame_out.skipped_idle {
+                if let Some(display) = hw_display.as_mut() {
+                    let damage = frame_out.damage.rects();
+                    let full_dirty =
+                        damage.len() > HW_MAX_DIRTY_RECTS || damage.contains(&RectI16::FULL_SCREEN);
+                    if full_dirty {
+                        // Full-dirty frames take the classic full-frame present path.
+                        let _ = display.present_rgba8888(gles_runtime.framebuffer());
+                    } else {
+                        // Partial damage: convert the validated screen-clamped `RectI16`
+                        // damage list into `HwDirtyRect`s (age-2 double-buffer sync rects
+                        // are added inside the HAL) for a dirty-rect present.
+                        let mut rects = [HwDirtyRect {
+                            x: 0,
+                            y: 0,
+                            w: 0,
+                            h: 0,
+                        }; HW_MAX_DIRTY_RECTS];
+                        let mut rect_count = 0usize;
+                        for r in damage {
+                            if rect_count >= HW_MAX_DIRTY_RECTS {
+                                break;
+                            }
+                            rects[rect_count] = HwDirtyRect {
+                                x: r.x.max(0) as u16,
+                                y: r.y.max(0) as u16,
+                                w: r.w,
+                                h: r.h,
+                            };
+                            rect_count += 1;
+                        }
+                        let _ = display.present_rgba8888_dirty(
+                            gles_runtime.framebuffer(),
+                            &rects[..rect_count],
+                        );
+                    }
+                }
+            }
         }
 
-        // H. Optional real 800×480 PNG screenshot capture (`--capture-dir`).
+        // M. Optional real 800×480 PNG screenshot capture (`--capture-dir`).
         if let Some(cap_dir) = opts.capture_dir.as_deref() {
             let maybe_cap = match (snap.active_screen, frames_rendered) {
                 (ScreenId::Home, f) if !captured_screens[0] && (!headless || f >= 2) => {
@@ -1351,7 +5136,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                 _ => None,
             };
             if let Some((slot, fname)) = maybe_cap {
-                if save_capture_png(cap_dir, fname, rasterizer.framebuffer()).is_ok() {
+                if save_capture_png(cap_dir, fname, gles_runtime.framebuffer()).is_ok() {
                     captured_screens[slot] = true;
                     captures_written += 1;
                 }
@@ -1371,30 +5156,46 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
 
         // Pace Core 0 UI loop (~30 Hz live, ~60 Hz headless so 20 frames finishes swiftly).
         let sleep_ms = if headless { 16 } else { 33 };
-        std::thread::sleep(Duration::from_millis(sleep_ms));
+        thread::sleep(Duration::from_millis(sleep_ms));
     }
 
-    // 11. Clean Shutdown Sequence:
+    // 13. Clean Shutdown Sequence:
     //     - Signal standby bit (`poweroff` -> TX[103]=1, `menu` -> TX[103]=0) & stop threads.
-    //     - Join Core 3 (`RED-09` ALSA close) & Core 2 (HardMute TX[102]=1 + close).
-    //     - Persist PlatformConfig + autosave.sixteen via AtomicFs.
-    //     - Drop HwDisplay (`DRM_IOCTL_DROP_MASTER`).
-    //     - Write `/run/sp16-next` if exit requested via PowerSheet.
+    //     - Join Core 3 (`RED-09` slave-first ALSA close), Core 2 (`close_with_standby`),
+    //       Core 2 `sp16-midi`, & Pro DJ Link.
+    //     - Release `GPIO_V2` output lines (`MIDI_PASS=0`).
+    //     - Persist `PlatformConfig` + `autosave.sixteen` via `AtomicFs` & clear `ResumeGuard`.
+    //     - Drop `HwDisplay` (`DRM_IOCTL_DROP_MASTER`).
+    //     - Write `/run/sp16-next` atomically if exit requested.
     if pending_exit_target == Some("poweroff") {
         shutdown_standby_ack.store(true, Ordering::Release);
     }
     shutdown.store(true, Ordering::Release);
     let _ = audio_handle.join();
     let _ = panel_handle.join();
+    let _ = midi_handle.join();
+    if let Some(h) = pdjl_handle {
+        let _ = h.join();
+    }
+    drop(disk_streamers);
+
+    if !headless {
+        hw_gpio_release_all();
+    }
 
     let _ = model.config().save_atomic(&config_path);
-    let autosaved = atomic_fs.save_bundle(&model, &autosave_path).is_ok();
-    if !autosaved {
+    let autosaved = atomic_fs
+        .save_bundle_and_mark(&mut model, &autosave_path)
+        .is_ok();
+    if autosaved {
+        model.mark_saved();
+    } else {
         eprintln!(
             "sp16live: autosave skipped or blocked (stage_lock={})",
             model.pro_dj_link().stage_lock
         );
     }
+    let _ = ResumeGuard::mark_healthy(&opts.data_dir);
 
     // Release DRM master cleanly before signaling sp16-app-init.sh.
     drop(hw_display);
@@ -1416,15 +5217,307 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
     };
 
     eprintln!(
-        "sp16live: live runtime stopped cleanly (frames={}, audio_blocks={}, xruns={}, captures={}, autosaved={})",
+        "sp16live: live runtime stopped cleanly (frames={}, audio_blocks={}, xruns={}, captures={}, autosaved={}, idle_skipped={})",
         summary.frames_rendered,
         summary.audio_blocks_processed,
         summary.alsa_xruns,
         summary.captures_written,
-        summary.autosaved
+        summary.autosaved,
+        gles_runtime.idle_frames_skipped()
     );
 
     Ok(summary)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_ui_effects(
+    fx: UiEffects,
+    data_dir: &Path,
+    config_path: &Path,
+    projects_dir: &Path,
+    plugins_dir: &Path,
+    model: &mut AppModel,
+    atomic_fs: &AtomicFs,
+    budget: &Arc<MemoryBudget>,
+    ui_audio_ring: &RtRing<RtCommand, 256>,
+    shared_touch_cal: &Mutex<TouchCalibration>,
+    clap_registry: &mut BTreeMap<FxDescriptorId, DiscoveredClapPlugin>,
+    clap_quarantine_ledger: &mut ClapQuarantineLedger,
+    pending_exit_target: &mut Option<&'static str>,
+    headless: bool,
+) {
+    if fx.request_panic {
+        let _ = ui_audio_ring.try_push(RtCommand::GlobalPanic);
+    }
+    if fx.save_config {
+        let cur_cfg = *model.config();
+        if !headless {
+            apply_backlight_gracefully(cur_cfg.backlight_level);
+            let _ = hw_gpio_set_limiter(cur_cfg.analog_limiter);
+            let _ = hw_gpio_set_midi_pass(cur_cfg.midi_pass);
+        }
+        if let Ok(mut guard) = shared_touch_cal.lock() {
+            *guard = cur_cfg.touch_calibration;
+        }
+        let _ = cur_cfg.save_atomic(config_path);
+    }
+    if fx.request_prophet6_ping_cal {
+        let _ = ui_audio_ring.try_push(RtCommand::StartProphet6PingCal);
+    }
+    if fx.request_clap_rescan {
+        let mut dirs = vec![plugins_dir.to_path_buf()];
+        // Bootmenu USB stick plugin directory (`$BOOTMENU_STICK/Plugins`) when exported by
+        // Tristan's bootmenu (`BOOT-CONTRACT v0.2`): scanned alongside the data `plugins/`.
+        if let Some(stick) = std::env::var_os("BOOTMENU_STICK") {
+            let stick_plugins = PathBuf::from(stick).join("Plugins");
+            if !stick_plugins.as_os_str().is_empty() && stick_plugins.is_dir() {
+                dirs.push(stick_plugins);
+            }
+        }
+        dirs.push(PathBuf::from("/usr/lib/clap"));
+        let (found, quarantined) =
+            rescan_clap_plugins_with_quarantine(&dirs, budget, clap_quarantine_ledger);
+        clap_registry.clear();
+        for item in found {
+            let id = item.descriptor.descriptor_id();
+            model.dispatch(Command::RegisterClapPlugin(item.descriptor.clone()));
+            clap_registry.insert(id, item);
+        }
+        eprintln!(
+            "sp16live: CLAP rescan complete (verified={}, quarantined={})",
+            clap_registry.len(),
+            quarantined
+        );
+    }
+    if fx.request_browser_refresh || fx.request_usb_rescan {
+        let b = model.sample_browser();
+        let entries = scan_browser_directory(
+            data_dir,
+            b.root,
+            &b.current_path,
+            b.sort_order,
+            &b.search_query,
+            true,
+        );
+        model.dispatch(Command::SetBrowserEntries(entries));
+    }
+    if fx.request_project_save {
+        let dest = projects_dir.join("autosave.sixteen");
+        if atomic_fs.save_bundle_and_mark(model, &dest).is_ok() {
+            model.mark_saved();
+            let entries = scan_projects_dir(projects_dir);
+            model.dispatch(Command::SetProjectBrowserEntries {
+                root_dir: projects_dir.to_string_lossy().into_owned(),
+                entries,
+            });
+        }
+    }
+    if fx.request_prj_import {
+        let prj_dir = projects_dir.join("import.prj");
+        let zip_file = projects_dir.join("import.sp16");
+        if prj_dir.exists() {
+            let _ = import_pioneer_prj_into(model, &prj_dir);
+        } else if zip_file.is_file() {
+            if let Ok(loaded) = import_pioneer_sp16_zip(&zip_file, PRJ_MAX_INFLATE_BYTES) {
+                let _ = model.try_replace_project(loaded);
+            }
+        }
+    }
+    if fx.request_prj_export {
+        let out_dir = projects_dir.join("export.prj");
+        if let Ok(report) = export_pioneer_prj(model, &out_dir) {
+            model.dispatch(Command::RecordPrjReport(report));
+        }
+        let zip_out = projects_dir.join("export.sp16");
+        let samples_dir = data_dir.join("samples");
+        let _ = export_pioneer_sp16_zip(model, &zip_out, Some(&samples_dir));
+    }
+    if fx.request_offline_render {
+        let _ = execute_offline_render(data_dir, model, budget);
+    }
+    if let Some(target) = fx.write_next_target {
+        *pending_exit_target = Some(target);
+    }
+}
+
+fn dispatch_panel_gesture(
+    gest: PanelGestureEvent,
+    router: &InputRouter,
+    active_mods: u16,
+    pad_mode: PadMode,
+    shift_held: bool,
+    seq_page: u8,
+    ui_tx: &SyncSender<Core2Event>,
+) {
+    match gest {
+        PanelGestureEvent::Tap(ControlId::StepBtn(step_local)) => {
+            let abs_step = seq_page * 16 + step_local;
+            let _ = ui_tx.try_send(Core2Event::Ui(UiMsg::ToggleSeqStep(abs_step)));
+        }
+        PanelGestureEvent::DoubleTap(ControlId::TrackBtn) => {
+            let _ = ui_tx.try_send(Core2Event::Ui(UiMsg::NavScreen(ScreenId::TrackView)));
+        }
+        PanelGestureEvent::DoubleTap(ControlId::SceneBtn) => {
+            let _ = ui_tx.try_send(Core2Event::Ui(UiMsg::NavScreen(ScreenId::Mixer)));
+        }
+        PanelGestureEvent::DoubleTap(ControlId::PatternBtn) => {
+            let _ = ui_tx.try_send(Core2Event::Ui(UiMsg::NavScreen(ScreenId::Sequencer)));
+        }
+        PanelGestureEvent::LongPress(ControlId::StepBtn(step_local)) => {
+            let abs_step = seq_page * 16 + step_local;
+            let _ = ui_tx.try_send(Core2Event::Ui(UiMsg::SelectSeqStep(abs_step)));
+        }
+        PanelGestureEvent::LongPress(ControlId::StripModeBtn) => {
+            let _ = ui_tx.try_send(Core2Event::Ui(UiMsg::OpenTouchStripScreen));
+        }
+        PanelGestureEvent::Tap(control)
+        | PanelGestureEvent::DoubleTap(control)
+        | PanelGestureEvent::LongPress(control) => {
+            if let Some(action) =
+                router.resolve(control, GestureTrigger::Tap, active_mods, pad_mode)
+            {
+                let _ = ui_tx.try_send(Core2Event::Ui(UiMsg::Surface(action)));
+            } else if control == ControlId::SelectorPush && !shift_held {
+                let _ = ui_tx.try_send(Core2Event::Ui(UiMsg::SelectorPush));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_incoming_midi(
+    fresh: MidiMessage,
+    selected_track: TrackId,
+    clock_rx: bool,
+    now_us: u64,
+    clock_prev_us: &mut u64,
+    clock_ema_us: &mut f64,
+    rack_sends: &mut [(f32, f32); RACK_COUNT],
+    cmd_tx: &RtRing<RtCommand, 128>,
+) {
+    match fresh {
+        MidiMessage::NoteOn {
+            ch,
+            note,
+            vel: vel @ 1..=u8::MAX,
+        } => {
+            let rack = RackId::clamped(ch);
+            let track = if (36..=51).contains(&note) {
+                TrackId::clamped(note - 36)
+            } else {
+                selected_track
+            };
+            let pitch = if (36..=51).contains(&note) {
+                0i8
+            } else {
+                (i16::from(note) - 60).clamp(-48, 48) as i8
+            };
+            let _ = cmd_tx.try_push(RtCommand::TriggerTrack {
+                rack,
+                track,
+                velocity: vel.min(127),
+                pitch_semitones: pitch,
+                sample_offset: 0,
+            });
+        }
+        MidiMessage::NoteOff { ch, note, .. } | MidiMessage::NoteOn { ch, note, vel: 0 } => {
+            let track = if (36..=51).contains(&note) {
+                TrackId::clamped(note - 36)
+            } else {
+                selected_track
+            };
+            let _ = cmd_tx.try_push(RtCommand::ReleaseTrack {
+                rack: RackId::clamped(ch),
+                track,
+            });
+        }
+        MidiMessage::ControlChange { ch, cc, val } => {
+            let rack = RackId::clamped(ch);
+            let r_idx = rack.index();
+            let norm = f32::from(val.min(127)) / 127.0;
+            match cc {
+                7 => {
+                    let _ = cmd_tx.try_push(RtCommand::SetTrackGain {
+                        rack,
+                        track: selected_track,
+                        gain: norm * 1.5,
+                    });
+                }
+                10 => {
+                    let _ = cmd_tx.try_push(RtCommand::SetTrackPan {
+                        rack,
+                        track: selected_track,
+                        pan: norm * 2.0 - 1.0,
+                    });
+                }
+                74 => {
+                    let cutoff_hz = 60.0 * (20_000.0f32 / 60.0).powf(norm);
+                    let _ = cmd_tx.try_push(RtCommand::SetTrackFilter {
+                        rack,
+                        track: selected_track,
+                        mode: SvfMode::LowPass,
+                        cutoff_hz,
+                        resonance: 0.2,
+                    });
+                }
+                91 => {
+                    rack_sends[r_idx].0 = norm;
+                    let _ = cmd_tx.try_push(RtCommand::SetTrackSends {
+                        rack,
+                        track: selected_track,
+                        send_a: rack_sends[r_idx].0,
+                        send_b: rack_sends[r_idx].1,
+                    });
+                }
+                93 => {
+                    rack_sends[r_idx].1 = norm;
+                    let _ = cmd_tx.try_push(RtCommand::SetTrackSends {
+                        rack,
+                        track: selected_track,
+                        send_a: rack_sends[r_idx].0,
+                        send_b: rack_sends[r_idx].1,
+                    });
+                }
+                120 | 123 => {
+                    let _ = cmd_tx.try_push(RtCommand::GlobalPanic);
+                }
+                _ => {}
+            }
+        }
+        MidiMessage::ProgramChange { ch, program } => {
+            let _ = cmd_tx.try_push(RtCommand::QueuePatternLaunch {
+                scope: SeqLaunchScope::Rack(RackId::clamped(ch)),
+                pattern: PatternId::clamped(program & 0x0F),
+                quantize: LaunchQuantize::Bar,
+            });
+        }
+        MidiMessage::Clock => {
+            if clock_rx {
+                if *clock_prev_us > 0 {
+                    let dt = now_us.saturating_sub(*clock_prev_us) as f64;
+                    if (5_000.0..=150_000.0).contains(&dt) {
+                        *clock_ema_us = if *clock_ema_us <= 0.0 {
+                            dt
+                        } else {
+                            *clock_ema_us * 0.85 + dt * 0.15
+                        };
+                        // 24 PPQN -> 1 quarter note = 24 * dt_us -> BPM = 60_000_000 / (24 * dt_us).
+                        let bpm_x100 = (250_000_000.0 / *clock_ema_us).round() as u32;
+                        if (2_000..=30_000).contains(&bpm_x100) {
+                            let _ = cmd_tx.try_push(RtCommand::SetBpmX100(bpm_x100));
+                        }
+                    }
+                }
+                *clock_prev_us = now_us;
+            }
+        }
+        MidiMessage::Start | MidiMessage::Continue => {
+            let _ = cmd_tx.try_push(RtCommand::Play);
+        }
+        MidiMessage::Stop => {
+            let _ = cmd_tx.try_push(RtCommand::Stop);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1436,7 +5529,7 @@ mod tests {
     static LIVE_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
     #[test]
-    fn tdm16_packer_scrubs_non_finite_and_clamps_s16le() {
+    fn tdm16_and_s24_packers_apply_dac_stage_polarity_gain_and_tpdf_dither() {
         let mut out = BlockOutput::silent();
         out.tdm[0][0] = 1.0;
         out.tdm[1][0] = -1.0;
@@ -1446,13 +5539,306 @@ mod tests {
         out.tdm[5][0] = -2.5;
 
         let mut pcm = [0i16; AUDIO_BLOCK_FRAMES * TDM_CHANNELS];
-        pack_tdm16_s16le(&out, &mut pcm);
-        assert_eq!(pcm[0], 32_767);
-        assert_eq!(pcm[1], -32_767);
-        assert_eq!(pcm[2], 0);
-        assert_eq!(pcm[3], 0);
-        assert_eq!(pcm[4], 32_767);
-        assert_eq!(pcm[5], -32_767);
+        let mut dither = TpdfDither::seeded(TPDF_SEED_TDM);
+        pack_tdm16_s16le(&out, &mut pcm, &mut dither);
+
+        // `-0.5f` DAC stage: +1.0 -> -16383.5, -1.0 -> +16383.5 (180° polarity inversion),
+        // NaN/Inf -> silence, out-of-range -> clamped then inverted. Bounded TPDF dither
+        // tolerance: every sample within `<= 2 LSB` of the exact `-0.5x` target.
+        let target_full_neg = (1.0f32 * OUTPUT_STAGE_GAIN * 32_767.0).round() as i32;
+        let target_full_pos = (-OUTPUT_STAGE_GAIN * 32_767.0).round() as i32;
+        assert!((i32::from(pcm[0]) - target_full_neg).abs() <= 2);
+        assert!((i32::from(pcm[1]) - target_full_pos).abs() <= 2);
+        assert!(
+            pcm[0] < 0,
+            "positive input must invert polarity (pcm[0]={})",
+            pcm[0]
+        );
+        assert!(
+            pcm[1] > 0,
+            "negative input must invert polarity (pcm[1]={})",
+            pcm[1]
+        );
+        assert!(
+            pcm[2].abs() <= 1,
+            "NaN scrub + 1 LSB TPDF stays within +-1 LSB"
+        );
+        assert!(
+            pcm[3].abs() <= 1,
+            "Inf scrub + 1 LSB TPDF stays within +-1 LSB"
+        );
+        assert!((i32::from(pcm[4]) - target_full_neg).abs() <= 2);
+        assert!((i32::from(pcm[5]) - target_full_pos).abs() <= 2);
+
+        let mut l_in = [0.0f32; AUDIO_BLOCK_FRAMES];
+        let mut r_in = [0.0f32; AUDIO_BLOCK_FRAMES];
+        l_in[0] = 0.5;
+        r_in[0] = -0.5;
+        l_in[1] = f32::NAN;
+        r_in[1] = 2.0;
+        let mut s24 = [0i32; AUDIO_BLOCK_FRAMES * 2];
+        let mut dither24 = TpdfDither::seeded(TPDF_SEED_PHONES);
+        pack_stereo_s24_le(&l_in, &r_in, &mut s24, &mut dither24);
+
+        // S24 quantization targets under the same `-0.5f` stage (0.5 -> -0.25, -0.5 -> +0.25,
+        // NaN -> silence, 2.0 -> clamp 1.0 -> -0.5), each within `<= 2 LSB` after TPDF dither.
+        let lsb24 = 1.0f32 / 8_388_608.0;
+        assert!(((s24[0] as f32) * lsb24 + 0.25).abs() <= 2.0 * lsb24 + 1e-9);
+        assert!(((s24[1] as f32) * lsb24 - 0.25).abs() <= 2.0 * lsb24 + 1e-9);
+        assert!(s24[2].abs() <= 1);
+        assert!(((s24[3] as f32) * lsb24 + 0.5).abs() <= 2.0 * lsb24 + 1e-9);
+
+        // Full unpack round-trip keeps the polarity-inverted signal within `<= 2 LSB`.
+        let mut l_out = [0.0f32; AUDIO_BLOCK_FRAMES];
+        let mut r_out = [0.0f32; AUDIO_BLOCK_FRAMES];
+        let peak = unpack_stereo_s24_le(&s24, &mut l_out, &mut r_out);
+        assert!((l_out[0] + 0.25).abs() <= 2.0 * lsb24 + 1e-9);
+        assert!((r_out[0] - 0.25).abs() <= 2.0 * lsb24 + 1e-9);
+        assert!(
+            l_out[1].abs() <= lsb24 + 1e-9,
+            "scrubbed NaN stays within 1 LSB of silence"
+        );
+        assert!((r_out[1] + 0.5).abs() <= 2.0 * lsb24 + 1e-9);
+        assert!(
+            peak > 0.4,
+            "peak after -6.02 dB stage must stay audible (peak={peak})"
+        );
+
+        // Determinism: identical input + identical xorshift32 state -> bit-identical output.
+        let mut pcm2 = [0i16; AUDIO_BLOCK_FRAMES * TDM_CHANNELS];
+        let mut dither2 = TpdfDither::seeded(TPDF_SEED_TDM);
+        pack_tdm16_s16le(&out, &mut pcm2, &mut dither2);
+        assert_eq!(pcm, pcm2);
+    }
+
+    #[test]
+    fn tpdf_dither_is_bounded_triangular_and_deterministic() {
+        let mut d = TpdfDither::seeded(TPDF_SEED_TDM);
+        assert_eq!(TpdfDither::seeded(0).state_snapshot(), 0x9E37_79B9);
+        let mut min = f32::MAX;
+        let mut max = f32::MIN;
+        let mut non_uniform = false;
+        for _ in 0..4_096 {
+            let v = d.next_lsb();
+            assert!(v.is_finite());
+            assert!(
+                (-1.0..1.0).contains(&v),
+                "TPDF must stay within [-1, 1) LSB (v={v})"
+            );
+            min = min.min(v);
+            max = max.max(v);
+            // A 1 LSB triangular distribution must produce near-boundary samples.
+            if v > 0.8 || v < -0.8 {
+                non_uniform = true;
+            }
+        }
+        assert!(
+            min < -0.5 && max > 0.5,
+            "triangular amplitude must span the LSB (min={min}, max={max})"
+        );
+        assert!(non_uniform, "triangular tails must be reachable");
+
+        // Advancing state decorrelates consecutive streams with the same seed.
+        let mut a = TpdfDither::seeded(TPDF_SEED_PHONES);
+        let mut b = TpdfDither::seeded(TPDF_SEED_PHONES);
+        let first = a.next_lsb();
+        let second = b.next_lsb();
+        assert_eq!(first, second);
+        assert!(a.next_lsb() != second);
+    }
+
+    #[test]
+    fn rawmidi_classification_uses_proc_asound_card_ids() {
+        // Card index parsing from `/dev/snd/midiC{card}D{device}` node names.
+        assert_eq!(midi_card_index_from_dev_name("midiC0D0"), Some(0));
+        assert_eq!(midi_card_index_from_dev_name("midiC3D1"), Some(3));
+        assert_eq!(midi_card_index_from_dev_name("midiC12D0"), Some(12));
+        assert_eq!(midi_card_index_from_dev_name("controlC0"), None);
+        assert_eq!(midi_card_index_from_dev_name("midiXD0"), None);
+        assert_eq!(midi_card_index_from_dev_name("midiCxD0"), None);
+
+        // DIN = SP-16 UART-MIDI card ids (`imxaudiomidi` / `imx*` / `sp16*`), case-insensitive.
+        assert!(midi_card_id_is_din("imxaudiomidi"));
+        assert!(midi_card_id_is_din("IMXAudioMIDI"));
+        assert!(midi_card_id_is_din("imx"));
+        assert!(midi_card_id_is_din("sp16uart"));
+        assert!(midi_card_id_is_din("  imxaudiomidi\n"));
+
+        // USB = every other vendor card id (never a hardcoded `midiC0D0` device index!).
+        assert!(!midi_card_id_is_din("UA33"));
+        assert!(!midi_card_id_is_din("UMOne"));
+        assert!(!midi_card_id_is_din("ak4458audio"));
+        assert!(!midi_card_id_is_din("ak4452audio"));
+        assert!(!midi_card_id_is_din(""));
+        assert!(!midi_card_id_is_din("PioneerDJ"));
+    }
+
+    #[test]
+    fn prodjlink_eth0_discovery_parses_fib_trie_and_falls_back_to_link_local() {
+        // Link-local segment preferred over any other local host address.
+        let fib = " |-- 127.0.0.1\n|     /32 host LOCAL\n|-- 169.254.16.16\n|     /32 host LOCAL\n|-- 198.51.100.3\n|     /32 host LOCAL\n";
+        assert_eq!(parse_fib_trie_local_ipv4(fib), Some([169, 254, 16, 16]));
+
+        // No link-local present: first non-loopback host address wins (RFC 5737 TEST-NET
+        // vector keeps the clean-room audit free of any RFC 1918 literal).
+        let fib2 = "|-- 127.0.0.1\n|  /32 host LOCAL\n|-- 192.0.2.3\n|  /32 host LOCAL\n";
+        assert_eq!(parse_fib_trie_local_ipv4(fib2), Some([192, 0, 2, 3]));
+
+        // Loopback / unspecified / garbage are never selected.
+        assert_eq!(
+            parse_fib_trie_local_ipv4("  |-- 127.0.0.1\n  /32 host LOCAL"),
+            None
+        );
+        assert_eq!(
+            parse_fib_trie_local_ipv4("  |-- 0.0.0.0\n  /32 host LOCAL"),
+            None
+        );
+        assert_eq!(parse_fib_trie_local_ipv4("not a trie at all"), None);
+        assert_eq!(parse_fib_trie_local_ipv4("|-- 300.1.2.3"), None);
+        assert_eq!(parse_fib_trie_local_ipv4("|-- 1.2.3.4.5"), None);
+
+        // The public discovery entry point NEVER returns an RFC 1918 constant: without
+        // eth0 it must fall back to the canonical link-local `169.254.16.16`.
+        let ip = discover_eth0_ipv4();
+        assert_ne!(ip, [127, 0, 0, 1]);
+        if ip != PRODJLINK_LINKLOCAL_IPV4 {
+            assert!(
+                ip[0] != 192 && ip[0] != 172 && !(ip[0] == 10),
+                "no hardcoded RFC1918 allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn encoder_accel_disables_under_shift_and_accelerates_fast_turns() {
+        let mut accel = EncoderAccel::new();
+        assert_eq!(accel.apply(0, 1, 100, false), 1); // first turn
+        assert_eq!(accel.apply(0, 1, 108, false), 8); // 8 ms -> 8x flick
+        assert_eq!(accel.apply(0, 1, 128, false), 4); // 20 ms -> 4x fast
+        assert_eq!(accel.apply(0, 1, 178, false), 2); // 50 ms -> 2x medium
+        assert_eq!(accel.apply(0, 1, 280, false), 1); // 102 ms -> 1x slow
+                                                      // Under SHIFT, even a 5 ms flick stays strictly 1x fine precision!
+        assert_eq!(accel.apply(0, 1, 285, true), 1);
+    }
+
+    #[test]
+    fn gesture_fsm_supports_tap_hold_combo_double_tap_and_home_zero_timer() {
+        let mut fsm = PanelGestureState::new();
+        // HomeBtn fires immediately on press (INV-V3-04), zero long-press.
+        assert_eq!(
+            fsm.on_edge(
+                ButtonEdge {
+                    control: ControlId::HomeBtn,
+                    pressed: true,
+                },
+                100,
+            ),
+            Some(PanelGestureEvent::Tap(ControlId::HomeBtn))
+        );
+        let mut lp = [None; 4];
+        assert_eq!(fsm.poll_long_presses(2_000, &mut lp), 0);
+
+        // Modifier hold consumed by combo emits no tap on release.
+        assert_eq!(
+            fsm.on_edge(
+                ButtonEdge {
+                    control: ControlId::SceneBtn,
+                    pressed: true,
+                },
+                200,
+            ),
+            None
+        );
+        assert!(fsm.is_held_modifier(ControlId::SceneBtn));
+        fsm.consume_modifier(ControlId::SceneBtn);
+        assert_eq!(
+            fsm.on_edge(
+                ButtonEdge {
+                    control: ControlId::SceneBtn,
+                    pressed: false,
+                },
+                550,
+            ),
+            None
+        );
+
+        // Unconsumed double-tap on TrackBtn emits Tap then DoubleTap.
+        let _ = fsm.on_edge(
+            ButtonEdge {
+                control: ControlId::TrackBtn,
+                pressed: true,
+            },
+            1_000,
+        );
+        assert_eq!(
+            fsm.on_edge(
+                ButtonEdge {
+                    control: ControlId::TrackBtn,
+                    pressed: false,
+                },
+                1_050,
+            ),
+            Some(PanelGestureEvent::Tap(ControlId::TrackBtn))
+        );
+        let _ = fsm.on_edge(
+            ButtonEdge {
+                control: ControlId::TrackBtn,
+                pressed: true,
+            },
+            1_150,
+        );
+        assert_eq!(
+            fsm.on_edge(
+                ButtonEdge {
+                    control: ControlId::TrackBtn,
+                    pressed: false,
+                },
+                1_200,
+            ),
+            Some(PanelGestureEvent::DoubleTap(ControlId::TrackBtn))
+        );
+    }
+
+    #[test]
+    fn prodjlink_beatgrid_steering_and_5s_peer_expiry_work() {
+        assert_eq!(compute_beatgrid_steered_bpm_x100(12_800, 0.0), 12_800);
+        assert!(compute_beatgrid_steered_bpm_x100(12_800, 50.0) > 12_800);
+        assert!(compute_beatgrid_steered_bpm_x100(12_800, -50.0) < 12_800);
+        // Bounded to +/- 2.00 BPM even on huge error spikes.
+        assert_eq!(compute_beatgrid_steered_bpm_x100(12_800, 10_000.0), 13_000);
+
+        let mut peers = BTreeMap::new();
+        peers.insert(1u8, 1_000_000u64);
+        peers.insert(2u8, 4_500_000u64);
+        let expired = prune_expired_peers(&mut peers, 6_500_000u64);
+        assert_eq!(expired, 1);
+        assert!(!peers.contains_key(&1));
+        assert!(peers.contains_key(&2));
+    }
+
+    #[test]
+    fn midi_out_encoding_matches_wire_spec() {
+        assert_eq!(
+            encode_midi_out_event(MidiOutEvent::NoteOn {
+                channel: 2,
+                note: 60,
+                velocity: 110,
+                sample_offset: 0,
+            }),
+            ([0x92, 60, 110, 0, 0, 0, 0, 0, 0, 0, 0, 0], 3)
+        );
+        assert_eq!(
+            encode_midi_out_event(MidiOutEvent::Clock { sample_offset: 0 }),
+            ([0xF8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 1)
+        );
+        assert_eq!(
+            encode_midi_out_event(MidiOutEvent::SongPositionPointer { beats_16th: 130 }),
+            ([0xF2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0], 3)
+        );
+        assert_eq!(
+            encode_midi_out_event(MidiOutEvent::SongPosition { beats16: 130 }),
+            ([0xF2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0], 3)
+        );
     }
 
     #[test]
@@ -1509,5 +5895,384 @@ mod tests {
         assert!(reloaded.is_ok(), "autosave reload failed: {reloaded:?}");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn core2_event_dsf_drive_is_absolute_and_plock_accumulates_relatively() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+
+        // 1. Absolute DsfDrive pot: turning DOWN from 0.85 -> 0.75 decreases drive monotonically!
+        let _ = apply_core2_event(Core2Event::SetDsfDrive(0.85), &mut model, &mut ui);
+        assert!((model.prophet6().drive - 0.85).abs() < 1e-4);
+        let _ = apply_core2_event(Core2Event::SetDsfDrive(0.75), &mut model, &mut ui);
+        assert!((model.prophet6().drive - 0.75).abs() < 1e-4);
+        let _ = apply_core2_event(Core2Event::SetDsfDrive(0.20), &mut model, &mut ui);
+        assert!((model.prophet6().drive - 0.20).abs() < 1e-4);
+
+        // 2. Relative HOLD STEP + Turn Knob p-lock accumulation (coarse 0.025 + SHIFT fine 0.005).
+        let _ = apply_core2_event(
+            Core2Event::AdjustStepPLock {
+                step: 3,
+                param_idx: 2,
+                delta: 1,
+                fine: false,
+            },
+            &mut model,
+            &mut ui,
+        );
+        let v1 = model
+            .track(RackId::ZERO, TrackId::ZERO)
+            .pattern_or_default(0)
+            .steps[3]
+            .p_locks[2];
+        assert!(v1.is_some_and(|v| (v - 0.525).abs() < 1e-4));
+
+        let _ = apply_core2_event(
+            Core2Event::AdjustStepPLock {
+                step: 3,
+                param_idx: 2,
+                delta: 1,
+                fine: false,
+            },
+            &mut model,
+            &mut ui,
+        );
+        let v2 = model
+            .track(RackId::ZERO, TrackId::ZERO)
+            .pattern_or_default(0)
+            .steps[3]
+            .p_locks[2];
+        assert!(v2.is_some_and(|v| (v - 0.550).abs() < 1e-4));
+
+        let _ = apply_core2_event(
+            Core2Event::AdjustStepPLock {
+                step: 3,
+                param_idx: 2,
+                delta: -1,
+                fine: true,
+            },
+            &mut model,
+            &mut ui,
+        );
+        let v3 = model
+            .track(RackId::ZERO, TrackId::ZERO)
+            .pattern_or_default(0)
+            .steps[3]
+            .p_locks[2];
+        assert!(v3.is_some_and(|v| (v - 0.545).abs() < 1e-4));
+    }
+
+    #[test]
+    fn model_audio_bridge_bulk_pattern_sync_never_overflows_ring() {
+        let mut model = AppModel::new();
+        let mut bridge = ModelAudioBridge::from_model(&model);
+        let cmd_ring = RtRing::<RtCommand, 256>::new();
+        let ctrl_chan = AudioControlChannel::new();
+        let clap_reg = BTreeMap::new();
+        let dac_target = AtomicU32::new(512);
+
+        // Edit steps across ALL 16 tracks of Rack 0 (16 * 65 = 1,040 commands if pushed to RtRing!).
+        for t in 0..TRACK_COUNT {
+            let track = TrackId::clamped(t as u8);
+            model.dispatch(Command::ToggleStep {
+                rack: RackId::ZERO,
+                track,
+                pattern: 0,
+                step: (t * 3) as u8,
+            });
+        }
+
+        bridge.sync_diff(&model, &cmd_ring, &ctrl_chan, &clap_reg, &dac_target, true);
+
+        // Drain into real AudioEngine and verify EVERY single track 0..16 received its step!
+        let mut engine = AudioEngine::new();
+        ctrl_chan.drain_into(&mut engine);
+        while let Some(cmd) = cmd_ring.try_pop() {
+            engine.apply_command(cmd);
+        }
+
+        for t in 0..TRACK_COUNT {
+            let track = TrackId::clamped(t as u8);
+            let target_step = StepIdx::clamped((t * 3) as u8);
+            let ev = engine.pattern_data(RackId::ZERO, track).step(target_step);
+            assert!(
+                ev.active,
+                "track {t} step {} was dropped during bulk pattern sync!",
+                t * 3
+            );
+        }
+    }
+
+    #[test]
+    fn model_audio_bridge_home_knobs_and_lfo_slot4_and_region_reset() {
+        let mut model = AppModel::new();
+        let mut bridge = ModelAudioBridge::from_model(&model);
+        let cmd_ring = RtRing::<RtCommand, 256>::new();
+        let ctrl_chan = AudioControlChannel::new();
+        let clap_reg = BTreeMap::new();
+        let dac_target = AtomicU32::new(512);
+
+        // 1. Turn Home K1..K5 (`RACK VOL`, `PAN`, `SEND A`, `SEND B`, `CUTOFF`).
+        model.dispatch(Command::AdjustKnob {
+            col: 0,
+            delta: 20,
+            fine: false,
+        }); // RACK VOL 100 -> 120
+        model.dispatch(Command::AdjustKnob {
+            col: 1,
+            delta: 32,
+            fine: false,
+        }); // PAN 0 -> +32 (+0.5)
+        model.dispatch(Command::AdjustKnob {
+            col: 2,
+            delta: 64,
+            fine: false,
+        }); // SEND A 0 -> 64
+        model.dispatch(Command::AdjustKnob {
+            col: 3,
+            delta: 32,
+            fine: false,
+        }); // SEND B 0 -> 32
+        model.dispatch(Command::AdjustKnob {
+            col: 4,
+            delta: -20,
+            fine: false,
+        }); // CUTOFF
+
+        // 2. Enable user mod_matrix slot 3 AND track LFO dest -> MUST use slot 4 (no collision!).
+        model.dispatch(Command::SetTrackModSlot {
+            rack: RackId::ZERO,
+            track: TrackId::ZERO,
+            slot: 3,
+            mod_slot: ModMatrixSlot {
+                source: ModelModSource::Velocity,
+                dest: LfoDest::Volume,
+                amount: 0.6,
+                enabled: true,
+            },
+        });
+        model.dispatch(Command::SetTrackLfo {
+            rack: RackId::ZERO,
+            track: TrackId::ZERO,
+            lfo: LfoConfig {
+                dest: LfoDest::Cutoff,
+                depth: 0.5,
+                ..LfoConfig::new()
+            },
+        });
+
+        // 3. Set a loop region, then clear it back to 0..0 -> MUST send `SliceRegion::FULL`.
+        model.dispatch(Command::SetTrackLoop {
+            rack: RackId::ZERO,
+            track: TrackId::ZERO,
+            loop_start: 100,
+            loop_end: 500,
+        });
+        bridge.sync_diff(&model, &cmd_ring, &ctrl_chan, &clap_reg, &dac_target, true);
+
+        let mut saw_rack_gain = false;
+        let mut saw_pan = false;
+        let mut saw_sends = false;
+        let mut saw_pitch = false;
+        let mut saw_filter = false;
+        let mut saw_slot3_user = false;
+        let mut saw_slot4_lfo = false;
+        while let Some(cmd) = cmd_ring.try_pop() {
+            match cmd {
+                RtCommand::SetRackGain { .. } => saw_rack_gain = true,
+                RtCommand::SetTrackPan { pan, .. } if (pan - 0.5).abs() < 0.05 => saw_pan = true,
+                RtCommand::SetTrackSends { send_a, send_b, .. }
+                    if send_a > 0.45 && send_b > 0.20 =>
+                {
+                    saw_sends = true;
+                }
+                RtCommand::SetTrackPitch { .. } => saw_pitch = true,
+                RtCommand::SetTrackFilter { .. } => saw_filter = true,
+                RtCommand::SetModSlot {
+                    slot_idx: 3,
+                    source: DspModSource::Velocity,
+                    ..
+                } => saw_slot3_user = true,
+                RtCommand::SetModSlot {
+                    slot_idx: LFO_DEDICATED_MOD_SLOT,
+                    source: DspModSource::Lfo1,
+                    dest: ModDest::Cutoff,
+                    ..
+                } => saw_slot4_lfo = true,
+                _ => {}
+            }
+        }
+        assert!(saw_rack_gain, "K1 must emit SetRackGain");
+        assert!(saw_pan, "K2 must emit SetTrackPan");
+        assert!(saw_sends, "K3/K4 must emit SetTrackSends");
+        assert!(!saw_pitch, "K3 (SEND A) must NOT emit SetTrackPitch!");
+        assert!(saw_filter, "K5 must emit SetTrackFilter");
+        assert!(saw_slot3_user, "user mod_matrix[3] must emit slot 3");
+        assert!(saw_slot4_lfo, "track LFO must emit dedicated slot 4");
+
+        // Now clear LFO dest to `None` and reset loop region -> verify ClearModSlot(4) & SliceRegion::FULL!
+        model.dispatch(Command::SetTrackLfo {
+            rack: RackId::ZERO,
+            track: TrackId::ZERO,
+            lfo: LfoConfig {
+                dest: LfoDest::None,
+                depth: 0.0,
+                ..LfoConfig::new()
+            },
+        });
+        model.dispatch(Command::SetTrackLoop {
+            rack: RackId::ZERO,
+            track: TrackId::ZERO,
+            loop_start: 0,
+            loop_end: 0,
+        });
+        bridge.sync_diff(&model, &cmd_ring, &ctrl_chan, &clap_reg, &dac_target, true);
+
+        let mut saw_clear_lfo_slot4 = false;
+        let mut saw_full_region = false;
+        while let Some(cmd) = cmd_ring.try_pop() {
+            match cmd {
+                RtCommand::ClearModSlot {
+                    slot_idx: LFO_DEDICATED_MOD_SLOT,
+                    ..
+                } => saw_clear_lfo_slot4 = true,
+                RtCommand::SetTrackRegion { region, .. } if region == SliceRegion::FULL => {
+                    saw_full_region = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_clear_lfo_slot4, "LfoDest::None must clear slot 4");
+        assert!(
+            saw_full_region,
+            "clearing loop must restore SliceRegion::FULL"
+        );
+    }
+
+    #[test]
+    fn persistent_storage_lease_sync_advances_across_ticks() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let mut live_lease = StorageLease::new();
+        let mut backend = LinuxStorageOsBackend::new();
+
+        // Tick 1: Begin quiesce (`LiveMounted -> Quiescing`) — MUST NOT reclaim in the same tick!
+        let _ = update_ui(&mut model, &mut ui, UiMsg::StorageLeaseBegin);
+        sync_storage_lease_phase(&model, "/tmp", &mut live_lease, &mut backend);
+        assert_eq!(live_lease.phase(), StorageLeasePhase::Quiescing);
+
+        // Tick 2: Advance (`Quiescing -> Synced`)
+        let _ = update_ui(&mut model, &mut ui, UiMsg::StorageLeaseAdvance);
+        sync_storage_lease_phase(&model, "/tmp", &mut live_lease, &mut backend);
+        assert_eq!(live_lease.phase(), StorageLeasePhase::Synced);
+
+        // Tick 3: Advance (`Synced -> Unmounted`)
+        let _ = update_ui(&mut model, &mut ui, UiMsg::StorageLeaseAdvance);
+        sync_storage_lease_phase(&model, "/tmp", &mut live_lease, &mut backend);
+        assert_eq!(live_lease.phase(), StorageLeasePhase::Unmounted);
+
+        // Tick 4: Return to live (`Unmounted -> Reclaiming -> LiveMounted`)
+        let _ = update_ui(&mut model, &mut ui, UiMsg::StorageLeaseReturnLive);
+        sync_storage_lease_phase(&model, "/tmp", &mut live_lease, &mut backend);
+        assert_eq!(live_lease.phase(), model.storage_lease().phase());
+    }
+
+    #[test]
+    fn midi_cc_91_and_93_preserve_paired_send_levels() {
+        let cmd_ring = RtRing::<RtCommand, 128>::new();
+        let mut clk_prev = 0u64;
+        let mut clk_ema = 0.0f64;
+        let mut rack_sends = [(0.0f32, 0.0f32); RACK_COUNT];
+
+        route_incoming_midi(
+            MidiMessage::ControlChange {
+                ch: 0,
+                cc: 91,
+                val: 100,
+            },
+            TrackId::ZERO,
+            false,
+            1_000,
+            &mut clk_prev,
+            &mut clk_ema,
+            &mut rack_sends,
+            &cmd_ring,
+        );
+        let first = cmd_ring.try_pop();
+        assert!(matches!(
+            first,
+            Some(RtCommand::SetTrackSends { send_a, send_b, .. })
+                if (send_a - (100.0 / 127.0)).abs() < 1e-4 && send_b == 0.0
+        ));
+
+        route_incoming_midi(
+            MidiMessage::ControlChange {
+                ch: 0,
+                cc: 93,
+                val: 64,
+            },
+            TrackId::ZERO,
+            false,
+            2_000,
+            &mut clk_prev,
+            &mut clk_ema,
+            &mut rack_sends,
+            &cmd_ring,
+        );
+        let second = cmd_ring.try_pop();
+        assert!(matches!(
+            second,
+            Some(RtCommand::SetTrackSends { send_a, send_b, .. })
+                if (send_a - (100.0 / 127.0)).abs() < 1e-4
+                    && (send_b - (64.0 / 127.0)).abs() < 1e-4
+        ));
+    }
+
+    #[test]
+    fn model_audio_bridge_syncs_global_bus_volumes() {
+        let mut model = AppModel::new();
+        let mut bridge = ModelAudioBridge::from_model(&model);
+        let cmd_ring = RtRing::<RtCommand, 256>::new();
+        let ctrl_chan = AudioControlChannel::new();
+        let clap_reg = BTreeMap::new();
+        let dac_target = AtomicU32::new(512);
+
+        model.dispatch(Command::SetGlobalBusVolume {
+            bus_idx: 0,
+            volume: 50,
+        });
+        model.dispatch(Command::SetGlobalBusVolume {
+            bus_idx: 1,
+            volume: 75,
+        });
+        model.dispatch(Command::SetGlobalBusVolume {
+            bus_idx: 2,
+            volume: 120,
+        });
+
+        bridge.sync_diff(&model, &cmd_ring, &ctrl_chan, &clap_reg, &dac_target, true);
+
+        let mut got_send_a = false;
+        let mut got_send_b = false;
+        let mut got_master = false;
+        while let Some(cmd) = cmd_ring.try_pop() {
+            match cmd {
+                RtCommand::SetSendReturnGain { bus, gain } if bus.get() == 0 => {
+                    assert!((gain - 0.50).abs() < 1e-4);
+                    got_send_a = true;
+                }
+                RtCommand::SetSendReturnGain { bus, gain } if bus.get() == 1 => {
+                    assert!((gain - 0.75).abs() < 1e-4);
+                    got_send_b = true;
+                }
+                RtCommand::SetMasterGain { gain } => {
+                    assert!((gain - 1.20).abs() < 1e-4);
+                    got_master = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(got_send_a && got_send_b && got_master);
     }
 }

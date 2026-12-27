@@ -189,6 +189,10 @@ fn chaos_domain_5_fork_join_inline_threshold_parallel_parity_and_250us_stall_fal
 
     // 2. `>= 4` active racks (4, 8, 16) MUST wake worker and match inline reference bit-for-bit!
     for (round, mask) in [0x000Fu16, 0x00FF, 0xFFFF].into_iter().enumerate() {
+        let ready_start = Instant::now();
+        while pool.is_worker_busy() && ready_start.elapsed() < Duration::from_millis(50) {
+            std::thread::yield_now();
+        }
         let r = 10 + round as u32;
         task.reset_round(r);
         let report = pool.dispatch_mask(mask);

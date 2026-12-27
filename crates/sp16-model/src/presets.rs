@@ -1,0 +1,541 @@
+//! Atomic User FX & CLAP `.preset` Store (`Threat Model §3.3`, `PRD §7.3`).
+//!
+//! Stores user presets for Stock FX, Studio FX, and CLAP plugins as deterministic
+//! CBOR `.preset` files using atomic write (`<name>.preset.tmp` -> `fsync(file)` ->
+//! `rename` -> `fsync(dir)`), rejecting symlinks, path traversal, and non-finite floats.
+
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Component, Path, PathBuf};
+
+use crate::cbor::{
+    decode_cbor_with_limits, encode_cbor, CborError, CborLimits, CborValue, DEFAULT_MAX_INPUT_BYTES,
+};
+use crate::project::{finite_clamp, FxDescriptorId, DEFAULT_FX_PARAM, FX_PARAM_COUNT};
+
+pub const PRESET_SCHEMA_VERSION: u64 = 1;
+pub const PRESET_MAGIC: &str = "SP16PRESET1";
+pub const MAX_PRESET_FILE_BYTES: usize = DEFAULT_MAX_INPUT_BYTES;
+pub const MAX_PRESET_OPAQUE_STATE_BYTES: usize = 1024 * 1024;
+pub const MAX_PRESET_NAME_LEN: usize = 64;
+pub const MAX_PRESET_LIST_ENTRIES: usize = 1_024;
+
+/// Errors produced by [`PresetStore`].
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum PresetError {
+    InvalidPath,
+    SymlinkNotAllowed,
+    FileTooLarge,
+    InvalidMagic,
+    UnsupportedVersion(u64),
+    InvalidField(&'static str),
+    Cbor(CborError),
+    Io(ErrorKind),
+}
+
+impl fmt::Display for PresetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPath => write!(f, "invalid or unsafe preset path"),
+            Self::SymlinkNotAllowed => write!(f, "symlinks are forbidden in preset store"),
+            Self::FileTooLarge => write!(f, "preset file exceeds maximum byte ceiling"),
+            Self::InvalidMagic => write!(f, "invalid .preset file magic"),
+            Self::UnsupportedVersion(v) => write!(f, "unsupported .preset schema version: {v}"),
+            Self::InvalidField(field) => write!(f, "invalid or missing preset field: {field}"),
+            Self::Cbor(err) => write!(f, "preset CBOR error: {err}"),
+            Self::Io(kind) => write!(f, "preset I/O error: {kind:?}"),
+        }
+    }
+}
+
+impl std::error::Error for PresetError {}
+
+impl From<CborError> for PresetError {
+    fn from(err: CborError) -> Self {
+        Self::Cbor(err)
+    }
+}
+
+impl From<std::io::Error> for PresetError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err.kind())
+    }
+}
+
+/// Complete user preset for any Stock FX, Studio FX, or CLAP plugin slot.
+#[derive(Clone, PartialEq, Debug)]
+pub struct FxPreset {
+    pub name: String,
+    pub category: String,
+    pub descriptor: FxDescriptorId,
+    pub params: [f32; FX_PARAM_COUNT],
+    pub plugin_id: Option<String>,
+    pub opaque_state: Vec<u8>,
+    pub created_unix_ms: u64,
+}
+
+impl FxPreset {
+    pub fn new(
+        name: impl Into<String>,
+        category: impl Into<String>,
+        descriptor: FxDescriptorId,
+        params: [f32; FX_PARAM_COUNT],
+    ) -> Self {
+        let mut clean_params = [DEFAULT_FX_PARAM; FX_PARAM_COUNT];
+        for (dst, &v) in clean_params.iter_mut().zip(params.iter()) {
+            *dst = finite_clamp(v, 0.0, 1.0, DEFAULT_FX_PARAM);
+        }
+        Self {
+            name: name.into(),
+            category: category.into(),
+            descriptor,
+            params: clean_params,
+            plugin_id: None,
+            opaque_state: Vec::new(),
+            created_unix_ms: 0,
+        }
+    }
+
+    pub fn with_clap_state(mut self, plugin_id: impl Into<String>, opaque_state: Vec<u8>) -> Self {
+        self.plugin_id = Some(plugin_id.into());
+        self.opaque_state = opaque_state;
+        self
+    }
+
+    pub fn encode_cbor_bytes(&self) -> Result<Vec<u8>, PresetError> {
+        if self.name.is_empty() || self.name.len() > MAX_PRESET_NAME_LEN || self.name.contains('\0')
+        {
+            return Err(PresetError::InvalidField("name"));
+        }
+        if self.opaque_state.len() > MAX_PRESET_OPAQUE_STATE_BYTES {
+            return Err(PresetError::FileTooLarge);
+        }
+
+        let params_arr = CborValue::Array(
+            self.params
+                .iter()
+                .map(|&v| {
+                    CborValue::Float64(f64::from(finite_clamp(v, 0.0, 1.0, DEFAULT_FX_PARAM)))
+                })
+                .collect(),
+        );
+
+        let mut entries = vec![
+            (
+                CborValue::Text("magic".to_owned()),
+                CborValue::Text(PRESET_MAGIC.to_owned()),
+            ),
+            (
+                CborValue::Text("version".to_owned()),
+                CborValue::Unsigned(PRESET_SCHEMA_VERSION),
+            ),
+            (
+                CborValue::Text("name".to_owned()),
+                CborValue::Text(self.name.clone()),
+            ),
+            (
+                CborValue::Text("category".to_owned()),
+                CborValue::Text(self.category.clone()),
+            ),
+            (
+                CborValue::Text("descriptor".to_owned()),
+                CborValue::Unsigned(u64::from(self.descriptor.raw())),
+            ),
+            (CborValue::Text("params".to_owned()), params_arr),
+            (
+                CborValue::Text("created_unix_ms".to_owned()),
+                CborValue::Unsigned(self.created_unix_ms),
+            ),
+        ];
+
+        if let Some(ref pid) = self.plugin_id {
+            entries.push((
+                CborValue::Text("plugin_id".to_owned()),
+                CborValue::Text(pid.clone()),
+            ));
+        }
+        if !self.opaque_state.is_empty() {
+            entries.push((
+                CborValue::Text("opaque_state".to_owned()),
+                CborValue::Bytes(self.opaque_state.clone()),
+            ));
+        }
+
+        let encoded = encode_cbor(&CborValue::Map(entries))?;
+        if encoded.len() > MAX_PRESET_FILE_BYTES {
+            return Err(PresetError::FileTooLarge);
+        }
+        Ok(encoded)
+    }
+
+    pub fn decode_cbor_bytes(bytes: &[u8]) -> Result<Self, PresetError> {
+        if bytes.len() > MAX_PRESET_FILE_BYTES {
+            return Err(PresetError::FileTooLarge);
+        }
+        let val = decode_cbor_with_limits(bytes, CborLimits::default())?;
+        if val.as_map().is_none() {
+            return Err(PresetError::InvalidField("root"));
+        }
+
+        let magic = val
+            .map_get_text("magic")
+            .and_then(CborValue::as_text)
+            .ok_or(PresetError::InvalidMagic)?;
+        if magic != PRESET_MAGIC {
+            return Err(PresetError::InvalidMagic);
+        }
+
+        let version = val
+            .map_get_text("version")
+            .and_then(CborValue::as_u64)
+            .ok_or(PresetError::InvalidField("version"))?;
+        if version != PRESET_SCHEMA_VERSION {
+            return Err(PresetError::UnsupportedVersion(version));
+        }
+
+        let name = val
+            .map_get_text("name")
+            .and_then(CborValue::as_text)
+            .ok_or(PresetError::InvalidField("name"))?;
+        if name.is_empty() || name.len() > MAX_PRESET_NAME_LEN || name.contains('\0') {
+            return Err(PresetError::InvalidField("name"));
+        }
+
+        let category = val
+            .map_get_text("category")
+            .and_then(CborValue::as_text)
+            .unwrap_or("User")
+            .to_owned();
+
+        let desc_u64 = val
+            .map_get_text("descriptor")
+            .and_then(CborValue::as_u64)
+            .ok_or(PresetError::InvalidField("descriptor"))?;
+        let desc_u32 =
+            u32::try_from(desc_u64).map_err(|_| PresetError::InvalidField("descriptor"))?;
+
+        let params_arr = val
+            .map_get_text("params")
+            .and_then(CborValue::as_array)
+            .ok_or(PresetError::InvalidField("params"))?;
+        if params_arr.len() != FX_PARAM_COUNT {
+            return Err(PresetError::InvalidField("params"));
+        }
+        let mut params = [DEFAULT_FX_PARAM; FX_PARAM_COUNT];
+        for (dst, item) in params.iter_mut().zip(params_arr.iter()) {
+            let f = item.as_f64().ok_or(PresetError::InvalidField("params"))?;
+            *dst = finite_clamp(f as f32, 0.0, 1.0, DEFAULT_FX_PARAM);
+        }
+
+        let plugin_id = val
+            .map_get_text("plugin_id")
+            .and_then(CborValue::as_text)
+            .map(str::to_owned);
+
+        let opaque_state = val
+            .map_get_text("opaque_state")
+            .and_then(CborValue::as_bytes)
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default();
+        if opaque_state.len() > MAX_PRESET_OPAQUE_STATE_BYTES {
+            return Err(PresetError::FileTooLarge);
+        }
+
+        let created_unix_ms = val
+            .map_get_text("created_unix_ms")
+            .and_then(CborValue::as_u64)
+            .unwrap_or(0);
+
+        Ok(Self {
+            name: name.to_owned(),
+            category,
+            descriptor: FxDescriptorId::new(desc_u32),
+            params,
+            plugin_id,
+            opaque_state,
+            created_unix_ms,
+        })
+    }
+}
+
+/// Lightweight directory listing item surfaced in `AppModel` / `AppSnapshot` for UI preset browsers.
+#[derive(Clone, Eq, PartialEq, Hash, Debug)]
+pub struct PresetEntry {
+    pub filename: String,
+    pub name: String,
+    pub category: String,
+    pub descriptor: FxDescriptorId,
+    pub plugin_id: Option<String>,
+}
+
+/// Pure-safe atomic `.preset` filesystem store.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub struct PresetStore;
+
+impl PresetStore {
+    /// Sanitizes a user preset name into a safe FAT32 filename `<slug>.preset`.
+    pub fn safe_filename(preset_name: &str) -> Result<String, PresetError> {
+        let mut slug = String::new();
+        for ch in preset_name.trim().chars() {
+            if slug.len() >= 48 {
+                break;
+            }
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                slug.push(ch);
+            } else if ch == ' ' && !slug.ends_with('_') && !slug.is_empty() {
+                slug.push('_');
+            }
+        }
+        let slug = slug.trim_matches('_').to_owned();
+        if slug.is_empty() || slug == "." || slug == ".." {
+            return Err(PresetError::InvalidField("name"));
+        }
+        Ok(format!("{slug}.preset"))
+    }
+
+    /// Saves `preset` atomically into `dir/<slug>.preset` (`.tmp` -> `fsync(file)` -> `rename` -> `fsync(dir)`).
+    pub fn save_preset(dir: &Path, preset: &FxPreset) -> Result<PathBuf, PresetError> {
+        validate_preset_path(dir)?;
+        if let Ok(meta) = fs::symlink_metadata(dir) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(PresetError::SymlinkNotAllowed);
+            }
+        } else {
+            fs::create_dir_all(dir)?;
+        }
+
+        let filename = Self::safe_filename(&preset.name)?;
+        let final_path = dir.join(&filename);
+        let tmp_path = dir.join(format!("{filename}.tmp"));
+
+        if let Ok(meta) = fs::symlink_metadata(&final_path) {
+            if meta.file_type().is_symlink() {
+                return Err(PresetError::SymlinkNotAllowed);
+            }
+        }
+        if let Ok(meta) = fs::symlink_metadata(&tmp_path) {
+            if meta.file_type().is_symlink() {
+                return Err(PresetError::SymlinkNotAllowed);
+            }
+        }
+
+        let bytes = preset.encode_cbor_bytes()?;
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        fs::rename(&tmp_path, &final_path)?;
+        let dir_handle = File::open(dir)?;
+        dir_handle.sync_all()?;
+        Ok(final_path)
+    }
+
+    /// Loads and strictly validates a `.preset` file from disk.
+    pub fn load_preset(path: &Path) -> Result<FxPreset, PresetError> {
+        validate_preset_path(path)?;
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(PresetError::SymlinkNotAllowed);
+        }
+        if meta.len() > MAX_PRESET_FILE_BYTES as u64 {
+            return Err(PresetError::FileTooLarge);
+        }
+        let mut file = File::open(path)?;
+        let mut buf = Vec::with_capacity((meta.len() as usize).min(65_536));
+        let mut chunk = [0u8; 8_192];
+        loop {
+            let n = file.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            if buf.len().saturating_add(n) > MAX_PRESET_FILE_BYTES {
+                return Err(PresetError::FileTooLarge);
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        FxPreset::decode_cbor_bytes(&buf)
+    }
+
+    /// Lists all valid `.preset` files inside `dir` sorted deterministically by filename.
+    pub fn list_presets(dir: &Path) -> Result<Vec<PresetEntry>, PresetError> {
+        validate_preset_path(dir)?;
+        let meta = match fs::symlink_metadata(dir) {
+            Ok(m) => m,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(PresetError::from(err)),
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(PresetError::SymlinkNotAllowed);
+        }
+
+        let mut filenames: Vec<String> = Vec::new();
+        for entry_res in fs::read_dir(dir)? {
+            let entry = entry_res?;
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if !fname.ends_with(".preset") {
+                continue;
+            }
+            let path = entry.path();
+            if let Ok(m) = fs::symlink_metadata(&path) {
+                if m.file_type().is_symlink() || !m.is_file() {
+                    continue;
+                }
+            }
+            filenames.push(fname);
+            if filenames.len() >= MAX_PRESET_LIST_ENTRIES {
+                break;
+            }
+        }
+        filenames.sort();
+
+        let mut out = Vec::with_capacity(filenames.len());
+        for fname in filenames {
+            if let Ok(preset) = Self::load_preset(&dir.join(&fname)) {
+                out.push(PresetEntry {
+                    filename: fname,
+                    name: preset.name,
+                    category: preset.category,
+                    descriptor: preset.descriptor,
+                    plugin_id: preset.plugin_id,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Deletes a `.preset` file safely inside `dir` (no traversal, no symlinks).
+    pub fn delete_preset(dir: &Path, filename: &str) -> Result<(), PresetError> {
+        validate_preset_path(dir)?;
+        if filename.is_empty()
+            || filename.contains('/')
+            || filename.contains('\\')
+            || filename.contains('\0')
+            || filename == "."
+            || filename == ".."
+            || !filename.ends_with(".preset")
+        {
+            return Err(PresetError::InvalidPath);
+        }
+        let path = dir.join(filename);
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(PresetError::SymlinkNotAllowed);
+        }
+        fs::remove_file(&path)?;
+        let dir_handle = File::open(dir)?;
+        dir_handle.sync_all()?;
+        Ok(())
+    }
+
+    /// Renames an existing preset file in `dir` to a new safe filename derived from
+    /// `new_name`, updating the stored preset `name` field atomically.
+    pub fn rename_preset(dir: &Path, old_filename: &str, new_name: &str) -> Result<PathBuf, PresetError> {
+        validate_preset_path(dir)?;
+        if old_filename.is_empty()
+            || old_filename.contains('/')
+            || old_filename.contains('\\')
+            || old_filename.contains('\0')
+            || old_filename == "."
+            || old_filename == ".."
+            || !old_filename.ends_with(".preset")
+        {
+            return Err(PresetError::InvalidPath);
+        }
+        let old_path = dir.join(old_filename);
+        let mut preset = Self::load_preset(&old_path)?;
+        preset.name = new_name.to_owned();
+        let new_path = Self::save_preset(dir, &preset)?;
+        if new_path != old_path {
+            let _ = fs::remove_file(&old_path);
+            if let Ok(dh) = File::open(dir) {
+                let _ = dh.sync_all();
+            }
+        }
+        Ok(new_path)
+    }
+}
+
+fn validate_preset_path(path: &Path) -> Result<(), PresetError> {
+    if path.as_os_str().is_empty() || path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(PresetError::InvalidPath);
+    }
+    let mut is_root = false;
+    let mut checked = false;
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => return Err(PresetError::InvalidPath),
+            Component::RootDir => is_root = true,
+            Component::Normal(seg) => {
+                if is_root && !checked {
+                    checked = true;
+                    if seg == "dev" || seg == "sys" || seg == "proc" {
+                        return Err(PresetError::InvalidPath);
+                    }
+                }
+            }
+            Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let d =
+            std::env::temp_dir().join(format!("sp16_presets_{label}_{}_{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn preset_store_atomic_save_list_load_delete_roundtrip() {
+        let dir = temp_dir("roundtrip");
+        let preset = FxPreset::new(
+            "Dub Tape Echo",
+            "Delay",
+            FxDescriptorId::STUDIO_MULTI_DELAY,
+            [0.25, 0.60, 0.40, 0.80, 0.15, 0.50],
+        )
+        .with_clap_state("org.sp16.test.tape", vec![0xDE, 0xAD, 0xBE, 0xEF]);
+
+        let saved_path = PresetStore::save_preset(&dir, &preset);
+        assert!(saved_path.is_ok());
+        let Ok(saved_path) = saved_path else { return };
+        assert!(saved_path.is_file());
+
+        let loaded = PresetStore::load_preset(&saved_path);
+        assert_eq!(loaded, Ok(preset));
+
+        let listed = PresetStore::list_presets(&dir);
+        assert!(listed.is_ok());
+        if let Ok(entries) = listed {
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].filename, "Dub_Tape_Echo.preset");
+            assert_eq!(entries[0].name, "Dub Tape Echo");
+            assert_eq!(entries[0].plugin_id.as_deref(), Some("org.sp16.test.tape"));
+        }
+
+        // Delete rejects traversal
+        assert_eq!(
+            PresetStore::delete_preset(&dir, "../Dub_Tape_Echo.preset"),
+            Err(PresetError::InvalidPath)
+        );
+        assert!(PresetStore::delete_preset(&dir, "Dub_Tape_Echo.preset").is_ok());
+        assert_eq!(PresetStore::list_presets(&dir), Ok(Vec::new()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

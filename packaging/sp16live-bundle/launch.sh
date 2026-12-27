@@ -44,7 +44,15 @@ if [ -z "${ALSA_CONFIG_PATH:-}" ] && [ -f "${APP_DIR}/share/alsa/alsa.conf" ]; t
 fi
 
 if [ -z "${SP16LIVE_DATA_DIR:-}" ]; then
-  SP16LIVE_DATA_DIR="${APP_DIR}/data"
+  if [ "${BOOTMENU_KERNEL:-}" = "6.12" ] || [ -n "${BOOTMENU_STICK:-}" ]; then
+    if [ -n "${HOME:-}" ]; then
+      SP16LIVE_DATA_DIR="${HOME}"
+    else
+      SP16LIVE_DATA_DIR="${APP_DIR}/data"
+    fi
+  else
+    SP16LIVE_DATA_DIR="${APP_DIR}/data"
+  fi
   export SP16LIVE_DATA_DIR
 fi
 
@@ -76,19 +84,10 @@ if [ "${BUNDLED_BIN}" -eq 1 ] && [ -x "${APP_DIR}/lib/ld-linux-armhf.so.3" ]; th
   fi
 fi
 
-rc=0
+# Use `exec` so PID 1 sp16-app-init.sh APP_PID, SIGTERM, and dying() target sp16live directly.
+# sp16live writes /run/sp16-next on clean exit, and sp16-app-init.sh defaults absent next -> menu.
 if [ -n "${LOADER_PATH}" ]; then
-  "${LOADER_PATH}" --library-path "${LIB_PATH}" "${BIN_PATH}" "$@" || rc=$?
+  exec "${LOADER_PATH}" --library-path "${LIB_PATH}" "${BIN_PATH}" "$@"
 else
-  "${BIN_PATH}" "$@" || rc=$?
+  exec "${BIN_PATH}" "$@"
 fi
-
-if [ "${rc}" -ne 0 ]; then
-  printf 'sp16live: process exited abnormally (status=%s); falling back to %s=menu\n' "${rc}" "${NEXT_FILE}" >&2
-  write_sp16_next "menu"
-elif [ ! -s "${NEXT_FILE}" ]; then
-  printf 'sp16live: process exited cleanly without %s; defaulting to menu\n' "${NEXT_FILE}" >&2
-  write_sp16_next "menu"
-fi
-
-exit "${rc}"

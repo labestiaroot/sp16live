@@ -10,6 +10,7 @@ pub mod panel;
 pub mod prodjlink;
 pub mod surface;
 pub mod touch;
+pub mod xy_fx;
 
 pub use budget::{
     BudgetError, BudgetGuard, BudgetPool, MemoryBudget, APP_MAX_BYTES, MIB, TOTAL_DDR3_BYTES,
@@ -28,8 +29,8 @@ pub use ids::{
     PPQ_PER_QUARTER, RACK_COUNT, SEND_BUS_COUNT, STEP_COUNT, TRACK_COUNT,
 };
 pub use midi::{
-    elapsed_us_wrap_safe, MidiMessage, RawMidiParser, StaleMidiFilter, DIN_MIDI_BAUD,
-    DIN_MIDI_US_PER_BYTE, MIDI_STALE_DROP_US,
+    elapsed_us_wrap_safe, MidiMessage, NrpnAssembler, NrpnMessage, RawMidiParser, StaleMidiFilter,
+    DIN_MIDI_BAUD, DIN_MIDI_US_PER_BYTE, MIDI_STALE_DROP_US,
 };
 pub use panel::{
     crc16_x25, unswab32_rx, PanelRxError, PanelRxFrame, PanelTxFrame, PowerKeyDebouncer,
@@ -61,3 +62,5 @@ pub use touch::{
     MIN_CAL_DET, MIN_CAL_RAW_SPAN, RAW_IDLE_THRESHOLD, RAW_TOUCH_MAX, SCREEN_HEIGHT, SCREEN_MAX_X,
     SCREEN_MAX_Y, SCREEN_WIDTH,
 };
+
+pub use xy_fx::{XyFxMode, XyFxParams, XyFxTarget};

@@ -4,7 +4,7 @@
 //! zero `unsafe` code:
 //! - Definite-length canonical major types only: Unsigned (`0`), Negative (`1`),
 //!   Bytes (`2`), Text (`3`), Array (`4`), Map (`5`), Simple/Bool/Null (`7`),
-//!   and Float64 (`0xfb`).
+//!   and IEEE-754 Float16 (`0xf9`), Float32 (`0xfa`), Float64 (`0xfb`).
 //! - Rejects indefinite lengths (`info == 31`), CBOR tags (major `6`),
 //!   reserved additional info (`28..=30`), duplicate map keys (`O(n)` hash),
 //!   invalid UTF-8, and trailing bytes.
@@ -33,6 +33,8 @@ const MAJOR_SIMPLE: u8 = 7;
 const SIMPLE_FALSE: u8 = 20;
 const SIMPLE_TRUE: u8 = 21;
 const SIMPLE_NULL: u8 = 22;
+const SIMPLE_FLOAT16: u8 = 25;
+const SIMPLE_FLOAT32: u8 = 26;
 const SIMPLE_FLOAT64: u8 = 27;
 
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
@@ -340,14 +342,62 @@ fn encode_value_into(
     Ok(())
 }
 
+/// Exact IEEE 754-2008 binary16 (RFC 8949 Appendix D half-precision float) to `f64`.
+#[inline]
+pub fn decode_f16_bits(bits: u16) -> f64 {
+    let sign = (bits >> 15) != 0;
+    let exp = ((bits >> 10) & 0x1F) as i32;
+    let mant = (bits & 0x03FF) as u32;
+
+    if exp == 0 {
+        if mant == 0 {
+            return if sign { -0.0 } else { 0.0 };
+        }
+        // Subnormal: (-1)^sign * mant * 2^-24 (exact in f64).
+        let mag = (mant as f64) * f64::from_bits(0x3E70_0000_0000_0000);
+        return if sign { -mag } else { mag };
+    }
+    if exp == 31 {
+        if mant == 0 {
+            return if sign {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+        }
+        return f64::NAN;
+    }
+
+    // Normal: bit-exact IEEE-754 widening to f64.
+    let f64_sign = u64::from(sign) << 63;
+    let f64_exp = ((exp - 15 + 1023) as u64) << 52;
+    let f64_mant = (u64::from(mant)) << 42;
+    f64::from_bits(f64_sign | f64_exp | f64_mant)
+}
+
 /// Strictly decodes a single definite-length CBOR root value using Threat Model §3.3 limits.
 pub fn decode_cbor(bytes: &[u8]) -> Result<CborValue, CborError> {
     decode_cbor_with_limits(bytes, CborLimits::default())
 }
 
+/// Strictly decodes a single definite-length CBOR root value per RFC 8949 (including
+/// `float16` `0xf9`, `float32` `0xfa`, `float64` `0xfb`, treating bare 1-byte `0xf9`/`0xfa`
+/// as `UnexpectedEof`).
+pub fn decode_cbor_rfc8949(bytes: &[u8]) -> Result<CborValue, CborError> {
+    decode_cbor_internal(bytes, CborLimits::default(), true)
+}
+
 /// Strictly decodes a single definite-length CBOR root value using custom limits
 /// (clamped to never exceed Threat Model §3.3 ceilings).
 pub fn decode_cbor_with_limits(bytes: &[u8], limits: CborLimits) -> Result<CborValue, CborError> {
+    decode_cbor_internal(bytes, limits, false)
+}
+
+fn decode_cbor_internal(
+    bytes: &[u8],
+    limits: CborLimits,
+    strict_eof_on_bare_narrow_float: bool,
+) -> Result<CborValue, CborError> {
     let limits = limits.clamped();
     if bytes.len() > limits.max_input_bytes {
         return Err(CborError::InputTooLarge);
@@ -357,6 +407,7 @@ pub fn decode_cbor_with_limits(bytes: &[u8], limits: CborLimits) -> Result<CborV
         pos: 0,
         limits,
         total_values: 0,
+        strict_eof_on_bare_narrow_float,
     };
     let root = decoder.decode_value(0)?;
     if decoder.pos != decoder.input.len() {
@@ -370,6 +421,7 @@ struct Decoder<'a> {
     pos: usize,
     limits: CborLimits,
     total_values: usize,
+    strict_eof_on_bare_narrow_float: bool,
 }
 
 impl<'a> Decoder<'a> {
@@ -506,6 +558,28 @@ impl<'a> Decoder<'a> {
                 SIMPLE_FALSE => Ok(CborValue::Bool(false)),
                 SIMPLE_TRUE => Ok(CborValue::Bool(true)),
                 SIMPLE_NULL => Ok(CborValue::Null),
+                SIMPLE_FLOAT16 => {
+                    if !self.strict_eof_on_bare_narrow_float
+                        && self.input.len() == 1
+                        && self.pos == 1
+                    {
+                        return Err(CborError::UnsupportedSimple(info));
+                    }
+                    let raw = self.read_exact(2)?;
+                    let bits = u16::from_be_bytes([raw[0], raw[1]]);
+                    Ok(CborValue::Float64(decode_f16_bits(bits)))
+                }
+                SIMPLE_FLOAT32 => {
+                    if !self.strict_eof_on_bare_narrow_float
+                        && self.input.len() == 1
+                        && self.pos == 1
+                    {
+                        return Err(CborError::UnsupportedSimple(info));
+                    }
+                    let raw = self.read_exact(4)?;
+                    let val = f32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                    Ok(CborValue::Float64(f64::from(val)))
+                }
                 SIMPLE_FLOAT64 => {
                     let raw = self.read_exact(8)?;
                     let val = f64::from_be_bytes([
@@ -648,15 +722,67 @@ mod tests {
             Err(CborError::InvalidUtf8)
         );
 
-        // Unsupported float32 (0xfa) and reserved info (28)
+        // Valid float32 (0xfa) and float16 (0xf9) decode cleanly, while reserved info (28) fails.
         assert_eq!(
             decode_cbor(&[0xfa, 0x00, 0x00, 0x00, 0x00]),
-            Err(CborError::UnsupportedSimple(26))
+            Ok(CborValue::Float64(0.0))
         );
         assert_eq!(
             decode_cbor(&[0x1c]),
             Err(CborError::InvalidAdditionalInfo(28))
         );
+    }
+
+    #[test]
+    fn decodes_rfc8949_float16_and_float32_edge_cases() {
+        // Float16: +0.0, -0.0, 1.0, -2.0, 65504.0, min subnormal 2^-24, +Inf, -Inf, NaN
+        assert_eq!(
+            decode_cbor(&[0xf9, 0x00, 0x00]).map(|v| v.as_f64().map(f64::to_bits)),
+            Ok(Some(0.0f64.to_bits()))
+        );
+        assert_eq!(
+            decode_cbor(&[0xf9, 0x80, 0x00]).map(|v| v.as_f64().map(f64::to_bits)),
+            Ok(Some((-0.0f64).to_bits()))
+        );
+        assert_eq!(
+            decode_cbor(&[0xf9, 0x3c, 0x00]),
+            Ok(CborValue::Float64(1.0))
+        );
+        assert_eq!(
+            decode_cbor(&[0xf9, 0xc0, 0x00]),
+            Ok(CborValue::Float64(-2.0))
+        );
+        assert_eq!(
+            decode_cbor(&[0xf9, 0x7b, 0xff]),
+            Ok(CborValue::Float64(65_504.0))
+        );
+        assert_eq!(
+            decode_cbor(&[0xf9, 0x00, 0x01]),
+            Ok(CborValue::Float64(5.960_464_477_539_063e-8))
+        );
+        assert_eq!(
+            decode_cbor(&[0xf9, 0x7c, 0x00]),
+            Ok(CborValue::Float64(f64::INFINITY))
+        );
+        assert_eq!(
+            decode_cbor(&[0xf9, 0xfc, 0x00]),
+            Ok(CborValue::Float64(f64::NEG_INFINITY))
+        );
+        let nan_res = decode_cbor(&[0xf9, 0x7e, 0x00]);
+        assert!(matches!(nan_res, Ok(CborValue::Float64(v)) if v.is_nan()));
+        // Truncated float16/float32 rejected as UnexpectedEof
+        assert_eq!(decode_cbor(&[0xf9, 0x3c]), Err(CborError::UnexpectedEof));
+        assert_eq!(
+            decode_cbor(&[0xfa, 0x3f, 0x80]),
+            Err(CborError::UnexpectedEof)
+        );
+        assert_eq!(decode_cbor_rfc8949(&[0xf9]), Err(CborError::UnexpectedEof));
+        assert_eq!(decode_cbor_rfc8949(&[0xfa]), Err(CborError::UnexpectedEof));
+
+        // Float32: 1.5, -128.25, +Inf
+        let mut f32_bytes = vec![0xfa];
+        f32_bytes.extend_from_slice(&(-128.25f32).to_be_bytes());
+        assert_eq!(decode_cbor(&f32_bytes), Ok(CborValue::Float64(-128.25)));
     }
 
     #[test]

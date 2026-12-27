@@ -8,7 +8,11 @@ use crate::math::{
     abs_f32, clamp_f32, clamp_unit, floor_f64, scrub_f32, scrub_non_finite_block, sin_f32,
     sqrt_f32, HALF_PI,
 };
-use crate::{peak_abs, resample_hermite};
+use crate::{peak_abs, resample_hermite, resample_sinc16_block};
+
+pub use crate::analysis::{
+    compute_overview_peaks, compute_overview_peaks_range, snap_to_zero_crossing, WaveformPeak,
+};
 
 /// Canonical peak normalization ceiling (`0.99`, `-0.087 dBFS` headroom).
 pub const WAVE_NORMALIZE_TARGET_PEAK: f32 = 0.99_f32;
@@ -35,6 +39,7 @@ pub enum ResampleQuality {
     Linear = 0,
     #[default]
     Hermite = 1,
+    Sinc16 = 2,
 }
 
 /// Copy a trimmed sample range `[start..end)` from `src` into `dst`, scrubbing non-finite values.
@@ -382,6 +387,11 @@ pub fn wave_resample_scale(
     match quality {
         ResampleQuality::Hermite => {
             let (written, _) = resample_hermite(src, &mut dst[..out_frames], 0.0, ratio);
+            let _ = scrub_non_finite_block(&mut dst[..written]);
+            written
+        }
+        ResampleQuality::Sinc16 => {
+            let (written, _) = resample_sinc16_block(src, &mut dst[..out_frames], 0.0, ratio);
             let _ = scrub_non_finite_block(&mut dst[..written]);
             written
         }

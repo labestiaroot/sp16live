@@ -1,7 +1,8 @@
 #![allow(unsafe_code)]
 
-use core::ffi::{c_char, c_int, CStr};
+use core::ffi::{c_char, c_int, c_void, CStr};
 use core::ptr::{self, NonNull};
+use core::sync::atomic::AtomicU32;
 
 #[repr(C)]
 pub(crate) struct Sp16HwDisplayRaw {
@@ -28,6 +29,15 @@ pub(crate) struct Sp16HwAlsaRaw {
     _private: [u8; 0],
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct HwDirtyRect {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+}
+
 extern "C" {
     fn sp16_hal_is_forbidden_device_path(path: *const c_char) -> bool;
     fn sp16_hal_clamp_led_rgb(level: i32) -> u8;
@@ -44,10 +54,20 @@ extern "C" {
     fn sp16_hal_ad7147_encode_read(addr: u16) -> u32;
     fn sp16_hal_ad7147_is_forbidden_ioctl(req: u32) -> bool;
     fn sp16_hal_ad7147_decode_pos(b0: u8, b1: u8, out_contact: *mut bool) -> u8;
+    fn sp16_hal_ad7147_is_valid_devid(devid: u16) -> bool;
+    fn sp16_hal_ad7147_compute_centroid(
+        high_int: u16,
+        cdc_results: *const u16,
+        ambient: *const u16,
+        out_pos: *mut u8,
+        out_contact: *mut bool,
+    ) -> c_int;
+    fn sp16_hal_is_valid_usb_lun_backing(backing_partition: *const c_char) -> bool;
     fn sp16_hal_swab32_inplace(buf: *mut u8, len_bytes: usize);
     fn sp16_hal_is_valid_next_target(target: *const c_char) -> bool;
     fn sp16_hal_write_next_target(path: *const c_char, target: *const c_char) -> c_int;
     fn sp16_hal_alsa_teardown_order(out_names: *mut *const c_char) -> usize;
+    fn sp16_hal_build_shutdown_frame(out_128: *mut u8, standby_ack: bool, swab32: bool);
     fn sp16_hal_crash_guard_build_hard_mute_frame(out_128: *mut u8, swab32: bool);
     fn sp16_hal_crash_guard_register_fds(
         panel_spi_fd: i32,
@@ -55,6 +75,9 @@ extern "C" {
         crash_log_path: *const c_char,
     );
     fn sp16_hal_crash_guard_install() -> c_int;
+    fn sp16_hal_shutdown_requested() -> bool;
+    fn sp16_hal_shutdown_signal() -> i32;
+    fn sp16_hal_shutdown_clear();
     fn sp16_hal_crash_guard_format_summary(
         sig: i32,
         phase: u32,
@@ -78,6 +101,13 @@ extern "C" {
         rgba: *const u8,
         len: usize,
     ) -> c_int;
+    fn sp16_hw_display_present_rgba8888_dirty(
+        disp: *mut Sp16HwDisplayRaw,
+        rgba: *const u8,
+        len: usize,
+        rects: *const HwDirtyRect,
+        rect_count: usize,
+    ) -> c_int;
     fn sp16_hw_display_fd(disp: *const Sp16HwDisplayRaw) -> i32;
     fn sp16_hw_display_close(disp: *mut Sp16HwDisplayRaw);
 
@@ -87,7 +117,14 @@ extern "C" {
         xready2_line: u32,
     ) -> *mut Sp16HwPanelRaw;
     fn sp16_hw_panel_xfer(panel: *mut Sp16HwPanelRaw, tx_in: *const u8, rx_out: *mut u8) -> c_int;
+    fn sp16_hw_panel_xfer_timed(
+        panel: *mut Sp16HwPanelRaw,
+        tx_in: *const u8,
+        rx_out: *mut u8,
+        out_elapsed_us: *mut u32,
+    ) -> c_int;
     fn sp16_hw_panel_fd(panel: *const Sp16HwPanelRaw) -> i32;
+    fn sp16_hw_panel_set_standby_on_close(panel: *mut Sp16HwPanelRaw, standby_ack: bool);
     fn sp16_hw_panel_close(panel: *mut Sp16HwPanelRaw);
 
     fn sp16_hw_strip_open(spidev_path: *const c_char) -> *mut Sp16HwStripRaw;
@@ -108,6 +145,24 @@ extern "C" {
     fn sp16_hw_dac_fd(dac: *const Sp16HwDacRaw) -> i32;
     fn sp16_hw_dac_close(dac: *mut Sp16HwDacRaw);
 
+    fn sp16_hw_gpio_find_line(
+        line_name: *const c_char,
+        fallback_label: *const c_char,
+        fallback_offset: u32,
+        out_chip_path: *mut c_char,
+        out_chip_cap: usize,
+        out_offset: *mut u32,
+    ) -> c_int;
+    fn sp16_hw_gpio_set_output_line(
+        gpiochip_path: *const c_char,
+        line: u32,
+        high: bool,
+        in_out_fd: *mut i32,
+    ) -> c_int;
+    fn sp16_hw_gpio_set_limiter(enabled: bool) -> c_int;
+    fn sp16_hw_gpio_set_midi_pass(enabled: bool) -> c_int;
+    fn sp16_hw_gpio_release_all();
+
     fn sp16_hw_alsa_parse_cards_buf(
         buf: *const c_char,
         len: usize,
@@ -126,9 +181,40 @@ extern "C" {
         open_slave_1p: bool,
         open_slave_1c: bool,
     ) -> c_int;
+    fn sp16_hw_alsa_start_streams(alsa: *mut Sp16HwAlsaRaw) -> c_int;
+    fn sp16_hw_alsa_forward_capture(
+        alsa: *mut Sp16HwAlsaRaw,
+        capture_stream_idx: u32,
+        max_lag_periods: u32,
+        out_skipped_frames: *mut u32,
+    ) -> c_int;
     fn sp16_hw_alsa_write_tdm16(
         alsa: *mut Sp16HwAlsaRaw,
         interleaved: *const i16,
+        frames: u32,
+        out_xruns: *mut u32,
+    ) -> c_int;
+    fn sp16_hw_alsa_write_ak4452_phones(
+        alsa: *mut Sp16HwAlsaRaw,
+        interleaved_s24: *const i32,
+        frames: u32,
+        out_xruns: *mut u32,
+    ) -> c_int;
+    fn sp16_hw_alsa_read_ak4452_linein(
+        alsa: *mut Sp16HwAlsaRaw,
+        interleaved_s24: *mut i32,
+        frames: u32,
+        out_xruns: *mut u32,
+    ) -> c_int;
+    fn sp16_hw_alsa_write_ak4452_p6_send(
+        alsa: *mut Sp16HwAlsaRaw,
+        interleaved_s24: *const i32,
+        frames: u32,
+        out_xruns: *mut u32,
+    ) -> c_int;
+    fn sp16_hw_alsa_read_ak4452_p6_return(
+        alsa: *mut Sp16HwAlsaRaw,
+        interleaved_s24: *mut i32,
         frames: u32,
         out_xruns: *mut u32,
     ) -> c_int;
@@ -138,6 +224,38 @@ extern "C" {
     fn sp16_hw_backlight_set_step(dir_path: *const c_char, step: u8) -> c_int;
     fn sp16_hw_rt_set_fifo(prio: i32) -> c_int;
     fn sp16_hw_sleep_us(us: u32) -> c_int;
+    fn sp16_hw_parse_thermal_millic_buf(
+        buf: *const c_char,
+        len: usize,
+        out_millic: *mut i32,
+    ) -> c_int;
+    fn sp16_hw_read_thermal_millic(sysfs_path: *const c_char, out_millic: *mut i32) -> c_int;
+    fn sp16_hw_read_usb_overcurrent(
+        gpiochip_path: *const c_char,
+        line: u32,
+        out_fault: *mut bool,
+    ) -> c_int;
+
+    fn sp16_sys_dlopen(path: *const c_char, global_syms: bool) -> *mut c_void;
+    fn sp16_sys_dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn sp16_sys_dlclose(handle: *mut c_void) -> c_int;
+    fn sp16_sys_statvfs_bytes(
+        path: *const c_char,
+        out_avail_bytes: *mut u64,
+        out_total_bytes: *mut u64,
+    ) -> c_int;
+    fn sp16_sys_futex_wait(word: *const u32, expected: u32, timeout_us: u32) -> i32;
+    fn sp16_sys_futex_wake(word: *const u32, max_waiters: u32) -> i32;
+    fn sp16_sys_sched_set_fifo(prio: i32) -> c_int;
+    fn sp16_sys_sched_set_other() -> c_int;
+    fn sp16_sys_sync_all() -> c_int;
+    fn sp16_sys_remount_readonly(mountpoint: *const c_char) -> c_int;
+    fn sp16_sys_remount_readwrite(mountpoint: *const c_char) -> c_int;
+    fn sp16_sys_umount_clean(mountpoint: *const c_char) -> c_int;
+    fn sp16_sys_usb_gadget_set_lun(
+        lun_file: *const c_char,
+        backing_partition: *const c_char,
+    ) -> c_int;
 }
 
 pub(crate) fn is_forbidden_cstr(nul_terminated: &[u8]) -> bool {
@@ -223,6 +341,36 @@ pub(crate) fn ad7147_decode_pos(b0: u8, b1: u8) -> (u8, bool) {
     (pos, contact)
 }
 
+pub(crate) fn ad7147_is_valid_devid(devid: u16) -> bool {
+    // SAFETY: Pure value-based C11 function with no pointer dereferences.
+    unsafe { sp16_hal_ad7147_is_valid_devid(devid) }
+}
+
+pub(crate) fn ad7147_compute_centroid(
+    high_int: u16,
+    cdc_results: &[u16; 12],
+    ambient: &[u16; 12],
+) -> (c_int, u8, bool) {
+    let mut pos = 0u8;
+    let mut contact = false;
+    // SAFETY: cdc_results and ambient are 12-element slices; pos and contact are stack-allocated.
+    let rc = unsafe {
+        sp16_hal_ad7147_compute_centroid(
+            high_int,
+            cdc_results.as_ptr(),
+            ambient.as_ptr(),
+            &mut pos,
+            &mut contact,
+        )
+    };
+    (rc, pos, contact)
+}
+
+pub(crate) fn is_valid_usb_lun_backing_cstr(nul_terminated: &[u8]) -> bool {
+    // SAFETY: Caller guarantees nul_terminated ends with a trailing NUL byte.
+    unsafe { sp16_hal_is_valid_usb_lun_backing(nul_terminated.as_ptr().cast::<c_char>()) }
+}
+
 pub(crate) fn swab32_inplace(buf: &mut [u8]) {
     // SAFETY: buf.as_mut_ptr() is valid for buf.len() writable bytes.
     unsafe { sp16_hal_swab32_inplace(buf.as_mut_ptr(), buf.len()) }
@@ -264,6 +412,13 @@ pub(crate) fn alsa_teardown_order() -> [&'static str; 5] {
     out
 }
 
+pub(crate) fn build_shutdown_frame(standby_ack: bool, swab32: bool) -> [u8; 128] {
+    let mut frame = [0u8; 128];
+    // SAFETY: frame provides 128 writable stack bytes.
+    unsafe { sp16_hal_build_shutdown_frame(frame.as_mut_ptr(), standby_ack, swab32) };
+    frame
+}
+
 pub(crate) fn crash_guard_build_hard_mute_frame(swab32: bool) -> [u8; 128] {
     let mut frame = [0u8; 128];
     // SAFETY: frame provides 128 writable stack bytes.
@@ -287,6 +442,21 @@ pub(crate) fn crash_guard_register_fds(
 pub(crate) fn crash_guard_install() -> c_int {
     // SAFETY: Installs static 64 KiB sigaltstack and async-signal-safe signal handlers.
     unsafe { sp16_hal_crash_guard_install() }
+}
+
+pub(crate) fn shutdown_requested() -> bool {
+    // SAFETY: Reads volatile sig_atomic_t flag.
+    unsafe { sp16_hal_shutdown_requested() }
+}
+
+pub(crate) fn shutdown_signal() -> i32 {
+    // SAFETY: Reads volatile sig_atomic_t signal number.
+    unsafe { sp16_hal_shutdown_signal() }
+}
+
+pub(crate) fn shutdown_clear() {
+    // SAFETY: Clears volatile sig_atomic_t shutdown flag.
+    unsafe { sp16_hal_shutdown_clear() }
 }
 
 pub(crate) fn crash_guard_format_summary(
@@ -364,6 +534,24 @@ impl HwDisplayHandle {
         unsafe { sp16_hw_display_present_rgba8888(self.ptr.as_ptr(), rgba.as_ptr(), rgba.len()) }
     }
 
+    pub(crate) fn present_rgba8888_dirty(&mut self, rgba: &[u8], rects: &[HwDirtyRect]) -> c_int {
+        let rects_ptr = if rects.is_empty() {
+            ptr::null()
+        } else {
+            rects.as_ptr()
+        };
+        // SAFETY: self.ptr is live, rgba is valid for rgba.len(), and rects_ptr is NULL or valid for rects.len().
+        unsafe {
+            sp16_hw_display_present_rgba8888_dirty(
+                self.ptr.as_ptr(),
+                rgba.as_ptr(),
+                rgba.len(),
+                rects_ptr,
+                rects.len(),
+            )
+        }
+    }
+
     pub(crate) fn fd(&self) -> i32 {
         // SAFETY: self.ptr is a live handle.
         unsafe { sp16_hw_display_fd(self.ptr.as_ptr()) }
@@ -407,15 +595,34 @@ impl HwPanelHandle {
         unsafe { sp16_hw_panel_xfer(self.ptr.as_ptr(), tx_in.as_ptr(), rx_out.as_mut_ptr()) }
     }
 
+    pub(crate) fn xfer_timed(&mut self, tx_in: &[u8; 128], rx_out: &mut [u8; 128]) -> (c_int, u32) {
+        let mut elapsed_us = 0u32;
+        // SAFETY: self.ptr is live; tx_in/rx_out are 128-byte buffers; elapsed_us is stack-allocated.
+        let rc = unsafe {
+            sp16_hw_panel_xfer_timed(
+                self.ptr.as_ptr(),
+                tx_in.as_ptr(),
+                rx_out.as_mut_ptr(),
+                &mut elapsed_us,
+            )
+        };
+        (rc, elapsed_us)
+    }
+
     pub(crate) fn fd(&self) -> i32 {
         // SAFETY: self.ptr is a live handle.
         unsafe { sp16_hw_panel_fd(self.ptr.as_ptr()) }
+    }
+
+    pub(crate) fn set_standby_on_close(&mut self, standby_ack: bool) {
+        // SAFETY: self.ptr is a live handle.
+        unsafe { sp16_hw_panel_set_standby_on_close(self.ptr.as_ptr(), standby_ack) }
     }
 }
 
 impl Drop for HwPanelHandle {
     fn drop(&mut self) {
-        // SAFETY: self.ptr is uniquely owned and sends HardMute + closes exactly once.
+        // SAFETY: self.ptr is uniquely owned and sends HardMute (+ optional standby_ack) + closes once.
         unsafe { sp16_hw_panel_close(self.ptr.as_ptr()) }
     }
 }
@@ -530,11 +737,106 @@ impl HwAlsaHandle {
         }
     }
 
+    pub(crate) fn start_streams(&mut self) -> c_int {
+        // SAFETY: self.ptr is a live handle.
+        unsafe { sp16_hw_alsa_start_streams(self.ptr.as_ptr()) }
+    }
+
+    pub(crate) fn forward_capture(
+        &mut self,
+        capture_stream_idx: u32,
+        max_lag_periods: u32,
+    ) -> (c_int, u32) {
+        let mut skipped = 0u32;
+        // SAFETY: self.ptr is a live handle; skipped is stack-allocated.
+        let rc = unsafe {
+            sp16_hw_alsa_forward_capture(
+                self.ptr.as_ptr(),
+                capture_stream_idx,
+                max_lag_periods,
+                &mut skipped,
+            )
+        };
+        (rc, skipped)
+    }
+
     pub(crate) fn write_tdm16(&mut self, interleaved: &[i16], frames: u32) -> (c_int, u32) {
         let mut xruns = 0u32;
         // SAFETY: Caller verified interleaved.len() >= frames * 16; xruns is writable.
         let rc = unsafe {
             sp16_hw_alsa_write_tdm16(self.ptr.as_ptr(), interleaved.as_ptr(), frames, &mut xruns)
+        };
+        (rc, xruns)
+    }
+
+    pub(crate) fn write_ak4452_phones(
+        &mut self,
+        interleaved_s24: &[i32],
+        frames: u32,
+    ) -> (c_int, u32) {
+        let mut xruns = 0u32;
+        // SAFETY: Caller verified interleaved_s24.len() >= frames * 2; xruns is writable.
+        let rc = unsafe {
+            sp16_hw_alsa_write_ak4452_phones(
+                self.ptr.as_ptr(),
+                interleaved_s24.as_ptr(),
+                frames,
+                &mut xruns,
+            )
+        };
+        (rc, xruns)
+    }
+
+    pub(crate) fn read_ak4452_linein(
+        &mut self,
+        interleaved_s24: &mut [i32],
+        frames: u32,
+    ) -> (c_int, u32) {
+        let mut xruns = 0u32;
+        // SAFETY: Caller verified interleaved_s24.len() >= frames * 2; xruns is writable.
+        let rc = unsafe {
+            sp16_hw_alsa_read_ak4452_linein(
+                self.ptr.as_ptr(),
+                interleaved_s24.as_mut_ptr(),
+                frames,
+                &mut xruns,
+            )
+        };
+        (rc, xruns)
+    }
+
+    pub(crate) fn write_ak4452_p6_send(
+        &mut self,
+        interleaved_s24: &[i32],
+        frames: u32,
+    ) -> (c_int, u32) {
+        let mut xruns = 0u32;
+        // SAFETY: Caller verified interleaved_s24.len() >= frames * 2; xruns is writable.
+        let rc = unsafe {
+            sp16_hw_alsa_write_ak4452_p6_send(
+                self.ptr.as_ptr(),
+                interleaved_s24.as_ptr(),
+                frames,
+                &mut xruns,
+            )
+        };
+        (rc, xruns)
+    }
+
+    pub(crate) fn read_ak4452_p6_return(
+        &mut self,
+        interleaved_s24: &mut [i32],
+        frames: u32,
+    ) -> (c_int, u32) {
+        let mut xruns = 0u32;
+        // SAFETY: Caller verified interleaved_s24.len() >= frames * 2; xruns is writable.
+        let rc = unsafe {
+            sp16_hw_alsa_read_ak4452_p6_return(
+                self.ptr.as_ptr(),
+                interleaved_s24.as_mut_ptr(),
+                frames,
+                &mut xruns,
+            )
         };
         (rc, xruns)
     }
@@ -550,6 +852,65 @@ impl Drop for HwAlsaHandle {
         // SAFETY: self.ptr is uniquely owned and closes in RED-09 slave-first order.
         unsafe { sp16_hw_alsa_close(self.ptr.as_ptr()) }
     }
+}
+
+pub(crate) fn hw_gpio_find_line_cstr(
+    line_name_nul: Option<&[u8]>,
+    fallback_label_nul: Option<&[u8]>,
+    fallback_offset: u32,
+    out_chip_buf: &mut [u8],
+) -> (c_int, usize, u32) {
+    let mut offset = 0u32;
+    if out_chip_buf.is_empty() {
+        return (-1, 0, 0);
+    }
+    // SAFETY: Optional slices are NULL or NUL-terminated; out_chip_buf is writable for out_chip_buf.len().
+    let rc = unsafe {
+        sp16_hw_gpio_find_line(
+            opt_cstr_ptr(line_name_nul),
+            opt_cstr_ptr(fallback_label_nul),
+            fallback_offset,
+            out_chip_buf.as_mut_ptr().cast::<c_char>(),
+            out_chip_buf.len(),
+            &mut offset,
+        )
+    };
+    let len = out_chip_buf
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(out_chip_buf.len());
+    (rc, len, offset)
+}
+
+pub(crate) fn hw_gpio_set_output_line_cstr(
+    gpiochip_path_nul: &[u8],
+    line: u32,
+    high: bool,
+) -> c_int {
+    // SAFETY: gpiochip_path_nul is NUL-terminated; passing NULL fd requests/sets/closes safely.
+    unsafe {
+        sp16_hw_gpio_set_output_line(
+            gpiochip_path_nul.as_ptr().cast::<c_char>(),
+            line,
+            high,
+            ptr::null_mut(),
+        )
+    }
+}
+
+pub(crate) fn hw_gpio_set_limiter(enabled: bool) -> c_int {
+    // SAFETY: Pure value-based GPIO_V2 limiter switch wrapper.
+    unsafe { sp16_hw_gpio_set_limiter(enabled) }
+}
+
+pub(crate) fn hw_gpio_set_midi_pass(enabled: bool) -> c_int {
+    // SAFETY: Pure value-based GPIO_V2 MIDI_PASS switch wrapper.
+    unsafe { sp16_hw_gpio_set_midi_pass(enabled) }
+}
+
+pub(crate) fn hw_gpio_release_all() {
+    // SAFETY: Releases owned GPIO_V2 limiter/MIDI_PASS line FDs safely.
+    unsafe { sp16_hw_gpio_release_all() }
 }
 
 pub(crate) fn hw_alsa_parse_cards_buf(cards_bytes: &[u8], card_name_nul: &[u8]) -> i32 {
@@ -581,4 +942,120 @@ pub(crate) fn hw_rt_set_fifo(prio: i32) -> c_int {
 pub(crate) fn hw_sleep_us(us: u32) -> c_int {
     // SAFETY: Pure value-based CLOCK_MONOTONIC sleep wrapper.
     unsafe { sp16_hw_sleep_us(us) }
+}
+
+pub(crate) fn hw_parse_thermal_millic_buf(bytes: &[u8]) -> (c_int, i32) {
+    let mut millic = 0i32;
+    // SAFETY: bytes is readable for bytes.len(); millic is valid writable stack storage.
+    let rc = unsafe {
+        sp16_hw_parse_thermal_millic_buf(bytes.as_ptr().cast::<c_char>(), bytes.len(), &mut millic)
+    };
+    (rc, millic)
+}
+
+pub(crate) fn hw_read_thermal_millic_cstr(sysfs_path_nul: Option<&[u8]>) -> (c_int, i32) {
+    let mut millic = 0i32;
+    // SAFETY: sysfs_path_nul is NULL or NUL-terminated; millic is valid writable stack storage.
+    let rc = unsafe { sp16_hw_read_thermal_millic(opt_cstr_ptr(sysfs_path_nul), &mut millic) };
+    (rc, millic)
+}
+
+pub(crate) fn hw_read_usb_overcurrent_cstr(
+    gpiochip_path_nul: Option<&[u8]>,
+    line: u32,
+) -> (c_int, bool) {
+    let mut fault = false;
+    // SAFETY: gpiochip_path_nul is NULL or NUL-terminated; fault is valid writable stack storage.
+    let rc =
+        unsafe { sp16_hw_read_usb_overcurrent(opt_cstr_ptr(gpiochip_path_nul), line, &mut fault) };
+    (rc, fault)
+}
+
+pub(crate) struct SysDynLibHandle {
+    ptr: NonNull<c_void>,
+}
+
+// SAFETY: A dlopen handle may be transferred between threads; symbol lookups are read-only
+// and dlclose runs once on Drop.
+unsafe impl Send for SysDynLibHandle {}
+
+impl SysDynLibHandle {
+    pub(crate) fn open(path_nul: &[u8], global_syms: bool) -> Option<Self> {
+        // SAFETY: Caller guarantees path_nul is NUL-terminated.
+        let raw = unsafe { sp16_sys_dlopen(path_nul.as_ptr().cast::<c_char>(), global_syms) };
+        NonNull::new(raw).map(|ptr| Self { ptr })
+    }
+
+    pub(crate) fn symbol(&self, sym_nul: &[u8]) -> Option<NonNull<c_void>> {
+        // SAFETY: self.ptr is a live dlopen handle; sym_nul is NUL-terminated.
+        let raw = unsafe { sp16_sys_dlsym(self.ptr.as_ptr(), sym_nul.as_ptr().cast::<c_char>()) };
+        NonNull::new(raw)
+    }
+}
+
+impl Drop for SysDynLibHandle {
+    fn drop(&mut self) {
+        // SAFETY: self.ptr is uniquely owned and closed exactly once on Drop.
+        let _ = unsafe { sp16_sys_dlclose(self.ptr.as_ptr()) };
+    }
+}
+
+pub(crate) fn sys_statvfs_bytes_cstr(path_nul: &[u8]) -> (c_int, u64, u64) {
+    let mut avail = 0u64;
+    let mut total = 0u64;
+    // SAFETY: path_nul is NUL-terminated; avail and total are valid writable stack locations.
+    let rc = unsafe {
+        sp16_sys_statvfs_bytes(path_nul.as_ptr().cast::<c_char>(), &mut avail, &mut total)
+    };
+    (rc, avail, total)
+}
+
+pub(crate) fn sys_futex_wait(word: &AtomicU32, expected: u32, timeout_us: u32) -> i32 {
+    // SAFETY: AtomicU32 has identical layout/alignment to u32 and remains alive during the wait.
+    unsafe { sp16_sys_futex_wait(word.as_ptr(), expected, timeout_us) }
+}
+
+pub(crate) fn sys_futex_wake(word: &AtomicU32, max_waiters: u32) -> i32 {
+    // SAFETY: AtomicU32 has identical layout/alignment to u32 and remains alive during the wake.
+    unsafe { sp16_sys_futex_wake(word.as_ptr(), max_waiters) }
+}
+
+pub(crate) fn sys_sched_set_fifo(prio: i32) -> c_int {
+    // SAFETY: Pure value-based Linux sched_setscheduler(SCHED_FIFO) wrapper.
+    unsafe { sp16_sys_sched_set_fifo(prio) }
+}
+
+pub(crate) fn sys_sched_set_other() -> c_int {
+    // SAFETY: Pure value-based Linux sched_setscheduler(SCHED_OTHER) wrapper.
+    unsafe { sp16_sys_sched_set_other() }
+}
+
+pub(crate) fn sys_sync_all() -> c_int {
+    // SAFETY: Pure Linux sync(2) wrapper with no pointers.
+    unsafe { sp16_sys_sync_all() }
+}
+
+pub(crate) fn sys_remount_readonly_cstr(mountpoint_nul: &[u8]) -> c_int {
+    // SAFETY: Caller guarantees mountpoint_nul is NUL-terminated.
+    unsafe { sp16_sys_remount_readonly(mountpoint_nul.as_ptr().cast::<c_char>()) }
+}
+
+pub(crate) fn sys_remount_readwrite_cstr(mountpoint_nul: &[u8]) -> c_int {
+    // SAFETY: Caller guarantees mountpoint_nul is NUL-terminated.
+    unsafe { sp16_sys_remount_readwrite(mountpoint_nul.as_ptr().cast::<c_char>()) }
+}
+
+pub(crate) fn sys_umount_clean_cstr(mountpoint_nul: &[u8]) -> c_int {
+    // SAFETY: Caller guarantees mountpoint_nul is NUL-terminated.
+    unsafe { sp16_sys_umount_clean(mountpoint_nul.as_ptr().cast::<c_char>()) }
+}
+
+pub(crate) fn sys_usb_gadget_set_lun_cstr(lun_file_nul: &[u8], backing_nul: &[u8]) -> c_int {
+    // SAFETY: Caller guarantees both slices are NUL-terminated.
+    unsafe {
+        sp16_sys_usb_gadget_set_lun(
+            lun_file_nul.as_ptr().cast::<c_char>(),
+            backing_nul.as_ptr().cast::<c_char>(),
+        )
+    }
 }

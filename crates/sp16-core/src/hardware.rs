@@ -128,7 +128,17 @@ impl Default for Dac7811Code {
 pub struct LampFrame {
     pub pads_rgb: [[u8; 3]; 16],
     pub step_rgb: [[u8; 3]; 16],
+    /// Legacy 16-bit button LED bitfield (OR'd into `TX[97..=98]` for backwards compatibility).
     pub button_leds: u16,
+    /// Full 5-byte monochrome LED bitfield (`TX[97..=101]`, active-HIGH).
+    /// - `[0]` (`TX[97]`): BarPos1..4 (bits 0..3), Bar1..4 (bits 4..7)
+    /// - `[1]` (`TX[98]`): StripLed1..8 (bits 0..7)
+    /// - `[2]` (`TX[99]`): StripHold(0), Mute(1), Slice(2), Scale(3), Track(4), Stop(5), Rec(6)
+    /// - `[3]` (`TX[100]`): StripModePitch(0), Repeat(1), User1(2), User2(3), Play(4), Pattern(5), Scene(6)
+    /// - `[4]` (`TX[101]`): AfsOver(1), AfsActive(3)
+    pub mono_leds: [u8; 5],
+    /// Monochrome LED DIM flags (`TX[105..=107]` = `0x69..=0x6B`).
+    pub dim_flags: [u8; 3],
     pub dimmer: u8,
     pub hard_mute: bool,
     pub standby_req: bool,
@@ -141,9 +151,49 @@ impl LampFrame {
             pads_rgb: [[0; 3]; 16],
             step_rgb: [[0; 3]; 16],
             button_leds: 0,
+            mono_leds: [0; 5],
+            dim_flags: [0; 3],
             dimmer: SPI_DIMMER_MAX,
             hard_mute: false,
             standby_req: false,
+        }
+    }
+
+    /// Sets the 8-LED capacitive touch-strip bar bitmask (`TX[98]`).
+    #[inline]
+    pub fn set_strip_leds(&mut self, mask: u8) {
+        self.mono_leds[1] = mask;
+    }
+
+    /// Sets the 4 BAR button LEDs (`TX[97]` bits 4..=7) and 4 bar-position LEDs (`TX[97]` bits 0..=3).
+    #[inline]
+    pub fn set_bar_leds(&mut self, bar_buttons_mask: u8, bar_pos_mask: u8) {
+        self.mono_leds[0] = ((bar_buttons_mask & 0x0F) << 4) | (bar_pos_mask & 0x0F);
+    }
+
+    /// Sets a bit in `mono_leds[byte_idx]` (`0..5`, corresponding to `TX[97 + byte_idx]`).
+    #[inline]
+    pub fn set_mono_bit(&mut self, byte_idx: usize, bit: u8, on: bool) {
+        if byte_idx < 5 && bit < 8 {
+            let mask = 1u8 << bit;
+            if on {
+                self.mono_leds[byte_idx] |= mask;
+            } else {
+                self.mono_leds[byte_idx] &= !mask;
+            }
+        }
+    }
+
+    /// Sets a DIM flag bit in `dim_flags[dim_idx]` (`0..3`, corresponding to `TX[105 + dim_idx]`).
+    #[inline]
+    pub fn set_dim_bit(&mut self, dim_idx: usize, bit: u8, dim: bool) {
+        if dim_idx < 3 && bit < 8 {
+            let mask = 1u8 << bit;
+            if dim {
+                self.dim_flags[dim_idx] |= mask;
+            } else {
+                self.dim_flags[dim_idx] &= !mask;
+            }
         }
     }
 

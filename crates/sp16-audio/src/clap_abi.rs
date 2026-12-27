@@ -1,0 +1,2391 @@
+//! Clean-room CLAP 1.2 C-ABI definitions, `SysDynLib`-backed dynamic plugin host
+//! (`DynClapPlugin`), recursive `.clap` scanner (`scan_clap_directory`), and
+//! out-of-process crash-isolated probe (`probe_clap_out_of_process` + `run_clap_probe_cli`).
+//!
+//! Safety invariants:
+//! - Strictly isolated `unsafe` boundary for C-ABI function pointer calls with documented
+//!   preconditions (`// SAFETY:`).
+//! - Zero heap allocations inside `DynClapPlugin::process`, `note_on`, `note_off`, `reset`.
+//! - Every plugin entry/call is wrapped in [`KeepDenormalMode`] (`FPSCR.FZ | FPSCR.DN`) and
+//!   output buffers are scrubbed through `sp16_dsp::scrub_stereo_block`.
+//! - When quarantined inside `ClapQuarantineLedger`, `ManuallyDrop<Box<dyn ClapProcessor>>`
+//!   prevents `DynClapPlugin::drop` (and therefore `dlclose`) from ever running (`TM-V3-09`).
+
+#![allow(unsafe_code)]
+
+use core::cell::Cell;
+use core::ffi::{c_char, c_void, CStr};
+use core::mem::ManuallyDrop;
+use core::ptr;
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use sp16_dsp::{peak_abs, scrub_f32, BLOCK_FRAMES, SAMPLE_RATE_F64};
+use sp16_hal_sys::{HalStatus, SysDynLib};
+
+use crate::clap::{
+    validate_armhf_clap_elf, ClapPluginKind, ClapPreflightError, ClapProcessor,
+    ClapQuarantineReason, KeepDenormalMode,
+};
+
+// ============================================================================
+// CLAP 1.2.x C-ABI Constants
+// ============================================================================
+
+pub const CLAP_VERSION_MAJOR: u32 = 1;
+pub const CLAP_VERSION_MINOR: u32 = 2;
+pub const CLAP_VERSION_REVISION: u32 = 2;
+
+pub const CLAP_VERSION_INIT: ClapVersion = ClapVersion {
+    major: CLAP_VERSION_MAJOR,
+    minor: CLAP_VERSION_MINOR,
+    revision: CLAP_VERSION_REVISION,
+};
+
+pub const CLAP_PLUGIN_FACTORY_ID: &[u8] = b"clap.plugin-factory\0";
+pub const CLAP_EXT_PARAMS: &[u8] = b"clap.params\0";
+pub const CLAP_EXT_STATE: &[u8] = b"clap.state\0";
+pub const CLAP_EXT_REMOTE_CONTROLS: &[u8] = b"clap.remote-controls/2\0";
+pub const CLAP_EXT_REMOTE_CONTROLS_DRAFT: &[u8] = b"clap.remote-controls.draft/2\0";
+pub const CLAP_EXT_TAIL: &[u8] = b"clap.tail\0";
+pub const CLAP_EXT_LATENCY: &[u8] = b"clap.latency\0";
+pub const CLAP_EXT_GUI: &[u8] = b"clap.gui\0";
+pub const CLAP_EXT_LOG: &[u8] = b"clap.log\0";
+pub const CLAP_EXT_THREAD_CHECK: &[u8] = b"clap.thread-check\0";
+
+pub const CLAP_CORE_EVENT_SPACE_ID: u16 = 0;
+pub const CLAP_EVENT_NOTE_ON: u16 = 0;
+pub const CLAP_EVENT_NOTE_OFF: u16 = 1;
+pub const CLAP_EVENT_NOTE_CHOKE: u16 = 2;
+pub const CLAP_EVENT_PARAM_VALUE: u16 = 5;
+pub const CLAP_EVENT_PARAM_MOD: u16 = 6;
+pub const CLAP_EVENT_TRANSPORT: u16 = 9;
+pub const CLAP_EVENT_MIDI: u16 = 10;
+
+pub const CLAP_PROCESS_ERROR: i32 = 0;
+pub const CLAP_PROCESS_CONTINUE: i32 = 1;
+pub const CLAP_PROCESS_CONTINUE_IF_NOT_QUIET: i32 = 2;
+pub const CLAP_PROCESS_TAIL: i32 = 3;
+pub const CLAP_PROCESS_SLEEP: i32 = 4;
+
+pub const CLAP_INVALID_ID: u32 = u32::MAX;
+pub const CLAP_NAME_SIZE: usize = 256;
+pub const CLAP_PATH_SIZE: usize = 1024;
+pub const CLAP_REMOTE_CONTROLS_COUNT: usize = 8;
+
+pub const CLAP_TRANSPORT_HAS_TEMPO: u32 = 1 << 0;
+pub const CLAP_TRANSPORT_HAS_BEATS_TIMELINE: u32 = 1 << 1;
+pub const CLAP_TRANSPORT_HAS_TIME_SIGNATURE: u32 = 1 << 4;
+pub const CLAP_TRANSPORT_IS_PLAYING: u32 = 1 << 5;
+
+/// CLAP fixed-point beat time factor (`1 << 31`).
+pub const CLAP_BEATTIME_FACTOR: f64 = (1i64 << 31) as f64;
+
+const MAX_RT_NOTE_EVENTS: usize = 32;
+const MAX_RT_PARAM_EVENTS: usize = 16;
+const MAX_RT_TOTAL_EVENTS: usize = MAX_RT_NOTE_EVENTS + MAX_RT_PARAM_EVENTS;
+const MAX_STATE_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PROBE_PIPE_BYTES: usize = 256 * 1024;
+
+// ============================================================================
+// CLAP 1.2.x `#[repr(C)]` ABI Structs
+// ============================================================================
+
+#[repr(C)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct ClapVersion {
+    pub major: u32,
+    pub minor: u32,
+    pub revision: u32,
+}
+
+impl ClapVersion {
+    #[inline]
+    pub const fn is_compatible(self) -> bool {
+        self.major >= 1
+    }
+}
+
+#[repr(C)]
+pub struct ClapPluginEntry {
+    pub clap_version: ClapVersion,
+    pub init: Option<unsafe extern "C" fn(plugin_path: *const c_char) -> bool>,
+    pub deinit: Option<unsafe extern "C" fn()>,
+    pub get_factory: Option<unsafe extern "C" fn(factory_id: *const c_char) -> *const c_void>,
+}
+
+#[repr(C)]
+pub struct ClapPluginDescriptor {
+    pub clap_version: ClapVersion,
+    pub id: *const c_char,
+    pub name: *const c_char,
+    pub vendor: *const c_char,
+    pub url: *const c_char,
+    pub manual_url: *const c_char,
+    pub support_url: *const c_char,
+    pub version: *const c_char,
+    pub description: *const c_char,
+    pub features: *const *const c_char,
+}
+
+#[repr(C)]
+pub struct ClapPluginFactory {
+    pub get_plugin_count: Option<unsafe extern "C" fn(factory: *const ClapPluginFactory) -> u32>,
+    pub get_plugin_descriptor: Option<
+        unsafe extern "C" fn(
+            factory: *const ClapPluginFactory,
+            index: u32,
+        ) -> *const ClapPluginDescriptor,
+    >,
+    pub create_plugin: Option<
+        unsafe extern "C" fn(
+            factory: *const ClapPluginFactory,
+            host: *const ClapHost,
+            plugin_id: *const c_char,
+        ) -> *const ClapPlugin,
+    >,
+}
+
+#[repr(C)]
+pub struct ClapHost {
+    pub clap_version: ClapVersion,
+    pub host_data: *mut c_void,
+    pub name: *const c_char,
+    pub vendor: *const c_char,
+    pub url: *const c_char,
+    pub version: *const c_char,
+    pub get_extension: Option<
+        unsafe extern "C" fn(host: *const ClapHost, extension_id: *const c_char) -> *const c_void,
+    >,
+    pub request_restart: Option<unsafe extern "C" fn(host: *const ClapHost)>,
+    pub request_process: Option<unsafe extern "C" fn(host: *const ClapHost)>,
+    pub request_callback: Option<unsafe extern "C" fn(host: *const ClapHost)>,
+}
+
+#[repr(C)]
+pub struct ClapHostLog {
+    pub log: Option<unsafe extern "C" fn(host: *const ClapHost, severity: i32, msg: *const c_char)>,
+}
+
+#[repr(C)]
+pub struct ClapHostThreadCheck {
+    pub is_main_thread: Option<unsafe extern "C" fn(host: *const ClapHost) -> bool>,
+    pub is_audio_thread: Option<unsafe extern "C" fn(host: *const ClapHost) -> bool>,
+}
+
+#[repr(C)]
+pub struct ClapHostParams {
+    pub rescan: Option<unsafe extern "C" fn(host: *const ClapHost, flags: u32)>,
+    pub clear: Option<unsafe extern "C" fn(host: *const ClapHost, param_id: u32, flags: u32)>,
+    pub request_flush: Option<unsafe extern "C" fn(host: *const ClapHost)>,
+}
+
+#[repr(C)]
+pub struct ClapHostState {
+    pub mark_dirty: Option<unsafe extern "C" fn(host: *const ClapHost)>,
+}
+
+#[repr(C)]
+pub struct ClapHostLatency {
+    pub changed: Option<unsafe extern "C" fn(host: *const ClapHost)>,
+}
+
+#[repr(C)]
+pub struct ClapHostTail {
+    pub changed: Option<unsafe extern "C" fn(host: *const ClapHost)>,
+}
+
+#[repr(C)]
+pub struct ClapHostRemoteControls {
+    pub changed: Option<unsafe extern "C" fn(host: *const ClapHost)>,
+    pub suggest_page: Option<unsafe extern "C" fn(host: *const ClapHost, page_id: u32)>,
+}
+
+#[repr(C)]
+pub struct ClapPlugin {
+    pub desc: *const ClapPluginDescriptor,
+    pub plugin_data: *mut c_void,
+    pub init: Option<unsafe extern "C" fn(plugin: *const ClapPlugin) -> bool>,
+    pub destroy: Option<unsafe extern "C" fn(plugin: *const ClapPlugin)>,
+    pub activate: Option<
+        unsafe extern "C" fn(
+            plugin: *const ClapPlugin,
+            sample_rate: f64,
+            min_frames_count: u32,
+            max_frames_count: u32,
+        ) -> bool,
+    >,
+    pub deactivate: Option<unsafe extern "C" fn(plugin: *const ClapPlugin)>,
+    pub start_processing: Option<unsafe extern "C" fn(plugin: *const ClapPlugin) -> bool>,
+    pub stop_processing: Option<unsafe extern "C" fn(plugin: *const ClapPlugin)>,
+    pub reset: Option<unsafe extern "C" fn(plugin: *const ClapPlugin)>,
+    pub process:
+        Option<unsafe extern "C" fn(plugin: *const ClapPlugin, process: *const ClapProcess) -> i32>,
+    pub get_extension:
+        Option<unsafe extern "C" fn(plugin: *const ClapPlugin, id: *const c_char) -> *const c_void>,
+    pub on_main_thread: Option<unsafe extern "C" fn(plugin: *const ClapPlugin)>,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct ClapAudioBuffer {
+    pub data32: *mut *mut f32,
+    pub data64: *mut *mut f64,
+    pub channel_count: u32,
+    pub latency: u32,
+    pub constant_mask: u64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct ClapEventHeader {
+    pub size: u32,
+    pub time: u32,
+    pub space_id: u16,
+    pub event_type: u16,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, PartialEq, Debug)]
+pub struct ClapEventNote {
+    pub header: ClapEventHeader,
+    pub note_id: i32,
+    pub port_index: i16,
+    pub channel: i16,
+    pub key: i16,
+    pub velocity: f64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct ClapEventParamValue {
+    pub header: ClapEventHeader,
+    pub param_id: u32,
+    pub cookie: *mut c_void,
+    pub note_id: i32,
+    pub port_index: i16,
+    pub channel: i16,
+    pub key: i16,
+    pub value: f64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, PartialEq, Debug)]
+pub struct ClapEventTransport {
+    pub header: ClapEventHeader,
+    pub flags: u32,
+    pub song_pos_beats: i64,
+    pub song_pos_seconds: i64,
+    pub tempo: f64,
+    pub tempo_inc: f64,
+    pub loop_start_beats: i64,
+    pub loop_end_beats: i64,
+    pub loop_start_seconds: i64,
+    pub loop_end_seconds: i64,
+    pub bar_start: i64,
+    pub bar_number: i32,
+    pub tsig_num: u16,
+    pub tsig_denom: u16,
+}
+
+impl ClapEventTransport {
+    pub const fn default_120bpm() -> Self {
+        Self {
+            header: ClapEventHeader {
+                size: core::mem::size_of::<Self>() as u32,
+                time: 0,
+                space_id: CLAP_CORE_EVENT_SPACE_ID,
+                event_type: CLAP_EVENT_TRANSPORT,
+                flags: 0,
+            },
+            flags: CLAP_TRANSPORT_HAS_TEMPO
+                | CLAP_TRANSPORT_HAS_BEATS_TIMELINE
+                | CLAP_TRANSPORT_HAS_TIME_SIGNATURE,
+            song_pos_beats: 0,
+            song_pos_seconds: 0,
+            tempo: 120.0,
+            tempo_inc: 0.0,
+            loop_start_beats: 0,
+            loop_end_beats: 0,
+            loop_start_seconds: 0,
+            loop_end_seconds: 0,
+            bar_start: 0,
+            bar_number: 0,
+            tsig_num: 4,
+            tsig_denom: 4,
+        }
+    }
+}
+
+#[repr(C)]
+pub struct ClapInputEvents {
+    pub ctx: *mut c_void,
+    pub size: Option<unsafe extern "C" fn(list: *const ClapInputEvents) -> u32>,
+    pub get: Option<
+        unsafe extern "C" fn(list: *const ClapInputEvents, index: u32) -> *const ClapEventHeader,
+    >,
+}
+
+#[repr(C)]
+pub struct ClapOutputEvents {
+    pub ctx: *mut c_void,
+    pub try_push: Option<
+        unsafe extern "C" fn(list: *const ClapOutputEvents, event: *const ClapEventHeader) -> bool,
+    >,
+}
+
+#[repr(C)]
+pub struct ClapProcess {
+    pub steady_time: i64,
+    pub frames_count: u32,
+    pub transport: *const ClapEventTransport,
+    pub audio_inputs: *const ClapAudioBuffer,
+    pub audio_outputs: *mut ClapAudioBuffer,
+    pub audio_inputs_count: u32,
+    pub audio_outputs_count: u32,
+    pub in_events: *const ClapInputEvents,
+    pub out_events: *const ClapOutputEvents,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ClapParamInfo {
+    pub id: u32,
+    pub flags: u32,
+    pub cookie: *mut c_void,
+    pub name: [c_char; CLAP_NAME_SIZE],
+    pub module: [c_char; CLAP_PATH_SIZE],
+    pub min_value: f64,
+    pub max_value: f64,
+    pub default_value: f64,
+}
+
+impl ClapParamInfo {
+    pub const fn zeroed() -> Self {
+        Self {
+            id: CLAP_INVALID_ID,
+            flags: 0,
+            cookie: ptr::null_mut(),
+            name: [0; CLAP_NAME_SIZE],
+            module: [0; CLAP_PATH_SIZE],
+            min_value: 0.0,
+            max_value: 1.0,
+            default_value: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+pub struct ClapPluginParams {
+    pub count: Option<unsafe extern "C" fn(plugin: *const ClapPlugin) -> u32>,
+    pub get_info: Option<
+        unsafe extern "C" fn(
+            plugin: *const ClapPlugin,
+            param_index: u32,
+            param_info: *mut ClapParamInfo,
+        ) -> bool,
+    >,
+    pub get_value: Option<
+        unsafe extern "C" fn(plugin: *const ClapPlugin, param_id: u32, out_value: *mut f64) -> bool,
+    >,
+    pub value_to_text: Option<
+        unsafe extern "C" fn(
+            plugin: *const ClapPlugin,
+            param_id: u32,
+            value: f64,
+            out_buffer: *mut c_char,
+            out_buffer_capacity: u32,
+        ) -> bool,
+    >,
+    pub text_to_value: Option<
+        unsafe extern "C" fn(
+            plugin: *const ClapPlugin,
+            param_id: u32,
+            param_value_text: *const c_char,
+            out_value: *mut f64,
+        ) -> bool,
+    >,
+    pub flush: Option<
+        unsafe extern "C" fn(
+            plugin: *const ClapPlugin,
+            in_events: *const ClapInputEvents,
+            out_events: *const ClapOutputEvents,
+        ),
+    >,
+}
+
+#[repr(C)]
+pub struct ClapIStream {
+    pub ctx: *mut c_void,
+    pub read: Option<
+        unsafe extern "C" fn(stream: *const ClapIStream, buffer: *mut c_void, size: u64) -> i64,
+    >,
+}
+
+#[repr(C)]
+pub struct ClapOStream {
+    pub ctx: *mut c_void,
+    pub write: Option<
+        unsafe extern "C" fn(stream: *const ClapOStream, buffer: *const c_void, size: u64) -> i64,
+    >,
+}
+
+#[repr(C)]
+pub struct ClapPluginState {
+    pub save:
+        Option<unsafe extern "C" fn(plugin: *const ClapPlugin, stream: *const ClapOStream) -> bool>,
+    pub load:
+        Option<unsafe extern "C" fn(plugin: *const ClapPlugin, stream: *const ClapIStream) -> bool>,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ClapRemoteControlsPage {
+    pub section_name: [c_char; CLAP_NAME_SIZE],
+    pub page_id: u32,
+    pub page_name: [c_char; CLAP_NAME_SIZE],
+    pub param_ids: [u32; CLAP_REMOTE_CONTROLS_COUNT],
+    pub is_for_preset: bool,
+}
+
+impl ClapRemoteControlsPage {
+    pub const fn zeroed() -> Self {
+        Self {
+            section_name: [0; CLAP_NAME_SIZE],
+            page_id: 0,
+            page_name: [0; CLAP_NAME_SIZE],
+            param_ids: [CLAP_INVALID_ID; CLAP_REMOTE_CONTROLS_COUNT],
+            is_for_preset: false,
+        }
+    }
+}
+
+#[repr(C)]
+pub struct ClapPluginRemoteControls {
+    pub count: Option<unsafe extern "C" fn(plugin: *const ClapPlugin) -> u32>,
+    pub get: Option<
+        unsafe extern "C" fn(
+            plugin: *const ClapPlugin,
+            page_index: u32,
+            page: *mut ClapRemoteControlsPage,
+        ) -> bool,
+    >,
+}
+
+#[repr(C)]
+pub struct ClapPluginTail {
+    pub get: Option<unsafe extern "C" fn(plugin: *const ClapPlugin) -> u32>,
+}
+
+#[repr(C)]
+pub struct ClapPluginLatency {
+    pub get: Option<unsafe extern "C" fn(plugin: *const ClapPlugin) -> u32>,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub struct ClapGuiResizeHints {
+    pub can_resize_horizontally: bool,
+    pub can_resize_vertically: bool,
+    pub preserve_aspect_ratio: bool,
+    pub aspect_ratio_width: u32,
+    pub aspect_ratio_height: u32,
+}
+
+#[repr(C)]
+pub struct ClapPluginGui {
+    pub is_api_supported: Option<
+        unsafe extern "C" fn(
+            plugin: *const ClapPlugin,
+            api: *const c_char,
+            is_floating: bool,
+        ) -> bool,
+    >,
+    pub get_preferred_api: Option<
+        unsafe extern "C" fn(
+            plugin: *const ClapPlugin,
+            api: *mut *const c_char,
+            is_floating: *mut bool,
+        ) -> bool,
+    >,
+    pub create: Option<
+        unsafe extern "C" fn(
+            plugin: *const ClapPlugin,
+            api: *const c_char,
+            is_floating: bool,
+        ) -> bool,
+    >,
+    pub destroy: Option<unsafe extern "C" fn(plugin: *const ClapPlugin)>,
+    pub set_scale: Option<unsafe extern "C" fn(plugin: *const ClapPlugin, scale: f64) -> bool>,
+    pub get_size: Option<
+        unsafe extern "C" fn(plugin: *const ClapPlugin, width: *mut u32, height: *mut u32) -> bool,
+    >,
+    pub can_resize: Option<unsafe extern "C" fn(plugin: *const ClapPlugin) -> bool>,
+    pub get_resize_hints: Option<
+        unsafe extern "C" fn(plugin: *const ClapPlugin, hints: *mut ClapGuiResizeHints) -> bool,
+    >,
+    pub adjust_size: Option<
+        unsafe extern "C" fn(plugin: *const ClapPlugin, width: *mut u32, height: *mut u32) -> bool,
+    >,
+    pub set_size:
+        Option<unsafe extern "C" fn(plugin: *const ClapPlugin, width: u32, height: u32) -> bool>,
+    pub set_parent:
+        Option<unsafe extern "C" fn(plugin: *const ClapPlugin, window: *const c_void) -> bool>,
+    pub set_transient:
+        Option<unsafe extern "C" fn(plugin: *const ClapPlugin, window: *const c_void) -> bool>,
+    pub suggest_title:
+        Option<unsafe extern "C" fn(plugin: *const ClapPlugin, title: *const c_char)>,
+    pub show: Option<unsafe extern "C" fn(plugin: *const ClapPlugin) -> bool>,
+    pub hide: Option<unsafe extern "C" fn(plugin: *const ClapPlugin) -> bool>,
+}
+
+// ============================================================================
+// Safe Metadata & Error Types
+// ============================================================================
+
+/// Safe Rust representation of a discovered CLAP plugin descriptor.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct ClapDescriptorInfo {
+    pub id: String,
+    pub name: String,
+    pub vendor: String,
+    pub version: String,
+    pub description: String,
+    pub kind: ClapPluginKind,
+    pub param_count: u32,
+    pub has_gui: bool,
+    pub remote_pages: Vec<ClapRemotePageInfo>,
+}
+
+/// Extracted `K1..K6` remote-controls page metadata.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct ClapRemotePageInfo {
+    pub page_id: u32,
+    pub section_name: String,
+    pub page_name: String,
+    pub param_ids: [u32; 6],
+    pub param_names: [String; 6],
+}
+
+/// Metadata for a single mapped `K1..K6` parameter inside [`DynClapPlugin`].
+#[derive(Copy, Clone, Debug)]
+struct MappedKnobParam {
+    param_id: u32,
+    cookie: *mut c_void,
+    min_value: f64,
+    max_value: f64,
+    last_norm: f32,
+    valid: bool,
+}
+
+impl MappedKnobParam {
+    const EMPTY: Self = Self {
+        param_id: CLAP_INVALID_ID,
+        cookie: ptr::null_mut(),
+        min_value: 0.0,
+        max_value: 1.0,
+        last_norm: -1.0,
+        valid: false,
+    };
+}
+
+/// Failure modes when loading a dynamic `.clap` shared library.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum ClapLoadError {
+    IoError(String),
+    Preflight(ClapPreflightError),
+    DlOpenFailed(HalStatus),
+    MissingEntrySymbol,
+    IncompatibleVersion(ClapVersion),
+    EntryInitFailed,
+    MissingPluginFactory,
+    PluginIndexOutOfRange { index: u32, count: u32 },
+    NullDescriptor,
+    CreatePluginFailed,
+    PluginInitFailed,
+    PluginActivateFailed,
+    StartProcessingFailed,
+}
+
+// ============================================================================
+// Global Refcounted CLAP DSO Registry (`entry.init()` ONCE / `deinit()` on 0)
+// ============================================================================
+
+struct RegisteredDsoInner {
+    canonical_path: PathBuf,
+    footprint_bytes: usize,
+    entry: *const ClapPluginEntry,
+    quarantined: AtomicBool,
+    lib: ManuallyDrop<SysDynLib>,
+}
+
+// SAFETY: `RegisteredDsoInner` holds an initialized `clap_plugin_entry_t` and `SysDynLib`
+// whose lifecycle is synchronized exclusively under `DSO_REGISTRY` mutex off-RT.
+unsafe impl Send for RegisteredDsoInner {}
+unsafe impl Sync for RegisteredDsoInner {}
+
+struct RegisteredDsoSlot {
+    inner: Arc<RegisteredDsoInner>,
+    refcount: usize,
+}
+
+static DSO_REGISTRY: OnceLock<Mutex<HashMap<PathBuf, RegisteredDsoSlot>>> = OnceLock::new();
+
+fn dso_registry() -> &'static Mutex<HashMap<PathBuf, RegisteredDsoSlot>> {
+    DSO_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn canonical_dso_key(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Refcounted handle into the global CLAP DSO registry.
+///
+/// Guarantees:
+/// - `clap_entry.init()` executes strictly ONCE per canonical `.clap` binary regardless of
+///   how many live plugin instances are created concurrently.
+/// - `clap_entry.deinit()` + `dlclose()` execute ONLY when the last live handle drops AND
+///   zero instances from this DSO were ever quarantined (`TM-V3-09`).
+struct DsoHandle {
+    inner: Arc<RegisteredDsoInner>,
+}
+
+impl DsoHandle {
+    fn acquire(path: &Path, require_armhf_preflight: bool) -> Result<Self, ClapLoadError> {
+        let key = canonical_dso_key(path);
+        let mut map = dso_registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if let Some(slot) = map.get_mut(&key) {
+            slot.refcount = slot.refcount.saturating_add(1);
+            return Ok(Self {
+                inner: Arc::clone(&slot.inner),
+            });
+        }
+
+        let file_bytes = fs::read(path).map_err(|e| ClapLoadError::IoError(e.to_string()))?;
+        let footprint_bytes = file_bytes.len().max(4096);
+
+        if require_armhf_preflight {
+            validate_armhf_clap_elf(&file_bytes).map_err(ClapLoadError::Preflight)?;
+        }
+
+        let path_str = path.to_string_lossy();
+        let lib = SysDynLib::open(&path_str, false).map_err(ClapLoadError::DlOpenFailed)?;
+        let entry_nn = lib
+            .symbol("clap_entry")
+            .ok_or(ClapLoadError::MissingEntrySymbol)?;
+        let entry = entry_nn.as_ptr() as *const ClapPluginEntry;
+
+        // SAFETY: `clap_entry` is an exported `clap_plugin_entry_t` symbol.
+        let version = unsafe { (*entry).clap_version };
+        if !version.is_compatible() {
+            return Err(ClapLoadError::IncompatibleVersion(version));
+        }
+
+        let path_cstr =
+            CString::new(path_str.as_bytes()).map_err(|e| ClapLoadError::IoError(e.to_string()))?;
+
+        let init_ok = {
+            let _keep = KeepDenormalMode::enter();
+            match unsafe { (*entry).init } {
+                Some(init_fn) => unsafe { init_fn(path_cstr.as_ptr()) },
+                None => false,
+            }
+        };
+        if !init_ok {
+            return Err(ClapLoadError::EntryInitFailed);
+        }
+
+        let inner = Arc::new(RegisteredDsoInner {
+            canonical_path: key.clone(),
+            footprint_bytes,
+            entry,
+            quarantined: AtomicBool::new(false),
+            lib: ManuallyDrop::new(lib),
+        });
+        map.insert(
+            key,
+            RegisteredDsoSlot {
+                inner: Arc::clone(&inner),
+                refcount: 1,
+            },
+        );
+        Ok(Self { inner })
+    }
+
+    #[inline]
+    fn entry(&self) -> *const ClapPluginEntry {
+        self.inner.entry
+    }
+
+    #[inline]
+    fn footprint_bytes(&self) -> usize {
+        self.inner.footprint_bytes
+    }
+
+    /// Lock-free permanent quarantine mark: guarantees `entry.deinit()` and `dlclose()`
+    /// will NEVER run for this DSO even if other instances are later dropped (`TM-V3-09`).
+    #[inline]
+    fn mark_quarantined(&self) {
+        self.inner.quarantined.store(true, Ordering::Release);
+    }
+
+    fn clone_ref(&self) -> Self {
+        let mut map = dso_registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(slot) = map.get_mut(&self.inner.canonical_path) {
+            slot.refcount = slot.refcount.saturating_add(1);
+        }
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl Drop for RegisteredDsoInner {
+    fn drop(&mut self) {
+        if !self.quarantined.load(Ordering::Acquire) {
+            let _keep = KeepDenormalMode::enter();
+            // SAFETY: `self.entry` was initialized once in `DsoHandle::acquire`, and this is
+            // the unique drop of the last remaining `Arc<RegisteredDsoInner>`.
+            if let Some(deinit_fn) = unsafe { (*self.entry).deinit } {
+                unsafe { deinit_fn() };
+            }
+            // SAFETY: Unique `&mut self` teardown runs `dlclose()` strictly once after `deinit()`.
+            unsafe { ManuallyDrop::drop(&mut self.lib) };
+        }
+        // If `quarantined == true`, `self.lib` remains inside `ManuallyDrop` and NEVER calls
+        // `entry.deinit()` or `dlclose()` (`TM-V3-09`).
+    }
+}
+
+impl Drop for DsoHandle {
+    fn drop(&mut self) {
+        let mut removed_slot = None;
+        {
+            let mut map = dso_registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(slot) = map.get_mut(&self.inner.canonical_path) {
+                slot.refcount = slot.refcount.saturating_sub(1);
+                if slot.refcount == 0 && !slot.inner.quarantined.load(Ordering::Acquire) {
+                    removed_slot = map.remove(&self.inner.canonical_path);
+                }
+            }
+        }
+        // Drop the map's clone outside the registry lock; `self.inner` then drops with
+        // `strong_count == 1`, invoking `RegisteredDsoInner::drop(&mut self)` cleanly!
+        drop(removed_slot);
+    }
+}
+
+/// Inspect active reference count for a `.clap` DSO in the global registry (diagnostic/test helper).
+pub fn clap_dso_registry_refcount(path: &Path) -> usize {
+    let key = canonical_dso_key(path);
+    let map = dso_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.get(&key).map_or(0, |s| s.refcount)
+}
+
+/// Inspect whether a `.clap` DSO is permanently quarantined in the global registry.
+pub fn clap_dso_is_quarantined(path: &Path) -> bool {
+    let key = canonical_dso_key(path);
+    let map = dso_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.get(&key)
+        .is_some_and(|s| s.inner.quarantined.load(Ordering::Acquire))
+}
+
+// ============================================================================
+// Internal C-ABI Host Callbacks, Real Host Extensions & Pre-Allocated RT Queues
+// ============================================================================
+
+thread_local! {
+    static IN_CLAP_AUDIO_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+struct AudioThreadScopeGuard {
+    prev: bool,
+}
+
+impl AudioThreadScopeGuard {
+    #[inline]
+    fn enter() -> Self {
+        let prev = IN_CLAP_AUDIO_THREAD.with(|c| c.replace(true));
+        Self { prev }
+    }
+}
+
+impl Drop for AudioThreadScopeGuard {
+    #[inline]
+    fn drop(&mut self) {
+        IN_CLAP_AUDIO_THREAD.with(|c| c.set(self.prev));
+    }
+}
+
+struct HostCallbackFlags {
+    restart_requested: AtomicBool,
+    process_requested: AtomicBool,
+    callback_requested: AtomicBool,
+    params_rescan_flags: AtomicU32,
+    params_flush_requested: AtomicBool,
+    state_dirty: AtomicBool,
+    latency_changed: AtomicBool,
+    tail_changed: AtomicBool,
+    remote_controls_changed: AtomicBool,
+    suggested_remote_page: AtomicU32,
+    log_count: AtomicU32,
+    last_log_severity: AtomicU32,
+}
+
+impl HostCallbackFlags {
+    const fn new() -> Self {
+        Self {
+            restart_requested: AtomicBool::new(false),
+            process_requested: AtomicBool::new(false),
+            callback_requested: AtomicBool::new(false),
+            params_rescan_flags: AtomicU32::new(0),
+            params_flush_requested: AtomicBool::new(false),
+            state_dirty: AtomicBool::new(false),
+            latency_changed: AtomicBool::new(false),
+            tail_changed: AtomicBool::new(false),
+            remote_controls_changed: AtomicBool::new(false),
+            suggested_remote_page: AtomicU32::new(CLAP_INVALID_ID),
+            log_count: AtomicU32::new(0),
+            last_log_severity: AtomicU32::new(0),
+        }
+    }
+}
+
+static HOST_NAME_CSTR: &[u8] = b"SP16:LIVE\0";
+static HOST_VENDOR_CSTR: &[u8] = b"labestiaroot\0";
+static HOST_URL_CSTR: &[u8] = b"https://github.com/labestiaroot/sp16live\0";
+static HOST_VERSION_CSTR: &[u8] = b"3.0.0\0";
+
+static HOST_EXT_LOG: ClapHostLog = ClapHostLog {
+    log: Some(host_log_fn),
+};
+static HOST_EXT_THREAD_CHECK: ClapHostThreadCheck = ClapHostThreadCheck {
+    is_main_thread: Some(host_is_main_thread),
+    is_audio_thread: Some(host_is_audio_thread),
+};
+static HOST_EXT_PARAMS: ClapHostParams = ClapHostParams {
+    rescan: Some(host_params_rescan),
+    clear: Some(host_params_clear),
+    request_flush: Some(host_params_request_flush),
+};
+static HOST_EXT_STATE: ClapHostState = ClapHostState {
+    mark_dirty: Some(host_state_mark_dirty),
+};
+static HOST_EXT_LATENCY: ClapHostLatency = ClapHostLatency {
+    changed: Some(host_latency_changed),
+};
+static HOST_EXT_TAIL: ClapHostTail = ClapHostTail {
+    changed: Some(host_tail_changed),
+};
+static HOST_EXT_REMOTE_CONTROLS: ClapHostRemoteControls = ClapHostRemoteControls {
+    changed: Some(host_remote_controls_changed),
+    suggest_page: Some(host_remote_controls_suggest_page),
+};
+
+#[inline]
+unsafe fn host_flags_ptr(host: *const ClapHost) -> *const HostCallbackFlags {
+    if host.is_null() {
+        ptr::null()
+    } else {
+        unsafe { (*host).host_data as *const HostCallbackFlags }
+    }
+}
+
+unsafe extern "C" fn host_log_fn(host: *const ClapHost, severity: i32, _msg: *const c_char) {
+    let flags = unsafe { host_flags_ptr(host) };
+    if !flags.is_null() {
+        unsafe {
+            (*flags).log_count.fetch_add(1, Ordering::Relaxed);
+            (*flags)
+                .last_log_severity
+                .store(severity as u32, Ordering::Release);
+        }
+    }
+}
+
+unsafe extern "C" fn host_is_main_thread(_host: *const ClapHost) -> bool {
+    !IN_CLAP_AUDIO_THREAD.with(Cell::get)
+}
+
+unsafe extern "C" fn host_is_audio_thread(_host: *const ClapHost) -> bool {
+    IN_CLAP_AUDIO_THREAD.with(Cell::get)
+}
+
+unsafe extern "C" fn host_params_rescan(host: *const ClapHost, flags_bits: u32) {
+    let flags = unsafe { host_flags_ptr(host) };
+    if !flags.is_null() {
+        unsafe {
+            (*flags)
+                .params_rescan_flags
+                .fetch_or(flags_bits, Ordering::Release);
+        }
+    }
+}
+
+unsafe extern "C" fn host_params_clear(_host: *const ClapHost, _param_id: u32, _flags_bits: u32) {}
+
+unsafe extern "C" fn host_params_request_flush(host: *const ClapHost) {
+    let flags = unsafe { host_flags_ptr(host) };
+    if !flags.is_null() {
+        unsafe {
+            (*flags)
+                .params_flush_requested
+                .store(true, Ordering::Release);
+        }
+    }
+}
+
+unsafe extern "C" fn host_state_mark_dirty(host: *const ClapHost) {
+    let flags = unsafe { host_flags_ptr(host) };
+    if !flags.is_null() {
+        unsafe {
+            (*flags).state_dirty.store(true, Ordering::Release);
+        }
+    }
+}
+
+unsafe extern "C" fn host_latency_changed(host: *const ClapHost) {
+    let flags = unsafe { host_flags_ptr(host) };
+    if !flags.is_null() {
+        unsafe {
+            (*flags).latency_changed.store(true, Ordering::Release);
+        }
+    }
+}
+
+unsafe extern "C" fn host_tail_changed(host: *const ClapHost) {
+    let flags = unsafe { host_flags_ptr(host) };
+    if !flags.is_null() {
+        unsafe {
+            (*flags).tail_changed.store(true, Ordering::Release);
+        }
+    }
+}
+
+unsafe extern "C" fn host_remote_controls_changed(host: *const ClapHost) {
+    let flags = unsafe { host_flags_ptr(host) };
+    if !flags.is_null() {
+        unsafe {
+            (*flags)
+                .remote_controls_changed
+                .store(true, Ordering::Release);
+        }
+    }
+}
+
+unsafe extern "C" fn host_remote_controls_suggest_page(host: *const ClapHost, page_id: u32) {
+    let flags = unsafe { host_flags_ptr(host) };
+    if !flags.is_null() {
+        unsafe {
+            (*flags)
+                .suggested_remote_page
+                .store(page_id, Ordering::Release);
+        }
+    }
+}
+
+unsafe extern "C" fn host_get_extension(
+    _host: *const ClapHost,
+    extension_id: *const c_char,
+) -> *const c_void {
+    if extension_id.is_null() {
+        return ptr::null();
+    }
+    // SAFETY: CLAP `extension_id` is a NUL-terminated C string.
+    let id_bytes = unsafe { CStr::from_ptr(extension_id) }.to_bytes_with_nul();
+    if id_bytes == CLAP_EXT_LOG {
+        (&HOST_EXT_LOG) as *const ClapHostLog as *const c_void
+    } else if id_bytes == CLAP_EXT_THREAD_CHECK {
+        (&HOST_EXT_THREAD_CHECK) as *const ClapHostThreadCheck as *const c_void
+    } else if id_bytes == CLAP_EXT_PARAMS {
+        (&HOST_EXT_PARAMS) as *const ClapHostParams as *const c_void
+    } else if id_bytes == CLAP_EXT_STATE {
+        (&HOST_EXT_STATE) as *const ClapHostState as *const c_void
+    } else if id_bytes == CLAP_EXT_LATENCY {
+        (&HOST_EXT_LATENCY) as *const ClapHostLatency as *const c_void
+    } else if id_bytes == CLAP_EXT_TAIL {
+        (&HOST_EXT_TAIL) as *const ClapHostTail as *const c_void
+    } else if id_bytes == CLAP_EXT_REMOTE_CONTROLS || id_bytes == CLAP_EXT_REMOTE_CONTROLS_DRAFT {
+        (&HOST_EXT_REMOTE_CONTROLS) as *const ClapHostRemoteControls as *const c_void
+    } else {
+        ptr::null()
+    }
+}
+
+unsafe extern "C" fn host_request_restart(host: *const ClapHost) {
+    let flags = unsafe { host_flags_ptr(host) };
+    if !flags.is_null() {
+        unsafe { (*flags).restart_requested.store(true, Ordering::Release) };
+    }
+}
+
+unsafe extern "C" fn host_request_process(host: *const ClapHost) {
+    let flags = unsafe { host_flags_ptr(host) };
+    if !flags.is_null() {
+        unsafe { (*flags).process_requested.store(true, Ordering::Release) };
+    }
+}
+
+unsafe extern "C" fn host_request_callback(host: *const ClapHost) {
+    let flags = unsafe { host_flags_ptr(host) };
+    if !flags.is_null() {
+        unsafe { (*flags).callback_requested.store(true, Ordering::Release) };
+    }
+}
+
+/// Pre-allocated RT input event list backing `ClapInputEvents` (zero RT heap allocations).
+struct RtClapEventQueue {
+    notes: [ClapEventNote; MAX_RT_NOTE_EVENTS],
+    note_count: usize,
+    params: [ClapEventParamValue; MAX_RT_PARAM_EVENTS],
+    param_count: usize,
+    order: [*const ClapEventHeader; MAX_RT_TOTAL_EVENTS],
+    total_count: usize,
+}
+
+impl RtClapEventQueue {
+    fn new() -> Self {
+        let empty_note = ClapEventNote {
+            header: ClapEventHeader {
+                size: core::mem::size_of::<ClapEventNote>() as u32,
+                time: 0,
+                space_id: CLAP_CORE_EVENT_SPACE_ID,
+                event_type: CLAP_EVENT_NOTE_ON,
+                flags: 0,
+            },
+            note_id: -1,
+            port_index: 0,
+            channel: 0,
+            key: 60,
+            velocity: 0.0,
+        };
+        let empty_param = ClapEventParamValue {
+            header: ClapEventHeader {
+                size: core::mem::size_of::<ClapEventParamValue>() as u32,
+                time: 0,
+                space_id: CLAP_CORE_EVENT_SPACE_ID,
+                event_type: CLAP_EVENT_PARAM_VALUE,
+                flags: 0,
+            },
+            param_id: 0,
+            cookie: ptr::null_mut(),
+            note_id: -1,
+            port_index: -1,
+            channel: -1,
+            key: -1,
+            value: 0.0,
+        };
+        Self {
+            notes: [empty_note; MAX_RT_NOTE_EVENTS],
+            note_count: 0,
+            params: [empty_param; MAX_RT_PARAM_EVENTS],
+            param_count: 0,
+            order: [ptr::null(); MAX_RT_TOTAL_EVENTS],
+            total_count: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.note_count = 0;
+        self.param_count = 0;
+        self.total_count = 0;
+    }
+
+    fn push_note(&mut self, event_type: u16, key: u8, velocity: f64, time: u32) {
+        if self.note_count >= MAX_RT_NOTE_EVENTS {
+            return;
+        }
+        self.notes[self.note_count] = ClapEventNote {
+            header: ClapEventHeader {
+                size: core::mem::size_of::<ClapEventNote>() as u32,
+                time,
+                space_id: CLAP_CORE_EVENT_SPACE_ID,
+                event_type,
+                flags: 0,
+            },
+            note_id: -1,
+            port_index: 0,
+            channel: 0,
+            key: i16::from(key),
+            velocity: velocity.clamp(0.0, 1.0),
+        };
+        self.note_count += 1;
+    }
+
+    fn push_param(&mut self, param_id: u32, cookie: *mut c_void, value: f64) {
+        if self.param_count >= MAX_RT_PARAM_EVENTS {
+            return;
+        }
+        self.params[self.param_count] = ClapEventParamValue {
+            header: ClapEventHeader {
+                size: core::mem::size_of::<ClapEventParamValue>() as u32,
+                time: 0,
+                space_id: CLAP_CORE_EVENT_SPACE_ID,
+                event_type: CLAP_EVENT_PARAM_VALUE,
+                flags: 0,
+            },
+            param_id,
+            cookie,
+            note_id: -1,
+            port_index: -1,
+            channel: -1,
+            key: -1,
+            value,
+        };
+        self.param_count += 1;
+    }
+
+    /// Build contiguous pointer index table right before `plugin.process()`.
+    fn finalize_pointers(&mut self) {
+        let mut idx = 0usize;
+        for i in 0..self.param_count {
+            if idx < MAX_RT_TOTAL_EVENTS {
+                self.order[idx] = (&self.params[i].header) as *const ClapEventHeader;
+                idx += 1;
+            }
+        }
+        for i in 0..self.note_count {
+            if idx < MAX_RT_TOTAL_EVENTS {
+                self.order[idx] = (&self.notes[i].header) as *const ClapEventHeader;
+                idx += 1;
+            }
+        }
+        self.total_count = idx;
+    }
+}
+
+unsafe extern "C" fn in_events_size(list: *const ClapInputEvents) -> u32 {
+    if list.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` points to `RtClapEventQueue` alive for the entire `process()` call.
+    let q = unsafe { (*list).ctx as *const RtClapEventQueue };
+    if q.is_null() {
+        0
+    } else {
+        unsafe { (*q).total_count as u32 }
+    }
+}
+
+unsafe extern "C" fn in_events_get(
+    list: *const ClapInputEvents,
+    index: u32,
+) -> *const ClapEventHeader {
+    if list.is_null() {
+        return ptr::null();
+    }
+    // SAFETY: `ctx` points to `RtClapEventQueue` alive for the entire `process()` call.
+    let q = unsafe { (*list).ctx as *const RtClapEventQueue };
+    if q.is_null() {
+        return ptr::null();
+    }
+    let idx = index as usize;
+    unsafe {
+        if idx < (*q).total_count {
+            (*q).order[idx]
+        } else {
+            ptr::null()
+        }
+    }
+}
+
+unsafe extern "C" fn out_events_try_push(
+    _list: *const ClapOutputEvents,
+    _event: *const ClapEventHeader,
+) -> bool {
+    true
+}
+
+struct VecOStreamCtx<'a> {
+    out: &'a mut Vec<u8>,
+}
+
+unsafe extern "C" fn ostream_write(
+    stream: *const ClapOStream,
+    buffer: *const c_void,
+    size: u64,
+) -> i64 {
+    if stream.is_null() || buffer.is_null() {
+        return -1;
+    }
+    let ctx = unsafe { (*stream).ctx as *mut VecOStreamCtx<'_> };
+    if ctx.is_null() {
+        return -1;
+    }
+    let n = (size as usize).min(MAX_STATE_CHUNK_BYTES);
+    let out = unsafe { &mut *(*ctx).out };
+    if out.len().saturating_add(n) > MAX_STATE_CHUNK_BYTES {
+        return -1;
+    }
+    // SAFETY: Caller passes valid readable buffer of `size` bytes.
+    let bytes = unsafe { core::slice::from_raw_parts(buffer as *const u8, n) };
+    out.extend_from_slice(bytes);
+    n as i64
+}
+
+struct SliceIStreamCtx<'a> {
+    data: &'a [u8],
+    offset: usize,
+}
+
+unsafe extern "C" fn istream_read(
+    stream: *const ClapIStream,
+    buffer: *mut c_void,
+    size: u64,
+) -> i64 {
+    if stream.is_null() || buffer.is_null() {
+        return -1;
+    }
+    let ctx = unsafe { (*stream).ctx as *mut SliceIStreamCtx<'_> };
+    if ctx.is_null() {
+        return -1;
+    }
+    let st = unsafe { &mut *ctx };
+    let remaining = st.data.len().saturating_sub(st.offset);
+    let to_read = (size as usize).min(remaining);
+    if to_read == 0 {
+        return 0;
+    }
+    // SAFETY: Caller provides writable `buffer` of at least `size >= to_read` bytes.
+    unsafe {
+        ptr::copy_nonoverlapping(st.data.as_ptr().add(st.offset), buffer as *mut u8, to_read);
+    }
+    st.offset += to_read;
+    to_read as i64
+}
+
+fn cstr_ptr_to_string(p: *const c_char) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    // SAFETY: CLAP descriptor strings are NUL-terminated C strings.
+    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+}
+
+fn cchar_array_to_string(buf: &[c_char]) -> String {
+    let mut bytes = Vec::new();
+    for &c in buf {
+        if c == 0 {
+            break;
+        }
+        bytes.push(c as u8);
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn classify_descriptor_kind(desc: *const ClapPluginDescriptor) -> ClapPluginKind {
+    if desc.is_null() {
+        return ClapPluginKind::Effect;
+    }
+    // SAFETY: `desc` is non-null from `get_plugin_descriptor`.
+    let features = unsafe { (*desc).features };
+    if features.is_null() {
+        return ClapPluginKind::Effect;
+    }
+    let mut idx = 0usize;
+    while idx < 64 {
+        // SAFETY: `features` is a NULL-terminated array of `const char*`.
+        let feat_ptr = unsafe { *features.add(idx) };
+        if feat_ptr.is_null() {
+            break;
+        }
+        let s = cstr_ptr_to_string(feat_ptr);
+        if s == "instrument" || s == "synthesizer" || s == "sampler" || s == "drum-machine" {
+            return ClapPluginKind::Instrument;
+        }
+        idx += 1;
+    }
+    ClapPluginKind::Effect
+}
+
+// ============================================================================
+// DynClapPlugin — Real `SysDynLib` CLAP 1.2 Plugin Host Instance
+// ============================================================================
+
+/// Live dynamic CLAP 1.2 plugin hosted via `sp16_hal_sys::SysDynLib` (`dlopen`/`dlsym("clap_entry")`).
+///
+/// Implements [`ClapProcessor`] so it drops seamlessly into [`crate::clap::ClapSlotRuntime`]
+/// with `KeepDenormalMode`, NaN scrubbing, overrun/timeout/5-NaN quarantine, and
+/// `ManuallyDrop` immortality in `ClapQuarantineLedger`.
+pub struct DynClapPlugin {
+    descriptor: ClapDescriptorInfo,
+    path: PathBuf,
+    footprint_bytes: usize,
+    // Pinned heap allocations so C pointers handed to the plugin never move.
+    host_flags: Box<HostCallbackFlags>,
+    _host: Box<ClapHost>,
+    plugin: *const ClapPlugin,
+    ext_params: *const ClapPluginParams,
+    ext_state: *const ClapPluginState,
+    ext_remote: *const ClapPluginRemoteControls,
+    ext_tail: *const ClapPluginTail,
+    ext_latency: *const ClapPluginLatency,
+    ext_gui: *const ClapPluginGui,
+    mapped_knobs: [MappedKnobParam; 6],
+    in_queue: Box<RtClapEventQueue>,
+    transport: ClapEventTransport,
+    steady_time: i64,
+    in_buf_l: [f32; BLOCK_FRAMES],
+    in_buf_r: [f32; BLOCK_FRAMES],
+    processing_started: bool,
+    activated: bool,
+    last_process_status: i32,
+    cached_tail_samples: u32,
+    tail_remaining_samples: u32,
+    // Kept last so Rust destroys `plugin` BEFORE `_dso` decrements refcount / calls `entry.deinit()` + `dlclose()`.
+    dso: DsoHandle,
+}
+
+// SAFETY: `DynClapPlugin` has unique ownership of the plugin instance and is exclusively
+// moved to the audio thread before RT processing begins (per CLAP threading contract).
+unsafe impl Send for DynClapPlugin {}
+
+impl DynClapPlugin {
+    /// Load and activate a `.clap` binary with strict `armhf` ELF32 preflight (`TM-V3-09`).
+    pub fn open_armhf_verified(path: &Path, plugin_index: u32) -> Result<Self, ClapLoadError> {
+        Self::open_internal(path, plugin_index, true)
+    }
+
+    /// Load and activate a `.clap` binary using host-appropriate preflight:
+    /// enforces strict `armhf` ELF32 preflight on ARM targets and permits native host
+    /// `.clap` shared objects on x86_64/aarch64 dev/CI hosts.
+    pub fn open(path: &Path, plugin_index: u32) -> Result<Self, ClapLoadError> {
+        let require_armhf = cfg!(target_arch = "arm");
+        Self::open_internal(path, plugin_index, require_armhf)
+    }
+
+    fn open_internal(
+        path: &Path,
+        plugin_index: u32,
+        require_armhf_preflight: bool,
+    ) -> Result<Self, ClapLoadError> {
+        let dso = DsoHandle::acquire(path, require_armhf_preflight)?;
+        Self::open_with_dso(dso, path, plugin_index)
+    }
+
+    fn open_with_dso(
+        dso: DsoHandle,
+        path: &Path,
+        plugin_index: u32,
+    ) -> Result<Self, ClapLoadError> {
+        let entry = dso.entry();
+        let footprint_bytes = dso.footprint_bytes();
+
+        // Query `clap.plugin-factory`.
+        let factory_ptr = {
+            let _keep = KeepDenormalMode::enter();
+            // SAFETY: `entry` is initialized by `DsoHandle::acquire` and ID is NUL-terminated.
+            match unsafe { (*entry).get_factory } {
+                Some(get_factory_fn) => unsafe {
+                    get_factory_fn(CLAP_PLUGIN_FACTORY_ID.as_ptr() as *const c_char)
+                        as *const ClapPluginFactory
+                },
+                None => ptr::null(),
+            }
+        };
+        if factory_ptr.is_null() {
+            return Err(ClapLoadError::MissingPluginFactory);
+        }
+
+        // Enumerate plugins and fetch target descriptor.
+        let count = {
+            let _keep = KeepDenormalMode::enter();
+            match unsafe { (*factory_ptr).get_plugin_count } {
+                Some(count_fn) => unsafe { count_fn(factory_ptr) },
+                None => 0,
+            }
+        };
+        if plugin_index >= count {
+            return Err(ClapLoadError::PluginIndexOutOfRange {
+                index: plugin_index,
+                count,
+            });
+        }
+
+        let desc_ptr = {
+            let _keep = KeepDenormalMode::enter();
+            match unsafe { (*factory_ptr).get_plugin_descriptor } {
+                Some(desc_fn) => unsafe { desc_fn(factory_ptr, plugin_index) },
+                None => ptr::null(),
+            }
+        };
+        if desc_ptr.is_null() || unsafe { (*desc_ptr).id.is_null() } {
+            return Err(ClapLoadError::NullDescriptor);
+        }
+
+        let desc_id_ptr = unsafe { (*desc_ptr).id };
+        let desc_id = cstr_ptr_to_string(desc_id_ptr);
+        let desc_name = cstr_ptr_to_string(unsafe { (*desc_ptr).name });
+        let desc_vendor = cstr_ptr_to_string(unsafe { (*desc_ptr).vendor });
+        let desc_version = cstr_ptr_to_string(unsafe { (*desc_ptr).version });
+        let desc_description = cstr_ptr_to_string(unsafe { (*desc_ptr).description });
+        let kind = classify_descriptor_kind(desc_ptr);
+
+        // Build pinned ClapHost struct.
+        let mut host_flags = Box::new(HostCallbackFlags::new());
+        let host = Box::new(ClapHost {
+            clap_version: CLAP_VERSION_INIT,
+            host_data: (&mut *host_flags) as *mut HostCallbackFlags as *mut c_void,
+            name: HOST_NAME_CSTR.as_ptr() as *const c_char,
+            vendor: HOST_VENDOR_CSTR.as_ptr() as *const c_char,
+            url: HOST_URL_CSTR.as_ptr() as *const c_char,
+            version: HOST_VERSION_CSTR.as_ptr() as *const c_char,
+            get_extension: Some(host_get_extension),
+            request_restart: Some(host_request_restart),
+            request_process: Some(host_request_process),
+            request_callback: Some(host_request_callback),
+        });
+
+        let plugin_ptr = {
+            let _keep = KeepDenormalMode::enter();
+            match unsafe { (*factory_ptr).create_plugin } {
+                Some(create_fn) => unsafe { create_fn(factory_ptr, &*host, desc_id_ptr) },
+                None => ptr::null(),
+            }
+        };
+        if plugin_ptr.is_null() {
+            return Err(ClapLoadError::CreatePluginFailed);
+        }
+
+        let destroy_plugin_on_err = |plugin_p: *const ClapPlugin, activated: bool| {
+            let _keep = KeepDenormalMode::enter();
+            if activated {
+                if let Some(deact_fn) = unsafe { (*plugin_p).deactivate } {
+                    unsafe { deact_fn(plugin_p) };
+                }
+            }
+            if let Some(destroy_fn) = unsafe { (*plugin_p).destroy } {
+                unsafe { destroy_fn(plugin_p) };
+            }
+        };
+
+        // `plugin.init()`
+        let p_init_ok = {
+            let _keep = KeepDenormalMode::enter();
+            match unsafe { (*plugin_ptr).init } {
+                Some(f) => unsafe { f(plugin_ptr) },
+                None => false,
+            }
+        };
+        if !p_init_ok {
+            destroy_plugin_on_err(plugin_ptr, false);
+            return Err(ClapLoadError::PluginInitFailed);
+        }
+
+        // Query extensions (`params`, `state`, `remote-controls`, `tail`, `latency`, `gui`).
+        let query_ext = |ext_id: &[u8]| -> *const c_void {
+            let _keep = KeepDenormalMode::enter();
+            match unsafe { (*plugin_ptr).get_extension } {
+                Some(f) => unsafe { f(plugin_ptr, ext_id.as_ptr() as *const c_char) },
+                None => ptr::null(),
+            }
+        };
+        let ext_params = query_ext(CLAP_EXT_PARAMS) as *const ClapPluginParams;
+        let ext_state = query_ext(CLAP_EXT_STATE) as *const ClapPluginState;
+        let mut ext_remote = query_ext(CLAP_EXT_REMOTE_CONTROLS) as *const ClapPluginRemoteControls;
+        if ext_remote.is_null() {
+            ext_remote =
+                query_ext(CLAP_EXT_REMOTE_CONTROLS_DRAFT) as *const ClapPluginRemoteControls;
+        }
+        let ext_tail = query_ext(CLAP_EXT_TAIL) as *const ClapPluginTail;
+        let ext_latency = query_ext(CLAP_EXT_LATENCY) as *const ClapPluginLatency;
+        let ext_gui = query_ext(CLAP_EXT_GUI) as *const ClapPluginGui;
+
+        // Collect all parameter infos off-RT and extract K1..K6 remote-control pages.
+        let mut all_params: Vec<ClapParamInfo> = Vec::new();
+        if !ext_params.is_null() {
+            let pcount = match unsafe { (*ext_params).count } {
+                Some(f) => unsafe { f(plugin_ptr) },
+                None => 0,
+            };
+            if let Some(get_info) = unsafe { (*ext_params).get_info } {
+                for i in 0..pcount.min(4096) {
+                    let mut info = ClapParamInfo::zeroed();
+                    if unsafe { get_info(plugin_ptr, i, &mut info) } {
+                        all_params.push(info);
+                    }
+                }
+            }
+        }
+
+        let mut remote_pages: Vec<ClapRemotePageInfo> = Vec::new();
+        if !ext_remote.is_null() {
+            let page_count = match unsafe { (*ext_remote).count } {
+                Some(f) => unsafe { f(plugin_ptr) },
+                None => 0,
+            };
+            if let Some(get_page) = unsafe { (*ext_remote).get } {
+                for p in 0..page_count.min(32) {
+                    let mut raw_page = ClapRemoteControlsPage::zeroed();
+                    if unsafe { get_page(plugin_ptr, p, &mut raw_page) } {
+                        let mut param_ids = [CLAP_INVALID_ID; 6];
+                        let mut param_names = core::array::from_fn(|_| String::new());
+                        for k in 0..6 {
+                            let pid = raw_page.param_ids[k];
+                            param_ids[k] = pid;
+                            if pid != CLAP_INVALID_ID {
+                                if let Some(found) = all_params.iter().find(|pi| pi.id == pid) {
+                                    param_names[k] = cchar_array_to_string(&found.name);
+                                }
+                            }
+                        }
+                        remote_pages.push(ClapRemotePageInfo {
+                            page_id: raw_page.page_id,
+                            section_name: cchar_array_to_string(&raw_page.section_name),
+                            page_name: cchar_array_to_string(&raw_page.page_name),
+                            param_ids,
+                            param_names,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Bind K1..K6 from remote-controls page 0, falling back to first 6 params.
+        let mut mapped_knobs = [MappedKnobParam::EMPTY; 6];
+        if let Some(page0) = remote_pages.first() {
+            for k in 0..6 {
+                let pid = page0.param_ids[k];
+                if pid != CLAP_INVALID_ID {
+                    if let Some(pi) = all_params.iter().find(|p| p.id == pid) {
+                        mapped_knobs[k] = MappedKnobParam {
+                            param_id: pi.id,
+                            cookie: pi.cookie,
+                            min_value: pi.min_value,
+                            max_value: pi.max_value,
+                            last_norm: -1.0,
+                            valid: true,
+                        };
+                    }
+                }
+            }
+        } else {
+            for (k, pi) in all_params.iter().take(6).enumerate() {
+                mapped_knobs[k] = MappedKnobParam {
+                    param_id: pi.id,
+                    cookie: pi.cookie,
+                    min_value: pi.min_value,
+                    max_value: pi.max_value,
+                    last_norm: -1.0,
+                    valid: true,
+                };
+            }
+        }
+
+        // `plugin.activate(44100.0, 64, 64)`
+        let act_ok = {
+            let _keep = KeepDenormalMode::enter();
+            match unsafe { (*plugin_ptr).activate } {
+                Some(f) => unsafe {
+                    f(
+                        plugin_ptr,
+                        SAMPLE_RATE_F64,
+                        BLOCK_FRAMES as u32,
+                        BLOCK_FRAMES as u32,
+                    )
+                },
+                None => false,
+            }
+        };
+        if !act_ok {
+            destroy_plugin_on_err(plugin_ptr, false);
+            return Err(ClapLoadError::PluginActivateFailed);
+        }
+
+        // `plugin.start_processing()`
+        let start_ok = {
+            let _keep = KeepDenormalMode::enter();
+            match unsafe { (*plugin_ptr).start_processing } {
+                Some(f) => unsafe { f(plugin_ptr) },
+                None => true,
+            }
+        };
+        if !start_ok {
+            destroy_plugin_on_err(plugin_ptr, true);
+            return Err(ClapLoadError::StartProcessingFailed);
+        }
+
+        let cached_tail_samples = if ext_tail.is_null() {
+            0
+        } else {
+            let _keep = KeepDenormalMode::enter();
+            match unsafe { (*ext_tail).get } {
+                Some(f) => unsafe { f(plugin_ptr) },
+                None => 0,
+            }
+        };
+
+        let descriptor = ClapDescriptorInfo {
+            id: desc_id,
+            name: desc_name,
+            vendor: desc_vendor,
+            version: desc_version,
+            description: desc_description,
+            kind,
+            param_count: all_params.len() as u32,
+            has_gui: !ext_gui.is_null(),
+            remote_pages,
+        };
+
+        Ok(Self {
+            descriptor,
+            path: path.to_path_buf(),
+            footprint_bytes,
+            host_flags,
+            _host: host,
+            plugin: plugin_ptr,
+            ext_params,
+            ext_state,
+            ext_remote,
+            ext_tail,
+            ext_latency,
+            ext_gui,
+            mapped_knobs,
+            in_queue: Box::new(RtClapEventQueue::new()),
+            transport: ClapEventTransport::default_120bpm(),
+            steady_time: 0,
+            in_buf_l: [0.0; BLOCK_FRAMES],
+            in_buf_r: [0.0; BLOCK_FRAMES],
+            processing_started: true,
+            activated: true,
+            last_process_status: CLAP_PROCESS_CONTINUE,
+            cached_tail_samples,
+            tail_remaining_samples: 0,
+            dso,
+        })
+    }
+
+    #[inline]
+    pub fn descriptor(&self) -> &ClapDescriptorInfo {
+        &self.descriptor
+    }
+
+    #[inline]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[inline]
+    pub const fn footprint_bytes(&self) -> usize {
+        self.footprint_bytes
+    }
+
+    #[inline]
+    pub fn remote_controls_pages(&self) -> &[ClapRemotePageInfo] {
+        &self.descriptor.remote_pages
+    }
+
+    #[inline]
+    pub fn has_gui(&self) -> bool {
+        !self.ext_gui.is_null()
+    }
+
+    #[inline]
+    pub const fn last_process_status(&self) -> i32 {
+        self.last_process_status
+    }
+
+    #[inline]
+    pub fn has_remote_controls_ext(&self) -> bool {
+        !self.ext_remote.is_null()
+    }
+
+    #[inline]
+    pub fn host_log_count(&self) -> u32 {
+        self.host_flags.log_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn host_state_dirty(&self) -> bool {
+        self.host_flags.state_dirty.load(Ordering::Acquire)
+    }
+
+    /// Update transport tempo and playing state for subsequent `process()` calls (zero RT alloc).
+    #[inline]
+    pub fn set_transport(&mut self, tempo_bpm: f64, is_playing: bool) {
+        let beats = (self.transport.song_pos_beats as f64) / CLAP_BEATTIME_FACTOR;
+        self.set_transport_full(tempo_bpm, is_playing, beats);
+    }
+
+    /// Update live host transport (`tempo_bpm`, `is_playing`, `song_pos_beats` in quarter-note beats,
+    /// bar number, and bar start) with zero RT allocations.
+    #[inline]
+    pub fn set_transport_full(&mut self, tempo_bpm: f64, is_playing: bool, song_pos_beats: f64) {
+        let bpm = if tempo_bpm.is_finite() {
+            tempo_bpm.clamp(20.0, 300.0)
+        } else {
+            120.0
+        };
+        let beats = if song_pos_beats.is_finite() && song_pos_beats >= 0.0 {
+            song_pos_beats
+        } else {
+            0.0
+        };
+        let beats_fp = (beats * CLAP_BEATTIME_FACTOR).clamp(0.0, (i64::MAX / 2) as f64) as i64;
+        let bar_num = (beats / 4.0).floor() as i32;
+        let bar_start_fp = ((f64::from(bar_num) * 4.0) * CLAP_BEATTIME_FACTOR)
+            .clamp(0.0, (i64::MAX / 2) as f64) as i64;
+        let secs = (beats * 60.0) / bpm;
+        let secs_fp = (secs * CLAP_BEATTIME_FACTOR).clamp(0.0, (i64::MAX / 2) as f64) as i64;
+
+        self.transport.tempo = bpm;
+        self.transport.song_pos_beats = beats_fp;
+        self.transport.song_pos_seconds = secs_fp;
+        self.transport.bar_number = bar_num;
+        self.transport.bar_start = bar_start_fp;
+        self.transport.flags = CLAP_TRANSPORT_HAS_TEMPO
+            | CLAP_TRANSPORT_HAS_BEATS_TIMELINE
+            | CLAP_TRANSPORT_HAS_TIME_SIGNATURE;
+        if is_playing {
+            self.transport.flags |= CLAP_TRANSPORT_IS_PLAYING;
+        }
+    }
+
+    /// Pump pending main-thread callbacks requested by the plugin (`host->request_callback()` ->
+    /// `plugin->on_main_thread()`, plus refreshing cached tail/latency if changed).
+    ///
+    /// Strictly invoke from the main/UI thread (off-RT)! Returns `true` if `on_main_thread` ran.
+    pub fn pump_main_thread_callbacks(&mut self) -> bool {
+        let mut ran = false;
+        if self
+            .host_flags
+            .callback_requested
+            .swap(false, Ordering::AcqRel)
+            && !self.plugin.is_null()
+        {
+            let _keep = KeepDenormalMode::enter();
+            if let Some(on_main) = unsafe { (*self.plugin).on_main_thread } {
+                unsafe { on_main(self.plugin) };
+                ran = true;
+            }
+        }
+        if self.host_flags.tail_changed.swap(false, Ordering::AcqRel) {
+            self.cached_tail_samples = self.tail_samples();
+        }
+        if self
+            .host_flags
+            .params_flush_requested
+            .swap(false, Ordering::AcqRel)
+            && !self.processing_started
+            && !self.ext_params.is_null()
+        {
+            if let Some(flush_fn) = unsafe { (*self.ext_params).flush } {
+                self.in_queue.finalize_pointers();
+                let in_events = ClapInputEvents {
+                    ctx: (&mut *self.in_queue) as *mut RtClapEventQueue as *mut c_void,
+                    size: Some(in_events_size),
+                    get: Some(in_events_get),
+                };
+                let out_events = ClapOutputEvents {
+                    ctx: ptr::null_mut(),
+                    try_push: Some(out_events_try_push),
+                };
+                let _keep = KeepDenormalMode::enter();
+                unsafe { flush_fn(self.plugin, &in_events, &out_events) };
+                self.in_queue.clear();
+            }
+        }
+        ran
+    }
+
+    /// Query reported plugin latency in samples via `clap.latency`.
+    pub fn latency_samples(&self) -> u32 {
+        if self.ext_latency.is_null() {
+            return 0;
+        }
+        let _keep = KeepDenormalMode::enter();
+        match unsafe { (*self.ext_latency).get } {
+            Some(f) => unsafe { f(self.plugin) },
+            None => 0,
+        }
+    }
+
+    /// Query reported plugin tail length in samples via `clap.tail`.
+    pub fn tail_samples(&self) -> u32 {
+        if self.ext_tail.is_null() {
+            return 0;
+        }
+        let _keep = KeepDenormalMode::enter();
+        match unsafe { (*self.ext_tail).get } {
+            Some(f) => unsafe { f(self.plugin) },
+            None => 0,
+        }
+    }
+
+    /// Read a parameter value directly from `clap.params::get_value`.
+    pub fn read_param_value(&self, param_id: u32) -> Option<f64> {
+        if self.ext_params.is_null() {
+            return None;
+        }
+        let get_val = unsafe { (*self.ext_params).get_value }?;
+        let mut out = 0.0f64;
+        let _keep = KeepDenormalMode::enter();
+        if unsafe { get_val(self.plugin, param_id, &mut out) } && out.is_finite() {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    /// Queue a direct parameter value write for the next `process()` block (zero RT alloc).
+    pub fn write_param_value(&mut self, param_id: u32, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
+        let cookie = self
+            .mapped_knobs
+            .iter()
+            .find(|k| k.valid && k.param_id == param_id)
+            .map_or(ptr::null_mut(), |k| k.cookie);
+        self.in_queue.push_param(param_id, cookie, value);
+    }
+
+    /// Return the parameter ID mapped to `K1..K6` (`knob_idx` in `0..6`).
+    #[inline]
+    pub fn mapped_knob_param_id(&self, knob_idx: usize) -> Option<u32> {
+        let m = self.mapped_knobs.get(knob_idx)?;
+        if m.valid {
+            Some(m.param_id)
+        } else {
+            None
+        }
+    }
+}
+
+impl ClapProcessor for DynClapPlugin {
+    fn plugin_id(&self) -> &str {
+        &self.descriptor.id
+    }
+
+    fn kind(&self) -> ClapPluginKind {
+        self.descriptor.kind
+    }
+
+    fn set_transport(&mut self, tempo_bpm: f64, is_playing: bool, song_pos_beats: f64) {
+        self.set_transport_full(tempo_bpm, is_playing, song_pos_beats);
+    }
+
+    fn pump_main_thread_callbacks(&mut self) -> bool {
+        DynClapPlugin::pump_main_thread_callbacks(self)
+    }
+
+    fn has_active_tail(&self) -> bool {
+        if self.last_process_status == CLAP_PROCESS_SLEEP {
+            return false;
+        }
+        self.last_process_status == CLAP_PROCESS_TAIL || self.tail_remaining_samples > 0
+    }
+
+    fn on_quarantined(&mut self) {
+        self.dso.mark_quarantined();
+    }
+
+    fn process(
+        &mut self,
+        left: &mut [f32; BLOCK_FRAMES],
+        right: &mut [f32; BLOCK_FRAMES],
+        remote_controls: &[f32; 6],
+    ) {
+        // Track active tail countdown from `clap.tail` / input energy (zero alloc).
+        let in_pk = peak_abs(left).max(peak_abs(right));
+        if in_pk >= 1.0e-5 {
+            self.tail_remaining_samples = self.cached_tail_samples;
+        } else {
+            self.tail_remaining_samples = self
+                .tail_remaining_samples
+                .saturating_sub(BLOCK_FRAMES as u32);
+        }
+
+        // Queue parameter change events for any modified K1..K6 remote-control knob (0 RT allocs).
+        for (k, &norm_raw) in remote_controls.iter().enumerate() {
+            let mapped = &mut self.mapped_knobs[k];
+            if !mapped.valid {
+                continue;
+            }
+            let norm = scrub_f32(norm_raw).clamp(0.0, 1.0);
+            if (norm - mapped.last_norm).abs() > 1e-6 {
+                mapped.last_norm = norm;
+                let span = mapped.max_value - mapped.min_value;
+                let val = if span.is_finite() {
+                    mapped.min_value + f64::from(norm) * span
+                } else {
+                    f64::from(norm)
+                };
+                self.in_queue
+                    .push_param(mapped.param_id, mapped.cookie, val);
+            }
+        }
+
+        self.in_queue.finalize_pointers();
+
+        // Copy input block into separate input stereo buffer so non-in-place CLAP plugins work cleanly.
+        self.in_buf_l = *left;
+        self.in_buf_r = *right;
+
+        let mut in_ptrs: [*mut f32; 2] = [self.in_buf_l.as_mut_ptr(), self.in_buf_r.as_mut_ptr()];
+        let mut out_ptrs: [*mut f32; 2] = [left.as_mut_ptr(), right.as_mut_ptr()];
+
+        let audio_in = ClapAudioBuffer {
+            data32: in_ptrs.as_mut_ptr(),
+            data64: ptr::null_mut(),
+            channel_count: 2,
+            latency: 0,
+            constant_mask: 0,
+        };
+        let mut audio_out = ClapAudioBuffer {
+            data32: out_ptrs.as_mut_ptr(),
+            data64: ptr::null_mut(),
+            channel_count: 2,
+            latency: 0,
+            constant_mask: 0,
+        };
+
+        let in_events = ClapInputEvents {
+            ctx: (&mut *self.in_queue) as *mut RtClapEventQueue as *mut c_void,
+            size: Some(in_events_size),
+            get: Some(in_events_get),
+        };
+        let out_events = ClapOutputEvents {
+            ctx: ptr::null_mut(),
+            try_push: Some(out_events_try_push),
+        };
+
+        let proc_arg = ClapProcess {
+            steady_time: self.steady_time,
+            frames_count: BLOCK_FRAMES as u32,
+            transport: &self.transport,
+            audio_inputs: &audio_in,
+            audio_outputs: &mut audio_out,
+            audio_inputs_count: 1,
+            audio_outputs_count: 1,
+            in_events: &in_events,
+            out_events: &out_events,
+        };
+
+        let status = {
+            let _audio_thread = AudioThreadScopeGuard::enter();
+            let _keep = KeepDenormalMode::enter();
+            match unsafe { (*self.plugin).process } {
+                Some(process_fn) => unsafe { process_fn(self.plugin, &proc_arg) },
+                None => CLAP_PROCESS_ERROR,
+            }
+        };
+
+        self.last_process_status = status;
+        self.steady_time = self.steady_time.saturating_add(BLOCK_FRAMES as i64);
+        self.in_queue.clear();
+
+        if status == CLAP_PROCESS_ERROR {
+            *left = self.in_buf_l;
+            *right = self.in_buf_r;
+        }
+        // NOTE: Do NOT call `scrub_stereo_block` here! `ClapSlotRuntime::process_block_internal()`
+        // inspects the raw output immediately after return to count NaN/Inf fault events (`5` ->
+        // quarantine) and scrubs the buffer cleanly before audio exits the slot!
+    }
+
+    fn note_on(&mut self, note: u8, velocity: f32) {
+        self.in_queue.push_note(
+            CLAP_EVENT_NOTE_ON,
+            note,
+            f64::from(scrub_f32(velocity).clamp(0.0, 1.0)),
+            0,
+        );
+    }
+
+    fn note_off(&mut self, note: u8) {
+        self.in_queue.push_note(CLAP_EVENT_NOTE_OFF, note, 0.0, 0);
+    }
+
+    fn reset(&mut self) {
+        self.in_queue.clear();
+        self.tail_remaining_samples = 0;
+        let _keep = KeepDenormalMode::enter();
+        if let Some(reset_fn) = unsafe { (*self.plugin).reset } {
+            unsafe { reset_fn(self.plugin) };
+        }
+    }
+
+    fn save_state(&self, out: &mut Vec<u8>) {
+        if self.ext_state.is_null() {
+            return;
+        }
+        let Some(save_fn) = (unsafe { (*self.ext_state).save }) else {
+            return;
+        };
+        let mut ctx = VecOStreamCtx { out };
+        let stream = ClapOStream {
+            ctx: (&mut ctx) as *mut VecOStreamCtx<'_> as *mut c_void,
+            write: Some(ostream_write),
+        };
+        let _keep = KeepDenormalMode::enter();
+        let _ = unsafe { save_fn(self.plugin, &stream) };
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
+        if self.ext_state.is_null() {
+            return true;
+        }
+        let Some(load_fn) = (unsafe { (*self.ext_state).load }) else {
+            return true;
+        };
+        let mut ctx = SliceIStreamCtx {
+            data: bytes,
+            offset: 0,
+        };
+        let stream = ClapIStream {
+            ctx: (&mut ctx) as *mut SliceIStreamCtx<'_> as *mut c_void,
+            read: Some(istream_read),
+        };
+        let _keep = KeepDenormalMode::enter();
+        unsafe { load_fn(self.plugin, &stream) }
+    }
+}
+
+impl Drop for DynClapPlugin {
+    fn drop(&mut self) {
+        let _keep = KeepDenormalMode::enter();
+        if !self.plugin.is_null() {
+            if self.processing_started {
+                if let Some(f) = unsafe { (*self.plugin).stop_processing } {
+                    unsafe { f(self.plugin) };
+                }
+                self.processing_started = false;
+            }
+            if self.activated {
+                if let Some(f) = unsafe { (*self.plugin).deactivate } {
+                    unsafe { f(self.plugin) };
+                }
+                self.activated = false;
+            }
+            if let Some(f) = unsafe { (*self.plugin).destroy } {
+                unsafe { f(self.plugin) };
+            }
+            self.plugin = ptr::null();
+        }
+        // `_dso` drops next, calling `entry.deinit()` + `dlclose()` strictly if refcount == 0
+        // and no instance from this DSO was ever quarantined!
+    }
+}
+
+// ============================================================================
+// Recursive `.clap` Directory Scanner & Out-of-Process Crash-Isolated Probe
+// ============================================================================
+
+/// Discovered `.clap` file entry from [`scan_clap_directory`].
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct ScannedClapBinary {
+    pub path: PathBuf,
+    pub file_size: u64,
+}
+
+/// Recursively scan `root` for `.clap` shared library binaries (bounded depth `<= 8`).
+pub fn scan_clap_directory(root: &Path) -> Vec<ScannedClapBinary> {
+    let mut found = Vec::new();
+    scan_clap_dir_recursive(root, 0, &mut found);
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    found
+}
+
+fn scan_clap_dir_recursive(dir: &Path, depth: u8, out: &mut Vec<ScannedClapBinary>) {
+    if depth > 8 || !dir.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            scan_clap_dir_recursive(&path, depth + 1, out);
+        } else if meta.is_file() {
+            let is_clap = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("clap"));
+            if is_clap {
+                out.push(ScannedClapBinary {
+                    path,
+                    file_size: meta.len(),
+                });
+            }
+        }
+    }
+}
+
+/// Outcome of out-of-process crash-isolated CLAP probing ([`probe_clap_out_of_process`]).
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum ClapProbeOutcome {
+    Ok(Vec<ClapDescriptorInfo>),
+    TimedOut { timeout_ms: u64 },
+    CrashedSignal { signal: i32 },
+    FailedExit { code: i32, stderr: String },
+    SpawnError(String),
+}
+
+impl ClapProbeOutcome {
+    #[inline]
+    pub fn quarantine_reason(&self) -> Option<ClapQuarantineReason> {
+        match self {
+            Self::Ok(_) => None,
+            Self::TimedOut { timeout_ms } => Some(ClapQuarantineReason::SingleBlockTimeout {
+                elapsed_us: timeout_ms.saturating_mul(1_000),
+            }),
+            Self::CrashedSignal { .. } | Self::FailedExit { .. } | Self::SpawnError(_) => {
+                Some(ClapQuarantineReason::ProbeCrash)
+            }
+        }
+    }
+}
+
+fn drain_pipe_capped<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut captured = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let rem = cap.saturating_sub(captured.len());
+                if rem > 0 {
+                    captured.extend_from_slice(&chunk[..n.min(rem)]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    captured
+}
+
+/// Probe a `.clap` binary in a dedicated child process (`current_exe --clap-probe <path>`)
+/// so any `SIGSEGV`/`SIGABRT`/`SIGILL`/hang inside foreign plugin code is isolated from
+/// the live audio workstation (`TM-V3-09`).
+pub fn probe_clap_out_of_process(path: &Path, timeout_ms: u64) -> ClapProbeOutcome {
+    let Ok(exe) = std::env::current_exe() else {
+        return ClapProbeOutcome::SpawnError("unable to resolve current_exe".to_owned());
+    };
+    probe_clap_with_binary(&exe, path, timeout_ms)
+}
+
+/// Probe a `.clap` binary using an explicit probe helper executable (`exe --clap-probe <path>`).
+///
+/// Continuously drains both `stdout` and `stderr` pipes on dedicated bounded reader threads
+/// BEFORE waiting on child exit so noisy plugins emitting `> 64 KiB` never deadlock on a full
+/// kernel pipe buffer!
+pub fn probe_clap_with_binary(exe: &Path, path: &Path, timeout_ms: u64) -> ClapProbeOutcome {
+    let mut child = match Command::new(exe)
+        .arg("--clap-probe")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return ClapProbeOutcome::SpawnError(e.to_string()),
+    };
+
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|out| std::thread::spawn(move || drain_pipe_capped(out, MAX_PROBE_PIPE_BYTES)));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|err| std::thread::spawn(move || drain_pipe_capped(err, MAX_PROBE_PIPE_BYTES)));
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(50));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return ClapProbeOutcome::TimedOut { timeout_ms };
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return ClapProbeOutcome::SpawnError(e.to_string());
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return ClapProbeOutcome::CrashedSignal { signal: sig };
+        }
+    }
+
+    if !status.success() {
+        return ClapProbeOutcome::FailedExit {
+            code: status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        };
+    }
+
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    ClapProbeOutcome::Ok(parse_probe_stdout(&stdout))
+}
+
+/// Probe a `.clap` binary in-process and return all discovered plugin descriptors.
+///
+/// Acquires the DSO strictly ONCE via the global refcounted `DsoRegistry` so multi-plugin
+/// bundles execute `entry.init()` strictly once across all enumerated plugins.
+pub fn probe_clap_in_process(path: &Path) -> Result<Vec<ClapDescriptorInfo>, ClapLoadError> {
+    let require_armhf = cfg!(target_arch = "arm");
+    let dso = DsoHandle::acquire(path, require_armhf)?;
+    let entry = dso.entry();
+
+    let factory_ptr = {
+        let _keep = KeepDenormalMode::enter();
+        match unsafe { (*entry).get_factory } {
+            Some(get_factory_fn) => unsafe {
+                get_factory_fn(CLAP_PLUGIN_FACTORY_ID.as_ptr() as *const c_char)
+                    as *const ClapPluginFactory
+            },
+            None => ptr::null(),
+        }
+    };
+    if factory_ptr.is_null() {
+        return Err(ClapLoadError::MissingPluginFactory);
+    }
+
+    let count = {
+        let _keep = KeepDenormalMode::enter();
+        match unsafe { (*factory_ptr).get_plugin_count } {
+            Some(count_fn) => unsafe { count_fn(factory_ptr) },
+            None => 0,
+        }
+    };
+    if count == 0 {
+        return Err(ClapLoadError::PluginIndexOutOfRange { index: 0, count: 0 });
+    }
+
+    let mut results = Vec::with_capacity((count as usize).min(32));
+    for idx in 0..count.min(32) {
+        let plugin = DynClapPlugin::open_with_dso(dso.clone_ref(), path, idx)?;
+        results.push(plugin.descriptor().clone());
+    }
+    Ok(results)
+}
+
+/// CLI entrypoint helper for `sp16-app` (`sp16live --clap-probe <path>`).
+///
+/// Loads `path` inside the isolated probe child process, prints machine-parseable
+/// `CLAP_PLUGIN|id|name|vendor|version|kind|params|gui|desc` lines to stdout, and
+/// returns exit code `0` on success or non-zero on error.
+pub fn run_clap_probe_cli(path: &Path) -> i32 {
+    match probe_clap_in_process(path) {
+        Ok(descs) => {
+            for d in &descs {
+                let kind_str = match d.kind {
+                    ClapPluginKind::Instrument => "instrument",
+                    ClapPluginKind::Effect => "effect",
+                };
+                println!(
+                    "CLAP_PLUGIN|{}|{}|{}|{}|{}|{}|{}|{}",
+                    sanitize_pipe(&d.id),
+                    sanitize_pipe(&d.name),
+                    sanitize_pipe(&d.vendor),
+                    sanitize_pipe(&d.version),
+                    kind_str,
+                    d.param_count,
+                    u8::from(d.has_gui),
+                    sanitize_pipe(&d.description),
+                );
+            }
+            0
+        }
+        Err(err) => {
+            eprintln!("CLAP_PROBE_ERR|{err:?}");
+            2
+        }
+    }
+}
+
+fn sanitize_pipe(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '|' | '\n' | '\r' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+fn parse_probe_stdout(stdout: &str) -> Vec<ClapDescriptorInfo> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let Some(rest) = line.strip_prefix("CLAP_PLUGIN|") else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split('|').collect();
+        if parts.len() < 8 {
+            continue;
+        }
+        let kind = if parts[4] == "instrument" {
+            ClapPluginKind::Instrument
+        } else {
+            ClapPluginKind::Effect
+        };
+        let param_count = parts[5].parse::<u32>().unwrap_or(0);
+        let has_gui = parts[6] == "1";
+        out.push(ClapDescriptorInfo {
+            id: parts[0].to_owned(),
+            name: parts[1].to_owned(),
+            vendor: parts[2].to_owned(),
+            version: parts[3].to_owned(),
+            description: parts[7].to_owned(),
+            kind,
+            param_count,
+            has_gui,
+            remote_pages: Vec::new(),
+        });
+    }
+    out
+}

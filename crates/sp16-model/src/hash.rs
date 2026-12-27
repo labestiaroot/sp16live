@@ -25,14 +25,45 @@ const CRC32C_TABLE: [u32; 256] = {
     table
 };
 
+/// Streaming IEEE/RFC 3720 CRC-32C (Castagnoli) hasher for bounded-RAM chunked verification.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct Crc32cHasher {
+    state: u32,
+}
+
+impl Crc32cHasher {
+    #[inline]
+    pub const fn new() -> Self {
+        Self { state: 0xFFFF_FFFF }
+    }
+
+    #[inline]
+    pub fn update(&mut self, data: &[u8]) {
+        let mut crc = self.state;
+        for &byte in data {
+            let idx = ((crc ^ (byte as u32)) & 0xFF) as usize;
+            crc = (crc >> 8) ^ CRC32C_TABLE[idx];
+        }
+        self.state = crc;
+    }
+
+    #[inline]
+    pub const fn finalize(self) -> u32 {
+        !self.state
+    }
+}
+
+impl Default for Crc32cHasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Computes IEEE/RFC 3720 CRC-32C (Castagnoli) over `data`.
 pub fn crc32c(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        let idx = ((crc ^ (byte as u32)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32C_TABLE[idx];
-    }
-    !crc
+    let mut hasher = Crc32cHasher::new();
+    hasher.update(data);
+    hasher.finalize()
 }
 
 const SHA256_K: [u32; 64] = [
@@ -220,6 +251,17 @@ mod tests {
         assert_eq!(crc32c(&zeros), 0x8A91_36AA);
         let ones = [0xFFu8; 32];
         assert_eq!(crc32c(&ones), 0x62A8_AB43);
+
+        // Streaming chunked Crc32cHasher must match single-pass crc32c across arbitrary chunk sizes.
+        let mut big = Vec::with_capacity(200_000);
+        for i in 0..200_000u32 {
+            big.push((i.wrapping_mul(31).wrapping_add(17) & 0xFF) as u8);
+        }
+        let mut h = Crc32cHasher::new();
+        for chunk in big.chunks(65_536) {
+            h.update(chunk);
+        }
+        assert_eq!(h.finalize(), crc32c(&big));
     }
 
     #[test]

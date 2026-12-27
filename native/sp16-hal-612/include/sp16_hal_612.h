@@ -123,8 +123,30 @@ uint32_t sp16_hal_ad7147_encode_read(uint16_t addr);
 /* Return true iff req matches the forbidden CDC-SPI-32 2-second stall reset ioctl. */
 bool sp16_hal_ad7147_is_forbidden_ioctl(uint32_t req);
 
-/* Decode AD7147 touch strip position ((0x7F - b0) & 0x7F) and contact bit ((b1 >> 7) & 1). */
+/* Decode legacy /dev/cdc_spi2.0 position ((0x7F - b0) & 0x7F) and contact bit ((b1 >> 7) & 1). */
 uint8_t sp16_hal_ad7147_decode_pos(uint8_t b0, uint8_t b1, bool *out_contact);
+
+/* Return true iff AD7147 DEVID (reg 0x0017) matches expected chip ID ((devid & 0xFFF0) == 0x1470). */
+bool sp16_hal_ad7147_is_valid_devid(uint16_t devid);
+
+/*
+ * Compute AD7147 touch-strip centroid (0..=127) strictly from positive
+ * delta = max(0, cdc_results[s] - ambient[s]). Rejects floating-HIGH bus faults
+ * where reserved bits (high_int & 0xF000) are non-zero.
+ */
+sp16_hal_status_t sp16_hal_ad7147_compute_centroid(
+    uint16_t high_int,
+    const uint16_t cdc_results[12],
+    const uint16_t ambient[12],
+    uint8_t *out_pos,
+    bool *out_contact);
+
+/*
+ * Return true iff backing_partition is either empty "" (LUN unbind) or a valid
+ * partition-scoped block device (/dev/mmcblk<d>p<1..=15> or /dev/sd<a..=z><1..=15>).
+ * Strictly forbids raw /dev/mmcblk0, /dev/sda, boot0/1, rpmb, /dev/mtd*, /dev/ubi*, /dev/mem.
+ */
+bool sp16_hal_is_valid_usb_lun_backing(const char *backing_partition);
 
 /* Byte-swap each complete 32-bit word in-place for SPI_CS_WORD wire framing. */
 void sp16_hal_swab32_inplace(uint8_t *buf, size_t len_bytes);
@@ -149,6 +171,13 @@ sp16_hal_status_t sp16_hal_write_next_target(const char *path, const char *targe
 size_t sp16_hal_alsa_teardown_order(const char *out_names[5]);
 
 /*
+ * Build a valid CRC-16/X-25-sealed 128-byte panel shutdown frame:
+ * byte 0 = 0x02, bytes 1..96 = 0, byte 102 = 1 (HardMute), byte 103 = standby_ack ? 1 : 0,
+ * byte 110 = 1, byte 119 = 0xAA, CRC LE at [124..125], optionally swab32'd.
+ */
+void sp16_hal_build_shutdown_frame(uint8_t out_128[128], bool standby_ack, bool swab32);
+
+/*
  * Build a valid CRC-16/X-25-sealed 128-byte panel HardMute TX frame:
  * byte 0 = 0x02, bytes 1..96 = 0, byte 102 = 1 (HardMute), byte 103 = 0
  * (no standby cutoff), byte 110 = 1, byte 119 = 0xAA, CRC LE at [124..125],
@@ -167,10 +196,16 @@ void sp16_hal_crash_guard_register_fds(
 
 /*
  * Install 64 KiB static sigaltstack and SA_ONSTACK|SA_SIGINFO|SA_RESETHAND
- * async-signal-safe CrashGuard handlers for SIGSEGV, SIGABRT, SIGFPE, SIGBUS,
- * SIGTERM, and SIGILL.
+ * async-signal-safe CrashGuard handlers strictly for fatal crash signals
+ * (SIGSEGV, SIGABRT, SIGFPE, SIGBUS, SIGILL), plus a clean non-exiting atomic
+ * shutdown handler for SIGTERM and SIGINT (polled via sp16_hal_shutdown_requested()).
  */
 sp16_hal_status_t sp16_hal_crash_guard_install(void);
+
+/* Query/clear clean shutdown request latched by SIGTERM or SIGINT. */
+bool sp16_hal_shutdown_requested(void);
+int32_t sp16_hal_shutdown_signal(void);
+void sp16_hal_shutdown_clear(void);
 
 /*
  * Pure deterministic, zero-heap, zero-snprintf CrashGuard summary formatter.
@@ -208,9 +243,11 @@ sp16_hal_status_t sp16_hal_rt_set_cpu_affinity(uint32_t cpu_index);
  */
 bool sp16_hal_is_safe_rt_sleep_us(uint32_t sleep_us);
 
-/* Query currently registered CrashGuard file descriptors and crash log path. */
+/* Query/register CrashGuard file descriptors (panel SPI, XREADY2 GPIO, DRM) and crash log path. */
 int32_t sp16_hal_crash_guard_get_panel_fd(void);
 int32_t sp16_hal_crash_guard_get_drm_fd(void);
+void sp16_hal_crash_guard_register_xready2_fd(int32_t xready2_fd);
+int32_t sp16_hal_crash_guard_get_xready2_fd(void);
 const char *sp16_hal_crash_guard_get_log_path(void);
 
 /* -------------------------------------------------------------------------
@@ -221,7 +258,18 @@ const char *sp16_hal_crash_guard_get_log_path(void);
 #define SP16_HW_DISPLAY_HEIGHT (480u)
 #define SP16_HW_DISPLAY_RGBA_BYTES \
     (SP16_HW_DISPLAY_WIDTH * SP16_HW_DISPLAY_HEIGHT * 4u)
+#define SP16_HW_MAX_DIRTY_RECTS (32u)
 #define SP16_HW_ALSA_TDM16_CHANNELS (16u)
+#define SP16_HW_ALSA_STEREO_CHANNELS (2u)
+#define SP16_HW_ALSA_CAPTURE_LINEIN (0u)
+#define SP16_HW_ALSA_CAPTURE_P6_RETURN (1u)
+
+typedef struct sp16_hw_dirty_rect {
+    uint16_t x;
+    uint16_t y;
+    uint16_t w;
+    uint16_t h;
+} sp16_hw_dirty_rect_t;
 
 typedef struct sp16_hw_display sp16_hw_display_t;
 typedef struct sp16_hw_panel sp16_hw_panel_t;
@@ -229,16 +277,22 @@ typedef struct sp16_hw_strip sp16_hw_strip_t;
 typedef struct sp16_hw_dac sp16_hw_dac_t;
 typedef struct sp16_hw_alsa sp16_hw_alsa_t;
 
-/* 1. Display: DRM/KMS dumb-buffer (/dev/dri/card0) with /dev/fb0 fallback. */
+/* 1. Display: DRM/KMS dumb-buffer (/dev/dri/card0, PAGE_FLIP+VSync w/ SETCRTC fallback) + /dev/fb0. */
 sp16_hw_display_t *sp16_hw_display_open(const char *drm_path, const char *fb_path);
 sp16_hal_status_t sp16_hw_display_present_rgba8888(
     sp16_hw_display_t *disp,
     const uint8_t *rgba,
     size_t len);
+sp16_hal_status_t sp16_hw_display_present_rgba8888_dirty(
+    sp16_hw_display_t *disp,
+    const uint8_t *rgba,
+    size_t len,
+    const sp16_hw_dirty_rect_t *rects,
+    size_t rect_count);
 int32_t sp16_hw_display_fd(const sp16_hw_display_t *disp);
 void sp16_hw_display_close(sp16_hw_display_t *disp);
 
-/* 2. Front Panel SPI (/dev/spidev0.1) + XREADY2 GPIO_V2 (/dev/gpiochip4). */
+/* 2. Front Panel SPI (/dev/spidev0.1) + XREADY2 GPIO_V2 (resolved by line name / chip label). */
 sp16_hw_panel_t *sp16_hw_panel_open(
     const char *spidev_path,
     const char *gpiochip_path,
@@ -247,10 +301,17 @@ sp16_hal_status_t sp16_hw_panel_xfer(
     sp16_hw_panel_t *panel,
     const uint8_t tx_in[128],
     uint8_t rx_out[128]);
+sp16_hal_status_t sp16_hw_panel_xfer_timed(
+    sp16_hw_panel_t *panel,
+    const uint8_t tx_in[128],
+    uint8_t rx_out[128],
+    uint32_t *out_elapsed_us);
 int32_t sp16_hw_panel_fd(const sp16_hw_panel_t *panel);
+void sp16_hw_panel_set_standby_on_close(sp16_hw_panel_t *panel, bool standby_ack);
+void sp16_hw_panel_close_with_standby(sp16_hw_panel_t *panel, bool standby_ack);
 void sp16_hw_panel_close(sp16_hw_panel_t *panel);
 
-/* 3A. Touch Strip AD7147 (/dev/spidev2.0, SPI_MODE_3, 32 bpw, 1 reg/CS). */
+/* 3A. Touch Strip AD7147 (/dev/spidev2.0, SPI_MODE_3, 32 bpw, 1 reg/CS, DEVID 0x147x check). */
 sp16_hw_strip_t *sp16_hw_strip_open(const char *spidev_path);
 sp16_hal_status_t sp16_hw_strip_read_pos(
     sp16_hw_strip_t *strip,
@@ -259,7 +320,7 @@ sp16_hal_status_t sp16_hw_strip_read_pos(
 int32_t sp16_hw_strip_fd(const sp16_hw_strip_t *strip);
 void sp16_hw_strip_close(sp16_hw_strip_t *strip);
 
-/* 3B. Prophet-6 DAC7811 (/dev/spidev4.0) + SEL_xDSF_THRU=0 (ERR-11). */
+/* 3B. Prophet-6 DAC7811 (/dev/spidev4.0) + SEL_xDSF_THRU=0 (ERR-11, -EBUSY kernel-hog tolerant). */
 sp16_hw_dac_t *sp16_hw_dac_open(
     const char *spidev_path,
     const char *gpiochip_path,
@@ -268,7 +329,24 @@ sp16_hal_status_t sp16_hw_dac_write_code(sp16_hw_dac_t *dac, int32_t code);
 int32_t sp16_hw_dac_fd(const sp16_hw_dac_t *dac);
 void sp16_hw_dac_close(sp16_hw_dac_t *dac);
 
-/* 4. Triple-SSI Linux Kernel ALSA PCM (Zero libasound, RED-09 teardown). */
+/* 3C. GPIO_V2 line-name / chip-label lookup & safe output helpers (H-05 & ERR-11 enforced). */
+sp16_hal_status_t sp16_hw_gpio_find_line(
+    const char *line_name,
+    const char *fallback_label,
+    uint32_t fallback_offset,
+    char *out_chip_path,
+    size_t out_chip_cap,
+    uint32_t *out_offset);
+sp16_hal_status_t sp16_hw_gpio_set_output_line(
+    const char *gpiochip_path,
+    uint32_t line,
+    bool high,
+    int32_t *in_out_fd);
+sp16_hal_status_t sp16_hw_gpio_set_limiter(bool enabled);
+sp16_hal_status_t sp16_hw_gpio_set_midi_pass(bool enabled);
+void sp16_hw_gpio_release_all(void);
+
+/* 4. Triple-SSI Linux Kernel ALSA PCM (Zero libasound, prefilled, master-first start, RED-09). */
 int32_t sp16_hw_alsa_parse_cards_buf(const char *buf, size_t len, const char *card_name);
 int32_t sp16_hw_alsa_find_card_by_name(const char *card_name);
 sp16_hw_alsa_t *sp16_hw_alsa_open_tdm16(
@@ -281,9 +359,35 @@ sp16_hal_status_t sp16_hw_alsa_open_ak4452_streams(
     bool open_master_0c,
     bool open_slave_1p,
     bool open_slave_1c);
+sp16_hal_status_t sp16_hw_alsa_start_streams(sp16_hw_alsa_t *alsa);
+sp16_hal_status_t sp16_hw_alsa_forward_capture(
+    sp16_hw_alsa_t *alsa,
+    uint32_t capture_stream_idx,
+    uint32_t max_lag_periods,
+    uint32_t *out_skipped_frames);
 sp16_hal_status_t sp16_hw_alsa_write_tdm16(
     sp16_hw_alsa_t *alsa,
     const int16_t *interleaved,
+    uint32_t frames,
+    uint32_t *out_xruns);
+sp16_hal_status_t sp16_hw_alsa_write_ak4452_phones(
+    sp16_hw_alsa_t *alsa,
+    const int32_t *interleaved_s24,
+    uint32_t frames,
+    uint32_t *out_xruns);
+sp16_hal_status_t sp16_hw_alsa_read_ak4452_linein(
+    sp16_hw_alsa_t *alsa,
+    int32_t *interleaved_s24,
+    uint32_t frames,
+    uint32_t *out_xruns);
+sp16_hal_status_t sp16_hw_alsa_write_ak4452_p6_send(
+    sp16_hw_alsa_t *alsa,
+    const int32_t *interleaved_s24,
+    uint32_t frames,
+    uint32_t *out_xruns);
+sp16_hal_status_t sp16_hw_alsa_read_ak4452_p6_return(
+    sp16_hw_alsa_t *alsa,
+    int32_t *interleaved_s24,
     uint32_t frames,
     uint32_t *out_xruns);
 int32_t sp16_hw_alsa_fd(const sp16_hw_alsa_t *alsa);
@@ -292,9 +396,47 @@ void sp16_hw_alsa_close(sp16_hw_alsa_t *alsa);
 /* 5. Backlight sysfs (INV-MS-BL adaptive pwm-backlight*). */
 sp16_hal_status_t sp16_hw_backlight_set_step(const char *dir_path, uint8_t step);
 
-/* 6. Real-time SCHED_FIFO scheduling and monotonic microsecond sleep. */
+/* 6. Real-time SCHED_FIFO scheduling, monotonic sleep, thermal & USB over-current telemetry. */
 sp16_hal_status_t sp16_hw_rt_set_fifo(int32_t prio);
 sp16_hal_status_t sp16_hw_sleep_us(uint32_t us);
+sp16_hal_status_t sp16_hw_parse_thermal_millic_buf(
+    const char *buf,
+    size_t len,
+    int32_t *out_millic);
+sp16_hal_status_t sp16_hw_read_thermal_millic(
+    const char *sysfs_path,
+    int32_t *out_millic);
+sp16_hal_status_t sp16_hw_read_usb_overcurrent(
+    const char *gpiochip_path,
+    uint32_t line,
+    bool *out_fault);
+
+/* 7. Zero-Dependency Linux OS System Helpers (dlopen, statvfs, futex, sched, storage/USB LUN). */
+#define SP16_FUTEX_WOKEN (0)
+#define SP16_FUTEX_VALUE_CHANGED (1)
+#define SP16_FUTEX_TIMED_OUT (2)
+
+void *sp16_sys_dlopen(const char *path, bool global_syms);
+void *sp16_sys_dlsym(void *handle, const char *symbol);
+sp16_hal_status_t sp16_sys_dlclose(void *handle);
+sp16_hal_status_t sp16_sys_statvfs_bytes(
+    const char *path,
+    uint64_t *out_avail_bytes,
+    uint64_t *out_total_bytes);
+int32_t sp16_sys_futex_wait(
+    const uint32_t *word,
+    uint32_t expected,
+    uint32_t timeout_us);
+int32_t sp16_sys_futex_wake(const uint32_t *word, uint32_t max_waiters);
+sp16_hal_status_t sp16_sys_sched_set_fifo(int32_t prio);
+sp16_hal_status_t sp16_sys_sched_set_other(void);
+sp16_hal_status_t sp16_sys_sync_all(void);
+sp16_hal_status_t sp16_sys_remount_readonly(const char *mountpoint);
+sp16_hal_status_t sp16_sys_remount_readwrite(const char *mountpoint);
+sp16_hal_status_t sp16_sys_umount_clean(const char *mountpoint);
+sp16_hal_status_t sp16_sys_usb_gadget_set_lun(
+    const char *lun_file,
+    const char *backing_partition);
 
 #ifdef __cplusplus
 }

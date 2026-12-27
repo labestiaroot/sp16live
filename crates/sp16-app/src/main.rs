@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod hil_probe;
+mod lamp_rules;
 mod lifecycle;
 mod live;
 mod self_check;
@@ -21,6 +23,10 @@ enum CliAction {
     Version,
     Help,
     SelfCheck,
+    HilProbe,
+    ClapProbe {
+        path: PathBuf,
+    },
     ExitNext {
         target: String,
         next_path: String,
@@ -44,6 +50,7 @@ where
         "--version" | "-V" if items.len() == 1 => Ok(CliAction::Version),
         "--help" | "-h" if items.len() == 1 => Ok(CliAction::Help),
         "--self-check" if items.len() == 1 => Ok(CliAction::SelfCheck),
+        "--hil-probe" if items.len() == 1 => Ok(CliAction::HilProbe),
         _ => parse_compound_args(&items),
     }
 }
@@ -63,6 +70,7 @@ fn parse_compound_args(items: &[String]) -> Result<CliAction, String> {
     let mut data_dir: Option<PathBuf> = None;
     let mut headless_frames: Option<u32> = None;
     let mut capture_dir: Option<PathBuf> = None;
+    let mut clap_probe_path: Option<PathBuf> = None;
     let mut exit_target: Option<String> = None;
     let mut next_path: Option<String> = None;
     let mut fault_kind: Option<TestFaultKind> = None;
@@ -74,6 +82,21 @@ fn parse_compound_args(items: &[String]) -> Result<CliAction, String> {
         if arg == "--live" {
             explicit_live = true;
             idx += 1;
+        } else if let Some(val) = arg.strip_prefix("--clap-probe=") {
+            if val.is_empty() {
+                return Err("empty value for --clap-probe".to_owned());
+            }
+            clap_probe_path = Some(PathBuf::from(val));
+            idx += 1;
+        } else if arg == "--clap-probe" {
+            let Some(val) = items.get(idx + 1) else {
+                return Err("missing value for --clap-probe".to_owned());
+            };
+            if val.is_empty() {
+                return Err("empty value for --clap-probe".to_owned());
+            }
+            clap_probe_path = Some(PathBuf::from(val));
+            idx += 2;
         } else if let Some(val) = arg.strip_prefix("--data-dir=") {
             if val.is_empty() {
                 return Err("empty value for --data-dir".to_owned());
@@ -161,6 +184,8 @@ fn parse_compound_args(items: &[String]) -> Result<CliAction, String> {
             };
             crash_log = Some(val.clone());
             idx += 2;
+        } else if arg == "--hil-probe" {
+            return Err("--hil-probe cannot be combined with other runtime flags".to_owned());
         } else {
             return Err(format!("unknown argument '{arg}' (use --help)"));
         }
@@ -168,6 +193,18 @@ fn parse_compound_args(items: &[String]) -> Result<CliAction, String> {
 
     let has_live_flags =
         explicit_live || data_dir.is_some() || headless_frames.is_some() || capture_dir.is_some();
+
+    if let Some(path) = clap_probe_path {
+        if has_live_flags
+            || exit_target.is_some()
+            || fault_kind.is_some()
+            || next_path.is_some()
+            || crash_log.is_some()
+        {
+            return Err("--clap-probe cannot be combined with other runtime flags".to_owned());
+        }
+        return Ok(CliAction::ClapProbe { path });
+    }
 
     if exit_target.is_some() && fault_kind.is_some() {
         return Err("--exit-next and --test-fault cannot be combined".to_owned());
@@ -215,11 +252,19 @@ fn print_usage() {
     println!("Usage:");
     println!("  sp16live [--live] [--data-dir <dir>] [--next-path <path>]");
     println!("           [--headless-live-frames <N>] [--capture-dir <dir>]");
+    println!("  sp16live --clap-probe <path>");
     println!("  sp16live [--version | -V]");
     println!("  sp16live --self-check");
+    println!("  sp16live --hil-probe");
     println!("  sp16live --exit-next <target> [--next-path <path>]");
     println!("  sp16live --test-fault <abort|panic> [--crash-log <path>]");
     println!("  sp16live [--help | -h]");
+    println!();
+    println!("Options:");
+    println!("  --hil-probe    Safe non-destructive Linux 6.12 hardware probe: ALSA cards,");
+    println!("                 GPIO_V2 named lines, Panel SPI + XREADY2, AD7147 DEVID, DRM");
+    println!("                 display, pwm-backlight*, thermal zone. ZERO-FLASH, never pin 93.");
+    println!("                 Exits 0 (non-zero only on fatal safety violation).");
 }
 
 fn main() -> ExitCode {
@@ -263,6 +308,17 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Ok(CliAction::HilProbe) => match hil_probe::run_hil_probe() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("sp16live --hil-probe: FAIL ({err})");
+                ExitCode::FAILURE
+            }
+        },
+        Ok(CliAction::ClapProbe { path }) => {
+            let code = sp16_audio::run_clap_probe_cli(&path);
+            ExitCode::from(code.clamp(0, 255) as u8)
+        }
         Ok(CliAction::ExitNext { target, next_path }) => {
             match execute_clean_exit(&target, &next_path) {
                 Ok(report) => {
@@ -322,6 +378,26 @@ mod tests {
             Ok(CliAction::Live(LiveOptions::default()))
         );
         assert_eq!(
+            parse_cli_args(["--clap-probe".to_owned(), "/tmp/fx.clap".to_owned()]),
+            Ok(CliAction::ClapProbe {
+                path: PathBuf::from("/tmp/fx.clap"),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(["--clap-probe=/tmp/synth.clap".to_owned()]),
+            Ok(CliAction::ClapProbe {
+                path: PathBuf::from("/tmp/synth.clap"),
+            })
+        );
+        assert!(parse_cli_args(["--clap-probe".to_owned()]).is_err());
+        assert!(parse_cli_args(["--clap-probe=".to_owned()]).is_err());
+        assert!(parse_cli_args([
+            "--clap-probe".to_owned(),
+            "/tmp/a.clap".to_owned(),
+            "--live".to_owned(),
+        ])
+        .is_err());
+        assert_eq!(
             parse_cli_args([
                 "--headless-live-frames".to_owned(),
                 "20".to_owned(),
@@ -347,6 +423,19 @@ mod tests {
             parse_cli_args(["--self-check".to_owned()]),
             Ok(CliAction::SelfCheck)
         );
+        assert_eq!(
+            parse_cli_args(["--hil-probe".to_owned()]),
+            Ok(CliAction::HilProbe)
+        );
+        // --hil-probe is a standalone mode: never combinable with runtime flags.
+        assert!(parse_cli_args(["--hil-probe".to_owned(), "--live".to_owned()]).is_err());
+        assert!(parse_cli_args([
+            "--hil-probe".to_owned(),
+            "--headless-live-frames".to_owned(),
+            "20".to_owned()
+        ])
+        .is_err());
+        assert!(parse_cli_args(["--hil-probe=/dev/mtd0".to_owned()]).is_err());
         assert_eq!(
             parse_cli_args([
                 "--exit-next".to_owned(),

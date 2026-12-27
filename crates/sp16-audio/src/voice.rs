@@ -1,21 +1,21 @@
-//! Fixed-size 64-voice `GlobalVoicePool` (`PRD §3.2`, `INV-V3-12`, `INV-V3-13`).
-//!
-//! - Uses `sp16_dsp::HermiteSamplerVoice` + `AhdsrEnvelope` + `SvfFilter` per voice.
-//! - Zero heap allocations during trigger, choke, steal, and audio rendering.
-//! - Per-Rack isolated `ChokeGroup` (`1..=8`): triggering `(rack, choke_group)`
-//!   chokes ONLY voices in the exact same `rack` and `choke_group`.
-//! - 4-tier deterministic voice stealing with 16-sample anti-click `fade_out_16`
-//!   dying tails:
-//!   1. Idle voice
-//!   2. Releasing voice with lowest amplitude
-//!   3. Oldest voice on a muted rack or muted track
-//!   4. Oldest active voice with lowest envelope
+//! Fixed-size 64-voice `GlobalVoicePool` (`PRD §3.2`, `INV-V3-12`, `INV-V3-13`) with:
+//! - Block-level ARMv7 NEON `Hermite4` & 16-tap Kaiser `Sinc16` resampling (`sp16_dsp::HermiteSamplerVoice`)
+//! - 64-slice `trigger_region(start, end, loop_start, mode, pitch, vel)` + `OneShot`/`Loop`/`Reverse`/`ReverseLoop`/`PingPong`
+//! - Real-time `StretchMode::{Off, Wsola, Pvoc}` backed by pre-allocated `WsolaStretcher`/`PvocStretcher` pools (0 RT allocs)
+//! - Persistent `MemoryBudget` retention (`SampleBuffer::with_budget_guard` / `try_with_budget` / `try_with_arc_budget`)
+//! - Precomputed `WaveformPeak` overview peaks for UI rendering
+//! - Per-Rack isolated `ChokeGroup` (`1..=8`) and 4-tier anti-click voice stealing with `fade_out_16` dying tails.
 
-use sp16_core::{RackId, TrackId};
+use std::sync::Arc;
+
+use sp16_core::{BudgetError, BudgetGuard, BudgetPool, MemoryBudget, RackId, TrackId};
 use sp16_dsp::{
-    scrub_f32, scrub_stereo_block, AhdsrEnvelope, AhdsrParams, AhdsrStage, HermiteSamplerVoice,
-    PlaybackMode, SvfFilter, SvfMode, BLOCK_FRAMES, SAMPLE_RATE_F32,
+    compute_overview_peaks, scrub_f32, scrub_stereo_block, AhdsrEnvelope, AhdsrParams, AhdsrStage,
+    HermiteSamplerVoice, PlaybackMode, PvocStretcher, SamplerQuality, SvfFilter, SvfMode,
+    WaveformPeak, WsolaStretcher, BLOCK_FRAMES, SAMPLE_RATE_F32,
 };
+
+use crate::rack_cell::{OwnedBudgetGuard, RackCell};
 
 /// Global polyphony ceiling across all `16x16` Racks x Tracks.
 pub const GLOBAL_VOICE_COUNT: usize = 64;
@@ -29,11 +29,121 @@ pub const MAX_SAMPLE_SLOTS: usize = 256;
 /// Maximum valid per-rack choke group (`0` = disabled, `1..=8` = isolated per rack).
 pub const MAX_CHOKE_GROUP: u8 = 8;
 
-/// Immutable pre-loaded stereo sample asset (allocated strictly off-RT).
+/// Pre-allocated simultaneous WSOLA / Phase-Vocoder time-stretch voices (0 RT heap allocs).
+pub const MAX_STRETCH_VOICES: usize = 8;
+
+/// Default number of overview waveform bins computed when `with_overview_peaks` is invoked.
+pub const DEFAULT_OVERVIEW_BINS: usize = 256;
+
+/// Real-time sample time-stretch mode per Track/Voice.
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum StretchMode {
+    /// Standard varispeed playback (`Hermite4` or `Sinc16` block NEON resampling).
+    #[default]
+    Off = 0,
+    /// Waveform-Similarity Overlap-Add stereo time-stretcher (`0.25x..4.0x`).
+    Wsola = 1,
+    /// 1024-pt Identity-Phase-Locking Phase Vocoder for Master Tempo / polyphonic loops.
+    Pvoc = 2,
+}
+
+impl StretchMode {
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Wsola,
+            2 => Self::Pvoc,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// Slice / sample playback region bounds (`[start_frame, end_frame)` + independent `loop_start`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct SliceRegion {
+    pub start_frame: usize,
+    pub end_frame: usize,
+    pub loop_start: usize,
+}
+
+impl SliceRegion {
+    /// Full-sample default region (clamped against actual `sample_len` at trigger time).
+    pub const FULL: Self = Self {
+        start_frame: 0,
+        end_frame: usize::MAX,
+        loop_start: 0,
+    };
+
+    #[inline]
+    pub const fn new(start_frame: usize, end_frame: usize, loop_start: usize) -> Self {
+        Self {
+            start_frame,
+            end_frame,
+            loop_start,
+        }
+    }
+
+    /// Resolve `[start, end)` and `loop_start` clamped against `sample_len`.
+    #[inline]
+    pub fn clamp_to_len(self, sample_len: usize) -> Option<(usize, usize, usize)> {
+        if sample_len == 0 {
+            return None;
+        }
+        let end = self.end_frame.min(sample_len);
+        if end == 0 {
+            return None;
+        }
+        let start = self.start_frame.min(end.saturating_sub(1));
+        if start >= end {
+            return None;
+        }
+        let ls = self.loop_start.clamp(start, end - 1);
+        Some((start, end, ls))
+    }
+}
+
+impl Default for SliceRegion {
+    fn default() -> Self {
+        Self::FULL
+    }
+}
+
+#[derive(Debug)]
+enum SampleBudgetHold {
+    Static(BudgetGuard<'static>),
+    Owned(OwnedBudgetGuard),
+}
+
+impl SampleBudgetHold {
+    #[inline]
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Static(g) => g.bytes(),
+            Self::Owned(g) => g.bytes(),
+        }
+    }
+
+    #[inline]
+    fn pool(&self) -> BudgetPool {
+        match self {
+            Self::Static(g) => g.pool(),
+            Self::Owned(g) => g.pool(),
+        }
+    }
+}
+
+/// Immutable pre-loaded stereo sample asset (allocated strictly off-RT) with optional
+/// persistent `MemoryBudget` guard retention, precomputed `WaveformPeak` overview,
+/// and optional Core 1 [`crate::disk_streamer::DiskStreamer`] for `>= 60 s` streaming past the RAM head.
 #[derive(Clone, Debug)]
 pub struct SampleBuffer {
     left: Box<[f32]>,
     right: Box<[f32]>,
+    total_frames: usize,
+    overview_peaks: Arc<[WaveformPeak]>,
+    budget_guard: Option<Arc<SampleBudgetHold>>,
+    disk_streamer: Option<Arc<crate::disk_streamer::DiskStreamer>>,
 }
 
 impl SampleBuffer {
@@ -43,9 +153,17 @@ impl SampleBuffer {
         for &s in samples {
             clean.push(scrub_f32(s));
         }
+        let len = clean.len();
         let left = clean.clone().into_boxed_slice();
         let right = clean.into_boxed_slice();
-        Self { left, right }
+        Self {
+            left,
+            right,
+            total_frames: len,
+            overview_peaks: Arc::from([]),
+            budget_guard: None,
+            disk_streamer: None,
+        }
     }
 
     /// Create a stereo sample asset truncated to the shorter channel length (off-RT).
@@ -60,17 +178,113 @@ impl SampleBuffer {
         Self {
             left: left.into_boxed_slice(),
             right: right.into_boxed_slice(),
+            total_frames: len,
+            overview_peaks: Arc::from([]),
+            budget_guard: None,
+            disk_streamer: None,
         }
     }
 
+    /// Attach a Core 1 [`crate::disk_streamer::DiskStreamer`] so playback seamlessly continues
+    /// from `StreamRing` past this buffer's zero-latency RAM pre-roll head (`>= 60 s` assets).
+    pub fn with_disk_streamer(mut self, streamer: Arc<crate::disk_streamer::DiskStreamer>) -> Self {
+        self.total_frames = streamer.total_frames().max(self.left.len());
+        self.disk_streamer = Some(streamer);
+        self
+    }
+
+    /// Returns `true` when this sample streams beyond its RAM pre-roll head via `DiskStreamer`.
     #[inline]
-    pub fn len(&self) -> usize {
+    pub fn is_disk_streamed(&self) -> bool {
+        self.disk_streamer.is_some()
+    }
+
+    /// Attached Core 1 `DiskStreamer`, if any.
+    #[inline]
+    pub fn disk_streamer(&self) -> Option<&Arc<crate::disk_streamer::DiskStreamer>> {
+        self.disk_streamer.as_ref()
+    }
+
+    /// Number of stereo frames resident in the zero-latency RAM pre-roll head.
+    #[inline]
+    pub fn head_len(&self) -> usize {
         self.left.len()
     }
 
+    /// Total logical length in stereo frames (full streamed file length if disk-streamed).
     #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.left.is_empty()
+    pub const fn total_frames(&self) -> usize {
+        self.total_frames
+    }
+
+    /// Exact resident PCM byte footprint of this stereo `f32` sample buffer (RAM head only).
+    #[inline]
+    pub fn resident_bytes(&self) -> usize {
+        (self.left.len().saturating_add(self.right.len()))
+            .saturating_mul(core::mem::size_of::<f32>())
+    }
+
+    /// Attach a persistent `sp16_core::BudgetGuard<'static>` so `MemoryBudget` tracks
+    /// real resident sample bytes until the final reference to this `SampleBuffer` drops.
+    pub fn with_budget_guard(mut self, guard: BudgetGuard<'static>) -> Self {
+        self.budget_guard = Some(Arc::new(SampleBudgetHold::Static(guard)));
+        self
+    }
+
+    /// Reserve `self.resident_bytes()` in `BudgetPool::SamplePool` against a `'static`
+    /// `MemoryBudget` and retain the resulting `BudgetGuard` inside this `SampleBuffer`.
+    pub fn try_with_budget(self, budget: &'static MemoryBudget) -> Result<Self, BudgetError> {
+        let bytes = self.resident_bytes();
+        let guard = budget.try_reserve(BudgetPool::SamplePool, bytes)?;
+        Ok(self.with_budget_guard(guard))
+    }
+
+    /// Reserve `self.resident_bytes()` in `BudgetPool::SamplePool` against an `Arc<MemoryBudget>`
+    /// and retain an [`OwnedBudgetGuard`] that releases automatically when this buffer drops.
+    pub fn try_with_arc_budget(mut self, budget: Arc<MemoryBudget>) -> Result<Self, BudgetError> {
+        let bytes = self.resident_bytes();
+        let guard = OwnedBudgetGuard::try_reserve(budget, BudgetPool::SamplePool, bytes)?;
+        self.budget_guard = Some(Arc::new(SampleBudgetHold::Owned(guard)));
+        Ok(self)
+    }
+
+    /// Number of bytes currently retained against `MemoryBudget` (`0` if unbudgeted).
+    #[inline]
+    pub fn budgeted_bytes(&self) -> usize {
+        self.budget_guard.as_ref().map_or(0, |g| g.bytes())
+    }
+
+    /// Pool against which this buffer is currently charged, if any.
+    #[inline]
+    pub fn budget_pool(&self) -> Option<BudgetPool> {
+        self.budget_guard.as_ref().map(|g| g.pool())
+    }
+
+    /// Precompute waveform overview min/max peaks via `sp16_dsp::compute_overview_peaks` (off-RT).
+    pub fn with_overview_peaks(mut self, num_bins: usize) -> Self {
+        let bins = num_bins.clamp(1, 2048);
+        let mut peaks = vec![WaveformPeak::default(); bins];
+        let written = compute_overview_peaks(&self.left, &mut peaks);
+        peaks.truncate(written);
+        self.overview_peaks = Arc::from(peaks.into_boxed_slice());
+        self
+    }
+
+    /// Precomputed waveform overview peaks (empty unless `with_overview_peaks` was called).
+    #[inline]
+    pub fn overview_peaks(&self) -> &[WaveformPeak] {
+        &self.overview_peaks
+    }
+
+    /// Logical sample length in frames (full streamed file length when disk-streamed).
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.total_frames
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.total_frames == 0
     }
 
     #[inline]
@@ -112,12 +326,55 @@ impl SampleBank {
         }
     }
 
-    /// Remove a sample buffer at `slot` (off-RT).
+    /// Replace a sample buffer at `slot`, returning any previous `SampleBuffer` without
+    /// dropping it inline (enables zero-drop RT retirement on Core 3!).
+    pub fn replace(
+        &mut self,
+        slot: u16,
+        sample: SampleBuffer,
+    ) -> Result<Option<SampleBuffer>, SampleBuffer> {
+        let idx = usize::from(slot);
+        if idx < self.slots.len() {
+            Ok(self.slots[idx].replace(sample))
+        } else {
+            Err(sample)
+        }
+    }
+
+    /// Remove and return the sample buffer at `slot` without dropping it inline.
+    pub fn take(&mut self, slot: u16) -> Option<SampleBuffer> {
+        let idx = usize::from(slot);
+        if idx < self.slots.len() {
+            self.slots[idx].take()
+        } else {
+            None
+        }
+    }
+
+    /// Remove a sample buffer at `slot` (off-RT), releasing any attached `BudgetGuard`.
     pub fn remove(&mut self, slot: u16) {
         let idx = usize::from(slot);
         if idx < self.slots.len() {
             self.slots[idx] = None;
         }
+    }
+
+    /// Total resident sample bytes across all loaded slots.
+    pub fn total_resident_bytes(&self) -> usize {
+        self.slots
+            .iter()
+            .filter_map(Option::as_ref)
+            .map(SampleBuffer::resident_bytes)
+            .sum()
+    }
+
+    /// Total bytes tracked via persistent `BudgetGuard`s across all loaded slots.
+    pub fn total_budgeted_bytes(&self) -> usize {
+        self.slots
+            .iter()
+            .filter_map(Option::as_ref)
+            .map(SampleBuffer::budgeted_bytes)
+            .sum()
     }
 
     #[inline]
@@ -129,6 +386,30 @@ impl SampleBank {
 impl Default for SampleBank {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Pack `(voice_index: 0..64, trigger_seq: 26-bit)` into `NoteOffEvent::voice_tag` (`u32`),
+/// reserving `u32::MAX` as sentinel for "no specific voice".
+#[inline]
+pub const fn pack_voice_tag(voice_index: usize, trigger_seq: u64) -> u32 {
+    let seq_26 = (trigger_seq as u32) & 0x03FF_FFFF;
+    let packed = (seq_26 << 6) | ((voice_index as u32) & 0x3F);
+    if packed == u32::MAX {
+        // Avoid colliding with `u32::MAX` sentinel (1-in-67M edge).
+        packed ^ (1u32 << 6)
+    } else {
+        packed
+    }
+}
+
+/// Unpack `(voice_index: 0..64, expected_seq_26)` from `NoteOffEvent::voice_tag` (`u32`).
+#[inline]
+pub const fn unpack_voice_tag(voice_tag: u32) -> Option<(usize, u32)> {
+    if voice_tag == u32::MAX {
+        None
+    } else {
+        Some(((voice_tag & 0x3F) as usize, (voice_tag >> 6) & 0x03FF_FFFF))
     }
 }
 
@@ -146,7 +427,7 @@ pub enum StealTier {
     ActiveLowestOldest = 4,
 }
 
-/// Parameters required to trigger a voice in [`GlobalVoicePool`].
+/// Parameters required to trigger a voice in [`GlobalVoicePool`] (100% M1-compatible).
 #[derive(Copy, Clone, Debug)]
 pub struct VoiceTriggerParams {
     pub rack: RackId,
@@ -165,6 +446,32 @@ pub struct VoiceTriggerParams {
     pub sample_offset: u16,
 }
 
+/// Extended trigger parameters adding 64-slice [`SliceRegion`], [`SamplerQuality`] (`Hermite4`/`Sinc16`),
+/// [`StretchMode`] (`Off`/`Wsola`/`Pvoc`), `time_stretch_ratio`, and optional MIDI note tag.
+#[derive(Copy, Clone, Debug)]
+pub struct VoiceRegionTriggerParams {
+    pub base: VoiceTriggerParams,
+    pub region: SliceRegion,
+    pub quality: SamplerQuality,
+    pub stretch_mode: StretchMode,
+    pub time_stretch_ratio: f32,
+    pub midi_note: u8,
+}
+
+impl From<VoiceTriggerParams> for VoiceRegionTriggerParams {
+    #[inline]
+    fn from(base: VoiceTriggerParams) -> Self {
+        Self {
+            base,
+            region: SliceRegion::FULL,
+            quality: SamplerQuality::Hermite4,
+            stretch_mode: StretchMode::Off,
+            time_stretch_ratio: 1.0,
+            midi_note: 60,
+        }
+    }
+}
+
 /// Outcome returned by [`GlobalVoicePool::trigger_voice`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct VoiceAllocation {
@@ -173,7 +480,9 @@ pub struct VoiceAllocation {
     pub choked_count: usize,
 }
 
-/// Single fixed voice combining Hermite sampler, AHDSR envelope, and stereo ZDF SVF.
+/// Single fixed voice combining block NEON Hermite4/Sinc16 sampler, AHDSR envelope,
+/// stereo ZDF SVF, optional bound real-time WSOLA/PVoc stretcher lane, and seamless
+/// Core 1 `DiskStreamer` continuation past the RAM pre-roll head.
 #[derive(Copy, Clone, Debug)]
 pub struct VoiceSlot {
     pub sampler: HermiteSamplerVoice,
@@ -186,7 +495,16 @@ pub struct VoiceSlot {
     pub sample_slot: u16,
     pub trigger_seq: u64,
     pub start_delay_samples: u16,
+    pub stretch_mode: StretchMode,
+    pub stretch_slot: Option<u8>,
+    pub midi_note: u8,
     pub active: bool,
+    pub streaming_from_disk: bool,
+    pub disk_stream_loop: bool,
+    pub stream_frame_pos: usize,
+    pub stream_end_frame: usize,
+    pub last_out_l: f32,
+    pub last_out_r: f32,
 }
 
 impl VoiceSlot {
@@ -202,13 +520,27 @@ impl VoiceSlot {
             sample_slot: 0,
             trigger_seq: 0,
             start_delay_samples: 0,
+            stretch_mode: StretchMode::Off,
+            stretch_slot: None,
+            midi_note: 60,
             active: false,
+            streaming_from_disk: false,
+            disk_stream_loop: false,
+            stream_frame_pos: 0,
+            stream_end_frame: 0,
+            last_out_l: 0.0,
+            last_out_r: 0.0,
         }
     }
 
     #[inline]
     pub fn is_idle(&self) -> bool {
-        !self.active || !self.sampler.is_active() || self.env.is_idle()
+        if !self.active || self.env.is_idle() {
+            return true;
+        }
+        self.stretch_mode == StretchMode::Off
+            && !self.streaming_from_disk
+            && !self.sampler.is_active()
     }
 
     #[inline]
@@ -222,7 +554,12 @@ impl VoiceSlot {
         if self.is_idle() {
             0.0
         } else {
-            scrub_f32(self.env.current_level() * self.sampler.gain())
+            let g = if self.stretch_mode == StretchMode::Off && !self.streaming_from_disk {
+                self.sampler.gain()
+            } else {
+                1.0
+            };
+            scrub_f32(self.env.current_level() * g)
         }
     }
 }
@@ -234,39 +571,627 @@ impl Default for VoiceSlot {
 }
 
 /// Lightweight 16-sample anti-click fade-out tail holding a stolen voice's sampler
+/// (or a linear 16-sample DC-free ramp for stolen stretched / disk-streamed voices)
 /// so its release ramp finishes cleanly without occupying a primary voice slot.
 #[derive(Copy, Clone, Debug)]
-struct DyingVoiceTail {
-    sampler: HermiteSamplerVoice,
-    rack: RackId,
-    track: TrackId,
-    sample_slot: u16,
-    amp_scale: f32,
-    active: bool,
+pub(crate) struct DyingVoiceTail {
+    pub(crate) sampler: HermiteSamplerVoice,
+    pub(crate) rack: RackId,
+    pub(crate) track: TrackId,
+    pub(crate) sample_slot: u16,
+    pub(crate) amp_scale: f32,
+    pub(crate) ramp_only: bool,
+    pub(crate) ramp_l: f32,
+    pub(crate) ramp_r: f32,
+    pub(crate) ramp_rem: u8,
+    pub(crate) active: bool,
 }
 
 impl DyingVoiceTail {
-    const fn empty() -> Self {
+    pub(crate) const fn empty() -> Self {
         Self {
             sampler: HermiteSamplerVoice::new(),
             rack: RackId::ZERO,
             track: TrackId::ZERO,
             sample_slot: 0,
             amp_scale: 0.0,
+            ramp_only: false,
+            ramp_l: 0.0,
+            ramp_r: 0.0,
+            ramp_rem: 0,
             active: false,
         }
     }
 }
 
+/// Pre-allocated lock-free pool of real-time `WsolaStretcher` and `PvocStretcher` engines.
+pub(crate) struct StretchEnginePool {
+    wsola: Box<[RackCell<WsolaStretcher>]>,
+    pvoc: Box<[RackCell<PvocStretcher>]>,
+    wsola_owner_voice: [std::sync::atomic::AtomicU8; MAX_STRETCH_VOICES],
+    pvoc_owner_voice: [std::sync::atomic::AtomicU8; MAX_STRETCH_VOICES],
+    wsola_steal_cursor: std::sync::atomic::AtomicUsize,
+    pvoc_steal_cursor: std::sync::atomic::AtomicUsize,
+}
+
+const STRETCH_OWNER_NONE: u8 = 0xFF;
+
+impl StretchEnginePool {
+    fn new() -> Self {
+        let mut wsola = Vec::with_capacity(MAX_STRETCH_VOICES);
+        let mut pvoc = Vec::with_capacity(MAX_STRETCH_VOICES);
+        for _ in 0..MAX_STRETCH_VOICES {
+            wsola.push(RackCell::new(WsolaStretcher::new()));
+            pvoc.push(RackCell::new(PvocStretcher::new()));
+        }
+        Self {
+            wsola: wsola.into_boxed_slice(),
+            pvoc: pvoc.into_boxed_slice(),
+            wsola_owner_voice: core::array::from_fn(|_| {
+                std::sync::atomic::AtomicU8::new(STRETCH_OWNER_NONE)
+            }),
+            pvoc_owner_voice: core::array::from_fn(|_| {
+                std::sync::atomic::AtomicU8::new(STRETCH_OWNER_NONE)
+            }),
+            wsola_steal_cursor: std::sync::atomic::AtomicUsize::new(0),
+            pvoc_steal_cursor: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Acquire a WSOLA slot for `voice_idx`, returning `(slot_idx, displaced_voice_idx)` so
+    /// the caller immediately detaches any displaced voice before returning!
+    fn acquire_wsola(&self, voice_idx: usize) -> (u8, Option<usize>) {
+        use std::sync::atomic::Ordering;
+        let v = voice_idx as u8;
+        for (i, owner) in self.wsola_owner_voice.iter().enumerate() {
+            let cur = owner.load(Ordering::Acquire);
+            if cur == v || cur == STRETCH_OWNER_NONE {
+                owner.store(v, Ordering::Release);
+                return (i as u8, None);
+            }
+        }
+        let victim = self.wsola_steal_cursor.fetch_add(1, Ordering::Relaxed) % MAX_STRETCH_VOICES;
+        let prev = self.wsola_owner_voice[victim].swap(v, Ordering::AcqRel);
+        let displaced = if prev != STRETCH_OWNER_NONE && prev != v {
+            Some(usize::from(prev))
+        } else {
+            None
+        };
+        (victim as u8, displaced)
+    }
+
+    /// Acquire a PVoc slot for `voice_idx`, returning `(slot_idx, displaced_voice_idx)` so
+    /// the caller immediately detaches any displaced voice before returning!
+    fn acquire_pvoc(&self, voice_idx: usize) -> (u8, Option<usize>) {
+        use std::sync::atomic::Ordering;
+        let v = voice_idx as u8;
+        for (i, owner) in self.pvoc_owner_voice.iter().enumerate() {
+            let cur = owner.load(Ordering::Acquire);
+            if cur == v || cur == STRETCH_OWNER_NONE {
+                owner.store(v, Ordering::Release);
+                return (i as u8, None);
+            }
+        }
+        let victim = self.pvoc_steal_cursor.fetch_add(1, Ordering::Relaxed) % MAX_STRETCH_VOICES;
+        let prev = self.pvoc_owner_voice[victim].swap(v, Ordering::AcqRel);
+        let displaced = if prev != STRETCH_OWNER_NONE && prev != v {
+            Some(usize::from(prev))
+        } else {
+            None
+        };
+        (victim as u8, displaced)
+    }
+
+    /// Lock-free release of a specific stretch slot when its owning voice finishes naturally
+    /// (zero slot leaks across voice rotation!).
+    pub(crate) fn release_slot(&self, mode: StretchMode, slot: u8, voice_idx: usize) {
+        use std::sync::atomic::Ordering;
+        let idx = usize::from(slot);
+        let v = voice_idx as u8;
+        match mode {
+            StretchMode::Wsola if idx < MAX_STRETCH_VOICES => {
+                if self.wsola_owner_voice[idx]
+                    .compare_exchange(v, STRETCH_OWNER_NONE, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    self.wsola[idx].borrow_mut_lockfree().reset();
+                }
+            }
+            StretchMode::Pvoc
+                if idx < MAX_STRETCH_VOICES
+                    && self.pvoc_owner_voice[idx]
+                        .compare_exchange(
+                            v,
+                            STRETCH_OWNER_NONE,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok() =>
+            {
+                self.pvoc[idx].borrow_mut_lockfree().reset();
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn release_voice(&self, voice_idx: usize) {
+        use std::sync::atomic::Ordering;
+        let v = voice_idx as u8;
+        for (i, owner) in self.wsola_owner_voice.iter().enumerate() {
+            if owner
+                .compare_exchange(v, STRETCH_OWNER_NONE, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.wsola[i].borrow_mut_lockfree().reset();
+            }
+        }
+        for (i, owner) in self.pvoc_owner_voice.iter().enumerate() {
+            if owner
+                .compare_exchange(v, STRETCH_OWNER_NONE, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.pvoc[i].borrow_mut_lockfree().reset();
+            }
+        }
+    }
+
+    pub(crate) fn active_wsola_count(&self) -> usize {
+        use std::sync::atomic::Ordering;
+        self.wsola_owner_voice
+            .iter()
+            .filter(|o| o.load(Ordering::Acquire) != STRETCH_OWNER_NONE)
+            .count()
+    }
+
+    pub(crate) fn active_pvoc_count(&self) -> usize {
+        use std::sync::atomic::Ordering;
+        self.pvoc_owner_voice
+            .iter()
+            .filter(|o| o.load(Ordering::Acquire) != STRETCH_OWNER_NONE)
+            .count()
+    }
+
+    pub(crate) fn set_slot_pitch(&self, mode: StretchMode, slot: u8, pitch_st: f32) {
+        let idx = usize::from(slot);
+        match mode {
+            StretchMode::Wsola if idx < self.wsola.len() => {
+                self.wsola[idx]
+                    .borrow_mut_lockfree()
+                    .set_pitch_semitones(pitch_st);
+            }
+            StretchMode::Pvoc if idx < self.pvoc.len() => {
+                self.pvoc[idx]
+                    .borrow_mut_lockfree()
+                    .set_pitch_semitones(pitch_st);
+            }
+            _ => {}
+        }
+    }
+
+    fn configure_wsola(
+        &self,
+        slot: u8,
+        time_stretch: f32,
+        pitch_st: f32,
+        start_f: usize,
+        end_f: usize,
+        is_loop: bool,
+    ) {
+        let mut ws = self.wsola[usize::from(slot)].borrow_mut_lockfree();
+        ws.set_time_stretch(time_stretch);
+        ws.set_pitch_semitones(pitch_st);
+        ws.trigger(start_f, end_f, is_loop);
+    }
+
+    fn configure_pvoc(
+        &self,
+        slot: u8,
+        time_stretch: f32,
+        pitch_st: f32,
+        start_f: usize,
+        end_f: usize,
+        is_loop: bool,
+    ) {
+        let mut pv = self.pvoc[usize::from(slot)].borrow_mut_lockfree();
+        pv.set_time_stretch(time_stretch);
+        pv.set_pitch_semitones(pitch_st);
+        pv.trigger(start_f, end_f, is_loop);
+    }
+
+    #[inline]
+    pub(crate) fn process_wsola_lockfree(
+        &self,
+        slot: u8,
+        src_l: &[f32],
+        src_r: &[f32],
+        out_l: &mut [f32; BLOCK_FRAMES],
+        out_r: &mut [f32; BLOCK_FRAMES],
+    ) -> usize {
+        let idx = usize::from(slot);
+        if idx >= self.wsola.len() {
+            return 0;
+        }
+        let mut st = self.wsola[idx].borrow_mut_lockfree();
+        st.process_block(src_l, src_r, out_l, out_r)
+    }
+
+    #[inline]
+    pub(crate) fn process_pvoc_lockfree(
+        &self,
+        slot: u8,
+        src_l: &[f32],
+        src_r: &[f32],
+        out_l: &mut [f32; BLOCK_FRAMES],
+        out_r: &mut [f32; BLOCK_FRAMES],
+    ) -> usize {
+        let idx = usize::from(slot);
+        if idx >= self.pvoc.len() {
+            return 0;
+        }
+        let mut st = self.pvoc[idx].borrow_mut_lockfree();
+        st.process_block(src_l, src_r, out_l, out_r)
+    }
+}
+
 /// Fixed 64-voice zero-allocation global voice pool shared across all `16x16` cells.
-#[derive(Clone, Debug)]
 pub struct GlobalVoicePool {
     voices: [VoiceSlot; GLOBAL_VOICE_COUNT],
     dying_tails: [DyingVoiceTail; DYING_TAIL_COUNT],
+    stretchers: Arc<StretchEnginePool>,
     next_seq: u64,
     steal_count: u64,
     choke_events: u64,
     last_steal_tier: Option<StealTier>,
+}
+
+impl Clone for GlobalVoicePool {
+    fn clone(&self) -> Self {
+        Self {
+            voices: self.voices,
+            dying_tails: self.dying_tails,
+            stretchers: Arc::new(StretchEnginePool::new()),
+            next_seq: self.next_seq,
+            steal_count: self.steal_count,
+            choke_events: self.choke_events,
+            last_steal_tier: self.last_steal_tier,
+        }
+    }
+}
+
+impl core::fmt::Debug for GlobalVoicePool {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("GlobalVoicePool")
+            .field("active_voices", &self.active_voice_count())
+            .field("steal_count", &self.steal_count)
+            .field("choke_events", &self.choke_events)
+            .finish()
+    }
+}
+
+/// Render a single [`VoiceSlot`] into `(out_l, out_r)` with `(gl, gr)` stereo gains using
+/// ARMv7 NEON block `Hermite4`/`Sinc16`, real-time `WsolaStretcher`/`PvocStretcher`, or
+/// seamless Core 1 `DiskStreamer` continuation past the RAM pre-roll head.
+///
+/// Standalone function so `AudioEngine`'s parallel `ForkJoin` workers can execute disjoint
+/// staged rack voices concurrently on Core 3 and Core 1 with zero locks and zero allocs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_voice_slot_into(
+    v: &mut VoiceSlot,
+    voice_orig_idx: usize,
+    samples: &SampleBank,
+    stretchers: &StretchEnginePool,
+    out_l: &mut [f32; BLOCK_FRAMES],
+    out_r: &mut [f32; BLOCK_FRAMES],
+    gl: f32,
+    gr: f32,
+) -> bool {
+    if !v.active {
+        return false;
+    }
+    let Some(buf) = samples.get(v.sample_slot) else {
+        if let Some(st_slot) = v.stretch_slot.take() {
+            stretchers.release_slot(v.stretch_mode, st_slot, voice_orig_idx);
+        }
+        v.active = false;
+        v.streaming_from_disk = false;
+        v.sampler.stop();
+        v.env.reset();
+        return false;
+    };
+    if buf.is_empty() {
+        if let Some(st_slot) = v.stretch_slot.take() {
+            stretchers.release_slot(v.stretch_mode, st_slot, voice_orig_idx);
+        }
+        v.active = false;
+        v.streaming_from_disk = false;
+        v.sampler.stop();
+        v.env.reset();
+        return false;
+    }
+
+    let start_i = usize::from(v.start_delay_samples).min(BLOCK_FRAMES);
+    v.start_delay_samples = 0;
+
+    // Seamless Core 1 `DiskStreamer` path once playback passes the zero-latency RAM head!
+    if v.streaming_from_disk {
+        let Some(streamer) = buf.disk_streamer() else {
+            v.active = false;
+            v.streaming_from_disk = false;
+            return false;
+        };
+        let mut raw_l = [0.0f32; BLOCK_FRAMES];
+        let mut raw_r = [0.0f32; BLOCK_FRAMES];
+        let want = BLOCK_FRAMES.saturating_sub(start_i);
+        let n = if want > 0 {
+            streamer.read_stereo_block(&mut raw_l[..want], &mut raw_r[..want])
+        } else {
+            0
+        };
+        if n == 0 {
+            if streamer.is_eof() {
+                v.active = false;
+                v.streaming_from_disk = false;
+            }
+            return false;
+        }
+        let mut rendered_any = false;
+        for k in 0..n {
+            if v.env.is_idle() {
+                v.active = false;
+                v.streaming_from_disk = false;
+                break;
+            }
+            if !v.disk_stream_loop && v.stream_frame_pos >= v.stream_end_frame {
+                v.active = false;
+                v.streaming_from_disk = false;
+                break;
+            }
+            let i = start_i + k;
+            let env_v = v.env.next_sample();
+            let fl = v.filter_l.process_sample(raw_l[k]) * env_v;
+            let fr = v.filter_r.process_sample(raw_r[k]) * env_v;
+            v.last_out_l = fl;
+            v.last_out_r = fr;
+            out_l[i] = scrub_f32(out_l[i] + fl * gl);
+            out_r[i] = scrub_f32(out_r[i] + fr * gr);
+            v.stream_frame_pos = v.stream_frame_pos.saturating_add(1);
+            rendered_any = true;
+        }
+        if v.env.is_idle()
+            || (!v.disk_stream_loop
+                && (v.stream_frame_pos >= v.stream_end_frame || (n < want && streamer.is_eof())))
+        {
+            v.active = false;
+            v.streaming_from_disk = false;
+        }
+        return rendered_any;
+    }
+
+    let src_l = buf.left();
+    let src_r = buf.right();
+
+    // Time-stretched playback path (WSOLA / Phase Vocoder).
+    if v.stretch_mode != StretchMode::Off {
+        if let Some(st_slot) = v.stretch_slot {
+            let mut raw_l = [0.0f32; BLOCK_FRAMES];
+            let mut raw_r = [0.0f32; BLOCK_FRAMES];
+            let produced =
+                match v.stretch_mode {
+                    StretchMode::Wsola => stretchers
+                        .process_wsola_lockfree(st_slot, src_l, src_r, &mut raw_l, &mut raw_r),
+                    StretchMode::Pvoc => stretchers
+                        .process_pvoc_lockfree(st_slot, src_l, src_r, &mut raw_l, &mut raw_r),
+                    StretchMode::Off => 0,
+                };
+            if produced == 0 {
+                // Release stretcher slot immediately on natural completion (zero slot leaks!).
+                stretchers.release_slot(v.stretch_mode, st_slot, voice_orig_idx);
+                v.stretch_slot = None;
+                v.active = false;
+                return false;
+            }
+            let mut rendered_any = false;
+            let usable = produced.min(BLOCK_FRAMES.saturating_sub(start_i));
+            for k in 0..usable {
+                if v.env.is_idle() {
+                    stretchers.release_slot(v.stretch_mode, st_slot, voice_orig_idx);
+                    v.stretch_slot = None;
+                    v.active = false;
+                    break;
+                }
+                let i = start_i + k;
+                let env_v = v.env.next_sample();
+                // Preserve attack frames starting at `raw_l[0]` when `start_i > 0`!
+                let fl = v.filter_l.process_sample(raw_l[k]) * env_v;
+                let fr = v.filter_r.process_sample(raw_r[k]) * env_v;
+                v.last_out_l = fl;
+                v.last_out_r = fr;
+                out_l[i] = scrub_f32(out_l[i] + fl * gl);
+                out_r[i] = scrub_f32(out_r[i] + fr * gr);
+                rendered_any = true;
+            }
+            if v.env.is_idle() {
+                if let Some(slot_rem) = v.stretch_slot.take() {
+                    stretchers.release_slot(v.stretch_mode, slot_rem, voice_orig_idx);
+                }
+                v.active = false;
+            }
+            return rendered_any;
+        }
+    }
+
+    // Fast block path (`start_i == 0`): delegates directly to `HermiteSamplerVoice::render_block_stereo_add`
+    // which invokes Wave 1's unity fast-copy or ARMv7 NEON block Hermite4 / Sinc16 + 64-frame seam xfade!
+    if start_i == 0 {
+        let mut raw_l = [0.0f32; BLOCK_FRAMES];
+        let mut raw_r = [0.0f32; BLOCK_FRAMES];
+        let rendered = v
+            .sampler
+            .render_block_stereo_add(src_l, src_r, &mut raw_l, &mut raw_r, 1.0, 1.0);
+        if rendered == 0 {
+            if buf.is_disk_streamed() && v.stream_frame_pos < v.stream_end_frame && !v.env.is_idle()
+            {
+                v.streaming_from_disk = true;
+                return render_voice_slot_into(
+                    v,
+                    voice_orig_idx,
+                    samples,
+                    stretchers,
+                    out_l,
+                    out_r,
+                    gl,
+                    gr,
+                );
+            }
+            v.active = false;
+            return false;
+        }
+        let mut rendered_any = false;
+        for i in 0..rendered {
+            if v.env.is_idle() {
+                v.active = false;
+                break;
+            }
+            let env_v = v.env.next_sample();
+            let fl = v.filter_l.process_sample(raw_l[i]) * env_v;
+            let fr = v.filter_r.process_sample(raw_r[i]) * env_v;
+            v.last_out_l = fl;
+            v.last_out_r = fr;
+            out_l[i] = scrub_f32(out_l[i] + fl * gl);
+            out_r[i] = scrub_f32(out_r[i] + fr * gr);
+            rendered_any = true;
+        }
+        if v.env.is_idle() {
+            v.active = false;
+        } else if !v.sampler.is_active() {
+            if buf.is_disk_streamed() && v.stream_frame_pos < v.stream_end_frame {
+                v.streaming_from_disk = true;
+                let rem = BLOCK_FRAMES.saturating_sub(rendered);
+                if rem > 0 {
+                    if let Some(streamer) = buf.disk_streamer() {
+                        let mut tail_l = [0.0f32; BLOCK_FRAMES];
+                        let mut tail_r = [0.0f32; BLOCK_FRAMES];
+                        let got =
+                            streamer.read_stereo_block(&mut tail_l[..rem], &mut tail_r[..rem]);
+                        for k in 0..got {
+                            if v.env.is_idle()
+                                || (!v.disk_stream_loop && v.stream_frame_pos >= v.stream_end_frame)
+                            {
+                                v.active = false;
+                                v.streaming_from_disk = false;
+                                break;
+                            }
+                            let i = rendered + k;
+                            let env_v = v.env.next_sample();
+                            let fl = v.filter_l.process_sample(tail_l[k]) * env_v;
+                            let fr = v.filter_r.process_sample(tail_r[k]) * env_v;
+                            v.last_out_l = fl;
+                            v.last_out_r = fr;
+                            out_l[i] = scrub_f32(out_l[i] + fl * gl);
+                            out_r[i] = scrub_f32(out_r[i] + fr * gr);
+                            v.stream_frame_pos = v.stream_frame_pos.saturating_add(1);
+                        }
+                    }
+                }
+            } else {
+                v.active = false;
+            }
+        }
+        return rendered_any;
+    }
+
+    // Sub-block sample-accurate trigger delay path (`1 <= start_i < 64`).
+    let mut rendered_any = false;
+    for i in start_i..BLOCK_FRAMES {
+        if !v.sampler.is_active() || v.env.is_idle() {
+            if !v.env.is_idle() && buf.is_disk_streamed() && v.stream_frame_pos < v.stream_end_frame
+            {
+                v.streaming_from_disk = true;
+            } else {
+                v.active = false;
+            }
+            break;
+        }
+        let mut right_probe = v.sampler;
+        let Some(sl) = v.sampler.next_sample(src_l) else {
+            if !v.env.is_idle() && buf.is_disk_streamed() && v.stream_frame_pos < v.stream_end_frame
+            {
+                v.streaming_from_disk = true;
+            } else {
+                v.active = false;
+            }
+            break;
+        };
+        let sr = right_probe.next_sample(src_r).unwrap_or(0.0);
+
+        let env_v = v.env.next_sample();
+        let fl = v.filter_l.process_sample(sl) * env_v;
+        let fr = v.filter_r.process_sample(sr) * env_v;
+        v.last_out_l = fl;
+        v.last_out_r = fr;
+
+        out_l[i] = scrub_f32(out_l[i] + fl * gl);
+        out_r[i] = scrub_f32(out_r[i] + fr * gr);
+        rendered_any = true;
+    }
+    if v.env.is_idle() || (!v.sampler.is_active() && !v.streaming_from_disk) {
+        if !v.env.is_idle() && buf.is_disk_streamed() && v.stream_frame_pos < v.stream_end_frame {
+            v.streaming_from_disk = true;
+        } else {
+            v.active = false;
+        }
+    }
+    rendered_any
+}
+
+pub(crate) fn render_dying_tail_into(
+    tail: &mut DyingVoiceTail,
+    samples: &SampleBank,
+    out_l: &mut [f32; BLOCK_FRAMES],
+    out_r: &mut [f32; BLOCK_FRAMES],
+    gl: f32,
+    gr: f32,
+) -> bool {
+    if !tail.active {
+        return false;
+    }
+    if tail.ramp_only {
+        if tail.ramp_rem == 0 {
+            tail.active = false;
+            return false;
+        }
+        let steps = usize::from(tail.ramp_rem).min(BLOCK_FRAMES);
+        for i in 0..steps {
+            let frac = f32::from(tail.ramp_rem.saturating_sub(1)) * (1.0 / 16.0);
+            out_l[i] = scrub_f32(out_l[i] + tail.ramp_l * frac * gl);
+            out_r[i] = scrub_f32(out_r[i] + tail.ramp_r * frac * gr);
+            tail.ramp_rem = tail.ramp_rem.saturating_sub(1);
+        }
+        if tail.ramp_rem == 0 {
+            tail.active = false;
+        }
+        return steps > 0;
+    }
+    let Some(buf) = samples.get(tail.sample_slot) else {
+        tail.active = false;
+        return false;
+    };
+    if buf.is_empty() {
+        tail.active = false;
+        return false;
+    }
+    let n = tail.sampler.render_block_stereo_add(
+        buf.left(),
+        buf.right(),
+        out_l,
+        out_r,
+        gl * tail.amp_scale,
+        gr * tail.amp_scale,
+    );
+    if !tail.sampler.is_active() {
+        tail.active = false;
+    }
+    n > 0
 }
 
 impl GlobalVoicePool {
@@ -274,6 +1199,7 @@ impl GlobalVoicePool {
         Self {
             voices: core::array::from_fn(|_| VoiceSlot::new()),
             dying_tails: [DyingVoiceTail::empty(); DYING_TAIL_COUNT],
+            stretchers: Arc::new(StretchEnginePool::new()),
             next_seq: 1,
             steal_count: 0,
             choke_events: 0,
@@ -282,8 +1208,34 @@ impl GlobalVoicePool {
     }
 
     #[inline]
+    pub(crate) fn stretchers_arc(&self) -> Arc<StretchEnginePool> {
+        Arc::clone(&self.stretchers)
+    }
+
+    /// Number of currently owned WSOLA + PVoc stretch slots (`0..=16`).
+    #[inline]
+    pub fn active_stretch_slot_count(&self) -> usize {
+        self.stretchers.active_wsola_count() + self.stretchers.active_pvoc_count()
+    }
+
+    #[inline]
+    pub(crate) fn dying_tails(&self) -> &[DyingVoiceTail; DYING_TAIL_COUNT] {
+        &self.dying_tails
+    }
+
+    #[inline]
+    pub(crate) fn dying_tails_mut(&mut self) -> &mut [DyingVoiceTail; DYING_TAIL_COUNT] {
+        &mut self.dying_tails
+    }
+
+    #[inline]
     pub fn voices(&self) -> &[VoiceSlot; GLOBAL_VOICE_COUNT] {
         &self.voices
+    }
+
+    #[inline]
+    pub fn voices_mut(&mut self) -> &mut [VoiceSlot; GLOBAL_VOICE_COUNT] {
+        &mut self.voices
     }
 
     #[inline]
@@ -305,7 +1257,7 @@ impl GlobalVoicePool {
     pub fn active_dying_tail_count(&self) -> usize {
         self.dying_tails
             .iter()
-            .filter(|t| t.active && t.sampler.is_active())
+            .filter(|t| t.active && (t.ramp_only || t.sampler.is_active()))
             .count()
     }
 
@@ -324,18 +1276,70 @@ impl GlobalVoicePool {
         self.last_steal_tier
     }
 
+    /// Maximum live AHDSR envelope level among active voices on `(rack, track)` (`ModSource::Ahdsr`).
+    #[inline]
+    pub fn track_envelope_level(&self, rack: RackId, track: TrackId) -> f32 {
+        let mut max_env = 0.0f32;
+        for v in &self.voices {
+            if v.active && v.rack == rack && v.track == track {
+                let lvl = scrub_f32(v.env.current_level());
+                if lvl > max_env {
+                    max_env = lvl;
+                }
+            }
+        }
+        max_env
+    }
+
     #[inline]
     pub fn has_active_voice_for_rack(&self, rack: RackId) -> bool {
         self.voices.iter().any(|v| !v.is_idle() && v.rack == rack)
             || self
                 .dying_tails
                 .iter()
-                .any(|t| t.active && t.sampler.is_active() && t.rack == rack)
+                .any(|t| t.active && (t.ramp_only || t.sampler.is_active()) && t.rack == rack)
+    }
+
+    fn alloc_dying_tail_index(&self) -> usize {
+        let mut target_idx = 0usize;
+        let mut best_amp = f32::MAX;
+        for (i, tail) in self.dying_tails.iter().enumerate() {
+            if !tail.active || (!tail.ramp_only && !tail.sampler.is_active()) {
+                return i;
+            }
+            if tail.amp_scale < best_amp {
+                best_amp = tail.amp_scale;
+                target_idx = i;
+            }
+        }
+        target_idx
     }
 
     #[inline]
     fn park_stolen_voice(&mut self, slot: &VoiceSlot) {
         if slot.is_idle() {
+            return;
+        }
+        // For stretched or disk-streamed voices, park a clickless 16-sample linear ramp tail
+        // starting from the voice's exact last rendered stereo sample (`last_out_l/r`).
+        if slot.stretch_mode != StretchMode::Off || slot.streaming_from_disk {
+            let amp = slot.last_out_l.abs().max(slot.last_out_r.abs());
+            if amp <= 1e-6 {
+                return;
+            }
+            let target_idx = self.alloc_dying_tail_index();
+            self.dying_tails[target_idx] = DyingVoiceTail {
+                sampler: HermiteSamplerVoice::new(),
+                rack: slot.rack,
+                track: slot.track,
+                sample_slot: slot.sample_slot,
+                amp_scale: amp,
+                ramp_only: true,
+                ramp_l: scrub_f32(slot.last_out_l),
+                ramp_r: scrub_f32(slot.last_out_r),
+                ramp_rem: 16,
+                active: true,
+            };
             return;
         }
         let mut fading_sampler = slot.sampler;
@@ -348,26 +1352,17 @@ impl GlobalVoicePool {
             return;
         }
 
-        // Prefer an inactive dying tail slot; otherwise evict the quietest dying tail.
-        let mut target_idx = 0usize;
-        let mut best_amp = f32::MAX;
-        for (i, tail) in self.dying_tails.iter().enumerate() {
-            if !tail.active || !tail.sampler.is_active() {
-                target_idx = i;
-                break;
-            }
-            if tail.amp_scale < best_amp {
-                best_amp = tail.amp_scale;
-                target_idx = i;
-            }
-        }
-
+        let target_idx = self.alloc_dying_tail_index();
         self.dying_tails[target_idx] = DyingVoiceTail {
             sampler: fading_sampler,
             rack: slot.rack,
             track: slot.track,
             sample_slot: slot.sample_slot,
             amp_scale,
+            ramp_only: false,
+            ramp_l: 0.0,
+            ramp_r: 0.0,
+            ramp_rem: 0,
             active: true,
         };
     }
@@ -433,14 +1428,51 @@ impl GlobalVoicePool {
         (best_active.0, StealTier::ActiveLowestOldest)
     }
 
-    /// Trigger a voice in the 64-voice pool:
-    /// 1. Enforces per-rack isolated `ChokeGroup` (`1..=8`, `INV-V3-12`) with `fade_out_16()`.
-    /// 2. Allocates or steals a voice slot via the 4-tier priority policy.
-    /// 3. Parks any stolen active voice into a 16-sample anti-click dying tail.
+    /// Trigger a full-sample voice in the 64-voice pool (100% M1-compatible API).
     pub fn trigger_voice<F>(&mut self, params: VoiceTriggerParams, is_muted: F) -> VoiceAllocation
     where
         F: Fn(RackId, TrackId) -> bool,
     {
+        self.trigger_voice_region(VoiceRegionTriggerParams::from(params), is_muted)
+    }
+
+    /// Trigger a 64-slice / region voice with full `SamplerQuality`, `PlaybackMode`,
+    /// `StretchMode::{Off, Wsola, Pvoc}`, per-rack `ChokeGroup`, and 4-tier anti-click stealing.
+    pub fn trigger_voice_region<F>(
+        &mut self,
+        ext: VoiceRegionTriggerParams,
+        is_muted: F,
+    ) -> VoiceAllocation
+    where
+        F: Fn(RackId, TrackId) -> bool,
+    {
+        self.trigger_voice_internal(ext, None, is_muted)
+    }
+
+    /// Trigger a voice backed by `sample`, seamlessly arming Core 1 `DiskStreamer` when
+    /// `sample.is_disk_streamed()` so `>= 60 s` samples stream continuously past their RAM head!
+    pub fn trigger_voice_with_sample<F>(
+        &mut self,
+        ext: VoiceRegionTriggerParams,
+        sample: &SampleBuffer,
+        is_muted: F,
+    ) -> VoiceAllocation
+    where
+        F: Fn(RackId, TrackId) -> bool,
+    {
+        self.trigger_voice_internal(ext, Some(sample), is_muted)
+    }
+
+    fn trigger_voice_internal<F>(
+        &mut self,
+        ext: VoiceRegionTriggerParams,
+        sample_opt: Option<&SampleBuffer>,
+        is_muted: F,
+    ) -> VoiceAllocation
+    where
+        F: Fn(RackId, TrackId) -> bool,
+    {
+        let params = ext.base;
         let choke = params.choke_group.min(MAX_CHOKE_GROUP);
         let mut choked_count = 0usize;
 
@@ -466,10 +1498,103 @@ impl GlobalVoicePool {
         }
         self.last_steal_tier = Some(tier);
 
+        // Release any previous stretcher bound to this voice slot cleanly.
+        self.stretchers.release_voice(idx);
+
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
 
         let vel = scrub_f32(params.velocity).clamp(0.0, 1.0);
+        let (start_f, end_f, loop_start_f) = ext
+            .region
+            .clamp_to_len(params.sample_len)
+            .unwrap_or((0, params.sample_len, 0));
+
+        let is_loop = matches!(
+            params.playback_mode,
+            PlaybackMode::Loop | PlaybackMode::ReverseLoop | PlaybackMode::PingPong
+        );
+
+        // Configure DiskStreamer continuation when sample streams beyond its RAM pre-roll head.
+        let (head_len, disk_streamer) = match sample_opt {
+            Some(buf) => (buf.head_len(), buf.disk_streamer()),
+            None => (params.sample_len, None),
+        };
+        let mut streaming_from_disk = false;
+        let mut stream_frame_pos = end_f;
+        let mut stream_end_frame = end_f;
+        let mut disk_stream_loop = false;
+
+        if let Some(streamer) = disk_streamer {
+            if end_f > head_len || start_f >= head_len {
+                disk_stream_loop = is_loop;
+                stream_end_frame = end_f;
+                if start_f >= head_len {
+                    streaming_from_disk = true;
+                    stream_frame_pos = start_f;
+                    streamer.rearm_for_voice_rt(start_f, is_loop);
+                } else {
+                    // Play RAM head `start_f..head_len` with 0 ms latency while Core 1 prefills
+                    // `head_len..end_f` into the consumer-acked StreamRing!
+                    stream_frame_pos = head_len;
+                    streamer.rearm_for_voice_rt(head_len, is_loop);
+                }
+            }
+        }
+
+        // Bind a pre-allocated WSOLA or PVoc stretcher if requested (0 RT heap allocs),
+        // detaching any displaced previous owner voice cleanly (zero concurrent slot corruption!).
+        let mut stretch_mode = if disk_streamer.is_some() {
+            StretchMode::Off
+        } else {
+            ext.stretch_mode
+        };
+        let mut stretch_slot = None;
+        if stretch_mode != StretchMode::Off && end_f > start_f {
+            let pitch_st = params.pitch_semitones + params.fine_cents * 0.01;
+            let (s, displaced_owner) = match stretch_mode {
+                StretchMode::Wsola => {
+                    let (s, disp) = self.stretchers.acquire_wsola(idx);
+                    self.stretchers.configure_wsola(
+                        s,
+                        ext.time_stretch_ratio,
+                        pitch_st,
+                        start_f,
+                        end_f,
+                        is_loop,
+                    );
+                    (Some(s), disp)
+                }
+                StretchMode::Pvoc => {
+                    let (s, disp) = self.stretchers.acquire_pvoc(idx);
+                    self.stretchers.configure_pvoc(
+                        s,
+                        ext.time_stretch_ratio,
+                        pitch_st,
+                        start_f,
+                        end_f,
+                        is_loop,
+                    );
+                    (Some(s), disp)
+                }
+                StretchMode::Off => (None, None),
+            };
+            if let Some(old_v) = displaced_owner {
+                if old_v < GLOBAL_VOICE_COUNT && old_v != idx {
+                    let displaced = self.voices[old_v];
+                    self.park_stolen_voice(&displaced);
+                    self.voices[old_v].stretch_slot = None;
+                    self.voices[old_v].stretch_mode = StretchMode::Off;
+                    self.voices[old_v].active = false;
+                    self.voices[old_v].env.reset();
+                }
+            }
+            stretch_slot = s;
+            if stretch_slot.is_none() {
+                stretch_mode = StretchMode::Off;
+            }
+        }
+
         let slot = &mut self.voices[idx];
         slot.rack = params.rack;
         slot.track = params.track;
@@ -477,12 +1602,46 @@ impl GlobalVoicePool {
         slot.sample_slot = params.sample_slot;
         slot.trigger_seq = seq;
         slot.start_delay_samples = params.sample_offset.min((BLOCK_FRAMES - 1) as u16);
+        slot.stretch_mode = stretch_mode;
+        slot.stretch_slot = stretch_slot;
+        slot.midi_note = ext.midi_note;
+        slot.streaming_from_disk = streaming_from_disk;
+        slot.disk_stream_loop = disk_stream_loop;
+        slot.stream_frame_pos = stream_frame_pos;
+        slot.stream_end_frame = stream_end_frame;
+        slot.last_out_l = 0.0;
+        slot.last_out_r = 0.0;
 
         slot.sampler.set_owner(params.rack, params.track);
-        slot.sampler
-            .set_pitch(params.pitch_semitones, params.fine_cents);
-        slot.sampler
-            .trigger(params.sample_len, params.playback_mode, 1.0);
+        slot.sampler.set_quality(ext.quality);
+        if streaming_from_disk {
+            slot.sampler.stop();
+        } else {
+            let ram_end = end_f.min(head_len);
+            let ram_mode = if disk_streamer.is_some() && end_f > head_len {
+                PlaybackMode::OneShot
+            } else {
+                params.playback_mode
+            };
+            if start_f == 0 && ram_end == head_len && loop_start_f == 0 {
+                slot.sampler
+                    .set_pitch(params.pitch_semitones, params.fine_cents);
+                slot.sampler.trigger(head_len, ram_mode, 1.0);
+            } else if ram_end > start_f {
+                slot.sampler.trigger_region(
+                    start_f,
+                    ram_end,
+                    loop_start_f.min(ram_end.saturating_sub(1)),
+                    ram_mode,
+                    params.pitch_semitones,
+                    1.0,
+                );
+                slot.sampler
+                    .set_pitch(params.pitch_semitones, params.fine_cents);
+            } else {
+                slot.sampler.stop();
+            }
+        }
 
         slot.env.reset();
         slot.env.set_params(params.env_params);
@@ -501,12 +1660,84 @@ impl GlobalVoicePool {
             params.filter_resonance,
         );
 
-        slot.active = slot.sampler.is_active() && !slot.env.is_idle();
+        slot.active =
+            (streaming_from_disk || stretch_mode != StretchMode::Off || slot.sampler.is_active())
+                && !slot.env.is_idle();
 
         VoiceAllocation {
             voice_index: idx,
             tier,
             choked_count,
+        }
+    }
+
+    /// Release a single voice by index (legacy direct helper).
+    #[inline]
+    pub fn release_voice_index(&mut self, voice_index: usize) {
+        if let Some(v) = self.voices.get_mut(voice_index) {
+            if v.active {
+                v.env.release();
+            }
+        }
+    }
+
+    /// Generation- and owner-verified Note-Off release: ONLY releases `voice_index` when
+    /// `rack`, `track`, AND the 26-bit `trigger_seq` match, preventing a stale Note-Off
+    /// from killing a stolen voice now playing on a different rack or track!
+    #[inline]
+    pub fn release_voice_checked(
+        &mut self,
+        voice_index: usize,
+        rack: RackId,
+        track: TrackId,
+        expected_seq_26: u32,
+    ) -> bool {
+        if let Some(v) = self.voices.get_mut(voice_index) {
+            let cur_seq_26 = (v.trigger_seq as u32) & 0x03FF_FFFF;
+            if v.active && v.rack == rack && v.track == track && cur_seq_26 == expected_seq_26 {
+                v.env.release();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Update live filter settings immediately on all sounding voices belonging to `(rack, track)`.
+    pub fn update_track_filter(
+        &mut self,
+        rack: RackId,
+        track: TrackId,
+        mode: SvfMode,
+        cutoff_hz: f32,
+        resonance: f32,
+    ) {
+        for v in &mut self.voices {
+            if v.active && v.rack == rack && v.track == track {
+                v.filter_l.set_params(mode, cutoff_hz, resonance);
+                v.filter_r.set_params(mode, cutoff_hz, resonance);
+            }
+        }
+    }
+
+    /// Update live pitch immediately on all sounding voices (varispeed AND stretched) on `(rack, track)`.
+    pub fn update_track_pitch(
+        &mut self,
+        rack: RackId,
+        track: TrackId,
+        semitones: f32,
+        fine_cents: f32,
+    ) {
+        let total_st = scrub_f32(semitones + fine_cents * 0.01);
+        for v in &mut self.voices {
+            if v.active && v.rack == rack && v.track == track {
+                v.sampler.set_pitch(semitones, fine_cents);
+                if v.stretch_mode != StretchMode::Off {
+                    if let Some(st_slot) = v.stretch_slot {
+                        self.stretchers
+                            .set_slot_pitch(v.stretch_mode, st_slot, total_st);
+                    }
+                }
+            }
         }
     }
 
@@ -519,11 +1750,23 @@ impl GlobalVoicePool {
         }
     }
 
+    /// Move active voices on `(rack, track)` matching `midi_note` into envelope Release.
+    pub fn release_track_note(&mut self, rack: RackId, track: TrackId, midi_note: u8) {
+        for v in &mut self.voices {
+            if v.active && v.rack == rack && v.track == track && v.midi_note == midi_note {
+                v.env.release();
+            }
+        }
+    }
+
     /// Clicklessly ramp down all voices owned by `rack` over 16 samples (`fade_out_16`).
     pub fn fade_out_rack(&mut self, rack: RackId) {
         for v in &mut self.voices {
             if v.active && v.rack == rack {
                 v.sampler.fade_out_16();
+                if v.stretch_mode != StretchMode::Off || v.streaming_from_disk {
+                    v.env.release();
+                }
             }
         }
     }
@@ -533,26 +1776,41 @@ impl GlobalVoicePool {
         for v in &mut self.voices {
             if v.active && v.rack == rack && v.track == track {
                 v.sampler.fade_out_16();
+                if v.stretch_mode != StretchMode::Off || v.streaming_from_disk {
+                    v.env.release();
+                }
             }
         }
     }
 
     /// Immediate Panic fade (`SHIFT + STOP`): 16-sample anti-click fade on all voices.
     pub fn panic_fade_all(&mut self) {
-        for v in &mut self.voices {
+        for (i, v) in self.voices.iter_mut().enumerate() {
             if v.active {
                 v.sampler.fade_out_16();
+                if v.stretch_mode != StretchMode::Off || v.streaming_from_disk {
+                    if let Some(st_slot) = v.stretch_slot.take() {
+                        self.stretchers.release_slot(v.stretch_mode, st_slot, i);
+                    }
+                    v.streaming_from_disk = false;
+                    v.active = false;
+                    v.env.reset();
+                }
             }
         }
         for t in &mut self.dying_tails {
             if t.active {
-                t.sampler.fade_out_16();
+                if t.ramp_only {
+                    t.active = false;
+                } else {
+                    t.sampler.fade_out_16();
+                }
             }
         }
     }
 
     /// Apply real-time `ModMatrixGrid` bipolar modulation deltas (`[-1.0, 1.0]`) to active
-    /// voices owned by `(rack, track)` without allocating.
+    /// voices owned by `(rack, track)` without allocating (including stretched voice pitch!).
     #[allow(clippy::too_many_arguments)]
     pub fn apply_track_modulation(
         &mut self,
@@ -573,25 +1831,25 @@ impl GlobalVoicePool {
         let mod_res = (scrub_f32(base_resonance) + scrub_f32(res_delta) * 0.5).clamp(0.0, 0.98);
         let mod_pitch =
             (scrub_f32(base_pitch_semitones) + scrub_f32(pitch_delta) * 12.0).clamp(-48.0, 48.0);
+        let mod_pitch_total = scrub_f32(mod_pitch + fine_cents * 0.01);
 
         for v in &mut self.voices {
             if !v.active || v.rack != rack || v.track != track {
                 continue;
             }
-            if cutoff_delta != 0.0 || res_delta != 0.0 {
-                v.filter_l.set_params(filter_mode, mod_cutoff, mod_res);
-                v.filter_r.set_params(filter_mode, mod_cutoff, mod_res);
-            }
-            if pitch_delta != 0.0 {
-                v.sampler.set_pitch(mod_pitch, fine_cents);
+            v.filter_l.set_params(filter_mode, mod_cutoff, mod_res);
+            v.filter_r.set_params(filter_mode, mod_cutoff, mod_res);
+            v.sampler.set_pitch(mod_pitch, fine_cents);
+            if v.stretch_mode != StretchMode::Off {
+                if let Some(st_slot) = v.stretch_slot {
+                    self.stretchers
+                        .set_slot_pitch(v.stretch_mode, st_slot, mod_pitch_total);
+                }
             }
         }
     }
 
     /// Gracefully shed one lowest-priority voice (`DspBudgetGovernor` `Guard` shedding).
-    ///
-    /// Prefers the quietest releasing voice not already fading; otherwise fades out
-    /// the oldest lowest-envelope active voice. Returns `true` if a voice was shed.
     pub fn shed_lowest_priority_voice(&mut self) -> bool {
         let mut candidate: Option<(usize, bool, f32, u64)> = None;
         for (i, v) in self.voices.iter().enumerate() {
@@ -617,6 +1875,11 @@ impl GlobalVoicePool {
 
         if let Some((idx, _, _, _)) = candidate {
             self.voices[idx].sampler.fade_out_16();
+            if self.voices[idx].stretch_mode != StretchMode::Off
+                || self.voices[idx].streaming_from_disk
+            {
+                self.voices[idx].env.release();
+            }
             true
         } else {
             false
@@ -626,7 +1889,8 @@ impl GlobalVoicePool {
     /// Render all active voices and dying 16-sample steal tails for `(rack, track)`
     /// into `out = (out_l, out_r)` with track `gains = (gain_l, gain_r)`.
     ///
-    /// Returns the number of active voice/tail streams mixed for this track.
+    /// Uses Wave 1's block ARMv7 NEON `Hermite4`/`Sinc16` resampler, WSOLA/PVoc stretchers,
+    /// and seamless Core 1 `DiskStreamer` continuation past the RAM pre-roll head.
     pub fn render_track_voices(
         &mut self,
         rack: RackId,
@@ -641,86 +1905,20 @@ impl GlobalVoicePool {
         let gr = scrub_f32(gain_r).clamp(0.0, 4.0);
         let mut mixed_count = 0usize;
 
-        for v in &mut self.voices {
+        for (vi, v) in self.voices.iter_mut().enumerate() {
             if !v.active || v.rack != rack || v.track != track {
                 continue;
             }
-            let Some(buf) = samples.get(v.sample_slot) else {
-                v.active = false;
-                v.sampler.stop();
-                v.env.reset();
-                continue;
-            };
-            if buf.is_empty() {
-                v.active = false;
-                v.sampler.stop();
-                v.env.reset();
-                continue;
-            }
-
-            let start_i = usize::from(v.start_delay_samples).min(BLOCK_FRAMES);
-            v.start_delay_samples = 0;
-
-            let src_l = buf.left();
-            let src_r = buf.right();
-            let mut rendered_any = false;
-
-            for i in start_i..BLOCK_FRAMES {
-                if !v.sampler.is_active() || v.env.is_idle() {
-                    v.active = false;
-                    break;
-                }
-
-                // Snapshot sampler state so L and R interpolate at identical phase & fade step.
-                let mut right_probe = v.sampler;
-                let Some(sl) = v.sampler.next_sample(src_l) else {
-                    v.active = false;
-                    break;
-                };
-                let sr = right_probe.next_sample(src_r).unwrap_or(0.0);
-
-                let env_v = v.env.next_sample();
-                let fl = v.filter_l.process_sample(sl) * env_v;
-                let fr = v.filter_r.process_sample(sr) * env_v;
-
-                out_l[i] = scrub_f32(out_l[i] + fl * gl);
-                out_r[i] = scrub_f32(out_r[i] + fr * gr);
-                rendered_any = true;
-            }
-
-            if !v.sampler.is_active() || v.env.is_idle() {
-                v.active = false;
-            }
-            if rendered_any {
+            if render_voice_slot_into(v, vi, samples, &self.stretchers, out_l, out_r, gl, gr) {
                 mixed_count += 1;
             }
         }
 
-        // Mix any 16-sample anti-click dying tails belonging to this (rack, track).
         for tail in &mut self.dying_tails {
             if !tail.active || tail.rack != rack || tail.track != track {
                 continue;
             }
-            let Some(buf) = samples.get(tail.sample_slot) else {
-                tail.active = false;
-                continue;
-            };
-            if buf.is_empty() {
-                tail.active = false;
-                continue;
-            }
-            let n = tail.sampler.render_block_stereo_add(
-                buf.left(),
-                buf.right(),
-                out_l,
-                out_r,
-                gl * tail.amp_scale,
-                gr * tail.amp_scale,
-            );
-            if !tail.sampler.is_active() {
-                tail.active = false;
-            }
-            if n > 0 {
+            if render_dying_tail_into(tail, samples, out_l, out_r, gl, gr) {
                 mixed_count += 1;
             }
         }

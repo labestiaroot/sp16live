@@ -17,11 +17,13 @@
 #if defined(__linux__)
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/gpio.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -83,8 +85,11 @@ static const char *const SP16_ALSA_TEARDOWN_ORDER[SP16_HAL_ALSA_STREAM_COUNT] = 
 
 #if defined(__linux__)
 static volatile sig_atomic_t g_crash_panel_spi_fd = -1;
+static volatile sig_atomic_t g_crash_panel_xready2_fd = -1;
 static volatile sig_atomic_t g_crash_drm_card_fd = -1;
 static volatile sig_atomic_t g_crash_phase = 0;
+static volatile sig_atomic_t g_shutdown_requested = 0;
+static volatile sig_atomic_t g_shutdown_signal = 0;
 static atomic_flag g_crash_entered = ATOMIC_FLAG_INIT;
 static uint8_t g_crash_hard_mute_frame[SP16_HAL_PANEL_FRAME_BYTES];
 static unsigned char g_crash_altstack[SP16_CRASH_ALTSTACK_BYTES];
@@ -518,6 +523,155 @@ uint8_t sp16_hal_ad7147_decode_pos(uint8_t b0, uint8_t b1, bool *out_contact)
     return (uint8_t)((0x7Fu - (uint32_t)b0) & 0x7Fu);
 }
 
+bool sp16_hal_ad7147_is_valid_devid(uint16_t devid)
+{
+    return (devid & 0xFFF0u) == 0x1470u;
+}
+
+sp16_hal_status_t sp16_hal_ad7147_compute_centroid(
+    uint16_t high_int,
+    const uint16_t cdc_results[12],
+    const uint16_t ambient[12],
+    uint8_t *out_pos,
+    bool *out_contact)
+{
+    if (cdc_results == NULL || ambient == NULL || out_pos == NULL || out_contact == NULL) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+
+    /*
+     * AD7147 STAGE_HIGH_LIMIT_INT (0x0009) bits 15:12 are reserved and always 0.
+     * Non-zero upper nibble (e.g. 0xFFFF floating MISO) indicates a bus/power fault.
+     */
+    if ((high_int & 0xF000u) != 0u) {
+        *out_pos = 0u;
+        *out_contact = false;
+        return SP16_HAL_ERR_SYS;
+    }
+
+    const uint16_t touched_mask = (uint16_t)(high_int & 0x0FFFu);
+    if (touched_mask == 0u) {
+        *out_pos = 0u;
+        *out_contact = false;
+        return SP16_HAL_OK;
+    }
+
+    const uint32_t max_stage = ((touched_mask & 0x0F00u) != 0u) ? 11u : 7u;
+    uint64_t weighted_sum = 0u;
+    uint64_t weight_total = 0u;
+    uint32_t bit_sum = 0u;
+    uint32_t bit_count = 0u;
+
+    for (uint32_t s = 0u; s <= max_stage && s < 12u; ++s) {
+        if ((touched_mask & (uint16_t)(1u << s)) == 0u) {
+            continue;
+        }
+        const uint32_t delta =
+            (cdc_results[s] > ambient[s]) ? (uint32_t)(cdc_results[s] - ambient[s]) : 0u;
+        weighted_sum += (uint64_t)s * (uint64_t)delta;
+        weight_total += (uint64_t)delta;
+        bit_sum += s;
+        bit_count += 1u;
+    }
+
+    uint32_t pos = 0u;
+    if (weight_total > 0u) {
+        const uint64_t denom = weight_total * (uint64_t)max_stage;
+        pos = (uint32_t)((weighted_sum * 127u + (denom / 2u)) / denom);
+    } else if (bit_count > 0u) {
+        const uint32_t denom = bit_count * max_stage;
+        pos = (bit_sum * 127u + (denom / 2u)) / denom;
+    }
+    if (pos > 127u) {
+        pos = 127u;
+    }
+
+    *out_pos = (uint8_t)pos;
+    *out_contact = true;
+    return SP16_HAL_OK;
+}
+
+static bool sp16_parse_part_1_to_15(const char *s, size_t len)
+{
+    if (s == NULL || len == 0u || len > 2u) {
+        return false;
+    }
+    uint32_t val = 0u;
+    for (size_t i = 0u; i < len; ++i) {
+        if (s[i] < '0' || s[i] > '9') {
+            return false;
+        }
+        val = val * 10u + (uint32_t)(s[i] - '0');
+    }
+    return (val >= 1u && val <= 15u);
+}
+
+bool sp16_hal_is_valid_usb_lun_backing(const char *backing_partition)
+{
+    if (backing_partition == NULL) {
+        return false;
+    }
+    /* Empty string explicitly unbinds/ejects the USB Mass Storage LUN. */
+    if (backing_partition[0] == '\0') {
+        return true;
+    }
+
+    const size_t total_len = strlen(backing_partition);
+    if (total_len > 64u || strstr(backing_partition, "..") != NULL ||
+        strstr(backing_partition, "//") != NULL) {
+        return false;
+    }
+    for (size_t i = 0u; i < total_len; ++i) {
+        const unsigned char c = (unsigned char)backing_partition[i];
+        if (c <= 0x20u || c >= 0x7Fu || c == '\\') {
+            return false;
+        }
+    }
+
+    static const char dev_prefix[] = "/dev/";
+    const size_t dev_prefix_len = sizeof(dev_prefix) - 1u;
+    if (total_len <= dev_prefix_len || memcmp(backing_partition, dev_prefix, dev_prefix_len) != 0) {
+        return false;
+    }
+
+    const char *name = backing_partition + dev_prefix_len;
+    const size_t name_len = total_len - dev_prefix_len;
+    if (name_len == 0u || strchr(name, '/') != NULL) {
+        return false;
+    }
+
+    /* Case 1: /dev/mmcblk<digits>p<1..=15> (strictly rejects raw /dev/mmcblk0, boot0/1, rpmb). */
+    static const char mmc_prefix[] = "mmcblk";
+    const size_t mmc_prefix_len = sizeof(mmc_prefix) - 1u;
+    if (name_len > mmc_prefix_len && memcmp(name, mmc_prefix, mmc_prefix_len) == 0) {
+        const char *rest = name + mmc_prefix_len;
+        const char *p_pos = strchr(rest, 'p');
+        if (p_pos == NULL || p_pos == rest) {
+            return false;
+        }
+        const size_t disk_len = (size_t)(p_pos - rest);
+        if (disk_len == 0u || disk_len > 3u) {
+            return false;
+        }
+        for (size_t i = 0u; i < disk_len; ++i) {
+            if (rest[i] < '0' || rest[i] > '9') {
+                return false;
+            }
+        }
+        const char *part_str = p_pos + 1;
+        const size_t part_len = (size_t)((name + name_len) - part_str);
+        return sp16_parse_part_1_to_15(part_str, part_len);
+    }
+
+    /* Case 2: /dev/sd<a..=z><1..=15> (strictly rejects raw /dev/sda). */
+    if (name_len >= 4u && name[0] == 's' && name[1] == 'd' &&
+        name[2] >= 'a' && name[2] <= 'z') {
+        return sp16_parse_part_1_to_15(name + 3, name_len - 3u);
+    }
+
+    return false;
+}
+
 void sp16_hal_swab32_inplace(uint8_t *buf, size_t len_bytes)
 {
     if (buf == NULL) {
@@ -667,7 +821,7 @@ size_t sp16_hal_alsa_teardown_order(const char *out_names[5])
     return SP16_HAL_ALSA_STREAM_COUNT;
 }
 
-void sp16_hal_crash_guard_build_hard_mute_frame(uint8_t out_128[128], bool swab32)
+void sp16_hal_build_shutdown_frame(uint8_t out_128[128], bool standby_ack, bool swab32)
 {
     if (out_128 == NULL) {
         return;
@@ -675,7 +829,7 @@ void sp16_hal_crash_guard_build_hard_mute_frame(uint8_t out_128[128], bool swab3
     memset(out_128, 0, SP16_HAL_PANEL_FRAME_BYTES);
     out_128[0] = 0x02u;
     out_128[102] = 0x01u; /* HardMute asserted */
-    out_128[103] = 0x00u; /* Standby ACK strictly 0 (never power-cut on crash) */
+    out_128[103] = standby_ack ? 0x01u : 0x00u; /* Standby ACK ONLY when explicitly requested */
     out_128[110] = (uint8_t)SP16_HAL_DIMMER_MIN;
     out_128[119] = 0xAAu; /* Sync marker */
 
@@ -686,6 +840,11 @@ void sp16_hal_crash_guard_build_hard_mute_frame(uint8_t out_128[128], bool swab3
     if (swab32) {
         sp16_hal_swab32_inplace(out_128, SP16_HAL_PANEL_FRAME_BYTES);
     }
+}
+
+void sp16_hal_crash_guard_build_hard_mute_frame(uint8_t out_128[128], bool swab32)
+{
+    sp16_hal_build_shutdown_frame(out_128, false, swab32);
 }
 
 static void sp16_buf_append_ch(char *buf, size_t cap, size_t *pos, char ch)
@@ -816,6 +975,24 @@ int32_t sp16_hal_crash_guard_get_drm_fd(void)
 #endif
 }
 
+void sp16_hal_crash_guard_register_xready2_fd(int32_t xready2_fd)
+{
+#if defined(__linux__)
+    g_crash_panel_xready2_fd = (sig_atomic_t)xready2_fd;
+#else
+    (void)xready2_fd;
+#endif
+}
+
+int32_t sp16_hal_crash_guard_get_xready2_fd(void)
+{
+#if defined(__linux__)
+    return (int32_t)g_crash_panel_xready2_fd;
+#else
+    return -1;
+#endif
+}
+
 const char *sp16_hal_crash_guard_get_log_path(void)
 {
 #if defined(__linux__)
@@ -865,37 +1042,91 @@ static void sp16_crash_signal_handler(int sig, siginfo_t *info, void *ucontext)
         _exit(exit_code);
     }
 
-    /* 1. Speaker-pop protection FIRST: hard-mute front panel via spidev ioctl (or raw write). */
+    /*
+     * 1. Speaker-pop protection FIRST: send >= 4 XREADY2-gated HardMute frames
+     *    (>= 12 ms Trap C hold) with a valid non-NULL rx_buf so TX[102]=1 is
+     *    never dropped mid-cycle by M2 uCOM.
+     */
     const int panel_fd = (int)g_crash_panel_spi_fd;
+    const int xready2_fd = (int)g_crash_panel_xready2_fd;
     if (panel_fd >= 0) {
+        uint8_t crash_rx[SP16_HAL_PANEL_FRAME_BYTES];
         sp16_spi_ioc_transfer_t xfer;
-        memset(&xfer, 0, sizeof(xfer));
-        xfer.tx_buf = (uint64_t)(uintptr_t)g_crash_hard_mute_frame;
-        xfer.rx_buf = 0u;
-        xfer.len = SP16_HAL_PANEL_FRAME_BYTES;
-        xfer.speed_hz = 1500000u;
-        xfer.bits_per_word = 32u;
-        xfer.cs_change = 0u;
+        uint8_t last_xready2 = 0u;
+        bool has_xready2 = false;
 
-        int sent = 0;
-        for (int attempt = 0; attempt < 3; ++attempt) {
-            if (ioctl(panel_fd, SP16_SPI_IOC_MESSAGE_1, &xfer) >= 0) {
-                sent = 1;
-                break;
+        if (xready2_fd >= 0) {
+            struct gpio_v2_line_values init_vals;
+            memset(&init_vals, 0, sizeof(init_vals));
+            init_vals.mask = 1ULL;
+            if (ioctl(xready2_fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &init_vals) >= 0) {
+                last_xready2 = (uint8_t)(init_vals.bits & 1ULL);
+                has_xready2 = true;
             }
-            if (errno == ENOTTY) {
-                sp16_write_all_bounded_async(
-                    panel_fd,
-                    (const char *)g_crash_hard_mute_frame,
-                    SP16_HAL_PANEL_FRAME_BYTES);
-                sent = 1;
-                break;
+        }
+
+        const struct timespec poll_step = { 0, 100000L };  /* 100 us */
+        const struct timespec frame_gap = { 0, 3000000L }; /* 3 ms */
+
+        for (int frame = 0; frame < 4; ++frame) {
+            if (frame > 0) {
+                if (has_xready2) {
+                    bool toggled = false;
+                    for (int step = 0; step < 30; ++step) {
+                        struct gpio_v2_line_values vals;
+                        memset(&vals, 0, sizeof(vals));
+                        vals.mask = 1ULL;
+                        if (ioctl(xready2_fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &vals) >= 0) {
+                            const uint8_t cur = (uint8_t)(vals.bits & 1ULL);
+                            if (cur != last_xready2) {
+                                last_xready2 = cur;
+                                toggled = true;
+                                break;
+                            }
+                        }
+                        (void)nanosleep(&poll_step, NULL);
+                    }
+                    if (!toggled) {
+                        (void)nanosleep(&frame_gap, NULL);
+                    }
+                } else {
+                    (void)nanosleep(&frame_gap, NULL);
+                }
             }
-            if (errno != EINTR && errno != EAGAIN) {
+
+            memset(crash_rx, 0, sizeof(crash_rx));
+            memset(&xfer, 0, sizeof(xfer));
+            xfer.tx_buf = (uint64_t)(uintptr_t)g_crash_hard_mute_frame;
+            xfer.rx_buf = (uint64_t)(uintptr_t)crash_rx;
+            xfer.len = SP16_HAL_PANEL_FRAME_BYTES;
+            xfer.speed_hz = 1500000u;
+            xfer.bits_per_word = 32u;
+            xfer.cs_change = 0u;
+
+            bool raw_write_fallback = false;
+            bool fatal_err = false;
+            for (int attempt = 0; attempt < 3; ++attempt) {
+                if (ioctl(panel_fd, SP16_SPI_IOC_MESSAGE_1, &xfer) >= 0) {
+                    break;
+                }
+                if (errno == ENOTTY) {
+                    sp16_write_all_bounded_async(
+                        panel_fd,
+                        (const char *)g_crash_hard_mute_frame,
+                        SP16_HAL_PANEL_FRAME_BYTES);
+                    raw_write_fallback = true;
+                    break;
+                }
+                if (errno != EINTR && errno != EAGAIN) {
+                    fatal_err = true;
+                    break;
+                }
+            }
+            if (raw_write_fallback || fatal_err) {
                 break;
             }
         }
-        (void)sent;
+        (void)nanosleep(&frame_gap, NULL);
     }
 
     /* 2. Release DRM master immediately so imx-drm / fb0 tears down cleanly. */
@@ -949,13 +1180,47 @@ static void sp16_crash_signal_handler(int sig, siginfo_t *info, void *ucontext)
 
     _exit(exit_code);
 }
+
+static void sp16_shutdown_signal_handler(int sig)
+{
+    g_shutdown_signal = (sig_atomic_t)sig;
+    g_shutdown_requested = 1;
+}
 #endif
+
+bool sp16_hal_shutdown_requested(void)
+{
+#if defined(__linux__)
+    return g_shutdown_requested != 0;
+#else
+    return false;
+#endif
+}
+
+int32_t sp16_hal_shutdown_signal(void)
+{
+#if defined(__linux__)
+    return (int32_t)g_shutdown_signal;
+#else
+    return 0;
+#endif
+}
+
+void sp16_hal_shutdown_clear(void)
+{
+#if defined(__linux__)
+    g_shutdown_requested = 0;
+    g_shutdown_signal = 0;
+#endif
+}
 
 sp16_hal_status_t sp16_hal_crash_guard_install(void)
 {
 #if defined(__linux__)
     sp16_hal_crash_guard_build_hard_mute_frame(g_crash_hard_mute_frame, true);
     atomic_flag_clear_explicit(&g_crash_entered, memory_order_release);
+    g_shutdown_requested = 0;
+    g_shutdown_signal = 0;
 
     stack_t alt;
     memset(&alt, 0, sizeof(alt));
@@ -966,22 +1231,37 @@ sp16_hal_status_t sp16_hal_crash_guard_install(void)
         return SP16_HAL_ERR_SYS;
     }
 
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_sigaction = sp16_crash_signal_handler;
-    if (sigemptyset(&sa.sa_mask) != 0) {
+    struct sigaction sa_crash;
+    memset(&sa_crash, 0, sizeof(sa_crash));
+    sa_crash.sa_sigaction = sp16_crash_signal_handler;
+    if (sigemptyset(&sa_crash.sa_mask) != 0) {
         return SP16_HAL_ERR_SYS;
     }
-    sa.sa_flags = SA_ONSTACK | SA_SIGINFO | SA_RESETHAND;
+    sa_crash.sa_flags = SA_ONSTACK | SA_SIGINFO | SA_RESETHAND;
 
-    static const int fatal_sigs[6] = {
-        SIGSEGV, SIGABRT, SIGFPE, SIGBUS, SIGTERM, SIGILL
+    /* CrashGuard handles strictly synchronous/fatal crash signals. */
+    static const int fatal_sigs[5] = {
+        SIGSEGV, SIGABRT, SIGFPE, SIGBUS, SIGILL
     };
-    for (size_t i = 0u; i < 6u; ++i) {
-        if (sigaction(fatal_sigs[i], &sa, NULL) != 0) {
+    for (size_t i = 0u; i < 5u; ++i) {
+        if (sigaction(fatal_sigs[i], &sa_crash, NULL) != 0) {
             return SP16_HAL_ERR_SYS;
         }
     }
+
+    /* Clean termination signals latch an atomic flag so autosave + RED-09 run cleanly. */
+    struct sigaction sa_term;
+    memset(&sa_term, 0, sizeof(sa_term));
+    sa_term.sa_handler = sp16_shutdown_signal_handler;
+    if (sigemptyset(&sa_term.sa_mask) != 0) {
+        return SP16_HAL_ERR_SYS;
+    }
+    sa_term.sa_flags = 0;
+    if (sigaction(SIGTERM, &sa_term, NULL) != 0 ||
+        sigaction(SIGINT, &sa_term, NULL) != 0) {
+        return SP16_HAL_ERR_SYS;
+    }
+
     return SP16_HAL_OK;
 #else
     return SP16_HAL_ERR_UNSUPPORTED;

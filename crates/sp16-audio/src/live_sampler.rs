@@ -1,0 +1,1011 @@
+//! Real-time `LiveSampler` (Line In / Master Resample / Overdub / Retro / Live BPM Detection).
+//!
+//! Zero heap allocations on Core 3 RT ticks (`process_block`):
+//! - Pre-allocated stereo capture buffer + continuous retrospective capture ring.
+//! - Threshold trigger with pre-roll (copies pre-trigger transient frames from retro ring).
+//! - Quantized start & quantized capture length (synced to sequencer bar/beat boundaries).
+//! - Overdub mode with clickless cosine seam blend (`OVERDUB_SEAM_FRAMES = 64`).
+//! - Sample start nudge (`nudge_frames`).
+//! - Live `sp16_dsp::BpmDetector` audio-in tempo estimation over a pre-allocated mono window.
+
+use core::f32::consts::PI;
+
+use sp16_dsp::{peak_abs, scrub_f32, BpmDetector, BpmEstimate, OnsetEnvelope, BLOCK_FRAMES, SAMPLE_RATE_HZ};
+use sp16_core::MemoryBudget;
+use std::sync::Arc;
+use sp16_dsp::math::sqrt_f32;
+
+use crate::voice::{SampleBuffer, DEFAULT_OVERVIEW_BINS};
+
+/// Default stereo capture capacity (`4 s` @ `44.1 kHz` = `176,400` frames; resizable off-RT).
+pub const DEFAULT_SAMPLER_CAPACITY_FRAMES: usize = (SAMPLE_RATE_HZ as usize) * 4;
+
+/// Default retrospective ring capacity (`2 s` @ `44.1 kHz` = `88,200` frames).
+pub const DEFAULT_RETRO_CAPACITY_FRAMES: usize = (SAMPLE_RATE_HZ as usize) * 2;
+
+/// Default pre-roll copied from retro ring on threshold trigger (`256` frames ~= `5.8 ms`).
+pub const DEFAULT_PRE_ROLL_FRAMES: usize = 256;
+
+/// Cosine seam crossfade span for clickless Overdub punch-in / punch-out (`64` frames).
+pub const OVERDUB_SEAM_FRAMES: usize = 64;
+
+/// Mono analysis ring window for live `BpmDetector` (`4 s` @ `44.1 kHz` = `176,400` samples).
+pub const BPM_ANALYSIS_WINDOW_FRAMES: usize = (SAMPLE_RATE_HZ as usize) * 4;
+
+/// Downsample ratio pushed from Core 3 to the off-RT BPM analyzer (`44,100 / 4 = 11,025 Hz`).
+pub const BPM_DOWNSAMPLE_FACTOR: usize = 4;
+
+/// Sample rate of the lock-free off-RT BPM analysis stream (`11,025 Hz`).
+pub const BPM_ANALYSIS_SAMPLE_RATE_HZ: u32 = SAMPLE_RATE_HZ / (BPM_DOWNSAMPLE_FACTOR as u32);
+
+/// Downsampled mono samples emitted per 64-frame RT block (`16` samples).
+pub const BPM_BLOCK_DOWNSAMPLED_SAMPLES: usize = BLOCK_FRAMES / BPM_DOWNSAMPLE_FACTOR;
+
+/// Audio source routed into [`LiveSampler`].
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum LiveSamplerSource {
+    /// Hardware Line In (`hw:ak4452audio,0c`).
+    #[default]
+    LineIn = 0,
+    /// Internal Master Resample bus.
+    MasterResample = 1,
+}
+
+/// Real-time recording / capture state of [`LiveSampler`].
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum LiveSamplerState {
+    #[default]
+    Idle = 0,
+    /// Armed waiting for input peak `>= threshold_linear` (with pre-roll).
+    ArmedThreshold = 1,
+    /// Armed waiting for next quantized bar/beat boundary from `SequencerGrid`.
+    ArmedQuantized = 2,
+    /// Actively recording stereo PCM into the capture buffer.
+    Recording = 3,
+    /// Actively overdubbing onto existing capture buffer with cosine seam blend.
+    Overdubbing = 4,
+}
+
+/// Zero-RT-allocation live audio sampler with threshold+pre-roll, quantized start/length,
+/// retrospective capture ring, cosine-seam Overdub, nudge, and off-RT `BpmDetector`.
+pub struct LiveSampler {
+    source: LiveSamplerSource,
+    state: LiveSamplerState,
+    cap_l: Box<[f32]>,
+    cap_r: Box<[f32]>,
+    captured_len: usize,
+    write_pos: usize,
+    target_len_frames: Option<usize>,
+
+    retro_l: Box<[f32]>,
+    retro_r: Box<[f32]>,
+    retro_write: usize,
+    retro_filled: usize,
+
+    threshold_linear: f32,
+    pre_roll_frames: usize,
+    overdub_cursor: usize,
+    overdub_samples_written: usize,
+    overdub_mix: f32,
+    // Pre-overdub tail snapshot of the last `OVERDUB_SEAM_FRAMES` positions so `stop()` applies
+    // a clickless raised-cosine fade-out seam back to the underlying loop with zero allocs.
+    overdub_hist_idx: [usize; OVERDUB_SEAM_FRAMES],
+    overdub_hist_orig_l: [f32; OVERDUB_SEAM_FRAMES],
+    overdub_hist_orig_r: [f32; OVERDUB_SEAM_FRAMES],
+    overdub_hist_add_l: [f32; OVERDUB_SEAM_FRAMES],
+    overdub_hist_add_r: [f32; OVERDUB_SEAM_FRAMES],
+    overdub_hist_write: usize,
+    overdub_hist_count: usize,
+    nudge_frames: isize,
+
+    // Pre-allocated mono buffer for explicit off-RT `analyze_live_bpm` (0 RT heap allocs).
+    bpm_ring: Box<[f32]>,
+    bpm_linear_scratch: Box<[f32]>,
+    bpm_write: usize,
+    bpm_filled: usize,
+    bpm_detector: Box<BpmDetector>,
+    last_bpm: Option<BpmEstimate>,
+    input_peak: f32,
+    committed_sample: Option<SampleBuffer>,
+    budget: Arc<MemoryBudget>,
+}
+
+impl LiveSampler {
+    /// Construct with default 4 s capture + 2 s retro capacities (allocated once off-RT).
+    pub fn new() -> Self {
+        Self::with_capacities(
+            DEFAULT_SAMPLER_CAPACITY_FRAMES,
+            DEFAULT_RETRO_CAPACITY_FRAMES,
+        )
+    }
+
+    /// Construct with explicit capture and retro buffer lengths in stereo frames (off-RT).
+    #[inline(never)]
+    pub fn with_capacities(capture_frames: usize, retro_frames: usize) -> Self {
+        let cap = capture_frames.max(BLOCK_FRAMES * 4);
+        let retro = retro_frames.max(BLOCK_FRAMES * 4);
+        Self {
+            source: LiveSamplerSource::LineIn,
+            state: LiveSamplerState::Idle,
+            cap_l: vec![0.0; cap].into_boxed_slice(),
+            cap_r: vec![0.0; cap].into_boxed_slice(),
+            captured_len: 0,
+            write_pos: 0,
+            target_len_frames: None,
+            retro_l: vec![0.0; retro].into_boxed_slice(),
+            retro_r: vec![0.0; retro].into_boxed_slice(),
+            retro_write: 0,
+            retro_filled: 0,
+            threshold_linear: 0.05,
+            pre_roll_frames: DEFAULT_PRE_ROLL_FRAMES.min(retro),
+            overdub_cursor: 0,
+            overdub_samples_written: 0,
+            overdub_mix: 1.0,
+            overdub_hist_idx: [0; OVERDUB_SEAM_FRAMES],
+            overdub_hist_orig_l: [0.0; OVERDUB_SEAM_FRAMES],
+            overdub_hist_orig_r: [0.0; OVERDUB_SEAM_FRAMES],
+            overdub_hist_add_l: [0.0; OVERDUB_SEAM_FRAMES],
+            overdub_hist_add_r: [0.0; OVERDUB_SEAM_FRAMES],
+            overdub_hist_write: 0,
+            overdub_hist_count: 0,
+            nudge_frames: 0,
+            bpm_ring: vec![0.0; BPM_ANALYSIS_WINDOW_FRAMES].into_boxed_slice(),
+            bpm_linear_scratch: vec![0.0; BPM_ANALYSIS_WINDOW_FRAMES].into_boxed_slice(),
+            bpm_write: 0,
+            bpm_filled: 0,
+            bpm_detector: Box::new(BpmDetector::new_44k1()),
+            last_bpm: None,
+            input_peak: 0.0,
+            committed_sample: None,
+            budget: Arc::new(MemoryBudget::new()),
+        }
+    }
+
+    #[inline]
+    pub const fn source(&self) -> LiveSamplerSource {
+        self.source
+    }
+
+    #[inline]
+    pub fn set_source(&mut self, source: LiveSamplerSource) {
+        self.source = source;
+    }
+
+    #[inline]
+    pub const fn state(&self) -> LiveSamplerState {
+        self.state
+    }
+
+    #[inline]
+    pub const fn captured_frames(&self) -> usize {
+        self.captured_len
+    }
+
+    #[inline]
+    pub fn capacity_frames(&self) -> usize {
+        self.cap_l.len()
+    }
+
+    #[inline]
+    pub fn retro_capacity_frames(&self) -> usize {
+        self.retro_l.len()
+    }
+
+    #[inline]
+    pub const fn input_peak(&self) -> f32 {
+        self.input_peak
+    }
+
+    #[inline]
+    pub const fn last_bpm_estimate(&self) -> Option<BpmEstimate> {
+        self.last_bpm
+    }
+
+    #[inline]
+    pub fn set_threshold(&mut self, threshold_linear: f32) {
+        self.threshold_linear = scrub_f32(threshold_linear).clamp(0.0005, 0.99);
+    }
+
+    #[inline]
+    pub fn set_pre_roll_frames(&mut self, frames: usize) {
+        self.pre_roll_frames = frames.min(self.retro_l.len());
+    }
+
+    #[inline]
+    pub fn set_overdub_mix(&mut self, mix: f32) {
+        self.overdub_mix = scrub_f32(mix).clamp(0.0, 1.0);
+    }
+
+    #[inline]
+    pub fn set_nudge_frames(&mut self, nudge: isize) {
+        self.nudge_frames = nudge;
+    }
+
+    #[inline]
+    pub const fn nudge_frames(&self) -> isize {
+        self.nudge_frames
+    }
+
+    /// Arm threshold-triggered recording (with optional fixed quantized capture length).
+    pub fn arm_threshold(&mut self, threshold_linear: f32, target_len_frames: Option<usize>) {
+        self.set_threshold(threshold_linear);
+        self.target_len_frames = target_len_frames.map(|n| n.min(self.cap_l.len()));
+        self.captured_len = 0;
+        self.write_pos = 0;
+        self.nudge_frames = 0;
+        self.state = LiveSamplerState::ArmedThreshold;
+    }
+
+    /// Arm quantized recording waiting for the next sequencer bar/beat boundary.
+    pub fn arm_quantized(&mut self, target_len_frames: Option<usize>) {
+        self.target_len_frames = target_len_frames.map(|n| n.min(self.cap_l.len()));
+        self.captured_len = 0;
+        self.write_pos = 0;
+        self.nudge_frames = 0;
+        self.state = LiveSamplerState::ArmedQuantized;
+    }
+
+    /// Immediately start recording (zero heap allocations).
+    pub fn start_recording_now(&mut self, target_len_frames: Option<usize>) {
+        self.target_len_frames = target_len_frames.map(|n| n.min(self.cap_l.len()));
+        self.captured_len = 0;
+        self.write_pos = 0;
+        self.nudge_frames = 0;
+        self.state = LiveSamplerState::Recording;
+    }
+
+    /// Start Overdub onto the existing captured loop with clickless cosine seam blend.
+    pub fn start_overdub(&mut self) -> bool {
+        if self.captured_len == 0 {
+            return false;
+        }
+        self.overdub_cursor = 0;
+        self.overdub_samples_written = 0;
+        self.overdub_hist_write = 0;
+        self.overdub_hist_count = 0;
+        self.state = LiveSamplerState::Overdubbing;
+        true
+    }
+
+    /// Stop recording/overdubbing cleanly, applying a clickless raised-cosine fade-out seam
+    /// across the final `<= OVERDUB_SEAM_FRAMES` samples when stopping during Overdub.
+    pub fn stop(&mut self) {
+        if self.state == LiveSamplerState::Overdubbing
+            && self.captured_len > 0
+            && self.overdub_hist_count > 0
+        {
+            let n = self.overdub_hist_count.min(OVERDUB_SEAM_FRAMES);
+            let oldest = (self.overdub_hist_write + OVERDUB_SEAM_FRAMES - n) % OVERDUB_SEAM_FRAMES;
+            let denom = n as f32;
+            for k in 0..n {
+                let h = (oldest + k) % OVERDUB_SEAM_FRAMES;
+                let idx = self.overdub_hist_idx[h];
+                if idx < self.captured_len {
+                    // Raised-cosine fade-out from 1.0 (oldest) -> 0.0 (exact stop seam).
+                    let t = ((k + 1) as f32) / denom;
+                    let fade = 0.5 * (1.0 + (PI * t).cos());
+                    let orig_l = self.overdub_hist_orig_l[h];
+                    let orig_r = self.overdub_hist_orig_r[h];
+                    let add_l = self.overdub_hist_add_l[h];
+                    let add_r = self.overdub_hist_add_r[h];
+                    self.cap_l[idx] = scrub_f32(orig_l + add_l * fade).clamp(-1.0, 1.0);
+                    self.cap_r[idx] = scrub_f32(orig_r + add_r * fade).clamp(-1.0, 1.0);
+                }
+            }
+            self.overdub_hist_count = 0;
+            self.overdub_hist_write = 0;
+        }
+        self.state = LiveSamplerState::Idle;
+    }
+
+    /// Clear captured buffer and return to `Idle`.
+    pub fn clear(&mut self) {
+        self.state = LiveSamplerState::Idle;
+        self.captured_len = 0;
+        self.write_pos = 0;
+        self.overdub_cursor = 0;
+        self.overdub_samples_written = 0;
+        self.overdub_hist_write = 0;
+        self.overdub_hist_count = 0;
+        self.nudge_frames = 0;
+    }
+
+    /// Copy the most recent `pre_roll` samples from the continuous retro ring into `cap_l/r`.
+    fn copy_pre_roll_into_capture(&mut self) {
+        let count = self
+            .pre_roll_frames
+            .min(self.retro_filled)
+            .min(self.cap_l.len());
+        if count == 0 {
+            return;
+        }
+        let rlen = self.retro_l.len();
+        let start = (self.retro_write + rlen - count) % rlen;
+        for i in 0..count {
+            let idx = (start + i) % rlen;
+            self.cap_l[i] = self.retro_l[idx];
+            self.cap_r[i] = self.retro_r[idx];
+        }
+        self.write_pos = count;
+        self.captured_len = count;
+    }
+
+    /// Process one 64-frame stereo audio block on Core 3 (strictly ZERO heap allocations).
+    ///
+    /// `quantized_boundary_hit`: `true` when the sequencer crossed a bar/beat launch boundary
+    /// inside this block (triggers `ArmedQuantized -> Recording`).
+    pub fn process_block(
+        &mut self,
+        line_in_l: &[f32; BLOCK_FRAMES],
+        line_in_r: &[f32; BLOCK_FRAMES],
+        master_l: &[f32; BLOCK_FRAMES],
+        master_r: &[f32; BLOCK_FRAMES],
+        quantized_boundary_hit: bool,
+    ) {
+        let (in_l, in_r) = match self.source {
+            LiveSamplerSource::LineIn => (line_in_l, line_in_r),
+            LiveSamplerSource::MasterResample => (master_l, master_r),
+        };
+
+        let pk = peak_abs(in_l).max(peak_abs(in_r));
+        self.input_peak = scrub_f32(pk);
+
+        // 1. Feed live BPM detection mono ring continuously (0 RT allocs).
+        let blen = self.bpm_ring.len();
+        for i in 0..BLOCK_FRAMES {
+            let mono = scrub_f32(0.5 * (scrub_f32(in_l[i]) + scrub_f32(in_r[i])));
+            self.bpm_ring[self.bpm_write] = mono;
+            self.bpm_write += 1;
+            if self.bpm_write >= blen {
+                self.bpm_write = 0;
+            }
+            if self.bpm_filled < blen {
+                self.bpm_filled += 1;
+            }
+        }
+
+        // 2. Check armed transitions BEFORE pushing current block into retro ring so pre-roll
+        //    holds strictly prior frames without duplicating the trigger block!
+        match self.state {
+            LiveSamplerState::ArmedThreshold => {
+                if self.input_peak >= self.threshold_linear {
+                    self.copy_pre_roll_into_capture();
+                    self.state = LiveSamplerState::Recording;
+                }
+            }
+            LiveSamplerState::ArmedQuantized if quantized_boundary_hit => {
+                self.write_pos = 0;
+                self.captured_len = 0;
+                self.state = LiveSamplerState::Recording;
+            }
+            _ => {}
+        }
+
+        // 3. Push current block into retrospective capture ring continuously.
+        let rlen = self.retro_l.len();
+        for i in 0..BLOCK_FRAMES {
+            self.retro_l[self.retro_write] = scrub_f32(in_l[i]);
+            self.retro_r[self.retro_write] = scrub_f32(in_r[i]);
+            self.retro_write += 1;
+            if self.retro_write >= rlen {
+                self.retro_write = 0;
+            }
+            if self.retro_filled < rlen {
+                self.retro_filled += 1;
+            }
+        }
+
+        // 4. Execute active Recording or Overdubbing.
+        match self.state {
+            LiveSamplerState::Recording => {
+                let limit = self
+                    .target_len_frames
+                    .unwrap_or(self.cap_l.len())
+                    .min(self.cap_l.len());
+                for i in 0..BLOCK_FRAMES {
+                    if self.write_pos >= limit {
+                        self.state = LiveSamplerState::Idle;
+                        break;
+                    }
+                    self.cap_l[self.write_pos] = scrub_f32(in_l[i]);
+                    self.cap_r[self.write_pos] = scrub_f32(in_r[i]);
+                    self.write_pos += 1;
+                    if self.write_pos > self.captured_len {
+                        self.captured_len = self.write_pos;
+                    }
+                }
+                if self.write_pos >= limit {
+                    self.state = LiveSamplerState::Idle;
+                }
+            }
+            LiveSamplerState::Overdubbing => {
+                let len = self.captured_len;
+                if len == 0 {
+                    self.state = LiveSamplerState::Idle;
+                    return;
+                }
+                let seam = OVERDUB_SEAM_FRAMES.min(len / 2).max(1);
+                for i in 0..BLOCK_FRAMES {
+                    // Raised-cosine fade-in at overdub punch-in and smooth seam wrap at loop boundary.
+                    let in_ramp = if self.overdub_samples_written < seam {
+                        let t = (self.overdub_samples_written as f32) / (seam as f32);
+                        0.5 - 0.5 * (PI * t).cos()
+                    } else {
+                        1.0
+                    };
+                    let loop_tail_rem = len.saturating_sub(1).saturating_sub(self.overdub_cursor);
+                    let tail_ramp = if loop_tail_rem < seam {
+                        let t = (loop_tail_rem as f32) / (seam as f32);
+                        0.5 - 0.5 * (PI * t).cos()
+                    } else {
+                        1.0
+                    };
+                    let w = scrub_f32(self.overdub_mix * in_ramp * tail_ramp);
+                    let idx = self.overdub_cursor;
+                    let orig_l = self.cap_l[idx];
+                    let orig_r = self.cap_r[idx];
+                    let add_l = scrub_f32(scrub_f32(in_l[i]) * w);
+                    let add_r = scrub_f32(scrub_f32(in_r[i]) * w);
+                    let hw = self.overdub_hist_write;
+                    self.overdub_hist_idx[hw] = idx;
+                    self.overdub_hist_orig_l[hw] = orig_l;
+                    self.overdub_hist_orig_r[hw] = orig_r;
+                    self.overdub_hist_add_l[hw] = add_l;
+                    self.overdub_hist_add_r[hw] = add_r;
+                    self.overdub_hist_write = (hw + 1) % OVERDUB_SEAM_FRAMES;
+                    if self.overdub_hist_count < OVERDUB_SEAM_FRAMES {
+                        self.overdub_hist_count += 1;
+                    }
+                    self.cap_l[idx] = scrub_f32(orig_l + add_l).clamp(-1.0, 1.0);
+                    self.cap_r[idx] = scrub_f32(orig_r + add_r).clamp(-1.0, 1.0);
+                    self.overdub_cursor += 1;
+                    if self.overdub_cursor >= len {
+                        self.overdub_cursor = 0;
+                    }
+                    self.overdub_samples_written = self.overdub_samples_written.saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Run `sp16_dsp::BpmDetector` on the current sliding audio-in analysis window.
+    ///
+    /// Strictly intended for **off-RT** callers (Core 0 / Core 1 worker or tests) —
+    /// `AudioEngine::process_block_io` NEVER invokes this on Core 3!
+    pub fn analyze_live_bpm(&mut self) -> Option<BpmEstimate> {
+        let n = self.bpm_filled;
+        if n < (SAMPLE_RATE_HZ as usize) {
+            return self.last_bpm;
+        }
+        let ring_len = self.bpm_ring.len();
+        let start = (self.bpm_write + ring_len - n) % ring_len;
+        for i in 0..n {
+            self.bpm_linear_scratch[i] = self.bpm_ring[(start + i) % ring_len];
+        }
+        if let Some(est) = self.bpm_detector.detect(&self.bpm_linear_scratch[..n]) {
+            self.last_bpm = Some(est);
+        }
+        self.last_bpm
+    }
+
+    /// Extract the captured stereo buffer applying `nudge_frames` into an immutable [`SampleBuffer`] (off-RT).
+    pub fn extract_sample_buffer(&self) -> Option<SampleBuffer> {
+        let len = self.captured_len;
+        if len == 0 {
+            return None;
+        }
+        let mut out_l = vec![0.0f32; len];
+        let mut out_r = vec![0.0f32; len];
+        let shift = self.nudge_frames.rem_euclid(len as isize) as usize;
+        for i in 0..len {
+            let src_idx = (i + shift) % len;
+            out_l[i] = self.cap_l[src_idx];
+            out_r[i] = self.cap_r[src_idx];
+        }
+        Some(SampleBuffer::from_stereo(&out_l, &out_r).with_overview_peaks(DEFAULT_OVERVIEW_BINS))
+    }
+
+    /// Commit the currently captured take to a 24-bit PCM WAV file at `path` (atomic write),
+    /// load it back into a [`SampleBuffer`] charged against an internal [`MemoryBudget`], store it
+    /// as the committed sample, and return it for lock-free swap into the target track.
+    pub fn commit_to_wav(&mut self, path: &std::path::Path) -> Result<SampleBuffer, crate::sample_io::SampleIoError> {
+        let sample = self
+            .extract_sample_buffer()
+            .ok_or(crate::sample_io::SampleIoError::UnsupportedFormat)?;
+        // 24-bit PCM WAV payload (atomic: temp file + rename).
+        let bytes = crate::sample_io::encode_wav_stereo_bytes(
+            sample.left(),
+            sample.right(),
+            sp16_dsp::SAMPLE_RATE_HZ,
+            crate::sample_io::WavBitDepth::Pcm24,
+        );
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, &bytes)?;
+        std::fs::rename(&tmp, path)?;
+        let budgeted = sample
+            .clone()
+            .try_with_arc_budget(self.budget.clone())
+            .map_err(|_| crate::sample_io::SampleIoError::LimitExceeded("sample budget"))?;
+        self.committed_sample = Some(budgeted.clone());
+        Ok(budgeted)
+    }
+
+    /// Take the most recently committed sample (if any), clearing the stored slot.
+    pub fn take_committed_sample(&mut self) -> Option<SampleBuffer> {
+        self.committed_sample.take()
+    }
+
+    /// Capture the most recent `frames` (clamped to available retro ring) as a [`SampleBuffer`] (off-RT).
+    pub fn capture_retro_buffer(&self, requested_frames: usize) -> Option<SampleBuffer> {
+        let count = requested_frames.min(self.retro_filled);
+        if count == 0 {
+            return None;
+        }
+        let rlen = self.retro_l.len();
+        let start = (self.retro_write + rlen - count) % rlen;
+        let mut out_l = Vec::with_capacity(count);
+        let mut out_r = Vec::with_capacity(count);
+        for i in 0..count {
+            let idx = (start + i) % rlen;
+            out_l.push(self.retro_l[idx]);
+            out_r.push(self.retro_r[idx]);
+        }
+        Some(SampleBuffer::from_stereo(&out_l, &out_r).with_overview_peaks(DEFAULT_OVERVIEW_BINS))
+    }
+}
+
+impl Default for LiveSampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Off-RT `11,025 Hz` sliding-window BPM analyzer consuming downsampled mono samples drained from
+/// `AudioEngine::pop_bpm_analysis_samples()` on Core 0/1 with zero Core 3 XRUN impact.
+pub struct OffRtBpmAnalyzer {
+    sample_rate: u32,
+    ring: Box<[f32]>,
+    scratch: Box<[f32]>,
+    write_pos: usize,
+    filled: usize,
+    detector: Box<BpmDetector>,
+    last_estimate: Option<BpmEstimate>,
+}
+
+impl OffRtBpmAnalyzer {
+    /// Construct a `4 s` sliding-window analyzer at [`BPM_ANALYSIS_SAMPLE_RATE_HZ`] (`11,025 Hz`).
+    pub fn new() -> Self {
+        Self::with_sample_rate(BPM_ANALYSIS_SAMPLE_RATE_HZ)
+    }
+
+    /// Construct a `4 s` sliding-window analyzer at an explicit sample rate.
+    pub fn with_sample_rate(sample_rate: u32) -> Self {
+        let sr = sample_rate.max(4_000);
+        let window_len = (sr as usize) * 4;
+        Self {
+            sample_rate: sr,
+            ring: vec![0.0; window_len].into_boxed_slice(),
+            scratch: vec![0.0; window_len].into_boxed_slice(),
+            write_pos: 0,
+            filled: 0,
+            detector: Box::new(BpmDetector::new(sr as f32)),
+            last_estimate: None,
+        }
+    }
+
+    #[inline]
+    pub const fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    #[inline]
+    pub const fn buffered_samples(&self) -> usize {
+        self.filled
+    }
+
+    #[inline]
+    pub const fn last_estimate(&self) -> Option<BpmEstimate> {
+        self.last_estimate
+    }
+
+    /// Append downsampled mono samples popped from `AudioEngine::pop_bpm_analysis_samples()`.
+    pub fn push_samples(&mut self, samples: &[f32]) {
+        let rlen = self.ring.len();
+        if rlen == 0 {
+            return;
+        }
+        for &s in samples {
+            self.ring[self.write_pos] = scrub_f32(s);
+            self.write_pos += 1;
+            if self.write_pos >= rlen {
+                self.write_pos = 0;
+            }
+            if self.filled < rlen {
+                self.filled += 1;
+            }
+        }
+    }
+
+    /// Run `OnsetEnvelope` + `BpmDetector` strictly off-RT once `>= 1.5 s` of audio is buffered.
+    pub fn analyze(&mut self) -> Option<BpmEstimate> {
+        let min_needed = ((self.sample_rate as usize) * 3) / 2;
+        if self.filled < min_needed {
+            return self.last_estimate;
+        }
+        let n = self.filled;
+        let rlen = self.ring.len();
+        let start = (self.write_pos + rlen - n) % rlen;
+        for i in 0..n {
+            self.scratch[i] = self.ring[(start + i) % rlen];
+        }
+        if let Some(est) = self.detector.detect(&self.scratch[..n]) {
+            self.last_estimate = Some(est);
+        }
+        self.last_estimate
+    }
+
+    /// Clear buffered analysis history.
+    pub fn reset(&mut self) {
+        self.ring.fill(0.0);
+        self.write_pos = 0;
+        self.filled = 0;
+        self.last_estimate = None;
+    }
+}
+
+impl Default for OffRtBpmAnalyzer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Beat-sync tracker (off-RT) with onset-flux + comb-bank BPM + phase confidence.
+#[derive(Copy, Clone, PartialEq, Debug)]
+pub struct AudioBeatSyncEstimate {
+    pub bpm: f32,
+    pub confidence: f32,
+    pub phase_error: f32,
+    pub locked: bool,
+}
+
+pub type BeatSyncEstimate = AudioBeatSyncEstimate;
+
+pub struct AudioBeatSync {
+    sample_rate: u32,
+    ring: Vec<f32>,
+    write_pos: usize,
+    filled: usize,
+    smoothed_bpm: f32,
+    phase_error: f32,
+    confidence: f32,
+    locked: bool,
+    lock_count: u32,
+    last_estimate: Option<AudioBeatSyncEstimate>,
+}
+
+impl AudioBeatSync {
+    pub fn new() -> Self {
+        Self::with_sample_rate(SAMPLE_RATE_HZ)
+    }
+
+    pub fn with_sample_rate(sample_rate: u32) -> Self {
+        let sr = sample_rate.max(4_000);
+        let cap = (sr as usize) * 4;
+        Self {
+            sample_rate: sr,
+            ring: vec![0.0; cap],
+            write_pos: 0,
+            filled: 0,
+            smoothed_bpm: 120.0,
+            phase_error: 0.0,
+            confidence: 0.0,
+            locked: false,
+            lock_count: 0,
+            last_estimate: None,
+        }
+    }
+
+    #[inline]
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    #[inline]
+    pub fn buffered_samples(&self) -> usize {
+        self.filled
+    }
+
+    #[inline]
+    pub fn last_estimate(&self) -> Option<AudioBeatSyncEstimate> {
+        self.last_estimate
+    }
+
+    #[inline]
+    pub fn locked_bpm(&self) -> Option<f32> {
+        if self.locked {
+            Some(self.smoothed_bpm)
+        } else {
+            self.last_estimate.map(|e| e.bpm)
+        }
+    }
+
+    #[inline]
+    pub fn phase_error(&self) -> f32 {
+        self.phase_error
+    }
+
+    #[inline]
+    pub fn confidence(&self) -> f32 {
+        self.confidence
+    }
+
+    #[inline]
+    pub fn is_locked(&self) -> bool {
+        self.locked
+    }
+
+    pub fn push_samples(&mut self, samples: &[f32]) {
+        let cap = self.ring.len();
+        if cap == 0 {
+            return;
+        }
+        for &s in samples {
+            self.ring[self.write_pos] = scrub_f32(s);
+            self.write_pos += 1;
+            if self.write_pos >= cap {
+                self.write_pos = 0;
+            }
+            if self.filled < cap {
+                self.filled += 1;
+            }
+        }
+    }
+
+    pub fn feed(&mut self, samples: &[f32]) {
+        self.push_samples(samples);
+    }
+
+    pub fn reset(&mut self) {
+        self.ring.fill(0.0);
+        self.write_pos = 0;
+        self.filled = 0;
+        self.smoothed_bpm = 120.0;
+        self.phase_error = 0.0;
+        self.confidence = 0.0;
+        self.locked = false;
+        self.lock_count = 0;
+        self.last_estimate = None;
+    }
+
+    pub fn analyze(&mut self) -> Option<AudioBeatSyncEstimate> {
+        let min_needed = ((self.sample_rate as usize) * 3) / 2;
+        if self.filled < min_needed {
+            return self.last_estimate;
+        }
+        let n = self.filled;
+        let cap = self.ring.len();
+        let start = (self.write_pos + cap - n) % cap;
+        let mut buf = vec![0.0f32; n];
+        for i in 0..n {
+            buf[i] = self.ring[(start + i) % cap];
+        }
+
+        let onset = OnsetEnvelope::new(self.sample_rate as f32);
+        let mut env = vec![0.0f32; (n / 256) + 8];
+        let frames = onset.compute(&buf, &mut env);
+        if frames < 8 {
+            return self.last_estimate;
+        }
+        let sr = onset.sample_rate();
+        let hop = onset.hop_samples() as f32;
+        let env_rate = sr / hop;
+        let env = &env[..frames];
+
+        // zero energy check
+        let mut zero_energy = 0.0f32;
+        for &v in env {
+            zero_energy += v * v;
+        }
+        if zero_energy <= 1.0e-6 {
+            return self.last_estimate;
+        }
+
+        let mut best_bpm = 120.0f32;
+        let mut best_score = -1.0f32;
+        let mut best_lag = 1usize;
+        for bpm_i in 60..=200 {
+            let bpm = bpm_i as f32;
+            let lag = ((60.0 * env_rate) / bpm) as usize;
+            if lag == 0 || lag >= frames / 2 {
+                continue;
+            }
+            // autocorr at lag + harmonic
+            let mut num = 0.0f32;
+            let mut ea = 0.0f32;
+            let mut eb = 0.0f32;
+            let m = frames - lag;
+            for i in 0..m {
+                let a = env[i];
+                let b = env[i + lag];
+                num += a * b;
+                ea += a * a;
+                eb += b * b;
+            }
+            let denom = sqrt_f32(ea * eb);
+            let r1 = if denom <= 1.0e-6 { 0.0 } else { (num / denom).clamp(0.0, 1.0) };
+            let mut r2 = 0.0f32;
+            if lag * 2 < frames {
+                let mut num2 = 0.0f32;
+                let mut ea2 = 0.0f32;
+                let mut eb2 = 0.0f32;
+                let m2 = frames - lag * 2;
+                for i in 0..m2 {
+                    let a = env[i];
+                    let b = env[i + lag * 2];
+                    num2 += a * b;
+                    ea2 += a * a;
+                    eb2 += b * b;
+                }
+                let denom2 = sqrt_f32(ea2 * eb2);
+                r2 = if denom2 <= 1.0e-6 { 0.0 } else { (num2 / denom2).clamp(0.0, 1.0) };
+            }
+            let score = r1 + 0.35 * r2;
+            if score > best_score {
+                best_score = score;
+                best_bpm = bpm;
+                best_lag = lag;
+            }
+        }
+
+        // Fine local search around coarse best for sub-BPM accuracy.
+        let mut fine_best_score = best_score;
+        let mut b = (best_bpm - 2.0).max(60.0);
+        while b <= (best_bpm + 2.0).min(200.0) {
+            let bpm = b;
+            let lag = ((60.0 * env_rate) / bpm) as usize;
+            if lag > 0 && lag < frames / 2 {
+                let mut num = 0.0f32;
+                let mut ea = 0.0f32;
+                let mut eb = 0.0f32;
+                let m = frames - lag;
+                for i in 0..m {
+                    let a = env[i];
+                    let bb = env[i + lag];
+                    num += a * bb;
+                    ea += a * a;
+                    eb += bb * bb;
+                }
+                let denom = sqrt_f32(ea * eb);
+                let r1 = if denom <= 1.0e-6 { 0.0 } else { (num / denom).clamp(0.0, 1.0) };
+                let mut r2 = 0.0f32;
+                if lag * 2 < frames {
+                    let mut num2 = 0.0f32;
+                    let mut ea2 = 0.0f32;
+                    let mut eb2 = 0.0f32;
+                    let m2 = frames - lag * 2;
+                    for i in 0..m2 {
+                        let a = env[i];
+                        let bb = env[i + lag * 2];
+                        num2 += a * bb;
+                        ea2 += a * a;
+                        eb2 += bb * bb;
+                    }
+                    let denom2 = sqrt_f32(ea2 * eb2);
+                    r2 = if denom2 <= 1.0e-6 { 0.0 } else { (num2 / denom2).clamp(0.0, 1.0) };
+                }
+                let score = r1 + 0.35 * r2;
+                if score > fine_best_score {
+                    fine_best_score = score;
+                    best_lag = lag;
+                }
+            }
+            b += 0.1;
+        }
+        best_bpm = (60.0 * env_rate) / (best_lag as f32);
+        best_score = fine_best_score;
+
+        if best_score < 0.05 {
+            return self.last_estimate;
+        }
+
+        // phase: best onset in first lag
+        let first = best_lag.min(frames);
+        let mut best_idx = 0usize;
+        let mut best_val = -1.0f32;
+        for (i, &v) in env.iter().enumerate().take(first) {
+            if v > best_val {
+                best_val = v;
+                best_idx = i;
+            }
+        }
+        let phase = if best_lag > 0 {
+            (best_idx as f32) / (best_lag as f32)
+        } else {
+            0.0
+        };
+        let phase_error = (phase - 0.0).clamp(-0.5, 0.5);
+        // smooth
+        if self.locked {
+            self.smoothed_bpm = self.smoothed_bpm * 0.9 + best_bpm * 0.1;
+        } else {
+            self.smoothed_bpm = best_bpm;
+        }
+        self.phase_error = phase_error;
+        self.confidence = best_score.clamp(0.0, 1.0);
+
+        // lock hysteresis
+        if !self.locked {
+            if self.confidence > 0.35 {
+                self.lock_count = self.lock_count.saturating_add(1);
+                if self.lock_count >= 2 {
+                    self.locked = true;
+                }
+            } else {
+                self.lock_count = 0;
+            }
+        } else if self.confidence < 0.2 {
+            self.locked = false;
+            self.lock_count = 0;
+        }
+
+        let est = AudioBeatSyncEstimate {
+            bpm: self.smoothed_bpm.clamp(60.0, 200.0),
+            confidence: self.confidence,
+            phase_error: self.phase_error.clamp(-0.5, 0.5),
+            locked: self.locked,
+        };
+        self.last_estimate = Some(est);
+        Some(est)
+    }
+
+    pub fn estimate(&mut self) -> Option<AudioBeatSyncEstimate> {
+        self.analyze()
+    }
+
+    pub fn process(&mut self, samples: &[f32]) -> Option<AudioBeatSyncEstimate> {
+        self.push_samples(samples);
+        self.analyze()
+    }
+
+    pub fn update(&mut self, samples: &[f32]) -> Option<AudioBeatSyncEstimate> {
+        self.process(samples)
+    }
+}
+
+impl Default for AudioBeatSync {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod audio_beat_sync_tests {
+    use super::*;
+
+    #[test]
+    fn locks_onto_120_bpm_click_train() {
+        let sr = 44_100u32;
+        let mut sync = AudioBeatSync::with_sample_rate(sr);
+        let mut samples = vec![0.0f32; sr as usize * 4];
+        for i in 0..8 {
+            let idx = i * (sr as usize / 2);
+            for j in 0..200 {
+                if idx + j < samples.len() {
+                    samples[idx + j] = 1.0;
+                }
+            }
+        }
+        sync.push_samples(&samples);
+        if let Some(est) = sync.analyze() {
+            assert!((est.bpm - 120.0).abs() < 0.5, "bpm={}", est.bpm);
+        } else {
+            unreachable!("no estimate");
+        }
+    }
+}

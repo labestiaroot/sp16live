@@ -99,6 +99,7 @@ pub enum StorageLeaseError {
         from: StorageLeasePhase,
         to: StorageLeasePhase,
     },
+    BackendIo(String),
 }
 
 impl fmt::Display for StorageLeaseError {
@@ -135,6 +136,9 @@ impl fmt::Display for StorageLeaseError {
                     from.as_str(),
                     to.as_str()
                 )
+            }
+            Self::BackendIo(reason) => {
+                write!(f, "storage OS backend error: {reason}")
             }
         }
     }
@@ -481,6 +485,139 @@ impl StorageLease {
         self.transition_count = self.transition_count.wrapping_add(1);
         Ok(())
     }
+
+    /// Executes full fail-closed `LiveMounted -> Quiescing -> Synced -> Unmounted` safe eject
+    /// against a real [`StorageOsBackend`] (`sync`, `remount_readonly`, clean `unmount` without
+    /// `MNT_DETACH`). Any backend failure automatically transitions the lease to `Faulted`.
+    pub fn safe_eject_with_backend(
+        &mut self,
+        mount_point: &str,
+        backend: &mut dyn StorageOsBackend,
+    ) -> Result<(), StorageLeaseError> {
+        self.begin_quiesce()?;
+        if let Err(err) = backend.sync_all() {
+            self.fail_closed(format!("sync_all failed: {err}"));
+            return Err(err);
+        }
+        if let Err(err) = backend.remount_readonly(mount_point) {
+            self.fail_closed(format!("remount_readonly failed: {err}"));
+            return Err(err);
+        }
+        self.mark_synced()?;
+        let flags = StorageUnmountFlags::clean();
+        if let Err(err) = backend.unmount(mount_point, flags) {
+            self.fail_closed(format!("unmount failed: {err}"));
+            return Err(err);
+        }
+        self.unmount(flags)
+    }
+
+    /// Executes full fail-closed safe eject + partition-validated USB Mass Storage LUN export
+    /// (`LiveMounted -> ... -> Unmounted -> UsbExported`) via [`StorageOsBackend`].
+    pub fn export_usb_with_backend(
+        &mut self,
+        mount_point: &str,
+        device_path: &str,
+        wal_in_flight: bool,
+        backend: &mut dyn StorageOsBackend,
+    ) -> Result<StorageExportTarget, StorageLeaseError> {
+        if wal_in_flight {
+            return Err(StorageLeaseError::WalInFlight);
+        }
+        let validated = StorageExportTarget::validate(device_path)?;
+        if self.phase == StorageLeasePhase::LiveMounted {
+            self.safe_eject_with_backend(mount_point, backend)?;
+        }
+        let target = self.request_usb_export(validated.device_path(), wal_in_flight)?;
+        if let Err(err) = backend.bind_usb_lun(&target) {
+            self.fail_closed(format!("bind_usb_lun failed: {err}"));
+            return Err(err);
+        }
+        Ok(target)
+    }
+
+    /// Reclaims exclusive local mount ownership (`UsbExported | Unmounted -> Reclaiming -> LiveMounted`)
+    /// via [`StorageOsBackend`], refusing if the USB host is still configured.
+    pub fn reclaim_with_backend(
+        &mut self,
+        mount_point: &str,
+        backend: &mut dyn StorageOsBackend,
+    ) -> Result<(), StorageLeaseError> {
+        self.set_host_configured(backend.is_usb_host_configured());
+        let was_exported = self.phase == StorageLeasePhase::UsbExported;
+        self.begin_reclaim()?;
+        if was_exported {
+            if let Err(err) = backend.unbind_usb_lun() {
+                self.fail_closed(format!("unbind_usb_lun failed: {err}"));
+                return Err(err);
+            }
+        }
+        if let Err(err) = backend.remount_readwrite(mount_point) {
+            self.fail_closed(format!("remount_readwrite failed: {err}"));
+            return Err(err);
+        }
+        self.complete_remount()
+    }
+}
+
+/// Real OS storage control interface hooked by `sp16-app` (`sp16-hal-sys`) to perform
+/// real `sync()`, `MS_REMOUNT | MS_RDONLY`, clean `umount2(0)` (never `MNT_DETACH`),
+/// and `S1R72V27` / configfs USB Mass Storage LUN bind/unbind without unsafe code in `sp16-model`.
+pub trait StorageOsBackend {
+    fn sync_all(&mut self) -> Result<(), StorageLeaseError>;
+    fn remount_readonly(&mut self, mount_point: &str) -> Result<(), StorageLeaseError>;
+    fn unmount(
+        &mut self,
+        mount_point: &str,
+        flags: StorageUnmountFlags,
+    ) -> Result<(), StorageLeaseError>;
+    fn bind_usb_lun(&mut self, target: &StorageExportTarget) -> Result<(), StorageLeaseError>;
+    fn unbind_usb_lun(&mut self) -> Result<(), StorageLeaseError>;
+    fn remount_readwrite(&mut self, mount_point: &str) -> Result<(), StorageLeaseError>;
+    fn is_usb_host_configured(&self) -> bool;
+}
+
+/// Deterministic no-op OS backend for desktop simulation (`sp16-sim`) and unit tests.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub struct NoopStorageOsBackend {
+    pub host_configured: bool,
+}
+
+impl StorageOsBackend for NoopStorageOsBackend {
+    fn sync_all(&mut self) -> Result<(), StorageLeaseError> {
+        Ok(())
+    }
+
+    fn remount_readonly(&mut self, _mount_point: &str) -> Result<(), StorageLeaseError> {
+        Ok(())
+    }
+
+    fn unmount(
+        &mut self,
+        _mount_point: &str,
+        flags: StorageUnmountFlags,
+    ) -> Result<(), StorageLeaseError> {
+        if flags.force_detach_mnt_detach {
+            return Err(StorageLeaseError::ForbiddenMntDetach);
+        }
+        Ok(())
+    }
+
+    fn bind_usb_lun(&mut self, _target: &StorageExportTarget) -> Result<(), StorageLeaseError> {
+        Ok(())
+    }
+
+    fn unbind_usb_lun(&mut self) -> Result<(), StorageLeaseError> {
+        Ok(())
+    }
+
+    fn remount_readwrite(&mut self, _mount_point: &str) -> Result<(), StorageLeaseError> {
+        Ok(())
+    }
+
+    fn is_usb_host_configured(&self) -> bool {
+        self.host_configured
+    }
 }
 
 impl Default for StorageLease {
@@ -618,5 +755,27 @@ mod tests {
         );
         lease.set_stage_lock(false);
         assert!(lease.request_usb_export("/dev/sda1", false).is_ok());
+    }
+
+    #[test]
+    fn storage_os_backend_orchestration_and_fail_closed_fault_handling() {
+        let mut lease = StorageLease::new();
+        let mut backend = NoopStorageOsBackend::default();
+
+        // Full safe eject -> USB export -> blocked reclaim while host configured -> clean reclaim.
+        let exported = lease.export_usb_with_backend("/mnt/usb", "/dev/sda1", false, &mut backend);
+        assert!(exported.is_ok());
+        assert_eq!(lease.phase(), StorageLeasePhase::UsbExported);
+
+        backend.host_configured = true;
+        assert_eq!(
+            lease.reclaim_with_backend("/mnt/usb", &mut backend),
+            Err(StorageLeaseError::HostStillConfigured)
+        );
+        assert_eq!(lease.phase(), StorageLeasePhase::UsbExported);
+
+        backend.host_configured = false;
+        assert_eq!(lease.reclaim_with_backend("/mnt/usb", &mut backend), Ok(()));
+        assert_eq!(lease.phase(), StorageLeasePhase::LiveMounted);
     }
 }

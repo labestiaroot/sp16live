@@ -1,0 +1,800 @@
+//! Core 1 background `DiskStreamer` thread (`RtThreadRole::DiskStreamer`, `SCHED_FIFO 45`)
+//! feeding consumer-acked [`StreamRing`]s for long samples (`>= 60 s` @ `44.1 kHz`).
+//!
+//! - **True Chunked File-Backed WAV PCM Streaming (`DISK_STREAM_IO_CHUNK_BYTES = 16 KiB`):**
+//!   Reads RIFF/WAVE headers only (`< 4 KiB`) and streams `U8 / S16 / S24 / S32 / F32 / F64`
+//!   (including `WAVE_FORMAT_EXTENSIBLE`) directly from `std::fs::File` in `16 KiB` chunks on
+//!   Core 1 — NEVER decoding a whole `20+ MiB` WAV file into RAM!
+//! - Uses lock-free `AtomicU32` futex wakeup (`sp16_hal_sys::{sys_futex_wait, sys_futex_wake}`).
+//! - Streams decoded stereo chunks (`L`, `R`) into consumer-acked `StreamRing`s so the Core 3
+//!   audio thread reads lock-free with `0` syscalls and `0` heap allocations and calls `ack()`
+//!   strictly after rendering each block.
+
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+use sp16_dsp::{scrub_f32, SAMPLE_RATE_HZ};
+use sp16_hal_sys::{sys_futex_wait, sys_futex_wake};
+
+use crate::rt::{spawn_rt_thread, RtThreadConfig, RtThreadError, RtThreadRole};
+use crate::sample_io::{decode_audio_file, SampleIoError};
+use crate::stream_ring::StreamRing;
+use crate::voice::{SampleBuffer, DEFAULT_OVERVIEW_BINS};
+
+/// Canonical SP-16 disk-streaming length threshold (`60 s` @ `44.1 kHz` = `2,646,000` frames).
+pub const DISK_STREAM_THRESHOLD_FRAMES: usize = (SAMPLE_RATE_HZ as usize) * 60;
+
+/// Default per-channel `StreamRing` capacity (`16,384` frames ~= `371 ms` @ `44.1 kHz`).
+pub const DEFAULT_STREAM_RING_FRAMES: usize = 16_384;
+
+/// Chunk size filled per background disk-stream refill iteration (`2,048` frames).
+pub const STREAM_REFILL_CHUNK_FRAMES: usize = 2_048;
+
+/// Fixed file I/O read chunk size for true chunked WAV streaming on Core 1 (`16 KiB`).
+pub const DISK_STREAM_IO_CHUNK_BYTES: usize = 16 * 1024;
+
+/// Immutable backing PCM source streamed by [`DiskStreamer`].
+#[derive(Clone, Debug)]
+pub enum DiskStreamSource {
+    /// Pre-decoded stereo PCM vectors (used for tests or memory-backed assets).
+    MemoryStereo { left: Arc<[f32]>, right: Arc<[f32]> },
+    /// Audio file path: WAV PCM/IEEE-float streams directly from `File` in 16 KiB chunks
+    /// (zero full-file RAM decode); non-WAV formats (FLAC/AIFF) fall back cleanly.
+    FilePath(PathBuf),
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum WavSampleEncoding {
+    PcmU8,
+    PcmS16,
+    PcmS24,
+    PcmS32,
+    IeeeF32,
+    IeeeF64,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct WavStreamHeader {
+    data_offset: u64,
+    sample_rate: u32,
+    channels: u16,
+    block_align: usize,
+    bytes_per_sample: usize,
+    encoding: WavSampleEncoding,
+    total_src_frames: usize,
+    total_out_frames: usize,
+}
+
+struct WavFileStream {
+    file: File,
+    hdr: WavStreamHeader,
+    io_buf: Box<[u8]>,
+    chunk_l: Box<[f32]>,
+    chunk_r: Box<[f32]>,
+    resample_buf_l: Box<[f32]>,
+    resample_buf_r: Box<[f32]>,
+    src_frame_pos: usize,
+}
+
+impl WavFileStream {
+    fn open(path: &Path) -> Result<Option<Self>, SampleIoError> {
+        let mut file = File::open(path).map_err(|e| SampleIoError::Io(e.to_string()))?;
+        let file_len = file
+            .metadata()
+            .map_err(|e| SampleIoError::Io(e.to_string()))?
+            .len();
+        if file_len < 44 {
+            return Ok(None);
+        }
+
+        let mut riff = [0u8; 12];
+        file.read_exact(&mut riff)
+            .map_err(|e| SampleIoError::Io(e.to_string()))?;
+        if &riff[0..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
+            return Ok(None);
+        }
+
+        let mut fmt_tag: Option<u16> = None;
+        let mut channels: u16 = 0;
+        let mut sample_rate: u32 = 0;
+        let mut bits_per_sample: u16 = 0;
+        let mut block_align: u16 = 0;
+        let mut ext_subformat: Option<u16> = None;
+        let mut data_offset: Option<u64> = None;
+        let mut data_bytes: u64 = 0;
+
+        let mut pos = 12u64;
+        while pos + 8 <= file_len {
+            file.seek(SeekFrom::Start(pos))
+                .map_err(|e| SampleIoError::Io(e.to_string()))?;
+            let mut chdr = [0u8; 8];
+            if file.read_exact(&mut chdr).is_err() {
+                break;
+            }
+            let chunk_id = [chdr[0], chdr[1], chdr[2], chdr[3]];
+            let chunk_size = u64::from(u32::from_le_bytes([chdr[4], chdr[5], chdr[6], chdr[7]]));
+            let payload_start = pos + 8;
+
+            if &chunk_id == b"fmt " && chunk_size >= 16 {
+                let read_len = chunk_size.min(64) as usize;
+                let mut fbuf = [0u8; 64];
+                file.read_exact(&mut fbuf[..read_len])
+                    .map_err(|e| SampleIoError::Io(e.to_string()))?;
+                fmt_tag = Some(u16::from_le_bytes([fbuf[0], fbuf[1]]));
+                channels = u16::from_le_bytes([fbuf[2], fbuf[3]]);
+                sample_rate = u32::from_le_bytes([fbuf[4], fbuf[5], fbuf[6], fbuf[7]]);
+                block_align = u16::from_le_bytes([fbuf[12], fbuf[13]]);
+                bits_per_sample = u16::from_le_bytes([fbuf[14], fbuf[15]]);
+                if fmt_tag == Some(0xFFFE) && read_len >= 40 {
+                    ext_subformat = Some(u16::from_le_bytes([fbuf[24], fbuf[25]]));
+                }
+            } else if &chunk_id == b"data" {
+                data_offset = Some(payload_start);
+                data_bytes = chunk_size.min(file_len.saturating_sub(payload_start));
+            }
+
+            if fmt_tag.is_some() && data_offset.is_some() {
+                break;
+            }
+
+            let padded = chunk_size + (chunk_size & 1);
+            pos = payload_start.saturating_add(padded);
+        }
+
+        let (Some(raw_tag), Some(d_off)) = (fmt_tag, data_offset) else {
+            return Ok(None);
+        };
+        let eff_tag = if raw_tag == 0xFFFE {
+            match ext_subformat {
+                Some(t) => t,
+                None => return Ok(None),
+            }
+        } else {
+            raw_tag
+        };
+
+        if channels == 0 || channels > 8 || !(4_000..=384_000).contains(&sample_rate) {
+            return Ok(None);
+        }
+
+        let encoding = match (eff_tag, bits_per_sample) {
+            (1, 8) => WavSampleEncoding::PcmU8,
+            (1, 16) => WavSampleEncoding::PcmS16,
+            (1, 24) => WavSampleEncoding::PcmS24,
+            (1, 32) => WavSampleEncoding::PcmS32,
+            (3, 32) => WavSampleEncoding::IeeeF32,
+            (3, 64) => WavSampleEncoding::IeeeF64,
+            _ => return Ok(None),
+        };
+        let bytes_per_sample = usize::from(bits_per_sample / 8);
+        let min_align = usize::from(channels).saturating_mul(bytes_per_sample);
+        let align = usize::from(block_align).max(min_align);
+        if align == 0 || align > DISK_STREAM_IO_CHUNK_BYTES {
+            return Ok(None);
+        }
+
+        let total_src_frames = (data_bytes / (align as u64)) as usize;
+        let total_out_frames = if sample_rate == SAMPLE_RATE_HZ {
+            total_src_frames
+        } else {
+            let ratio = f64::from(SAMPLE_RATE_HZ) / f64::from(sample_rate);
+            ((total_src_frames as f64) * ratio).round() as usize
+        };
+
+        file.seek(SeekFrom::Start(d_off))
+            .map_err(|e| SampleIoError::Io(e.to_string()))?;
+
+        let hdr = WavStreamHeader {
+            data_offset: d_off,
+            sample_rate,
+            channels,
+            block_align: align,
+            bytes_per_sample,
+            encoding,
+            total_src_frames,
+            total_out_frames,
+        };
+
+        let max_io_frames = (DISK_STREAM_IO_CHUNK_BYTES / align).max(1);
+        Ok(Some(Self {
+            file,
+            hdr,
+            io_buf: vec![0u8; DISK_STREAM_IO_CHUNK_BYTES].into_boxed_slice(),
+            chunk_l: vec![0.0f32; max_io_frames.max(STREAM_REFILL_CHUNK_FRAMES)].into_boxed_slice(),
+            chunk_r: vec![0.0f32; max_io_frames.max(STREAM_REFILL_CHUNK_FRAMES)].into_boxed_slice(),
+            resample_buf_l: vec![0.0f32; STREAM_REFILL_CHUNK_FRAMES].into_boxed_slice(),
+            resample_buf_r: vec![0.0f32; STREAM_REFILL_CHUNK_FRAMES].into_boxed_slice(),
+            src_frame_pos: 0,
+        }))
+    }
+
+    #[inline]
+    fn total_out_frames(&self) -> usize {
+        self.hdr.total_out_frames
+    }
+
+    fn seek_out_frame(&mut self, out_frame: usize) {
+        let clamped_out = out_frame.min(self.hdr.total_out_frames);
+        let src_frame = if self.hdr.sample_rate == SAMPLE_RATE_HZ {
+            clamped_out
+        } else {
+            let ratio = f64::from(self.hdr.sample_rate) / f64::from(SAMPLE_RATE_HZ);
+            (((clamped_out as f64) * ratio).floor() as usize).min(self.hdr.total_src_frames)
+        };
+        let byte_off = self
+            .hdr
+            .data_offset
+            .saturating_add((src_frame as u64).saturating_mul(self.hdr.block_align as u64));
+        if self.file.seek(SeekFrom::Start(byte_off)).is_ok() {
+            self.src_frame_pos = src_frame;
+        }
+    }
+
+    #[inline]
+    fn decode_sample(encoding: WavSampleEncoding, raw: &[u8]) -> f32 {
+        let s = match encoding {
+            WavSampleEncoding::PcmU8 => (f32::from(raw[0]) - 128.0) * (1.0 / 128.0),
+            WavSampleEncoding::PcmS16 => {
+                f32::from(i16::from_le_bytes([raw[0], raw[1]])) * (1.0 / 32_768.0)
+            }
+            WavSampleEncoding::PcmS24 => {
+                let sign = if (raw[2] & 0x80) != 0 { 0xFF } else { 0x00 };
+                let v = i32::from_le_bytes([raw[0], raw[1], raw[2], sign]);
+                (v as f32) * (1.0 / 8_388_608.0)
+            }
+            WavSampleEncoding::PcmS32 => {
+                let v = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                (v as f32) * (1.0 / 2_147_483_648.0)
+            }
+            WavSampleEncoding::IeeeF32 => f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+            WavSampleEncoding::IeeeF64 => f64::from_le_bytes([
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            ]) as f32,
+        };
+        scrub_f32(s).clamp(-1.0, 1.0)
+    }
+
+    fn read_src_frames_chunk(&mut self, max_frames: usize) -> usize {
+        let rem_src = self.hdr.total_src_frames.saturating_sub(self.src_frame_pos);
+        if rem_src == 0 || max_frames == 0 {
+            return 0;
+        }
+        let max_by_io = (self.io_buf.len() / self.hdr.block_align).max(1);
+        let want_frames = max_frames
+            .min(rem_src)
+            .min(max_by_io)
+            .min(self.chunk_l.len());
+        let want_bytes = want_frames * self.hdr.block_align;
+
+        let mut read_total = 0usize;
+        while read_total < want_bytes {
+            match self.file.read(&mut self.io_buf[read_total..want_bytes]) {
+                Ok(0) => break,
+                Ok(n) => read_total += n,
+                Err(_) => break,
+            }
+        }
+        let got_frames = read_total / self.hdr.block_align;
+        if got_frames == 0 {
+            return 0;
+        }
+
+        let align = self.hdr.block_align;
+        let ch = usize::from(self.hdr.channels);
+        let bps = self.hdr.bytes_per_sample;
+        let enc = self.hdr.encoding;
+
+        for f in 0..got_frames {
+            let base = f * align;
+            let (l, r) = match ch {
+                1 => {
+                    let s = Self::decode_sample(enc, &self.io_buf[base..base + bps]);
+                    (s, s)
+                }
+                2 => {
+                    let sl = Self::decode_sample(enc, &self.io_buf[base..base + bps]);
+                    let sr = Self::decode_sample(enc, &self.io_buf[base + bps..base + 2 * bps]);
+                    (sl, sr)
+                }
+                n => {
+                    let mut sum_l = 0.0f32;
+                    let mut sum_r = 0.0f32;
+                    let mut lc = 0u32;
+                    let mut rc = 0u32;
+                    for c in 0..n {
+                        let off = base + c * bps;
+                        let s = Self::decode_sample(enc, &self.io_buf[off..off + bps]);
+                        if c % 2 == 0 {
+                            sum_l += s;
+                            lc += 1;
+                        } else {
+                            sum_r += s;
+                            rc += 1;
+                        }
+                    }
+                    let ol = if lc > 0 { sum_l / (lc as f32) } else { 0.0 };
+                    let or = if rc > 0 { sum_r / (rc as f32) } else { ol };
+                    (scrub_f32(ol), scrub_f32(or))
+                }
+            };
+            self.chunk_l[f] = l;
+            self.chunk_r[f] = r;
+        }
+
+        self.src_frame_pos = self.src_frame_pos.saturating_add(got_frames);
+        got_frames
+    }
+
+    /// Read up to `want_out_frames` (`<= STREAM_REFILL_CHUNK_FRAMES`) stereo frames at `44.1 kHz`
+    /// directly from disk in bounded `16 KiB` chunks (zero full-file RAM decode).
+    fn read_out_chunk(&mut self, want_out_frames: usize) -> (&[f32], &[f32]) {
+        let cap = want_out_frames.min(STREAM_REFILL_CHUNK_FRAMES);
+        if cap == 0 {
+            return (&[], &[]);
+        }
+        if self.hdr.sample_rate == SAMPLE_RATE_HZ {
+            let got = self.read_src_frames_chunk(cap);
+            return (&self.chunk_l[..got], &self.chunk_r[..got]);
+        }
+
+        // Chunked linear resampling for non-44.1 kHz WAV streams (bounded constant RAM).
+        let ratio = f64::from(self.hdr.sample_rate) / f64::from(SAMPLE_RATE_HZ);
+        let want_src = (((cap as f64) * ratio).ceil() as usize).saturating_add(2);
+        let got_src = self.read_src_frames_chunk(want_src);
+        if got_src == 0 {
+            return (&[], &[]);
+        }
+        let max_out = (((got_src as f64) / ratio).floor() as usize)
+            .max(1)
+            .min(cap);
+        for o in 0..max_out {
+            let pos = (o as f64) * ratio;
+            let i0 = (pos.floor() as usize).min(got_src - 1);
+            let i1 = (i0 + 1).min(got_src - 1);
+            let frac = (pos - (i0 as f64)) as f32;
+            self.resample_buf_l[o] =
+                scrub_f32(self.chunk_l[i0] + (self.chunk_l[i1] - self.chunk_l[i0]) * frac);
+            self.resample_buf_r[o] =
+                scrub_f32(self.chunk_r[i0] + (self.chunk_r[i1] - self.chunk_r[i0]) * frac);
+        }
+        (
+            &self.resample_buf_l[..max_out],
+            &self.resample_buf_r[..max_out],
+        )
+    }
+}
+
+enum StreamBackend {
+    Memory {
+        left: Arc<[f32]>,
+        right: Arc<[f32]>,
+        len: usize,
+        cursor: usize,
+    },
+    FileWav(Box<WavFileStream>),
+}
+
+impl StreamBackend {
+    fn total_frames(&self) -> usize {
+        match self {
+            Self::Memory { len, .. } => *len,
+            Self::FileWav(w) => w.total_out_frames(),
+        }
+    }
+
+    fn seek_frame(&mut self, frame: usize) {
+        match self {
+            Self::Memory { len, cursor, .. } => {
+                *cursor = frame.min(*len);
+            }
+            Self::FileWav(w) => w.seek_out_frame(frame),
+        }
+    }
+
+    fn push_chunk_into(&mut self, max_frames: usize, shared: &StreamerShared) -> (usize, bool) {
+        match self {
+            Self::Memory {
+                left,
+                right,
+                len,
+                cursor,
+            } => {
+                if *cursor >= *len {
+                    return (0, true);
+                }
+                let chunk = max_frames
+                    .min(STREAM_REFILL_CHUNK_FRAMES)
+                    .min(len.saturating_sub(*cursor));
+                if chunk == 0 {
+                    return (0, *cursor >= *len);
+                }
+                let pl = shared.ring_l.push(&left[*cursor..*cursor + chunk]);
+                let pr = shared.ring_r.push(&right[*cursor..*cursor + chunk]);
+                let pushed = pl.min(pr);
+                *cursor = cursor.saturating_add(pushed);
+                (pushed, *cursor >= *len)
+            }
+            Self::FileWav(wav) => {
+                let (sl, sr) = wav.read_out_chunk(max_frames);
+                if sl.is_empty() {
+                    return (0, true);
+                }
+                let pl = shared.ring_l.push(sl);
+                let pr = shared.ring_r.push(sr);
+                let pushed = pl.min(pr);
+                let at_eof = wav.src_frame_pos >= wav.hdr.total_src_frames;
+                (pushed, at_eof)
+            }
+        }
+    }
+}
+
+struct StreamerShared {
+    ring_l: StreamRing,
+    ring_r: StreamRing,
+    wake_futex: AtomicU32,
+    ready_futex: AtomicU32,
+    playing: AtomicBool,
+    looping: AtomicBool,
+    eof: AtomicBool,
+    shutdown: AtomicBool,
+    seek_requested: AtomicBool,
+    seek_target_frame: AtomicUsize,
+    total_frames: AtomicUsize,
+    streamed_frames: AtomicU64,
+    underrun_count: AtomicU64,
+    file_backed: AtomicBool,
+}
+
+impl StreamerShared {
+    fn new(ring_frames: usize, file_backed: bool) -> Self {
+        Self {
+            ring_l: StreamRing::new_power_of_two(ring_frames),
+            ring_r: StreamRing::new_power_of_two(ring_frames),
+            wake_futex: AtomicU32::new(0),
+            ready_futex: AtomicU32::new(0),
+            playing: AtomicBool::new(false),
+            looping: AtomicBool::new(false),
+            eof: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            seek_requested: AtomicBool::new(false),
+            seek_target_frame: AtomicUsize::new(0),
+            total_frames: AtomicUsize::new(0),
+            streamed_frames: AtomicU64::new(0),
+            underrun_count: AtomicU64::new(0),
+            file_backed: AtomicBool::new(file_backed),
+        }
+    }
+
+    #[inline]
+    fn wake_worker(&self) {
+        self.wake_futex.fetch_add(1, Ordering::AcqRel);
+        let _ = sys_futex_wake(&self.wake_futex, 1);
+    }
+}
+
+/// Failure modes when spawning a [`DiskStreamer`].
+#[derive(Debug)]
+pub enum DiskStreamerError {
+    Spawn(RtThreadError),
+    Decode(SampleIoError),
+}
+
+/// Core 1 background `DiskStreamer` feeding lock-free consumer-acked stereo `StreamRing`s.
+pub struct DiskStreamer {
+    shared: Arc<StreamerShared>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl core::fmt::Debug for DiskStreamer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DiskStreamer")
+            .field("total_frames", &self.total_frames())
+            .field("file_backed", &self.is_file_backed_streaming())
+            .field("playing", &self.is_playing())
+            .field("eof", &self.is_eof())
+            .finish()
+    }
+}
+
+impl DiskStreamer {
+    /// Returns `true` when `frame_count >= DISK_STREAM_THRESHOLD_FRAMES` (`60 s` @ `44.1 kHz`).
+    #[inline]
+    pub const fn should_stream_from_disk(frame_count: usize) -> bool {
+        frame_count >= DISK_STREAM_THRESHOLD_FRAMES
+    }
+
+    /// Spawn a Core 1 `DiskStreamer` thread (`RtThreadRole::DiskStreamer`, `SCHED_FIFO 45`).
+    ///
+    /// For WAV PCM / IEEE-float files, opens `std::fs::File` and streams directly in `16 KiB`
+    /// chunks with **zero full-file RAM decode**. Non-WAV compressed formats (FLAC/AIFF) fall back
+    /// cleanly to `decode_audio_file`.
+    pub fn spawn(source: DiskStreamSource, ring_frames: usize) -> Result<Self, DiskStreamerError> {
+        let (backend, file_backed) = match source {
+            DiskStreamSource::MemoryStereo { left, right } => {
+                let len = left.len().min(right.len());
+                (
+                    StreamBackend::Memory {
+                        left,
+                        right,
+                        len,
+                        cursor: 0,
+                    },
+                    false,
+                )
+            }
+            DiskStreamSource::FilePath(path) => {
+                if let Some(wav_stream) =
+                    WavFileStream::open(&path).map_err(DiskStreamerError::Decode)?
+                {
+                    (StreamBackend::FileWav(Box::new(wav_stream)), true)
+                } else {
+                    let decoded = decode_audio_file(&path).map_err(DiskStreamerError::Decode)?;
+                    let len = decoded.left.len().min(decoded.right.len());
+                    (
+                        StreamBackend::Memory {
+                            left: Arc::from(decoded.left.into_boxed_slice()),
+                            right: Arc::from(decoded.right.into_boxed_slice()),
+                            len,
+                            cursor: 0,
+                        },
+                        false,
+                    )
+                }
+            }
+        };
+
+        let len = backend.total_frames();
+        let shared = Arc::new(StreamerShared::new(ring_frames.max(256), file_backed));
+        shared.total_frames.store(len, Ordering::Release);
+
+        let worker_shared = Arc::clone(&shared);
+        let cfg = RtThreadConfig::for_role(RtThreadRole::DiskStreamer);
+        let handle = spawn_rt_thread(cfg, move |_report| {
+            worker_shared.ready_futex.store(1, Ordering::Release);
+            let _ = sys_futex_wake(&worker_shared.ready_futex, u32::MAX);
+            disk_streamer_loop(&worker_shared, backend);
+        })
+        .map_err(DiskStreamerError::Spawn)?;
+
+        while shared.ready_futex.load(Ordering::Acquire) == 0 {
+            let _ = sys_futex_wait(&shared.ready_futex, 0, Some(10_000));
+        }
+
+        Ok(Self {
+            shared,
+            worker: Some(handle),
+        })
+    }
+
+    /// Open a long WAV file reading ONLY its RAM pre-roll head (`head_frames`, e.g. `16,384`
+    /// frames = `128 KiB`) into a [`SampleBuffer`] and attaching a true chunked file-backed
+    /// [`DiskStreamer`] pre-positioned at `head_frames` — NEVER loading the full file into RAM!
+    pub fn open_wav_with_head(
+        path: PathBuf,
+        head_frames: usize,
+        ring_frames: usize,
+    ) -> Result<SampleBuffer, DiskStreamerError> {
+        let mut head_l = Vec::with_capacity(head_frames.min(DEFAULT_STREAM_RING_FRAMES * 4));
+        let mut head_r = Vec::with_capacity(head_frames.min(DEFAULT_STREAM_RING_FRAMES * 4));
+        if let Some(mut wav) = WavFileStream::open(&path).map_err(DiskStreamerError::Decode)? {
+            let target = head_frames.min(wav.total_out_frames());
+            while head_l.len() < target {
+                let want = (target - head_l.len()).min(STREAM_REFILL_CHUNK_FRAMES);
+                let (sl, sr) = wav.read_out_chunk(want);
+                if sl.is_empty() {
+                    break;
+                }
+                head_l.extend_from_slice(sl);
+                head_r.extend_from_slice(sr);
+            }
+        } else {
+            let decoded = decode_audio_file(&path).map_err(DiskStreamerError::Decode)?;
+            let take = head_frames.min(decoded.left.len()).min(decoded.right.len());
+            head_l.extend_from_slice(&decoded.left[..take]);
+            head_r.extend_from_slice(&decoded.right[..take]);
+        }
+
+        let streamer = Arc::new(Self::spawn(DiskStreamSource::FilePath(path), ring_frames)?);
+        let head_len = head_l.len();
+        streamer.seek_frame(head_len);
+        streamer.start(false);
+
+        Ok(SampleBuffer::from_stereo(&head_l, &head_r)
+            .with_overview_peaks(DEFAULT_OVERVIEW_BINS)
+            .with_disk_streamer(streamer))
+    }
+
+    /// Returns `true` when this streamer reads WAV PCM directly from disk in 16 KiB chunks
+    /// (zero full-file RAM decode).
+    #[inline]
+    pub fn is_file_backed_streaming(&self) -> bool {
+        self.shared.file_backed.load(Ordering::Acquire)
+    }
+
+    /// Start (or resume) background streaming and prefill the consumer-acked ring.
+    pub fn start(&self, looping: bool) {
+        self.shared.looping.store(looping, Ordering::Release);
+        self.shared.eof.store(false, Ordering::Release);
+        self.shared.playing.store(true, Ordering::Release);
+        self.shared.wake_worker();
+    }
+
+    /// Pause background streaming.
+    pub fn stop(&self) {
+        self.shared.playing.store(false, Ordering::Release);
+        self.shared.wake_worker();
+    }
+
+    /// Request lock-free seek to `frame` on the Core 1 streamer thread.
+    pub fn seek_frame(&self, frame: usize) {
+        self.shared
+            .seek_target_frame
+            .store(frame, Ordering::Release);
+        self.shared.eof.store(false, Ordering::Release);
+        self.shared.seek_requested.store(true, Ordering::Release);
+        self.shared.wake_worker();
+    }
+
+    /// RT consumer-side lock-free re-arm (`discard_available` + seek + start, 0 heap allocs).
+    ///
+    /// Called by `GlobalVoicePool` when triggering a voice on a disk-streamed `SampleBuffer`
+    /// so Core 1 prefills from `start_frame` while Core 3 plays the zero-latency RAM head.
+    pub fn rearm_for_voice_rt(&self, start_frame: usize, looping: bool) {
+        let _ = self.shared.ring_l.discard_available();
+        let _ = self.shared.ring_r.discard_available();
+        self.shared.looping.store(looping, Ordering::Release);
+        self.shared
+            .seek_target_frame
+            .store(start_frame, Ordering::Release);
+        self.shared.eof.store(false, Ordering::Release);
+        self.shared.seek_requested.store(true, Ordering::Release);
+        self.shared.playing.store(true, Ordering::Release);
+        self.shared.wake_worker();
+    }
+
+    /// Lock-free RT consumer read into `(out_l, out_r)` followed by explicit `ack()`!
+    ///
+    /// Zero syscalls on fast path; wakes Core 1 streamer via futex when ring drops below 50%.
+    pub fn read_stereo_block(&self, out_l: &mut [f32], out_r: &mut [f32]) -> usize {
+        let want = out_l.len().min(out_r.len());
+        let avail = self
+            .shared
+            .ring_l
+            .available_to_read()
+            .min(self.shared.ring_r.available_to_read());
+        let to_read = want.min(avail);
+        if to_read < want && self.shared.playing.load(Ordering::Acquire) && !self.is_eof() {
+            self.shared.underrun_count.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let rl = self.shared.ring_l.read(&mut out_l[..to_read]);
+        let rr = self.shared.ring_r.read(&mut out_r[..to_read]);
+        let n = rl.min(rr);
+
+        // Zero-fill any tail on underrun/EOF and scrub.
+        for s in &mut out_l[n..want] {
+            *s = 0.0;
+        }
+        for s in &mut out_r[n..want] {
+            *s = 0.0;
+        }
+        for i in 0..n {
+            out_l[i] = scrub_f32(out_l[i]);
+            out_r[i] = scrub_f32(out_r[i]);
+        }
+
+        // Consumer-ack strictly AFTER copying samples out of the ring!
+        let _ = self.shared.ring_l.ack(rl);
+        let _ = self.shared.ring_r.ack(rr);
+
+        if self.shared.ring_l.available_to_read() < self.shared.ring_l.capacity() / 2 {
+            self.shared.wake_worker();
+        }
+        n
+    }
+
+    #[inline]
+    pub fn available_frames(&self) -> usize {
+        self.shared
+            .ring_l
+            .available_to_read()
+            .min(self.shared.ring_r.available_to_read())
+    }
+
+    #[inline]
+    pub fn ring_capacity(&self) -> usize {
+        self.shared.ring_l.capacity()
+    }
+
+    #[inline]
+    pub fn total_frames(&self) -> usize {
+        self.shared.total_frames.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn streamed_frames(&self) -> u64 {
+        self.shared.streamed_frames.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn underrun_count(&self) -> u64 {
+        self.shared.underrun_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_eof(&self) -> bool {
+        self.shared.eof.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_playing(&self) -> bool {
+        self.shared.playing.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for DiskStreamer {
+    fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::Release);
+        self.shared.wake_futex.fetch_add(1, Ordering::AcqRel);
+        let _ = sys_futex_wake(&self.shared.wake_futex, u32::MAX);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn disk_streamer_loop(shared: &StreamerShared, mut backend: StreamBackend) {
+    let len = backend.total_frames();
+
+    loop {
+        if shared.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+
+        if shared.seek_requested.swap(false, Ordering::AcqRel) {
+            let target = shared.seek_target_frame.load(Ordering::Acquire).min(len);
+            backend.seek_frame(target);
+            shared.eof.store(false, Ordering::Release);
+        }
+
+        let playing = shared.playing.load(Ordering::Acquire);
+        let looping = shared.looping.load(Ordering::Acquire);
+
+        if playing && len > 0 {
+            let free = shared
+                .ring_l
+                .free_to_write()
+                .min(shared.ring_r.free_to_write());
+            if free > 0 && !shared.eof.load(Ordering::Acquire) {
+                let want = free.min(STREAM_REFILL_CHUNK_FRAMES);
+                let (pushed, at_eof) = backend.push_chunk_into(want, shared);
+                if pushed > 0 {
+                    shared
+                        .streamed_frames
+                        .fetch_add(pushed as u64, Ordering::Relaxed);
+                }
+                if at_eof {
+                    if looping {
+                        backend.seek_frame(0);
+                    } else {
+                        shared.eof.store(true, Ordering::Release);
+                    }
+                }
+                if pushed > 0 || (at_eof && looping) {
+                    continue;
+                }
+            }
+        }
+
+        let wake_word = shared.wake_futex.load(Ordering::Acquire);
+        if shared.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = sys_futex_wait(&shared.wake_futex, wake_word, Some(5_000));
+    }
+}

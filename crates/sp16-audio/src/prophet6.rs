@@ -7,7 +7,7 @@
 //! - **`256`-sample `Prophet6HandoffFade`**: clickless equal-power handoff across ownership changes.
 //! - **`RED-01` Analog Conditioning**: `0.5f` send attenuation, `-2.1672f` (`180 deg` inverted)
 //!   return recovery, `36`-sample circular lag compensation, and strictly signed ping calibration
-//!   (NEVER `abs()`).
+//!   (NEVER `abs()`), including live real-time hardware audio ping calibration (`start_hardware_ping_cal`).
 
 use sp16_core::{RackId, TrackId};
 use sp16_dsp::{
@@ -21,6 +21,9 @@ pub const PIN133_LOCKED_ZERO: bool = true;
 
 /// Maximum simultaneously active Prophet-6 AFS owners (`WF-16`).
 pub const PROPHET6_MAX_ACTIVE: u8 = 1;
+
+/// Live hardware ping calibration probe length (`512` samples = `8` RT blocks @ `44.1 kHz`).
+pub const P6_PING_CAL_LEN: usize = 512;
 
 /// Circular lag-compensation buffer length (power-of-two `>= 64` covering `P6_LAG_SAMPLES = 36`).
 const LAG_RING_LEN: usize = 64;
@@ -58,6 +61,8 @@ pub struct Prophet6Arbiter {
     owner: Prophet6Owner,
     previous_owner: Prophet6Owner,
     bypassed: bool,
+    drive_norm: f32,
+    drive_gain: f32,
     pin133_locked_zero: bool,
     handoff: Prophet6HandoffFade,
     handoff_count: u64,
@@ -69,6 +74,11 @@ pub struct Prophet6Arbiter {
     sim_return_ring_r: [f32; LAG_RING_LEN],
     sim_write_idx: usize,
     last_ping: Option<Prophet6PingReport>,
+    // Pre-allocated RT live hardware ping calibration buffers (zero RT allocs).
+    ping_cal_active: bool,
+    ping_cal_pos: usize,
+    ping_send_buf: [f32; P6_PING_CAL_LEN],
+    ping_ret_buf: [f32; P6_PING_CAL_LEN],
 }
 
 impl Prophet6Arbiter {
@@ -78,6 +88,8 @@ impl Prophet6Arbiter {
             owner: Prophet6Owner::None,
             previous_owner: Prophet6Owner::None,
             bypassed: false,
+            drive_norm: 0.0,
+            drive_gain: 1.0,
             pin133_locked_zero: PIN133_LOCKED_ZERO,
             handoff: Prophet6HandoffFade::new(),
             handoff_count: 0,
@@ -89,6 +101,10 @@ impl Prophet6Arbiter {
             sim_return_ring_r: [0.0; LAG_RING_LEN],
             sim_write_idx: 0,
             last_ping: None,
+            ping_cal_active: false,
+            ping_cal_pos: 0,
+            ping_send_buf: [0.0; P6_PING_CAL_LEN],
+            ping_ret_buf: [0.0; P6_PING_CAL_LEN],
         }
     }
 
@@ -121,6 +137,27 @@ impl Prophet6Arbiter {
     #[inline]
     pub const fn is_bypassed(&self) -> bool {
         self.bypassed
+    }
+
+    /// Normalized physical Prophet-6 `DRIVE` pot position (`0.0..=1.0`).
+    #[inline]
+    pub const fn drive_norm(&self) -> f32 {
+        self.drive_norm
+    }
+
+    /// Active Prophet-6 send drive multiplier (`1.0 + 3.0 * norm * norm`, `1.0..=4.0`).
+    #[inline]
+    pub const fn drive_gain(&self) -> f32 {
+        self.drive_gain
+    }
+
+    /// Set normalized physical Prophet-6 `DRIVE` pot position (`0.0..=1.0`),
+    /// computing `drive_gain = 1.0 + 3.0 * norm * norm` (`0 dB..+12 dB` analog filter drive).
+    #[inline]
+    pub fn set_drive(&mut self, norm: f32) {
+        let n = scrub_f32(norm).clamp(0.0, 1.0);
+        self.drive_norm = n;
+        self.drive_gain = scrub_f32(1.0 + 3.0 * n * n);
     }
 
     #[inline]
@@ -163,6 +200,75 @@ impl Prophet6Arbiter {
         self.last_ping
     }
 
+    #[inline]
+    pub const fn is_ping_cal_active(&self) -> bool {
+        self.ping_cal_active
+    }
+
+    /// Arm a live real-time hardware ping calibration sequence (`512` samples = `8` blocks,
+    /// deterministic PRBS bipolar impulse train emitted on `p6_send`, correlated strictly
+    /// with signed correlation against `p6_ret` — NEVER `abs()`).
+    pub fn start_hardware_ping_cal(&mut self) {
+        self.ping_cal_active = true;
+        self.ping_cal_pos = 0;
+        self.ping_send_buf.fill(0.0);
+        self.ping_ret_buf.fill(0.0);
+        // Generate deterministic low-crest bipolar MLS/LFSR sequence over samples [16..272]
+        // leaving 240 samples of quiet tail so return lag up to 63 samples is captured cleanly.
+        let mut lfsr: u16 = 0xACE1;
+        for slot in self.ping_send_buf.iter_mut().take(272).skip(16) {
+            let bit = (lfsr ^ (lfsr >> 2) ^ (lfsr >> 3) ^ (lfsr >> 5)) & 1;
+            lfsr = (lfsr >> 1) | (bit << 15);
+            *slot = if (lfsr & 1) != 0 { 0.45 } else { -0.45 };
+        }
+    }
+
+    /// Step one 64-frame block of live hardware ping calibration (`p6_send` out, `p6_ret` in).
+    /// Returns `Some(Prophet6PingReport)` on the final block once calibration completes.
+    pub fn process_ping_cal_block(
+        &mut self,
+        hw_return_l: &[f32; BLOCK_FRAMES],
+        hw_return_r: &[f32; BLOCK_FRAMES],
+        send_out_l: &mut [f32; BLOCK_FRAMES],
+        send_out_r: &mut [f32; BLOCK_FRAMES],
+    ) -> Option<Prophet6PingReport> {
+        if !self.ping_cal_active {
+            return None;
+        }
+        let pos = self.ping_cal_pos;
+        let rem = P6_PING_CAL_LEN.saturating_sub(pos);
+        let n = rem.min(BLOCK_FRAMES);
+
+        send_out_l.fill(0.0);
+        send_out_r.fill(0.0);
+
+        for i in 0..n {
+            let probe = self.ping_send_buf[pos + i];
+            send_out_l[i] = probe;
+            send_out_r[i] = probe;
+            // Record mono sum of hardware return so stereo balance jitter never skews lag.
+            let ret_mono = scrub_f32(0.5 * (scrub_f32(hw_return_l[i]) + scrub_f32(hw_return_r[i])));
+            self.ping_ret_buf[pos + i] = ret_mono;
+        }
+
+        self.ping_cal_pos = pos.saturating_add(n);
+        if self.ping_cal_pos >= P6_PING_CAL_LEN {
+            self.ping_cal_active = false;
+            let report = Self::calibrate_signed_ping(
+                &self.ping_send_buf,
+                &self.ping_ret_buf,
+                LAG_RING_LEN - 1,
+            );
+            self.last_ping = Some(report);
+            if report.inverted_return_valid && report.measured_lag_samples < LAG_RING_LEN {
+                self.lag_samples = report.measured_lag_samples;
+            }
+            Some(report)
+        } else {
+            None
+        }
+    }
+
     /// Transfer exclusive Prophet-6 ownership (`maxActive = 1`), arming a `256`-sample
     /// equal-power [`Prophet6HandoffFade`] whenever ownership changes.
     pub fn claim(&mut self, new_owner: Prophet6Owner) {
@@ -196,6 +302,8 @@ impl Prophet6Arbiter {
         self.sim_return_ring_r.fill(0.0);
         self.sim_write_idx = 0;
         self.handoff.reset();
+        self.ping_cal_active = false;
+        self.ping_cal_pos = 0;
     }
 
     /// Run strictly **signed** ping cross-correlation (`RED-01`: NEVER `abs()`).
@@ -247,8 +355,26 @@ impl Prophet6Arbiter {
         let _ = scrub_stereo_block(out_l, out_r);
     }
 
-    /// Condition a hardware send/return pair (`0.5f` send, `-2.1672f` 180-deg inverted return),
-    /// apply `36`-sample dry lag alignment, and blend across active `256`-sample handoff fades.
+    #[inline]
+    fn apply_drive_to_send(
+        &self,
+        send_l: &mut [f32; BLOCK_FRAMES],
+        send_r: &mut [f32; BLOCK_FRAMES],
+    ) {
+        if self.drive_gain > 1.0 + 1e-6 {
+            let dg = self.drive_gain;
+            for i in 0..BLOCK_FRAMES {
+                let sl = scrub_f32(send_l[i] * dg);
+                let sr = scrub_f32(send_r[i] * dg);
+                send_l[i] = scrub_f32(sl.tanh()).clamp(-1.0, 1.0);
+                send_r[i] = scrub_f32(sr.tanh()).clamp(-1.0, 1.0);
+            }
+        }
+    }
+
+    /// Condition a hardware send/return pair (`0.5f * drive_gain` send, `-2.1672f` 180-deg
+    /// inverted return), apply `36`-sample dry lag alignment, and blend across active `256`-sample
+    /// handoff fades.
     #[allow(clippy::too_many_arguments)]
     pub fn process_hardware_block(
         &mut self,
@@ -263,6 +389,7 @@ impl Prophet6Arbiter {
     ) {
         prepare_send_block(dry_l, send_out_l);
         prepare_send_block(dry_r, send_out_r);
+        self.apply_drive_to_send(send_out_l, send_out_r);
 
         let mut aligned_dry_l = [0.0f32; BLOCK_FRAMES];
         let mut aligned_dry_r = [0.0f32; BLOCK_FRAMES];
@@ -306,8 +433,8 @@ impl Prophet6Arbiter {
     }
 
     /// Process a stereo block in-place for the current owner using an internal unity-calibrated
-    /// analog loopback model (`0.5f` send -> `36`-sample inverted analog return -> `-2.1672f` recovery)
-    /// when external hardware ADC/DAC return streams are not attached (`sp16-sim` / host tests).
+    /// analog loopback model (`0.5f * drive_gain` send -> `36`-sample inverted analog return ->
+    /// `-2.1672f` recovery) when external hardware ADC/DAC return streams are not attached.
     pub fn process_owner_block_in_place(
         &mut self,
         target: Prophet6Owner,
@@ -324,10 +451,11 @@ impl Prophet6Arbiter {
         let mut send_r = [0.0f32; BLOCK_FRAMES];
         prepare_send_block(&dry_l, &mut send_l);
         prepare_send_block(&dry_r, &mut send_r);
+        self.apply_drive_to_send(&mut send_l, &mut send_r);
 
         // Simulate calibrated hardware analog loop: 180-deg phase inversion + insertion loss
-        // (`send * (-1 / (0.5 * 2.1672))` -> exact unity `1.0` after `-2.1672` return recovery)
-        // delayed by `lag_samples` (36 samples).
+        // (`send * (-1 / (0.5 * 2.1672))` -> exact unity `1.0` after `-2.1672` return recovery
+        // when `drive == 0.0`, and warm driven output when `drive > 0.0`), delayed by `lag_samples`.
         let inv_recovery_scale = -(1.0 / (P6_SEND_GAIN * P6_RETURN_GAIN));
         let lag = self.lag_samples.min(LAG_RING_LEN - 1);
         let mut sim_ret_l = [0.0f32; BLOCK_FRAMES];

@@ -910,8 +910,10 @@ fn import_v1_bundle_readonly_preserves_v1_dir_untouched_and_v2_still_rejects_rac
     assert_eq!(after_files, before_files);
 
     // 3. Verify v2 `AtomicFs::load_bundle()` STILL strictly rejects `rack-*.cbor` with `SchemaConflict`!
+    let _dbg = AtomicFs::load_bundle(&v1_dir);
+    eprintln!("INTEG DEBUG load v1_dir: {:?}", _dbg.as_ref().map(|_| "ok").map_err(|e| e.clone()));
     assert_eq!(
-        AtomicFs::load_bundle(&v1_dir).err(),
+        _dbg.err(),
         Some(BundleError::SchemaConflict("rack-01.cbor".to_owned()))
     );
 

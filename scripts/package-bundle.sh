@@ -9,7 +9,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
 BUNDLE_SRC="${REPO_ROOT}/packaging/sp16live-bundle"
 VERIFY_ELF="${REPO_ROOT}/scripts/verify-armhf-elf.sh"
 
-VERSION="${SP16LIVE_VERSION:-1.0.0}"
+VERSION="${SP16LIVE_VERSION:-2.0.0}"
 BINARY_PATH=""
 OUT_DIR=""
 SYSROOT_LIB="${SP16LIVE_SYSROOT_LIB:-}"
@@ -23,6 +23,7 @@ REQUIRED_RUNTIME_LIBS=(
   "libc.so.6"
   "libm.so.6"
   "libgcc_s.so.1"
+  "libstdc++.so.6"
 )
 
 usage() {
@@ -34,11 +35,11 @@ Usage:
 Options:
   -b, --binary <path>        Path to armv7-unknown-linux-gnueabihf release sp16live ELF
   -o, --output <dir>         Output staging directory (creates <dir>/apps/sp16live/)
-  -v, --version <semver>     Release version for SBOM metadata (default: 1.0.0)
-      --auto-sysroot         Auto-bundle the 4 required armhf runtime libs from /usr/arm-linux-gnueabihf/lib
+  -v, --version <semver>     Release version stamped into app.ini & SBOM (default: 2.0.0)
+      --auto-sysroot         Auto-bundle the 5 required armhf runtime libs from /usr/arm-linux-gnueabihf/lib
                              (or --sysroot-lib if provided) into apps/sp16live/lib/
       --sysroot-lib <dir>    Explicit armhf lib/ directory containing ld-linux-armhf.so.3, libc.so.6,
-                             libm.so.6, and libgcc_s.so.1
+                             libm.so.6, libgcc_s.so.1, and libstdc++.so.6
       --verify-qemu          Verify staged bundle via qemu-arm using ONLY its bundled lib/ld-linux-armhf.so.3
       --archive              Also emit reproducible .tar.gz and .zip archives in <output-dir>
       --archive-name <base>  Override archive basename (default: sp16live-v<version>-linux-6.12-armhf)
@@ -186,8 +187,23 @@ APP_DIR="${OUT_DIR}/apps/sp16live"
 rm -rf "${APP_DIR}"
 mkdir -p "${APP_DIR}/bin" "${APP_DIR}/share/alsa"
 
-# Stage BOOT-CONTRACT v0.2 metadata, POSIX launcher, and ALSA initramfs config.
-install -m 0644 "${BUNDLE_SRC}/app.ini" "${APP_DIR}/app.ini"
+# Stage BOOT-CONTRACT v0.2 metadata (with --version stamped into app.ini), launcher, and ALSA config.
+python3 - "${BUNDLE_SRC}/app.ini" "${APP_DIR}/app.ini" "${VERSION}" <<'PY'
+import pathlib
+import re
+import sys
+
+src = pathlib.Path(sys.argv[1])
+dst = pathlib.Path(sys.argv[2])
+ver = sys.argv[3]
+text = src.read_text(encoding="utf-8")
+if re.search(r"^version=.*$", text, flags=re.MULTILINE):
+    text = re.sub(r"^version=.*$", f"version={ver}", text, count=1, flags=re.MULTILINE)
+else:
+    text = text.rstrip("\n") + f"\nversion={ver}\n"
+dst.write_text(text, encoding="utf-8", newline="\n")
+PY
+chmod 0644 "${APP_DIR}/app.ini"
 install -m 0755 "${BUNDLE_SRC}/launch.sh" "${APP_DIR}/launch.sh"
 install -m 0644 "${BUNDLE_SRC}/alsa.conf" "${APP_DIR}/share/alsa/alsa.conf"
 
@@ -220,8 +236,9 @@ fi
 # Verify ARMv7 hard-float ABI, absence of Cortex-A9 hw-div, and ld-linux-armhf.so.3 interpreter.
 bash "${VERIFY_ELF}" "${APP_DIR}/bin/sp16live"
 
-# Bundle ONLY the exact 4 required armhf runtime libraries (dereferencing symlinks with cp -L).
+# Bundle the exact 5 required armhf runtime libraries (dereferencing symlinks with cp -L).
 BUNDLED_RUNTIME_SPECS=()
+DETECTED_GLIBC="none"
 if [ -n "${SYSROOT_LIB}" ]; then
   mkdir -p "${APP_DIR}/lib"
   for lib_name in "${REQUIRED_RUNTIME_LIBS[@]}"; do
@@ -243,25 +260,48 @@ if [ -n "${SYSROOT_LIB}" ]; then
     lib_sha="$(sha256sum "${APP_DIR}/lib/${lib_name}" | awk '{print $1}')"
     BUNDLED_RUNTIME_SPECS+=("${lib_name}:${lib_sha}")
   done
+
+  DETECTED_GLIBC="$(python3 - "${APP_DIR}/lib/libc.so.6" <<'PY'
+import pathlib
+import re
+import sys
+
+data = pathlib.Path(sys.argv[1]).read_bytes()
+m = re.search(rb"GNU C Library \(([^)\x00]+)\)[^\x00]*?release version ([0-9]+\.[0-9]+(?:\.[0-9]+)?)", data)
+if m:
+    distro = m.group(1).decode("ascii", "replace").strip()
+    ver = m.group(2).decode("ascii", "replace").strip()
+    print(f"{ver} ({distro})")
+else:
+    tags = sorted(
+        {t.decode("ascii") for t in re.findall(rb"GLIBC_([0-9]+\.[0-9]+(?:\.[0-9]+)?)", data)},
+        key=lambda s: tuple(int(p) for p in s.split(".")),
+    )
+    print(tags[-1] if tags else "unknown")
+PY
+)"
 fi
 
 BIN_SHA256="$(sha256sum "${APP_DIR}/bin/sp16live" | awk '{print $1}')"
 
 # Generate reproducible, host-path-free SPDX 2.3 JSON SBOM.
-python3 - "${APP_DIR}/SBOM.spdx.json" "${VERSION}" "${BIN_SHA256}" "${EPOCH}" ${BUNDLED_RUNTIME_SPECS[@]+"${BUNDLED_RUNTIME_SPECS[@]}"} <<'PY'
+python3 - "${APP_DIR}/SBOM.spdx.json" "${VERSION}" "${BIN_SHA256}" "${EPOCH}" "${DETECTED_GLIBC}" "${APP_DIR}/lib" ${BUNDLED_RUNTIME_SPECS[@]+"${BUNDLED_RUNTIME_SPECS[@]}"} <<'PY'
 from __future__ import annotations
 
 import datetime
 import json
 import os
 import pathlib
+import re
 import sys
 
 out_path = pathlib.Path(sys.argv[1])
 version = sys.argv[2]
 bin_sha256 = sys.argv[3]
 epoch = int(sys.argv[4])
-bundled_runtime_specs = sys.argv[5:]
+detected_glibc = sys.argv[5]
+lib_dir = pathlib.Path(sys.argv[6])
+bundled_runtime_specs = sys.argv[7:]
 
 created = datetime.datetime.fromtimestamp(epoch, tz=datetime.timezone.utc).strftime(
     "%Y-%m-%dT%H:%M:%SZ"
@@ -300,30 +340,73 @@ NATIVE_LIBS: tuple[tuple[str, str, str, str], ...] = (
     ),
 )
 
+glibc_ver = detected_glibc if detected_glibc not in ("", "none") else "armhf-sysroot"
+if "Ubuntu" in glibc_ver:
+    glibc_supplier = "Organization: GNU C Library (glibc) / Ubuntu armhf cross-sysroot"
+    gcc_supplier = "Organization: GNU Compiler Collection (GCC) / Ubuntu armhf cross-sysroot"
+elif "Debian" in glibc_ver:
+    glibc_supplier = "Organization: GNU C Library (glibc) / Debian armhf cross-sysroot"
+    gcc_supplier = "Organization: GNU Compiler Collection (GCC) / Debian armhf cross-sysroot"
+else:
+    glibc_supplier = "Organization: GNU C Library (glibc) / armhf sysroot"
+    gcc_supplier = "Organization: GNU Compiler Collection (GCC) / armhf sysroot"
+
+
+def detect_runtime_version(filename: str) -> str:
+    if filename in ("ld-linux-armhf.so.3", "libc.so.6", "libm.so.6"):
+        return glibc_ver
+    so_path = lib_dir / filename
+    if not so_path.is_file():
+        return "armhf-sysroot"
+    data = so_path.read_bytes()
+    if filename == "libstdc++.so.6":
+        tags = sorted(
+            {t.decode("ascii") for t in re.findall(rb"GLIBCXX_([0-9]+\.[0-9]+(?:\.[0-9]+)?)", data)},
+            key=lambda s: tuple(int(p) for p in s.split(".")),
+        )
+        return f"GLIBCXX_{tags[-1]}" if tags else "armhf-sysroot"
+    if filename == "libgcc_s.so.1":
+        m = re.search(rb"GCC: \([^)\x00]+\) ([0-9]+\.[0-9]+(?:\.[0-9]+)?)", data)
+        if m:
+            return f"GCC-{m.group(1).decode('ascii', 'replace')}"
+        tags = sorted(
+            {t.decode("ascii") for t in re.findall(rb"GCC_([0-9]+\.[0-9]+(?:\.[0-9]+)?)", data)},
+            key=lambda s: tuple(int(p) for p in s.split(".")),
+        )
+        return f"GCC_{tags[-1]}" if tags else "armhf-sysroot"
+    return "armhf-sysroot"
+
+
 RUNTIME_LIB_META: dict[str, tuple[str, str, str, str]] = {
     "ld-linux-armhf.so.3": (
         "SPDXRef-Package-runtime-ld-linux-armhf",
         "LGPL-2.1-or-later",
-        "Organization: GNU C Library (glibc) / Debian armhf",
+        glibc_supplier,
         "Bundled armhf ELF dynamic linker/loader for self-contained Linux 6.12 initramfs execution",
     ),
     "libc.so.6": (
         "SPDXRef-Package-runtime-libc6",
         "LGPL-2.1-or-later",
-        "Organization: GNU C Library (glibc) / Debian armhf",
+        glibc_supplier,
         "Bundled armhf GNU C Library runtime (libc.so.6)",
     ),
     "libm.so.6": (
         "SPDXRef-Package-runtime-libm6",
         "LGPL-2.1-or-later",
-        "Organization: GNU C Library (glibc) / Debian armhf",
+        glibc_supplier,
         "Bundled armhf GNU C Math Library runtime (libm.so.6)",
     ),
     "libgcc_s.so.1": (
         "SPDXRef-Package-runtime-libgcc-s1",
         "GPL-3.0-or-later WITH GCC-exception-3.1",
-        "Organization: GNU Compiler Collection (GCC) / Debian armhf",
+        gcc_supplier,
         "Bundled armhf GCC low-level runtime support library (libgcc_s.so.1)",
+    ),
+    "libstdc++.so.6": (
+        "SPDXRef-Package-runtime-libstdcxx6",
+        "GPL-3.0-or-later WITH GCC-exception-3.1",
+        gcc_supplier,
+        "Bundled armhf GNU Standard C++ Library runtime (libstdc++.so.6, for C++ CLAP plugins)",
     ),
 }
 
@@ -408,7 +491,7 @@ for spec in bundled_runtime_specs:
         {
             "SPDXID": spdx_id,
             "name": lib_name,
-            "versionInfo": "armhf-sysroot",
+            "versionInfo": detect_runtime_version(lib_name),
             "downloadLocation": "NOASSERTION",
             "filesAnalyzed": False,
             "licenseConcluded": lib_license,
@@ -441,6 +524,8 @@ relationships: list[object] = [
     },
     # Direct and transitive acyclic workspace runtime dependencies of sp16-app / sp16live.
     ("SPDXRef-Package-sp16-app", "DEPENDS_ON", "SPDXRef-Package-sp16-core"),
+    ("SPDXRef-Package-sp16-app", "DEPENDS_ON", "SPDXRef-Package-sp16-dsp"),
+    ("SPDXRef-Package-sp16-app", "DEPENDS_ON", "SPDXRef-Package-sp16-seq"),
     ("SPDXRef-Package-sp16-app", "DEPENDS_ON", "SPDXRef-Package-sp16-model"),
     ("SPDXRef-Package-sp16-app", "DEPENDS_ON", "SPDXRef-Package-sp16-ui"),
     ("SPDXRef-Package-sp16-app", "DEPENDS_ON", "SPDXRef-Package-sp16-render"),
@@ -592,4 +677,4 @@ PY
   )
 fi
 
-echo "package-bundle: PASS (${APP_DIR}, version=${VERSION}, libs=${#BUNDLED_RUNTIME_SPECS[@]}, sha256=${BIN_SHA256})"
+echo "package-bundle: PASS (${APP_DIR}, version=${VERSION}, libs=${#BUNDLED_RUNTIME_SPECS[@]}, glibc=${DETECTED_GLIBC}, sha256=${BIN_SHA256})"
