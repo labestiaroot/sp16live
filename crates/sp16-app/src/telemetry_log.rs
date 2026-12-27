@@ -16,7 +16,7 @@
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::Arc;
@@ -283,17 +283,51 @@ impl Default for TelemetryChannel {
 
 /// Validates a telemetry output directory against the `ZERO-FLASH` hardware invariant.
 ///
-/// Refuses `/dev/mtd*`, `/dev/ubi*`, `/dev/mmcblk0*`, `/boot`, `/sys`, `/proc`,
-/// and empty paths.
+/// Refuses `/dev/mtd*`, `/dev/ubi*`, `/dev/mmcblk0*`, `/dev/subucom_spi0.0`,
+/// `/dev/ttymxc1`, `/dev/watchdog`, `/dev/mem`, `/boot`, `/sys`, `/proc`, empty paths,
+/// any `..` (`Component::ParentDir`) traversal, any symlink in the path, and any forbidden
+/// target reached through canonicalization.
 pub fn validate_telemetry_dir(path: &Path) -> Result<(), &'static str> {
     if path.as_os_str().is_empty() {
         return Err("telemetry directory path is empty");
     }
 
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err("telemetry directory path must not contain '..' traversal");
+    }
+
     let Some(raw) = path.to_str() else {
         return Err("telemetry directory path is not valid UTF-8");
     };
+    validate_telemetry_raw_path(path, raw)?;
 
+    // Reject symlinks at the target or any existing ancestor component (including dangling
+    // symlinks) so symlink traversal cannot escape into `/dev/mtd*`, `/boot`, `/sys`, etc.
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component.as_os_str());
+        if let Ok(meta) = fs::symlink_metadata(&prefix) {
+            if meta.file_type().is_symlink() {
+                return Err("telemetry directory path must not traverse symlinks");
+            }
+        }
+    }
+
+    // Canonicalize the target when it exists and re-validate the resolved path as well.
+    if let Ok(canonical) = fs::canonicalize(path) {
+        let Some(canonical_raw) = canonical.to_str() else {
+            return Err("telemetry directory canonical path is not valid UTF-8");
+        };
+        validate_telemetry_raw_path(&canonical, canonical_raw)?;
+    }
+
+    Ok(())
+}
+
+fn validate_telemetry_raw_path(path: &Path, raw: &str) -> Result<(), &'static str> {
     const FORBIDDEN_RAW_PREFIXES: &[&str] = &[
         "/dev/mtd",
         "/dev/ubi",
@@ -315,7 +349,6 @@ pub fn validate_telemetry_dir(path: &Path) -> Result<(), &'static str> {
             return Err("telemetry directory violates ZERO-FLASH (/boot, /sys, /proc forbidden)");
         }
     }
-
     Ok(())
 }
 
@@ -704,6 +737,39 @@ mod tests {
 
         assert!(validate_telemetry_dir(Path::new("/tmp/sp16live-logs")).is_ok());
         assert!(validate_telemetry_dir(Path::new("/mnt/usb/sp16live/logs")).is_ok());
+    }
+
+    #[test]
+    fn traversal_and_symlink_paths_are_rejected() {
+        // Relative and absolute ParentDir traversal must never bypass ZERO-FLASH.
+        for bad in [
+            "..",
+            "../../dev/mtd0",
+            "/tmp/../dev/mtd0",
+            "/tmp/logs/../../boot",
+            "logs/../sys/class/backlight",
+        ] {
+            assert!(
+                validate_telemetry_dir(Path::new(bad)).is_err(),
+                "traversal path '{bad}' must be rejected"
+            );
+        }
+
+        // Symlink target (dangling or live) and symlinked parent must be rejected.
+        let base = unique_temp_dir("symlink");
+        assert!(fs::create_dir_all(&base).is_ok());
+        let evil_link = base.join("evil-device");
+        let evil_dir_link = base.join("evil-dir");
+        std::os::unix::fs::symlink("/dev/mtd0", &evil_link).ok();
+        std::os::unix::fs::symlink("/dev", &evil_dir_link).ok();
+        assert!(validate_telemetry_dir(&evil_link).is_err());
+        assert!(validate_telemetry_dir(&evil_dir_link.join("mtd0")).is_err());
+
+        // A regular directory under a non-symlink temp root remains accepted.
+        let ok_dir = base.join("logs");
+        assert!(validate_telemetry_dir(&ok_dir).is_ok());
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -85,6 +85,8 @@ pub struct MidiConfig {
     pub usb_b_out: bool,
     pub clock_tx: bool,
     pub clock_rx: bool,
+    pub transport_tx: bool,
+    pub transport_rx: bool,
 }
 
 impl MidiConfig {
@@ -96,6 +98,8 @@ impl MidiConfig {
             usb_b_out: true,
             clock_tx: false,
             clock_rx: false,
+            transport_tx: true,
+            transport_rx: true,
         }
     }
 }
@@ -457,6 +461,7 @@ mod tests {
         let midi = MidiConfig::default();
         assert!(midi.din_in && midi.din_out && midi.usb_b_in && midi.usb_b_out);
         assert!(!midi.clock_tx && !midi.clock_rx);
+        assert!(midi.transport_tx && midi.transport_rx);
 
         let sc = ScaleChordConfig {
             enabled: true,

@@ -574,6 +574,7 @@ fn run_16rack_soak(
                     touch_strip: 0.0,
                     macro1: 0.5,
                     macro2: 0.25,
+                    macro3: 0.5,
                 },
             );
         }

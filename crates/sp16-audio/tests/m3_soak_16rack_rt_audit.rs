@@ -198,6 +198,7 @@ fn m3_soak_10000_blocks_16_racks_concurrent_zero_xruns_zero_allocs_clean_audio_a
                 touch_strip: 0.40,
                 macro1: 0.30,
                 macro2: 0.10,
+                macro3: 0.0,
             },
         );
     }

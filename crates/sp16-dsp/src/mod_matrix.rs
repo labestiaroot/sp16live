@@ -134,6 +134,7 @@ pub struct ModSourcesInput {
     pub touch_strip: f32,
     pub macro1: f32,
     pub macro2: f32,
+    pub macro3: f32,
 }
 
 impl ModSourcesInput {
@@ -145,6 +146,7 @@ impl ModSourcesInput {
         touch_strip: 0.0,
         macro1: 0.0,
         macro2: 0.0,
+        macro3: 0.0,
     };
 
     /// Construct from a 7-element array ordered by [`ModSource::ALL`].
@@ -158,6 +160,7 @@ impl ModSourcesInput {
             touch_strip: values[4],
             macro1: values[5],
             macro2: values[6],
+            macro3: 0.0,
         }
     }
 

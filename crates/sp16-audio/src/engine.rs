@@ -626,6 +626,7 @@ impl ForkJoinTask for RackParallelTask {
                                         touch_strip,
                                         macro1: manual_inputs.macro1,
                                         macro2: manual_inputs.macro2,
+                                        macro3: manual_inputs.macro3,
                                     }
                                 };
 
@@ -2362,17 +2363,32 @@ impl AudioEngine {
     pub fn apply_command(&mut self, cmd: RtCommand) {
         match cmd {
             RtCommand::Play => {
+                self.seq.reset_transport();
                 self.seq.play();
                 let beats_16th = ((self.seq.global_tick / (u64::from(PPQ) / 4)) & 0x3FFF) as u16;
                 self.emit_midi(MidiOutEvent::SongPositionPointer { beats_16th });
                 self.emit_midi(MidiOutEvent::Start);
             }
+            RtCommand::Continue => {
+                if !self.seq.playing {
+                    self.seq.play();
+                }
+                self.emit_midi(MidiOutEvent::Continue);
+            }
             RtCommand::Stop => {
                 self.seq.stop();
+                self.seq.reset_transport();
                 let _ = self
                     .note_off_scheduler
                     .drain_all(&mut self.due_note_offs_scratch);
                 self.emit_midi(MidiOutEvent::Stop);
+            }
+            RtCommand::SetSongPosition { beats_16th } => {
+                let ticks = u64::from(beats_16th.min(0x3FFF)) * (u64::from(PPQ) / 4);
+                let was_playing = self.seq.playing;
+                self.seq.reset_transport();
+                self.seq.global_tick = ticks;
+                self.seq.playing = was_playing;
             }
             RtCommand::SetBpmX100(bpm) => self.seq.set_bpm_x100(bpm),
             RtCommand::Panic => {
@@ -3989,6 +4005,7 @@ impl AudioEngine {
             xrun_count: self.governor.xrun_count(),
             budget_state: self.governor.state(),
             blocks_processed: self.blocks_processed,
+            global_tick: self.seq.global_tick,
             racks_processed_blocks: self.racks_processed_blocks,
             last_eq_spectrum: self.last_eq_spectrum,
             focused_fx_visual: self.last_fx_visual,

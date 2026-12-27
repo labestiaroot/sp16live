@@ -10,8 +10,8 @@
 //! - Zero heap allocation and zero unchecked slicing (`parse_packet` is fuzz-resistant
 //!   against empty, truncated, malformed, or oversized UDP datagrams).
 //! - `SyncGuard` defaults to `stage_lock = true` and `sync_guard_enabled = true`,
-//!   rejecting accidental tempo/transport hijacks, out-of-range BPMs (`< 20.0` or
-//!   `> 300.0` BPM), sudden `> ±15.0` BPM spikes, and UDP floods (`> 200 pkt / 5 ms`).
+//!   rejecting accidental tempo/transport hijacks, out-of-range BPMs (`< 40.0` or
+//!   `> 220.0` BPM), sudden `> 15%` relative jumps, and UDP floods (`> 200 pkt / 5 ms`).
 
 /// Pioneer Pro DJ Link 10-byte protocol magic header (`"Qspt1WmJOL"`).
 pub const PRO_DJ_LINK_MAGIC: &[u8; 10] = b"Qspt1WmJOL";
@@ -53,12 +53,12 @@ pub const PRO_DJ_LINK_STATUS_FLAG_PLAYING: u8 = 0x40;
 /// Status flags bitmask (`0x89`) indicating deck is current Tempo Master.
 pub const PRO_DJ_LINK_STATUS_FLAG_MASTER: u8 = 0x20;
 
-/// Minimum guarded BPM in hundredths (`20.00 BPM`).
-pub const SYNC_GUARD_MIN_BPM_X100: u16 = 2_000;
-/// Maximum guarded BPM in hundredths (`300.00 BPM`).
-pub const SYNC_GUARD_MAX_BPM_X100: u16 = 30_000;
-/// Maximum single-step BPM delta allowed when `SYNC_GUARD` is active (`±15.00 BPM`).
-pub const SYNC_GUARD_MAX_STEP_BPM_X100: u16 = 1_500;
+/// Minimum guarded BPM in hundredths (`40.00 BPM`, `TM-V3-12`).
+pub const SYNC_GUARD_MIN_BPM_X100: u16 = 4_000;
+/// Maximum guarded BPM in hundredths (`220.00 BPM`, `TM-V3-12`).
+pub const SYNC_GUARD_MAX_BPM_X100: u16 = 22_000;
+/// Maximum allowed single-step relative BPM jump percentage (`<= 15%` of current BPM).
+pub const SYNC_GUARD_MAX_STEP_PERCENT: u16 = 15;
 
 /// Maximum Pro DJ Link packets accepted per flood window (`TM-V3-12`: `<= 200 pkt / 5 ms`).
 pub const PRO_DJ_LINK_FLOOD_MAX_PKTS: u16 = 200;
@@ -140,9 +140,9 @@ pub enum ProDjLinkError {
 pub enum SyncGuardError {
     /// `STAGE_LOCK = true` blocked an external tempo or transport mutation.
     StageLocked,
-    /// Incoming BPM is outside the permitted range (`< 20.0` / `> 300.0` BPM, or `0`/`0xFFFF`).
+    /// Incoming BPM is outside the permitted range (`< 40.0` / `> 220.0` BPM, or `0`/`0xFFFF`).
     BpmOutOfRange { bpm_x100: u16 },
-    /// Incoming BPM deviates by more than `±15.00 BPM` from the current tempo while `SYNC_GUARD` is enabled.
+    /// Incoming BPM deviates by more than `15%` from the current tempo while `SYNC_GUARD` is enabled.
     BpmJumpRejected {
         current_bpm_x100: u16,
         incoming_bpm_x100: u16,
@@ -507,8 +507,8 @@ pub fn encode_status_packet(
 /// Defaults to `stage_lock = true` and `sync_guard_enabled = true`:
 /// - When `stage_lock == true`, all incoming network tempo changes and transport hijacks are
 ///   rejected with [`SyncGuardError::StageLocked`].
-/// - When `sync_guard_enabled == true`, incoming BPM values outside `20.00..=300.00` BPM or
-///   jumping by more than `±15.00` BPM from the current tempo are rejected.
+/// - When `sync_guard_enabled == true`, incoming BPM values outside `40.00..=220.00` BPM or
+///   jumping by more than `15%` from the current tempo are rejected.
 /// - Enforces `<= 200 pkt / 5 ms` flood capping via [`SyncGuard::check_packet_rate`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct SyncGuard {
@@ -517,13 +517,12 @@ pub struct SyncGuard {
     stage_lock: bool,
     min_bpm_x100: u16,
     max_bpm_x100: u16,
-    max_step_bpm_x100: u16,
     window_start_us: Option<u64>,
     window_packets: u16,
 }
 
 impl SyncGuard {
-    /// Creates a `SyncGuard` initialized to `initial_bpm_x100` (clamped into `20.00..=300.00 BPM`),
+    /// Creates a `SyncGuard` initialized to `initial_bpm_x100` (clamped into `40.00..=220.00 BPM`),
     /// with both `SYNC_GUARD` and `STAGE_LOCK` enabled by default.
     #[inline]
     pub const fn new(initial_bpm_x100: u16) -> Self {
@@ -540,7 +539,6 @@ impl SyncGuard {
             stage_lock: true,
             min_bpm_x100: SYNC_GUARD_MIN_BPM_X100,
             max_bpm_x100: SYNC_GUARD_MAX_BPM_X100,
-            max_step_bpm_x100: SYNC_GUARD_MAX_STEP_BPM_X100,
             window_start_us: None,
             window_packets: 0,
         }
@@ -618,7 +616,10 @@ impl SyncGuard {
             }
 
             let delta_x100 = incoming_bpm_x100.abs_diff(self.current_bpm_x100);
-            if delta_x100 > self.max_step_bpm_x100 {
+            let max_step_x100 = ((u32::from(self.current_bpm_x100)
+                * u32::from(SYNC_GUARD_MAX_STEP_PERCENT))
+                / 100) as u16;
+            if delta_x100 > max_step_x100 {
                 return Err(SyncGuardError::BpmJumpRejected {
                     current_bpm_x100: self.current_bpm_x100,
                     incoming_bpm_x100,
@@ -667,6 +668,16 @@ impl SyncGuard {
         now_us: u64,
     ) -> Result<Option<u16>, SyncGuardError> {
         self.check_packet_rate(now_us)?;
+        self.evaluate_packet_after_rate(packet)
+    }
+
+    /// Evaluates a parsed packet after the caller has already consumed the datagram's flood
+    /// budget via [`Self::check_packet_rate`] (including malformed datagrams rejected before
+    /// `parse_packet`).
+    pub fn evaluate_packet_after_rate(
+        &mut self,
+        packet: &ProDjLinkPacket,
+    ) -> Result<Option<u16>, SyncGuardError> {
         match *packet {
             ProDjLinkPacket::KeepAlive { .. } => Ok(None),
             ProDjLinkPacket::Beat { bpm_x100, .. } => self.evaluate_bpm(bpm_x100).map(Some),
@@ -864,11 +875,13 @@ mod tests {
     }
 
     #[test]
-    fn sync_guard_enforces_stage_lock_bpm_bounds_step_clamp_and_flood_limit() {
+    fn sync_guard_enforces_stage_lock_bpm_bounds_relative_jump_and_flood_limit() {
         let mut guard = SyncGuard::new(12_000);
         assert!(guard.is_stage_locked());
         assert!(guard.is_sync_guard_enabled());
         assert_eq!(guard.current_bpm_x100(), 12_000);
+        assert_eq!(SYNC_GUARD_MIN_BPM_X100, 4_000);
+        assert_eq!(SYNC_GUARD_MAX_BPM_X100, 22_000);
 
         // STAGE_LOCK = true blocks external tempo and transport hijack.
         assert_eq!(guard.evaluate_bpm(12_100), Err(SyncGuardError::StageLocked));
@@ -890,43 +903,52 @@ mod tests {
         guard.set_stage_lock(false);
         assert_eq!(guard.allow_transport_change(), Ok(()));
 
-        // Within ±15.00 BPM step -> accepted.
-        assert_eq!(guard.evaluate_bpm(13_500), Ok(13_500));
-        assert_eq!(guard.current_bpm_x100(), 13_500);
+        // Relative jump <= 15% of current tempo -> accepted (12_000 * 15 / 100 = 1_800).
+        assert_eq!(guard.evaluate_bpm(13_800), Ok(13_800));
+        assert_eq!(guard.current_bpm_x100(), 13_800);
 
-        // Sudden > ±15.00 BPM jump spike -> rejected, baseline preserved.
+        // Sudden > 15% relative jump -> rejected, baseline preserved (13_800 * 15 / 100 = 2_070).
         assert_eq!(
-            guard.evaluate_bpm(15_001),
+            guard.evaluate_bpm(15_871),
             Err(SyncGuardError::BpmJumpRejected {
-                current_bpm_x100: 13_500,
-                incoming_bpm_x100: 15_001,
-                delta_x100: 1_501,
+                current_bpm_x100: 13_800,
+                incoming_bpm_x100: 15_871,
+                delta_x100: 2_071,
             })
         );
         assert_eq!(
-            guard.evaluate_bpm(11_999),
+            guard.evaluate_bpm(11_729),
             Err(SyncGuardError::BpmJumpRejected {
-                current_bpm_x100: 13_500,
-                incoming_bpm_x100: 11_999,
-                delta_x100: 1_501,
+                current_bpm_x100: 13_800,
+                incoming_bpm_x100: 11_729,
+                delta_x100: 2_071,
             })
         );
-        assert_eq!(guard.current_bpm_x100(), 13_500);
+        assert_eq!(guard.current_bpm_x100(), 13_800);
+        assert_eq!(guard.evaluate_bpm(15_870), Ok(15_870));
 
-        // Out-of-range (< 20.00 BPM or > 300.00 BPM or 0xFFFF sentinel) rejected.
+        // Out-of-range (< 40.00 BPM or > 220.00 BPM or 0xFFFF sentinel) rejected.
         assert_eq!(
-            guard.evaluate_bpm(1_999),
-            Err(SyncGuardError::BpmOutOfRange { bpm_x100: 1_999 })
+            guard.evaluate_bpm(3_999),
+            Err(SyncGuardError::BpmOutOfRange { bpm_x100: 3_999 })
         );
         assert_eq!(
-            guard.evaluate_bpm(30_001),
-            Err(SyncGuardError::BpmOutOfRange { bpm_x100: 30_001 })
+            guard.evaluate_bpm(22_001),
+            Err(SyncGuardError::BpmOutOfRange { bpm_x100: 22_001 })
         );
         assert_eq!(
             guard.evaluate_bpm(PRO_DJ_LINK_UNKNOWN_BPM_X100),
             Err(SyncGuardError::BpmOutOfRange {
                 bpm_x100: PRO_DJ_LINK_UNKNOWN_BPM_X100
             })
+        );
+        assert_eq!(
+            guard.set_current_bpm_x100(3_999),
+            Err(SyncGuardError::BpmOutOfRange { bpm_x100: 3_999 })
+        );
+        assert_eq!(
+            guard.set_current_bpm_x100(22_001),
+            Err(SyncGuardError::BpmOutOfRange { bpm_x100: 22_001 })
         );
 
         // Explicitly unlocking SYNC_GUARD allows large BPM steps & extended tempos (still rejects 0/0xFFFF).

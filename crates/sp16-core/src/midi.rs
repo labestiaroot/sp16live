@@ -34,6 +34,8 @@ pub enum MidiMessage {
     Start,
     Continue,
     Stop,
+    /// MIDI Song Position Pointer (`0xF2`, `14`-bit count of `16th` notes).
+    SongPositionPointer { beats_16th: u16 },
 }
 
 impl MidiMessage {
@@ -60,6 +62,8 @@ pub struct RawMidiParser {
     data0: u8,
     data_count: u8,
     in_sysex: bool,
+    /// Pending System Common `0xF2` Song Position Pointer expecting 2 data bytes.
+    pending_spp: bool,
 }
 
 impl RawMidiParser {
@@ -70,6 +74,7 @@ impl RawMidiParser {
             data0: 0,
             data_count: 0,
             in_sysex: false,
+            pending_spp: false,
         }
     }
 
@@ -80,6 +85,7 @@ impl RawMidiParser {
         self.data0 = 0;
         self.data_count = 0;
         self.in_sysex = false;
+        self.pending_spp = false;
     }
 
     #[inline]
@@ -115,6 +121,7 @@ impl RawMidiParser {
             self.data_count = 0;
             self.data0 = 0;
 
+            self.pending_spp = false;
             return match byte {
                 // SysEx Start: enters discard mode and cancels running status.
                 0xF0 => {
@@ -128,8 +135,15 @@ impl RawMidiParser {
                     self.running_status = None;
                     None
                 }
-                // Other System Common (`0xF1..=0xF6`): cancels running status & ends unclosed SysEx.
-                0xF1..=0xF6 => {
+                // Song Position Pointer (`0xF2`): 2 data bytes, cancels running status.
+                0xF2 => {
+                    self.in_sysex = false;
+                    self.running_status = None;
+                    self.pending_spp = true;
+                    None
+                }
+                // Other System Common (`0xF1`, `0xF3..=0xF6`): cancel running status & end SysEx.
+                0xF1 | 0xF3..=0xF6 => {
                     self.in_sysex = false;
                     self.running_status = None;
                     None
@@ -147,6 +161,21 @@ impl RawMidiParser {
         // Data byte (`0x00..=0x7F`).
         if self.in_sysex {
             return None;
+        }
+
+        if self.pending_spp {
+            if self.data_count == 0 {
+                self.data0 = byte & 0x7F;
+                self.data_count = 1;
+                return None;
+            }
+            self.data_count = 0;
+            self.pending_spp = false;
+            let msb = u16::from(byte & 0x7F);
+            let lsb = u16::from(self.data0);
+            return Some(MidiMessage::SongPositionPointer {
+                beats_16th: (msb << 7) | lsb,
+            });
         }
 
         let status = self.running_status?;
@@ -485,11 +514,48 @@ mod tests {
             })
         );
 
-        // System Common (0xF2 SPP) cancels running status and discards its data bytes cleanly.
+        // System Common (0xF2 SPP) cancels running status and parses 2 data bytes (LSB, MSB).
+        assert_eq!(p.feed(0xB0), None);
+        assert_eq!(p.running_status(), Some(0xB0));
         assert_eq!(p.feed(0xF2), None);
         assert_eq!(p.running_status(), None);
         assert_eq!(p.feed(0x01), None);
-        assert_eq!(p.feed(0x02), None);
+        assert_eq!(
+            p.feed(0x02),
+            Some(MidiMessage::SongPositionPointer {
+                beats_16th: 0x101
+            })
+        );
+        // Running status remains cancelled after SPP: orphan data bytes are ignored.
+        assert_eq!(p.feed(0x10), None);
+        assert_eq!(p.feed(0x20), None);
+    }
+
+    #[test]
+    fn parser_parses_spp_with_interleaved_realtime_and_cancels_on_status() {
+        let mut p = RawMidiParser::new();
+        assert_eq!(p.feed(0xF2), None);
+        assert_eq!(p.feed(60), None);
+        assert_eq!(p.feed(0xF8), Some(MidiMessage::Clock)); // realtime interleaved mid-SPP
+        assert_eq!(
+            p.feed(127),
+            Some(MidiMessage::SongPositionPointer {
+                beats_16th: (127 << 7) | 60
+            })
+        );
+        // Incomplete SPP cancelled by a channel status byte.
+        assert_eq!(p.feed(0xF2), None);
+        assert_eq!(p.feed(1), None);
+        assert_eq!(p.feed(0x90), None);
+        assert_eq!(p.feed(60), None);
+        assert_eq!(
+            p.feed(100),
+            Some(MidiMessage::NoteOn {
+                ch: 0,
+                note: 60,
+                vel: 100
+            })
+        );
     }
 
     #[test]
