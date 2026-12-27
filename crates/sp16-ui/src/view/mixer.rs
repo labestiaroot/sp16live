@@ -900,38 +900,11 @@ fn render_mixer_afs_panel(
     );
 
     b.styled_text(
-        RectI16::new(panel.x + 10, panel.y + 8, 320, 18),
-        "PROPHET-6 ANALOG FILTER SYSTEM",
+        RectI16::new(panel.x + 10, panel.y + 8, 300, 20),
+        "PROPHET-6 ANALOG FILTER",
         UiTextStyle::BodyStrong,
         UiTextAlign::Left,
         DSP_COPPER,
-    );
-    b.styled_text(
-        RectI16::new(panel.x + 360, panel.y + 9, 296, 16),
-        "PIN 133: 0 (DIGITAL SEND/RET) · 180 DEG PHASE INV",
-        UiTextStyle::Caption,
-        UiTextAlign::Right,
-        TEXT_SECONDARY,
-    );
-
-    // Row 1: PROCESSOR / EXTERNAL / OWNER / ACTIVE
-    let row1_y = panel.y + 30;
-    b.styled_text(
-        RectI16::new(panel.x + 10, row1_y + 8, 90, 16),
-        "PROCESSOR",
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
-    );
-    let ext = RectI16::new(panel.x + 104, row1_y, 96, 32);
-    b.fill_rounded(ext, 4, with_alpha(ACCENT_BLUE, 45));
-    b.stroke_rounded(ext, 4, 1, ACCENT_BLUE);
-    b.styled_text(
-        ext,
-        "EXTERNAL",
-        UiTextStyle::Caption,
-        UiTextAlign::Center,
-        TEXT_PRIMARY,
     );
     let owner_txt = match p6.owner {
         Prophet6Owner::None => "OWNER: NONE".to_owned(),
@@ -940,23 +913,23 @@ fn render_mixer_afs_panel(
         Prophet6Owner::Track(r, t) => format!("OWNER: R{:02}·T{:02}", r.get() + 1, t.get() + 1),
     };
     b.styled_text(
-        RectI16::new(panel.x + 210, row1_y + 8, 180, 16),
+        RectI16::new(panel.x + 300, panel.y + 10, 150, 16),
         owner_txt,
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_PRIMARY,
     );
-    let mode_label = if p6.bypassed { "BYPASSED" } else { "ACTIVE" };
+    let mode_label = if p6.bypassed { "BYPASS ON" } else { "BYPASS" };
     b.semantic_button(
-        RectI16::new(panel.x + 402, row1_y - 2, 120, 36),
+        RectI16::new(panel.x + 562, panel.y + 4, 62, 32),
         mode_label,
-        !p6.bypassed,
-        ACCENT_GREEN,
+        p6.bypassed,
+        ACCENT_AMBER,
         UiMsg::Prophet6ToggleBypass,
     );
     b.matte_button(
-        RectI16::new(panel.x + 528, row1_y - 2, 128, 36),
-        "RELEASE",
+        RectI16::new(panel.x + 628, panel.y + 4, 44, 32),
+        "REL",
         false,
         UiMsg::Prophet6Release,
     );
@@ -1068,39 +1041,8 @@ fn render_mixer_afs_panel(
         b.add_target(tr, UiMsg::Prophet6Claim(Prophet6Owner::Track(r_id, tid)));
     }
 
-    // Row 5: SEND/RETURN
-    let row5_y = panel.y + 186;
-    b.styled_text(
-        RectI16::new(panel.x + 10, row5_y + 8, 90, 16),
-        "SEND/RETURN",
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
-    );
-    b.styled_text(
-        RectI16::new(panel.x + 104, row5_y + 8, 330, 16),
-        format!(
-            "LOOP: {} SMP · PIN 133: 0 · 180° INV · {}",
-            p6.calibration.measured_lag_samples,
-            if p6.calibration.calibrated {
-                "CAL OK"
-            } else {
-                "NOT CAL"
-            }
-        ),
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_PRIMARY,
-    );
-    b.matte_button(
-        RectI16::new(panel.x + 452, row5_y - 2, 110, 36),
-        "MEASURE",
-        false,
-        UiMsg::RunProphet6PingCal,
-    );
-
-    // Row 6: compact response curve
-    let plot = RectI16::new(panel.x + 10, panel.y + 224, 646, h.saturating_sub(236));
+    // Row 5: compact response curve (musician-facing, no raw calibration clutter)
+    let plot = RectI16::new(panel.x + 10, panel.y + 188, 646, h.saturating_sub(200));
     b.fill_rounded(plot, 3, BG_GRAPH);
     b.stroke_rounded(plot, 3, 1, GRID_LINE);
     let lp_u = p6.cutoff.clamp(0.12, 0.96);

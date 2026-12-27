@@ -1549,7 +1549,7 @@ mod tests {
         let p0 = view(&model.snapshot());
         assert_strict_band_and_zero_overlap(&p0);
         assert!(plan_contains_text(&p0, "AFS: NONE"));
-        assert!(plan_contains_text(&p0, "PIN 133: 0 (DIGITAL SEND/RET)"));
+        assert!(plan_contains_text(&p0, "PROPHET-6 ANALOG FILTER"));
         assert!(plan_contains_text(&p0, "CUTOFF"));
         assert!(plan_contains_text(&p0, "RESO"));
         assert!(plan_contains_text(&p0, "DRIVE"));

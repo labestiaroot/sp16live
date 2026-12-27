@@ -68,15 +68,14 @@ pub(crate) fn render_sequencer_body(
     );
 
     if poly_mode {
-        b.styled_text(
+        b.label(
             RectI16::new(104, BODY_Y + 10, 300, 16),
             format!(
                 "POLYMETER · LEN {} · TAP STEP TO SET END",
                 trk.pattern_length
             ),
-            UiTextStyle::Caption,
-            UiTextAlign::Left,
             ACCENT_AMBER,
+            crate::FontSize::Badge,
         );
         b.matte_button(
             RectI16::new(430, BODY_Y, 70, 40),

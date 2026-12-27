@@ -636,15 +636,15 @@ fn m2_wf16_prophet6_afs_panel_and_err11_badge() -> Result<(), String> {
     let _ = update(&mut model, UiMsg::NavScreen(ScreenId::FxBuses));
     assert_eq!(model.active_screen(), ScreenId::FxBuses);
 
-    // Verify ERR-11 pin 133 = 0 badge and initial unclaimed state.
+    // Verify ERR-11 pin 133 = 0 and initial unclaimed state.
     assert!(model.prophet6().pin133_locked_zero);
     assert_eq!(model.prophet6().owner, Prophet6Owner::None);
     assert_eq!(model.prophet6().active_owner_count(), 0);
 
     let init_plan = render_plan(&model);
     assert_plan_geometry_and_safety(&init_plan, "wf16_fx_buses_initial");
-    assert!(plan_has_text(&init_plan, "PIN 133: 0 (DIGITAL SEND/RET)"));
-    assert!(plan_has_text(&init_plan, "PROPHET-6 · AFS: NONE"));
+    assert!(plan_has_text(&init_plan, "PROPHET-6 ANALOG FILTER"));
+    assert!(plan_has_text(&init_plan, "AFS: NONE"));
 
     // Claim AFS on Master via real touch hit on [CLAIM MST].
     let claim_mst_pt = find_target_center(&init_plan, UiMsg::Prophet6Claim(Prophet6Owner::Master))
@@ -656,8 +656,8 @@ fn m2_wf16_prophet6_afs_panel_and_err11_badge() -> Result<(), String> {
 
     let mst_plan = render_plan(&model);
     assert_plan_geometry_and_safety(&mst_plan, "wf16_fx_buses_claimed_master");
-    assert!(plan_has_text(&mst_plan, "PROPHET-6 · AFS: MASTER"));
-    assert!(plan_has_text(&mst_plan, "PIN 133: 0"));
+    assert!(plan_has_text(&mst_plan, "PROPHET-6 ANALOG FILTER"));
+    assert!(plan_has_text(&mst_plan, "AFS: MASTER"));
 
     // Claim AFS on Track (R04·T07) via real touch hit on [CLAIM TRK] -> atomic maxActive = 1 transition!
     let claim_trk_pt = find_target_center(
@@ -672,7 +672,8 @@ fn m2_wf16_prophet6_afs_panel_and_err11_badge() -> Result<(), String> {
 
     let trk_plan = render_plan(&model);
     assert_plan_geometry_and_safety(&trk_plan, "wf16_fx_buses_claimed_track");
-    assert!(plan_has_text(&trk_plan, "PROPHET-6 · AFS: R04·T07"));
+    assert!(plan_has_text(&trk_plan, "PROPHET-6 ANALOG FILTER"));
+    assert!(plan_has_text(&trk_plan, "AFS: R04·T07"));
 
     // Adjust K1..K4 (CUTOFF, RESO, DRIVE, HPF) via TurnKnob and verify both model & footer/panel labels.
     let before_cutoff = model.prophet6().cutoff;
@@ -758,8 +759,8 @@ fn m2_wf16_prophet6_afs_panel_and_err11_badge() -> Result<(), String> {
 
     let released_plan = render_plan(&model);
     assert_plan_geometry_and_safety(&released_plan, "wf16_fx_buses_released");
-    assert!(plan_has_text(&released_plan, "PROPHET-6 · AFS: NONE"));
-    assert!(plan_has_text(&released_plan, "PIN 133: 0"));
+    assert!(plan_has_text(&released_plan, "PROPHET-6 ANALOG FILTER"));
+    assert!(plan_has_text(&released_plan, "AFS: NONE"));
 
     Ok(())
 }

@@ -4,8 +4,7 @@
 use sp16_model::{
     AlsaBufferFrames, AppSnapshot, BrowserSortOrder, BrowserStorageRoot, ClapPluginKind,
     ContextAction, HeaderTelemetryMode, LaunchMode, RenderMode, RenderTailMode, StorageLeasePhase,
-    UtilityTab, BACKLIGHT_PWM_STEPS, MAX_BACKLIGHT_LEVEL, MAX_LED_DIMMER, MIN_BACKLIGHT_LEVEL,
-    MIN_LED_DIMMER,
+    UtilityTab, MAX_BACKLIGHT_LEVEL, MAX_LED_DIMMER, MIN_BACKLIGHT_LEVEL, MIN_LED_DIMMER,
 };
 
 use crate::msg::{DragKind, KeyboardTarget, UiState, UtilityStorageSubView};
@@ -253,23 +252,60 @@ pub(crate) fn render_utility_body(
     telemetry: &TelemetrySnapshot,
     ui: &UiState,
 ) {
-    // Left 7-Tab Rail (x = 6..188, y = 58..404 — TouchCal tab dead-center at (100, 180)!)
-    b.fill(RectI16::new(0, BODY_Y, 194, BODY_H), BG_PANEL);
-    b.fill(RectI16::new(193, BODY_Y, 1, BODY_H), BORDER_HAIRLINE);
+    // Left Category Rail (x=4, y=52, w=156, h=362)
+    let rail = RectI16::new(4, BODY_Y, 156, 362);
+    b.fill_rounded(rail, 4, BG_PANEL);
+    b.stroke_rounded(rail, 4, 1, BORDER_HAIRLINE);
+    b.styled_text(
+        RectI16::new(12, BODY_Y + 8, 140, 16),
+        "UTILITY",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
 
     for (idx, tab) in UtilityTab::ALL.iter().enumerate() {
-        let y = BODY_Y + 6 + (idx as i16) * 50;
+        let y = BODY_Y + 30 + (idx as i16) * 46;
         b.matte_button(
-            RectI16::new(6, y, 182, 46),
+            RectI16::new(10, y, 144, 40),
             tab.label(),
             snap.utility_tab == *tab,
             UiMsg::SelectUtilityTab(*tab),
         );
     }
 
-    let pane = RectI16::new(200, BODY_Y + 6, 594, 352);
+    // Right Pane (x=166, y=52, w=630, h=362)
+    let pane = RectI16::new(166, BODY_Y, 630, 362);
     b.fill_rounded(pane, 4, BG_PANEL);
     b.stroke_rounded(pane, 4, 1, BORDER_HAIRLINE);
+
+    let (title, settings_count) = match snap.utility_tab {
+        UtilityTab::Audio => ("AUDIO", 3u8),
+        UtilityTab::Display => ("DISPLAY", 3u8),
+        UtilityTab::TouchCal => ("TOUCH CALIBRATION", 2u8),
+        UtilityTab::MidiSync => ("MIDI & SYNC", 6u8),
+        UtilityTab::StorageUsb => ("STORAGE / PROJECTS / RENDER", 6u8),
+        UtilityTab::PluginsClap => ("CLAP PLUGINS", 1u8),
+        UtilityTab::SystemPower => ("SYSTEM / POWER", 4u8),
+    };
+    b.styled_text(
+        RectI16::new(pane.x + 10, pane.y + 8, 360, 20),
+        title,
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Left,
+        TEXT_PRIMARY,
+    );
+    b.styled_text(
+        RectI16::new(pane.x + 430, pane.y + 10, 188, 16),
+        format!("{settings_count} SETTINGS"),
+        UiTextStyle::Caption,
+        UiTextAlign::Right,
+        TEXT_SECONDARY,
+    );
+    b.fill(
+        RectI16::new(pane.x + 8, pane.y + 32, pane.w - 16, 1),
+        BORDER_HAIRLINE,
+    );
 
     match snap.utility_tab {
         UtilityTab::Audio => render_util_audio(b, snap, pane),
@@ -282,29 +318,60 @@ pub(crate) fn render_utility_body(
     }
 }
 
-fn render_util_audio(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16) {
+fn util_row_frame(pane: RectI16, row: i16, _h: u16) -> (RectI16, RectI16, RectI16, i16) {
+    let y = pane.y + 34 + row * 42;
+    let row_h: u16 = 40;
+    let row_rect = RectI16::new(pane.x + 8, y, pane.w - 16, row_h);
+    let label = RectI16::new(pane.x + 14, y + 10, 276, 18);
+    let divider_x = pane.x + 290;
+    let value = RectI16::new(pane.x + 298, y, 320, row_h);
+    (row_rect, label, value, divider_x)
+}
+
+fn draw_util_row_shell(
+    b: &mut PlanBuilder,
+    pane: RectI16,
+    row: i16,
+    h: u16,
+    label: &str,
+) -> RectI16 {
+    let (row_rect, label_rect, value_rect, divider_x) = util_row_frame(pane, row, h);
+    b.fill_rounded(row_rect, 3, SURFACE_2);
+    b.stroke_rounded(row_rect, 3, 1, BORDER_HAIRLINE);
+    b.fill(
+        RectI16::new(divider_x, row_rect.y + 6, 1, row_rect.h.saturating_sub(12)),
+        BORDER_HAIRLINE,
+    );
     b.styled_text(
-        RectI16::new(pane.x + 14, pane.y + 12, 560, 20),
-        "TRIPLE-SSI ALSA AUDIO · 44.1 kHz FIXED PLL4 · RED-09 SLAVE-FIRST",
-        UiTextStyle::BodyStrong,
+        label_rect,
+        label,
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+    value_rect
+}
+
+fn render_util_audio(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16) {
+    let v0 = draw_util_row_shell(b, pane, 0, 40, "AUDIO ENGINE");
+    b.styled_text(
+        RectI16::new(v0.x + 6, v0.y + 8, v0.w - 12, 16),
+        "44.1 kHz FIXED PLL4 · RED-09 SLAVE-FIRST",
+        UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_PRIMARY,
     );
+
+    let v1 = draw_util_row_shell(b, pane, 1, 40, "DEVICE ROUTING");
     b.styled_text(
-        RectI16::new(pane.x + 14, pane.y + 38, 560, 18),
-        "OUT: hw:ak4458audio,0 (16ch TDM256) · IN/AFS: hw:ak4452audio,{0,1}",
+        RectI16::new(v1.x + 6, v1.y + 8, v1.w - 12, 16),
+        "OUT ak4458audio,0 · IN/AFS ak4452audio,{0,1}",
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
     );
 
-    b.styled_text(
-        RectI16::new(pane.x + 14, pane.y + 74, 240, 18),
-        "ALSA PERIOD FRAMES",
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_MUTED,
-    );
+    let v2 = draw_util_row_shell(b, pane, 2, 52, "ALSA PERIOD FRAMES");
     for (idx, frames) in [
         AlsaBufferFrames::F64,
         AlsaBufferFrames::F128,
@@ -319,15 +386,16 @@ fn render_util_audio(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16) {
             AlsaBufferFrames::F256 => "256 (5.8ms)",
         };
         b.matte_button(
-            RectI16::new(pane.x + 12 + (idx as i16) * 190, pane.y + 98, 182, 48),
+            RectI16::new(v2.x + (idx as i16) * 106, v2.y + 2, 102, 40),
             lbl,
             snap.config.buffer_frames == *frames,
             UiMsg::SetBufferFrames(*frames),
         );
     }
 
+    let v3 = draw_util_row_shell(b, pane, 3, 52, "ANALOG LIMITER");
     b.matte_button(
-        RectI16::new(pane.x + 12, pane.y + 168, 276, 52),
+        RectI16::new(v3.x, v3.y + 2, 314, 40),
         if snap.config.analog_limiter {
             "ANALOG LIMITER: ON"
         } else {
@@ -336,8 +404,10 @@ fn render_util_audio(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16) {
         snap.config.analog_limiter,
         UiMsg::SetAnalogLimiter(!snap.config.analog_limiter),
     );
+
+    let v4 = draw_util_row_shell(b, pane, 4, 52, "MIDI THRU PASS");
     b.matte_button(
-        RectI16::new(pane.x + 300, pane.y + 168, 276, 52),
+        RectI16::new(v4.x, v4.y + 2, 314, 40),
         if snap.config.midi_pass {
             "MIDI THRU PASS: ON"
         } else {
@@ -346,63 +416,54 @@ fn render_util_audio(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16) {
         snap.config.midi_pass,
         UiMsg::SetMidiPass(!snap.config.midi_pass),
     );
+
+    let v5 = draw_util_row_shell(b, pane, 5, 40, "AUDIO ENGINE");
+    b.styled_text(
+        RectI16::new(v5.x + 6, v5.y + 8, v5.w - 12, 16),
+        "STUDIO AUDIO OUTPUT READY",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
 }
 
 fn render_util_display(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16) {
+    let v0 = draw_util_row_shell(b, pane, 0, 40, "SCREEN BRIGHTNESS");
     b.styled_text(
-        RectI16::new(pane.x + 14, pane.y + 12, 560, 20),
-        "DISPLAY BACKLIGHT (pwm-backlight*) & PANEL LED DIMMER (1..4)",
-        UiTextStyle::BodyStrong,
+        RectI16::new(v0.x + 6, v0.y + 8, v0.w - 12, 16),
+        format!(
+            "LEVEL {} OF {}",
+            snap.config.backlight_level.clamp(1, 5),
+            MAX_BACKLIGHT_LEVEL
+        ),
+        UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_PRIMARY,
     );
 
-    b.styled_text(
-        RectI16::new(pane.x + 14, pane.y + 44, 340, 18),
-        format!(
-            "BACKLIGHT LEVEL ({}..{}): PWM 0x{:02X}",
-            MIN_BACKLIGHT_LEVEL,
-            MAX_BACKLIGHT_LEVEL,
-            BACKLIGHT_PWM_STEPS[(snap.config.backlight_level.clamp(1, 5) - 1) as usize]
-        ),
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
-    );
+    let v1 = draw_util_row_shell(b, pane, 1, 52, "SCREEN BRIGHTNESS (1-5)");
     for lvl in MIN_BACKLIGHT_LEVEL..=MAX_BACKLIGHT_LEVEL {
-        let x = pane.x + 12 + i16::from(lvl - 1) * 112;
+        let x = v1.x + i16::from(lvl - 1) * 62;
         b.matte_button(
-            RectI16::new(x, pane.y + 68, 104, 48),
-            format!("BL {lvl}"),
+            RectI16::new(x, v1.y + 2, 58, 40),
+            format!("{lvl}"),
             snap.config.backlight_level == lvl,
             UiMsg::SetBacklight(lvl),
         );
     }
 
-    b.styled_text(
-        RectI16::new(pane.x + 14, pane.y + 132, 300, 18),
-        format!("SPI LED DIMMER ({}..{})", MIN_LED_DIMMER, MAX_LED_DIMMER),
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
-    );
+    let v2 = draw_util_row_shell(b, pane, 2, 52, "LED DIMMER (1-4)");
     for dim in MIN_LED_DIMMER..=MAX_LED_DIMMER {
-        let x = pane.x + 12 + i16::from(dim - 1) * 140;
+        let x = v2.x + i16::from(dim - 1) * 78;
         b.matte_button(
-            RectI16::new(x, pane.y + 156, 132, 48),
-            format!("DIMMER {dim}"),
+            RectI16::new(x, v2.y + 2, 74, 40),
+            format!("{dim}"),
             snap.config.led_dimmer == dim,
             UiMsg::SetDimmer(dim),
         );
     }
 
-    b.styled_text(
-        RectI16::new(pane.x + 14, pane.y + 220, 300, 18),
-        "HEADER TELEMETRY MODE",
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
-    );
+    let v3 = draw_util_row_shell(b, pane, 3, 52, "HEADER TELEMETRY");
     for (idx, (mode, lbl)) in [
         (HeaderTelemetryMode::Dsp, "DSP + °C"),
         (HeaderTelemetryMode::Cpu, "RAM + °C"),
@@ -412,7 +473,7 @@ fn render_util_display(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16) {
     .enumerate()
     {
         b.matte_button(
-            RectI16::new(pane.x + 12 + (idx as i16) * 190, pane.y + 244, 182, 48),
+            RectI16::new(v3.x + (idx as i16) * 106, v3.y + 2, 102, 40),
             *lbl,
             snap.config.header_telemetry == *mode,
             UiMsg::SetHeaderTelemetry(*mode),
@@ -421,30 +482,35 @@ fn render_util_display(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16) {
 }
 
 fn render_util_touch_cal(b: &mut PlanBuilder, _snap: &AppSnapshot, pane: RectI16) {
+    let v0 = draw_util_row_shell(b, pane, 0, 40, "TOUCH CONTROLLER");
     b.styled_text(
-        RectI16::new(pane.x + 14, pane.y + 12, 560, 22),
-        "DSX1128 RESISTIVE TOUCHSCREEN 5-POINT AFFINE CALIBRATION",
-        UiTextStyle::BodyStrong,
+        RectI16::new(v0.x + 6, v0.y + 8, v0.w - 12, 16),
+        "DSX1128 RESISTIVE · 5-POINT AFFINE CALIBRATION",
+        UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_PRIMARY,
     );
+
+    let v1 = draw_util_row_shell(b, pane, 1, 40, "FILTER / GUARD");
     b.styled_text(
-        RectI16::new(pane.x + 14, pane.y + 42, 560, 20),
-        "4-SAMPLE 12 ms DEBOUNCE · JUMP MAX 48 · AFFINE |DET| >= 1E-6",
+        RectI16::new(v1.x + 6, v1.y + 8, v1.w - 12, 16),
+        "4-SAMPLE 12 ms DEBOUNCE · JUMP MAX 48 · |DET| >= 1E-6",
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
     );
 
-    // Covers (300, 200) for WF-02 smoke and unit tests!
+    let v2 = draw_util_row_shell(b, pane, 2, 52, "CALIBRATION");
     b.matte_button(
-        RectI16::new(pane.x + 12, 176, 300, 56),
+        RectI16::new(pane.x + 100, v2.y, 360, 40),
         "START 5-POINT CALIBRATION",
         true,
         UiMsg::StartTouchCal,
     );
+
+    let v3 = draw_util_row_shell(b, pane, 3, 52, "RESET");
     b.matte_button(
-        RectI16::new(pane.x + 12, 246, 300, 48),
+        RectI16::new(pane.x + 100, v3.y, 360, 40),
         "RESET CALIBRATION DEFAULT",
         false,
         UiMsg::ResetTouchCalDefault,
@@ -455,31 +521,28 @@ fn render_util_midi_sync(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16)
     let pdl = &snap.pro_dj_link;
     let m = &snap.midi;
 
+    let v0 = draw_util_row_shell(b, pane, 0, 40, "PRO DJ LINK");
     b.styled_text(
-        RectI16::new(pane.x + 14, pane.y + 12, 560, 20),
+        RectI16::new(v0.x + 6, v0.y + 8, v0.w - 12, 16),
         format!(
-            "PRO DJ LINK (PEERS: {} · BPM {:.1}) & MIDI ROUTING",
+            "PEERS: {} · BPM {:.1}",
             pdl.peer_count,
             (pdl.master_bpm_x100 as f32) / 100.0
         ),
-        UiTextStyle::BodyStrong,
+        UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_PRIMARY,
     );
 
-    let y1 = pane.y + 42;
+    let v1 = draw_util_row_shell(b, pane, 1, 52, "LINK / GUARD");
     b.matte_button(
-        RectI16::new(pane.x + 12, y1, 182, 48),
-        if pdl.enabled {
-            "PRO DJ LINK: ON"
-        } else {
-            "PRO DJ LINK: OFF"
-        },
+        RectI16::new(v1.x, v1.y + 2, 102, 40),
+        if pdl.enabled { "LINK: ON" } else { "LINK: OFF" },
         pdl.enabled,
         UiMsg::SetProDjLinkEnabled(!pdl.enabled),
     );
     b.matte_button(
-        RectI16::new(pane.x + 202, y1, 182, 48),
+        RectI16::new(v1.x + 106, v1.y + 2, 102, 40),
         if pdl.sync_guard {
             "SYNC GUARD: ON"
         } else {
@@ -489,7 +552,7 @@ fn render_util_midi_sync(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16)
         UiMsg::SetSyncGuard(!pdl.sync_guard),
     );
     b.semantic_button(
-        RectI16::new(pane.x + 392, y1, 188, 48),
+        RectI16::new(v1.x + 212, v1.y + 2, 102, 40),
         if pdl.stage_lock {
             "STAGE LOCK: ON"
         } else {
@@ -500,9 +563,9 @@ fn render_util_midi_sync(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16)
         UiMsg::SetStageLock(!pdl.stage_lock),
     );
 
-    let y2 = pane.y + 108;
+    let v2 = draw_util_row_shell(b, pane, 2, 52, "DIN MIDI");
     b.semantic_button(
-        RectI16::new(pane.x + 12, y2, 182, 48),
+        RectI16::new(v2.x, v2.y + 2, 154, 40),
         if m.din_in {
             "DIN IN: ON"
         } else {
@@ -513,7 +576,7 @@ fn render_util_midi_sync(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16)
         UiMsg::SetMidiDinIn(!m.din_in),
     );
     b.semantic_button(
-        RectI16::new(pane.x + 202, y2, 182, 48),
+        RectI16::new(v2.x + 160, v2.y + 2, 154, 40),
         if m.din_out {
             "DIN OUT: ON"
         } else {
@@ -523,20 +586,10 @@ fn render_util_midi_sync(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16)
         ACCENT_GREEN,
         UiMsg::SetMidiDinOut(!m.din_out),
     );
-    b.matte_button(
-        RectI16::new(pane.x + 392, y2, 188, 48),
-        if m.clock_tx {
-            "CLOCK TX: ON"
-        } else {
-            "CLOCK TX: OFF"
-        },
-        m.clock_tx,
-        UiMsg::SetMidiClockTx(!m.clock_tx),
-    );
 
-    let y3 = pane.y + 168;
+    let v3 = draw_util_row_shell(b, pane, 3, 52, "USB-B MIDI");
     b.matte_button(
-        RectI16::new(pane.x + 12, y3, 182, 48),
+        RectI16::new(v3.x, v3.y + 2, 154, 40),
         if m.usb_b_in {
             "USB-B IN: ON"
         } else {
@@ -546,7 +599,7 @@ fn render_util_midi_sync(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16)
         UiMsg::SetMidiUsbBIn(!m.usb_b_in),
     );
     b.matte_button(
-        RectI16::new(pane.x + 202, y3, 182, 48),
+        RectI16::new(v3.x + 160, v3.y + 2, 154, 40),
         if m.usb_b_out {
             "USB-B OUT: ON"
         } else {
@@ -555,8 +608,20 @@ fn render_util_midi_sync(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16)
         m.usb_b_out,
         UiMsg::SetMidiUsbBOut(!m.usb_b_out),
     );
+
+    let v4 = draw_util_row_shell(b, pane, 4, 52, "MIDI CLOCK");
     b.matte_button(
-        RectI16::new(pane.x + 392, y3, 188, 48),
+        RectI16::new(v4.x, v4.y + 2, 154, 40),
+        if m.clock_tx {
+            "CLOCK TX: ON"
+        } else {
+            "CLOCK TX: OFF"
+        },
+        m.clock_tx,
+        UiMsg::SetMidiClockTx(!m.clock_tx),
+    );
+    b.matte_button(
+        RectI16::new(v4.x + 160, v4.y + 2, 154, 40),
         if m.clock_rx {
             "CLOCK RX: ON"
         } else {
@@ -582,7 +647,7 @@ fn render_util_storage_projects_render(
     .enumerate()
     {
         b.matte_button(
-            RectI16::new(pane.x + 10 + (idx as i16) * 192, pane.y + 8, 184, 40),
+            RectI16::new(pane.x + 10 + (idx as i16) * 202, pane.y + 40, 196, 34),
             *lbl,
             ui.utility_storage_view == *sv,
             UiMsg::SetUtilityStorageSubView(*sv),
@@ -601,8 +666,10 @@ fn render_util_storage_projects_render(
                 StorageLeasePhase::Reclaiming => "RECLAIMING",
                 StorageLeasePhase::Faulted => "FAULTED",
             };
+
+            let v0 = draw_util_row_shell(b, pane, 1, 40, "USB STOP LEASE");
             b.styled_text(
-                RectI16::new(pane.x + 14, pane.y + 56, 568, 22),
+                RectI16::new(v0.x + 6, v0.y + 8, v0.w - 12, 16),
                 format!("USB STOP LEASE: {phase_lbl}"),
                 UiTextStyle::BodyStrong,
                 UiTextAlign::Left,
@@ -614,19 +681,21 @@ fn render_util_storage_projects_render(
                     ACCENT_AMBER
                 },
             );
+
+            let v1 = draw_util_row_shell(b, pane, 2, 40, "SAFETY");
             b.styled_text(
-                RectI16::new(pane.x + 14, pane.y + 82, 568, 18),
+                RectI16::new(v1.x + 6, v1.y + 8, v1.w - 12, 16),
                 "NO RAW MMCBLK0 · NO MNT_DETACH · FAT32 B.COMMIT WAL",
                 UiTextStyle::Caption,
                 UiTextAlign::Left,
                 TEXT_SECONDARY,
             );
 
-            let y_lease = pane.y + 108;
+            let v2 = draw_util_row_shell(b, pane, 3, 52, "LEASE CONTROL");
             match phase {
                 StorageLeasePhase::LiveMounted => {
                     b.matte_button(
-                        RectI16::new(pane.x + 12, y_lease, 276, 48),
+                        RectI16::new(v2.x, v2.y + 2, 314, 40),
                         "ENTER USB EXPORT",
                         true,
                         UiMsg::StorageLeaseBegin,
@@ -634,14 +703,14 @@ fn render_util_storage_projects_render(
                 }
                 StorageLeasePhase::UsbExported => {
                     b.semantic_button(
-                        RectI16::new(pane.x + 12, y_lease, 276, 48),
+                        RectI16::new(v2.x, v2.y + 2, 154, 40),
                         "RETURN LIVE",
                         true,
                         ACCENT_GREEN,
                         UiMsg::StorageLeaseReturnLive,
                     );
                     b.matte_button(
-                        RectI16::new(pane.x + 298, y_lease, 282, 48),
+                        RectI16::new(v2.x + 160, v2.y + 2, 154, 40),
                         "ADVANCE RECLAIM",
                         false,
                         UiMsg::StorageLeaseAdvance,
@@ -649,13 +718,13 @@ fn render_util_storage_projects_render(
                 }
                 _ => {
                     b.matte_button(
-                        RectI16::new(pane.x + 12, y_lease, 276, 48),
+                        RectI16::new(v2.x, v2.y + 2, 154, 40),
                         "ADVANCE PHASE",
                         true,
                         UiMsg::StorageLeaseAdvance,
                     );
                     b.semantic_button(
-                        RectI16::new(pane.x + 298, y_lease, 282, 48),
+                        RectI16::new(v2.x + 160, v2.y + 2, 154, 40),
                         "RETURN LIVE",
                         false,
                         ACCENT_GREEN,
@@ -664,30 +733,31 @@ fn render_util_storage_projects_render(
                 }
             }
 
-            let y_prj = pane.y + 174;
+            let v3 = draw_util_row_shell(b, pane, 4, 52, "LAUNCH / .PRJ");
             let lm_lbl = match snap.launch_mode {
                 LaunchMode::Concurrent => "LAUNCH: CONCURRENT",
                 LaunchMode::Exclusive => "LAUNCH: EXCLUSIVE",
             };
             b.matte_button(
-                RectI16::new(pane.x + 12, y_prj, 200, 48),
+                RectI16::new(v3.x, v3.y + 2, 120, 40),
                 lm_lbl,
                 false,
                 UiMsg::ToggleLaunchMode,
             );
             b.matte_button(
-                RectI16::new(pane.x + 218, y_prj, 176, 48),
+                RectI16::new(v3.x + 124, v3.y + 2, 92, 40),
                 "IMPORT .PRJ",
                 false,
                 UiMsg::RequestPrjImport,
             );
             b.matte_button(
-                RectI16::new(pane.x + 400, y_prj, 180, 48),
+                RectI16::new(v3.x + 220, v3.y + 2, 94, 40),
                 "EXPORT .PRJ",
                 false,
                 UiMsg::RequestPrjExport,
             );
 
+            let v4 = draw_util_row_shell(b, pane, 5, 40, "LAST REPORT");
             let report_txt = match &snap.last_prj_report {
                 Some(rep) => format!(
                     "PRJ REPORT: {} SCENES · {} TRK · {} WARN",
@@ -698,7 +768,7 @@ fn render_util_storage_projects_render(
                 None => "PRJ REPORT: NONE".to_owned(),
             };
             b.styled_text(
-                RectI16::new(pane.x + 14, pane.y + 236, 568, 22),
+                RectI16::new(v4.x + 6, v4.y + 8, v4.w - 12, 16),
                 report_txt,
                 UiTextStyle::Caption,
                 UiTextAlign::Left,
@@ -707,51 +777,53 @@ fn render_util_storage_projects_render(
         }
         UtilityStorageSubView::Projects => {
             let pb = &snap.project_browser;
+            let v0 = draw_util_row_shell(b, pane, 1, 40, "ACTIVE PROJECT");
             b.styled_text(
-                RectI16::new(pane.x + 14, pane.y + 56, 568, 20),
-                format!("ACTIVE PROJECT: {} (.sixteen CBOR v2)", snap.project_name),
-                UiTextStyle::BodyStrong,
+                RectI16::new(v0.x + 6, v0.y + 8, v0.w - 12, 16),
+                format!("{} (.sixteen CBOR v2)", snap.project_name),
+                UiTextStyle::Caption,
                 UiTextAlign::Left,
                 TEXT_PRIMARY,
             );
 
-            let y_act = pane.y + 84;
+            let v1 = draw_util_row_shell(b, pane, 2, 52, "ACTIONS");
             b.matte_button(
-                RectI16::new(pane.x + 12, y_act, 108, 44),
+                RectI16::new(v1.x, v1.y + 2, 58, 40),
                 "NEW",
                 false,
                 UiMsg::OpenKeyboard(KeyboardTarget::ProjectNew),
             );
             b.semantic_button(
-                RectI16::new(pane.x + 124, y_act, 108, 44),
+                RectI16::new(v1.x + 62, v1.y + 2, 58, 40),
                 "SAVE",
                 true,
                 ACCENT_GREEN,
                 UiMsg::ProjectSaveCurrent,
             );
             b.matte_button(
-                RectI16::new(pane.x + 236, y_act, 118, 44),
+                RectI16::new(v1.x + 124, v1.y + 2, 72, 40),
                 "SAVE AS...",
                 false,
                 UiMsg::OpenKeyboard(KeyboardTarget::ProjectSaveAs),
             );
             b.matte_button(
-                RectI16::new(pane.x + 358, y_act, 108, 44),
+                RectI16::new(v1.x + 200, v1.y + 2, 56, 40),
                 "OPEN",
                 false,
                 UiMsg::ProjectOpenSelected,
             );
             b.matte_button(
-                RectI16::new(pane.x + 470, y_act, 110, 44),
+                RectI16::new(v1.x + 260, v1.y + 2, 58, 40),
                 "DELETE",
                 false,
                 UiMsg::ProjectDeleteSelected,
             );
 
+            let v2 = draw_util_row_shell(b, pane, 3, 170, "PROJECTS");
             if pb.entries.is_empty() {
                 b.styled_text(
-                    RectI16::new(pane.x + 16, pane.y + 186, 560, 24),
-                    "NO SAVED PROJECTS DISCOVERED · TAP [SAVE AS...] TO CREATE .SIXTEEN BUNDLE",
+                    RectI16::new(v2.x + 6, v2.y + 54, v2.w - 12, 24),
+                    "NO SAVED PROJECTS DISCOVERED · TAP [SAVE AS...]",
                     UiTextStyle::Caption,
                     UiTextAlign::Center,
                     TEXT_MUTED,
@@ -759,7 +831,7 @@ fn render_util_storage_projects_render(
             } else {
                 for (idx, entry) in pb.entries.iter().take(4).enumerate() {
                     b.matte_button(
-                        RectI16::new(pane.x + 12, pane.y + 138 + (idx as i16) * 48, 568, 44),
+                        RectI16::new(v2.x + 4, v2.y + 6 + (idx as i16) * 40, v2.w - 8, 40),
                         format!("{} [{}]", entry.name, entry.format.label()),
                         idx == pb.cursor,
                         UiMsg::ProjectSelectCursor(idx),
@@ -769,17 +841,18 @@ fn render_util_storage_projects_render(
         }
         UtilityStorageSubView::OfflineRender => {
             let rc = &snap.offline_render;
+            let v0 = draw_util_row_shell(b, pane, 1, 40, "OUTPUT");
             b.styled_text(
-                RectI16::new(pane.x + 14, pane.y + 56, 568, 22),
+                RectI16::new(v0.x + 6, v0.y + 8, v0.w - 12, 16),
                 format!("OFFLINE WAV STEM RENDER · OUTPUT: {}.WAV", rc.output_name),
-                UiTextStyle::BodyStrong,
+                UiTextStyle::Caption,
                 UiTextAlign::Left,
                 TEXT_PRIMARY,
             );
 
-            let y1 = pane.y + 88;
+            let v1 = draw_util_row_shell(b, pane, 2, 52, "FORMAT / MODE / TAIL");
             b.matte_button(
-                RectI16::new(pane.x + 12, y1, 184, 48),
+                RectI16::new(v1.x, v1.y + 2, 92, 40),
                 rc.bit_depth.label(),
                 false,
                 UiMsg::RenderCycleBitDepth,
@@ -790,7 +863,7 @@ fn render_util_storage_projects_render(
                 RenderMode::TrackStems => "MODE: TRK STEMS",
             };
             b.matte_button(
-                RectI16::new(pane.x + 202, y1, 184, 48),
+                RectI16::new(v1.x + 96, v1.y + 2, 110, 40),
                 mode_lbl,
                 false,
                 UiMsg::RenderCycleMode,
@@ -807,15 +880,15 @@ fn render_util_storage_projects_render(
                 RenderTailMode::WrapAround => "TAIL: WRAP",
             };
             b.matte_button(
-                RectI16::new(pane.x + 392, y1, 188, 48),
+                RectI16::new(v1.x + 210, v1.y + 2, 104, 40),
                 tail_lbl,
                 false,
                 UiMsg::RenderCycleTailMode,
             );
 
-            let y2 = pane.y + 148;
+            let v2 = draw_util_row_shell(b, pane, 3, 52, "RANGE / NORMALIZE");
             b.matte_button(
-                RectI16::new(pane.x + 12, y2, 184, 48),
+                RectI16::new(v2.x, v2.y + 2, 104, 40),
                 if rc.normalize {
                     "NORMALIZE: ON"
                 } else {
@@ -825,19 +898,20 @@ fn render_util_storage_projects_render(
                 UiMsg::RenderToggleNormalize,
             );
             b.matte_button(
-                RectI16::new(pane.x + 202, y2, 184, 48),
+                RectI16::new(v2.x + 108, v2.y + 2, 102, 40),
                 format!("BARS {}..{} -", rc.start_bar, rc.end_bar),
                 false,
                 UiMsg::RenderAdjustEndBar(-4),
             );
             b.matte_button(
-                RectI16::new(pane.x + 392, y2, 188, 48),
+                RectI16::new(v2.x + 214, v2.y + 2, 100, 40),
                 "END BAR +4",
                 false,
                 UiMsg::RenderAdjustEndBar(4),
             );
 
-            let prog_rect = RectI16::new(pane.x + 12, pane.y + 214, 568, 22);
+            let v3 = draw_util_row_shell(b, pane, 4, 40, "PROGRESS");
+            let prog_rect = RectI16::new(v3.x + 4, v3.y + 6, v3.w - 8, 18);
             b.meter_bar_h(prog_rect, rc.progress_pct, Some(ACCENT_GREEN));
             b.styled_text(
                 prog_rect,
@@ -851,8 +925,9 @@ fn render_util_storage_projects_render(
                 TEXT_PRIMARY,
             );
 
+            let v4 = draw_util_row_shell(b, pane, 5, 40, "RENDER");
             b.semantic_button(
-                RectI16::new(pane.x + 12, pane.y + 252, 568, 52),
+                RectI16::new(v4.x, v4.y - 2, 314, 40),
                 "START OFFLINE RENDER",
                 true,
                 ACCENT_GREEN,
@@ -863,23 +938,25 @@ fn render_util_storage_projects_render(
 }
 
 fn render_util_plugins_clap(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16) {
+    let v0 = draw_util_row_shell(b, pane, 0, 40, "CLAP 1.2 PLUGINS");
     b.styled_text(
-        RectI16::new(pane.x + 14, pane.y + 14, 360, 22),
-        format!("CLAP 1.2 PLUGINS · {} DISCOVERED", snap.clap_catalog.len()),
-        UiTextStyle::BodyStrong,
+        RectI16::new(v0.x + 6, v0.y + 8, 180, 16),
+        format!("{} DISCOVERED", snap.clap_catalog.len()),
+        UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_PRIMARY,
     );
     b.matte_button(
-        RectI16::new(pane.x + 382, pane.y + 8, 200, 44),
+        RectI16::new(v0.x + 170, v0.y + 2, 144, 40),
         "RESCAN CLAP PLUGINS",
         true,
         UiMsg::RescanClapPlugins,
     );
 
+    let v1 = draw_util_row_shell(b, pane, 1, 270, "CATALOG");
     if snap.clap_catalog.is_empty() {
         b.styled_text(
-            RectI16::new(pane.x + 16, pane.y + 120, 560, 24),
+            RectI16::new(v1.x + 8, v1.y + 110, v1.w - 16, 24),
             "NO ELF32 ARMHF CLAP PLUGINS FOUND · TAP [RESCAN CLAP PLUGINS]",
             UiTextStyle::Body,
             UiTextAlign::Center,
@@ -887,22 +964,22 @@ fn render_util_plugins_clap(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI
         );
     } else {
         for (idx, desc) in snap.clap_catalog.iter().take(5).enumerate() {
-            let y = pane.y + 62 + (idx as i16) * 52;
-            let card = RectI16::new(pane.x + 12, y, 568, 46);
+            let y = v1.y + 6 + (idx as i16) * 52;
+            let card = RectI16::new(v1.x + 4, y, v1.w - 8, 46);
             b.studio_card(card, false, BORDER_HAIRLINE);
             let kind = match desc.kind {
                 ClapPluginKind::Instrument => "INST",
                 ClapPluginKind::Effect => "FX",
             };
             b.styled_text(
-                RectI16::new(card.x + 10, card.y + 6, 360, 18),
+                RectI16::new(card.x + 10, card.y + 6, 290, 18),
                 format!("{} · {} [{}]", desc.name, desc.vendor, kind),
                 UiTextStyle::BodyStrong,
                 UiTextAlign::Left,
                 TEXT_PRIMARY,
             );
             b.styled_text(
-                RectI16::new(card.x + 10, card.y + 25, 540, 15),
+                RectI16::new(card.x + 10, card.y + 25, 290, 15),
                 format!(
                     "ID: {} · ABI: {}",
                     desc.id,
@@ -976,13 +1053,13 @@ fn render_util_system_power(
     );
     b.styled_text(
         RectI16::new(gauge_card.x + 10, gauge_card.y + 50, 548, 16),
-        "LINUX 6.12 LTS · BOOT-CONTRACT v0.2 · ZERO-FLASH · SP16-WDOG OWNER",
+        "SYSTEM INFO · TEMPERATURE · MEMORY · POWER",
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_MUTED,
     );
 
-    // Prophet-6 Ping Calibration Wizard
+    // Prophet-6 Calibration (musician-facing)
     let p6_card = RectI16::new(pane.x + 12, pane.y + 94, 568, 174);
     b.studio_card(p6_card, false, BORDER_HAIRLINE);
 
@@ -1052,7 +1129,7 @@ fn render_util_system_power(
     );
     b.styled_text(
         RectI16::new(p6_card.x + 290, p6_card.y + 76, 268, 40),
-        "DISPATCHES REAL AUDIO PING VIA AK4452 SEND/RETURN (NO ABS())",
+        "ANALOG FILTER CALIBRATION",
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
@@ -1061,7 +1138,7 @@ fn render_util_system_power(
     b.icon_button(
         RectI16::new(pane.x + 12, pane.y + 282, 568, 56),
         UiIcon::Power,
-        "OPEN POWER & SP16BOOT EXIT SHEET",
+        "OPEN POWER & EXIT MENU",
         false,
         ACCENT_RED,
         UiMsg::OpenPowerSheet,

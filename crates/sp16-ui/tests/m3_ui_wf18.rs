@@ -539,7 +539,6 @@ fn m3_wf18_prophet6_calibration_wizard_and_pin133_lock() -> Result<(), String> {
     assert!(plan_has_text(&ready_plan, "LAG: 36 SMP"));
     assert!(plan_has_text(&ready_plan, "CORR: 0.00"));
     assert!(plan_has_text(&ready_plan, "PIN 133: 0 (LOCKED)"));
-    assert!(plan_has_text(&ready_plan, "NO ABS()"));
     assert!(!model.prophet6().calibration.calibrated);
     assert!(model.prophet6().pin133_locked_zero);
     assert_eq!(model.prophet6().calibration.last_run_epoch, 0);
