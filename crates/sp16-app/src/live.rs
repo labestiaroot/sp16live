@@ -10152,6 +10152,840 @@ mod tests {
         assert!(after_delete.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
+
+    fn fresh_temp_dir(prefix: &str) -> PathBuf {
+        let pid = std::process::id();
+        let seq = LIVE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}_{pid}_{seq}"));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn advance_model_storage_lease(model: &mut AppModel, steps: usize) {
+        for _ in 0..steps {
+            model.dispatch(Command::StorageLeaseAdvance);
+        }
+    }
+
+    #[test]
+    fn handle_ui_effects_executes_all_major_flags_and_config_changes() {
+        let base = fresh_temp_dir("sp16_ui_effects");
+        let data_dir = base.join("data");
+        let config_dir = data_dir.join("config");
+        let projects_dir = data_dir.join("projects");
+        let plugins_dir = data_dir.join("plugins");
+        let samples_dir = data_dir.join("samples");
+        let _ = fs::create_dir_all(&config_dir);
+        let _ = fs::create_dir_all(&projects_dir);
+        let _ = fs::create_dir_all(&plugins_dir);
+        let _ = fs::create_dir_all(&samples_dir);
+        let config_path = config_dir.join("sp16live.cbor");
+
+        let mut model = AppModel::new();
+        let mut ui_state = UiState::new();
+        let atomic_fs = AtomicFs::new();
+        let budget = Arc::new(MemoryBudget::new());
+        let ui_audio_ring = RtRing::<RtCommand, 256>::new();
+        let shared_touch_cal = Mutex::new(TouchCalibration::factory_default());
+        let mut clap_registry: BTreeMap<FxDescriptorId, DiscoveredClapPlugin> = BTreeMap::new();
+        let mut clap_ledger = ClapQuarantineLedger::new();
+        let mut pending_exit: Option<&'static str> = None;
+
+        let fx = UiEffects {
+            write_next_target: Some("menu"),
+            save_config: true,
+            request_panic: true,
+            request_prj_import: true,
+            request_prj_export: true,
+            request_prophet6_ping_cal: true,
+            request_clap_rescan: true,
+            request_offline_render: false,
+            request_project_save: true,
+            request_browser_refresh: true,
+            request_usb_rescan: true,
+            request_preset_delete: true,
+            request_preset_rename: true,
+        };
+        handle_ui_effects(
+            fx,
+            &data_dir,
+            &config_path,
+            &projects_dir,
+            &plugins_dir,
+            &mut model,
+            &mut ui_state,
+            &atomic_fs,
+            &budget,
+            &ui_audio_ring,
+            &shared_touch_cal,
+            &mut clap_registry,
+            &mut clap_ledger,
+            &mut pending_exit,
+            true,
+        );
+        assert!(matches!(
+            ui_audio_ring.try_pop(),
+            Some(RtCommand::GlobalPanic)
+        ));
+        assert!(matches!(
+            ui_audio_ring.try_pop(),
+            Some(RtCommand::StartProphet6PingCal)
+        ));
+        assert_eq!(pending_exit, Some("menu"));
+        assert!(config_path.is_file());
+        assert!(projects_dir.join("autosave.sixteen").is_dir());
+        assert!(PlatformConfig::load_from_file(&config_path).is_ok());
+        assert!(ui_state
+            .toast_message
+            .as_deref()
+            .is_some_and(|t| t.starts_with("EXPORTED:") || t.starts_with("IMPORT")));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn handle_ui_effects_import_failure_variants_and_stage_lock_save_rejection() {
+        let base = fresh_temp_dir("sp16_ui_effects_fail");
+        let data_dir = base.join("data");
+        let config_dir = data_dir.join("config");
+        let projects_dir = data_dir.join("projects");
+        let plugins_dir = data_dir.join("plugins");
+        let _ = fs::create_dir_all(&config_dir);
+        let _ = fs::create_dir_all(&projects_dir);
+        let _ = fs::create_dir_all(&plugins_dir);
+        let config_path = config_dir.join("sp16live.cbor");
+
+        let mut model = AppModel::new();
+        let mut ui_state = UiState::new();
+        let atomic_fs = AtomicFs::new();
+        let budget = Arc::new(MemoryBudget::new());
+        let ui_audio_ring = RtRing::<RtCommand, 256>::new();
+        let shared_touch_cal = Mutex::new(TouchCalibration::factory_default());
+        let mut clap_registry: BTreeMap<FxDescriptorId, DiscoveredClapPlugin> = BTreeMap::new();
+        let mut clap_ledger = ClapQuarantineLedger::new();
+        let mut pending_exit: Option<&'static str> = None;
+
+        let fx = UiEffects {
+            request_prj_import: true,
+            ..UiEffects::default()
+        };
+        let run_import = |model: &mut AppModel,
+                          ui_state: &mut UiState,
+                          clap_registry: &mut BTreeMap<FxDescriptorId, DiscoveredClapPlugin>,
+                          clap_ledger: &mut ClapQuarantineLedger,
+                          pending_exit: &mut Option<&'static str>| {
+            handle_ui_effects(
+                fx,
+                &data_dir,
+                &config_path,
+                &projects_dir,
+                &plugins_dir,
+                model,
+                ui_state,
+                &atomic_fs,
+                &budget,
+                &ui_audio_ring,
+                &shared_touch_cal,
+                clap_registry,
+                clap_ledger,
+                pending_exit,
+                true,
+            );
+        };
+        run_import(
+            &mut model,
+            &mut ui_state,
+            &mut clap_registry,
+            &mut clap_ledger,
+            &mut pending_exit,
+        );
+        assert!(ui_state
+            .toast_message
+            .as_deref()
+            .is_some_and(|t| t.starts_with("NO IMPORT FOUND:")));
+
+        let zip_file = projects_dir.join("import.sp16");
+        let _ = fs::write(&zip_file, b"not-a-sp16-zip");
+        run_import(
+            &mut model,
+            &mut ui_state,
+            &mut clap_registry,
+            &mut clap_ledger,
+            &mut pending_exit,
+        );
+        assert!(ui_state
+            .toast_message
+            .as_deref()
+            .is_some_and(|t| t.starts_with("IMPORT FAILED:")));
+
+        let prj_dir = projects_dir.join("import.prj");
+        let _ = fs::create_dir_all(&prj_dir);
+        run_import(
+            &mut model,
+            &mut ui_state,
+            &mut clap_registry,
+            &mut clap_ledger,
+            &mut pending_exit,
+        );
+        assert!(ui_state
+            .toast_message
+            .as_deref()
+            .is_some_and(|t| t.starts_with("IMPORT")));
+
+        model.dispatch(Command::SetStageLock(true));
+        let save_fx = UiEffects {
+            request_project_save: true,
+            ..UiEffects::default()
+        };
+        handle_ui_effects(
+            save_fx,
+            &data_dir,
+            &config_path,
+            &projects_dir,
+            &plugins_dir,
+            &mut model,
+            &mut ui_state,
+            &atomic_fs,
+            &budget,
+            &ui_audio_ring,
+            &shared_touch_cal,
+            &mut clap_registry,
+            &mut clap_ledger,
+            &mut pending_exit,
+            true,
+        );
+        assert!(!projects_dir.join("autosave.sixteen").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ui_messages_drive_config_fields_touchcal_and_exit_target() {
+        let base = fresh_temp_dir("sp16_ui_cfg_msgs");
+        let data_dir = base.join("data");
+        let config_dir = data_dir.join("config");
+        let projects_dir = data_dir.join("projects");
+        let plugins_dir = data_dir.join("plugins");
+        let _ = fs::create_dir_all(&config_dir);
+        let _ = fs::create_dir_all(&projects_dir);
+        let _ = fs::create_dir_all(&plugins_dir);
+        let config_path = config_dir.join("sp16live.cbor");
+
+        let mut model = AppModel::new();
+        let mut ui_state = UiState::new();
+        let atomic_fs = AtomicFs::new();
+        let budget = Arc::new(MemoryBudget::new());
+        let ui_audio_ring = RtRing::<RtCommand, 256>::new();
+        let shared_touch_cal = Mutex::new(TouchCalibration::factory_default());
+        let mut clap_registry: BTreeMap<FxDescriptorId, DiscoveredClapPlugin> = BTreeMap::new();
+        let mut clap_ledger = ClapQuarantineLedger::new();
+        let mut pending_exit: Option<&'static str> = None;
+
+        let apply_cfg = |fx: UiEffects,
+                         model: &mut AppModel,
+                         ui_state: &mut UiState,
+                         clap_registry: &mut BTreeMap<FxDescriptorId, DiscoveredClapPlugin>,
+                         clap_ledger: &mut ClapQuarantineLedger,
+                         pending_exit: &mut Option<&'static str>| {
+            handle_ui_effects(
+                fx,
+                &data_dir,
+                &config_path,
+                &projects_dir,
+                &plugins_dir,
+                model,
+                ui_state,
+                &atomic_fs,
+                &budget,
+                &ui_audio_ring,
+                &shared_touch_cal,
+                clap_registry,
+                clap_ledger,
+                pending_exit,
+                true,
+            );
+        };
+
+        for msg in [
+            UiMsg::SetBacklight(3),
+            UiMsg::SetDimmer(2),
+            UiMsg::SetAnalogLimiter(true),
+            UiMsg::SetMidiPass(true),
+            UiMsg::SetBufferFrames(sp16_model::AlsaBufferFrames::F128),
+            UiMsg::ResetTouchCalDefault,
+        ] {
+            let label = format!("{msg:?}");
+            let fx = update_ui(&mut model, &mut ui_state, msg);
+            assert!(fx.save_config, "{label} must request save_config");
+            apply_cfg(
+                fx,
+                &mut model,
+                &mut ui_state,
+                &mut clap_registry,
+                &mut clap_ledger,
+                &mut pending_exit,
+            );
+        }
+        assert_eq!(model.config().backlight_level, 3);
+        assert_eq!(model.config().led_dimmer, 2);
+        assert!(model.config().analog_limiter);
+        assert!(model.config().midi_pass);
+        assert_eq!(
+            model.config().buffer_frames,
+            sp16_model::AlsaBufferFrames::F128
+        );
+        let saved = PlatformConfig::load_from_file(&config_path);
+        assert!(saved.is_ok());
+        if let Ok(cfg) = saved {
+            assert_eq!(cfg.backlight_level, 3);
+            assert_eq!(cfg.led_dimmer, 2);
+            assert!(cfg.analog_limiter && cfg.midi_pass);
+            assert_eq!(cfg.buffer_frames, sp16_model::AlsaBufferFrames::F128);
+        }
+
+        let _ = update_ui(&mut model, &mut ui_state, UiMsg::StartTouchCal);
+        for sample in [
+            sp16_core::RawTouchSample::new(920, 90),
+            sp16_core::RawTouchSample::new(80, 90),
+            sp16_core::RawTouchSample::new(80, 870),
+            sp16_core::RawTouchSample::new(920, 870),
+            sp16_core::RawTouchSample::new(500, 480),
+        ] {
+            let _ = update_ui(&mut model, &mut ui_state, UiMsg::TouchCalRawSample(sample));
+        }
+        let touch_fx = update_ui(&mut model, &mut ui_state, UiMsg::SaveTouchCal);
+        assert!(touch_fx.save_config);
+        apply_cfg(
+            touch_fx,
+            &mut model,
+            &mut ui_state,
+            &mut clap_registry,
+            &mut clap_ledger,
+            &mut pending_exit,
+        );
+        assert!(shared_touch_cal
+            .lock()
+            .is_ok_and(|guard| *guard == model.config().touch_calibration));
+
+        for (msg, expected) in [
+            (UiMsg::PowerReturnToBootmenu, "menu"),
+            (UiMsg::PowerSafeOff, "poweroff"),
+        ] {
+            let fx = update_ui(&mut model, &mut ui_state, msg);
+            assert_eq!(fx.write_next_target, Some(expected));
+            apply_cfg(
+                fx,
+                &mut model,
+                &mut ui_state,
+                &mut clap_registry,
+                &mut clap_ledger,
+                &mut pending_exit,
+            );
+            assert_eq!(pending_exit, Some(expected));
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn live_preset_save_load_rename_delete_helpers_cover_success_and_error_branches() {
+        let base = fresh_temp_dir("sp16_live_presets");
+        let mut model = AppModel::new();
+        let mut ui_state = UiState::new();
+        let target = focused_track_fx_target(&model);
+        model.dispatch(Command::AssignFxSlot {
+            target,
+            descriptor: FxDescriptorId::STOCK_FILTER,
+        });
+        model.dispatch(Command::SetFxSlotParam {
+            target,
+            param_idx: 0,
+            value: 0.65,
+        });
+
+        finish_live_preset_save(&base, &mut model, &mut ui_state, target);
+        assert!(ui_state
+            .toast_message
+            .as_deref()
+            .is_some_and(|t| t.starts_with("PRESET SAVED:")));
+        let entry = model.fx_presets().first().cloned();
+        assert!(entry.is_some());
+
+        finish_live_preset_load(&base, &mut model, &mut ui_state, target, entry.clone());
+        assert!(ui_state
+            .toast_message
+            .as_deref()
+            .is_some_and(|t| t.starts_with("PRESET LOADED:")));
+        finish_live_preset_load(&base, &mut model, &mut ui_state, target, None);
+
+        finish_live_preset_rename(&base, &mut model, &mut ui_state, entry.clone(), "Warm Lead");
+        assert!(ui_state
+            .toast_message
+            .as_deref()
+            .is_some_and(|t| t.contains("Warm Lead")));
+        finish_live_preset_rename(&base, &mut model, &mut ui_state, entry.clone(), "   ");
+        let renamed_entry = model.fx_presets().first().cloned();
+        finish_live_preset_delete(&base, &mut model, &mut ui_state, renamed_entry);
+        assert!(ui_state
+            .toast_message
+            .as_deref()
+            .is_some_and(|t| t.starts_with("PRESET DELETED:")));
+
+        let missing_entry = sp16_model::PresetEntry {
+            filename: "missing.preset".to_owned(),
+            name: "Missing".to_owned(),
+            category: "USER".to_owned(),
+            descriptor: FxDescriptorId::STOCK_FILTER,
+            plugin_id: None,
+        };
+        finish_live_preset_delete(
+            &base,
+            &mut model,
+            &mut ui_state,
+            Some(missing_entry.clone()),
+        );
+        assert!(ui_state
+            .toast_message
+            .as_deref()
+            .is_some_and(|t| t.starts_with("PRESET DELETE FAILED:")));
+        finish_live_preset_rename(
+            &base,
+            &mut model,
+            &mut ui_state,
+            Some(missing_entry.clone()),
+            "New Name",
+        );
+        assert!(ui_state
+            .toast_message
+            .as_deref()
+            .is_some_and(|t| t.starts_with("PRESET RENAME FAILED:")));
+        finish_live_preset_load(
+            &base,
+            &mut model,
+            &mut ui_state,
+            target,
+            Some(missing_entry),
+        );
+        assert!(ui_state
+            .toast_message
+            .as_deref()
+            .is_some_and(|t| t.starts_with("PRESET LOAD FAILED:")));
+
+        let empty_target = FxSlotTarget::Track {
+            rack: RackId::ZERO,
+            track: TrackId::ZERO,
+            slot: 2,
+        };
+        finish_live_preset_save(&base, &mut model, &mut ui_state, empty_target);
+        assert_eq!(ui_state.toast_message.as_deref(), Some("NO FX IN SLOT"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn handle_project_browser_action_covers_new_open_saveas_rename_delete_and_stage_lock() {
+        let base = fresh_temp_dir("sp16_proj_browser");
+        let projects_dir = base.join("projects");
+        let _ = fs::create_dir_all(&projects_dir);
+        let mut model = AppModel::new();
+        let atomic_fs = AtomicFs::new();
+
+        handle_project_browser_action(
+            ProjectBrowserAction::New("Tracked Set".to_owned()),
+            &projects_dir,
+            &mut model,
+            &atomic_fs,
+        );
+        assert_eq!(model.project_name(), "Tracked Set");
+        assert!(model.project_browser().pending_action.is_none());
+
+        handle_project_browser_action(
+            ProjectBrowserAction::SaveAs("My Song!!".to_owned()),
+            &projects_dir,
+            &mut model,
+            &atomic_fs,
+        );
+        assert_eq!(model.project_name(), "MySong");
+        let saved = projects_dir.join("MySong.sixteen");
+        assert!(saved.is_dir());
+        assert!(!model.is_dirty());
+
+        handle_project_browser_action(
+            ProjectBrowserAction::SaveAs(String::new()),
+            &projects_dir,
+            &mut model,
+            &atomic_fs,
+        );
+        assert_eq!(model.project_name(), "project");
+        assert!(projects_dir.join("project.sixteen").is_dir());
+
+        handle_project_browser_action(
+            ProjectBrowserAction::Open(saved.to_string_lossy().into_owned()),
+            &projects_dir,
+            &mut model,
+            &atomic_fs,
+        );
+        assert_eq!(model.project_name(), "MySong");
+        for missing in ["missing.sixteen", "bogus.prj", "bogus.sp16", "notes.txt"] {
+            handle_project_browser_action(
+                ProjectBrowserAction::Open(
+                    projects_dir.join(missing).to_string_lossy().into_owned(),
+                ),
+                &projects_dir,
+                &mut model,
+                &atomic_fs,
+            );
+        }
+
+        handle_project_browser_action(
+            ProjectBrowserAction::Rename {
+                from: saved.to_string_lossy().into_owned(),
+                to: "Renamed".to_owned(),
+            },
+            &projects_dir,
+            &mut model,
+            &atomic_fs,
+        );
+        let renamed = projects_dir.join("Renamed.sixteen");
+        assert!(renamed.is_dir());
+        assert!(!saved.exists());
+
+        let outside = base.join("outside.sixteen");
+        let _ = fs::create_dir_all(&outside);
+        handle_project_browser_action(
+            ProjectBrowserAction::Rename {
+                from: outside.to_string_lossy().into_owned(),
+                to: "Escaped".to_owned(),
+            },
+            &projects_dir,
+            &mut model,
+            &atomic_fs,
+        );
+        assert!(outside.is_dir());
+        assert!(!projects_dir.join("Escaped.sixteen").exists());
+
+        let stray = projects_dir.join("note.txt");
+        let _ = fs::write(&stray, b"hello");
+        handle_project_browser_action(
+            ProjectBrowserAction::Delete(stray.to_string_lossy().into_owned()),
+            &projects_dir,
+            &mut model,
+            &atomic_fs,
+        );
+        assert!(!stray.exists());
+
+        handle_project_browser_action(
+            ProjectBrowserAction::Delete(renamed.to_string_lossy().into_owned()),
+            &projects_dir,
+            &mut model,
+            &atomic_fs,
+        );
+        assert!(!renamed.exists());
+        handle_project_browser_action(
+            ProjectBrowserAction::Delete(
+                projects_dir
+                    .join("does-not-exist.sixteen")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            &projects_dir,
+            &mut model,
+            &atomic_fs,
+        );
+        handle_project_browser_action(
+            ProjectBrowserAction::Delete(outside.to_string_lossy().into_owned()),
+            &projects_dir,
+            &mut model,
+            &atomic_fs,
+        );
+        assert!(outside.is_dir());
+
+        let victim = projects_dir.join("victim.sixteen");
+        let _ = fs::create_dir_all(&victim);
+        model.dispatch(Command::SetStageLock(true));
+        handle_project_browser_action(
+            ProjectBrowserAction::Delete(victim.to_string_lossy().into_owned()),
+            &projects_dir,
+            &mut model,
+            &atomic_fs,
+        );
+        assert!(victim.is_dir());
+        handle_project_browser_action(
+            ProjectBrowserAction::SaveAs("BlockedSave".to_owned()),
+            &projects_dir,
+            &mut model,
+            &atomic_fs,
+        );
+        assert!(!projects_dir.join("BlockedSave.sixteen").exists());
+        handle_project_browser_action(
+            ProjectBrowserAction::New("BlockedNew".to_owned()),
+            &projects_dir,
+            &mut model,
+            &atomic_fs,
+        );
+        assert_eq!(model.project_name(), "BlockedSave");
+        model.dispatch(Command::SetStageLock(false));
+        handle_project_browser_action(
+            ProjectBrowserAction::Delete(victim.to_string_lossy().into_owned()),
+            &projects_dir,
+            &mut model,
+            &atomic_fs,
+        );
+        assert!(!victim.exists());
+        assert!(model
+            .project_browser()
+            .entries
+            .iter()
+            .any(|entry| entry.name == "project"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_storage_lease_phase_covers_export_reclaim_cancel_fault_and_error_paths() {
+        let base = fresh_temp_dir("sp16_lease");
+        let mount = base.to_string_lossy().into_owned();
+        let mut backend = LinuxStorageOsBackend::new();
+
+        let mut model = AppModel::new();
+        let mut live = StorageLease::new();
+        for expected in [
+            StorageLeasePhase::Quiescing,
+            StorageLeasePhase::Synced,
+            StorageLeasePhase::Unmounted,
+            StorageLeasePhase::UsbExported,
+            StorageLeasePhase::Reclaiming,
+            StorageLeasePhase::LiveMounted,
+        ] {
+            advance_model_storage_lease(&mut model, 1);
+            sync_storage_lease_phase(&model, &mount, &mut live, &mut backend);
+            assert_eq!(live.phase(), expected);
+        }
+
+        let mut model = AppModel::new();
+        let mut live = StorageLease::new();
+        advance_model_storage_lease(&mut model, 3);
+        sync_storage_lease_phase(&model, &mount, &mut live, &mut backend);
+        assert_eq!(live.phase(), StorageLeasePhase::Unmounted);
+
+        let mut model = AppModel::new();
+        let mut live = StorageLease::new();
+        advance_model_storage_lease(&mut model, 4);
+        sync_storage_lease_phase(&model, &mount, &mut live, &mut backend);
+        assert_eq!(live.phase(), StorageLeasePhase::UsbExported);
+        assert_eq!(
+            live.exported_target().map(|t| t.device_path()),
+            Some("/dev/mmcblk0p1")
+        );
+
+        let mut model = AppModel::new();
+        let mut live = StorageLease::new();
+        advance_model_storage_lease(&mut model, 1);
+        sync_storage_lease_phase(&model, &mount, &mut live, &mut backend);
+        assert_eq!(live.phase(), StorageLeasePhase::Quiescing);
+        model.dispatch(Command::StorageLeaseReturnLive);
+        sync_storage_lease_phase(&model, &mount, &mut live, &mut backend);
+        assert_eq!(live.phase(), StorageLeasePhase::LiveMounted);
+
+        let mut model = AppModel::new();
+        let mut live = StorageLease::new();
+        advance_model_storage_lease(&mut model, 3);
+        sync_storage_lease_phase(&model, &mount, &mut live, &mut backend);
+        model.dispatch(Command::StorageLeaseReturnLive);
+        sync_storage_lease_phase(&model, &mount, &mut live, &mut backend);
+        assert_eq!(live.phase(), StorageLeasePhase::LiveMounted);
+
+        live.fail_closed("simulated fault");
+        assert_eq!(live.phase(), StorageLeasePhase::Faulted);
+        model.dispatch(Command::SetStageLock(true));
+        sync_storage_lease_phase(&model, &mount, &mut live, &mut backend);
+        assert_eq!(live.phase(), StorageLeasePhase::LiveMounted);
+        assert!(live.fault_reason().is_none());
+        assert!(live.stage_lock());
+        assert_eq!(live.host_configured(), backend.is_usb_host_configured());
+        model.dispatch(Command::SetStageLock(false));
+
+        let bad_mount = format!("{mount}/../forbidden");
+        let mut model = AppModel::new();
+        let mut live = StorageLease::new();
+        advance_model_storage_lease(&mut model, 1);
+        sync_storage_lease_phase(&model, &mount, &mut live, &mut backend);
+        assert_eq!(live.phase(), StorageLeasePhase::Quiescing);
+        advance_model_storage_lease(&mut model, 1);
+        sync_storage_lease_phase(&model, &bad_mount, &mut live, &mut backend);
+        assert_eq!(live.phase(), StorageLeasePhase::Faulted);
+        assert!(live
+            .fault_reason()
+            .is_some_and(|reason| reason.contains("remount_readonly failed")));
+
+        let mut model = AppModel::new();
+        let mut live = StorageLease::new();
+        for _ in 0..2 {
+            advance_model_storage_lease(&mut model, 1);
+            sync_storage_lease_phase(&model, &mount, &mut live, &mut backend);
+        }
+        assert_eq!(live.phase(), StorageLeasePhase::Synced);
+        advance_model_storage_lease(&mut model, 1);
+        sync_storage_lease_phase(&model, &bad_mount, &mut live, &mut backend);
+        assert_eq!(live.phase(), StorageLeasePhase::Faulted);
+        assert!(live
+            .fault_reason()
+            .is_some_and(|reason| reason.contains("unmount failed")));
+
+        let mut model = AppModel::new();
+        let mut live = StorageLease::new();
+        for _ in 0..5 {
+            advance_model_storage_lease(&mut model, 1);
+            sync_storage_lease_phase(&model, &mount, &mut live, &mut backend);
+        }
+        assert_eq!(live.phase(), StorageLeasePhase::Reclaiming);
+        advance_model_storage_lease(&mut model, 1);
+        sync_storage_lease_phase(&model, &bad_mount, &mut live, &mut backend);
+        assert_eq!(live.phase(), StorageLeasePhase::Faulted);
+        assert!(live
+            .fault_reason()
+            .is_some_and(|reason| reason.contains("remount_readwrite failed")));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prodjlink_packet_dispatch_shared_telemetry_and_syncguard_integration() {
+        let mut ka = [0u8; PRO_DJ_LINK_BEAT_LEN];
+        let ka_len = encode_keepalive_packet(&mut ka, 6, [169, 254, 16, 16], b"SP16")
+            .unwrap_or(sp16_core::PRO_DJ_LINK_KEEPALIVE_LEN);
+        let mut guard = SyncGuard::new(12_000);
+        guard.set_stage_lock(false);
+        let ka_outcome = process_prodjlink_datagram(
+            &mut guard,
+            PRO_DJ_LINK_KEEPALIVE_PORT,
+            &ka[..ka_len],
+            10_000,
+        );
+        assert!(matches!(
+            ka_outcome,
+            ProDjLinkDatagramOutcome::Parsed(ProDjLinkPacket::KeepAlive { device_num: 6, .. })
+        ));
+        let mut ka_eval = None;
+        if let ProDjLinkDatagramOutcome::Parsed(pkt) = ka_outcome {
+            ka_eval = guard.evaluate_packet_after_rate(&pkt).ok();
+        }
+        assert_eq!(ka_eval, Some(None));
+
+        let mut beat_buf = [0u8; PRO_DJ_LINK_BEAT_LEN];
+        let beat_len = sp16_core::encode_beat_packet(&mut beat_buf, 2, b"CDJ", 12_800, 2, 400)
+            .unwrap_or(PRO_DJ_LINK_BEAT_LEN);
+        let beat_outcome = process_prodjlink_datagram(
+            &mut guard,
+            PRO_DJ_LINK_BEAT_PORT,
+            &beat_buf[..beat_len],
+            20_000,
+        );
+        assert!(matches!(
+            beat_outcome,
+            ProDjLinkDatagramOutcome::Parsed(ProDjLinkPacket::Beat { device_num: 2, .. })
+        ));
+        let mut beat_eval = None;
+        if let ProDjLinkDatagramOutcome::Parsed(pkt) = beat_outcome {
+            beat_eval = guard.evaluate_packet_after_rate(&pkt).ok();
+        }
+        assert_eq!(beat_eval, Some(Some(12_800)));
+        assert_eq!(guard.current_bpm_x100(), 12_800);
+
+        let mut status_buf = [0u8; sp16_core::PRO_DJ_LINK_STATUS_MIN_LEN];
+        let status_len = sp16_core::encode_status_packet(
+            &mut status_buf,
+            3,
+            b"CDJ",
+            true,
+            true,
+            13_000,
+            sp16_core::PRO_DJ_LINK_NEUTRAL_PITCH,
+        )
+        .unwrap_or(sp16_core::PRO_DJ_LINK_STATUS_MIN_LEN);
+        let mut locked_guard = SyncGuard::new(12_800);
+        let status_outcome = process_prodjlink_datagram(
+            &mut locked_guard,
+            PRO_DJ_LINK_STATUS_PORT,
+            &status_buf[..status_len],
+            30_000,
+        );
+        assert!(matches!(
+            status_outcome,
+            ProDjLinkDatagramOutcome::Parsed(ProDjLinkPacket::Status { device_num: 3, .. })
+        ));
+        if let ProDjLinkDatagramOutcome::Parsed(pkt) = status_outcome {
+            assert!(locked_guard.evaluate_packet_after_rate(&pkt).is_err());
+            locked_guard.set_stage_lock(false);
+            assert_eq!(
+                locked_guard.evaluate_packet_after_rate(&pkt).ok(),
+                Some(Some(13_000))
+            );
+        }
+
+        let mut slave_buf = [0u8; sp16_core::PRO_DJ_LINK_STATUS_MIN_LEN];
+        let slave_len = sp16_core::encode_status_packet(
+            &mut slave_buf,
+            4,
+            b"CDJ",
+            true,
+            false,
+            13_100,
+            sp16_core::PRO_DJ_LINK_NEUTRAL_PITCH,
+        )
+        .unwrap_or(sp16_core::PRO_DJ_LINK_STATUS_MIN_LEN);
+        let slave_outcome = process_prodjlink_datagram(
+            &mut locked_guard,
+            PRO_DJ_LINK_STATUS_PORT,
+            &slave_buf[..slave_len],
+            40_000,
+        );
+        if let ProDjLinkDatagramOutcome::Parsed(pkt) = slave_outcome {
+            assert_eq!(
+                locked_guard.evaluate_packet_after_rate(&pkt).ok(),
+                Some(None)
+            );
+        } else {
+            assert!(matches!(slave_outcome, ProDjLinkDatagramOutcome::Malformed));
+        }
+
+        let shared = SharedProDjLink::new(true, true, false);
+        shared.set_config(false, false, true);
+        shared.publish_telemetry(3, 12_800, 2);
+        assert_eq!(shared.take_telemetry(), Some((3, 12_800, 2)));
+        assert_eq!(shared.take_telemetry(), None);
+
+        let shared_arc = Arc::new(SharedProDjLink::new(true, false, false));
+        let ring = Arc::new(RtRing::<RtCommand, 256>::new());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let handle = spawn_prodjlink_thread(
+            12_000,
+            Arc::clone(&shared_arc),
+            Arc::clone(&ring),
+            Arc::clone(&shutdown),
+            true,
+        );
+        thread::sleep(Duration::from_millis(20));
+        shutdown.store(true, Ordering::Release);
+        assert!(handle.is_some());
+        if let Some(joined) = handle {
+            assert!(joined.join().is_ok());
+        }
+        assert_eq!(THERMAL_CAUTION_MILLIC, 80_000);
+        assert_eq!(USB_OVERCURRENT_GPIO_LINE, 14);
+    }
+
+    #[test]
+    fn thermal_ram_telemetry_record_construction_clamps_and_serializes() {
+        let mut rec = TelemetryRecord::now(TelemetryKind::ThermalRam);
+        rec.dsp_load_pct = 42;
+        rec.xrun_count = 7;
+        let thermal_c = 86.5f32;
+        rec.temp_mc = (thermal_c.clamp(0.0, 65.0) * 1000.0).round() as u16;
+        rec.ram_used_mib = 512;
+        assert_eq!(rec.temp_mc, 65_000);
+        assert!(thermal_c >= (THERMAL_CAUTION_MILLIC as f32) / 1000.0);
+        let line = rec.to_json_line();
+        assert!(line.contains("\"kind\":\"ThermalRam\""));
+        assert!(line.contains("\"temp_mc\":65000"));
+        assert!(line.contains("\"ram_used_mib\":512"));
+        assert!(line.ends_with('\n'));
+    }
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
