@@ -56,6 +56,8 @@ const MREV_FDN_LEN: [usize; 8] = [1_223, 1_451, 1_721, 2_053, 2_441, 2_903, 3_44
 /// `256` Tracks (`16 x 16`) + `16` Racks + `4` Send Buses + `1` Master Bus = `277`.
 pub const SIDECHAIN_NODE_COUNT: usize =
     (RACK_COUNT * TRACK_COUNT) + RACK_COUNT + SEND_BUS_COUNT + 1;
+/// Hard deterministic cap on incoming sidechain sources per destination node.
+pub const MAX_SIDECHAIN_SOURCES_PER_NODE: usize = 16;
 const SIDECHAIN_WORDS: usize = SIDECHAIN_NODE_COUNT.div_ceil(64);
 
 const TRACK_NODE_OFFSET: usize = 0;
@@ -1146,6 +1148,8 @@ pub enum SidechainCycleError {
         src: SidechainNode,
         dst: SidechainNode,
     },
+    /// Destination already has `MAX_SIDECHAIN_SOURCES_PER_NODE` (`16`) incoming edges.
+    TooManySources(SidechainNode),
 }
 
 /// Zero-allocation `#![no_std]` cycle-guarded directed sidechain routing graph (`INV-V3-15`).
@@ -1234,9 +1238,20 @@ impl SidechainGraph {
         false
     }
 
+    fn incoming_count(&self, dst_idx: usize) -> usize {
+        let mut count = 0usize;
+        for row in &self.adj {
+            if Self::bit_is_set(row, dst_idx) {
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// Add directed sidechain route `src -> dst`.
     ///
-    /// Rejects self-loops (`src == dst`) and multi-hop cycles (`dst ->* src`) deterministically
+    /// Rejects self-loops (`src == dst`), multi-hop cycles (`dst ->* src`), and attempts to
+    /// exceed `MAX_SIDECHAIN_SOURCES_PER_NODE` (`16`) incoming edges to `dst` deterministically
     /// with `Err(SidechainCycleError)` while leaving the existing acyclic graph 100% unchanged.
     pub fn connect(
         &mut self,
@@ -1253,6 +1268,10 @@ impl SidechainGraph {
         // Idempotent connect when edge already exists.
         if Self::bit_is_set(&self.adj[src_idx], dst_idx) {
             return Ok(());
+        }
+
+        if self.incoming_count(dst_idx) >= MAX_SIDECHAIN_SOURCES_PER_NODE {
+            return Err(SidechainCycleError::TooManySources(dst));
         }
 
         // If `src` is reachable from `dst`, inserting `src -> dst` closes a directed cycle.

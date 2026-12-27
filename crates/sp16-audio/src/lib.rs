@@ -396,6 +396,124 @@ mod tests {
     }
 
     #[test]
+    fn choked_stretched_and_streamed_voices_silence_within_16_samples() {
+        use sp16_dsp::SamplerQuality;
+        use std::time::{Duration, Instant};
+
+        let r0 = RackId::ZERO;
+        let t0 = TrackId::ZERO;
+        let t1 = TrackId::from_const(1);
+        let make_ext = |track: TrackId,
+                        choke_group: u8,
+                        stretch_mode: StretchMode,
+                        sample_len: usize,
+                        region: SliceRegion| VoiceRegionTriggerParams {
+            base: VoiceTriggerParams {
+                rack: r0,
+                track,
+                sample_slot: 0,
+                sample_len,
+                playback_mode: PlaybackMode::Loop,
+                velocity: 1.0,
+                pitch_semitones: 0.0,
+                fine_cents: 0.0,
+                choke_group,
+                env_params: AhdsrParams::new(0, 0, 0, 1.0, 441_000),
+                filter_mode: SvfMode::LowPass,
+                filter_cutoff_hz: 20_000.0,
+                filter_resonance: 0.0,
+                sample_offset: 0,
+            },
+            region,
+            quality: SamplerQuality::Hermite4,
+            stretch_mode,
+            time_stretch_ratio: 1.0,
+            midi_note: 60,
+        };
+
+        // 1. Stretched (WSOLA) voice choked by a peer -> silent within <= 16 samples.
+        let mut bank = SampleBank::new();
+        assert!(bank.insert(0, SampleBuffer::from_mono(&vec![0.8f32; 2048])));
+        let mut pool = GlobalVoicePool::new();
+        let stretched = pool.trigger_voice_region(
+            make_ext(t0, 1, StretchMode::Wsola, 2048, SliceRegion::FULL),
+            |_, _| false,
+        );
+        let _ = pool.trigger_voice_region(
+            make_ext(t1, 1, StretchMode::Wsola, 2048, SliceRegion::FULL),
+            |_, _| false,
+        );
+        let mut out_l = [0.0f32; BLOCK_FRAMES];
+        let mut out_r = [0.0f32; BLOCK_FRAMES];
+        let _ = pool.render_track_voices(r0, t0, &bank, (&mut out_l, &mut out_r), (1.0, 1.0));
+        assert!(
+            pool.voice(stretched.voice_index).is_some_and(|v| !v.active),
+            "choked stretched voice must deactivate within 16 samples"
+        );
+        for i in 16..BLOCK_FRAMES {
+            assert_eq!(out_l[i], 0.0, "stretched voice leaked after 16 samples");
+            assert_eq!(out_r[i], 0.0, "stretched voice leaked after 16 samples");
+        }
+
+        // 2. Disk-streamed voice choked by a peer -> silent within <= 16 samples.
+        let total = 8_192usize;
+        let left: Arc<[f32]> = Arc::from(vec![0.75f32; total].into_boxed_slice());
+        let right: Arc<[f32]> = Arc::from(vec![0.75f32; total].into_boxed_slice());
+        let streamer = Arc::new(must_ok(
+            DiskStreamer::spawn(DiskStreamSource::MemoryStereo { left, right }, 2_048),
+            "spawn DiskStreamer for 16-sample fade test",
+        ));
+        let streamed_buf =
+            SampleBuffer::from_mono(&vec![0.5f32; 2_048]).with_disk_streamer(Arc::clone(&streamer));
+        let mut stream_bank = SampleBank::new();
+        assert!(stream_bank.insert(0, streamed_buf.clone()));
+
+        let mut stream_pool = GlobalVoicePool::new();
+        let streamed = stream_pool.trigger_voice_with_sample(
+            make_ext(
+                t0,
+                1,
+                StretchMode::Off,
+                total,
+                SliceRegion::new(2_048, total, 2_048),
+            ),
+            &streamed_buf,
+            |_, _| false,
+        );
+        // Wait for Core 1 DiskStreamer prefill after rearm (bounded timeout).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while streamer.available_frames() < BLOCK_FRAMES && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(streamer.available_frames() >= BLOCK_FRAMES);
+        let _ = stream_pool.trigger_voice_region(
+            make_ext(
+                t1,
+                1,
+                StretchMode::Off,
+                total,
+                SliceRegion::new(2_048, total, 2_048),
+            ),
+            |_, _| false,
+        );
+        let mut s_l = [0.0f32; BLOCK_FRAMES];
+        let mut s_r = [0.0f32; BLOCK_FRAMES];
+        let _ =
+            stream_pool.render_track_voices(r0, t0, &stream_bank, (&mut s_l, &mut s_r), (1.0, 1.0));
+        assert!(
+            stream_pool
+                .voice(streamed.voice_index)
+                .is_some_and(|v| !v.active),
+            "choked streamed voice must deactivate within 16 samples"
+        );
+        for i in 16..BLOCK_FRAMES {
+            assert_eq!(s_l[i], 0.0, "streamed voice leaked after 16 samples");
+            assert_eq!(s_r[i], 0.0, "streamed voice leaked after 16 samples");
+        }
+        streamer.stop();
+    }
+
+    #[test]
     fn muted_rack_zero_cost_gate_skips_dsp_and_reengages_phase_locked() {
         let mut engine = AudioEngine::new();
         let r0 = RackId::from_const(0);
@@ -2052,7 +2170,8 @@ const clap_plugin_entry_t clap_entry = { { 1, 2, 2 }, e_init, e_deinit, e_get_fa
             event: ev0,
         });
         let mut ev1 = StepEvent::param_only();
-        let _ = ev1.set_plock(1, -0.75);
+        // Normalized P-lock domain `0..=1` maps pan `0.125 -> -0.75` (`v * 2 - 1`).
+        let _ = ev1.set_plock(1, 0.125);
         engine.apply_command(RtCommand::SetStepEvent {
             rack: r0,
             track: t0,

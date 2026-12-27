@@ -75,7 +75,8 @@ pub use studio_fx::{
     SaturatorMode, SidechainCycleError, SidechainGraph, SidechainNode, StudioCompFx,
     StudioDuckerFx, StudioEqFx, StudioFxInstance, StudioFxKind, StudioMultiDelayFx,
     StudioMultiReverbFx, StudioSaturatorFx, COMP_DEFAULT_HYSTERESIS_DB, COMP_LOOKAHEAD_SAMPLES,
-    COMP_RMS_WIN_SAMPLES, SIDECHAIN_NODE_COUNT, STUDIO_DELAY_RING_LEN, STUDIO_REVERB_PREDELAY_LEN,
+    COMP_RMS_WIN_SAMPLES, MAX_SIDECHAIN_SOURCES_PER_NODE, SIDECHAIN_NODE_COUNT,
+    STUDIO_DELAY_RING_LEN, STUDIO_REVERB_PREDELAY_LEN,
 };
 pub use svf::{SvfFilter, SvfMode, SVF_MAX_FREQ_HZ, SVF_MAX_RES, SVF_MIN_FREQ_HZ, SVF_MIN_RES};
 pub use wave_edit::{
@@ -1037,6 +1038,38 @@ mod tests {
         // Removing r1 -> r2 breaks the chain so r2 -> r0 is now safely acyclic.
         assert!(graph.disconnect(r1, r2));
         assert_eq!(graph.connect(r2, r0), Ok(()));
+        assert!(graph.is_acyclic());
+    }
+
+    #[test]
+    fn sidechain_graph_rejects_17th_incoming_source_deterministically() {
+        let mut graph = SidechainGraph::new();
+        let dst = SidechainNode::Rack(RackId::from_const(2));
+        let mut sources = [SidechainNode::Master; MAX_SIDECHAIN_SOURCES_PER_NODE + 1];
+        for (t, slot) in sources.iter_mut().enumerate().take(16) {
+            *slot = SidechainNode::Track {
+                rack: RackId::from_const(0),
+                track: TrackId::clamped(t as u8),
+            };
+        }
+        sources[16] = SidechainNode::Track {
+            rack: RackId::from_const(1),
+            track: TrackId::from_const(0),
+        };
+
+        for &src in sources.iter().take(MAX_SIDECHAIN_SOURCES_PER_NODE) {
+            assert_eq!(graph.connect(src, dst), Ok(()));
+        }
+        assert_eq!(graph.edge_count(), MAX_SIDECHAIN_SOURCES_PER_NODE);
+
+        // 17th incoming edge MUST return a deterministic error, not silently truncate.
+        let seventeenth = sources[MAX_SIDECHAIN_SOURCES_PER_NODE];
+        assert_eq!(
+            graph.connect(seventeenth, dst),
+            Err(SidechainCycleError::TooManySources(dst))
+        );
+        assert_eq!(graph.edge_count(), MAX_SIDECHAIN_SOURCES_PER_NODE);
+        assert!(!graph.has_edge(seventeenth, dst));
         assert!(graph.is_acyclic());
     }
 
