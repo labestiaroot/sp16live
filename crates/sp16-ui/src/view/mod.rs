@@ -960,7 +960,7 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
             }
         }
         ScreenId::Sequencer => sequencer::render_sequencer_body(&mut b, snap, telemetry, ui),
-        ScreenId::Arranger => sampling::render_arranger_body(&mut b, snap),
+        ScreenId::Arranger => sampling::render_arranger_body(&mut b, snap, telemetry),
         ScreenId::Sampling => sampling::render_sampling_body(&mut b, snap, telemetry, ui),
         ScreenId::SampleBrowser => browser_utility::render_sample_browser_body(&mut b, snap),
         ScreenId::Utility => browser_utility::render_utility_body(&mut b, snap, telemetry, ui),

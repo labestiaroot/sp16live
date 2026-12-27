@@ -25,14 +25,9 @@ pub(crate) fn render_sampling_body(
 ) {
     let we = &snap.wave_edit;
     let total = we.total_frames.max(44_100);
-    let trim_start = we.trim_start.min(total.saturating_sub(1));
-    let trim_end = if we.trim_end == 0 || we.trim_end > total {
-        total
-    } else {
-        we.trim_end.max(trim_start + 1)
-    };
 
-    // Left Compact Action Rail (x=4, y=52, w=116, h=362)
+    // Left Compact Action Rail (x=4, y=52, w=116, h=362) mirroring sampling-edit.png:
+    // REC -> SOFT LIMITER -> EDIT -> SAVE CHANGES with live status readouts below.
     let rail = RectI16::new(4, BODY_Y, 116, 362);
     b.fill_rounded(rail, 4, BG_PANEL);
     b.stroke_rounded(rail, 4, 1, BORDER_HAIRLINE);
@@ -62,49 +57,36 @@ pub(crate) fn render_sampling_body(
             rail_btn_w,
             rail_h,
         ),
-        if we.resample_armed { "STOP ARM" } else { "ARM" },
-        we.resample_armed,
-        UiMsg::WaveEditToggleResample,
+        "SOFT LIMITER",
+        ui.wave_threshold_db >= -12,
+        UiMsg::WaveEditCycleThreshold,
     );
-    b.semantic_button(
+    b.matte_button(
         RectI16::new(
             rail_x,
             rail_y0 + (rail_h as i16 + rail_gap) * 2,
             rail_btn_w,
             rail_h,
         ),
-        "COMMIT / SAVE",
-        true,
-        ACCENT_GREEN,
-        UiMsg::WaveEditTrim {
-            start: trim_start,
-            end: trim_end,
-        },
+        format!("EDIT · {}", ui.wave_slice_mode.label()),
+        !we.slice_markers.is_empty(),
+        UiMsg::WaveEditCycleSliceMode,
     );
-    b.matte_button(
+    b.semantic_button(
         RectI16::new(
             rail_x,
             rail_y0 + (rail_h as i16 + rail_gap) * 3,
             rail_btn_w,
             rail_h,
         ),
-        "SOFT LIM",
-        we.normalized,
-        UiMsg::WaveEditNormalize,
+        "SAVE CHANGES",
+        true,
+        ACCENT_GREEN,
+        UiMsg::WaveEditCommit,
     );
-    b.matte_button(
-        RectI16::new(
-            rail_x,
-            rail_y0 + (rail_h as i16 + rail_gap) * 4,
-            rail_btn_w,
-            rail_h,
-        ),
-        "SLICE / GRID",
-        !we.slice_markers.is_empty(),
-        UiMsg::WaveEditAutoSlice,
-    );
+    b.fill(RectI16::new(10, BODY_Y + 246, 104, 1), BORDER_HAIRLINE);
     b.styled_text(
-        RectI16::new(10, BODY_Y + 286, 104, 16),
+        RectI16::new(10, BODY_Y + 256, 104, 16),
         if we.resample_armed {
             "RESAMPLE: ON"
         } else {
@@ -119,14 +101,14 @@ pub(crate) fn render_sampling_body(
         },
     );
     b.styled_text(
-        RectI16::new(10, BODY_Y + 306, 104, 16),
+        RectI16::new(10, BODY_Y + 278, 104, 16),
         format!("THR {}dB", ui.wave_threshold_db),
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
     );
     b.styled_text(
-        RectI16::new(10, BODY_Y + 326, 104, 16),
+        RectI16::new(10, BODY_Y + 300, 104, 16),
         if ui.wave_quantize_bars == 0 {
             "LEN FREE".to_owned()
         } else {
@@ -137,11 +119,26 @@ pub(crate) fn render_sampling_body(
         TEXT_SECONDARY,
     );
     b.styled_text(
-        RectI16::new(10, BODY_Y + 346, 104, 16),
+        RectI16::new(10, BODY_Y + 322, 104, 16),
         format!("STR: {}", we.stretch_mode.label()),
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
+    );
+    b.styled_text(
+        RectI16::new(10, BODY_Y + 344, 104, 16),
+        if ui.wave_zero_cross {
+            "ZC ON"
+        } else {
+            "ZC OFF"
+        },
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        if ui.wave_zero_cross {
+            ACCENT_BLUE
+        } else {
+            TEXT_MUTED
+        },
     );
 
     // Vertical Input Meter Column (x=124, y=52, w=38, h=362)
@@ -200,11 +197,57 @@ pub(crate) fn render_sampling_body(
     b.fill_rounded(wave_box, 4, BG_GRAPH);
     b.stroke_rounded(wave_box, 4, 1, BORDER_HAIRLINE);
 
+    // Top strip (y=54..94): live source readout left + AUTO TRIM / NORMALIZE / Z-CROSS
+    // quick pills and LINE IN · L/R STEREO source badge right (all pills >= 44x40).
+    b.styled_text(
+        RectI16::new(wave_box.x + 10, wave_box.y + 12, 176, 16),
+        format!(
+            "R{:02}·T{:02} · {} FRAMES",
+            we.source_rack.get() + 1,
+            we.source_track.get() + 1,
+            we.total_frames
+        ),
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+    b.matte_button(
+        RectI16::new(360, wave_box.y + 2, 84, 40),
+        "AUTO TRIM",
+        false,
+        UiMsg::WaveEditTrim {
+            start: total / 10,
+            end: total.saturating_sub(total / 10),
+        },
+    );
+    b.matte_button(
+        RectI16::new(450, wave_box.y + 2, 84, 40),
+        "NORMALIZE",
+        we.normalized,
+        UiMsg::WaveEditNormalize,
+    );
+    b.matte_button(
+        RectI16::new(540, wave_box.y + 2, 84, 40),
+        "Z-CROSS",
+        ui.wave_zero_cross,
+        UiMsg::WaveEditToggleZeroCross,
+    );
+    let badge = RectI16::new(630, wave_box.y + 6, 158, 20);
+    b.fill_rounded(badge, 3, SURFACE_2);
+    b.stroke_rounded(badge, 3, 1, BORDER_HAIRLINE);
+    b.styled_text(
+        badge,
+        "LINE IN · L/R STEREO",
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        TEXT_SECONDARY,
+    );
+
     let inner = RectI16::new(
         wave_box.x + 10,
-        wave_box.y + 28,
+        wave_box.y + 44,
         wave_box.w - 20,
-        wave_box.h - 52,
+        wave_box.h - 68,
     );
     let mid_y = inner.y + (inner.h as i16 / 2);
     b.fill(RectI16::new(inner.x, mid_y, inner.w, 1), GRID_ZERO);
@@ -234,18 +277,6 @@ pub(crate) fn render_sampling_body(
         );
     }
 
-    // Source chip top-right
-    let chip = RectI16::new(wave_box.right() as i16 - 188, wave_box.y + 6, 180, 20);
-    b.fill_rounded(chip, 3, SURFACE_2);
-    b.stroke_rounded(chip, 3, 1, BORDER_HAIRLINE);
-    b.styled_text(
-        chip,
-        "LINE IN · L/R STEREO",
-        UiTextStyle::Caption,
-        UiTextAlign::Center,
-        TEXT_SECONDARY,
-    );
-
     // Real Slice Markers (up to 64)
     for &marker in we.slice_markers.iter().take(64) {
         let norm = (marker as f32 / total as f32).clamp(0.0, 1.0);
@@ -269,9 +300,9 @@ pub(crate) fn render_sampling_body(
     let lx = inner.x + (l_norm * f32::from(inner.w)).round() as i16;
 
     b.fill(RectI16::new(sx, inner.y, 1, inner.h), ACCENT_GREEN);
-    b.fill_rounded(RectI16::new(sx, wave_box.y + 6, 18, 16), 2, ACCENT_GREEN);
+    b.fill_rounded(RectI16::new(sx, inner.y + 2, 18, 16), 2, ACCENT_GREEN);
     b.styled_text(
-        RectI16::new(sx, wave_box.y + 6, 18, 16),
+        RectI16::new(sx, inner.y + 2, 18, 16),
         "S",
         UiTextStyle::Caption,
         UiTextAlign::Center,
@@ -285,12 +316,12 @@ pub(crate) fn render_sampling_body(
     if we.loop_end > we.loop_start {
         b.fill(RectI16::new(lx, inner.y, 1, inner.h), ACCENT_BLUE);
         b.fill_rounded(
-            RectI16::new(lx.saturating_sub(9), wave_box.y + 6, 18, 16),
+            RectI16::new(lx.saturating_sub(9), inner.y + 2, 18, 16),
             2,
             ACCENT_BLUE,
         );
         b.styled_text(
-            RectI16::new(lx.saturating_sub(9), wave_box.y + 6, 18, 16),
+            RectI16::new(lx.saturating_sub(9), inner.y + 2, 18, 16),
             "L",
             UiTextStyle::Caption,
             UiTextAlign::Center,
@@ -304,12 +335,12 @@ pub(crate) fn render_sampling_body(
 
     b.fill(RectI16::new(ex, inner.y, 1, inner.h), ACCENT_RED);
     b.fill_rounded(
-        RectI16::new(ex.saturating_sub(16), wave_box.y + 6, 18, 16),
+        RectI16::new(ex.saturating_sub(16), inner.y + 2, 18, 16),
         2,
         ACCENT_RED,
     );
     b.styled_text(
-        RectI16::new(ex.saturating_sub(16), wave_box.y + 6, 18, 16),
+        RectI16::new(ex.saturating_sub(16), inner.y + 2, 18, 16),
         "E",
         UiTextStyle::Caption,
         UiTextAlign::Center,
@@ -419,6 +450,13 @@ pub(crate) fn render_sampling_body(
         false,
         UiMsg::WaveEditScaleStep(-25),
     );
+    x += 40 + gap + 2;
+    b.matte_button(
+        RectI16::new(x, y1, 76, btn_h),
+        if we.resample_armed { "STOP ARM" } else { "ARM" },
+        we.resample_armed,
+        UiMsg::WaveEditToggleResample,
+    );
     let _ = x;
 
     // Secondary compact controls + overview zoom bar.
@@ -476,8 +514,8 @@ pub(crate) fn render_sampling_body(
         with_alpha(ACCENT_BLUE, 160),
     );
     b.styled_text(
-        RectI16::new(580, y2 + 8, 206, 10),
-        "",
+        RectI16::new(580, y2 - 6, 206, 14),
+        format!("ZOOM {}X", ui.wave_zoom),
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_MUTED,
@@ -487,7 +525,11 @@ pub(crate) fn render_sampling_body(
 // ===========================================================================
 // 2. Song Arranger with Visual 4x4 Rack Mask & BPM Override (WF-14, INV-V3-11)
 // ===========================================================================
-pub(crate) fn render_arranger_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
+pub(crate) fn render_arranger_body(
+    b: &mut PlanBuilder,
+    snap: &AppSnapshot,
+    telemetry: &TelemetrySnapshot,
+) {
     let arr = &snap.arranger;
     let active_idx = arr.active_section;
 
@@ -625,8 +667,8 @@ pub(crate) fn render_arranger_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
             TEXT_MUTED,
         );
     } else {
-        let row_h: i16 = 34;
-        let max_rows = ((table.h as i16 - 40) / row_h).max(1) as usize;
+        let row_h: i16 = 32;
+        let max_rows = ((table.h as i16 - 44) / row_h).max(1) as usize;
         let start = active_idx
             .saturating_sub(2)
             .min(arr.sections.len().saturating_sub(max_rows));
@@ -638,8 +680,8 @@ pub(crate) fn render_arranger_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
             .take(max_rows)
             .enumerate()
         {
-            let y = table.y + 34 + (slot as i16) * row_h;
-            let row = RectI16::new(table.x + 6, y, table.w - 12, 32);
+            let y = table.y + 32 + (slot as i16) * row_h;
+            let row = RectI16::new(table.x + 6, y, table.w - 12, 30);
             let is_sel = idx == active_idx;
             let is_play = arr.playing_song && idx == active_idx;
             b.fill_rounded(
@@ -660,7 +702,7 @@ pub(crate) fn render_arranger_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
                 if is_sel { ACCENT_BLUE } else { BORDER_HAIRLINE },
             );
             if is_play {
-                b.fill_rounded(RectI16::new(row.x + 2, row.y + 6, 3, 20), 1, ACCENT_GREEN);
+                b.fill_rounded(RectI16::new(row.x + 2, row.y + 5, 3, 20), 1, ACCENT_GREEN);
             }
             let pos = arr
                 .sections
@@ -672,49 +714,49 @@ pub(crate) fn render_arranger_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
                 None => "PROJ".to_owned(),
             };
             b.styled_text(
-                RectI16::new(14, y + 8, 30, 16),
+                RectI16::new(14, y + 7, 30, 16),
                 format!("{:02}", idx + 1),
                 UiTextStyle::Body,
                 UiTextAlign::Left,
                 if is_sel { TEXT_PRIMARY } else { TEXT_SECONDARY },
             );
             b.styled_text(
-                RectI16::new(50, y + 8, 40, 16),
+                RectI16::new(50, y + 7, 40, 16),
                 format!("{pos}"),
                 UiTextStyle::Body,
                 UiTextAlign::Left,
                 TEXT_PRIMARY,
             );
             b.styled_text(
-                RectI16::new(96, y + 8, 40, 16),
+                RectI16::new(96, y + 7, 40, 16),
                 format!("{}B", sec.bars),
                 UiTextStyle::Body,
                 UiTextAlign::Left,
                 TEXT_PRIMARY,
             );
             b.styled_text(
-                RectI16::new(142, y + 8, 56, 16),
+                RectI16::new(142, y + 7, 56, 16),
                 format!("{}R", sec.enabled_rack_count()),
                 UiTextStyle::Body,
                 UiTextAlign::Left,
                 TEXT_PRIMARY,
             );
             b.styled_text(
-                RectI16::new(204, y + 8, 64, 16),
+                RectI16::new(204, y + 7, 64, 16),
                 format!("P01-{:02}", sec.rack_pattern(RackId::from_const(0)) + 1),
                 UiTextStyle::Body,
                 UiTextAlign::Left,
                 TEXT_SECONDARY,
             );
             b.styled_text(
-                RectI16::new(274, y + 8, 48, 16),
+                RectI16::new(274, y + 7, 48, 16),
                 "x1",
                 UiTextStyle::Body,
                 UiTextAlign::Left,
                 TEXT_SECONDARY,
             );
             b.styled_text(
-                RectI16::new(328, y + 8, 168, 16),
+                RectI16::new(328, y + 7, 168, 16),
                 format!("{} · {}", tempo_txt, sec.name),
                 UiTextStyle::Body,
                 UiTextAlign::Left,
@@ -722,7 +764,7 @@ pub(crate) fn render_arranger_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
             );
             b.add_target(row, UiMsg::ArrangerSelectSection(idx));
         }
-        let end_y = table.y + 34 + (arr.sections.len().min(max_rows) as i16) * row_h + 6;
+        let end_y = table.y + 32 + (arr.sections.len().min(max_rows) as i16) * row_h + 6;
         if end_y <= table.bottom() as i16 - 24 {
             b.styled_text(
                 RectI16::new(table.x + 12, end_y, table.w - 24, 16),
@@ -734,8 +776,8 @@ pub(crate) fn render_arranger_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
         }
     }
 
-    // Right Visual 4x4 Rack-Mask Inspector (x=512, y=96, w=282, h=316)
-    let mask_box = RectI16::new(512, BODY_Y + 44, 282, 316);
+    // Right Visual 4x4 Rack-Mask Inspector (x=512, y=96, w=248, h=316)
+    let mask_box = RectI16::new(512, BODY_Y + 44, 248, 316);
     b.fill_rounded(mask_box, 4, BG_GRAPH);
     b.stroke_rounded(mask_box, 4, 1, BORDER_HAIRLINE);
 
@@ -749,18 +791,18 @@ pub(crate) fn render_arranger_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
         "RACK MASK · TAP A RACK TO ADD SECTION".to_owned()
     };
     b.styled_text(
-        RectI16::new(mask_box.x + 10, mask_box.y + 8, mask_box.w - 20, 16),
+        RectI16::new(mask_box.x + 8, mask_box.y + 8, mask_box.w - 16, 16),
         header_txt,
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
     );
 
-    let tile_w: u16 = 64;
-    let tile_h: u16 = 64;
+    let tile_w: u16 = 55;
+    let tile_h: u16 = 60;
     let gap: i16 = 4;
     let grid_x = mask_box.x + 8;
-    let grid_y = mask_box.y + 34;
+    let grid_y = mask_box.y + 32;
     for row in 0..4usize {
         let hw_row = 3 - row;
         for col in 0..4usize {
@@ -796,14 +838,14 @@ pub(crate) fn render_arranger_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
                 if enabled { rc } else { rack_color_dim(r_idx) },
             );
             b.styled_text(
-                RectI16::new(x + 6, y + 12, tile_w - 12, 16),
+                RectI16::new(x + 6, y + 10, tile_w - 12, 16),
                 format!("R{:02}", r_idx + 1),
                 UiTextStyle::BodyStrong,
                 UiTextAlign::Left,
                 if enabled { TEXT_PRIMARY } else { TEXT_MUTED },
             );
             b.styled_text(
-                RectI16::new(x + 6, y + 36, tile_w - 12, 14),
+                RectI16::new(x + 6, y + 34, tile_w - 12, 14),
                 format!("PAT P{:02}", pat + 1),
                 UiTextStyle::Caption,
                 UiTextAlign::Left,
@@ -818,6 +860,82 @@ pub(crate) fn render_arranger_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
             );
         }
     }
+    b.styled_text(
+        RectI16::new(
+            mask_box.x + 8,
+            mask_box.bottom() as i16 - 22,
+            mask_box.w - 16,
+            14,
+        ),
+        "TAP TILE TO TOGGLE RACK",
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        TEXT_MUTED,
+    );
+
+    // Right-edge vertical MASTER stereo VU meter strip (x=766..794, y=96..412)
+    // mirroring core-arranger.png — L/R segment bars + peak-hold ticks, pure display.
+    let mst = RectI16::new(766, BODY_Y + 44, 28, 316);
+    b.fill_rounded(mst, 4, BG_PANEL);
+    b.stroke_rounded(mst, 4, 1, BORDER_HAIRLINE);
+    b.styled_text(
+        RectI16::new(766, mst.y + 6, 28, 14),
+        "MST",
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        TEXT_SECONDARY,
+    );
+    let bar_y = mst.y + 24;
+    let bar_h: u16 = 250;
+    let l_track = RectI16::new(770, bar_y, 8, bar_h);
+    let r_track = RectI16::new(782, bar_y, 8, bar_h);
+    for track in [l_track, r_track] {
+        b.fill_rounded(track, 2, BG_GRAPH);
+        b.stroke_rounded(track, 2, 1, BORDER_HAIRLINE);
+    }
+    let seg_h: i16 = 5;
+    let seg_step: i16 = 7;
+    let seg_count: i16 = (bar_h as i16 - 4) / seg_step;
+    let lvls = [
+        (f32::from(telemetry.master_vu) / 100.0).clamp(0.0, 1.0),
+        (f32::from(telemetry.master_vu_r) / 100.0).clamp(0.0, 1.0),
+    ];
+    for (ch, track) in [l_track, r_track].iter().enumerate() {
+        let active = (lvls[ch] * seg_count as f32).round() as i16;
+        for i in 0..seg_count {
+            let sy = track.bottom() as i16 - 3 - (i + 1) * seg_step + 2;
+            let color = if i >= seg_count - 4 {
+                ACCENT_RED
+            } else if i >= seg_count - 9 {
+                ACCENT_AMBER
+            } else {
+                ACCENT_GREEN
+            };
+            b.fill_rounded(
+                RectI16::new(track.x + 1, sy, 6, seg_h as u16),
+                1,
+                if i < active { color } else { SURFACE_2 },
+            );
+        }
+    }
+    let hold_norm = (f32::from(telemetry.master_peak_hold) / 100.0).clamp(0.0, 1.0);
+    let hold_y = l_track.bottom() as i16 - 3 - (hold_norm * f32::from(bar_h - 6)).round() as i16;
+    b.fill(RectI16::new(l_track.x - 1, hold_y, 10, 2), TEXT_PRIMARY);
+    b.fill(RectI16::new(r_track.x - 1, hold_y, 10, 2), TEXT_PRIMARY);
+    b.styled_text(
+        RectI16::new(766, mst.bottom() as i16 - 22, 14, 14),
+        "L",
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        TEXT_SECONDARY,
+    );
+    b.styled_text(
+        RectI16::new(780, mst.bottom() as i16 - 22, 14, 14),
+        "R",
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        TEXT_SECONDARY,
+    );
 }
 
 // ===========================================================================
