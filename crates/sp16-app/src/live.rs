@@ -5563,6 +5563,36 @@ fn route_incoming_midi_with_profile(
                                         send_b: rack_sends[r_idx].1,
                                     });
                                 }
+                                "macro1" => {
+                                    let _ = cmd_tx.try_push(RtCommand::SetTrackModSources {
+                                        rack,
+                                        track: selected_track,
+                                        inputs: ModSourcesInput {
+                                            macro1: norm,
+                                            ..ModSourcesInput::default()
+                                        },
+                                    });
+                                }
+                                "macro2" => {
+                                    let _ = cmd_tx.try_push(RtCommand::SetTrackModSources {
+                                        rack,
+                                        track: selected_track,
+                                        inputs: ModSourcesInput {
+                                            macro2: norm,
+                                            ..ModSourcesInput::default()
+                                        },
+                                    });
+                                }
+                                "macro3" => {
+                                    let _ = cmd_tx.try_push(RtCommand::SetTrackModSources {
+                                        rack,
+                                        track: selected_track,
+                                        inputs: ModSourcesInput {
+                                            macro2: norm,
+                                            ..ModSourcesInput::default()
+                                        },
+                                    });
+                                }
                                 _ => {}
                             }
                         }
@@ -6389,7 +6419,14 @@ pub fn apply_destructive_wave_edit_to_track(
     let m = input.len().min(n);
     buf[..m].copy_from_slice(&input[..m]);
     match edit {
-        DestructiveWaveEdit::Trim => {}
+        DestructiveWaveEdit::Trim => {
+            let start = model.wave_edit().trim_start;
+            let end = model.wave_edit().trim_end;
+            if end > start {
+                let new_len = wave_edit::wave_trim_in_place(&mut buf, start, end);
+                buf.truncate(new_len);
+            }
+        }
         DestructiveWaveEdit::Normalize => {
             let _ = wave_edit::wave_normalize_peak(&mut buf);
         }
