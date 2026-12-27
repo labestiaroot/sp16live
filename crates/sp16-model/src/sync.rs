@@ -589,11 +589,49 @@ impl ExternalControllerProfile {
     #[inline]
     pub fn cc_to_macro_table(&self) -> Vec<(u8, String)> {
         match self {
-            Self::GenericCc => Vec::new(),
-            Self::LaunchControl => Vec::new(),
-            Self::BeatStep => Vec::new(),
+            Self::GenericCc => vec![
+                (1, "macro1".to_owned()),
+                (2, "macro2".to_owned()),
+                (7, "track_level".to_owned()),
+                (10, "track_pan".to_owned()),
+                (74, "track_filter".to_owned()),
+                (91, "send_a".to_owned()),
+                (93, "send_b".to_owned()),
+            ],
+            Self::LaunchControl => vec![
+                (21, "track_level".to_owned()),
+                (22, "track_pan".to_owned()),
+                (23, "track_filter".to_owned()),
+                (24, "send_a".to_owned()),
+                (25, "send_b".to_owned()),
+                (26, "macro1".to_owned()),
+                (27, "macro2".to_owned()),
+                (28, "macro3".to_owned()),
+            ],
+            Self::BeatStep => vec![
+                (7, "track_level".to_owned()),
+                (10, "track_pan".to_owned()),
+                (74, "track_filter".to_owned()),
+                (12, "send_a".to_owned()),
+                (13, "send_b".to_owned()),
+                (16, "macro1".to_owned()),
+                (17, "macro2".to_owned()),
+                (18, "macro3".to_owned()),
+            ],
             Self::Custom { cc_to_macro } => cc_to_macro.clone(),
         }
     }
 }
 
+
+#[cfg(test)]
+mod p1_2_tests {
+    use super::*;
+
+    #[test]
+    fn builtin_cc_tables_non_empty() {
+        assert!(!ExternalControllerProfile::GenericCc.cc_to_macro_table().is_empty());
+        assert!(!ExternalControllerProfile::LaunchControl.cc_to_macro_table().is_empty());
+        assert!(!ExternalControllerProfile::BeatStep.cc_to_macro_table().is_empty());
+    }
+}

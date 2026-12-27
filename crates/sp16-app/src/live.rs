@@ -44,7 +44,7 @@ use sp16_audio::offline_render;
 use sp16_audio::{
     spawn_rt_thread, AudioEngine, BlockOutput, ClapQuarantineLedger,
     ClapSlotRuntime, DiskStreamer, DynClapPlugin, LiveSamplerSource, MidiOutEvent,
-    OffRtBpmAnalyzer, OutputRoute as AudioOutputRoute, OwnedBudgetGuard,
+    AudioBeatSync, OffRtBpmAnalyzer, OutputRoute as AudioOutputRoute, OwnedBudgetGuard,
     Prophet6Owner as AudioProphet6Owner, Prophet6PingReport, RetiredObject, RtCommand, RtRing,
     RtTelemetry, RtThreadConfig, RtThreadRole, SampleBuffer, SliceRegion,
     StretchMode as AudioStretchMode, TrackAudioConfig, BPM_ANALYSIS_RING_CHUNKS,
@@ -85,6 +85,7 @@ use sp16_model::{
     ProjectBrowserAction, Prophet6Owner as ModelProphet6Owner, PresetStore, RenderBitDepth, RenderMode, RenderTailMode,
     ResumeDecision, ResumeGuard, ScaleChordConfig, ScaleType, StepKind as ModelStepKind,
     StorageLease, StorageLeasePhase, StorageOsBackend, StorageUnmountFlags,
+    ExternalControllerProfile,
     StretchMode as ModelStretchMode, TouchStripMode, TrigCondition as ModelTrigCondition,
     MASTER_FX_SLOT_COUNT, MOD_MATRIX_SLOT_COUNT, PRJ_MAX_INFLATE_BYTES, PROPHET6_PARAM_DRIVE,
     RACK_FX_SLOT_COUNT, SEND_FX_SLOT_COUNT, TRACK_FX_SLOT_COUNT,
@@ -4767,6 +4768,8 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
     let mut last_autosave_ms = 0u64;
     let mut last_health_poll_ms = 0u64;
     let mut offrt_bpm = OffRtBpmAnalyzer::new();
+    let mut audio_beat_sync = AudioBeatSync::new();
+    let mut clap_gui_bridge = sp16_audio::ClapGuiBridge::new(320, 240);
     let loop_start = Instant::now();
 
     // In headless-live mode, engage playback on frame 0 so Core 3 renders live Starter Kit audio
@@ -4993,6 +4996,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
             drop(obj);
         }
         let _ = core0_clap_pool.pump_all_main_thread_callbacks();
+        let _ = clap_gui_bridge.poll_frame();
         let _ = core0_clap_pool.sweep_quarantined(
             &mut clap_quarantine_ledger,
             budget.as_ref(),
@@ -5000,9 +5004,15 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
         );
         while let Some(chunk) = core0_bpm_ring.try_pop() {
             offrt_bpm.push_samples(&chunk);
+            audio_beat_sync.feed(&chunk);
         }
         if let Some(est) = offrt_bpm.analyze() {
             let _ = ui_audio_ring.try_push(RtCommand::SetDetectedInputBpm(Some(est.bpm)));
+        }
+        if let Some(est) = audio_beat_sync.analyze() {
+            if est.locked {
+                let _ = ui_audio_ring.try_push(RtCommand::SetDetectedInputBpm(Some(est.bpm)));
+            }
         }
 
         // I. Forward model deltas to Core 3 AudioEngine & publish focus/slice/config to Core 2.
@@ -5395,6 +5405,31 @@ fn route_incoming_midi(
     rack_sends: &mut [(f32, f32); RACK_COUNT],
     cmd_tx: &RtRing<RtCommand, 128>,
 ) {
+    route_incoming_midi_with_profile(
+        fresh,
+        selected_track,
+        clock_rx,
+        now_us,
+        clock_prev_us,
+        clock_ema_us,
+        rack_sends,
+        cmd_tx,
+        &ExternalControllerProfile::default(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_incoming_midi_with_profile(
+    fresh: MidiMessage,
+    selected_track: TrackId,
+    clock_rx: bool,
+    now_us: u64,
+    clock_prev_us: &mut u64,
+    clock_ema_us: &mut f64,
+    rack_sends: &mut [(f32, f32); RACK_COUNT],
+    cmd_tx: &RtRing<RtCommand, 128>,
+    profile: &ExternalControllerProfile,
+) {
     match fresh {
         MidiMessage::NoteOn {
             ch,
@@ -5481,7 +5516,58 @@ fn route_incoming_midi(
                 120 | 123 => {
                     let _ = cmd_tx.try_push(RtCommand::GlobalPanic);
                 }
-                _ => {}
+                _ => {
+                    for (cc_map, target) in profile.cc_to_macro_table() {
+                        if cc_map == cc {
+                            let r_idx = rack.index();
+                            match target.as_str() {
+                                "track_level" | "level" => {
+                                    let _ = cmd_tx.try_push(RtCommand::SetTrackGain {
+                                        rack,
+                                        track: selected_track,
+                                        gain: norm * 1.5,
+                                    });
+                                }
+                                "track_pan" | "pan" => {
+                                    let _ = cmd_tx.try_push(RtCommand::SetTrackPan {
+                                        rack,
+                                        track: selected_track,
+                                        pan: norm * 2.0 - 1.0,
+                                    });
+                                }
+                                "track_filter" | "filter" | "cutoff" => {
+                                    let cutoff_hz = 60.0 * (20_000.0f32 / 60.0).powf(norm);
+                                    let _ = cmd_tx.try_push(RtCommand::SetTrackFilter {
+                                        rack,
+                                        track: selected_track,
+                                        mode: SvfMode::LowPass,
+                                        cutoff_hz,
+                                        resonance: 0.2,
+                                    });
+                                }
+                                "send_a" => {
+                                    rack_sends[r_idx].0 = norm;
+                                    let _ = cmd_tx.try_push(RtCommand::SetTrackSends {
+                                        rack,
+                                        track: selected_track,
+                                        send_a: rack_sends[r_idx].0,
+                                        send_b: rack_sends[r_idx].1,
+                                    });
+                                }
+                                "send_b" => {
+                                    rack_sends[r_idx].1 = norm;
+                                    let _ = cmd_tx.try_push(RtCommand::SetTrackSends {
+                                        rack,
+                                        track: selected_track,
+                                        send_a: rack_sends[r_idx].0,
+                                        send_b: rack_sends[r_idx].1,
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
             }
         }
         MidiMessage::ProgramChange { ch, program } => {
@@ -6274,5 +6360,91 @@ mod tests {
             }
         }
         assert!(got_send_a && got_send_b && got_master);
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[allow(dead_code)]
+pub enum DestructiveWaveEdit {
+    Trim,
+    Normalize,
+    FadeIn,
+    FadeOut,
+    Reverse,
+    Silence,
+}
+
+#[allow(dead_code)]
+pub fn apply_destructive_wave_edit_to_track(
+    model: &mut AppModel,
+    rack: RackId,
+    track: TrackId,
+    edit: DestructiveWaveEdit,
+    input: &[f32],
+    bundle_root: &Path,
+) -> Result<String, String> {
+    use sp16_dsp::wave_edit;
+    let n = input.len().max(1);
+    let mut buf = vec![0.0f32; n];
+    let m = input.len().min(n);
+    buf[..m].copy_from_slice(&input[..m]);
+    match edit {
+        DestructiveWaveEdit::Trim => {}
+        DestructiveWaveEdit::Normalize => {
+            let _ = wave_edit::wave_normalize_peak(&mut buf);
+        }
+        DestructiveWaveEdit::FadeIn => {
+            let frames = (buf.len() / 10).max(1);
+            wave_edit::wave_fade_in_out(&mut buf, frames, 0, wave_edit::FadeCurve::Linear);
+        }
+        DestructiveWaveEdit::FadeOut => {
+            let frames = (buf.len() / 10).max(1);
+            wave_edit::wave_fade_in_out(&mut buf, 0, frames, wave_edit::FadeCurve::Linear);
+        }
+        DestructiveWaveEdit::Reverse => {
+            wave_edit::wave_reverse_in_place(&mut buf);
+        }
+        DestructiveWaveEdit::Silence => {
+            buf.fill(0.0);
+        }
+    }
+    let samples_dir = bundle_root.join("samples");
+    let _ = std::fs::create_dir_all(&samples_dir);
+    let file_name = format!("track-{}-{}.wav", rack.index(), track.index());
+    let wav_path = samples_dir.join(&file_name);
+    let wav_bytes = sp16_audio::encode_wav_stereo_bytes(&buf, &buf, 44_100, sp16_audio::WavBitDepth::Float32);
+    std::fs::write(&wav_path, wav_bytes).map_err(|e| e.to_string())?;
+    let rel = format!("samples/{}", file_name);
+    model.set_track_sample_id(rack, track, Some(rel.clone()));
+    model.mark_scene_dirty(rack);
+    Ok(rel)
+}
+
+#[cfg(test)]
+mod p1_tests {
+    use super::*;
+
+    #[test]
+    fn destructive_wave_edit_writes_wav() {
+        let mut model = AppModel::new();
+        let rack = RackId::ZERO;
+        let track = TrackId::ZERO;
+        let dir = std::env::temp_dir().join("sp16live_p1_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let input = vec![0.25f32; 64];
+        let res = apply_destructive_wave_edit_to_track(
+            &mut model,
+            rack,
+            track,
+            DestructiveWaveEdit::Normalize,
+            &input,
+            &dir,
+        );
+        assert!(res.is_ok());
+        let rel = res.unwrap_or_default();
+        assert!(!rel.is_empty());
+        assert!(dir.join(&rel).exists());
+        assert!(model.track(rack, track).sample_id.as_deref() == Some(rel.as_str()));
+        assert!(model.is_dirty());
     }
 }

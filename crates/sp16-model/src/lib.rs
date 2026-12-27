@@ -2192,6 +2192,13 @@ impl AppModel {
         &self.racks[rack.index()].tracks[track.index()]
     }
 
+    pub fn set_track_sample_id(&mut self, rack: RackId, track: TrackId, sample_id: Option<String>) {
+        let racks = Arc::make_mut(&mut self.racks);
+        racks[rack.index()].tracks[track.index()].sample_id = sample_id;
+        self.dirty_scenes_mask |= 1u16 << rack.index();
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     #[inline]
     pub fn global_buses(&self) -> &GlobalBusesModel {
         &self.global_buses

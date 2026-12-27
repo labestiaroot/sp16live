@@ -2389,3 +2389,62 @@ fn parse_probe_stdout(stdout: &str) -> Vec<ClapDescriptorInfo> {
     }
     out
 }
+
+/// Off-RT RGBA framebuffer frame produced by a CLAP plugin GUI.
+#[derive(Clone, Debug)]
+pub struct ClapGuiFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub dirty: bool,
+}
+
+impl ClapGuiFrame {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            rgba: vec![0u8; (width as usize) * (height as usize) * 4],
+            dirty: false,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.rgba.fill(0);
+        self.dirty = false;
+    }
+}
+
+/// Off-RT helper for `clap.gui` extension query and RGBA framebuffer handoff.
+pub struct ClapGuiBridge {
+    pub frame: ClapGuiFrame,
+    pub gui_supported: bool,
+}
+
+impl ClapGuiBridge {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            frame: ClapGuiFrame::new(width, height),
+            gui_supported: false,
+        }
+    }
+
+    pub fn query_gui_extension(&mut self, has_gui: bool) -> bool {
+        self.gui_supported = has_gui;
+        has_gui
+    }
+
+    pub fn poll_frame(&mut self) -> Option<ClapGuiFrame> {
+        if self.frame.dirty {
+            let f = self.frame.clone();
+            self.frame.dirty = false;
+            Some(f)
+        } else {
+            None
+        }
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.frame.dirty = true;
+    }
+}

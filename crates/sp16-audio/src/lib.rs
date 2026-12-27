@@ -40,7 +40,7 @@ pub use codec::{
 };
 pub use commands::{MidiOutEvent, RtCommand, RtTelemetry, VuMeter};
 pub use engine::{
-    send_fx_target, track_fx_target, AudioEngine, AudioEngineError, RackAudioConfig,
+    send_fx_target, track_fx_target, AudioEngine, AudioEngineError, MidiPolyTracker, RackAudioConfig,
     TrackAudioConfig, BPM_ANALYSIS_RING_CHUNKS, CMD_RING_CAPACITY, MIDI_OUT_RING_CAPACITY,
     MUTED_RACK_SILENCE_THRESHOLD, MUTED_RACK_SILENT_BLOCKS_REQUIRED, TELEMETRY_RING_CAPACITY,
 };
@@ -85,7 +85,7 @@ pub use clap_abi::{
     clap_dso_is_quarantined, clap_dso_registry_refcount, probe_clap_in_process,
     probe_clap_out_of_process, probe_clap_with_binary, run_clap_probe_cli, scan_clap_directory,
     ClapAudioBuffer, ClapDescriptorInfo, ClapEventHeader, ClapEventNote, ClapEventParamValue,
-    ClapEventTransport, ClapGuiResizeHints, ClapHost, ClapHostLatency, ClapHostLog, ClapHostParams,
+    ClapEventTransport, ClapGuiBridge, ClapGuiFrame, ClapGuiResizeHints, ClapHost, ClapHostLatency, ClapHostLog, ClapHostParams,
     ClapHostRemoteControls, ClapHostState, ClapHostTail, ClapHostThreadCheck, ClapIStream,
     ClapInputEvents, ClapLoadError, ClapOStream, ClapOutputEvents, ClapParamInfo, ClapPlugin,
     ClapPluginDescriptor, ClapPluginEntry, ClapPluginFactory, ClapPluginGui, ClapPluginLatency,
