@@ -349,10 +349,10 @@ mod tests {
         assert_eq!(a2.choked_count, 1);
         assert!(pool
             .voice(a0.voice_index)
-            .is_some_and(|v| v.sampler.is_fading_out()));
+            .is_some_and(|v| v.fade_out_16_rem > 0));
         assert!(pool
             .voice(a1.voice_index)
-            .is_some_and(|v| !v.sampler.is_fading_out()));
+            .is_some_and(|v| v.fade_out_16_rem == 0));
 
         // Fresh pool to verify all 4 stealing tiers deterministically.
         let mut steal_pool = GlobalVoicePool::new();
