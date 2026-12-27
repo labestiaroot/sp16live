@@ -138,34 +138,29 @@ pub(crate) fn render_sequencer_body(
     } else {
         for p in 0..4u8 {
             b.matte_button(
-                RectI16::new(104 + (p as i16) * 44, BODY_Y, 40, 40),
+                RectI16::new(104 + (p as i16) * 42, BODY_Y, 38, 40),
                 format!("B{}", p + 1),
                 page == p,
                 UiMsg::SetSequencerPage(p),
             );
         }
-        let len_label = if trk.pattern_length != 16 {
-            format!("LEN: {} POLYMETER", trk.pattern_length)
-        } else {
-            format!("LEN: {}", trk.pattern_length)
-        };
         b.matte_button(
-            RectI16::new(286, BODY_Y, 136, 40),
-            len_label,
+            RectI16::new(274, BODY_Y, 76, 40),
+            format!("LEN {}", trk.pattern_length),
             trk.pattern_length != 16,
             UiMsg::TogglePolymeterBanner,
         );
         b.matte_button(
-            RectI16::new(360, BODY_Y + 2, 64, 34),
+            RectI16::new(354, BODY_Y, 48, 40),
             format!("P{:02}", rack.active_pattern + 1),
             false,
             UiMsg::SetPatternHold(true),
         );
         let submodes: [(SeqSubmode, &str, i16, u16); 4] = [
-            (SeqSubmode::Steps, "STEPS", 428, 72),
-            (SeqSubmode::PLocks, "P-LOCK", 504, 74),
-            (SeqSubmode::Motion, "MOTION", 582, 78),
-            (SeqSubmode::Euclid, "EUCLID", 664, 72),
+            (SeqSubmode::Steps, "STEPS", 404, 74),
+            (SeqSubmode::PLocks, "P-LOCK", 482, 78),
+            (SeqSubmode::Motion, "MOTION", 564, 82),
+            (SeqSubmode::Euclid, "EUCLID", 650, 76),
         ];
         for (sm, lbl, x, w) in submodes {
             b.matte_button(
@@ -176,7 +171,7 @@ pub(crate) fn render_sequencer_body(
             );
         }
         b.semantic_button(
-            RectI16::new(740, BODY_Y, 54, 40),
+            RectI16::new(734, BODY_Y, 60, 40),
             "REC",
             snap.wave_edit.recording,
             ACCENT_AMBER,

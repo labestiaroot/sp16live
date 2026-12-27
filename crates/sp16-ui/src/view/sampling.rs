@@ -984,7 +984,7 @@ pub(crate) fn render_fx_buses_body(
     );
     b.styled_text(
         RectI16::new(rack_pill.x + 10, rack_pill.y + 8, rack_pill.w - 16, 16),
-        format!("R{:02} {}", r_id.get() + 1, rack.name),
+        rack_identity_label(r_id.get() + 1, rack.name.as_str()),
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_PRIMARY,
@@ -1013,6 +1013,22 @@ pub(crate) fn render_fx_buses_body(
         BusesTab::GlobalBuses => render_buses_global_and_afs(b, snap, r_id, t_id),
         BusesTab::Outputs => render_buses_outputs(b, snap, r_id, t_id),
     }
+}
+
+fn rack_identity_label(num: u8, name: &str) -> String {
+    let prefix = format!("R{num:02}");
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(&prefix) {
+        return prefix;
+    }
+    if let Some(rest) = trimmed.strip_prefix(&prefix) {
+        let rest = rest.trim_start_matches([' ', '·', '-']).trim();
+        if rest.is_empty() {
+            return prefix;
+        }
+        return format!("{prefix} · {rest}");
+    }
+    format!("{prefix} · {trimmed}")
 }
 
 fn render_buses_tracks_matrix(
@@ -1061,20 +1077,26 @@ fn render_buses_tracks_matrix(
             if is_sel { ACCENT_BLUE } else { BORDER_HAIRLINE },
         );
         b.fill(RectI16::new(trk_rect.x + 1, trk_rect.y + 1, 3, 16), accent);
+        let trk_prefix = format!("T{:02}", idx + 1);
+        let trk_name = trk.name.trim();
+        let trk_custom =
+            !trk_name.eq_ignore_ascii_case(&trk_prefix) && trk_name != format!("{:02}", idx + 1);
         b.styled_text(
             RectI16::new(trk_rect.x + 8, trk_rect.y + 2, 28, 14),
-            format!("T{:02}", idx + 1),
+            trk_prefix,
             UiTextStyle::Caption,
             UiTextAlign::Left,
             if is_sel { ACCENT_BLUE } else { TEXT_PRIMARY },
         );
-        b.styled_text(
-            RectI16::new(trk_rect.x + 36, trk_rect.y + 2, 96, 14),
-            trk.name.as_str(),
-            UiTextStyle::Caption,
-            UiTextAlign::Left,
-            TEXT_SECONDARY,
-        );
+        if trk_custom {
+            b.styled_text(
+                RectI16::new(trk_rect.x + 36, trk_rect.y + 2, 96, 14),
+                trk_name,
+                UiTextStyle::Caption,
+                UiTextAlign::Left,
+                TEXT_SECONDARY,
+            );
+        }
         b.add_compact_target(trk_rect, UiMsg::SelectTrack(tid));
 
         // 3 FX slot cells
@@ -1185,20 +1207,26 @@ fn render_buses_racks_matrix(b: &mut PlanBuilder, snap: &AppSnapshot, focused_ra
             RectI16::new(rack_rect.x + 1, rack_rect.y + 1, 3, 16),
             accent,
         );
+        let rack_prefix = format!("R{:02}", idx + 1);
+        let rack_name = rack.name.trim();
+        let rack_custom =
+            !rack_name.eq_ignore_ascii_case(&rack_prefix) && rack_name != format!("{:02}", idx + 1);
         b.styled_text(
             RectI16::new(rack_rect.x + 8, rack_rect.y + 2, 28, 14),
-            format!("R{:02}", idx + 1),
+            rack_prefix,
             UiTextStyle::Caption,
             UiTextAlign::Left,
             if is_sel { ACCENT_BLUE } else { TEXT_PRIMARY },
         );
-        b.styled_text(
-            RectI16::new(rack_rect.x + 36, rack_rect.y + 2, 96, 14),
-            rack.name.as_str(),
-            UiTextStyle::Caption,
-            UiTextAlign::Left,
-            TEXT_SECONDARY,
-        );
+        if rack_custom {
+            b.styled_text(
+                RectI16::new(rack_rect.x + 36, rack_rect.y + 2, 96, 14),
+                rack_name,
+                UiTextStyle::Caption,
+                UiTextAlign::Left,
+                TEXT_SECONDARY,
+            );
+        }
         b.add_compact_target(rack_rect, UiMsg::SelectMiniRack(rid));
 
         for (s_idx, slot) in rack.fx_slots.iter().enumerate() {

@@ -1272,7 +1272,7 @@ mod tests {
             12
         );
         let _ = update(&mut model, UiMsg::TogglePolymeterBanner);
-        assert!(plan_contains_text(&view(&model.snapshot()), "LEN: 12"));
+        assert!(plan_contains_text(&view(&model.snapshot()), "LEN 12"));
 
         // HOLD PATTERN -> PATTERN SCOPE banner; select RACK scope & queue P03.
         let _ = update(&mut model, UiMsg::SetPatternHold(true));
