@@ -500,7 +500,7 @@ pub(crate) fn render_utility_body(
         UtilityTab::Audio => render_util_audio(b, snap, pane),
         UtilityTab::Display => render_util_display(b, snap, pane),
         UtilityTab::TouchCal => render_util_touch_cal(b, snap, pane),
-        UtilityTab::MidiSync => render_util_midi_sync(b, snap, pane),
+        UtilityTab::MidiSync => render_util_midi_sync(b, snap, telemetry, pane),
         UtilityTab::StorageUsb => render_util_storage_projects_render(b, snap, ui, pane),
         UtilityTab::PluginsClap => render_util_plugins_clap(b, snap, pane),
         UtilityTab::SystemPower => render_util_system_power(b, snap, telemetry, pane),
@@ -724,29 +724,60 @@ fn render_util_touch_cal(b: &mut PlanBuilder, _snap: &AppSnapshot, pane: RectI16
     );
 }
 
-fn render_util_midi_sync(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16) {
+fn render_util_midi_sync(
+    b: &mut PlanBuilder,
+    snap: &AppSnapshot,
+    telemetry: &TelemetrySnapshot,
+    pane: RectI16,
+) {
     let pdl = &snap.pro_dj_link;
     let m = &snap.midi;
 
-    let (beat_lbl, beat_color) = if pdl.sync_guard && pdl.enabled {
+    let detected = telemetry
+        .detected_input_bpm
+        .filter(|b| b.is_finite())
+        .filter(|_| pdl.audio_beat_sync_enabled);
+    let (beat_lbl, beat_color) = if !pdl.audio_beat_sync_enabled {
+        ("OFF", TEXT_SECONDARY)
+    } else if detected.is_some() {
         ("LOCKED", ACCENT_GREEN)
-    } else if pdl.sync_guard {
+    } else if pdl.sync_guard && pdl.enabled {
         ("READY", TEXT_PRIMARY)
     } else {
         ("STANDBY", TEXT_SECONDARY)
     };
+    let detected_txt = match detected {
+        Some(bpm) => format!("{bpm:.1}"),
+        None => "--".to_owned(),
+    };
     let v0 = draw_util_row_shell(b, pane, 0, 40, "PRO DJ LINK");
     b.styled_text(
-        RectI16::new(v0.x + 6, v0.y + 8, v0.w - 12, 16),
+        RectI16::new(v0.x + 4, v0.y + 4, v0.w - 142, 14),
         format!(
-            "PEERS: {} · BPM {:.1} · AUDIO BEAT SYNC: {}",
+            "PEERS: {} · BPM {:.1}",
             pdl.peer_count,
-            (pdl.master_bpm_x100 as f32) / 100.0,
-            beat_lbl
+            (pdl.master_bpm_x100 as f32) / 100.0
         ),
         UiTextStyle::Caption,
         UiTextAlign::Left,
+        TEXT_PRIMARY,
+    );
+    b.styled_text(
+        RectI16::new(v0.x + 4, v0.y + 21, v0.w - 142, 14),
+        format!("IN {detected_txt} · {beat_lbl}"),
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
         beat_color,
+    );
+    b.matte_button(
+        RectI16::new(v0.x + v0.w as i16 - 134, v0.y, 132, 40),
+        if pdl.audio_beat_sync_enabled {
+            "BEAT SYNC: ON"
+        } else {
+            "BEAT SYNC: OFF"
+        },
+        pdl.audio_beat_sync_enabled,
+        UiMsg::ToggleAudioBeatSync,
     );
 
     let v1 = draw_util_row_shell(b, pane, 1, 52, "LINK / GUARD");
@@ -2478,12 +2509,48 @@ pub(crate) fn render_project_modal_popup(b: &mut PlanBuilder, snap: &AppSnapshot
     b.stroke_rounded(modal, 5, 1, BORDER_STRONG);
 
     b.styled_text(
-        RectI16::new(56, 54, 320, 24),
+        RectI16::new(56, 52, 180, 20),
         "PROJECT",
         UiTextStyle::BodyStrong,
         UiTextAlign::Left,
         TEXT_PRIMARY,
     );
+    let proj_browser = &snap.project_browser;
+    let proj_count = proj_browser.entries.len();
+    let subtitle = if let Some(entry) = proj_browser.selected_entry() {
+        format!(
+            "SELECTED: {} ({}/{})",
+            entry.name,
+            proj_browser.cursor + 1,
+            proj_count
+        )
+    } else {
+        format!("SELECTED: NONE · CURRENT: {}", snap.project_name)
+    };
+    b.styled_text(
+        RectI16::new(56, 74, 488, 14),
+        subtitle,
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+    if proj_count > 0 {
+        let cur = proj_browser.cursor.min(proj_count - 1);
+        let prev = if cur == 0 { proj_count - 1 } else { cur - 1 };
+        let next = (cur + 1) % proj_count;
+        b.matte_button(
+            RectI16::new(552, 52, 44, 40),
+            "<",
+            false,
+            UiMsg::ProjectSelectCursor(prev),
+        );
+        b.matte_button(
+            RectI16::new(600, 52, 44, 40),
+            ">",
+            false,
+            UiMsg::ProjectSelectCursor(next),
+        );
+    }
     let close_rect = RectI16::new(706, 52, 44, 40);
     b.styled_text(
         close_rect,
@@ -2548,8 +2615,8 @@ pub(crate) fn render_project_modal_popup(b: &mut PlanBuilder, snap: &AppSnapshot
     let right_cards: [(&str, &str, UiMsg); 4] = [
         (
             "SAVE AS PACKAGE",
-            "Bundle project + samples",
-            UiMsg::ProjectSaveCurrent,
+            "Name & bundle project + samples",
+            UiMsg::OpenKeyboard(KeyboardTarget::ProjectSaveAs),
         ),
         (
             "RENDER AUDIO",

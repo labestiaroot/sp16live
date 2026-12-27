@@ -193,6 +193,7 @@ pub fn telemetry_from_rt(rt: &RtTelemetry) -> TelemetrySnapshot {
     snap.muted_zero_cost_mask = !rt.active_racks_mask;
     snap.dsp_load_pct = rt.dsp_load_pct.clamp(0.0, 100.0).round() as u8;
     snap.eq_spectrum = rt.last_eq_spectrum;
+    snap.detected_input_bpm = rt.detected_input_bpm;
     snap
 }
 
