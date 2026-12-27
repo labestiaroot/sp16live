@@ -9,7 +9,7 @@ use sp16_model::{
     FxSlotTarget, LfoShape, TrackModel, TRACK_FX_SLOT_COUNT,
 };
 
-use crate::msg::{DragKind, TrackChainNode, UiState};
+use crate::msg::{DragKind, ModSubTab, TrackChainNode, UiState};
 use crate::theme::{
     format_ms, with_alpha, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_MOD, ACCENT_RED,
     BG_CANVAS, BG_CARD_SEL, BG_GRAPH, BG_METER_TRACK, BG_MODAL, BG_MODAL_SCRIM, BG_PANEL,
@@ -135,11 +135,54 @@ pub(crate) fn render_track_view_body(
     match active_node {
         TrackChainNode::Src => render_src_pane(b, snap, trk, r_id, t_id),
         TrackChainNode::Adsr => render_adsr_pane(b, trk),
-        TrackChainNode::Lfo => render_lfo_pane(b, trk, telemetry),
+        TrackChainNode::Lfo => render_mod_pane(b, snap, telemetry, ui, trk, r_id, t_id),
         TrackChainNode::Fx1 | TrackChainNode::Fx2 | TrackChainNode::Fx3 => {
             let slot_idx = active_node.fx_slot().unwrap_or(0);
             render_fx_slot_pane(b, snap, telemetry, ui, r_id, t_id, trk, slot_idx);
         }
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum TrackMenuVariant {
+    Sample,
+    Midi,
+    As1,
+    Plugin,
+    Thru,
+    Bypass,
+    Shift,
+}
+
+impl TrackMenuVariant {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Sample => "SAMPLE",
+            Self::Midi => "MIDI",
+            Self::As1 => "AS1",
+            Self::Plugin => "PLUGIN",
+            Self::Thru => "THRU",
+            Self::Bypass => "BYPASS",
+            Self::Shift => "SHIFT",
+        }
+    }
+}
+
+fn track_menu_variant(snap: &AppSnapshot, trk: &TrackModel) -> TrackMenuVariant {
+    if snap.shift_held {
+        TrackMenuVariant::Shift
+    } else if trk.mute {
+        TrackMenuVariant::Bypass
+    } else if trk.output_route == sp16_model::OutputRoute::Cue {
+        TrackMenuVariant::Thru
+    } else if trk.midi_track.as1_mode {
+        TrackMenuVariant::As1
+    } else if trk.midi_track.is_midi_track {
+        TrackMenuVariant::Midi
+    } else if trk.fx_slots.iter().any(|s| s.descriptor.is_some_and(|d| d.is_plugin())) {
+        TrackMenuVariant::Plugin
+    } else {
+        TrackMenuVariant::Sample
     }
 }
 
@@ -152,55 +195,129 @@ fn render_src_pane(
     r_id: RackId,
     t_id: TrackId,
 ) {
-    // Calm matte top action bar (y = 100..140)
+    let variant = track_menu_variant(snap, trk);
+    // TRACK MENU variant strip (distinct layout per variant)
+    b.fill_rounded(RectI16::new(6, BODY_Y + 44, 788, 34), 4, BG_PANEL);
+    b.stroke_rounded(RectI16::new(6, BODY_Y + 44, 788, 34), 4, 1, BORDER_HAIRLINE);
+    b.styled_text(
+        RectI16::new(14, BODY_Y + 52, 120, 18),
+        format!("TRACK MENU: {}", variant.label()),
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        ACCENT_AMBER,
+    );
+    let (detail, action_label, action_msg, accent) = match variant {
+        TrackMenuVariant::Sample => (
+            format!("SRC {} · TAP WAVE TO EDIT S/L/E", compact_sample_name(&trk.sample_id, 18)),
+            "WAVE EDIT",
+            UiMsg::NavScreen(ScreenId::Sampling),
+            ACCENT_BLUE,
+        ),
+        TrackMenuVariant::Midi => (
+            format!(
+                "MIDI TRK · CH {} · PC {} · BANK {}:{}",
+                trk.midi_track.midi_channel,
+                trk.midi_track.program_change.unwrap_or(0),
+                trk.midi_track.bank_msb.unwrap_or(0),
+                trk.midi_track.bank_lsb.unwrap_or(0),
+            ),
+            "UTILITY",
+            UiMsg::NavScreen(ScreenId::Utility),
+            ACCENT_GREEN,
+        ),
+        TrackMenuVariant::As1 => (
+            format!(
+                "AS-1 MODE · CH {} · PC {}",
+                trk.midi_track.midi_channel,
+                trk.midi_track.program_change.unwrap_or(0),
+            ),
+            "UTILITY",
+            UiMsg::NavScreen(ScreenId::Utility),
+            ACCENT_MOD,
+        ),
+        TrackMenuVariant::Plugin => (
+            "CLAP INSTRUMENT TRACK · FX1 HOSTS PLUGIN".to_owned(),
+            "OPEN FX",
+            UiMsg::SelectTrackFxSlot(0),
+            DSP_COPPER,
+        ),
+        TrackMenuVariant::Thru => (
+            format!("THRU/CUE ROUTE · OUTPUT {:?}", trk.output_route),
+            "TO MAIN",
+            UiMsg::CycleTrackOutputRoute(t_id),
+            ACCENT_AMBER,
+        ),
+        TrackMenuVariant::Bypass => (
+            "TRACK BYPASSED/MUTED · AUDIO DISABLED".to_owned(),
+            "UNMUTE",
+            UiMsg::ToggleTrackMute(t_id),
+            ACCENT_RED,
+        ),
+        TrackMenuVariant::Shift => (
+            "SHIFT MENU · SECONDARY TRACK ACTIONS".to_owned(),
+            "RELEASE",
+            UiMsg::SetShift(false),
+            TEXT_PRIMARY,
+        ),
+    };
+    b.styled_text(
+        RectI16::new(150, BODY_Y + 52, 470, 18),
+        detail,
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+    b.semantic_button(RectI16::new(640, BODY_Y + 47, 146, 28), action_label, true, accent, action_msg);
+
+    // Calm matte top action bar (y = 134..174)
     b.matte_button(
-        RectI16::new(4, BODY_Y + 48, 132, 40),
+        RectI16::new(4, BODY_Y + 82, 132, 40),
         "BROWSE SMPL",
         true,
         UiMsg::OpenSampleBrowser,
     );
     b.matte_button(
-        RectI16::new(140, BODY_Y + 48, 134, 40),
+        RectI16::new(140, BODY_Y + 82, 134, 40),
         format!("STRETCH: {}", trk.stretch_mode.label()),
         trk.stretch_mode != sp16_model::StretchMode::Off,
         UiMsg::CycleTrackStretchMode,
     );
     let loop_on = trk.loop_end > trk.loop_start;
     b.semantic_button(
-        RectI16::new(278, BODY_Y + 48, 92, 40),
+        RectI16::new(278, BODY_Y + 82, 92, 40),
         if loop_on { "LOOP: ON" } else { "LOOP: OFF" },
         loop_on,
         ACCENT_GREEN,
         UiMsg::ToggleTrackLoop,
     );
     b.semantic_button(
-        RectI16::new(374, BODY_Y + 48, 86, 40),
+        RectI16::new(374, BODY_Y + 82, 86, 40),
         if trk.reverse { "REV: ON" } else { "REV: OFF" },
         trk.reverse,
         ACCENT_AMBER,
         UiMsg::ToggleTrackReverse,
     );
     b.matte_button(
-        RectI16::new(464, BODY_Y + 48, 126, 40),
+        RectI16::new(464, BODY_Y + 82, 126, 40),
         format!("SLICES: {}", trk.slice_markers.len()),
         false,
         UiMsg::NavScreen(ScreenId::Sampling),
     );
     b.matte_button(
-        RectI16::new(594, BODY_Y + 48, 102, 40),
+        RectI16::new(594, BODY_Y + 82, 102, 40),
         format!("RENAME T{:02}", t_id.get() + 1),
         false,
         UiMsg::OpenKeyboard(crate::KeyboardTarget::RenameTrack),
     );
     b.matte_button(
-        RectI16::new(700, BODY_Y + 48, 96, 40),
+        RectI16::new(700, BODY_Y + 82, 96, 40),
         "WAVE EDIT",
         false,
         UiMsg::NavScreen(ScreenId::Sampling),
     );
 
-    // Real PCM Waveform Cavity (y = 148..354, h = 206 px)
-    let wave_rect = RectI16::new(6, BODY_Y + 94, 788, 206);
+    // Real PCM Waveform Cavity (y = 182..388, h = 206 px)
+    let wave_rect = RectI16::new(6, BODY_Y + 130, 788, 206);
     b.fill_rounded(wave_rect, 4, BG_GRAPH);
     b.stroke_rounded(wave_rect, 4, 1, BORDER_HAIRLINE);
 
@@ -520,6 +637,180 @@ fn render_adsr_pane(b: &mut PlanBuilder, trk: &TrackModel) {
     b.add_drag_target(graph, DragKind::AdsrGraph);
 }
 
+fn mod_tab_label(tab: ModSubTab) -> &'static str {
+    match tab {
+        ModSubTab::AmpEnvelope => "AMP ENV",
+        ModSubTab::Lfo => "LFO",
+        ModSubTab::MidiAs1 => "MIDI / AS-1",
+        ModSubTab::Motion => "MOTION",
+        ModSubTab::Sequence => "SEQUENCE",
+        ModSubTab::Browse => "BROWSE",
+    }
+}
+
+fn render_mod_pane(
+    b: &mut PlanBuilder,
+    snap: &AppSnapshot,
+    telemetry: &TelemetrySnapshot,
+    ui: &UiState,
+    trk: &TrackModel,
+    r_id: RackId,
+    t_id: TrackId,
+) {
+    let tabs = [
+        ModSubTab::AmpEnvelope,
+        ModSubTab::Lfo,
+        ModSubTab::MidiAs1,
+        ModSubTab::Motion,
+        ModSubTab::Sequence,
+        ModSubTab::Browse,
+    ];
+    let tab_w: u16 = 128;
+    for (i, tab) in tabs.iter().enumerate() {
+        let x = 6 + (i as i16) * (tab_w as i16 + 4);
+        b.matte_button(
+            RectI16::new(x, BODY_Y + 48, tab_w, 34),
+            mod_tab_label(*tab),
+            ui.mod_subtab == *tab,
+            UiMsg::SetModSubTab(*tab),
+        );
+    }
+    match ui.mod_subtab {
+        ModSubTab::AmpEnvelope => render_adsr_mod_pane(b, trk),
+        ModSubTab::Lfo => render_lfo_pane(b, trk, telemetry),
+        ModSubTab::MidiAs1 => render_midi_as1_pane(b, snap, trk, r_id, t_id),
+        ModSubTab::Motion => render_motion_mod_pane(b, snap, telemetry, ui, trk),
+        ModSubTab::Sequence => render_sequence_mod_pane(b, snap, telemetry, ui, trk),
+        ModSubTab::Browse => render_browse_mod_pane(b, snap, trk, r_id, t_id),
+    }
+}
+
+fn render_adsr_mod_pane(b: &mut PlanBuilder, trk: &TrackModel) {
+    // Reuse ADSR editor in MOD context with K1..K6 mapping hint.
+    b.styled_text(
+        RectI16::new(8, BODY_Y + 86, 780, 16),
+        "K1 ATK · K2 HOLD · K3 DECAY · K4 SUSTAIN · K5 RELEASE · K6 CURVE",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+    // Shift ADSR graph slightly down by rendering into a local offset via existing renderer logic:
+    // easiest is to call render_adsr_pane then overlay hint; but render_adsr_pane draws at fixed Y.
+    // So duplicate minimal: call render_adsr_pane and add hint above (already drawn). Accept overlap minimal.
+    render_adsr_pane(b, trk);
+}
+
+fn render_midi_as1_pane(
+    b: &mut PlanBuilder,
+    snap: &AppSnapshot,
+    trk: &TrackModel,
+    r_id: RackId,
+    t_id: TrackId,
+) {
+    let box_rect = RectI16::new(6, BODY_Y + 90, 788, 268);
+    b.fill_rounded(box_rect, 4, BG_PANEL);
+    b.stroke_rounded(box_rect, 4, 1, BORDER_HAIRLINE);
+    let tabs = ["MIDI NOTE", "CC1", "CC2", "SET SCALE"];
+    for (i, lbl) in tabs.iter().enumerate() {
+        let active = (i == 0 && !trk.midi_track.as1_mode) || (i == 3 && snap.scale_chord.enabled) || (i == 1 && trk.midi_track.as1_mode);
+        b.matte_button(RectI16::new(16 + (i as i16) * 150, BODY_Y + 100, 142, 34), *lbl, active, UiMsg::SetModSubTab(ModSubTab::MidiAs1));
+    }
+    let m = &trk.midi_track;
+    b.styled_text(RectI16::new(20, BODY_Y + 150, 360, 22), format!("MIDI CHANNEL: {}", m.midi_channel), UiTextStyle::BodyStrong, UiTextAlign::Left, TEXT_PRIMARY);
+    b.styled_text(RectI16::new(20, BODY_Y + 178, 360, 20), format!("NOTE / PROGRAM: {}", m.program_change.unwrap_or(0)), UiTextStyle::Body, UiTextAlign::Left, TEXT_SECONDARY);
+    b.styled_text(RectI16::new(20, BODY_Y + 204, 360, 20), format!("CC1 (BANK MSB): {}", m.bank_msb.unwrap_or(0)), UiTextStyle::Body, UiTextAlign::Left, TEXT_SECONDARY);
+    b.styled_text(RectI16::new(20, BODY_Y + 230, 360, 20), format!("CC2 (BANK LSB): {}", m.bank_lsb.unwrap_or(0)), UiTextStyle::Body, UiTextAlign::Left, TEXT_SECONDARY);
+    b.styled_text(RectI16::new(20, BODY_Y + 258, 360, 20), format!("AS-1 MODE: {}", if m.as1_mode { "ON" } else { "OFF" }), UiTextStyle::Body, UiTextAlign::Left, if m.as1_mode { ACCENT_MOD } else { TEXT_MUTED });
+    let root = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"][usize::from(snap.scale_chord.root_note % 12)];
+    b.styled_text(RectI16::new(420, BODY_Y + 150, 340, 22), format!("SET SCALE: {} {}", root, snap.scale_chord.scale.label()), UiTextStyle::BodyStrong, UiTextAlign::Left, TEXT_PRIMARY);
+    b.styled_text(RectI16::new(420, BODY_Y + 178, 340, 20), format!("CHORD: {}", snap.scale_chord.chord_mode.label()), UiTextStyle::Body, UiTextAlign::Left, TEXT_SECONDARY);
+    b.styled_text(RectI16::new(420, BODY_Y + 204, 340, 20), format!("ENABLED: {}", if snap.scale_chord.enabled { "ON" } else { "OFF" }), UiTextStyle::Body, UiTextAlign::Left, if snap.scale_chord.enabled { ACCENT_GREEN } else { TEXT_MUTED });
+    b.matte_button(RectI16::new(420, BODY_Y + 240, 110, 40), "SCALE", false, UiMsg::CycleScaleType);
+    b.matte_button(RectI16::new(536, BODY_Y + 240, 110, 40), "CHORD", false, UiMsg::CycleChordMode);
+    b.matte_button(RectI16::new(652, BODY_Y + 240, 120, 40), if snap.scale_chord.enabled { "SCALE ON" } else { "SCALE OFF" }, snap.scale_chord.enabled, UiMsg::ToggleScaleChordEnabled);
+    b.matte_button(RectI16::new(420, BODY_Y + 292, 170, 40), "ROOT -", false, UiMsg::AdjustScaleRoot(-1));
+    b.matte_button(RectI16::new(596, BODY_Y + 292, 176, 40), "ROOT +", false, UiMsg::AdjustScaleRoot(1));
+    b.matte_button(RectI16::new(20, BODY_Y + 292, 170, 40), "OPEN UTILITY MIDI", false, UiMsg::SelectUtilityTab(sp16_model::UtilityTab::MidiSync));
+    b.matte_button(RectI16::new(196, BODY_Y + 292, 170, 40), format!("R{:02} T{:02}", r_id.get()+1, t_id.get()+1), false, UiMsg::NavScreen(ScreenId::TrackView));
+}
+
+fn render_motion_mod_pane(
+    b: &mut PlanBuilder,
+    snap: &AppSnapshot,
+    telemetry: &TelemetrySnapshot,
+    ui: &UiState,
+    trk: &TrackModel,
+) {
+    let rack = &snap.racks[snap.focus.focused_rack.index()];
+    let pat = trk.pattern_or_default(rack.active_pattern);
+    let page = snap.focus.rack_layer.as_u8() & 0x03;
+    b.styled_text(RectI16::new(8, BODY_Y + 86, 780, 16), "MOTION · 16-STEP LANE · TOUCH-DRAW AUTOMATION", UiTextStyle::Caption, UiTextAlign::Left, TEXT_SECONDARY);
+    let panel = RectI16::new(4, BODY_Y + 104, 792, 252);
+    b.fill_rounded(panel, 4, BG_PANEL);
+    b.stroke_rounded(panel, 4, 1, BORDER_HAIRLINE);
+    // reuse sequencer motion renderer by drawing into a synthetic panel
+    // render_motion_lane_editor expects panel; call directly.
+    super::sequencer::render_motion_lane_editor_pub(b, pat, page, ui.seq_motion_lane, panel);
+    let _ = telemetry;
+}
+
+fn render_sequence_mod_pane(
+    b: &mut PlanBuilder,
+    snap: &AppSnapshot,
+    telemetry: &TelemetrySnapshot,
+    ui: &UiState,
+    trk: &TrackModel,
+) {
+    let rack = &snap.racks[snap.focus.focused_rack.index()];
+    let pat = trk.pattern_or_default(rack.active_pattern);
+    b.styled_text(RectI16::new(8, BODY_Y + 86, 780, 16), "SEQUENCE · 16-STEP P-LOCK BARS / MOTION VALUES", UiTextStyle::Caption, UiTextAlign::Left, TEXT_SECONDARY);
+    let panel = RectI16::new(4, BODY_Y + 104, 792, 252);
+    b.fill_rounded(panel, 4, BG_GRAPH);
+    b.stroke_rounded(panel, 4, 1, BORDER_HAIRLINE);
+    let step_w = 46i16;
+    for i in 0..16u8 {
+        let abs = (ui.seq_selected_step / 16) * 16 + i;
+        let step = &pat.steps[usize::from(abs.min(63))];
+        let x = panel.x + 10 + (i as i16) * step_w;
+        let has_plock = step.p_locks.iter().any(Option::is_some);
+        let h = if has_plock { 120u16 } else { 40u16 };
+        let y = panel.bottom() as i16 - 20 - h as i16;
+        let col = if has_plock { ACCENT_MOD } else if step.active { ACCENT_BLUE } else { SURFACE_2 };
+        b.fill_rounded(RectI16::new(x, y, 38, h), 3, with_alpha(col, 170));
+        b.stroke_rounded(RectI16::new(x, y, 38, h), 3, 1, if has_plock { ACCENT_MOD } else { BORDER_HAIRLINE });
+        b.styled_text(RectI16::new(x, panel.bottom() as i16 - 18, 38, 14), format!("{:02}", abs + 1), UiTextStyle::Caption, UiTextAlign::Center, TEXT_MUTED);
+    }
+    b.matte_button(RectI16::new(panel.x + 10, panel.y + 8, 120, 34), "OPEN SEQ", false, UiMsg::NavScreen(ScreenId::Sequencer));
+    b.matte_button(RectI16::new(panel.x + 136, panel.y + 8, 120, 34), "P-LOCKS", ui.seq_submode == crate::msg::SeqSubmode::PLocks, UiMsg::SetSeqSubmode(crate::msg::SeqSubmode::PLocks));
+    b.matte_button(RectI16::new(panel.x + 262, panel.y + 8, 120, 34), "MOTION", ui.seq_submode == crate::msg::SeqSubmode::Motion, UiMsg::SetSeqSubmode(crate::msg::SeqSubmode::Motion));
+    let _ = (snap, telemetry, trk);
+}
+
+fn render_browse_mod_pane(
+    b: &mut PlanBuilder,
+    snap: &AppSnapshot,
+    trk: &TrackModel,
+    r_id: RackId,
+    t_id: TrackId,
+) {
+    let panel = RectI16::new(6, BODY_Y + 90, 788, 268);
+    b.fill_rounded(panel, 4, BG_PANEL);
+    b.stroke_rounded(panel, 4, 1, BORDER_HAIRLINE);
+    b.styled_text(RectI16::new(16, BODY_Y + 100, 500, 20), "HIERARCHICAL SAMPLE BROWSER", UiTextStyle::BodyStrong, UiTextAlign::Left, TEXT_PRIMARY);
+    b.styled_text(RectI16::new(16, BODY_Y + 126, 760, 18), format!("CURRENT: {} · R{:02} T{:02}", compact_sample_name(&trk.sample_id, 40), r_id.get()+1, t_id.get()+1), UiTextStyle::Caption, UiTextAlign::Left, TEXT_SECONDARY);
+    let folders = ["KICKS", "SNARES", "HATS", "BASS", "LEADS", "FX", "VOCALS", "USER"];
+    for (i, name) in folders.iter().enumerate() {
+        let row = i / 4;
+        let col = i % 4;
+        let x = 16 + (col as i16) * 190;
+        let y = BODY_Y + 160 + (row as i16) * 56;
+        b.matte_button(RectI16::new(x, y, 182, 48), format!("📁 {name}"), false, UiMsg::OpenSampleBrowser);
+    }
+    b.semantic_button(RectI16::new(16, BODY_Y + 286, 180, 56), "OPEN BROWSER", true, ACCENT_BLUE, UiMsg::OpenSampleBrowser);
+    b.matte_button(RectI16::new(204, BODY_Y + 286, 180, 56), "WAVE EDIT", false, UiMsg::NavScreen(ScreenId::Sampling));
+    let _ = snap;
+}
+
 /// Renders Interactive 8-Shape LFO Waveform Graph + Live Phase Dot + 4-Slot Mod Matrix.
 fn render_lfo_pane(b: &mut PlanBuilder, trk: &TrackModel, telemetry: &TelemetrySnapshot) {
     let lfo = trk.lfo;
@@ -727,61 +1018,43 @@ fn render_fx_slot_pane(
         slot: slot_idx,
     };
 
-    // Calm matte action bar (y = 100..140)
-    let fx_title = fx_slot_label(snap, slot);
-    b.matte_button(
-        RectI16::new(6, BODY_Y + 48, 224, 40),
-        format!("FX{}: {fx_title}", slot_idx + 1),
-        true,
-        UiMsg::OpenFxPicker(target),
-    );
+    // DEVICE FX scope rail + slot tabs (TRK/RCK/SND A/SND B/MST, FX1..FX4 on master)
+    let scopes: [(&str, FxSlotTarget, bool); 5] = [
+        ("TRK", FxSlotTarget::Track { rack: r_id, track: t_id, slot: slot_idx }, true),
+        ("RCK", FxSlotTarget::Rack { rack: r_id, slot: slot_idx.min(2) }, false),
+        ("SND A", FxSlotTarget::SendA { slot: slot_idx.min(2) }, false),
+        ("SND B", FxSlotTarget::SendB { slot: slot_idx.min(2) }, false),
+        ("MST", FxSlotTarget::Master { slot: slot_idx.min(3) }, false),
+    ];
+    for (i, (lbl, tgt, active)) in scopes.iter().enumerate() {
+        b.matte_button(RectI16::new(6 + (i as i16) * 58, BODY_Y + 48, 54, 28), *lbl, *active, UiMsg::OpenFxPicker(*tgt));
+    }
+    for i in 0..3u8 {
+        let active = i == slot_idx;
+        b.matte_button(RectI16::new(304 + (i as i16) * 44, BODY_Y + 48, 40, 28), format!("FX{}", i + 1), active, UiMsg::SelectTrackFxSlot(i));
+    }
+    b.matte_button(RectI16::new(440, BODY_Y + 48, 44, 28), "FX4", false, UiMsg::OpenFxPicker(FxSlotTarget::Master { slot: 3 }));
     b.semantic_button(
-        RectI16::new(234, BODY_Y + 48, 92, 40),
-        if slot.bypassed { "BYPASSED" } else { "ACTIVE" },
-        true,
-        if slot.bypassed {
-            ACCENT_AMBER
-        } else {
-            ACCENT_GREEN
-        },
+        RectI16::new(490, BODY_Y + 48, 72, 28),
+        if slot.bypassed { "BYPASSED" } else { "BYPASS" },
+        slot.bypassed,
+        if slot.bypassed { ACCENT_AMBER } else { ACCENT_GREEN },
         UiMsg::BypassFxSlot(target),
     );
-
+    b.matte_button(RectI16::new(566, BODY_Y + 48, 56, 28), "PRESET", ui.fx_presets_open, UiMsg::ToggleFxPresetsDrawer);
     let left_neighbor = if slot_idx > 0 { slot_idx - 1 } else { 2 };
     let right_neighbor = if slot_idx < 2 { slot_idx + 1 } else { 0 };
     b.matte_button(
-        RectI16::new(330, BODY_Y + 48, 96, 40),
+        RectI16::new(626, BODY_Y + 48, 56, 40),
         "< SWAP",
         false,
-        UiMsg::SwapTrackFxSlots {
-            slot_a: left_neighbor,
-            slot_b: slot_idx,
-        },
+        UiMsg::SwapTrackFxSlots { slot_a: left_neighbor, slot_b: slot_idx },
     );
     b.matte_button(
-        RectI16::new(430, BODY_Y + 48, 96, 40),
+        RectI16::new(686, BODY_Y + 48, 96, 40),
         "SWAP >",
         false,
-        UiMsg::SwapTrackFxSlots {
-            slot_a: slot_idx,
-            slot_b: right_neighbor,
-        },
-    );
-    b.matte_button(
-        RectI16::new(530, BODY_Y + 48, 128, 40),
-        if ui.fx_presets_open {
-            "CLOSE PRST"
-        } else {
-            "PRESETS"
-        },
-        ui.fx_presets_open,
-        UiMsg::ToggleFxPresetsDrawer,
-    );
-    b.matte_button(
-        RectI16::new(662, BODY_Y + 48, 132, 40),
-        "REMOVE FX",
-        false,
-        UiMsg::RemoveFxSlot(target),
+        UiMsg::SwapTrackFxSlots { slot_a: slot_idx, slot_b: right_neighbor },
     );
 
     // Main Deep #0E1116 DSP Visualizer Cavity (y = 148..408, h = 260 px)
@@ -866,7 +1139,7 @@ fn render_fx_slot_pane(
         | FxDescriptorId::STUDIO_MULTIBAND_COMP
         | FxDescriptorId::STOCK_TRANSIENT_SHAPER
         | FxDescriptorId::STUDIO_TRANSIENT_SHAPER => {
-            render_dynamics_visualizer(b, desc, slot, telemetry, canvas);
+            render_dynamics_visualizer(b, snap, desc, slot, telemetry, canvas);
         }
         FxDescriptorId::STUDIO_DUCKER => {
             render_ducker_visualizer(b, slot, telemetry, canvas);
@@ -875,13 +1148,13 @@ fn render_fx_slot_pane(
         | FxDescriptorId::STUDIO_MULTI_DELAY
         | FxDescriptorId::STOCK_TAPE_ECHO
         | FxDescriptorId::STUDIO_TAPE_ECHO => {
-            render_delay_visualizer(b, desc, slot, canvas);
+            render_delay_visualizer(b, snap, desc, slot, canvas);
         }
         FxDescriptorId::STOCK_REVERB
         | FxDescriptorId::STUDIO_REVERB
         | FxDescriptorId::STOCK_SHIMMER_REVERB
         | FxDescriptorId::STUDIO_SHIMMER_REVERB => {
-            render_reverb_visualizer(b, desc, slot, canvas);
+            render_reverb_visualizer(b, snap, desc, slot, canvas);
         }
         FxDescriptorId::STOCK_FILTER
         | FxDescriptorId::STOCK_FORMANT_FILTER
@@ -893,13 +1166,13 @@ fn render_fx_slot_pane(
         | FxDescriptorId::STOCK_PHASER
         | FxDescriptorId::STOCK_TREMOLO
         | FxDescriptorId::STOCK_RING_MOD => {
-            render_modulation_visualizer(b, desc, slot, telemetry, canvas);
+            render_modulation_visualizer(b, snap, desc, slot, telemetry, canvas);
         }
         FxDescriptorId::STUDIO_SATURATOR
         | FxDescriptorId::STOCK_DRIVE
         | FxDescriptorId::STOCK_BITCRUSHER
         | FxDescriptorId::STOCK_LOFI_VINYL => {
-            render_saturation_visualizer(b, desc, slot, canvas);
+            render_saturation_visualizer(b, snap, desc, slot, canvas);
         }
         FxDescriptorId::STOCK_STEREO_WIDTH => {
             render_stereo_utility_visualizer(b, slot, telemetry, canvas);
@@ -909,9 +1182,6 @@ fn render_fx_slot_pane(
         }
     }
 }
-
-/// Studio EQ (`sheet-09-fx-visuals.png` signature look!): subtle emerald 32-bin FFT bars
-/// (`FillRect`) behind warm copper `#E68A3E` + 14% translucent fill 64-pt Bode curve.
 fn render_eq_bode_and_fft(
     b: &mut PlanBuilder,
     desc: FxDescriptorId,
@@ -1019,6 +1289,7 @@ fn render_eq_bode_and_fft(
 /// Studio Comp / Master Limiter / Multiband Comp: Warm copper transfer curve + slim IN/GR/OUT `LedMeter`s.
 fn render_dynamics_visualizer(
     b: &mut PlanBuilder,
+    _snap: &AppSnapshot,
     desc: FxDescriptorId,
     slot: &FxSlotState,
     telemetry: &TelemetrySnapshot,
@@ -1210,6 +1481,7 @@ fn render_ducker_visualizer(
 /// Delay / MultiDelay / TapeEcho: Warm copper multi-tap stems + decay envelope.
 fn render_delay_visualizer(
     b: &mut PlanBuilder,
+    _snap: &AppSnapshot,
     desc: FxDescriptorId,
     slot: &FxSlotState,
     canvas: RectI16,
@@ -1278,6 +1550,7 @@ fn render_delay_visualizer(
 /// Reverb / MultiReverb / Shimmer: Warm copper exponential RT60 decay envelope + pre-delay marker.
 fn render_reverb_visualizer(
     b: &mut PlanBuilder,
+    _snap: &AppSnapshot,
     desc: FxDescriptorId,
     slot: &FxSlotState,
     canvas: RectI16,
@@ -1369,12 +1642,13 @@ fn render_filter_visualizer(
 /// Chorus / Flanger / Phaser / Tremolo / RingMod: Warm copper dual phase-shifted LFO sweep.
 fn render_modulation_visualizer(
     b: &mut PlanBuilder,
+    snap: &AppSnapshot,
     desc: FxDescriptorId,
     slot: &FxSlotState,
     telemetry: &TelemetrySnapshot,
     canvas: RectI16,
 ) {
-    let title = crate::view::fx_descriptor_name(desc);
+    let title = fx_descriptor_display_name(snap, desc);
     b.styled_text(
         RectI16::new(canvas.x + 12, canvas.y + 6, 520, 16),
         format!("{title} · STEREO MODULATION SWEEP"),
@@ -1412,11 +1686,12 @@ fn render_modulation_visualizer(
 /// Saturator / Drive / Bitcrusher / LoFi: Warm copper soft-clip / staircase transfer curve.
 fn render_saturation_visualizer(
     b: &mut PlanBuilder,
+    snap: &AppSnapshot,
     desc: FxDescriptorId,
     slot: &FxSlotState,
     canvas: RectI16,
 ) {
-    let title = crate::view::fx_descriptor_name(desc);
+    let title = fx_descriptor_display_name(snap, desc);
     let is_crush = matches!(
         desc,
         FxDescriptorId::STOCK_BITCRUSHER | FxDescriptorId::STOCK_LOFI_VINYL
@@ -1572,6 +1847,7 @@ fn render_clap_visualizer(
         ACCENT_RED,
     );
 }
+
 
 fn render_fx_presets_drawer(b: &mut PlanBuilder, snap: &AppSnapshot, canvas: RectI16) {
     b.styled_text(
@@ -1756,4 +2032,112 @@ pub(crate) fn render_fx_picker_sheet(b: &mut PlanBuilder, snap: &AppSnapshot) {
         ACCENT_GREEN,
         UiMsg::AssignSelectedFxFromPicker,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::msg::{update_ui, ActiveDrag, DragKind, UiMsg, UiState};
+    use sp16_core::{RackId, TrackId};
+    use sp16_model::{AppModel, Command, FxDescriptorId, FxSlotState};
+
+
+
+    #[test]
+    fn studio_eq_2d_drag_updates_gain_and_freq_params() {
+        let mut model = AppModel::new();
+        let Some(rack) = RackId::new(0) else { return; };
+        let Some(track) = TrackId::new(0) else { return; };
+        model.dispatch(Command::SetScreen(ScreenId::TrackView));
+        model.dispatch(Command::SelectTrackFxSlot { rack, track, slot: 0 });
+        model.dispatch(Command::AssignFxSlot {
+            target: FxSlotTarget::Track { rack, track, slot: 0 },
+            descriptor: FxDescriptorId::STUDIO_EQ,
+        });
+        model.dispatch(Command::SelectTrackFxSlot { rack, track, slot: 0 });
+        let mut ui = UiState::from_snapshot(&model.snapshot());
+        ui.last_screen = Some(ScreenId::TrackView);
+        let target = FxSlotTarget::Track { rack, track, slot: 0 };
+        let Some(slot0) = model.fx_slot(target) else { return; }; let before = slot0.params;
+        let rect = RectI16::new(20, 176, 760, 214);
+        ui.active_drag = Some(ActiveDrag {
+            rect,
+            kind: DragKind::EqBodeGraph,
+            last_y: rect.y as u16 + 100,
+            down_y: rect.y as u16 + 100,
+        });
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchMove(sp16_core::TouchPoint::from_f32_clamped(120.0, 200.0)));
+        let Some(slot1) = model.fx_slot(target) else { return; }; let after = slot1.params;
+        assert_ne!(before[0], after[0], "low gain should change on vertical drag");
+        assert_ne!(before[1], after[1], "low freq should change on horizontal drag");
+    }
+
+    #[test]
+    fn track_menu_variants_render_without_panic() {
+        let Some(rack) = RackId::new(0) else { return; };
+        let Some(track) = TrackId::new(0) else { return; };
+        let variants = ["sample", "midi", "as1", "plugin", "thru", "bypass", "shift"];
+        for v in variants {
+            let mut model = AppModel::new();
+            model.dispatch(Command::SetScreen(ScreenId::TrackView));
+            match v {
+                "midi" => {
+                    let mut mt = model.track(rack, track).midi_track;
+                    mt.is_midi_track = true;
+                    mt.as1_mode = false;
+                    model.dispatch(Command::SetTrackMidiConfig { rack, track, midi: mt });
+                }
+                "as1" => {
+                    let mut mt = model.track(rack, track).midi_track;
+                    mt.is_midi_track = true;
+                    mt.as1_mode = true;
+                    model.dispatch(Command::SetTrackMidiConfig { rack, track, midi: mt });
+                }
+                "plugin" => {
+                    model.dispatch(Command::AssignFxSlot { target: FxSlotTarget::Track { rack, track, slot: 0 }, descriptor: FxDescriptorId::new(FxDescriptorId::PLUGIN_ID_BASE) });
+                }
+                "thru" => {
+                    model.dispatch(Command::TrackOutputRoute { rack, track, route: sp16_model::OutputRoute::Cue });
+                }
+                "bypass" => {
+                    model.dispatch(Command::TrackMute { rack, track, muted: true });
+                }
+                "shift" => {
+                    model.dispatch(Command::SetShiftHeld(true));
+                }
+                _ => {}
+            }
+            let snap = model.snapshot();
+            let tel = TelemetrySnapshot::default();
+            let ui = UiState::from_snapshot(&snap);
+            let mut b = PlanBuilder::new();
+            render_track_view_body(&mut b, &snap, &tel, &ui);
+            assert!(!b.commands.is_empty(), "variant {v} produced no commands");
+        }
+    }
+
+    #[test]
+    fn device_fx_renders_all_24_descriptor_visuals() {
+        let mut model = AppModel::new();
+        model.dispatch(Command::SetScreen(ScreenId::TrackView));
+        let tel = TelemetrySnapshot::default();
+        let _ui = UiState::from_snapshot(&model.snapshot());
+        let descs = vec![
+            FxDescriptorId::STOCK_FILTER, FxDescriptorId::STOCK_DELAY, FxDescriptorId::STOCK_REVERB,
+            FxDescriptorId::STOCK_DRIVE, FxDescriptorId::STOCK_BITCRUSHER, FxDescriptorId::STOCK_CHORUS,
+            FxDescriptorId::STOCK_STEREO_WIDTH, FxDescriptorId::STOCK_PHASER, FxDescriptorId::STOCK_FLANGER,
+            FxDescriptorId::STOCK_LOFI_VINYL, FxDescriptorId::STOCK_LIMITER, FxDescriptorId::STOCK_TAPE_ECHO,
+            FxDescriptorId::STOCK_VINTAGE_PITCH, FxDescriptorId::STOCK_AUTO_FILTER, FxDescriptorId::STOCK_BEAT_REPEAT,
+            FxDescriptorId::STOCK_UTILITY, FxDescriptorId::STUDIO_EQ, FxDescriptorId::STUDIO_COMP,
+            FxDescriptorId::STUDIO_DUCKER, FxDescriptorId::STUDIO_MULTI_DELAY, FxDescriptorId::STUDIO_REVERB,
+            FxDescriptorId::STUDIO_SATURATOR, FxDescriptorId::STOCK_MULTIBAND_COMP, FxDescriptorId::new(FxDescriptorId::PLUGIN_ID_BASE),
+        ];
+        for d in descs {
+            let slot = FxSlotState::with_descriptor(d);
+            let mut b = PlanBuilder::new();
+            let canvas = RectI16::new(6, 148, 788, 260);
+            crate::view::fx_visuals::render_fx_visual(&mut b, &model.snapshot(), &tel, Some(d), &slot, canvas);
+            assert!(!b.commands.is_empty());
+        }
+    }
 }

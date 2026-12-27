@@ -71,14 +71,18 @@
     "goUsageCacheTtlMs": 30000,
     "timeoutMs": 600000,
     "fallbackTimeoutMs": 900000,
-    "idleTimeoutMs": 180000,
+    "idleTimeoutMs": 35000,
     "useStandalone": false,
     "maxNormalFallbacks": 3,
     "rotateFreeModels": true,
     "excludePatterns": [
       "nemotron-3.5-super-vl-free",
       "deepseek-v4.1-flash-free",
-      "mimo-v2.6-flash-free"
+      "mimo-v2.6-flash-free",
+      "muse-ember-1.1-free",
+      "iceman-contributor-free",
+      "flint-v1.1-free",
+      "hy4-flash-free"
     ]
   }
 }

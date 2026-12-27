@@ -173,6 +173,18 @@ pub enum SeqSubmode {
     Euclid,
 }
 
+/// MOD view sub-tab inside Track View MOD layer.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum ModSubTab {
+    #[default]
+    AmpEnvelope,
+    Lfo,
+    MidiAs1,
+    Motion,
+    Sequence,
+    Browse,
+}
+
 /// Utility -> Storage & Projects subview selector.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
 pub enum UtilityStorageSubView {
@@ -180,6 +192,32 @@ pub enum UtilityStorageSubView {
     StorageUsb,
     Projects,
     OfflineRender,
+}
+
+/// Sampling slice mode selector (Set Slice / pop-slice-grid).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum WaveSliceMode {
+    #[default]
+    Grid,
+    Transient,
+    Manual,
+}
+
+impl WaveSliceMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Grid => "GRID",
+            Self::Transient => "TRANSIENT",
+            Self::Manual => "MANUAL",
+        }
+    }
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Grid => Self::Transient,
+            Self::Transient => Self::Manual,
+            Self::Manual => Self::Grid,
+        }
+    }
 }
 
 /// Target binding for the on-screen `SoftwareKeyboard` modal sheet.
@@ -281,6 +319,7 @@ pub struct UiState {
     pub xy_fx: XyFxParams,
     pub home_mode: HomeViewMode,
     pub seq_submode: SeqSubmode,
+    pub mod_subtab: ModSubTab,
     pub seq_selected_step: u8,
     pub seq_motion_lane: u8,
     pub euclid_pulses: u8,
@@ -292,6 +331,7 @@ pub struct UiState {
     pub wave_quantize_bars: u8,
     pub wave_zero_cross: bool,
     pub wave_slice_count: u8,
+    pub wave_slice_mode: WaveSliceMode,
     pub utility_storage_view: UtilityStorageSubView,
     pub fx_presets_open: bool,
     pub keyboard: SoftwareKeyboardState,
@@ -324,6 +364,7 @@ impl UiState {
             xy_fx: XyFxParams::default(),
             home_mode: HomeViewMode::DualSplit,
             seq_submode: SeqSubmode::Steps,
+            mod_subtab: ModSubTab::AmpEnvelope,
             seq_selected_step: 0,
             seq_motion_lane: 0,
             euclid_pulses: 5,
@@ -335,6 +376,7 @@ impl UiState {
             wave_quantize_bars: 1,
             wave_zero_cross: true,
             wave_slice_count: 8,
+            wave_slice_mode: WaveSliceMode::Grid,
             utility_storage_view: UtilityStorageSubView::StorageUsb,
             fx_presets_open: false,
             keyboard: SoftwareKeyboardState::default(),
@@ -561,6 +603,7 @@ pub enum UiMsg {
     SelectSeqStep(u8),
     CycleSeqStepKind(u8),
     SetSeqSubmode(SeqSubmode),
+    SetModSubTab(ModSubTab),
     AdjustStepVelocity {
         step: u8,
         delta: i8,
@@ -655,6 +698,8 @@ pub enum UiMsg {
     WaveEditAutoSlice,
     WaveEditSliceCountStep(i8),
     WaveEditCycleStretchMode,
+    WaveEditCycleSliceMode,
+    WaveEditCommit,
     WaveEditZoomStep(i8),
     WaveEditScale(u16),
     WaveEditScaleStep(i16),
@@ -958,19 +1003,14 @@ fn apply_drag_point(
             let track = model.focus().selected_track;
             let slot = model.track(rack, track).selected_fx_slot;
             let target = FxSlotTarget::Track { rack, track, slot };
-            // Horizontal selects band (Low / Mid / High), vertical sets gain (0.0..=1.0).
-            let param_idx = if norm_x < 0.33 {
-                0
-            } else if norm_x < 0.66 {
-                3
-            } else {
-                5
-            };
-            model.dispatch(Command::SetFxSlotParam {
-                target,
-                param_idx,
-                value: norm_y_bottom_up,
-            });
+            // 2D drag on StudioEq Bode: horizontal selects band/freq, vertical sets gain.
+            for (param_idx, value) in crate::view::fx_visuals::studio_eq_drag_params(norm_x, norm_y_bottom_up) {
+                model.dispatch(Command::SetFxSlotParam {
+                    target,
+                    param_idx,
+                    value,
+                });
+            }
         }
         DragKind::MotionCurveLane { lane, page } => {
             let rack = model.focus().focused_rack;
@@ -2049,6 +2089,9 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
         UiMsg::SetSeqSubmode(mode) => {
             ui.seq_submode = mode;
         }
+        UiMsg::SetModSubTab(tab) => {
+            ui.mod_subtab = tab;
+        }
         UiMsg::AdjustStepVelocity { step, delta } => {
             let rack = model.focus().focused_rack;
             let track = model.focus().selected_track;
@@ -2417,6 +2460,15 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
         UiMsg::WaveEditStopRecord => {
             model.dispatch(Command::WaveEditStopRecord);
         }
+        UiMsg::WaveEditCommit => {
+            let (rack, track, markers, loop_start, loop_end, mode) = {
+                let we = model.wave_edit();
+                (we.source_rack, we.source_track, we.slice_markers.clone(), we.loop_start, we.loop_end, we.stretch_mode)
+            };
+            model.dispatch(Command::SetTrackSlices { rack, track, markers });
+            model.dispatch(Command::SetTrackLoop { rack, track, loop_start, loop_end });
+            model.dispatch(Command::SetTrackStretchMode { rack, track, mode });
+        }
         UiMsg::WaveEditToggleResample => {
             let next = !model.wave_edit().resample_armed;
             model.dispatch(Command::WaveEditSetResampleArmed(next));
@@ -2511,6 +2563,9 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                 track,
                 mode: next,
             });
+        }
+        UiMsg::WaveEditCycleSliceMode => {
+            ui.wave_slice_mode = ui.wave_slice_mode.next();
         }
         UiMsg::WaveEditZoomStep(delta) => {
             let levels: [u8; 4] = [1, 2, 4, 8];

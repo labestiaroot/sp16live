@@ -10,6 +10,7 @@
 
 mod browser_utility;
 mod buses;
+pub(crate) mod fx_visuals;
 mod home;
 mod mixer;
 mod sampling;
@@ -368,6 +369,7 @@ impl PlanBuilder {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)]
     pub(crate) fn knob_arc(
         &mut self,
         cx: i16,
@@ -811,18 +813,6 @@ impl PlanBuilder {
     }
 }
 
-pub(crate) fn fx_descriptor_name(id: FxDescriptorId) -> &'static str {
-    for entry in BUILTIN_FX_CATALOG {
-        if entry.id == id {
-            return entry.name;
-        }
-    }
-    if id.is_plugin() {
-        "CLAP FX"
-    } else {
-        "FX"
-    }
-}
 
 pub(crate) fn fx_descriptor_display_name(snap: &AppSnapshot, id: FxDescriptorId) -> String {
     for entry in BUILTIN_FX_CATALOG {
@@ -836,6 +826,19 @@ pub(crate) fn fx_descriptor_display_name(snap: &AppSnapshot, id: FxDescriptorId)
         }
     }
     if id.is_plugin() {
+        "CLAP PLUGIN".to_owned()
+    } else {
+        "FX".to_owned()
+    }
+}
+
+pub(crate) fn fx_descriptor_name(desc: FxDescriptorId) -> String {
+    for entry in BUILTIN_FX_CATALOG {
+        if entry.id == desc {
+            return entry.name.to_owned();
+        }
+    }
+    if desc.is_plugin() {
         "CLAP PLUGIN".to_owned()
     } else {
         "FX".to_owned()
@@ -959,7 +962,7 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
         }
         ScreenId::Sequencer => sequencer::render_sequencer_body(&mut b, snap, telemetry, ui),
         ScreenId::Arranger => sampling::render_arranger_body(&mut b, snap),
-        ScreenId::Sampling => sampling::render_sampling_body(&mut b, snap, ui),
+        ScreenId::Sampling => sampling::render_sampling_body(&mut b, snap, telemetry, ui),
         ScreenId::SampleBrowser => browser_utility::render_sample_browser_body(&mut b, snap),
         ScreenId::Utility => browser_utility::render_utility_body(&mut b, snap, telemetry, ui),
         ScreenId::TouchCal => {}

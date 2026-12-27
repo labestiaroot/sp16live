@@ -634,6 +634,16 @@ fn render_plock_inspector(
 }
 
 /// Touch-Drawable Motion Automation Curve Lane (`DSP_COPPER` curve inside deep `#0E1116` cavity).
+pub(crate) fn render_motion_lane_editor_pub(
+    b: &mut PlanBuilder,
+    pat: &sp16_model::TrackPatternData,
+    page: u8,
+    active_lane: u8,
+    panel: RectI16,
+) {
+    render_motion_lane_editor(b, pat, page, active_lane, panel);
+}
+
 fn render_motion_lane_editor(
     b: &mut PlanBuilder,
     pat: &sp16_model::TrackPatternData,

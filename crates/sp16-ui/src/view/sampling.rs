@@ -17,78 +17,105 @@ use crate::{RectI16, UiIcon, UiMsg, UiTextAlign, UiTextStyle, SCREEN_W};
 // ===========================================================================
 // 1. Live Sampling & 64-Slice Wave Edit (WF-15 — REAL PCM Waveform)
 // ===========================================================================
-pub(crate) fn render_sampling_body(b: &mut PlanBuilder, snap: &AppSnapshot, ui: &UiState) {
+pub(crate) fn render_sampling_body(
+    b: &mut PlanBuilder,
+    snap: &AppSnapshot,
+    telemetry: &TelemetrySnapshot,
+    ui: &UiState,
+) {
     let we = &snap.wave_edit;
     let total = we.total_frames.max(44_100);
+    let trim_start = we.trim_start.min(total.saturating_sub(1));
+    let trim_end = if we.trim_end == 0 || we.trim_end > total {
+        total
+    } else {
+        we.trim_end.max(trim_start + 1)
+    };
 
     // Calm matte top capture toolbar (y = 52..96)
     b.fill(RectI16::new(0, BODY_Y, SCREEN_W, 44), BG_PANEL);
     b.fill(RectI16::new(0, BODY_Y + 43, SCREEN_W, 1), BORDER_HAIRLINE);
 
     b.semantic_button(
-        RectI16::new(4, BODY_Y + 2, 102, 40),
+        RectI16::new(4, BODY_Y + 2, 84, 40),
         if we.recording { "REC: ON" } else { "REC: OFF" },
         we.recording,
         ACCENT_RED,
         UiMsg::WaveEditToggleRecord,
     );
-    b.semantic_button(
-        RectI16::new(110, BODY_Y + 2, 134, 40),
-        if we.resample_armed {
-            "RESAMPLE: ON"
-        } else {
-            "RESAMPLE: OFF"
-        },
+    b.matte_button(
+        RectI16::new(92, BODY_Y + 2, 72, 40),
+        if we.resample_armed { "RESAMPLE: ON" } else { "ARM" },
         we.resample_armed,
-        ACCENT_AMBER,
         UiMsg::WaveEditToggleResample,
     );
-    b.matte_button(
-        RectI16::new(248, BODY_Y + 2, 102, 40),
-        if ui.wave_overdub {
-            "OVDB: ON"
-        } else {
-            "OVDB: OFF"
+    b.semantic_button(
+        RectI16::new(168, BODY_Y + 2, 74, 40),
+        "STOP",
+        !we.recording,
+        ACCENT_AMBER,
+        UiMsg::WaveEditStopRecord,
+    );
+    b.semantic_button(
+        RectI16::new(246, BODY_Y + 2, 88, 40),
+        "COMMIT",
+        true,
+        ACCENT_GREEN,
+        UiMsg::WaveEditTrim {
+            start: trim_start,
+            end: trim_end,
         },
-        ui.wave_overdub,
-        UiMsg::WaveEditToggleOverdub,
     );
     b.matte_button(
-        RectI16::new(354, BODY_Y + 2, 98, 40),
+        RectI16::new(338, BODY_Y + 2, 80, 40),
         format!("THR {}dB", ui.wave_threshold_db),
         false,
         UiMsg::WaveEditCycleThreshold,
     );
     b.matte_button(
-        RectI16::new(456, BODY_Y + 2, 92, 40),
-        if ui.wave_quantize_bars == 0 {
-            "QNT: FREE".to_owned()
-        } else {
-            format!("QNT: {}B", ui.wave_quantize_bars)
-        },
+        RectI16::new(422, BODY_Y + 2, 72, 40),
+        if ui.wave_quantize_bars == 0 { "LEN FREE".to_owned() } else { format!("LEN {}B", ui.wave_quantize_bars) },
         false,
         UiMsg::WaveEditCycleQuantize,
     );
-    b.semantic_button(
-        RectI16::new(552, BODY_Y + 2, 104, 40),
-        if ui.wave_zero_cross {
-            "Z-CROSS: ON"
-        } else {
-            "Z-CROSS: OFF"
-        },
+    b.matte_button(
+        RectI16::new(498, BODY_Y + 2, 86, 40),
+        format!("SRC {}", if we.resample_armed { "RESMP" } else { "LIVE" }),
+        false,
+        UiMsg::WaveEditToggleResample,
+    );
+    b.matte_button(
+        RectI16::new(588, BODY_Y + 2, 72, 40),
+        format!("PRE {}", if ui.wave_zero_cross { "ON" } else { "OFF" }),
         ui.wave_zero_cross,
-        ACCENT_GREEN,
         UiMsg::WaveEditToggleZeroCross,
     );
     b.matte_button(
-        RectI16::new(660, BODY_Y + 2, 136, 40),
+        RectI16::new(664, BODY_Y + 2, 132, 40),
         format!("STR: {}", we.stretch_mode.label()),
         we.stretch_mode != sp16_model::StretchMode::Off,
         UiMsg::WaveEditCycleStretchMode,
     );
 
-    // Real PCM Waveform Cavity (y = 100..308, h = 208 px)
-    let wave_box = RectI16::new(6, BODY_Y + 48, 788, 208);
+    // Sampling Live meters + threshold line
+    let meter_box = RectI16::new(6, BODY_Y + 48, 788, 24);
+    b.fill_rounded(meter_box, 3, BG_PANEL);
+    b.stroke_rounded(meter_box, 3, 1, BORDER_HAIRLINE);
+    let in_lvl = if we.recording {
+        telemetry.fx_visual.input_level.clamp(0.0, 1.0).max(0.08)
+    } else {
+        (f32::from(telemetry.master_vu) / 100.0).clamp(0.0, 1.0) * 0.35
+    };
+    let meter_fill = ((meter_box.w as f32 - 120.0) * in_lvl).round().max(0.0) as u16;
+    b.fill_rounded(RectI16::new(meter_box.x + 70, meter_box.y + 5, meter_fill, 14), 2, ACCENT_GREEN);
+    let thr_norm = ((ui.wave_threshold_db as f32 + 60.0) / 60.0).clamp(0.0, 1.0);
+    let thr_x = meter_box.x + 70 + ((meter_box.w as f32 - 120.0) * thr_norm).round() as i16;
+    b.fill(RectI16::new(thr_x, meter_box.y + 2, 2, 20), ACCENT_AMBER);
+    b.styled_text(RectI16::new(10, meter_box.y + 4, 56, 16), "INPUT", UiTextStyle::Caption, UiTextAlign::Left, TEXT_SECONDARY);
+    b.styled_text(RectI16::new(meter_box.right() as i16 - 44, meter_box.y + 4, 40, 16), "LIVE", UiTextStyle::Caption, UiTextAlign::Right, if we.recording { ACCENT_RED } else { TEXT_MUTED });
+
+    // Real PCM Waveform Cavity (shifted below live meters)
+    let wave_box = RectI16::new(6, BODY_Y + 76, 788, 184);
     b.fill_rounded(wave_box, 4, BG_GRAPH);
     b.stroke_rounded(wave_box, 4, 1, BORDER_HAIRLINE);
 
@@ -136,57 +163,45 @@ pub(crate) fn render_sampling_body(b: &mut PlanBuilder, snap: &AppSnapshot, ui: 
         );
     }
 
-    // Draggable S / E Handles
+    // Draggable S / L / E Handles (positions computed against actual waveform track_rect = `inner`)
     let s_norm = (we.trim_start as f32 / total as f32).clamp(0.0, 0.96);
     let e_norm = if we.trim_end > 0 {
         (we.trim_end as f32 / total as f32).clamp(s_norm + 0.02, 1.0)
     } else {
         1.0
     };
+    let l_norm = (we.loop_start as f32 / total as f32).clamp(0.0, 1.0);
     let sx = inner.x + (s_norm * f32::from(inner.w)).round() as i16;
     let ex = inner.x + (e_norm * f32::from(inner.w)).round() as i16 - 2;
+    let lx = inner.x + (l_norm * f32::from(inner.w)).round() as i16;
 
     b.fill(RectI16::new(sx, inner.y, 1, inner.h), ACCENT_GREEN);
     b.fill_rounded(RectI16::new(sx, wave_box.y + 4, 18, 16), 2, ACCENT_GREEN);
-    b.styled_text(
-        RectI16::new(sx, wave_box.y + 4, 18, 16),
-        "S",
-        UiTextStyle::Caption,
-        UiTextAlign::Center,
-        BG_CANVAS,
-    );
-    b.add_drag_target(
-        RectI16::new(sx.saturating_sub(14), wave_box.y, 34, wave_box.h),
-        DragKind::WaveStartHandle,
-    );
+    b.styled_text(RectI16::new(sx, wave_box.y + 4, 18, 16), "S", UiTextStyle::Caption, UiTextAlign::Center, BG_CANVAS);
+    b.add_drag_target(RectI16::new(sx.saturating_sub(14), inner.y, 34, inner.h), DragKind::WaveStartHandle);
+
+    if we.loop_end > we.loop_start {
+        b.fill(RectI16::new(lx, inner.y, 1, inner.h), ACCENT_BLUE);
+        b.fill_rounded(RectI16::new(lx.saturating_sub(9), wave_box.y + 4, 18, 16), 2, ACCENT_BLUE);
+        b.styled_text(RectI16::new(lx.saturating_sub(9), wave_box.y + 4, 18, 16), "L", UiTextStyle::Caption, UiTextAlign::Center, BG_CANVAS);
+        b.add_drag_target(RectI16::new(lx.saturating_sub(14), inner.y, 34, inner.h), DragKind::WaveLoopHandle);
+    }
 
     b.fill(RectI16::new(ex, inner.y, 1, inner.h), ACCENT_RED);
-    b.fill_rounded(
-        RectI16::new(ex.saturating_sub(16), wave_box.y + 4, 18, 16),
-        2,
-        ACCENT_RED,
-    );
-    b.styled_text(
-        RectI16::new(ex.saturating_sub(16), wave_box.y + 4, 18, 16),
-        "E",
-        UiTextStyle::Caption,
-        UiTextAlign::Center,
-        BG_CANVAS,
-    );
-    b.add_drag_target(
-        RectI16::new(ex.saturating_sub(20), wave_box.y, 34, wave_box.h),
-        DragKind::WaveEndHandle,
-    );
+    b.fill_rounded(RectI16::new(ex.saturating_sub(16), wave_box.y + 4, 18, 16), 2, ACCENT_RED);
+    b.styled_text(RectI16::new(ex.saturating_sub(16), wave_box.y + 4, 18, 16), "E", UiTextStyle::Caption, UiTextAlign::Center, BG_CANVAS);
+    b.add_drag_target(RectI16::new(ex.saturating_sub(20), inner.y, 34, inner.h), DragKind::WaveEndHandle);
 
     b.styled_text(
         RectI16::new(wave_box.x + 12, wave_box.bottom() as i16 - 19, 764, 16),
         format!(
-            "SLICES: {} · TRIM {}..{} · SCALE {}% · ZOOM {}x · {} {}",
+            "SLICES: {} · TRIM {}..{} · SCALE {}% · ZOOM {}x · MODE {} · {} {}",
             we.slice_markers.len(),
             we.trim_start,
             we.trim_end,
             we.scale_pct,
             ui.wave_zoom,
+            ui.wave_slice_mode.label(),
             if we.normalized { "[NORM]" } else { "" },
             if we.reversed { "[REV]" } else { "" }
         ),
@@ -201,93 +216,36 @@ pub(crate) fn render_sampling_body(b: &mut PlanBuilder, snap: &AppSnapshot, ui: 
     let fade_len = we.active_frames().max(16) / 16;
 
     let y1 = BODY_Y + 262;
-    b.matte_button(
-        RectI16::new(6, y1, 96, 44),
-        "TRIM",
-        false,
-        UiMsg::WaveEditTrim {
-            start: trim_start,
-            end: trim_end,
-        },
-    );
-    b.matte_button(
-        RectI16::new(106, y1, 96, 44),
-        "NORM",
-        we.normalized,
-        UiMsg::WaveEditNormalize,
-    );
-    b.matte_button(
-        RectI16::new(206, y1, 96, 44),
-        "FADE",
-        false,
-        UiMsg::WaveEditFade {
-            fade_in_frames: fade_len,
-            fade_out_frames: fade_len,
-        },
-    );
-    b.matte_button(
-        RectI16::new(306, y1, 88, 44),
-        "REV",
-        we.reversed,
-        UiMsg::WaveEditReverse,
-    );
-    b.matte_button(
-        RectI16::new(398, y1, 114, 44),
-        format!("SLICE ({})", ui.wave_slice_count),
-        true,
-        UiMsg::WaveEditAutoSlice,
-    );
-    b.matte_button(
-        RectI16::new(516, y1, 78, 44),
-        "CNT +",
-        false,
-        UiMsg::WaveEditSliceCountStep(1),
-    );
-    b.matte_button(
-        RectI16::new(598, y1, 102, 44),
-        format!("SCALE {}%", we.scale_pct),
-        false,
-        UiMsg::WaveEditScaleStep(25),
-    );
-    b.matte_button(
-        RectI16::new(704, y1, 90, 44),
-        format!("ZOOM {}x", ui.wave_zoom),
-        false,
-        UiMsg::WaveEditZoomStep(1),
-    );
+    b.matte_button(RectI16::new(6, y1, 96, 44), "TRIM", false, UiMsg::WaveEditTrim { start: trim_start, end: trim_end });
+    b.matte_button(RectI16::new(106, y1, 96, 44), "NORM", we.normalized, UiMsg::WaveEditNormalize);
+    b.matte_button(RectI16::new(206, y1, 96, 44), "FADE", false, UiMsg::WaveEditFade { fade_in_frames: fade_len, fade_out_frames: fade_len });
+    b.matte_button(RectI16::new(306, y1, 88, 44), "REV", we.reversed, UiMsg::WaveEditReverse);
+    b.matte_button(RectI16::new(398, y1, 114, 44), format!("SLICE ({})", ui.wave_slice_count), true, UiMsg::WaveEditAutoSlice);
+    b.matte_button(RectI16::new(516, y1, 78, 44), "CNT +", false, UiMsg::WaveEditSliceCountStep(1));
+    b.matte_button(RectI16::new(598, y1, 102, 44), format!("SCALE {}%", we.scale_pct), false, UiMsg::WaveEditScaleStep(25));
+    b.matte_button(RectI16::new(704, y1, 90, 44), format!("ZOOM {}x", ui.wave_zoom), false, UiMsg::WaveEditZoomStep(1));
 
     let y2 = BODY_Y + 312;
-    b.matte_button(
-        RectI16::new(6, y2, 128, 44),
-        "ZOOM OUT",
-        false,
-        UiMsg::WaveEditZoomStep(-1),
-    );
-    b.matte_button(
-        RectI16::new(138, y2, 134, 44),
-        "SCALE -25%",
-        false,
-        UiMsg::WaveEditScaleStep(-25),
-    );
-    b.matte_button(
-        RectI16::new(276, y2, 152, 44),
-        "OPEN BROWSER",
-        false,
-        UiMsg::OpenSampleBrowser,
-    );
-    b.matte_button(
-        RectI16::new(432, y2, 178, 44),
-        "BACK TO TRACK",
-        false,
-        UiMsg::NavScreen(ScreenId::TrackView),
-    );
-    b.semantic_button(
-        RectI16::new(614, y2, 180, 44),
-        "STOP REC",
-        we.recording,
-        ACCENT_RED,
-        UiMsg::WaveEditStopRecord,
-    );
+    b.matte_button(RectI16::new(6, y2, 96, 44), "ZOOM OUT", false, UiMsg::WaveEditZoomStep(-1));
+    b.matte_button(RectI16::new(106, y2, 96, 44), "SCALE -25%", false, UiMsg::WaveEditScaleStep(-25));
+    b.matte_button(RectI16::new(206, y2, 126, 44), format!("MODE {}", ui.wave_slice_mode.label()), true, UiMsg::WaveEditCycleSliceMode);
+    b.matte_button(RectI16::new(336, y2, 126, 44), "SET SLICE", false, UiMsg::WaveEditAutoSlice);
+    b.matte_button(RectI16::new(466, y2, 120, 44), "OPEN BROWSER", false, UiMsg::OpenSampleBrowser);
+    b.matte_button(RectI16::new(590, y2, 110, 44), "BACK TRACK", false, UiMsg::NavScreen(ScreenId::TrackView));
+    b.semantic_button(RectI16::new(704, y2, 90, 44), "STOP REC", we.recording, ACCENT_RED, UiMsg::WaveEditStopRecord);
+
+    // 64-slice marker display (non-interactive) + mode label.
+    let grid = RectI16::new(6, BODY_Y + 228, 788, 30);
+    b.fill_rounded(grid, 3, BG_PANEL);
+    b.stroke_rounded(grid, 3, 1, BORDER_HAIRLINE);
+    b.styled_text(RectI16::new(10, BODY_Y + 235, 120, 16), format!("SET SLICE {}", ui.wave_slice_mode.label()), UiTextStyle::Caption, UiTextAlign::Left, TEXT_SECONDARY);
+    let active = we.slice_markers.len().min(64);
+    for i in 0..64usize {
+        let col = i as i16;
+        let x = 140 + col * 10;
+        let on = i < active;
+        b.fill(RectI16::new(x, BODY_Y + 234, 8, 18), if on { with_alpha(DSP_COPPER, 180) } else { SURFACE_2 });
+    }
 }
 
 // ===========================================================================
