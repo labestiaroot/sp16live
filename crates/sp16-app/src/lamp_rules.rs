@@ -577,7 +577,7 @@ fn blend_white(rgb: [u8; 3], amount: f32) -> [u8; 3] {
 mod tests {
     use super::*;
     use sp16_core::{PanelTxFrame, RackId, TrackId};
-    use sp16_model::{Command, Prophet6Owner};
+    use sp16_model::{Command, Prophet6Owner, StepData};
 
     #[test]
     fn hit_flash_follows_quartic_decay_and_clamps_le_74() {
@@ -735,6 +735,606 @@ mod tests {
                 [74, 74, 74],
                 "pat_len={pat_len} abs_step={abs_step} expected playhead at local step {local}"
             );
+        }
+    }
+
+    #[test]
+    fn pad_modes_cover_racks_pattern_mute_latch_slice_chromatic_and_track_trigger() {
+        let r0 = RackId::from_const(0);
+        let r1 = RackId::from_const(1);
+        let r2 = RackId::from_const(2);
+        let t0 = TrackId::from_const(0);
+        let t1 = TrackId::from_const(1);
+        let t2 = TrackId::from_const(2);
+        let t3 = TrackId::from_const(3);
+
+        // Rack view: muted / solo / focused+queued / normal palette + queued blink.
+        let mut model = AppModel::new();
+        model.dispatch(Command::RackMute {
+            rack: r0,
+            muted: true,
+        });
+        model.dispatch(Command::RackSolo {
+            rack: r1,
+            solo: true,
+        });
+        model.dispatch(Command::QueuePattern {
+            rack: r2,
+            pattern: 2,
+        });
+        model.dispatch(Command::SelectRack(r2));
+        let mut rules = LampRules::new();
+        let rack_view = rules.render(
+            &model,
+            &LampDynamicContext {
+                now_ms: 0,
+                scene_held: true,
+                ..LampDynamicContext::default()
+            },
+        );
+        assert_eq!(rack_view.pads_rgb[0], scale_rgb(RACK_LED_PALETTE[0], 0.12));
+        assert_eq!(rack_view.pads_rgb[1], RACK_LED_PALETTE[1]);
+        assert_eq!(
+            rack_view.pads_rgb[2],
+            blend_white(RACK_LED_PALETTE[2], 0.45)
+        );
+        assert_eq!(rack_view.pads_rgb[3], scale_rgb(RACK_LED_PALETTE[3], 0.55));
+
+        rules.trigger_pad_flash(3, 127, 0);
+        let rack_flash = rules.render(
+            &model,
+            &LampDynamicContext {
+                now_ms: 0,
+                scene_held: true,
+                ..LampDynamicContext::default()
+            },
+        );
+        assert_eq!(rack_flash.pads_rgb[3], [74, 74, 74]);
+
+        let rack_blink_off = rules.render(
+            &model,
+            &LampDynamicContext {
+                now_ms: 300,
+                scene_held: true,
+                ..LampDynamicContext::default()
+            },
+        );
+        assert_eq!(
+            rack_blink_off.pads_rgb[2],
+            scale_rgb(blend_white(RACK_LED_PALETTE[2], 0.45), 0.25)
+        );
+
+        // RackSelect and Scene pad modes show racks even without SCENE held.
+        for mode in [PadMode::RackSelect, PadMode::Scene] {
+            let mut m = AppModel::new();
+            m.dispatch(Command::SetPadMode(mode));
+            let f = rules.render(&m, &LampDynamicContext::default());
+            assert_eq!(f.pads_rgb[0], blend_white(RACK_LED_PALETTE[0], 0.45));
+        }
+
+        // Pattern launch pad view: queued blink, active, has_data, empty.
+        let mut model = AppModel::new();
+        model.dispatch(Command::SetPadMode(PadMode::Pattern));
+        model.dispatch(Command::QueuePattern {
+            rack: r0,
+            pattern: 1,
+        });
+        model.dispatch(Command::ToggleStep {
+            rack: r0,
+            track: t0,
+            pattern: 2,
+            step: 0,
+        });
+        let rules = LampRules::new();
+        let pattern_on = rules.render(
+            &model,
+            &LampDynamicContext {
+                now_ms: 0,
+                ..LampDynamicContext::default()
+            },
+        );
+        assert_eq!(
+            pattern_on.pads_rgb[0],
+            blend_white(RACK_LED_PALETTE[0], 0.35)
+        );
+        assert_eq!(pattern_on.pads_rgb[1], [74, 74, 74]);
+        assert_eq!(pattern_on.pads_rgb[2], scale_rgb(RACK_LED_PALETTE[0], 0.32));
+        assert_eq!(pattern_on.pads_rgb[15], [4, 4, 6]);
+        let pattern_off = rules.render(
+            &model,
+            &LampDynamicContext {
+                now_ms: 300,
+                ..LampDynamicContext::default()
+            },
+        );
+        assert_eq!(
+            pattern_off.pads_rgb[1],
+            scale_rgb(RACK_LED_PALETTE[0], 0.20)
+        );
+
+        // Arm Mute Latch staged pad pulse + mute/solo/normal track pads.
+        let mut model = AppModel::new();
+        model.dispatch(Command::ArmMuteEnter);
+        model.dispatch(Command::ArmMuteToggleTrack(r0, t0));
+        model.dispatch(Command::SetTrackMute {
+            rack: r0,
+            track: t1,
+            muted: true,
+        });
+        model.dispatch(Command::TrackSolo {
+            rack: r0,
+            track: t2,
+            solo: true,
+        });
+        model.dispatch(Command::SetPadMode(PadMode::Mute));
+        let mute_frame = LampRules::new().render(
+            &model,
+            &LampDynamicContext {
+                now_ms: 0,
+                ..LampDynamicContext::default()
+            },
+        );
+        assert_eq!(mute_frame.pads_rgb[0], [74, 48, 4]);
+        assert_eq!(mute_frame.pads_rgb[1], [18, 2, 2]);
+        assert_eq!(mute_frame.pads_rgb[2], [10, 74, 24]);
+        assert_eq!(mute_frame.pads_rgb[3], [8, 56, 18]);
+
+        // Slice bank clamp with flash on top of dim base.
+        let mut model = AppModel::new();
+        model.dispatch(Command::SetPadMode(PadMode::Slice));
+        model.dispatch(Command::SetTrackSlices {
+            rack: r0,
+            track: t0,
+            markers: vec![0, 100],
+        });
+        let mut rules = LampRules::new();
+        rules.trigger_pad_flash(0, 127, 0);
+        let slice_page = rules.render(
+            &model,
+            &LampDynamicContext {
+                now_ms: 0,
+                seq_page: 9,
+                ..LampDynamicContext::default()
+            },
+        );
+        assert_eq!(slice_page.pads_rgb[0], [74, 74, 74]);
+        assert_eq!(slice_page.pads_rgb[1], [4, 6, 8]);
+
+        // Chromatic scale-degree palette.
+        let mut model = AppModel::new();
+        model.dispatch(Command::SetPadMode(PadMode::Chromatic));
+        let chromatic = LampRules::new().render(&model, &LampDynamicContext::default());
+        assert_eq!(chromatic.pads_rgb[0], [18, 68, 74]);
+        assert_eq!(chromatic.pads_rgb[1], scale_rgb(RACK_LED_PALETTE[0], 0.65));
+        assert_eq!(chromatic.pads_rgb[7], [18, 68, 74]);
+
+        // Default TrackTrigger: sample present, mute, solo, selected track, empty.
+        let mut model = AppModel::new();
+        model.dispatch(Command::SetTrackSample {
+            rack: r0,
+            track: t0,
+            sample_id: Some("kick.wav".to_owned()),
+        });
+        model.dispatch(Command::SetTrackMute {
+            rack: r0,
+            track: t1,
+            muted: true,
+        });
+        model.dispatch(Command::TrackSolo {
+            rack: r0,
+            track: t2,
+            solo: true,
+        });
+        model.dispatch(Command::SelectTrack(t3));
+        let mut rules = LampRules::new();
+        rules.trigger_pad_flash(0, 127, 0);
+        let fl = rules.render(
+            &model,
+            &LampDynamicContext {
+                now_ms: 0,
+                ..LampDynamicContext::default()
+            },
+        );
+        assert_eq!(fl.pads_rgb[0], [74, 74, 74]);
+        let expired = rules.render(
+            &model,
+            &LampDynamicContext {
+                now_ms: HIT_FLASH_DURATION_MS,
+                ..LampDynamicContext::default()
+            },
+        );
+        assert_eq!(expired.pads_rgb[0], scale_rgb(RACK_LED_PALETTE[0], 0.58));
+        assert_eq!(expired.pads_rgb[1], [12, 2, 2]);
+        assert_eq!(
+            expired.pads_rgb[2],
+            scale_rgb(
+                RACK_LED_PALETTE[0],
+                LampRules::cosine_pulse(HIT_FLASH_DURATION_MS, 1.8, 0.25)
+            )
+        );
+        assert_eq!(expired.pads_rgb[3], blend_white(RACK_LED_PALETTE[0], 0.42));
+        assert_eq!(expired.pads_rgb[4], [5, 6, 8]);
+    }
+
+    #[test]
+    fn steps_pattern_held_held_plock_tie_accent_guides_and_page_clamp() {
+        let r0 = RackId::from_const(0);
+        let t0 = TrackId::from_const(0);
+        let mut model = AppModel::new();
+        model.dispatch(Command::SetTrackPatternLength {
+            rack: r0,
+            track: t0,
+            len: 10,
+        });
+        model.dispatch(Command::ToggleStep {
+            rack: r0,
+            track: t0,
+            pattern: 0,
+            step: 0,
+        });
+        let mut accent = StepData::trigger(100);
+        accent.kind = StepKind::Accent;
+        model.dispatch(Command::SetStepData {
+            rack: r0,
+            track: t0,
+            pattern: 0,
+            step: 1,
+            data: accent,
+        });
+        let mut tie = StepData::trigger(100);
+        tie.kind = StepKind::Tie;
+        model.dispatch(Command::SetStepData {
+            rack: r0,
+            track: t0,
+            pattern: 0,
+            step: 2,
+            data: tie,
+        });
+        model.dispatch(Command::ToggleStep {
+            rack: r0,
+            track: t0,
+            pattern: 0,
+            step: 3,
+        });
+        model.dispatch(Command::SetStepPLock {
+            rack: r0,
+            track: t0,
+            pattern: 0,
+            step: 3,
+            param_idx: 0,
+            value: Some(0.5),
+        });
+
+        let rules = LampRules::new();
+        let base = rules.render(
+            &model,
+            &LampDynamicContext {
+                now_ms: 0,
+                seq_page: 0,
+                ..LampDynamicContext::default()
+            },
+        );
+        assert_eq!(base.step_rgb[0], [74, 34, 6]);
+        assert_eq!(base.step_rgb[1], [74, 58, 12]);
+        assert!(base.step_rgb[2][0] > 0 && base.step_rgb[2][2] > 0);
+        assert!(base.step_rgb[3][0] > 0 && base.step_rgb[3][2] > 0);
+        assert_eq!(base.step_rgb[4], [6, 8, 12]);
+        assert_eq!(base.step_rgb[5], [0, 0, 0]);
+        assert_eq!(base.step_rgb[8], [6, 8, 12]);
+
+        let held = rules.render(
+            &model,
+            &LampDynamicContext {
+                now_ms: 0,
+                held_step: Some(3),
+                ..LampDynamicContext::default()
+            },
+        );
+        assert_eq!(held.step_rgb[3], [24, 74, 74]);
+
+        model.dispatch(Command::TogglePlay);
+        let playing = rules.render(
+            &model,
+            &LampDynamicContext {
+                now_ms: 0,
+                playhead_abs_step: 5,
+                playhead_step: 5,
+                ..LampDynamicContext::default()
+            },
+        );
+        assert_eq!(playing.step_rgb[5], [74, 74, 74]);
+
+        let legacy = rules.render(
+            &model,
+            &LampDynamicContext {
+                now_ms: 0,
+                playhead_abs_step: 0,
+                playhead_step: 5,
+                ..LampDynamicContext::default()
+            },
+        );
+        assert_eq!(legacy.step_rgb[5], [74, 74, 74]);
+
+        let page1 = rules.render(
+            &model,
+            &LampDynamicContext {
+                now_ms: 0,
+                playhead_abs_step: 5,
+                seq_page: 1,
+                ..LampDynamicContext::default()
+            },
+        );
+        assert!(page1.step_rgb.iter().all(|rgb| *rgb == [0, 0, 0]));
+
+        let clamped_page = rules.render(
+            &model,
+            &LampDynamicContext {
+                now_ms: 0,
+                seq_page: 9,
+                ..LampDynamicContext::default()
+            },
+        );
+        assert!(clamped_page.step_rgb.iter().all(|rgb| *rgb == [0, 0, 0]));
+
+        let mut model = AppModel::new();
+        model.dispatch(Command::QueuePattern {
+            rack: r0,
+            pattern: 2,
+        });
+        let rules = LampRules::new();
+        let on = rules.render(
+            &model,
+            &LampDynamicContext {
+                now_ms: 0,
+                pattern_held: true,
+                ..LampDynamicContext::default()
+            },
+        );
+        assert_eq!(on.step_rgb[0], [74, 48, 8]);
+        assert_eq!(on.step_rgb[1], [6, 6, 10]);
+        assert_eq!(on.step_rgb[2], [74, 74, 74]);
+        let off = rules.render(
+            &model,
+            &LampDynamicContext {
+                now_ms: 300,
+                pattern_held: true,
+                ..LampDynamicContext::default()
+            },
+        );
+        assert_eq!(off.step_rgb[2], scale_rgb(RACK_LED_PALETTE[0], 0.2));
+    }
+
+    #[test]
+    fn strip_modes_mono_leds_bars_rec_play_stop_afs_and_dimmer_clamping() {
+        assert_eq!(
+            compute_strip_led_mask(TouchStripMode::Pitch, 0.5, false),
+            0b0001_1000
+        );
+        assert_eq!(
+            compute_strip_led_mask(TouchStripMode::Pitch, 0.8, false),
+            0b0111_1000
+        );
+        assert_eq!(
+            compute_strip_led_mask(TouchStripMode::Pitch, 0.1, false),
+            0b0001_1110
+        );
+        assert_eq!(
+            compute_strip_led_mask(TouchStripMode::Repeat, 0.3, true),
+            1 << 2
+        );
+        assert_eq!(
+            compute_strip_led_mask(TouchStripMode::Repeat, 0.3, false),
+            0
+        );
+        assert_eq!(
+            compute_strip_led_mask(TouchStripMode::Scratch, 1.0, false),
+            1 << 7
+        );
+        assert_eq!(
+            compute_strip_led_mask(TouchStripMode::User1, 0.0, false),
+            0x01
+        );
+        assert_eq!(
+            compute_strip_led_mask(TouchStripMode::User2, 0.3, false),
+            0b0000_0111
+        );
+        assert_eq!(
+            compute_strip_led_mask(TouchStripMode::Pitch, f32::NAN, false),
+            0b0001_1000
+        );
+
+        let rules = LampRules::new();
+        for (mode, expected_bits) in [
+            (TouchStripMode::Pitch, 0x01u8),
+            (TouchStripMode::Repeat, 0x02),
+            (TouchStripMode::Scratch, 0x03),
+            (TouchStripMode::User1, 0x04),
+            (TouchStripMode::User2, 0x08),
+        ] {
+            let mut model = AppModel::new();
+            model.dispatch(Command::SetTouchStripMode(mode));
+            let frame = rules.render(
+                &model,
+                &LampDynamicContext {
+                    strip_contact: true,
+                    strip_pos_01: 0.9,
+                    ..LampDynamicContext::default()
+                },
+            );
+            let tx = PanelTxFrame::from_lamp_frame(&frame).seal();
+            assert_eq!(tx[100] & 0x0F, expected_bits, "strip mode {mode:?}");
+        }
+
+        // Strip Hold + mono Mute/Scale/Slice/Track/Scene/Pattern DIM flags.
+        let mut model = AppModel::new();
+        model.dispatch(Command::SetTouchStripHold(true));
+        model.dispatch(Command::TrackMute {
+            rack: RackId::from_const(0),
+            track: TrackId::from_const(0),
+            muted: true,
+        });
+        model.dispatch(Command::SetPadMode(PadMode::Mute));
+        let frame = rules.render(&model, &LampDynamicContext::default());
+        let tx = PanelTxFrame::from_lamp_frame(&frame).seal();
+        assert_ne!(tx[99] & (1 << 0), 0);
+        assert_ne!(tx[99] & (1 << 1), 0);
+        assert_eq!(tx[106] & (1 << 1), 0);
+        assert_eq!(tx[106] & (1 << 0), 0);
+
+        model.dispatch(Command::SetPadMode(PadMode::TrackTrigger));
+        let dim_mute_tx =
+            PanelTxFrame::from_lamp_frame(&rules.render(&model, &LampDynamicContext::default()))
+                .seal();
+        assert_ne!(dim_mute_tx[106] & (1 << 1), 0);
+
+        model.dispatch(Command::SetPadMode(PadMode::Slice));
+        let slice_frame = rules.render(&model, &LampDynamicContext::default());
+        let slice_tx = PanelTxFrame::from_lamp_frame(&slice_frame).seal();
+        assert_ne!(slice_tx[99] & (1 << 2), 0);
+
+        let mut scale_model = AppModel::new();
+        scale_model.dispatch(Command::SetScaleChordConfig(sp16_model::ScaleChordConfig {
+            enabled: true,
+            ..sp16_model::ScaleChordConfig::new()
+        }));
+        let scale_frame = rules.render(&scale_model, &LampDynamicContext::default());
+        let scale_tx = PanelTxFrame::from_lamp_frame(&scale_frame).seal();
+        assert_ne!(scale_tx[99] & (1 << 3), 0);
+        assert_ne!(scale_tx[106] & (1 << 3), 0);
+
+        let mut screen_model = AppModel::new();
+        screen_model.dispatch(Command::SetScreen(ScreenId::TrackView));
+        let track_frame = rules.render(&screen_model, &LampDynamicContext::default());
+        let track_tx = PanelTxFrame::from_lamp_frame(&track_frame).seal();
+        assert_ne!(track_tx[99] & (1 << 4), 0);
+        assert_ne!(track_tx[106] & (1 << 4), 0);
+
+        screen_model.dispatch(Command::SetScreen(ScreenId::Sequencer));
+        let seq_frame = rules.render(&screen_model, &LampDynamicContext::default());
+        let seq_tx = PanelTxFrame::from_lamp_frame(&seq_frame).seal();
+        assert_ne!(seq_tx[100] & (1 << 5), 0);
+        assert_ne!(seq_tx[107] & (1 << 5), 0);
+
+        screen_model.dispatch(Command::SetScreen(ScreenId::Mixer));
+        let mix_frame = rules.render(&screen_model, &LampDynamicContext::default());
+        let mix_tx = PanelTxFrame::from_lamp_frame(&mix_frame).seal();
+        assert_ne!(mix_tx[100] & (1 << 6), 0);
+        assert_ne!(mix_tx[107] & (1 << 6), 0);
+
+        // 48-step pattern => 3 bars exist; page 1 viewed; playing bar 2.
+        let mut bar_model = AppModel::new();
+        bar_model.dispatch(Command::SetTrackPatternLength {
+            rack: RackId::from_const(0),
+            track: TrackId::from_const(0),
+            len: 48,
+        });
+        let bar_frame = rules.render(
+            &bar_model,
+            &LampDynamicContext {
+                seq_page: 1,
+                ..LampDynamicContext::default()
+            },
+        );
+        assert_eq!(bar_frame.mono_leds[0] & 0xF0, 0b0111_0000);
+        assert_eq!(bar_frame.dim_flags[0] & 0xF0, 0b0101_0000);
+        bar_model.dispatch(Command::TogglePlay);
+        let play_frame = rules.render(
+            &bar_model,
+            &LampDynamicContext {
+                seq_page: 1,
+                playhead_abs_step: 20,
+                playhead_step: 20,
+                ..LampDynamicContext::default()
+            },
+        );
+        assert_eq!(play_frame.mono_leds[0] & 0x0F, 1 << 1);
+        let stopped_tx = PanelTxFrame::from_lamp_frame(&bar_frame).seal();
+        assert_ne!(stopped_tx[99] & (1 << 5), 0);
+        assert_ne!(stopped_tx[100] & (1 << 4), 0);
+        assert_ne!(stopped_tx[107] & (1 << 4), 0);
+        let play_tx = PanelTxFrame::from_lamp_frame(&play_frame).seal();
+        assert_eq!(play_tx[99] & (1 << 5), 0);
+        assert_ne!(play_tx[100] & (1 << 4), 0);
+        assert_eq!(play_tx[107] & (1 << 4), 0);
+
+        // Recording / live-rec blink + AFS owner/bypass/overload cues.
+        let mut rec_model = AppModel::new();
+        rec_model.dispatch(Command::WaveEditStartRecord);
+        let rec_on = PanelTxFrame::from_lamp_frame(&rules.render(
+            &rec_model,
+            &LampDynamicContext {
+                now_ms: 0,
+                ..LampDynamicContext::default()
+            },
+        ))
+        .seal();
+        assert_ne!(rec_on[99] & (1 << 6), 0);
+        let rec_off = PanelTxFrame::from_lamp_frame(&rules.render(
+            &rec_model,
+            &LampDynamicContext {
+                now_ms: 300,
+                ..LampDynamicContext::default()
+            },
+        ))
+        .seal();
+        assert_eq!(rec_off[99] & (1 << 6), 0);
+        rec_model.dispatch(Command::WaveEditStopRecord);
+        let live_rec = PanelTxFrame::from_lamp_frame(&rules.render(
+            &rec_model,
+            &LampDynamicContext {
+                live_rec_active: true,
+                now_ms: 300,
+                ..LampDynamicContext::default()
+            },
+        ))
+        .seal();
+        assert_ne!(live_rec[99] & (1 << 6), 0);
+
+        let mut afs_model = AppModel::new();
+        afs_model.dispatch(Command::Prophet6Claim(Prophet6Owner::Master));
+        let afs_on = PanelTxFrame::from_lamp_frame(&rules.render(
+            &afs_model,
+            &LampDynamicContext {
+                afs_overload: true,
+                ..LampDynamicContext::default()
+            },
+        ))
+        .seal();
+        assert_ne!(afs_on[101] & (1 << 3), 0);
+        assert_ne!(afs_on[101] & (1 << 1), 0);
+        afs_model.dispatch(Command::Prophet6SetBypass(true));
+        let afs_bypassed = PanelTxFrame::from_lamp_frame(
+            &rules.render(&afs_model, &LampDynamicContext::default()),
+        )
+        .seal();
+        assert_eq!(afs_bypassed[101] & (1 << 3), 0);
+
+        // Dimmer clamping + hard-mute early return + standby ack.
+        let mut dim_model = AppModel::new();
+        dim_model.dispatch(Command::SetLedDimmer(1));
+        let dim_low = rules.render(&dim_model, &LampDynamicContext::default());
+        assert_eq!(dim_low.dimmer, SPI_DIMMER_MIN);
+        dim_model.dispatch(Command::SetLedDimmer(99));
+        let dim_high = rules.render(&dim_model, &LampDynamicContext::default());
+        assert_eq!(dim_high.dimmer, SPI_DIMMER_MAX);
+        let hard_mute = rules.render(
+            &dim_model,
+            &LampDynamicContext {
+                hard_mute: true,
+                standby_req: true,
+                ..LampDynamicContext::default()
+            },
+        );
+        assert!(hard_mute.hard_mute);
+        assert!(hard_mute.standby_req);
+        assert!(hard_mute.pads_rgb.iter().all(|rgb| *rgb == [0, 0, 0]));
+        assert!(hard_mute.step_rgb.iter().all(|rgb| *rgb == [0, 0, 0]));
+        for frame in [&dim_low, &dim_high, &hard_mute] {
+            for rgb in frame.pads_rgb.iter().chain(frame.step_rgb.iter()) {
+                assert!(rgb[0] <= SPI_LED_RGB_MAX);
+                assert!(rgb[1] <= SPI_LED_RGB_MAX);
+                assert!(rgb[2] <= SPI_LED_RGB_MAX);
+            }
         }
     }
 }
