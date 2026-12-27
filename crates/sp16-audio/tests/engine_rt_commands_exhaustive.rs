@@ -6,10 +6,12 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(feature = "rt-audit")]
+use sp16_audio::rt_audit;
 use sp16_audio::{
-    render_offline, rt_audit, AudioEngine, BlockOutput, FxSlotKind, LiveSamplerSource,
-    LiveSamplerState, MidiOutEvent, OfflineRenderConfig, OfflineRenderMode, OfflineWavBitDepth,
-    OutputRoute, Prophet6Owner, RenderTailMode, RtCommand, SliceRegion, StretchMode,
+    render_offline, AudioEngine, BlockOutput, FxSlotKind, LiveSamplerSource, LiveSamplerState,
+    MidiOutEvent, OfflineRenderConfig, OfflineRenderMode, OfflineWavBitDepth, OutputRoute,
+    Prophet6Owner, RenderTailMode, RtCommand, SliceRegion, StretchMode,
 };
 use sp16_core::{
     FxSlotId, FxSlotTarget, PatternId, RackId, SendBusId, StepIdx, TrackId, XyFxMode, XyFxParams,
