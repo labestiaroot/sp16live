@@ -48,9 +48,11 @@ jobs:
         run: |
           set -euo pipefail
           ulimit -c 0
-          cargo test --release -p sp16-audio --features rt-audit m3_soak_16rack_rt_audit
+          cargo test --release -p sp16-audio --features rt-audit --test m3_soak_16rack_rt_audit
 
       - name: ARMv7 Hard-Float Release Build, ELF Verification & QEMU Self-Check
+        env:
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
         run: |
           set -euo pipefail
           ulimit -c 0
@@ -59,11 +61,13 @@ jobs:
           qemu-arm -L /usr/arm-linux-gnueabihf target/armv7-unknown-linux-gnueabihf/release/sp16live --self-check
 
       - name: ARMv7 NEON DSP Parity under QEMU
+        env:
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER: "qemu-arm -L /usr/arm-linux-gnueabihf"
         run: |
           set -euo pipefail
           ulimit -c 0
-          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER="qemu-arm -L /usr/arm-linux-gnueabihf" \
-            cargo test --target armv7-unknown-linux-gnueabihf -p sp16-dsp --lib
+          cargo test --target armv7-unknown-linux-gnueabihf -p sp16-dsp --lib
 
       - name: Security Advisory Audit (cargo-audit)
         uses: rustsec/audit-check@v2
