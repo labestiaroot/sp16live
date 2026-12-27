@@ -38,8 +38,8 @@ use sp16_dsp::{
     SIDECHAIN_NODE_COUNT,
 };
 use sp16_seq::{
-    gate_ticks_to_samples, ArrangerAdvanceEvent, NoteOffEvent, NoteOffScheduler, PatternData,
-    RecPhase, RecordHitInput, ScaleEngine, SeqTrigger, SequencerGrid, StepEvent,
+    gate_ticks_to_samples, ArrangerAdvanceEvent, ArrangerRtSection, NoteOffEvent, NoteOffScheduler,
+    PatternData, RecPhase, RecordHitInput, ScaleEngine, SeqTrigger, SequencerGrid, StepEvent,
     DEFAULT_BAR_LENGTH_TICKS, MOTION_LANE_COUNT, PPQ,
 };
 
@@ -2519,6 +2519,22 @@ impl AudioEngine {
     }
 
     /// Apply a single [`RtCommand`] immediately on the RT thread (zero allocations).
+    /// Syncs Song Arranger sections from off-RT control queue while preserving live Song
+    /// playback continuity: keeps `playing`, `current_section`, `current_bar` (clamped to the
+    /// updated section bounds) and reapplies the active rack mask, patterns and BPM override.
+    pub fn sync_arranger_sections(&mut self, sections: &[ArrangerRtSection]) {
+        let before = self.rack_audibility_mask();
+        if self.seq.arranger.replace_sections(sections) {
+            let patterns_ref = &self.patterns;
+            self.seq.reapply_current_arranger_section(|r, t, p| {
+                let p_idx = usize::from(p.min(PatternId::MAX));
+                patterns_ref[pat3_idx(r.index(), t.index(), p_idx)].as_deref()
+            });
+        }
+        let after = self.rack_audibility_mask();
+        self.sync_rack_audibility_transitions(before, after);
+    }
+
     pub fn apply_command(&mut self, cmd: RtCommand) {
         match cmd {
             RtCommand::Play => {
@@ -4589,5 +4605,42 @@ mod b4b_tests {
         });
         assert_eq!(engine.seq.track(r0, t0).swing_pct, 67);
         assert_eq!(engine.pattern_data(r0, t0).swing_pct, 67);
+    }
+}
+
+#[cfg(test)]
+mod pr25_tests {
+    use super::*;
+    use sp16_core::{RackId, TrackId};
+
+    #[test]
+    fn sync_arranger_sections_preserves_playing_and_reapplies_mask_and_patterns() {
+        let mut engine = AudioEngine::new();
+        let mut patterns = [0u8; RACK_COUNT];
+        patterns[1] = 3;
+        let first = [ArrangerRtSection::with_config(8, 1, 0b0001, patterns, None)];
+        engine.sync_arranger_sections(&first);
+        engine.apply_command(RtCommand::StartSongFromSection(0));
+        assert!(engine.seq.arranger.playing);
+        assert_eq!(engine.seq.rack_muted_mask, !0b0001);
+        engine.seq.arranger.current_bar = 3;
+
+        let mut updated_patterns = [0u8; RACK_COUNT];
+        updated_patterns[1] = 3;
+        let updated = [ArrangerRtSection::with_config(
+            2,
+            1,
+            0b0010,
+            updated_patterns,
+            None,
+        )];
+        engine.sync_arranger_sections(&updated);
+        assert!(engine.seq.arranger.playing);
+        assert_eq!(engine.seq.arranger.current_section, 0);
+        assert_eq!(engine.seq.arranger.current_bar, 1);
+        assert_eq!(engine.seq.rack_muted_mask, !0b0010);
+        let r1 = RackId::from_const(1);
+        let t0 = TrackId::ZERO;
+        assert_eq!(engine.seq.track(r1, t0).pattern_index, 3);
     }
 }

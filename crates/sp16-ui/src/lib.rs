@@ -3720,3 +3720,200 @@ mod tests {
         assert!(plan_contains_text(&off_plan, "TRANSPORT TX: OFF"));
     }
 }
+
+#[cfg(test)]
+mod pr25_wiring_tests {
+    use sp16_core::{RackId, ScreenId, TrackId};
+    use sp16_model::{
+        AppModel, Command, FxDescriptorId, LfoDest, PresetEntry, ProjectBrowserAction,
+        ProjectBrowserEntry, ProjectFormat, TouchStripMode, UtilityTab,
+    };
+
+    use crate::{
+        update_ui, ConfirmDialogKind, KeyboardTarget, UiMsg, UiState, UtilityPage,
+        UtilityStorageSubView,
+    };
+
+    const R0: RackId = RackId::from_const(0);
+    const T0: TrackId = TrackId::from_const(0);
+
+    #[test]
+    fn g12_arranger_refuses_empty_song_and_allows_with_section() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let _ = update_ui(&mut model, &mut ui, UiMsg::ArrangerTogglePlayingSong);
+        assert!(!model.arranger().playing_song);
+        assert_eq!(ui.toast_message.as_deref(), Some("ADD A SECTION FIRST"));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::ArrangerAddSection);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::ArrangerTogglePlayingSong);
+        assert!(model.arranger().playing_song);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::ArrangerTogglePlayingSong);
+        assert!(!model.arranger().playing_song);
+    }
+
+    #[test]
+    fn g15_select_strip_param_updates_active_user_target_and_toasts() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let _ = update_ui(&mut model, &mut ui, UiMsg::ToggleTouchStripTargetEnabled(2));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenStripParamPopup);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectStripParam(4));
+        assert_eq!(ui.strip_param_idx, 4);
+        assert!(!ui.strip_param_popup_open);
+        assert_eq!(model.touch_strip().user_targets[2].dest, LfoDest::Cutoff);
+        assert!(model.touch_strip().user_targets[2].enabled);
+        assert!(ui
+            .toast_message
+            .as_deref()
+            .is_some_and(|t| t.contains("CUTOFF")));
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenStripParamPopup);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectStripParam(0));
+        assert_eq!(model.touch_strip().user_targets[2].dest, LfoDest::Pan);
+        assert!(ui
+            .toast_message
+            .as_deref()
+            .is_some_and(|t| t.contains("PAN")));
+    }
+
+    #[test]
+    fn g04_preset_delete_and_rename_emit_host_effects() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        model.dispatch(Command::SetFxPresetsList(vec![PresetEntry {
+            filename: "warm_bass.preset".to_owned(),
+            name: "WARM BASS".to_owned(),
+            category: "BASS".to_owned(),
+            descriptor: FxDescriptorId::STOCK_FILTER,
+            plugin_id: None,
+        }]));
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenPresetPopup);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectPresetIndex(1));
+        let fx = update_ui(&mut model, &mut ui, UiMsg::DeleteSelectedPreset);
+        assert!(fx.request_preset_delete);
+        assert!(!ui.preset_popup_open);
+        assert_eq!(
+            ui.toast_message.as_deref(),
+            Some("PRESET DELETED: WARM BASS")
+        );
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenPresetPopup);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectPresetIndex(1));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::RenameSelectedPreset);
+        assert!(ui.keyboard.open);
+        assert_eq!(ui.keyboard.target, Some(KeyboardTarget::PresetRename));
+        assert_eq!(ui.keyboard.buffer, "WARM BASS");
+        let _ = update_ui(&mut model, &mut ui, UiMsg::KeyboardClear);
+        for ch in "LEAD".chars() {
+            let _ = update_ui(&mut model, &mut ui, UiMsg::KeyboardChar(ch));
+        }
+        let fx = update_ui(&mut model, &mut ui, UiMsg::KeyboardSubmit);
+        assert!(fx.request_preset_rename);
+        assert!(!ui.keyboard.open);
+    }
+
+    #[test]
+    fn g06_project_render_audio_closes_modal_and_navigates_offline_render() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenProjectPopup);
+        assert!(ui.project_popup_open);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::ProjectRenderAudio);
+        assert!(!ui.project_popup_open);
+        assert_eq!(model.active_screen(), ScreenId::Utility);
+        assert_eq!(model.utility_tab(), UtilityTab::StorageUsb);
+        assert_eq!(
+            ui.utility_storage_view,
+            UtilityStorageSubView::OfflineRender
+        );
+        assert_eq!(ui.utility_page, UtilityPage::System);
+    }
+
+    #[test]
+    fn g09_confirm_dialog_executes_destructive_actions_and_keeps_toasts() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+
+        // DeleteTrack clears pattern and resets sample.
+        model.dispatch(Command::SetTrackSample {
+            rack: R0,
+            track: T0,
+            sample_id: Some("samples/kick.wav".to_owned()),
+        });
+        model.dispatch(Command::ToggleStep {
+            rack: R0,
+            track: T0,
+            pattern: 0,
+            step: 0,
+        });
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::OpenConfirmDialog(ConfirmDialogKind::DeleteTrack),
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::AcceptConfirmDialog);
+        assert_eq!(model.track(R0, T0).sample_id, None);
+        assert!(!model.track(R0, T0).pattern_or_default(0).steps[0].active);
+        assert_eq!(ui.toast_message.as_deref(), Some("TRACK DELETED"));
+
+        // DeleteRack mutes rack and clears its tracks.
+        model.dispatch(Command::SetTrackSample {
+            rack: R0,
+            track: T0,
+            sample_id: Some("samples/snare.wav".to_owned()),
+        });
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::OpenConfirmDialog(ConfirmDialogKind::DeleteRack),
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::AcceptConfirmDialog);
+        assert!(model.rack(R0).mute);
+        assert_eq!(model.track(R0, T0).sample_id, None);
+        assert_eq!(ui.toast_message.as_deref(), Some("RACK DELETED"));
+
+        // DeleteProject requests project delete action.
+        model.dispatch(Command::SetProjectBrowserEntries {
+            root_dir: "/projects".to_owned(),
+            entries: vec![ProjectBrowserEntry {
+                name: "set_a.sixteen".to_owned(),
+                path: "/projects/set_a.sixteen".to_owned(),
+                format: ProjectFormat::SixteenV2,
+                modified_unix_ms: 10,
+                size_bytes: 4096,
+            }],
+        });
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::OpenConfirmDialog(ConfirmDialogKind::DeleteProject),
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::AcceptConfirmDialog);
+        assert_eq!(
+            model.project_browser().pending_action,
+            Some(ProjectBrowserAction::Delete(
+                "/projects/set_a.sixteen".to_owned()
+            ))
+        );
+        assert_eq!(ui.toast_message.as_deref(), Some("PROJECT DELETED"));
+
+        // DiscardSample stops recording and disarms resample.
+        model.dispatch(Command::WaveEditSetResampleArmed(true));
+        model.dispatch(Command::WaveEditStartRecord);
+        assert!(model.wave_edit().recording);
+        assert!(model.wave_edit().resample_armed);
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::OpenConfirmDialog(ConfirmDialogKind::DiscardSample),
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::AcceptConfirmDialog);
+        assert!(!model.wave_edit().recording);
+        assert!(!model.wave_edit().resample_armed);
+        assert_eq!(ui.toast_message.as_deref(), Some("SAMPLE DISCARDED"));
+
+        // Ensure constants remain usable in this regression surface.
+        assert_eq!(TouchStripMode::User1.as_u8(), 3);
+    }
+}

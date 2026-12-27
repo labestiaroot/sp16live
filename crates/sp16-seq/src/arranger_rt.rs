@@ -253,6 +253,50 @@ impl ArrangerRtState {
         self.current_bar = 0;
     }
 
+    /// Replaces the section table while preserving active Song Mode playback state.
+    ///
+    /// When Song Mode is playing, keeps `playing == true`, clamps `current_section` to the
+    /// new section count and clamps `current_bar` / `current_repeat` to the updated section
+    /// bounds. Returns `true` when playback can continue on the current section so the RT
+    /// engine can reapply the active rack mask, rack patterns and BPM override.
+    pub fn replace_sections(&mut self, sections: &[ArrangerRtSection]) -> bool {
+        let was_playing = self.playing;
+        let old_section = self.current_section;
+        let old_repeat = self.current_repeat;
+        let old_bar = self.current_bar;
+
+        let mut i = 0usize;
+        while i < MAX_ARRANGER_RT_SECTIONS {
+            self.sections[i] = ArrangerRtSection::new();
+            i += 1;
+        }
+        let count = sections.len().min(MAX_ARRANGER_RT_SECTIONS);
+        let mut j = 0usize;
+        while j < count {
+            self.sections[j] = sections[j].sanitized();
+            j += 1;
+        }
+        self.section_count = count as u8;
+
+        if count == 0 {
+            self.playing = false;
+            self.current_section = 0;
+            self.current_repeat = 0;
+            self.current_bar = 0;
+            return false;
+        }
+
+        let clamped_section = (old_section as usize).min(count - 1) as u8;
+        let sec = self.sections[clamped_section as usize];
+        let max_bar = sec.clamped_bars().saturating_sub(1);
+        let max_repeat = sec.clamped_repeat_count().saturating_sub(1);
+        self.current_section = clamped_section;
+        self.current_repeat = old_repeat.min(max_repeat);
+        self.current_bar = old_bar.min(max_bar);
+        self.playing = was_playing;
+        was_playing
+    }
+
     /// Appends a section up to `MAX_ARRANGER_RT_SECTIONS` (64). Returns its index or `None` if full.
     #[inline]
     pub const fn push_section(&mut self, section: ArrangerRtSection) -> Option<usize> {
@@ -468,5 +512,60 @@ impl Default for ArrangerRtState {
     #[inline]
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replace_sections_preserves_song_playback_and_clamps_state() {
+        let mut st = ArrangerRtState::new();
+        let mut s0 = ArrangerRtSection::new();
+        s0.bars = 8;
+        let mut s1 = ArrangerRtSection::new();
+        s1.bars = 4;
+        s1.active_racks_mask = 0b0011;
+        assert_eq!(st.push_section(s0), Some(0));
+        assert_eq!(st.push_section(s1), Some(1));
+        assert!(st.start_from_section(1, 0xFFFF, 12_000).is_some());
+        for _ in 0..3 {
+            let _ = st.advance_bar();
+        }
+        assert!(st.playing);
+        assert_eq!(st.current_section, 1);
+        assert_eq!(st.current_bar, 3);
+
+        // Shrinking to one short section preserves playback and clamps section/bar.
+        let short = [ArrangerRtSection::with_config(
+            2,
+            1,
+            0b0100,
+            [0; RACK_COUNT],
+            None,
+        )];
+        assert!(st.replace_sections(&short));
+        assert!(st.playing);
+        assert_eq!(st.section_count, 1);
+        assert_eq!(st.current_section, 0);
+        assert_eq!(st.current_bar, 1);
+
+        // Replacing with same/larger table preserves current section and in-range bar.
+        let mut sec = ArrangerRtSection::new();
+        sec.bars = 4;
+        let expanded = [sec, sec, sec];
+        assert!(st.replace_sections(&expanded));
+        assert!(st.playing);
+        assert_eq!(st.current_section, 0);
+        assert_eq!(st.current_bar, 1);
+        assert_eq!(st.section_count, 3);
+
+        // Empty section table must stop Song Mode cleanly.
+        assert!(!st.replace_sections(&[]));
+        assert!(!st.playing);
+        assert_eq!(st.section_count, 0);
+        assert_eq!(st.current_section, 0);
+        assert_eq!(st.current_bar, 0);
     }
 }
