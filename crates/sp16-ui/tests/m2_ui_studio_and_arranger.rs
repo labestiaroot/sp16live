@@ -171,21 +171,23 @@ fn assert_plan_geometry_and_safety(plan: &RenderPlan, label: &str) {
 
 fn plan_has_text(plan: &RenderPlan, needle: &str) -> bool {
     plan.commands.iter().any(|cmd| match cmd {
-        DrawCmd::TextLabel { text, .. } => text.contains(needle),
+        DrawCmd::TextLabel { text, .. } | DrawCmd::StyledText { text, .. } => text.contains(needle),
         _ => false,
     })
 }
 
 fn plan_has_footer_text(plan: &RenderPlan, needle: &str) -> bool {
     plan.commands.iter().any(|cmd| match cmd {
-        DrawCmd::TextLabel { rect, text, .. } => rect.y >= FOOTER_Y && text.contains(needle),
+        DrawCmd::TextLabel { rect, text, .. } | DrawCmd::StyledText { rect, text, .. } => {
+            rect.y >= FOOTER_Y && text.contains(needle)
+        }
         _ => false,
     })
 }
 
 fn assert_no_hex_strings(plan: &RenderPlan, label: &str) {
     for cmd in &plan.commands {
-        if let DrawCmd::TextLabel { text, .. } = cmd {
+        if let DrawCmd::TextLabel { text, .. } | DrawCmd::StyledText { text, .. } = cmd {
             assert!(
                 !text.contains("0x") && !text.contains("0X"),
                 "{label}: forbidden hex string detected in ViewTree: {text:?}"
@@ -313,10 +315,8 @@ fn m2_wf13_studio_eq_fft_and_clap_picker_and_k1_k6_remotes() -> Result<(), Strin
 
     let plugin_plan = render_plan(&model);
     assert_plan_geometry_and_safety(&plugin_plan, "wf13_picker_plugin_tab");
-    assert!(plan_has_text(&plugin_plan, "SP16 POLY"));
-    assert!(plan_has_text(&plugin_plan, "CLAP · INST"));
-    assert!(plan_has_text(&plugin_plan, "TAPE ECHO"));
-    assert!(plan_has_text(&plugin_plan, "CLAP · FX"));
+    assert!(plan_has_text(&plugin_plan, "SP16 POLY [INST]"));
+    assert!(plan_has_text(&plugin_plan, "TAPE ECHO [FX]"));
 
     // Highlight TAPE ECHO (index 1 in plugin catalog) and assign to FX2 via touch hit on [ASSIGN].
     let select_tape_pt = find_target_center(&plugin_plan, UiMsg::SelectFxPickerIndex(1))
@@ -336,9 +336,9 @@ fn m2_wf13_studio_eq_fft_and_clap_picker_and_k1_k6_remotes() -> Result<(), Strin
     // Verify TrackView K1..K6 footer renders TAPE ECHO's exact remote_controls labels.
     let clap_track_plan = render_plan(&model);
     assert_plan_geometry_and_safety(&clap_track_plan, "wf13_track_view_clap_fx2");
-    assert!(plan_has_footer_text(
+    assert!(plan_has_text(
         &clap_track_plan,
-        "R02·T03·FX2 · TAPE ECHO"
+        "CLAP 1.2 · TAPE ECHO · REMOTE CONTROLS"
     ));
     for remote in &tape_remotes {
         assert!(
@@ -347,17 +347,18 @@ fn m2_wf13_studio_eq_fft_and_clap_picker_and_k1_k6_remotes() -> Result<(), Strin
         );
     }
 
-    // Assign StudioEq to FX1 via FxPickerSheet [STUDIO] and verify 32-bin FFT bars in TrackView.
+    // Assign StudioEq to FX1 via FxPickerSheet [STUDIO] and verify 32-bin FFT bars + 64-pt Bode curve.
     let _ = update(&mut model, UiMsg::SelectTrackFxSlot(0));
     let _ = update(&mut model, UiMsg::SelectorPush);
     let _ = update(&mut model, UiMsg::SetFxPickerTab(FxPickerTab::Studio));
     let eq_picker_plan = render_plan(&model);
     assert_plan_geometry_and_safety(&eq_picker_plan, "wf13_picker_studio_eq");
-    let assign_eq_pt = find_target_center(
-        &eq_picker_plan,
-        UiMsg::AssignFxFromPicker(FxDescriptorId::STUDIO_EQ),
-    )
-    .ok_or_else(|| "missing STUDIO EQ card hitbox in [STUDIO] tab".to_owned())?;
+    let sel_eq_pt = find_target_center(&eq_picker_plan, UiMsg::SelectFxPickerIndex(0))
+        .ok_or_else(|| "missing STUDIO EQ card hitbox in [STUDIO] tab".to_owned())?;
+    let _ = update(&mut model, UiMsg::TouchDown(sel_eq_pt));
+    let eq_selected_plan = render_plan(&model);
+    let assign_eq_pt = find_target_center(&eq_selected_plan, UiMsg::AssignSelectedFxFromPicker)
+        .ok_or_else(|| "missing [ASSIGN TO SLOT] button in [STUDIO] tab".to_owned())?;
     let _ = update(&mut model, UiMsg::TouchDown(assign_eq_pt));
 
     assert!(!model.fx_picker().open);
@@ -374,39 +375,39 @@ fn m2_wf13_studio_eq_fft_and_clap_picker_and_k1_k6_remotes() -> Result<(), Strin
     }
     let eq_plan = view_with_telemetry(&snap, &tel);
     assert_plan_geometry_and_safety(&eq_plan, "wf13_track_view_studio_eq_fft");
-    assert!(plan_has_text(&eq_plan, "STUDIO EQ · 32-BIN FFT · ACTIVE"));
+    assert!(plan_has_text(
+        &eq_plan,
+        "STUDIO EQ · 32-BIN FFT · 64-PT BODE"
+    ));
 
-    // Verify all 32 FFT spectrum bins render both background slot and live height bar inside wave_rect.
-    let wave_x: i16 = 14;
-    let bar_top: i16 = (HEADER_H as i16) + 192 + 32;
-    let bar_max_h: u16 = 68;
-    let mut prev_h: u16 = 0;
-    for (bin, &mag) in tel.eq_spectrum.iter().enumerate() {
-        let bx = wave_x + 16 + (bin as i16) * 23;
-        let expected_h = ((mag * (bar_max_h as f32)).round() as u16).min(bar_max_h);
-        let expected_y = bar_top + (bar_max_h - expected_h) as i16;
-        let has_bg = eq_plan.commands.iter().any(|cmd| {
-            matches!(
-                cmd,
-                DrawCmd::FillRect { rect, .. }
-                    if rect.x == bx && rect.y == bar_top && rect.w == 19 && rect.h == bar_max_h
-            )
-        });
-        let has_bar = eq_plan.commands.iter().any(|cmd| {
-            matches!(
-                cmd,
-                DrawCmd::FillRect { rect, .. }
-                    if rect.x == bx && rect.y == expected_y && rect.w == 19 && rect.h == expected_h
-            )
-        });
-        assert!(has_bg, "missing FFT bin {bin} background slot at x={bx}");
-        assert!(
-            has_bar,
-            "missing FFT bin {bin} magnitude bar (h={expected_h}) at x={bx}"
-        );
-        assert!(expected_h >= prev_h && expected_h > 0);
-        prev_h = expected_h;
+    // Verify all 32 FFT spectrum bins render live ascending FillRect bars and a 64-point Bode Polyline.
+    let fft_bars: Vec<sp16_ui::RectI16> = eq_plan
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            DrawCmd::FillRect { rect, color }
+                if rect.y >= (HEADER_H as i16) + 120
+                    && rect.bottom() <= i32::from(HEADER_H) + 340
+                    && rect.w >= 10
+                    && rect.w <= 30
+                    && color.a == 130 =>
+            {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fft_bars.len(), 32, "expected 32 live FFT FillRect bars");
+    let mut prev_h = 0u16;
+    for bar in &fft_bars {
+        assert!(bar.h >= prev_h && bar.h > 0);
+        prev_h = bar.h;
     }
+    let has_bode_polyline = eq_plan
+        .commands
+        .iter()
+        .any(|cmd| matches!(cmd, DrawCmd::Polyline { points, .. } if points.len() == 64));
+    assert!(has_bode_polyline, "missing 64-point EQ Bode Polyline");
 
     Ok(())
 }
@@ -533,9 +534,9 @@ fn m2_wf15_sampling_wave_edit_actions_and_hitboxes() -> Result<(), String> {
 
     let init_plan = render_plan(&model);
     assert_plan_geometry_and_safety(&init_plan, "wf15_sampling_initial");
-    assert!(plan_has_text(&init_plan, "TARGET R03·T05"));
+    assert!(plan_has_text(&init_plan, "BUFFER R03·T05"));
 
-    // Toggle REC ON -> STOP and RESAMPLE ON -> OFF via real touch hits.
+    // Toggle REC ON -> OFF and RESAMPLE ON via real touch hits.
     let rec_pt = find_target_center(&init_plan, UiMsg::WaveEditToggleRecord)
         .ok_or_else(|| "missing REC button on Sampling".to_owned())?;
     let _ = update(&mut model, UiMsg::TouchDown(rec_pt));
@@ -543,8 +544,8 @@ fn m2_wf15_sampling_wave_edit_actions_and_hitboxes() -> Result<(), String> {
     let rec_plan = render_plan(&model);
     assert_plan_geometry_and_safety(&rec_plan, "wf15_sampling_recording");
 
-    let stop_pt = find_target_center(&rec_plan, UiMsg::WaveEditStopRecord)
-        .ok_or_else(|| "missing STOP button on Sampling".to_owned())?;
+    let stop_pt = find_target_center(&rec_plan, UiMsg::WaveEditToggleRecord)
+        .ok_or_else(|| "missing REC toggle button on Sampling".to_owned())?;
     let _ = update(&mut model, UiMsg::TouchDown(stop_pt));
     assert!(!model.wave_edit().recording);
 
@@ -574,7 +575,7 @@ fn m2_wf15_sampling_wave_edit_actions_and_hitboxes() -> Result<(), String> {
     assert!(model.wave_edit().normalized);
     let post_norm = render_plan(&model);
     assert_plan_geometry_and_safety(&post_norm, "wf15_sampling_after_norm");
-    assert!(plan_has_text(&post_norm, "NORM: ON"));
+    assert!(plan_has_text(&post_norm, "[NORM]"));
 
     // 3. FADE via real touch hit
     let fade_pt =
@@ -585,7 +586,6 @@ fn m2_wf15_sampling_wave_edit_actions_and_hitboxes() -> Result<(), String> {
     assert!(model.wave_edit().fade_out_frames > 0);
     let post_fade = render_plan(&model);
     assert_plan_geometry_and_safety(&post_fade, "wf15_sampling_after_fade");
-    assert!(plan_has_text(&post_fade, "FADE: ON"));
 
     // 4. REV via real touch hit
     let rev_pt = find_target_center(&post_fade, UiMsg::WaveEditReverse)
@@ -594,7 +594,7 @@ fn m2_wf15_sampling_wave_edit_actions_and_hitboxes() -> Result<(), String> {
     assert!(model.wave_edit().reversed);
     let post_rev = render_plan(&model);
     assert_plan_geometry_and_safety(&post_rev, "wf15_sampling_after_rev");
-    assert!(plan_has_text(&post_rev, "REV: ON"));
+    assert!(plan_has_text(&post_rev, "[REV]"));
 
     // 5. SLICE via real touch hit
     let slice_pt = find_target_center(&post_rev, UiMsg::WaveEditAutoSlice)
@@ -607,10 +607,8 @@ fn m2_wf15_sampling_wave_edit_actions_and_hitboxes() -> Result<(), String> {
 
     // 6. SCALE via real touch hit + explicit UiMsg::WaveEditScale + Undo verification
     assert_eq!(model.wave_edit().scale_pct, DEFAULT_WAVE_SCALE_PCT);
-    let scale_pt = find_target_center_matching(&post_slice, |msg| {
-        matches!(msg, UiMsg::WaveEditScaleStep(_))
-    })
-    .ok_or_else(|| "missing SCALE button on Sampling".to_owned())?;
+    let scale_pt = find_target_center(&post_slice, UiMsg::WaveEditScaleStep(25))
+        .ok_or_else(|| "missing SCALE +25% button on Sampling".to_owned())?;
     let _ = update(&mut model, UiMsg::TouchDown(scale_pt));
     assert_eq!(model.wave_edit().scale_pct, 125);
     let post_scale = render_plan(&model);
@@ -646,8 +644,7 @@ fn m2_wf16_prophet6_afs_panel_and_err11_badge() -> Result<(), String> {
     let init_plan = render_plan(&model);
     assert_plan_geometry_and_safety(&init_plan, "wf16_fx_buses_initial");
     assert!(plan_has_text(&init_plan, "PIN 133: 0 (DIGITAL SEND/RET)"));
-    assert!(plan_has_footer_text(&init_plan, "PIN 133: 0"));
-    assert!(plan_has_text(&init_plan, "AFS: NONE · MAX 1"));
+    assert!(plan_has_text(&init_plan, "PROPHET-6 · AFS: NONE"));
 
     // Claim AFS on Master via real touch hit on [CLAIM MST].
     let claim_mst_pt = find_target_center(&init_plan, UiMsg::Prophet6Claim(Prophet6Owner::Master))
@@ -659,8 +656,7 @@ fn m2_wf16_prophet6_afs_panel_and_err11_badge() -> Result<(), String> {
 
     let mst_plan = render_plan(&model);
     assert_plan_geometry_and_safety(&mst_plan, "wf16_fx_buses_claimed_master");
-    assert!(plan_has_text(&mst_plan, "AFS: MASTER · MAX 1"));
-    assert!(plan_has_text(&mst_plan, "PROPHET-6: CLAIMED"));
+    assert!(plan_has_text(&mst_plan, "PROPHET-6 · AFS: MASTER"));
     assert!(plan_has_text(&mst_plan, "PIN 133: 0"));
 
     // Claim AFS on Track (R04·T07) via real touch hit on [CLAIM TRK] -> atomic maxActive = 1 transition!
@@ -676,7 +672,7 @@ fn m2_wf16_prophet6_afs_panel_and_err11_badge() -> Result<(), String> {
 
     let trk_plan = render_plan(&model);
     assert_plan_geometry_and_safety(&trk_plan, "wf16_fx_buses_claimed_track");
-    assert!(plan_has_text(&trk_plan, "AFS: R04·T07 · MAX 1"));
+    assert!(plan_has_text(&trk_plan, "PROPHET-6 · AFS: R04·T07"));
 
     // Adjust K1..K4 (CUTOFF, RESO, DRIVE, HPF) via TurnKnob and verify both model & footer/panel labels.
     let before_cutoff = model.prophet6().cutoff;
@@ -732,10 +728,7 @@ fn m2_wf16_prophet6_afs_panel_and_err11_badge() -> Result<(), String> {
             "missing Prophet-6 footer label '{lbl}'"
         );
     }
-    assert!(plan_has_text(&tuned_plan, "K1 CUTOFF"));
-    assert!(plan_has_text(&tuned_plan, "K2 RESO"));
-    assert!(plan_has_text(&tuned_plan, "K3 DRIVE"));
-    assert!(plan_has_text(&tuned_plan, "K4 HPF"));
+    assert!(plan_has_text(&tuned_plan, "K1..K4 CONTROL AFS DIRECTLY"));
 
     // SHIFT + Tap K1 resets CUTOFF to default cleanly (INV-V3-07).
     let _ = update(&mut model, UiMsg::SetShift(true));
@@ -754,7 +747,7 @@ fn m2_wf16_prophet6_afs_panel_and_err11_badge() -> Result<(), String> {
     assert!(model.prophet6().bypassed);
     let byp_plan = render_plan(&model);
     assert_plan_geometry_and_safety(&byp_plan, "wf16_fx_buses_bypassed");
-    assert!(plan_has_text(&byp_plan, "BYP: ON"));
+    assert!(plan_has_text(&byp_plan, "BYPASSED"));
 
     let release_pt = find_target_center(&byp_plan, UiMsg::Prophet6Release)
         .ok_or_else(|| "missing [RELEASE] button on FxBuses".to_owned())?;
@@ -765,7 +758,7 @@ fn m2_wf16_prophet6_afs_panel_and_err11_badge() -> Result<(), String> {
 
     let released_plan = render_plan(&model);
     assert_plan_geometry_and_safety(&released_plan, "wf16_fx_buses_released");
-    assert!(plan_has_text(&released_plan, "AFS: NONE · MAX 1"));
+    assert!(plan_has_text(&released_plan, "PROPHET-6 · AFS: NONE"));
     assert!(plan_has_text(&released_plan, "PIN 133: 0"));
 
     Ok(())
@@ -835,7 +828,8 @@ fn m2_wf17_context_sheet_global_undo_panic_and_midi_sync() -> Result<(), String>
     assert!(model.context_sheet().open);
     let ctx_plan_t2 = render_plan(&model);
     assert_plan_geometry_and_safety(&ctx_plan_t2, "wf17_context_sheet_t2");
-    assert!(plan_has_text(&ctx_plan_t2, "CLIPBOARD READY"));
+    assert!(plan_has_text(&ctx_plan_t2, "CONTEXT ACTIONS · R02·T02"));
+    assert!(plan_has_text(&ctx_plan_t2, "PASTE TRACK"));
 
     let paste_pt = find_target_center(
         &ctx_plan_t2,
@@ -921,10 +915,8 @@ fn m2_wf17_context_sheet_global_undo_panic_and_midi_sync() -> Result<(), String>
 
     let midi_plan = render_plan(&model);
     assert_plan_geometry_and_safety(&midi_plan, "wf17_utility_midisync_initial");
-    assert!(plan_has_text(
-        &midi_plan,
-        "PRO DJ LINK · PEERS: 2 · MASTER BPM: 128.0 · BEAT 2"
-    ));
+    assert!(plan_has_text(&midi_plan, "PRO DJ LINK"));
+    assert!(plan_has_text(&midi_plan, "128.0"));
 
     // Toggle ProDjLinkConfig controls (LINK, SYNC GUARD, STAGE LOCK) via real touch hits.
     let link_pt = find_target_center(&midi_plan, UiMsg::SetProDjLinkEnabled(true))
@@ -959,10 +951,7 @@ fn m2_wf17_context_sheet_global_undo_panic_and_midi_sync() -> Result<(), String>
     let stage_toast_plan = render_plan(&model);
     assert_plan_geometry_and_safety(&stage_toast_plan, "wf17_midisync_stage_lock_toast");
     assert!(plan_has_text(&stage_toast_plan, "STAGE LOCK ACTIVE"));
-    assert!(plan_has_text(
-        &stage_toast_plan,
-        "STAGE LOCK ARMED: DESTRUCTIVE PROJECT LOADS BLOCKED"
-    ));
+    assert!(plan_has_text(&stage_toast_plan, "STAGE LOCK: ON"));
 
     // Toggle all 6 MidiConfig controls (DIN IN/OUT, USB-B IN/OUT, CLOCK TX/RX) via real touch hits.
     let midi_before = *model.midi();

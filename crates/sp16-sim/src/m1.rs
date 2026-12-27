@@ -54,6 +54,7 @@ pub enum WorkflowScope {
     M1,
     M2,
     M3,
+    W3,
 }
 
 impl WorkflowScope {
@@ -64,6 +65,7 @@ impl WorkflowScope {
             "m1" => Some(Self::M1),
             "m2" => Some(Self::M2),
             "m3" => Some(Self::M3),
+            "w3" => Some(Self::W3),
             _ => None,
         }
     }
@@ -75,16 +77,18 @@ impl WorkflowScope {
             Self::M1 => "m1",
             Self::M2 => "m2",
             Self::M3 => "m3",
+            Self::W3 => "w3",
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::All => "WF-01..WF-18",
+            Self::All => "WF-01..WF-22",
             Self::M0 => "WF-01..WF-03",
             Self::M1 => "WF-04..WF-12",
             Self::M2 => "WF-13..WF-17",
             Self::M3 => "WF-18",
+            Self::W3 => "WF-19..WF-22",
         }
     }
 
@@ -102,6 +106,10 @@ impl WorkflowScope {
 
     pub const fn includes_m3(self) -> bool {
         matches!(self, Self::All | Self::M3)
+    }
+
+    pub const fn includes_w3(self) -> bool {
+        matches!(self, Self::All | Self::W3)
     }
 }
 
@@ -220,7 +228,7 @@ pub(crate) fn append_block_main_stereo(out: &BlockOutput, dst: &mut Vec<f32>) {
 
 pub(crate) fn plan_contains_text(plan: &RenderPlan, needle: &str) -> bool {
     plan.commands.iter().any(|cmd| match cmd {
-        DrawCmd::TextLabel { text, .. } => text.contains(needle),
+        DrawCmd::TextLabel { text, .. } | DrawCmd::StyledText { text, .. } => text.contains(needle),
         _ => false,
     })
 }
@@ -638,15 +646,16 @@ fn run_wf05(
     verify_plan_invariants(&level1_plan, true)?;
     verify_zero_overlap_bands(&level1_plan, "WF-05 level1")?;
 
-    // Switch to Level 2 [R01 TRACKS] via real touch hit-test.
+    // Switch to full-height [R01 TRK] zoom mode via real touch hit-test on Split-Screen Mixer.
+    let mut ui = sp16_ui::UiState::default();
     let r1_tracks_pt = find_hit_center(
         &level1_plan,
-        UiMsg::SetMixerLevel(MixerLevel::RackTracks(r1)),
-        "[R01 TRACKS] tab",
+        UiMsg::SetMixerViewMode(sp16_ui::MixerViewMode::Tracks),
+        "[R01 TRK] tab",
     )?;
-    let _ = update(&mut model, UiMsg::TouchDown(r1_tracks_pt));
-    if model.mixer_level() != MixerLevel::RackTracks(r1) {
-        return Err("WF-05: failed to switch Mixer to [R01 TRACKS]".to_owned());
+    let _ = sp16_ui::update_ui(&mut model, &mut ui, UiMsg::TouchDown(r1_tracks_pt));
+    if ui.mixer_mode != sp16_ui::MixerViewMode::Tracks {
+        return Err("WF-05: failed to switch Mixer to [R01 TRK]".to_owned());
     }
 
     // Cycle T01 output route Main -> Out12 -> Out34 via touch target.

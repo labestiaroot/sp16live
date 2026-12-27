@@ -1,0 +1,866 @@
+//! Pixel-perfect `sixteen-ui` Sampling & 64-Slice Wave Edit, Visual 4x4 Arranger,
+//! FX Buses + Prophet-6 AFS (`#E68A3E` copper curve), and Touch Strip Performance Screen.
+
+use sp16_core::{RackId, ScreenId};
+use sp16_model::{AppSnapshot, FxSlotTarget, Prophet6Owner, TouchStripMode};
+
+use crate::msg::{DragKind, UiState};
+use crate::theme::{
+    format_freq_hz, rack_color, rack_color_dim, with_alpha, ACCENT_AMBER, ACCENT_BLUE,
+    ACCENT_GREEN, ACCENT_RED, BG_CANVAS, BG_CARD_SEL, BG_GRAPH, BG_PANEL, BORDER_HAIRLINE,
+    DSP_COPPER, DSP_COPPER_FILL, GRID_LINE, GRID_ZERO, SURFACE_2, SURFACE_3, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY, WAVE_ROSE, WAVE_ROSE_FILL,
+};
+use crate::view::{fx_slot_label, lfo_dest_label, PlanBuilder, TelemetrySnapshot, BODY_Y};
+use crate::{RectI16, UiIcon, UiMsg, UiTextAlign, UiTextStyle, SCREEN_W};
+
+// ===========================================================================
+// 1. Live Sampling & 64-Slice Wave Edit (WF-15 — REAL PCM Waveform)
+// ===========================================================================
+pub(crate) fn render_sampling_body(b: &mut PlanBuilder, snap: &AppSnapshot, ui: &UiState) {
+    let we = &snap.wave_edit;
+    let total = we.total_frames.max(44_100);
+
+    // Calm matte top capture toolbar (y = 52..96)
+    b.fill(RectI16::new(0, BODY_Y, SCREEN_W, 44), BG_PANEL);
+    b.fill(RectI16::new(0, BODY_Y + 43, SCREEN_W, 1), BORDER_HAIRLINE);
+
+    b.semantic_button(
+        RectI16::new(4, BODY_Y + 2, 102, 40),
+        if we.recording { "REC: ON" } else { "REC: OFF" },
+        we.recording,
+        ACCENT_RED,
+        UiMsg::WaveEditToggleRecord,
+    );
+    b.semantic_button(
+        RectI16::new(110, BODY_Y + 2, 134, 40),
+        if we.resample_armed {
+            "RESAMPLE: ON"
+        } else {
+            "RESAMPLE: OFF"
+        },
+        we.resample_armed,
+        ACCENT_AMBER,
+        UiMsg::WaveEditToggleResample,
+    );
+    b.matte_button(
+        RectI16::new(248, BODY_Y + 2, 102, 40),
+        if ui.wave_overdub {
+            "OVDB: ON"
+        } else {
+            "OVDB: OFF"
+        },
+        ui.wave_overdub,
+        UiMsg::WaveEditToggleOverdub,
+    );
+    b.matte_button(
+        RectI16::new(354, BODY_Y + 2, 98, 40),
+        format!("THR {}dB", ui.wave_threshold_db),
+        false,
+        UiMsg::WaveEditCycleThreshold,
+    );
+    b.matte_button(
+        RectI16::new(456, BODY_Y + 2, 92, 40),
+        if ui.wave_quantize_bars == 0 {
+            "QNT: FREE".to_owned()
+        } else {
+            format!("QNT: {}B", ui.wave_quantize_bars)
+        },
+        false,
+        UiMsg::WaveEditCycleQuantize,
+    );
+    b.semantic_button(
+        RectI16::new(552, BODY_Y + 2, 104, 40),
+        if ui.wave_zero_cross {
+            "Z-CROSS: ON"
+        } else {
+            "Z-CROSS: OFF"
+        },
+        ui.wave_zero_cross,
+        ACCENT_GREEN,
+        UiMsg::WaveEditToggleZeroCross,
+    );
+    b.matte_button(
+        RectI16::new(660, BODY_Y + 2, 136, 40),
+        format!("STR: {}", we.stretch_mode.label()),
+        we.stretch_mode != sp16_model::StretchMode::Off,
+        UiMsg::WaveEditCycleStretchMode,
+    );
+
+    // Real PCM Waveform Cavity (y = 100..308, h = 208 px)
+    let wave_box = RectI16::new(6, BODY_Y + 48, 788, 208);
+    b.fill_rounded(wave_box, 4, BG_GRAPH);
+    b.stroke_rounded(wave_box, 4, 1, BORDER_HAIRLINE);
+
+    let inner = RectI16::new(
+        wave_box.x + 8,
+        wave_box.y + 24,
+        wave_box.w - 16,
+        wave_box.h - 46,
+    );
+    let mid_y = inner.y + (inner.h as i16 / 2);
+    b.fill(RectI16::new(inner.x, mid_y, inner.w, 1), GRID_ZERO);
+
+    let peaks = if !we.waveform_peaks.is_empty() {
+        &we.waveform_peaks
+    } else {
+        &snap.racks[we.source_rack.index()].tracks[we.source_track.index()].waveform_peaks
+    };
+
+    if !peaks.is_empty() {
+        let zoomed_len = (peaks.len() / usize::from(ui.wave_zoom.max(1))).max(1);
+        let slice_peaks = peaks[..zoomed_len].to_vec();
+        b.waveform(inner, slice_peaks, WAVE_ROSE_FILL, WAVE_ROSE, GRID_ZERO);
+    } else {
+        b.styled_text(
+            inner,
+            format!(
+                "BUFFER R{:02}·T{:02} ({} FRAMES) · TAP [REC] TO CAPTURE OR LOAD SAMPLE",
+                we.source_rack.get() + 1,
+                we.source_track.get() + 1,
+                we.total_frames
+            ),
+            UiTextStyle::Body,
+            UiTextAlign::Center,
+            TEXT_MUTED,
+        );
+    }
+
+    // Real Slice Markers (up to 64)
+    for &marker in we.slice_markers.iter().take(64) {
+        let norm = (marker as f32 / total as f32).clamp(0.0, 1.0);
+        let mx = inner.x + (norm * f32::from(inner.w)).round() as i16;
+        b.fill(
+            RectI16::new(mx, inner.y, 1, inner.h),
+            with_alpha(DSP_COPPER, 190),
+        );
+    }
+
+    // Draggable S / E Handles
+    let s_norm = (we.trim_start as f32 / total as f32).clamp(0.0, 0.96);
+    let e_norm = if we.trim_end > 0 {
+        (we.trim_end as f32 / total as f32).clamp(s_norm + 0.02, 1.0)
+    } else {
+        1.0
+    };
+    let sx = inner.x + (s_norm * f32::from(inner.w)).round() as i16;
+    let ex = inner.x + (e_norm * f32::from(inner.w)).round() as i16 - 2;
+
+    b.fill(RectI16::new(sx, inner.y, 1, inner.h), ACCENT_GREEN);
+    b.fill_rounded(RectI16::new(sx, wave_box.y + 4, 18, 16), 2, ACCENT_GREEN);
+    b.styled_text(
+        RectI16::new(sx, wave_box.y + 4, 18, 16),
+        "S",
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        BG_CANVAS,
+    );
+    b.add_drag_target(
+        RectI16::new(sx.saturating_sub(14), wave_box.y, 34, wave_box.h),
+        DragKind::WaveStartHandle,
+    );
+
+    b.fill(RectI16::new(ex, inner.y, 1, inner.h), ACCENT_RED);
+    b.fill_rounded(
+        RectI16::new(ex.saturating_sub(16), wave_box.y + 4, 18, 16),
+        2,
+        ACCENT_RED,
+    );
+    b.styled_text(
+        RectI16::new(ex.saturating_sub(16), wave_box.y + 4, 18, 16),
+        "E",
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        BG_CANVAS,
+    );
+    b.add_drag_target(
+        RectI16::new(ex.saturating_sub(20), wave_box.y, 34, wave_box.h),
+        DragKind::WaveEndHandle,
+    );
+
+    b.styled_text(
+        RectI16::new(wave_box.x + 12, wave_box.bottom() as i16 - 19, 764, 16),
+        format!(
+            "SLICES: {} · TRIM {}..{} · SCALE {}% · ZOOM {}x · {} {}",
+            we.slice_markers.len(),
+            we.trim_start,
+            we.trim_end,
+            we.scale_pct,
+            ui.wave_zoom,
+            if we.normalized { "[NORM]" } else { "" },
+            if we.reversed { "[REV]" } else { "" }
+        ),
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+
+    // Bottom Calm Matte Wave Edit Tool Deck (2 rows: y = 314..358 and y = 364..408)
+    let trim_start = total / 10;
+    let trim_end = total.saturating_sub(total / 10);
+    let fade_len = we.active_frames().max(16) / 16;
+
+    let y1 = BODY_Y + 262;
+    b.matte_button(
+        RectI16::new(6, y1, 96, 44),
+        "TRIM",
+        false,
+        UiMsg::WaveEditTrim {
+            start: trim_start,
+            end: trim_end,
+        },
+    );
+    b.matte_button(
+        RectI16::new(106, y1, 96, 44),
+        "NORM",
+        we.normalized,
+        UiMsg::WaveEditNormalize,
+    );
+    b.matte_button(
+        RectI16::new(206, y1, 96, 44),
+        "FADE",
+        false,
+        UiMsg::WaveEditFade {
+            fade_in_frames: fade_len,
+            fade_out_frames: fade_len,
+        },
+    );
+    b.matte_button(
+        RectI16::new(306, y1, 88, 44),
+        "REV",
+        we.reversed,
+        UiMsg::WaveEditReverse,
+    );
+    b.matte_button(
+        RectI16::new(398, y1, 114, 44),
+        format!("SLICE ({})", ui.wave_slice_count),
+        true,
+        UiMsg::WaveEditAutoSlice,
+    );
+    b.matte_button(
+        RectI16::new(516, y1, 78, 44),
+        "CNT +",
+        false,
+        UiMsg::WaveEditSliceCountStep(1),
+    );
+    b.matte_button(
+        RectI16::new(598, y1, 102, 44),
+        format!("SCALE {}%", we.scale_pct),
+        false,
+        UiMsg::WaveEditScaleStep(25),
+    );
+    b.matte_button(
+        RectI16::new(704, y1, 90, 44),
+        format!("ZOOM {}x", ui.wave_zoom),
+        false,
+        UiMsg::WaveEditZoomStep(1),
+    );
+
+    let y2 = BODY_Y + 312;
+    b.matte_button(
+        RectI16::new(6, y2, 128, 44),
+        "ZOOM OUT",
+        false,
+        UiMsg::WaveEditZoomStep(-1),
+    );
+    b.matte_button(
+        RectI16::new(138, y2, 134, 44),
+        "SCALE -25%",
+        false,
+        UiMsg::WaveEditScaleStep(-25),
+    );
+    b.matte_button(
+        RectI16::new(276, y2, 152, 44),
+        "OPEN BROWSER",
+        false,
+        UiMsg::OpenSampleBrowser,
+    );
+    b.matte_button(
+        RectI16::new(432, y2, 178, 44),
+        "BACK TO TRACK",
+        false,
+        UiMsg::NavScreen(ScreenId::TrackView),
+    );
+    b.semantic_button(
+        RectI16::new(614, y2, 180, 44),
+        "STOP REC",
+        we.recording,
+        ACCENT_RED,
+        UiMsg::WaveEditStopRecord,
+    );
+}
+
+// ===========================================================================
+// 2. Song Arranger with Visual 4x4 Rack Mask & BPM Override (WF-14, INV-V3-11)
+// ===========================================================================
+pub(crate) fn render_arranger_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
+    let arr = &snap.arranger;
+    let active_idx = arr.active_section;
+
+    // Calm matte top Song Toolbar (y = 52..96)
+    b.fill(RectI16::new(0, BODY_Y, SCREEN_W, 44), BG_PANEL);
+    b.fill(RectI16::new(0, BODY_Y + 43, SCREEN_W, 1), BORDER_HAIRLINE);
+
+    b.semantic_button(
+        RectI16::new(4, BODY_Y + 2, 108, 40),
+        if arr.playing_song {
+            "SONG: ON"
+        } else {
+            "SONG: OFF"
+        },
+        arr.playing_song,
+        ACCENT_GREEN,
+        UiMsg::ArrangerTogglePlayingSong,
+    );
+    b.matte_button(
+        RectI16::new(116, BODY_Y + 2, 86, 40),
+        "+ SECT",
+        true,
+        UiMsg::ArrangerAddSection,
+    );
+    b.matte_button(
+        RectI16::new(206, BODY_Y + 2, 74, 40),
+        "DUP",
+        false,
+        UiMsg::ArrangerDuplicateSection(active_idx),
+    );
+    b.matte_button(
+        RectI16::new(284, BODY_Y + 2, 60, 40),
+        "UP",
+        false,
+        UiMsg::ArrangerMoveSection {
+            section: active_idx,
+            delta: -1,
+        },
+    );
+    b.matte_button(
+        RectI16::new(348, BODY_Y + 2, 60, 40),
+        "DN",
+        false,
+        UiMsg::ArrangerMoveSection {
+            section: active_idx,
+            delta: 1,
+        },
+    );
+    b.matte_button(
+        RectI16::new(412, BODY_Y + 2, 72, 40),
+        "- BAR",
+        false,
+        UiMsg::ArrangerAdjustSectionBars {
+            section: active_idx,
+            delta: -1,
+        },
+    );
+    b.matte_button(
+        RectI16::new(488, BODY_Y + 2, 72, 40),
+        "+ BAR",
+        false,
+        UiMsg::ArrangerAdjustSectionBars {
+            section: active_idx,
+            delta: 1,
+        },
+    );
+    b.matte_button(
+        RectI16::new(564, BODY_Y + 2, 76, 40),
+        "BPM -",
+        false,
+        UiMsg::ArrangerAdjustTempoOverride {
+            section: active_idx,
+            delta_bpm: -2,
+        },
+    );
+    b.matte_button(
+        RectI16::new(644, BODY_Y + 2, 76, 40),
+        "BPM +",
+        false,
+        UiMsg::ArrangerAdjustTempoOverride {
+            section: active_idx,
+            delta_bpm: 2,
+        },
+    );
+    b.matte_button(
+        RectI16::new(724, BODY_Y + 2, 72, 40),
+        "DEL",
+        false,
+        UiMsg::ArrangerRemoveSection(active_idx),
+    );
+
+    // Left Column: Section Timeline List (x = 6..364, y = 100..410)
+    let list_box = RectI16::new(6, BODY_Y + 48, 358, 310);
+    b.fill_rounded(list_box, 4, BG_PANEL);
+    b.stroke_rounded(list_box, 4, 1, BORDER_HAIRLINE);
+    b.styled_text(
+        RectI16::new(14, BODY_Y + 54, 340, 16),
+        format!("ARRANGEMENT SECTIONS ({})", arr.sections.len()),
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+
+    if arr.sections.is_empty() {
+        b.styled_text(
+            RectI16::new(16, BODY_Y + 140, 336, 22),
+            "NO SECTIONS YET · TAP [+ SECT]",
+            UiTextStyle::Body,
+            UiTextAlign::Center,
+            TEXT_MUTED,
+        );
+    } else {
+        let start = active_idx.saturating_sub(2);
+        for (slot, (idx, sec)) in arr
+            .sections
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(5)
+            .enumerate()
+        {
+            let y = BODY_Y + 76 + (slot as i16) * 54;
+            let is_sel = idx == active_idx;
+            let tempo_txt = match sec.tempo_override_x100 {
+                Some(bpm_x) => format!("{} BPM", bpm_x / 100),
+                None => "PROJ BPM".to_owned(),
+            };
+            b.matte_button(
+                RectI16::new(12, y, 346, 48),
+                format!(
+                    "{:02} {} · {}B · {}R · {}",
+                    idx + 1,
+                    sec.name,
+                    sec.bars,
+                    sec.enabled_rack_count(),
+                    tempo_txt
+                ),
+                is_sel,
+                UiMsg::ArrangerSelectSection(idx),
+            );
+        }
+    }
+
+    // Right Column: Visual 4x4 Rack Mask Grid (ZERO raw hex strings! INV-V3-11)
+    let mask_box = RectI16::new(370, BODY_Y + 48, 424, 310);
+    b.fill_rounded(mask_box, 4, BG_GRAPH);
+    b.stroke_rounded(mask_box, 4, 1, BORDER_HAIRLINE);
+
+    let header_txt = if let Some(sec) = arr.sections.get(active_idx) {
+        let bpm_str = match sec.tempo_override_x100 {
+            Some(v) => format!("BPM {:.1}", (v as f32) / 100.0),
+            None => "BPM FOLLOW".to_owned(),
+        };
+        format!(
+            "VISUAL 4x4 RACK MASK · {} · {} BARS · {bpm_str}",
+            sec.name, sec.bars
+        )
+    } else {
+        "VISUAL 4x4 RACK MASK · TAP ANY RACK TO ADD SECTION".to_owned()
+    };
+    b.styled_text(
+        RectI16::new(380, BODY_Y + 54, 404, 16),
+        header_txt,
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+
+    let tile_w: u16 = 98;
+    let tile_h: u16 = 64;
+    let gap: i16 = 6;
+    for row in 0..4usize {
+        let hw_row = 3 - row;
+        for col in 0..4usize {
+            let r_idx = hw_row * 4 + col;
+            let r_id = RackId::clamped(r_idx as u8);
+            let rc = rack_color(r_idx);
+            let enabled = arr
+                .sections
+                .get(active_idx)
+                .is_some_and(|s| s.is_rack_enabled(r_id));
+            let pat = arr
+                .sections
+                .get(active_idx)
+                .map_or(0, |s| s.rack_pattern(r_id));
+            let x = 378 + (col as i16) * (tile_w as i16 + gap);
+            let y = BODY_Y + 78 + (row as i16) * (tile_h as i16 + gap);
+            let rect = RectI16::new(x, y, tile_w, tile_h);
+
+            b.fill_rounded(rect, 3, if enabled { SURFACE_3 } else { SURFACE_2 });
+            b.stroke_rounded(
+                rect,
+                3,
+                1,
+                if enabled {
+                    ACCENT_BLUE
+                } else {
+                    BORDER_HAIRLINE
+                },
+            );
+            b.fill_rounded(
+                RectI16::new(x + 3, y + 3, tile_w - 6, 3),
+                1,
+                if enabled { rc } else { rack_color_dim(r_idx) },
+            );
+            b.styled_text(
+                RectI16::new(x + 8, y + 12, tile_w - 16, 18),
+                format!("R{:02} {}", r_idx + 1, if enabled { "ON" } else { "OFF" }),
+                UiTextStyle::BodyStrong,
+                UiTextAlign::Left,
+                if enabled { TEXT_PRIMARY } else { TEXT_MUTED },
+            );
+            b.styled_text(
+                RectI16::new(x + 8, y + 36, tile_w - 16, 16),
+                format!("PAT P{:02}", pat + 1),
+                UiTextStyle::Caption,
+                UiTextAlign::Left,
+                if enabled { TEXT_SECONDARY } else { TEXT_MUTED },
+            );
+            b.add_target(
+                rect,
+                UiMsg::ArrangerToggleRackMask {
+                    section: active_idx,
+                    rack: r_id,
+                },
+            );
+        }
+    }
+}
+
+// ===========================================================================
+// 3. FX Buses (Send A, Send B, Master) + Prophet-6 AFS Panel (WF-16, ERR-11)
+// ===========================================================================
+pub(crate) fn render_fx_buses_body(
+    b: &mut PlanBuilder,
+    snap: &AppSnapshot,
+    _telemetry: &TelemetrySnapshot,
+) {
+    let buses = &snap.global_buses;
+    let r_id = snap.focus.focused_rack;
+    let t_id = snap.focus.selected_track;
+
+    // Top 3 Bus Rows: SEND A (3 slots), SEND B (3 slots), MASTER (4 slots)
+    let rows: [(&str, &[sp16_model::FxSlotState], u8); 3] = [
+        ("SEND A", &buses.send_a_fx, 0),
+        ("SEND B", &buses.send_b_fx, 1),
+        ("MASTER", &buses.master_fx, 2),
+    ];
+
+    for (row_idx, (name, slots, kind)) in rows.iter().enumerate() {
+        let y = BODY_Y + 4 + (row_idx as i16) * 56;
+        let row_rect = RectI16::new(4, y, 792, 52);
+        b.fill_rounded(row_rect, 4, BG_PANEL);
+        b.stroke_rounded(row_rect, 4, 1, BORDER_HAIRLINE);
+        b.styled_text(
+            RectI16::new(14, y + 16, 86, 20),
+            *name,
+            UiTextStyle::BodyStrong,
+            UiTextAlign::Left,
+            TEXT_PRIMARY,
+        );
+
+        let slot_w: u16 = if slots.len() == 4 { 166 } else { 222 };
+        for (s_idx, slot) in slots.iter().enumerate() {
+            let sx = 108 + (s_idx as i16) * (slot_w as i16 + 6);
+            let target = match *kind {
+                0 => FxSlotTarget::SendA { slot: s_idx as u8 },
+                1 => FxSlotTarget::SendB { slot: s_idx as u8 },
+                _ => FxSlotTarget::Master { slot: s_idx as u8 },
+            };
+            let lbl = fx_slot_label(snap, slot);
+            b.matte_button(
+                RectI16::new(sx, y + 4, slot_w, 44),
+                format!("FX{}: {lbl}", s_idx + 1),
+                !slot.is_empty(),
+                UiMsg::OpenFxPicker(target),
+            );
+        }
+    }
+
+    // Bottom Half: Prophet-6 Analog Filter System Exclusive Arbitration + Warm Copper Curve
+    let p6 = &snap.prophet6;
+    let p6_box = RectI16::new(4, BODY_Y + 176, 792, 184);
+    b.fill_rounded(p6_box, 4, BG_PANEL);
+    b.stroke_rounded(
+        p6_box,
+        4,
+        1,
+        if p6.owner.is_claimed() && !p6.bypassed {
+            DSP_COPPER
+        } else {
+            BORDER_HAIRLINE
+        },
+    );
+
+    let owner_txt = match p6.owner {
+        Prophet6Owner::None => "AFS: NONE".to_owned(),
+        Prophet6Owner::Master => "AFS: MASTER".to_owned(),
+        Prophet6Owner::Rack(r) => format!("AFS: R{:02}", r.get() + 1),
+        Prophet6Owner::Track(r, t) => format!("AFS: R{:02}·T{:02}", r.get() + 1, t.get() + 1),
+    };
+    b.styled_text(
+        RectI16::new(14, p6_box.y + 8, 260, 18),
+        format!("PROPHET-6 · {owner_txt}"),
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Left,
+        DSP_COPPER,
+    );
+    b.styled_text(
+        RectI16::new(290, p6_box.y + 9, 496, 16),
+        "PIN 133: 0 (DIGITAL SEND/RET) · 180 DEG PHASE INV",
+        UiTextStyle::Caption,
+        UiTextAlign::Right,
+        TEXT_SECONDARY,
+    );
+
+    // Calm matte Claim / Bypass / Release buttons
+    let btn_y = p6_box.y + 34;
+    b.matte_button(
+        RectI16::new(14, btn_y, 134, 44),
+        "CLAIM MST",
+        p6.owner == Prophet6Owner::Master,
+        UiMsg::Prophet6Claim(Prophet6Owner::Master),
+    );
+    b.matte_button(
+        RectI16::new(152, btn_y, 134, 44),
+        format!("CLAIM R{:02}", r_id.get() + 1),
+        p6.owner == Prophet6Owner::Rack(r_id),
+        UiMsg::Prophet6Claim(Prophet6Owner::Rack(r_id)),
+    );
+    b.matte_button(
+        RectI16::new(290, btn_y, 152, 44),
+        format!("CLAIM R{:02}·T{:02}", r_id.get() + 1, t_id.get() + 1),
+        p6.owner == Prophet6Owner::Track(r_id, t_id),
+        UiMsg::Prophet6Claim(Prophet6Owner::Track(r_id, t_id)),
+    );
+    b.semantic_button(
+        RectI16::new(446, btn_y, 130, 44),
+        if p6.bypassed {
+            "BYPASSED"
+        } else {
+            "AFS ACTIVE"
+        },
+        !p6.bypassed,
+        ACCENT_GREEN,
+        UiMsg::Prophet6ToggleBypass,
+    );
+    b.matte_button(
+        RectI16::new(580, btn_y, 110, 44),
+        "RELEASE",
+        false,
+        UiMsg::Prophet6Release,
+    );
+
+    // Prophet-6 Live Analog Filter Response Curve (deep #0E1116 + warm copper #E68A3E)
+    let plot = RectI16::new(14, p6_box.y + 86, 772, 88);
+    b.fill_rounded(plot, 3, BG_GRAPH);
+    b.stroke_rounded(plot, 3, 1, GRID_LINE);
+    let lp_u = p6.cutoff.clamp(0.12, 0.96);
+    let hp_u = (p6.hpf * 0.45).clamp(0.0, 0.45);
+    let reso = p6.resonance.clamp(0.0, 1.0);
+    let base_y = plot.bottom() as i16 - 6;
+    let pass_y = plot.y + 34;
+
+    let mut pts: Vec<(i16, i16)> = Vec::with_capacity(48);
+    for i in 0..48 {
+        let u = (i as f32) / 47.0;
+        let hp_att = if u < hp_u {
+            ((hp_u - u) * 6.0).min(1.0)
+        } else {
+            0.0
+        };
+        let lp_att = if u > lp_u {
+            ((u - lp_u) * 5.0).min(1.0)
+        } else {
+            0.0
+        };
+        let d = (u - lp_u) / 0.05;
+        let bump = reso * 28.0 * (-0.5 * d * d).exp();
+        let px = plot.x + 6 + (u * f32::from(plot.w - 12)).round() as i16;
+        let py = (f32::from(pass_y) + (hp_att + lp_att).min(1.0) * f32::from(base_y - pass_y)
+            - bump)
+            .clamp(f32::from(plot.y + 6), f32::from(base_y))
+            .round() as i16;
+        pts.push((px, py));
+    }
+    b.polyline(plot, pts, 2, DSP_COPPER, Some(DSP_COPPER_FILL));
+    let lp_hz = 20.0 * (1000.0_f32).powf(p6.cutoff.clamp(0.0, 1.0));
+    b.styled_text(
+        RectI16::new(plot.x + 10, plot.y + 4, 750, 14),
+        format!(
+            "LPF {} · RESO {}% · DRIVE {}% · HPF {} · K1..K4 CONTROL AFS DIRECTLY",
+            format_freq_hz(lp_hz),
+            (p6.resonance * 100.0).round() as u16,
+            (p6.drive * 100.0).round() as u16,
+            format_freq_hz(20.0 * (250.0_f32).powf(p6.hpf.clamp(0.0, 1.0)))
+        ),
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+}
+
+// ===========================================================================
+// 4. Touch Strip / Live Performance Screen (AD7147 — 5 Modes + 8 Targets + Hold)
+// ===========================================================================
+pub(crate) fn render_touch_strip_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
+    let ts = &snap.touch_strip;
+
+    // Calm matte top 5 Mode Pills + HOLD + PERFORM
+    b.fill(RectI16::new(0, BODY_Y, SCREEN_W, 44), BG_PANEL);
+    b.fill(RectI16::new(0, BODY_Y + 43, SCREEN_W, 1), BORDER_HAIRLINE);
+
+    for (idx, mode) in TouchStripMode::ALL.iter().enumerate() {
+        b.matte_button(
+            RectI16::new(4 + (idx as i16) * 106, BODY_Y + 2, 102, 40),
+            mode.label(),
+            ts.mode == *mode,
+            UiMsg::SetTouchStripMode(*mode),
+        );
+    }
+    b.semantic_button(
+        RectI16::new(540, BODY_Y + 2, 118, 40),
+        if ts.hold { "HOLD: ON" } else { "HOLD: OFF" },
+        ts.hold,
+        ACCENT_AMBER,
+        UiMsg::ToggleTouchStripHold,
+    );
+    b.icon_button(
+        RectI16::new(664, BODY_Y + 2, 132, 40),
+        UiIcon::Home,
+        "PERFORM",
+        false,
+        ACCENT_BLUE,
+        UiMsg::NavScreen(ScreenId::Home),
+    );
+
+    // Sleek Touch-Draggable Finger Preview Ribbon (y = 104..186, h = 82 px)
+    let ribbon = RectI16::new(12, BODY_Y + 52, 776, 82);
+    b.fill_rounded(ribbon, 4, BG_GRAPH);
+    b.stroke_rounded(ribbon, 4, 1, ACCENT_BLUE);
+    let pos = ts.position.clamp(0.0, 1.0);
+    let fill_w = (pos * f32::from(ribbon.w - 16)).round() as u16;
+    if fill_w > 0 {
+        b.fill_rounded(
+            RectI16::new(ribbon.x + 8, ribbon.y + 30, fill_w, 28),
+            3,
+            BG_CARD_SEL,
+        );
+    }
+    let center_x = ribbon.x + (ribbon.w as i16 / 2);
+    b.fill(RectI16::new(center_x, ribbon.y + 22, 1, 44), GRID_ZERO);
+    let thumb_x = (ribbon.x + 8 + fill_w as i16).clamp(ribbon.x + 12, ribbon.right() as i16 - 12);
+    b.fill_rounded(
+        RectI16::new(thumb_x - 6, ribbon.y + 22, 12, 44),
+        3,
+        ACCENT_BLUE,
+    );
+
+    b.styled_text(
+        RectI16::new(ribbon.x + 12, ribbon.y + 5, 752, 16),
+        format!(
+            "AD7147 TOUCH STRIP · {} · POS {}% · {} · DRAG RIBBON LIVE",
+            ts.mode.label(),
+            (pos * 100.0).round() as u16,
+            if ts.hold { "HOLD LOCKED" } else { "MOMENTARY" }
+        ),
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+    b.add_drag_target(ribbon, DragKind::TouchStripBar);
+
+    // 8 Assignable User Targets Grid (2 rows x 4 cols, y = 196..348)
+    b.styled_text(
+        RectI16::new(14, BODY_Y + 142, 420, 16),
+        "8 ASSIGNABLE USER TARGETS · TAP TO CYCLE DEST",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+    for (idx, tgt) in ts.user_targets.iter().enumerate() {
+        let col = idx % 4;
+        let row = idx / 4;
+        let x = 12 + (col as i16) * 196;
+        let y = BODY_Y + 162 + (row as i16) * 66;
+        let rect = RectI16::new(x, y, 188, 60);
+        b.studio_card(
+            rect,
+            tgt.enabled,
+            if tgt.enabled {
+                ACCENT_BLUE
+            } else {
+                BORDER_HAIRLINE
+            },
+        );
+        b.styled_text(
+            RectI16::new(x + 10, y + 8, 168, 18),
+            format!(
+                "U{} · R{:02}·T{:02} · {}",
+                idx + 1,
+                tgt.rack.get() + 1,
+                tgt.track.get() + 1,
+                if tgt.enabled { "ON" } else { "OFF" }
+            ),
+            UiTextStyle::Badge,
+            UiTextAlign::Left,
+            if tgt.enabled {
+                TEXT_PRIMARY
+            } else {
+                TEXT_MUTED
+            },
+        );
+        b.styled_text(
+            RectI16::new(x + 10, y + 32, 168, 18),
+            format!(
+                "{} ({}..{}%)",
+                lfo_dest_label(tgt.dest),
+                (tgt.min * 100.0).round() as u16,
+                (tgt.max * 100.0).round() as u16
+            ),
+            UiTextStyle::Caption,
+            UiTextAlign::Left,
+            if tgt.enabled {
+                TEXT_SECONDARY
+            } else {
+                TEXT_MUTED
+            },
+        );
+        b.add_target(rect, UiMsg::CycleTouchStripTargetDest(idx as u8));
+    }
+
+    // Bottom Calm Matte Scale & Chord Row (y = 356..404)
+    let sc = &snap.scale_chord;
+    let y_sc = BODY_Y + 304;
+    b.matte_button(
+        RectI16::new(12, y_sc, 160, 48),
+        if sc.enabled {
+            "SCALE MODE: ON"
+        } else {
+            "SCALE MODE: OFF"
+        },
+        sc.enabled,
+        UiMsg::ToggleScaleChordEnabled,
+    );
+    b.matte_button(
+        RectI16::new(178, y_sc, 210, 48),
+        format!("SCALE: {}", sc.scale.label()),
+        false,
+        UiMsg::CycleScaleType,
+    );
+    b.matte_button(
+        RectI16::new(394, y_sc, 194, 48),
+        format!("CHORD: {}", sc.chord_mode.label()),
+        sc.chord_mode != sp16_model::ChordMode::Off,
+        UiMsg::CycleChordMode,
+    );
+    b.matte_button(
+        RectI16::new(594, y_sc, 94, 48),
+        "ROOT -",
+        false,
+        UiMsg::AdjustScaleRoot(-1),
+    );
+    b.matte_button(
+        RectI16::new(694, y_sc, 94, 48),
+        "ROOT +",
+        false,
+        UiMsg::AdjustScaleRoot(1),
+    );
+}

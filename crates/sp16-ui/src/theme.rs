@@ -1,52 +1,140 @@
-//! Industrial dark high-contrast stage palette (`TORAIZ PRO STUDIO`) for the
-//! native `800 x 480` `CWX4352` LVDS RGB565 display (`PRD §6.1`).
+//! Authoritative `sixteen-ui` Matte Charcoal Studio Console Palette
+//! for the native `800 x 480` `CWX4352` LVDS display (`PRD §6.1`).
+//!
+//! Strict visual restraint:
+//! - Matte charcoal surfaces (`#0B0D10` -> `#13161B` -> `#1A1E25` -> `#232833`)
+//! - Uniform `1 px` `#2A303B` hairlines on resting controls (zero rainbow neon outlines!)
+//! - Semantic color strictly reserved for active focus (`#569DFF`), play/LED (`#4ADD8C`),
+//!   P-Lock/mod (`#FE6270`), caution/arm-mute (`#F7B83D`), REC/clip (`#F53C41`), and
+//!   warm copper DSP curves (`#E68A3E`).
 
 use sp16_core::SPI_LED_RGB_MAX;
 
 use crate::ColorRgba8;
 
-pub const BG_CANVAS: ColorRgba8 = ColorRgba8::rgb(11, 14, 20);
-pub const BG_HEADER: ColorRgba8 = ColorRgba8::rgb(19, 24, 34);
-pub const BG_BODY: ColorRgba8 = ColorRgba8::rgb(15, 19, 27);
-pub const BG_PANEL: ColorRgba8 = ColorRgba8::rgb(22, 28, 39);
-pub const BG_CARD: ColorRgba8 = ColorRgba8::rgb(28, 35, 49);
-pub const BG_CARD_ACTIVE: ColorRgba8 = ColorRgba8::rgb(35, 45, 64);
-pub const BG_FOOTER: ColorRgba8 = ColorRgba8::rgb(20, 25, 36);
-pub const BG_MODAL_SCRIM: ColorRgba8 = ColorRgba8::rgba(6, 8, 12, 210);
-pub const BG_MODAL: ColorRgba8 = ColorRgba8::rgb(24, 31, 45);
-pub const BG_METER_TRACK: ColorRgba8 = ColorRgba8::rgb(14, 18, 26);
+// ---------------------------------------------------------------------------
+// Core `sixteen-ui` Matte Charcoal Surfaces
+// ---------------------------------------------------------------------------
+pub const BG_CANVAS: ColorRgba8 = ColorRgba8::rgb(11, 13, 16); // #0B0D10
+pub const SURFACE_1: ColorRgba8 = ColorRgba8::rgb(19, 22, 27); // #13161B
+pub const SURFACE_2: ColorRgba8 = ColorRgba8::rgb(26, 30, 37); // #1A1E25
+pub const SURFACE_3: ColorRgba8 = ColorRgba8::rgb(35, 40, 51); // #232833
 
-pub const BORDER_SUBTLE: ColorRgba8 = ColorRgba8::rgb(43, 53, 72);
-pub const BORDER_STRONG: ColorRgba8 = ColorRgba8::rgb(68, 84, 112);
+pub const BG_HEADER: ColorRgba8 = SURFACE_1;
+pub const BG_HEADER_TOP: ColorRgba8 = SURFACE_1;
+pub const BG_HEADER_BOT: ColorRgba8 = SURFACE_1;
 
-pub const ACCENT_BLUE: ColorRgba8 = ColorRgba8::rgb(47, 129, 247); // #2F81F7
-pub const ACCENT_GREEN: ColorRgba8 = ColorRgba8::rgb(46, 160, 67);
-pub const ACCENT_AMBER: ColorRgba8 = ColorRgba8::rgb(227, 160, 8);
-pub const ACCENT_RED: ColorRgba8 = ColorRgba8::rgb(248, 81, 73);
-pub const ACCENT_CYAN: ColorRgba8 = ColorRgba8::rgb(57, 197, 207);
+pub const BG_BODY: ColorRgba8 = BG_CANVAS;
+pub const BG_PANEL: ColorRgba8 = SURFACE_1;
+pub const BG_PANEL_TOP: ColorRgba8 = SURFACE_1;
+pub const BG_PANEL_BOT: ColorRgba8 = SURFACE_1;
 
-pub const TEXT_PRIMARY: ColorRgba8 = ColorRgba8::rgb(240, 246, 252);
-pub const TEXT_SECONDARY: ColorRgba8 = ColorRgba8::rgb(155, 169, 190);
-pub const TEXT_MUTED: ColorRgba8 = ColorRgba8::rgb(110, 124, 145);
+pub const BG_CARD: ColorRgba8 = SURFACE_2;
+pub const BG_CARD_TOP: ColorRgba8 = SURFACE_2;
+pub const BG_CARD_BOT: ColorRgba8 = SURFACE_2;
+pub const BG_CARD_ACTIVE: ColorRgba8 = SURFACE_3;
+pub const BG_CARD_ACTIVE_TOP: ColorRgba8 = SURFACE_3;
+pub const BG_CARD_ACTIVE_BOT: ColorRgba8 = SURFACE_3;
+/// Matte `#1A1E25` + `16%` `#569DFF29` selection fill (pre-blended opaque for crisp contrast).
+pub const BG_CARD_SEL: ColorRgba8 = ColorRgba8::rgb(35, 50, 72);
 
-/// 16 distinct high-contrast swatch colors for Racks `R01..R16` and Tracks `T01..T16`.
+pub const BG_FOOTER: ColorRgba8 = SURFACE_1;
+pub const BG_FOOTER_TOP: ColorRgba8 = SURFACE_1;
+pub const BG_FOOTER_BOT: ColorRgba8 = SURFACE_1;
+
+pub const BG_MODAL_SCRIM: ColorRgba8 = ColorRgba8::rgba(11, 13, 16, 184); // #0B0D10B8
+pub const BG_MODAL: ColorRgba8 = SURFACE_1;
+pub const BG_MODAL_TOP: ColorRgba8 = SURFACE_2;
+pub const BG_MODAL_BOT: ColorRgba8 = SURFACE_1;
+pub const SHADOW_MODAL: ColorRgba8 = ColorRgba8::rgba(0, 0, 0, 150);
+pub const SHADOW_CARD: ColorRgba8 = ColorRgba8::rgba(0, 0, 0, 72);
+
+pub const BG_METER_TRACK: ColorRgba8 = ColorRgba8::rgb(20, 24, 31); // #14181F
+pub const BG_GRAPH: ColorRgba8 = ColorRgba8::rgb(14, 17, 22); // #0E1116 deep plot cavity
+pub const BG_FADER_SLOT: ColorRgba8 = BG_CANVAS;
+pub const FADER_CAP_TOP: ColorRgba8 = ColorRgba8::rgb(232, 236, 242);
+pub const FADER_CAP_BOT: ColorRgba8 = ColorRgba8::rgb(198, 204, 214);
+
+/// Subtle dark-emerald active rack surface tint (`core-home-global.png`).
+pub const RACK_ACTIVE_TINT: ColorRgba8 = ColorRgba8::rgb(19, 36, 30); // #13241E
+/// Subtle warm charcoal surface tint for loaded tracks (`core-home-global.png`).
+pub const TRACK_LOADED_TINT: ColorRgba8 = ColorRgba8::rgb(33, 27, 25); // #211B19
+/// Subtle inactive/empty card fill inside recessed panes (`core-home-global.png`).
+pub const TILE_EMPTY_BG: ColorRgba8 = ColorRgba8::rgb(19, 22, 27); // #13161B
+
+// ---------------------------------------------------------------------------
+// Hairlines & Plot Grids
+// ---------------------------------------------------------------------------
+pub const BORDER_HAIRLINE: ColorRgba8 = ColorRgba8::rgb(42, 48, 59); // #2A303B
+pub const BORDER_SUBTLE: ColorRgba8 = ColorRgba8::rgb(42, 48, 59); // #2A303B
+pub const BORDER_STRONG: ColorRgba8 = ColorRgba8::rgb(58, 66, 80); // #3A4250
+pub const GRID_LINE: ColorRgba8 = ColorRgba8::rgb(30, 35, 44); // #1E232C
+pub const GRID_ZERO: ColorRgba8 = ColorRgba8::rgb(46, 54, 69); // #2E3645
+
+// ---------------------------------------------------------------------------
+// Semantic Accents & DSP Plot Colors
+// ---------------------------------------------------------------------------
+pub const ACCENT_BLUE: ColorRgba8 = ColorRgba8::rgb(86, 157, 255); // #569DFF focus / selection
+pub const ACCENT_WEAK: ColorRgba8 = ColorRgba8::rgba(86, 157, 255, 41); // #569DFF29 (16% tint)
+pub const ACCENT_MOD: ColorRgba8 = ColorRgba8::rgb(254, 98, 112); // #FE6270 coral dot / P-Lock
+pub const ACCENT_GREEN: ColorRgba8 = ColorRgba8::rgb(74, 221, 140); // #4ADD8C emerald play / LED
+pub const ACCENT_AMBER: ColorRgba8 = ColorRgba8::rgb(247, 184, 61); // #F7B83D warn / arm-mute / -6dB
+pub const ACCENT_RED: ColorRgba8 = ColorRgba8::rgb(245, 60, 65); // #F53C41 REC / clip / danger
+pub const ACCENT_CYAN: ColorRgba8 = ColorRgba8::rgb(86, 157, 255); // Unified calm studio blue
+pub const ACCENT_VIOLET: ColorRgba8 = ColorRgba8::rgb(148, 142, 232); // Muted studio slate-violet
+pub const ACCENT_MAGENTA: ColorRgba8 = ACCENT_MOD; // Coral mod accent
+pub const DSP_COPPER: ColorRgba8 = ColorRgba8::rgb(230, 138, 62); // #E68A3E signature DSP curve
+pub const DSP_COPPER_FILL: ColorRgba8 = ColorRgba8::rgba(230, 138, 62, 36); // 14% copper fill
+pub const WAVE_ROSE: ColorRgba8 = ColorRgba8::rgb(216, 108, 142); // Warm rose waveform crest
+pub const WAVE_ROSE_FILL: ColorRgba8 = ColorRgba8::rgba(216, 108, 142, 132);
+pub const KNOB_TRACK_BG: ColorRgba8 = BORDER_HAIRLINE;
+
+// ---------------------------------------------------------------------------
+// High-Contrast Crisp Inter Typography Tiers
+// ---------------------------------------------------------------------------
+pub const TEXT_PRIMARY: ColorRgba8 = ColorRgba8::rgb(232, 236, 242); // #E8ECF2
+pub const TEXT_SECONDARY: ColorRgba8 = ColorRgba8::rgb(163, 172, 186); // #A3ACBA
+pub const TEXT_MUTED: ColorRgba8 = ColorRgba8::rgb(107, 116, 130); // #6B7482
+
+/// 16 OKLCH-balanced hardware-matched channel colors (`sixteen-ui` `tokens.json`).
 pub const RACK_COLORS: [ColorRgba8; 16] = [
-    ColorRgba8::rgb(235, 87, 87),   // R01 Coral Red
-    ColorRgba8::rgb(242, 153, 74),  // R02 Amber Orange
-    ColorRgba8::rgb(242, 201, 76),  // R03 Warm Gold
-    ColorRgba8::rgb(111, 207, 151), // R04 Mint Green
-    ColorRgba8::rgb(46, 160, 67),   // R05 Emerald
-    ColorRgba8::rgb(57, 197, 207),  // R06 Cyan
-    ColorRgba8::rgb(47, 129, 247),  // R07 Cobalt Blue
-    ColorRgba8::rgb(121, 134, 248), // R08 Indigo
-    ColorRgba8::rgb(163, 113, 247), // R09 Violet
-    ColorRgba8::rgb(219, 97, 162),  // R10 Magenta
-    ColorRgba8::rgb(247, 120, 186), // R11 Rose
-    ColorRgba8::rgb(255, 123, 114), // R12 Salmon
-    ColorRgba8::rgb(210, 153, 34),  // R13 Ochre
-    ColorRgba8::rgb(86, 211, 100),  // R14 Lime
-    ColorRgba8::rgb(88, 166, 255),  // R15 Sky
-    ColorRgba8::rgb(188, 140, 255), // R16 Lavender
+    ColorRgba8::rgb(255, 126, 114), // 1  #FF7E72
+    ColorRgba8::rgb(253, 131, 88),  // 2  #FD8358
+    ColorRgba8::rgb(246, 140, 54),  // 3  #F68C36
+    ColorRgba8::rgb(234, 150, 2),   // 4  #EA9602
+    ColorRgba8::rgb(217, 161, 0),   // 5  #D9A100
+    ColorRgba8::rgb(195, 172, 0),   // 6  #C3AC00
+    ColorRgba8::rgb(148, 187, 59),  // 7  #94BB3B
+    ColorRgba8::rgb(81, 198, 114),  // 8  #51C672
+    ColorRgba8::rgb(0, 202, 155),   // 9  #00CA9B
+    ColorRgba8::rgb(0, 199, 210),   // 10 #00C7D2
+    ColorRgba8::rgb(63, 179, 255),  // 11 #3FB3FF
+    ColorRgba8::rgb(136, 162, 255), // 12 #88A2FF
+    ColorRgba8::rgb(179, 148, 255), // 13 #B394FF
+    ColorRgba8::rgb(215, 135, 233), // 14 #D787E9
+    ColorRgba8::rgb(240, 126, 194), // 15 #F07EC2
+    ColorRgba8::rgb(254, 123, 148), // 16 #FE7B94
+];
+
+/// Dimmed matte channel colors (`sixteen-ui` `tokens.json` `dim`, OKLCH L=0.42 C=0.10)
+/// for quiet resting/unloaded channel badges and mixer tags.
+pub const RACK_COLORS_DIM: [ColorRgba8; 16] = [
+    ColorRgba8::rgb(122, 52, 46),  // 1  #7A342E
+    ColorRgba8::rgb(121, 55, 30),  // 2  #79371E
+    ColorRgba8::rgb(117, 59, 7),   // 3  #753B07
+    ColorRgba8::rgb(111, 65, 0),   // 4  #6F4100
+    ColorRgba8::rgb(102, 71, 0),   // 5  #664700
+    ColorRgba8::rgb(90, 77, 0),    // 6  #5A4D00
+    ColorRgba8::rgb(65, 86, 10),   // 7  #41560A
+    ColorRgba8::rgb(25, 92, 46),   // 8  #195C2E
+    ColorRgba8::rgb(0, 94, 69),    // 9  #005E45
+    ColorRgba8::rgb(0, 92, 98),    // 10 #005C62
+    ColorRgba8::rgb(11, 81, 127),  // 11 #0B517F
+    ColorRgba8::rgb(58, 72, 131),  // 12 #3A4883
+    ColorRgba8::rgb(82, 64, 125),  // 13 #52407D
+    ColorRgba8::rgb(101, 57, 111), // 14 #65396F
+    ColorRgba8::rgb(114, 52, 89),  // 15 #723459
+    ColorRgba8::rgb(121, 50, 64),  // 16 #793240
 ];
 
 #[inline]
@@ -74,4 +162,69 @@ pub const fn swatch_to_led(c: ColorRgba8, dim_shift: u8) -> [u8; 3] {
 #[inline]
 pub const fn rack_color(index: usize) -> ColorRgba8 {
     RACK_COLORS[index & 0x0F]
+}
+
+#[inline]
+pub const fn rack_color_dim(index: usize) -> ColorRgba8 {
+    RACK_COLORS_DIM[index & 0x0F]
+}
+
+/// Returns a translucent tint of `c` with explicit alpha `a`.
+#[inline]
+pub const fn with_alpha(c: ColorRgba8, a: u8) -> ColorRgba8 {
+    ColorRgba8::rgba(c.r, c.g, c.b, a)
+}
+
+/// Formats linear gain (`0.0..=2.0`, where `1.0 == 0.0 dB`) into a compact tabular dB label.
+pub fn format_gain_db(linear: f32) -> String {
+    if !linear.is_finite() || linear <= 0.001 {
+        return "-inf".to_owned();
+    }
+    let db = 20.0 * linear.log10();
+    if db.abs() < 0.05 {
+        "0.0 dB".to_owned()
+    } else if db > 0.0 {
+        format!("+{db:.1} dB")
+    } else {
+        format!("{db:.1} dB")
+    }
+}
+
+/// Formats normalized pan (`-1.0..=1.0`) into `C`, `L50`, `R32`.
+pub fn format_pan(pan: f32) -> String {
+    if !pan.is_finite() || pan.abs() < 0.02 {
+        return "C".to_owned();
+    }
+    let pct = (pan.abs().clamp(0.0, 1.0) * 50.0).round() as u8;
+    if pan < 0.0 {
+        format!("L{pct}")
+    } else {
+        format!("R{pct}")
+    }
+}
+
+/// Formats frequency in Hz cleanly (`80 Hz`, `1.24 kHz`).
+pub fn format_freq_hz(hz: f32) -> String {
+    let f = if hz.is_finite() {
+        hz.clamp(20.0, 20_000.0)
+    } else {
+        1_000.0
+    };
+    if f >= 1_000.0 {
+        format!("{:.2} kHz", f / 1_000.0)
+    } else {
+        format!("{:.0} Hz", f)
+    }
+}
+
+/// Formats millisecond durations cleanly (`0.5 ms`, `240 ms`, `1.45 s`).
+pub fn format_ms(ms: f32) -> String {
+    let v = if ms.is_finite() { ms.max(0.0) } else { 0.0 };
+    if v >= 1_000.0 {
+        format!("{:.2} s", v / 1_000.0)
+    } else if v >= 10.0 {
+        format!("{:.0} ms", v)
+    } else {
+        format!("{:.1} ms", v)
+    }
 }

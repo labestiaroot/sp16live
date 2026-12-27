@@ -27,7 +27,8 @@ use sp16_model::{
     crc32c, encode_cbor, import_v1_bundle_readonly, sha256_hex, AppModel, AtomicFs, BundleError,
     CborValue, ClapPluginDescriptor, ClapPluginKind, Command, ContextAction, FxDescriptorId,
     FxPickerTab, FxSlotTarget as ModelFxSlotTarget, ModalSnapshot,
-    Prophet6Owner as ModelProphet6Owner, UtilityTab, DEFAULT_FX_PARAM, FX_PARAM_COUNT,
+    Prophet6Owner as ModelProphet6Owner, UtilityTab, WaveEditState, DEFAULT_FX_PARAM,
+    FX_PARAM_COUNT, MAX_WAVEFORM_PEAKS,
 };
 use sp16_ui::{update, view_with_telemetry, DrawCmd, TelemetrySnapshot, UiMsg};
 
@@ -639,15 +640,32 @@ fn run_wf15(
     }
     let wav_rep = write_and_verify_wav(out_dir, "wf15-wave-edited.wav", &stereo_interleaved, 0.05)?;
 
-    // 8. Mirror full Wave Edit workflow into AppModel & render wf15-wave-edit.png.
+    // 8. Mirror full Wave Edit workflow into AppModel with REAL PCM waveform peaks & render wf15-wave-edit.png.
     let mut model = AppModel::new();
     let r1 = RackId::from_const(0);
     let t1 = TrackId::from_const(0);
+    model.dispatch(Command::SetTrackSample {
+        rack: r1,
+        track: t1,
+        sample_id: Some("drums/break_loop.wav".to_owned()),
+    });
     model.dispatch(Command::WaveEditLoadBuffer {
         rack: r1,
         track: t1,
         total_frames: raw_len,
     });
+    let waveform_peaks =
+        WaveEditState::compute_waveform_peaks(&scaled[..scaled_len], MAX_WAVEFORM_PEAKS);
+    if waveform_peaks.len() < 64 || !waveform_peaks.iter().any(|&(lo, hi)| lo < -20 || hi > 20) {
+        return Err("WF-15: computed real PCM waveform_peaks are empty or silent".to_owned());
+    }
+    model.dispatch(Command::SetTrackWaveformPeaks {
+        rack: r1,
+        track: t1,
+        peaks: waveform_peaks.clone(),
+    });
+    model.dispatch(Command::WaveEditSetWaveformPeaks(waveform_peaks));
+
     let _ = update(&mut model, UiMsg::NavScreen(ScreenId::Sampling));
     let _ = update(&mut model, UiMsg::WaveEditToggleRecord);
     let _ = update(&mut model, UiMsg::WaveEditToggleResample);
@@ -669,6 +687,7 @@ fn run_wf15(
         || !model.wave_edit().reversed
         || model.wave_edit().slice_markers.len() != found_slices
         || model.wave_edit().scale_pct != 125
+        || model.wave_edit().waveform_peaks.is_empty()
     {
         return Err("WF-15: AppModel WaveEdit state mismatch after mirroring edits".to_owned());
     }
@@ -684,6 +703,16 @@ fn run_wf15(
         return Err(format!(
             "WF-15: Sampling ViewTree missing REC: ON or '{expected_slice_label}'"
         ));
+    }
+    let has_real_waveform = wave_plan
+        .commands
+        .iter()
+        .any(|cmd| matches!(cmd, DrawCmd::Waveform { peaks, .. } if !peaks.is_empty()));
+    if !has_real_waveform {
+        return Err(
+            "WF-15: Sampling ViewTree did not emit DrawCmd::Waveform with real PCM peaks"
+                .to_owned(),
+        );
     }
     let colors =
         render_and_capture_png_checked(&wave_plan, out_dir, "wf15-wave-edit.png", true, captured)?;

@@ -10,8 +10,12 @@ pub mod view;
 
 use sp16_core::{LampFrame, ScreenId, TouchPoint};
 
-pub use msg::{update, TrackChainNode, UiEffects, UiMsg};
-pub use view::{view, view_with_telemetry, TelemetrySnapshot};
+pub use msg::{
+    update, update_ui, ActiveDrag, ClapGuiFrame, DragKind, DragTarget, GlobalBusId, HomeViewMode,
+    KeyboardTarget, MixerViewMode, SeqSubmode, SoftwareKeyboardState, TrackChainNode, UiEffects,
+    UiMsg, UiState, UtilityStorageSubView,
+};
+pub use view::{view, view_ui, view_with_telemetry, FxVisualSnapshot, TelemetrySnapshot};
 
 pub const SCREEN_W: u16 = 800;
 pub const SCREEN_H: u16 = 480;
@@ -70,6 +74,74 @@ impl FontSize {
     pub const fn px(self) -> u8 {
         self as u8
     }
+}
+
+/// 6 native `800 x 480` Inter 4.1 typography tiers mapped 1:1 to `sp16_render::TextStyle`.
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
+pub enum UiTextStyle {
+    /// 10 px Medium — micro-captions, axis legends, dB scales, breadcrumbs.
+    Caption = 0,
+    /// 10 px SemiBold — badges, channel tags, header pills.
+    Badge = 1,
+    /// 12 px Regular — standard list rows & body copy.
+    #[default]
+    Body = 2,
+    /// 12 px SemiBold — active tabs, button titles, card headers.
+    BodyStrong = 3,
+    /// 18 px Medium — tabular live values (BPM, dB, Hz, K1..K6 footer readouts).
+    Value = 4,
+    /// 22 px Medium — hero numeric readouts & modal titles.
+    Display = 5,
+}
+
+/// Horizontal text alignment mapped 1:1 to `sp16_render::TextAlign`.
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum UiTextAlign {
+    #[default]
+    Left = 0,
+    Center = 1,
+    Right = 2,
+}
+
+/// Canonical studio vector icons mapped to `sp16_render::VectorIcon` / `VectorIcons`.
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum UiIcon {
+    Play = 0,
+    Stop = 1,
+    Rec = 2,
+    Mixer = 3,
+    Fx = 4,
+    Song = 5,
+    Utility = 6,
+    Home = 7,
+    Track = 8,
+    Folder = 9,
+    Usb = 10,
+    Lock = 11,
+    Power = 12,
+    Wave = 13,
+    Mute = 14,
+    Solo = 15,
+    Link = 16,
+    Midi = 17,
+    Plug = 18,
+    Check = 19,
+    Warn = 20,
+    Undo = 21,
+    Sliders = 22,
+    Speaker = 23,
+    Settings = 24,
+    Search = 25,
+    Trash = 26,
+    Plus = 27,
+    Minus = 28,
+    ChevronLeft = 29,
+    ChevronRight = 30,
+    Close = 31,
+    Document = 32,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
@@ -224,7 +296,7 @@ impl ColorRgba8 {
     }
 }
 
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum DrawCmd {
     Clear {
         color: ColorRgba8,
@@ -250,9 +322,104 @@ pub enum DrawCmd {
         radius: u16,
         color: ColorRgba8,
     },
+    FillRoundedRect {
+        rect: RectI16,
+        radius: u8,
+        color: ColorRgba8,
+    },
+    StrokeRoundedRect {
+        rect: RectI16,
+        radius: u8,
+        stroke_width: u8,
+        color: ColorRgba8,
+    },
+    FillGradientRect {
+        rect: RectI16,
+        radius: u8,
+        top_color: ColorRgba8,
+        bottom_color: ColorRgba8,
+    },
+    DropShadow {
+        rect: RectI16,
+        radius: u8,
+        blur: u8,
+        color: ColorRgba8,
+    },
+    Polyline {
+        bounds: RectI16,
+        points: Vec<(i16, i16)>,
+        thickness: u8,
+        color: ColorRgba8,
+        fill_under: Option<ColorRgba8>,
+    },
+    KnobArc {
+        cx: i16,
+        cy: i16,
+        radius: u8,
+        value_01: f32,
+        bipolar: bool,
+        accent: ColorRgba8,
+        track_bg: ColorRgba8,
+    },
+    Waveform {
+        rect: RectI16,
+        peaks: Vec<(i8, i8)>,
+        fill_color: ColorRgba8,
+        crest_color: ColorRgba8,
+        zero_color: ColorRgba8,
+    },
+    Icon {
+        icon: UiIcon,
+        rect: RectI16,
+        color: ColorRgba8,
+    },
+    StyledText {
+        rect: RectI16,
+        text: String,
+        style: UiTextStyle,
+        align: UiTextAlign,
+        color: ColorRgba8,
+    },
+    BlitRgba {
+        rect: RectI16,
+        width: u16,
+        height: u16,
+        pixels: Vec<u8>,
+    },
+    ConsoleFader {
+        rect: RectI16,
+        value_01: f32,
+        active: bool,
+    },
+    LedMeter {
+        rect: RectI16,
+        level_01: f32,
+        peak_01: f32,
+        low_color: ColorRgba8,
+        mid_color: ColorRgba8,
+        high_color: ColorRgba8,
+    },
+    MiniRingKnob {
+        cx: i16,
+        cy: i16,
+        radius: u8,
+        value_01: f32,
+        bipolar: bool,
+        letter: char,
+        active_arc: ColorRgba8,
+        bg: ColorRgba8,
+    },
+    FooterSlider {
+        rect: RectI16,
+        value_01: f32,
+        bipolar: bool,
+        stepped_enum: bool,
+        active_color: ColorRgba8,
+        track_color: ColorRgba8,
+    },
 }
 
-/// Interactive resistive touch target (`w >= 44 && h >= 40`) bound to a deterministic `UiMsg`.
+/// Interactive resistive touch target bound to a deterministic `UiMsg`.
 #[derive(Copy, Clone, PartialEq, Debug)]
 pub struct TouchTarget {
     pub rect: RectI16,
@@ -268,17 +435,40 @@ pub struct RenderPlan {
     pub commands: Vec<DrawCmd>,
     pub touch_targets: Vec<RectI16>,
     pub hit_targets: Vec<TouchTarget>,
+    /// Compact studio-density hit targets (e.g., 16 simultaneous Mixer strips across 800 px).
+    pub compact_hit_targets: Vec<TouchTarget>,
+    /// Continuous touch-drag regions (faders, S/L/E handles, EQ/ADSR/Motion curves, Touch Strip).
+    pub drag_targets: Vec<DragTarget>,
     pub lamp_frame: LampFrame,
 }
 
 impl RenderPlan {
-    /// Deterministic hit-testing in reverse Z-order (topmost overlay wins).
+    /// Deterministic hit-testing in reverse Z-order (topmost primary overlay wins,
+    /// then compact 16-strip targets).
     pub fn hit_test(&self, pt: TouchPoint) -> Option<UiMsg> {
-        self.hit_targets
+        if let Some(action) = self
+            .hit_targets
             .iter()
             .rev()
             .find(|target| target.rect.contains_point(pt))
             .map(|target| target.action)
+        {
+            return Some(action);
+        }
+        self.compact_hit_targets
+            .iter()
+            .rev()
+            .find(|target| target.rect.contains_point(pt))
+            .map(|target| target.action)
+    }
+
+    /// Deterministic hit-test for continuous touch-drag regions (reverse Z-order).
+    pub fn drag_hit_test(&self, pt: TouchPoint) -> Option<DragTarget> {
+        self.drag_targets
+            .iter()
+            .rev()
+            .find(|target| target.rect.contains_point(pt))
+            .copied()
     }
 }
 
@@ -525,8 +715,13 @@ mod tests {
         let _ = update(&mut model, UiMsg::TouchDown(k1_pt));
         assert_eq!(model.knobs()[0].value, 100);
 
-        // Mini-rack bar tap updates focused_rack cleanly.
-        let r3_pt = TouchPoint::new_clamped(120, 74);
+        // Dual-Pane Home left Racks 4x4 grid: tapping R03 updates focused_rack cleanly.
+        let home_plan = view(&model.snapshot());
+        let r3_pt = require_target_center(
+            &home_plan,
+            UiMsg::SelectMiniRack(RackId::from_const(2)),
+            "R03 tile on Dual-Pane Home",
+        );
         let _ = update(&mut model, UiMsg::TouchDown(r3_pt));
         assert_eq!(model.focus().focused_rack, RackId::from_const(2));
     }
@@ -536,21 +731,25 @@ mod tests {
         let mut model = AppModel::new();
         let home_plan = view(&model.snapshot());
 
-        // Hardware Pad 1 (idx 0) is bottom-left (x=4..199, y=350..414).
+        // Dual-Pane Home left pane = Racks 4x4 (R01 bottom-left at x=56, y=360).
         assert_eq!(
-            home_plan.hit_test(TouchPoint::new_clamped(50, 380)),
+            home_plan.hit_test(TouchPoint::new_clamped(56, 360)),
+            Some(UiMsg::SelectMiniRack(RackId::from_const(0)))
+        );
+        // Dual-Pane Home right pane = Tracks 4x4: Pad 1 (idx 0) bottom-left, Pad 16 (idx 15) top-right.
+        assert_eq!(
+            home_plan.hit_test(TouchPoint::new_clamped(454, 360)),
             Some(UiMsg::TapMatrixCell(0))
         );
-        // Hardware Pad 16 (idx 15) is top-right (x=601..796, y=146..210).
         assert_eq!(
-            home_plan.hit_test(TouchPoint::new_clamped(700, 175)),
+            home_plan.hit_test(TouchPoint::new_clamped(742, 155)),
             Some(UiMsg::TapMatrixCell(15))
         );
 
         // Tapping Pad 16 selects Track 16 (index 15).
         let _ = update(
             &mut model,
-            UiMsg::TouchDown(TouchPoint::new_clamped(700, 175)),
+            UiMsg::TouchDown(TouchPoint::new_clamped(742, 155)),
         );
         assert_eq!(model.focus().selected_track.get(), 15);
 
@@ -655,7 +854,9 @@ mod tests {
 
     fn plan_contains_text(plan: &RenderPlan, needle: &str) -> bool {
         plan.commands.iter().any(|cmd| match cmd {
-            DrawCmd::TextLabel { text, .. } => text.contains(needle),
+            DrawCmd::TextLabel { text, .. } | DrawCmd::StyledText { text, .. } => {
+                text.contains(needle)
+            }
             _ => false,
         })
     }
@@ -1597,17 +1798,21 @@ mod tests {
         assert!(plan_contains_text(&cal_ready, "LAG: 36 SMP"));
         assert!(plan_contains_text(&cal_ready, "PIN 133: 0 (LOCKED)"));
 
-        // Tap [RUN PING CAL] -> transitions to P6 CAL: PASS, CORR: -0.98, 180 DEG INV: OK.
-        let run_cal_pt = require_target_center(
-            &cal_ready,
+        // Tap [RUN PING CAL] -> emits real host RunProphet6PingCal effect (ZERO hardcoded -0.98!).
+        let run_cal_pt =
+            require_target_center(&cal_ready, UiMsg::RunProphet6PingCal, "[RUN PING CAL]");
+        let fx_ping = update(&mut model, UiMsg::TouchDown(run_cal_pt));
+        assert!(fx_ping.request_prophet6_ping_cal);
+
+        // Host measures real audio ping and feeds result into RunProphet6Calibration.
+        let _ = update(
+            &mut model,
             UiMsg::RunProphet6Calibration {
                 lag_samples: DEFAULT_PROPHET6_LAG_SAMPLES,
-                signed_corr: -0.98,
+                signed_corr: -0.96,
                 polarity_ok: true,
             },
-            "[RUN PING CAL]",
         );
-        let _ = update(&mut model, UiMsg::TouchDown(run_cal_pt));
         assert!(model.prophet6().calibration.calibrated);
         assert!(model.prophet6().calibration.inverted_polarity_ok);
         assert!(model.prophet6().pin133_locked_zero);
@@ -1616,7 +1821,7 @@ mod tests {
         assert_strict_band_and_zero_overlap(&cal_pass);
         assert!(plan_contains_text(&cal_pass, "P6 CAL: PASS"));
         assert!(plan_contains_text(&cal_pass, "LAG: 36 SMP"));
-        assert!(plan_contains_text(&cal_pass, "CORR: -0.98"));
+        assert!(plan_contains_text(&cal_pass, "CORR: -0.96"));
         assert!(plan_contains_text(&cal_pass, "180 DEG INV: OK"));
         assert!(plan_contains_text(&cal_pass, "PIN 133: 0 (LOCKED)"));
 
@@ -1692,6 +1897,599 @@ mod tests {
         assert_eq!(
             tc_plan.hit_test(TouchPoint::new_clamped(300, 200)),
             Some(UiMsg::StartTouchCal)
+        );
+    }
+
+    #[test]
+    fn wave2a_16ch_simultaneous_split_mixer_all_19_strips_and_fader_drag() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Mixer));
+        assert_eq!(ui.mixer_mode, MixerViewMode::Split);
+
+        let snap = model.snapshot();
+        let tel = TelemetrySnapshot::from_snapshot(&snap);
+        let plan = view_ui(&snap, &tel, &ui);
+        assert_strict_band_and_zero_overlap(&plan);
+
+        // Confirm ALL 16 Racks + ALL 16 Tracks + 3 Global Bus fader drag targets exist simultaneously (ZERO 1-8/9-16 paging!).
+        let rack_faders = plan
+            .drag_targets
+            .iter()
+            .filter(|d| matches!(d.kind, DragKind::RackFader(_)))
+            .count();
+        let track_faders = plan
+            .drag_targets
+            .iter()
+            .filter(|d| matches!(d.kind, DragKind::TrackFader { .. }))
+            .count();
+        let bus_faders = plan
+            .drag_targets
+            .iter()
+            .filter(|d| matches!(d.kind, DragKind::GlobalBusFader(_)))
+            .count();
+        assert_eq!(
+            rack_faders, 16,
+            "Split Mixer must render ALL 16 Racks simultaneously"
+        );
+        assert_eq!(
+            track_faders, 16,
+            "Split Mixer must render ALL 16 Tracks simultaneously"
+        );
+        assert_eq!(
+            bus_faders, 3,
+            "Split Mixer must render SND A, SND B, MST simultaneously"
+        );
+        assert!(
+            !plan_contains_text(&plan, "9-16"),
+            "ZERO 8-channel Mixer pagination allowed"
+        );
+
+        // Drag Rack 16 fader vertically -> real RackVolume update!
+        let r16_drag = plan
+            .drag_targets
+            .iter()
+            .find(|d| d.kind == DragKind::RackFader(RackId::from_const(15)))
+            .copied();
+        assert!(r16_drag.is_some());
+        if let Some(dt) = r16_drag {
+            let cx = (dt.rect.x + dt.rect.w as i16 / 2) as u16;
+            let top_y = dt.rect.y as u16 + 2;
+            let mid_y = (dt.rect.y + dt.rect.h as i16 / 2) as u16;
+            let _ = update_ui(
+                &mut model,
+                &mut ui,
+                UiMsg::TouchDown(TouchPoint::new_clamped(cx, mid_y)),
+            );
+            let _ = update_ui(
+                &mut model,
+                &mut ui,
+                UiMsg::TouchMove(TouchPoint::new_clamped(cx, top_y)),
+            );
+            let _ = update_ui(
+                &mut model,
+                &mut ui,
+                UiMsg::TouchUp(TouchPoint::new_clamped(cx, top_y)),
+            );
+            assert!(model.rack(RackId::from_const(15)).volume > 1.7);
+        }
+
+        // Verify zoom modes RACKS and TRACKS also show all 16 channels simultaneously with zero overlap.
+        for mode in [MixerViewMode::Racks, MixerViewMode::Tracks] {
+            let _ = update_ui(&mut model, &mut ui, UiMsg::SetMixerViewMode(mode));
+            let s = model.snapshot();
+            let t = TelemetrySnapshot::from_snapshot(&s);
+            let p = view_ui(&s, &t, &ui);
+            assert_strict_band_and_zero_overlap(&p);
+            let count = p
+                .drag_targets
+                .iter()
+                .filter(|d| matches!(d.kind, DragKind::RackFader(_) | DragKind::TrackFader { .. }))
+                .count();
+            assert_eq!(count, 16);
+        }
+    }
+
+    #[test]
+    fn wave2a_real_sequencer_motion_curve_euclid_adsr_lfo_keyboard_and_touch_strip() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let r0 = RackId::from_const(0);
+        let t0 = sp16_core::TrackId::from_const(0);
+
+        // 1. Sequencer: real TrackPatternData steps (zero fake step%4!), Motion curve drag, Euclid.
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Sequencer));
+        assert_eq!(
+            model
+                .track(r0, t0)
+                .pattern_or_default(0)
+                .active_step_count(),
+            0
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::ToggleSeqStep(3));
+        assert!(model.track(r0, t0).pattern_or_default(0).steps[3].active);
+        assert!(!model.track(r0, t0).pattern_or_default(0).steps[0].active);
+
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::SetSeqSubmode(SeqSubmode::Motion),
+        );
+        let seq_plan = view_ui(
+            &model.snapshot(),
+            &TelemetrySnapshot::from_snapshot(&model.snapshot()),
+            &ui,
+        );
+        assert_strict_band_and_zero_overlap(&seq_plan);
+        let motion_drag = seq_plan
+            .drag_targets
+            .iter()
+            .find(|d| matches!(d.kind, DragKind::MotionCurveLane { .. }))
+            .copied();
+        assert!(motion_drag.is_some());
+        if let Some(md) = motion_drag {
+            let pt = TouchPoint::new_clamped((md.rect.x + 20) as u16, (md.rect.y + 8) as u16);
+            let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(pt));
+            let _ = update_ui(&mut model, &mut ui, UiMsg::TouchUp(pt));
+            assert!(model.track(r0, t0).pattern_or_default(0).motion_enabled[0]);
+        }
+
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::SetSeqSubmode(SeqSubmode::Euclid),
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::ApplyEuclidean);
+        assert_eq!(
+            model
+                .track(r0, t0)
+                .pattern_or_default(0)
+                .active_step_count(),
+            5
+        );
+
+        // 2. TrackView: real PCM Waveform, ADSR graph drag, LFO 8-shape graph, all DSP visualizers + K1..K6 KnobArcs.
+        model.dispatch(Command::SetTrackWaveformPeaks {
+            rack: r0,
+            track: t0,
+            peaks: vec![(-60, 80); 64],
+        });
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::TrackView));
+        let src_plan = view_ui(
+            &model.snapshot(),
+            &TelemetrySnapshot::from_snapshot(&model.snapshot()),
+            &ui,
+        );
+        assert_strict_band_and_zero_overlap(&src_plan);
+        assert!(src_plan
+            .commands
+            .iter()
+            .any(|c| matches!(c, DrawCmd::Waveform { .. })));
+        assert_eq!(
+            src_plan
+                .commands
+                .iter()
+                .filter(|c| matches!(c, DrawCmd::FooterSlider { .. }))
+                .count(),
+            6
+        );
+        assert_eq!(
+            src_plan
+                .commands
+                .iter()
+                .filter(|c| matches!(c, DrawCmd::KnobArc { .. }))
+                .count(),
+            0
+        );
+
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::SelectTrackChainNode(TrackChainNode::Adsr),
+        );
+        let adsr_plan = view_ui(
+            &model.snapshot(),
+            &TelemetrySnapshot::from_snapshot(&model.snapshot()),
+            &ui,
+        );
+        assert_strict_band_and_zero_overlap(&adsr_plan);
+        assert!(adsr_plan
+            .commands
+            .iter()
+            .any(|c| matches!(c, DrawCmd::Polyline { .. })));
+
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::SelectTrackChainNode(TrackChainNode::Lfo),
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::CycleLfoShape);
+        let lfo_plan = view_ui(
+            &model.snapshot(),
+            &TelemetrySnapshot::from_snapshot(&model.snapshot()),
+            &ui,
+        );
+        assert_strict_band_and_zero_overlap(&lfo_plan);
+        assert!(lfo_plan
+            .commands
+            .iter()
+            .any(|c| matches!(c, DrawCmd::Polyline { .. })));
+
+        // 3. Hierarchical SampleBrowser + On-Screen SoftwareKeyboard search!
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenSampleBrowser);
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::OpenKeyboard(KeyboardTarget::BrowserSearch),
+        );
+        let kb_plan = view_ui(
+            &model.snapshot(),
+            &TelemetrySnapshot::from_snapshot(&model.snapshot()),
+            &ui,
+        );
+        assert_strict_band_and_zero_overlap(&kb_plan);
+        for ch in ['k', 'i', 'c', 'k'] {
+            let _ = update_ui(&mut model, &mut ui, UiMsg::KeyboardChar(ch));
+        }
+        let _ = update_ui(&mut model, &mut ui, UiMsg::KeyboardSubmit);
+        assert!(!ui.keyboard.open);
+        assert_eq!(model.sample_browser().search_query, "kick");
+
+        // 4. Touch Strip screen + live ribbon drag!
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenTouchStripScreen);
+        let ts_plan = view_ui(
+            &model.snapshot(),
+            &TelemetrySnapshot::from_snapshot(&model.snapshot()),
+            &ui,
+        );
+        assert_strict_band_and_zero_overlap(&ts_plan);
+        assert!(ts_plan
+            .drag_targets
+            .iter()
+            .any(|d| d.kind == DragKind::TouchStripBar));
+
+        // 5. Utility -> Projects, Offline Render, CLAP Rescan!
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Utility));
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::SelectUtilityTab(UtilityTab::StorageUsb),
+        );
+        for sv in [
+            UtilityStorageSubView::Projects,
+            UtilityStorageSubView::OfflineRender,
+        ] {
+            let _ = update_ui(&mut model, &mut ui, UiMsg::SetUtilityStorageSubView(sv));
+            let p = view_ui(
+                &model.snapshot(),
+                &TelemetrySnapshot::from_snapshot(&model.snapshot()),
+                &ui,
+            );
+            assert_strict_band_and_zero_overlap(&p);
+        }
+        let fx_render = update_ui(&mut model, &mut ui, UiMsg::StartOfflineRender);
+        assert!(fx_render.request_offline_render);
+
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::SelectUtilityTab(UtilityTab::PluginsClap),
+        );
+        let fx_rescan = update_ui(&mut model, &mut ui, UiMsg::RescanClapPlugins);
+        assert!(fx_rescan.request_clap_rescan);
+    }
+
+    #[test]
+    fn wave2a_plock_cards_toggle_and_dualsplit_home_mute_symmetry_and_idle_redraw() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let r0 = RackId::from_const(0);
+        let r1 = RackId::from_const(1);
+        let t0 = sp16_core::TrackId::from_const(0);
+
+        // 1. P-Lock card tap toggles real step.p_locks[i] via Command::SetStepPLock!
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Sequencer));
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::SetSeqSubmode(SeqSubmode::PLocks),
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectSeqStep(2));
+        let plock_plan = view_ui(
+            &model.snapshot(),
+            &TelemetrySnapshot::from_snapshot(&model.snapshot()),
+            &ui,
+        );
+        assert_strict_band_and_zero_overlap(&plock_plan);
+        let p0_pt = require_target_center(
+            &plock_plan,
+            UiMsg::ToggleStepPLock {
+                step: 2,
+                param_idx: 0,
+            },
+            "P-Lock card 0",
+        );
+        assert_eq!(
+            model.track(r0, t0).pattern_or_default(0).steps[2].p_locks[0],
+            None
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(p0_pt));
+        assert_eq!(
+            model.track(r0, t0).pattern_or_default(0).steps[2].p_locks[0],
+            Some(0.75)
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(p0_pt));
+        assert_eq!(
+            model.track(r0, t0).pattern_or_default(0).steps[2].p_locks[0],
+            None
+        );
+
+        // 2. DualSplit Home PadMode::Mute symmetry: left Rack tiles mute Racks, right Track tiles mute Tracks!
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Home));
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::Surface(sp16_core::SurfaceAction::ToggleMuteMode),
+        );
+        assert_eq!(model.focus().pad_mode, PadMode::Mute);
+        let mute_home = view_ui(
+            &model.snapshot(),
+            &TelemetrySnapshot::from_snapshot(&model.snapshot()),
+            &ui,
+        );
+        assert_strict_band_and_zero_overlap(&mute_home);
+        let r2_mute_pt = require_target_center(
+            &mute_home,
+            UiMsg::ToggleRackMute(r1),
+            "DualSplit Home Rack 2 mute target",
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(r2_mute_pt));
+        assert!(model.rack(r1).mute);
+
+        // 3. Honest full_redraw: stateless view(&snap) & steady-state view_ui() emit full_redraw == false
+        //    so FrameDiff can skip idle frames and compute minimal dirty rects!
+        let steady_plan = view(&model.snapshot());
+        assert!(!steady_plan.full_redraw);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TogglePlay);
+        let steady_ui_plan = view_ui(
+            &model.snapshot(),
+            &TelemetrySnapshot::from_snapshot(&model.snapshot()),
+            &ui,
+        );
+        assert!(!steady_ui_plan.full_redraw);
+    }
+
+    #[test]
+    fn polish_pass_global_bus_mixer_adsr_home_and_browser_labels() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::default();
+
+        // 1 & 2. Mixer global bus labels (`S-A`, `S-B`, `MST`) and dedicated GlobalBusFader drag
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Mixer));
+        let mix_snap = model.snapshot();
+        let mix_plan = view_ui(&mix_snap, &TelemetrySnapshot::from_snapshot(&mix_snap), &ui);
+        assert!(plan_contains_text(&mix_plan, "S-A"));
+        assert!(plan_contains_text(&mix_plan, "S-B"));
+        assert!(plan_contains_text(&mix_plan, "MST"));
+        assert!(!plan_contains_text(&mix_plan, "SND A"));
+        assert!(!plan_contains_text(&mix_plan, "SND B"));
+
+        let knob0_before = model.knobs()[0].value;
+        for (bus, expected_idx) in [
+            (GlobalBusId::SendA, 0u8),
+            (GlobalBusId::SendB, 1u8),
+            (GlobalBusId::Master, 2u8),
+        ] {
+            let dt = mix_plan
+                .drag_targets
+                .iter()
+                .find(|d| d.kind == DragKind::GlobalBusFader(bus))
+                .copied();
+            assert!(dt.is_some());
+            if let Some(target) = dt {
+                let cx = (target.rect.x + target.rect.w as i16 / 2) as u16;
+                let y_down = (target.rect.y + target.rect.h as i16 / 2) as u16;
+                let y_move = (target.rect.y + target.rect.h as i16 - 4) as u16;
+                let _ = update_ui(
+                    &mut model,
+                    &mut ui,
+                    UiMsg::TouchDown(TouchPoint::new_clamped(cx, y_down)),
+                );
+                let _ = update_ui(
+                    &mut model,
+                    &mut ui,
+                    UiMsg::TouchMove(TouchPoint::new_clamped(cx, y_move)),
+                );
+                let _ = update_ui(
+                    &mut model,
+                    &mut ui,
+                    UiMsg::TouchUp(TouchPoint::new_clamped(cx, y_move)),
+                );
+                let cur = match expected_idx {
+                    0 => model.send_a_vol(),
+                    1 => model.send_b_vol(),
+                    _ => model.master_vol(),
+                };
+                assert!(
+                    cur < 25,
+                    "bus {expected_idx} should drag near bottom, got {cur}"
+                );
+            }
+        }
+        assert_eq!(
+            model.knobs()[0].value,
+            knob0_before,
+            "GlobalBusFader must never mutate Home knob 0"
+        );
+
+        // 3. ADSR graph reserves top 26 px for caption; A/H/D/S badges sit >= graph.y + 30 even at sustain == 100%
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::TrackView));
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::SelectTrackChainNode(TrackChainNode::Adsr),
+        );
+        let mut adsr = model.track(RackId::ZERO, sp16_core::TrackId::ZERO).adsr;
+        adsr.sustain = 1.0;
+        model.dispatch(Command::SetTrackAdsr {
+            rack: RackId::ZERO,
+            track: sp16_core::TrackId::ZERO,
+            adsr,
+        });
+        let adsr_snap = model.snapshot();
+        let adsr_plan = view_ui(
+            &adsr_snap,
+            &TelemetrySnapshot::from_snapshot(&adsr_snap),
+            &ui,
+        );
+        let adsr_graph = adsr_plan
+            .drag_targets
+            .iter()
+            .find(|d| d.kind == DragKind::AdsrGraph)
+            .map(|d| d.rect);
+        assert!(adsr_graph.is_some());
+        if let Some(g) = adsr_graph {
+            let mut found_badges = 0u8;
+            for cmd in &adsr_plan.commands {
+                if let DrawCmd::StyledText { rect, text, .. } = cmd {
+                    if matches!(text.as_str(), "A" | "H" | "D" | "S" | "R") {
+                        found_badges += 1;
+                        assert!(
+                            rect.y >= g.y + 30,
+                            "ADSR badge {text} at y={} must be >= graph.y+30 ({})",
+                            rect.y,
+                            g.y + 30
+                        );
+                    }
+                }
+            }
+            assert_eq!(found_badges, 5);
+        }
+
+        // 4. Home DualSplit right-pane track name rect leaves clean breathing room before right-edge stereo VU meter
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Home));
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::SetHomeViewMode(HomeViewMode::DualSplit),
+        );
+        model.dispatch(Command::SetTrackSample {
+            rack: RackId::ZERO,
+            track: sp16_core::TrackId::from_const(3),
+            sample_id: Some("samples/HAT_CLOSED_LONG.wav".to_owned()),
+        });
+        let home_snap = model.snapshot();
+        let home_plan = view_ui(
+            &home_snap,
+            &TelemetrySnapshot::from_snapshot(&home_snap),
+            &ui,
+        );
+        let name_rect = home_plan.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::StyledText { rect, text, .. } if text.starts_with("HAT_CLOSE") => Some(*rect),
+            _ => None,
+        });
+        assert!(name_rect.is_some());
+        if let Some(nr) = name_rect {
+            // Tile width 92 -> meter starts at tile_x + 83; text rect starts at tile_x + 4, width 64 -> right = tile_x + 68 (15 px clear!)
+            assert_eq!(nr.w, 64);
+        }
+
+        // 5. SampleBrowser K1 VOLUME renders crisp "EMMC" / "USB" (never truncated "INTERNAL")
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenSampleBrowser);
+        let br_snap = model.snapshot();
+        let br_plan = view_ui(&br_snap, &TelemetrySnapshot::from_snapshot(&br_snap), &ui);
+        assert!(plan_contains_text(&br_plan, "EMMC"));
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::SetBrowserStorageRoot(sp16_model::BrowserStorageRoot::Usb),
+        );
+        let br_usb_snap = model.snapshot();
+        let br_usb_plan = view_ui(
+            &br_usb_snap,
+            &TelemetrySnapshot::from_snapshot(&br_usb_snap),
+            &ui,
+        );
+        assert!(plan_contains_text(&br_usb_plan, "USB"));
+    }
+
+    #[test]
+    fn sixteen_ui_console_chrome_footer_and_mixer_primitives() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        model.dispatch(Command::TogglePlay);
+
+        // 1. Home: 2-row 52 px chrome includes Document icon + 6 FooterSlider columns + 0 KnobArc circles
+        let home_snap = model.snapshot();
+        let home_plan = view_ui(
+            &home_snap,
+            &TelemetrySnapshot::from_snapshot(&home_snap),
+            &ui,
+        );
+        assert_strict_band_and_zero_overlap(&home_plan);
+        assert!(home_plan.commands.iter().any(|c| matches!(
+            c,
+            DrawCmd::Icon {
+                icon: UiIcon::Document,
+                ..
+            }
+        )));
+        assert_eq!(
+            home_plan
+                .commands
+                .iter()
+                .filter(|c| matches!(c, DrawCmd::FooterSlider { .. }))
+                .count(),
+            6
+        );
+        assert_eq!(
+            home_plan
+                .commands
+                .iter()
+                .filter(|c| matches!(c, DrawCmd::KnobArc { .. }))
+                .count(),
+            0
+        );
+        assert!(!plan_contains_text(&home_plan, "K1 "));
+        assert!(!plan_contains_text(&home_plan, "R01 R01"));
+
+        // 2. Split Mixer emits 35 ConsoleFader (16 Racks + 16 Tracks + 3 Global),
+        //    70 LedMeter (dual L/R per channel), 32 MiniRingKnob (16 S + 16 P), and 6 FooterSlider
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Mixer));
+        let mix_snap = model.snapshot();
+        let mix_plan = view_ui(&mix_snap, &TelemetrySnapshot::from_snapshot(&mix_snap), &ui);
+        assert_strict_band_and_zero_overlap(&mix_plan);
+        assert_eq!(
+            mix_plan
+                .commands
+                .iter()
+                .filter(|c| matches!(c, DrawCmd::ConsoleFader { .. }))
+                .count(),
+            35
+        );
+        assert_eq!(
+            mix_plan
+                .commands
+                .iter()
+                .filter(|c| matches!(c, DrawCmd::LedMeter { .. }))
+                .count(),
+            70
+        );
+        assert_eq!(
+            mix_plan
+                .commands
+                .iter()
+                .filter(|c| matches!(c, DrawCmd::MiniRingKnob { .. }))
+                .count(),
+            32
+        );
+        assert_eq!(
+            mix_plan
+                .commands
+                .iter()
+                .filter(|c| matches!(c, DrawCmd::FooterSlider { .. }))
+                .count(),
+            6
         );
     }
 }

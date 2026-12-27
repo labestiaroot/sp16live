@@ -28,6 +28,7 @@ use crate::m1::{
 };
 use crate::m2::{run_m2_workflows, REQUIRED_M2_PNGS};
 use crate::m3::{run_m3_workflows, DEFAULT_SOAK_BLOCKS, REQUIRED_M3_PNGS};
+use crate::w3::{run_w3_workflows, REQUIRED_W3_PNGS};
 use crate::wav::{verify_wav_stereo_pcm16, write_wav_stereo_f32, WavStats, WAV_SAMPLE_RATE_HZ};
 
 const SMOKE_AUDIO_FRAMES: usize = 22_050; // 0.5 s @ 44.1 kHz
@@ -830,6 +831,9 @@ fn verify_distinct_pngs(
     if scope.includes_m3() {
         required.extend_from_slice(&REQUIRED_M3_PNGS);
     }
+    if scope.includes_w3() {
+        required.extend_from_slice(&REQUIRED_W3_PNGS);
+    }
 
     if captured.len() != required.len() {
         return Err(format!(
@@ -882,10 +886,11 @@ pub fn run_headless_smoke_with_options(
     let expected_png_cap = REQUIRED_SCREEN_PNGS.len()
         + REQUIRED_M1_PNGS.len()
         + REQUIRED_M2_PNGS.len()
-        + REQUIRED_M3_PNGS.len();
+        + REQUIRED_M3_PNGS.len()
+        + REQUIRED_W3_PNGS.len();
     let mut captured: Vec<(String, Vec<u8>)> = Vec::with_capacity(expected_png_cap);
-    let mut workflows: Vec<WorkflowRecord> = Vec::with_capacity(18);
-    let mut wav_artifacts: Vec<WavArtifactReport> = Vec::with_capacity(9);
+    let mut workflows: Vec<WorkflowRecord> = Vec::with_capacity(22);
+    let mut wav_artifacts: Vec<WavArtifactReport> = Vec::with_capacity(11);
     let mut config_path: Option<PathBuf> = None;
     let mut bundle_path: Option<PathBuf> = None;
     let mut prj_dir: Option<PathBuf> = None;
@@ -961,6 +966,12 @@ pub fn run_headless_smoke_with_options(
         prj_dir = Some(m3_res.prj_dir);
         recorded_soak_blocks = Some(m3_res.soak_blocks);
         rss_bytes = Some(m3_res.rss_bytes);
+    }
+
+    if scope.includes_w3() {
+        let w3_res = run_w3_workflows(out_dir, &mut captured)?;
+        workflows.extend(w3_res.workflows);
+        wav_artifacts.extend(w3_res.wav_artifacts);
     }
 
     let png_files = verify_distinct_pngs(&captured, scope)?;

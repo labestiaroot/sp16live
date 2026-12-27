@@ -4,6 +4,7 @@ mod m1;
 mod m2;
 mod m3;
 mod smoke;
+mod w3;
 mod wav;
 
 use std::env;
@@ -21,6 +22,7 @@ pub use smoke::{
     default_out_dir, run_headless_smoke, run_headless_smoke_with_options,
     run_headless_smoke_with_scope, SmokeReport, REQUIRED_SCREEN_PNGS,
 };
+pub use w3::{REQUIRED_W3_PNGS, REQUIRED_W3_WAVS};
 pub use wav::{encode_wav_stereo_f32, verify_wav_stereo_pcm16, write_wav_stereo_f32, WavStats};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -305,7 +307,7 @@ mod tests {
     }
 
     #[test]
-    fn headless_smoke_wf01_to_wf18_generates_verified_artifacts() {
+    fn headless_smoke_wf01_to_wf22_generates_verified_artifacts() {
         let pid = std::process::id();
         let seq = SMOKE_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = env::temp_dir().join(format!("sp16_sim_unit_smoke_all_{pid}_{seq}"));
@@ -314,20 +316,24 @@ mod tests {
         assert!(res.is_ok(), "run_headless_smoke failed: {:?}", res.err());
         if let Ok(report) = res {
             assert_eq!(report.scope, WorkflowScope::All);
-            assert_eq!(report.workflows.len(), 18);
+            assert_eq!(report.workflows.len(), 22);
             assert_eq!(
                 report.png_files.len(),
                 REQUIRED_SCREEN_PNGS.len()
                     + REQUIRED_M1_PNGS.len()
                     + REQUIRED_M2_PNGS.len()
                     + REQUIRED_M3_PNGS.len()
+                    + REQUIRED_W3_PNGS.len()
             );
-            assert_eq!(report.png_files.len(), 25);
+            assert_eq!(report.png_files.len(), 33);
             assert_eq!(
                 report.wav_artifacts.len(),
-                1 + REQUIRED_M1_WAVS.len() + REQUIRED_M2_WAVS.len() + REQUIRED_M3_WAVS.len()
+                1 + REQUIRED_M1_WAVS.len()
+                    + REQUIRED_M2_WAVS.len()
+                    + REQUIRED_M3_WAVS.len()
+                    + REQUIRED_W3_WAVS.len()
             );
-            assert_eq!(report.wav_artifacts.len(), 9);
+            assert_eq!(report.wav_artifacts.len(), 11);
             assert!(report.wav_path.is_file());
             assert!(report.config_path.as_ref().is_some_and(|p| p.is_file()));
             assert!(report.bundle_path.as_ref().is_some_and(|p| p.is_dir()));
@@ -346,6 +352,7 @@ mod tests {
                 .chain(REQUIRED_M1_PNGS.iter())
                 .chain(REQUIRED_M2_PNGS.iter())
                 .chain(REQUIRED_M3_PNGS.iter())
+                .chain(REQUIRED_W3_PNGS.iter())
             {
                 assert!(dir.join(name).is_file(), "missing PNG {name}");
             }
@@ -353,18 +360,19 @@ mod tests {
                 .iter()
                 .chain(REQUIRED_M2_WAVS.iter())
                 .chain(REQUIRED_M3_WAVS.iter())
+                .chain(REQUIRED_W3_WAVS.iter())
             {
                 assert!(dir.join(name).is_file(), "missing WAV {name}");
             }
             let report_text = fs::read_to_string(&report.report_json_path);
             assert!(report_text.is_ok());
             if let Ok(json) = report_text {
-                assert!(json.contains("\"passed_workflows\": 18"));
-                assert!(json.contains("\"workflow_range\": \"WF-01..WF-18\""));
+                assert!(json.contains("\"passed_workflows\": 22"));
+                assert!(json.contains("\"workflow_range\": \"WF-01..WF-22\""));
                 assert!(json.contains("\"id\": \"WF-01\""));
-                assert!(json.contains("\"id\": \"WF-12\""));
-                assert!(json.contains("\"id\": \"WF-17\""));
                 assert!(json.contains("\"id\": \"WF-18\""));
+                assert!(json.contains("\"id\": \"WF-19\""));
+                assert!(json.contains("\"id\": \"WF-22\""));
             }
         }
 
@@ -372,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn headless_smoke_supports_m0_m1_m2_and_m3_scoped_runs() {
+    fn headless_smoke_supports_m0_m1_m2_m3_and_w3_scoped_runs() {
         let pid = std::process::id();
         let seq_m0 = SMOKE_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir_m0 = env::temp_dir().join(format!("sp16_sim_unit_m0_{pid}_{seq_m0}"));
@@ -426,5 +434,17 @@ mod tests {
             assert!(dir_m3.join("w2g-v1-report.json").is_file());
         }
         let _ = fs::remove_dir_all(&dir_m3);
+
+        let seq_w3 = SMOKE_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir_w3 = env::temp_dir().join(format!("sp16_sim_unit_w3_{pid}_{seq_w3}"));
+        let w3 = run_headless_smoke_with_scope(&dir_w3, WorkflowScope::W3);
+        assert!(w3.is_ok(), "w3 scope failed: {:?}", w3.err());
+        if let Ok(rep) = w3 {
+            assert_eq!(rep.workflows.len(), 4);
+            assert_eq!(rep.png_files.len(), REQUIRED_W3_PNGS.len());
+            assert_eq!(rep.wav_artifacts.len(), REQUIRED_W3_WAVS.len());
+            assert!(rep.report_json_path.is_file());
+        }
+        let _ = fs::remove_dir_all(&dir_w3);
     }
 }

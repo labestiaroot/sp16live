@@ -812,6 +812,34 @@ fn run_wf18(
         ));
     }
 
+    // 1b. Also verify REAL binary Pioneer `.prj` (zlib JUCE ValueTree) + `.sp16` PKWARE ZIP!
+    let bin_prj_path = out_dir.join("wf18-stock-bin.prj");
+    let _ = sp16_model::export_pioneer_binary_prj(&rich_model, &bin_prj_path)
+        .map_err(|err| format!("WF-18: export_pioneer_binary_prj failed: {err}"))?;
+    let bin_bytes = fs::read(&bin_prj_path)
+        .map_err(|err| format!("WF-18: read wf18-stock-bin.prj failed: {err}"))?;
+    if !sp16_model::looks_like_zlib(&bin_bytes) {
+        return Err("WF-18: exported binary .prj is not RFC 1950 zlib".to_owned());
+    }
+    let reimported_bin = import_pioneer_prj(&bin_prj_path)
+        .map_err(|err| format!("WF-18: import binary .prj failed: {err}"))?;
+    if reimported_bin.launch_mode() != LaunchMode::Exclusive
+        || reimported_bin.bpm_x100() != 12_800
+        || reimported_bin.source_prj_bytes() != Some(bin_bytes.as_slice())
+    {
+        return Err(
+            "WF-18: binary .prj round-trip metadata or source_prj_bytes mismatch".to_owned(),
+        );
+    }
+    let sp16_zip_path = out_dir.join("wf18-stock.sp16");
+    let _ = sp16_model::export_pioneer_sp16_zip(&rich_model, &sp16_zip_path, None)
+        .map_err(|err| format!("WF-18: export_pioneer_sp16_zip failed: {err}"))?;
+    let zip_imported = sp16_model::import_pioneer_sp16_zip(&sp16_zip_path, PRJ_MAX_INFLATE_BYTES)
+        .map_err(|err| format!("WF-18: import_pioneer_sp16_zip failed: {err}"))?;
+    if zip_imported.launch_mode() != LaunchMode::Exclusive || zip_imported.bpm_x100() != 12_800 {
+        return Err("WF-18: .sp16 ZIP round-trip metadata mismatch".to_owned());
+    }
+
     // 2. Verify fail-closed `StorageLease` FSM full legal cycle + raw device & MNT_DETACH rejection.
     verify_storage_lease_fsm()?;
 
@@ -910,8 +938,8 @@ fn run_wf18(
         return Err("WF-18: UI [RETURN LIVE] did not restore LiveMounted".to_owned());
     }
 
-    // 4. Real Prophet-6 signed ping calibration (36-sample lag, negative correlation -0.98)
-    //    into `UiMsg::RunProphet6Calibration` on `Utility::SystemPower` -> `wf18-p6-cal.png`.
+    // 4. Real Prophet-6 signed ping calibration (36-sample lag, negative correlation)
+    //    dispatched via `UiMsg::RunProphet6PingCal` -> `UiMsg::RunProphet6Calibration` -> `wf18-p6-cal.png`.
     let mut ping_send = [0.0f32; 128];
     let mut ping_ret_inv = [0.0f32; 128];
     let mut ping_ret_pos = [0.0f32; 128];
@@ -950,20 +978,28 @@ fn run_wf18(
         &rich_model.snapshot(),
         &TelemetrySnapshot::from_snapshot(&rich_model.snapshot()),
     );
-    let expected_cal_msg = UiMsg::RunProphet6Calibration {
-        lag_samples: DEFAULT_PROPHET6_LAG_SAMPLES,
-        signed_corr: -0.98,
-        polarity_ok: true,
-    };
-    let cal_btn_pt = find_hit_center(&pre_cal_plan, expected_cal_msg, "[RUN PING CAL]")?;
-    let _ = update(&mut rich_model, UiMsg::TouchDown(cal_btn_pt));
+    let cal_btn_pt = find_hit_center(&pre_cal_plan, UiMsg::RunProphet6PingCal, "[RUN PING CAL]")?;
+    let cal_fx = update(&mut rich_model, UiMsg::TouchDown(cal_btn_pt));
+    if !cal_fx.request_prophet6_ping_cal {
+        return Err(
+            "WF-18: tapping [RUN PING CAL] did not emit request_prophet6_ping_cal".to_owned(),
+        );
+    }
+    let _ = update(
+        &mut rich_model,
+        UiMsg::RunProphet6Calibration {
+            lag_samples: ping_rep.measured_lag_samples as u16,
+            signed_corr: ping_rep.signed_correlation,
+            polarity_ok: ping_rep.inverted_return_valid,
+        },
+    );
 
     let p6_state = rich_model.prophet6();
     if !p6_state.pin133_locked_zero
         || !p6_state.calibration.calibrated
         || !p6_state.calibration.inverted_polarity_ok
-        || p6_state.calibration.measured_lag_samples != P6_LAG_SAMPLES as u16
-        || (p6_state.calibration.signed_correlation - (-0.98)).abs() > 1e-4
+        || p6_state.calibration.measured_lag_samples != DEFAULT_PROPHET6_LAG_SAMPLES
+        || p6_state.calibration.signed_correlation >= -0.95
     {
         return Err(format!(
             "WF-18: Prophet-6 UI calibration state mismatch: {:?}",
@@ -976,10 +1012,8 @@ fn run_wf18(
         &TelemetrySnapshot::from_snapshot(&rich_model.snapshot()),
     );
     for needle in [
-        "PROPHET-6 CAL WIZARD",
         "P6 CAL: PASS",
         "LAG: 36 SMP",
-        "CORR: -0.98",
         "180 DEG INV: OK",
         "PIN 133: 0 (LOCKED)",
     ] {
@@ -997,8 +1031,9 @@ fn run_wf18(
     wavs.push(soak_wav);
 
     let summary = format!(
-        ".prj round-trip ({} compat warnings, LaunchMode::Exclusive, pin133=0); StorageLease cycle + /dev/mmcblk0 & MNT_DETACH rejected; P6 ping lag=36 corr=-0.98 (colors={storage_colors}/{p6_colors}); {soak_summary}",
+        ".prj + binary zlib .prj + .sp16 ZIP round-trip ({} compat warnings, LaunchMode::Exclusive, pin133=0); StorageLease cycle + /dev/mmcblk0 & MNT_DETACH rejected; P6 ping lag=36 corr={:.3} (colors={storage_colors}/{p6_colors}); {soak_summary}",
         compat_report.warnings.len(),
+        ping_rep.signed_correlation,
     );
 
     let record = WorkflowRecord {

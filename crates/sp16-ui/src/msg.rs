@@ -1,19 +1,25 @@
 //! Pure Elm/TEA messages (`UiMsg`), side-effect descriptors (`UiEffects`),
-//! and state transition reducer (`update`).
+//! interactive transient UI state (`UiState`), and state transition reducers
+//! (`update`, `update_ui`).
 
 use sp16_core::{
     PadMode, RackId, RackLayer, RawTouchSample, ScreenId, SoundTarget, SurfaceAction, TouchPoint,
     TrackId, RACK_COUNT, TRACK_COUNT,
 };
 use sp16_model::{
-    AlsaBufferFrames, AppModel, Command, ContextAction, FxCategoryChip, FxDescriptorId,
-    FxPickerTab, FxSlotTarget, HeaderTelemetryMode, LaunchMode, MixerLevel, OutputRoute,
-    PatternLaunchScope, PrjCompatReport, Prophet6Owner, Prophet6State, TouchCalState, UtilityTab,
-    MAX_PATTERN_INDEX, MAX_PATTERN_LENGTH, MAX_SECTION_BARS, MAX_VOLUME, MIN_PATTERN_LENGTH,
-    MIN_SECTION_BARS, MIN_VOLUME, PROPHET6_PARAM_COUNT, TRACK_FX_SLOT_COUNT,
+    AlsaBufferFrames, AppModel, AppSnapshot, BrowserSortOrder, BrowserStorageRoot, ChordMode,
+    Command, ContextAction, FxCategoryChip, FxDescriptorId, FxPickerTab, FxPreset, FxSlotTarget,
+    HeaderTelemetryMode, LaunchMode, LfoDest, LfoMode, LfoShape, MixerLevel, ModSource,
+    OutputRoute, PatternLaunchScope, PrjCompatReport, ProjectBrowserAction, Prophet6Owner,
+    Prophet6State, RenderBitDepth, RenderMode, RenderTailMode, ScaleType, StepKind, StretchMode,
+    TouchCalState, TouchStripMode, TrigCondition, UtilityTab, MAX_PATTERN_INDEX,
+    MAX_PATTERN_LENGTH, MAX_SECTION_BARS, MAX_VOLUME, MIN_PATTERN_LENGTH, MIN_SECTION_BARS,
+    MIN_VOLUME, MOTION_LANE_COUNT, PROPHET6_PARAM_COUNT, TRACK_FX_SLOT_COUNT,
 };
 
-/// Declarative host side effects returned by pure `update()`.
+use crate::RectI16;
+
+/// Declarative host side effects returned by pure `update()` / `update_ui()`.
 ///
 /// `sp16-ui` never performs filesystem, hardware, or audio I/O directly; callers
 /// (`sp16-app` / `sp16-sim`) inspect `UiEffects` and execute the requested action.
@@ -29,6 +35,18 @@ pub struct UiEffects {
     pub request_prj_import: bool,
     /// Requests Pioneer stock `.prj` export to host storage (`WF-18`).
     pub request_prj_export: bool,
+    /// Requests a real audio ping-correlation measurement through Prophet-6 AFS.
+    pub request_prophet6_ping_cal: bool,
+    /// Requests host CLAP plugin filesystem discovery + out-of-process ABI probe.
+    pub request_clap_rescan: bool,
+    /// Requests host offline stem/master WAV render using `model.offline_render()`.
+    pub request_offline_render: bool,
+    /// Requests atomic `.sixteen` CBOR v2 project bundle save.
+    pub request_project_save: bool,
+    /// Requests host filesystem scan refresh for `SampleBrowser`.
+    pub request_browser_refresh: bool,
+    /// Requests host USB mount/device rescan.
+    pub request_usb_rescan: bool,
 }
 
 /// Focused module along the Track View 6-node horizontal signal chain (`PRD §7.2`).
@@ -102,19 +120,217 @@ impl TrackChainNode {
     }
 }
 
-/// Pure Elm/TEA message space covering resistive touch, hardware surface actions,
-/// persistent chrome navigation, M1 workflows (`WF-04..WF-12`), utility settings,
-/// touch calibration, and power sheet.
+/// Dual-Layer Mixer layout mode (`SPLIT` is the flagship default).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum MixerViewMode {
+    /// Simultaneous Top Racks + Bottom Focused Rack Tracks + Full-Height Send A/B/Master.
+    #[default]
+    Split,
+    /// Full-height surgical Racks 1-16 faders.
+    Racks,
+    /// Full-height surgical Focused Rack Tracks 1-16 faders.
+    Tracks,
+}
+
+/// Home / Perform sub-layout selector (`DualSplit` matches flagship dual-pane Racks+Tracks).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum HomeViewMode {
+    #[default]
+    DualSplit,
+    Tracks4x4,
+    Racks4x4,
+    PerfStrip,
+}
+
+/// Step Sequencer bottom inspector mode.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum SeqSubmode {
+    #[default]
+    Steps,
+    PLocks,
+    Motion,
+    Euclid,
+}
+
+/// Utility -> Storage & Projects subview selector.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum UtilityStorageSubView {
+    #[default]
+    StorageUsb,
+    Projects,
+    OfflineRender,
+}
+
+/// Target binding for the on-screen `SoftwareKeyboard` modal sheet.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum KeyboardTarget {
+    BrowserSearch,
+    ProjectSaveAs,
+    ProjectNew,
+    RenameTrack,
+    RenameRack,
+}
+
+impl KeyboardTarget {
+    #[inline]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::BrowserSearch => "SEARCH SAMPLES",
+            Self::ProjectSaveAs => "SAVE PROJECT AS",
+            Self::ProjectNew => "NEW PROJECT NAME",
+            Self::RenameTrack => "RENAME TRACK",
+            Self::RenameRack => "RENAME RACK",
+        }
+    }
+}
+
+/// On-screen touch QWERTY keyboard state.
+#[derive(Clone, Eq, PartialEq, Debug, Default)]
+pub struct SoftwareKeyboardState {
+    pub open: bool,
+    pub target: Option<KeyboardTarget>,
+    pub buffer: String,
+    pub uppercase: bool,
+}
+
+/// Global bus identifier for fader dragging and level adjustments.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum GlobalBusId {
+    SendA,
+    SendB,
+    Master,
+}
+
+/// Continuous touch-drag surface identifier (`TouchDown` -> `TouchMove` -> `TouchUp`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum DragKind {
+    RackFader(RackId),
+    TrackFader { rack: RackId, track: TrackId },
+    GlobalBusFader(GlobalBusId),
+    WaveStartHandle,
+    WaveLoopHandle,
+    WaveEndHandle,
+    AdsrGraph,
+    EqBodeGraph,
+    MotionCurveLane { lane: u8, page: u8 },
+    TouchStripBar,
+    BrowserListScroll,
+}
+
+/// Interactive drag-sensitive hit region emitted on `RenderPlan`.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct DragTarget {
+    pub rect: RectI16,
+    pub kind: DragKind,
+}
+
+/// Active touch drag gesture tracked inside `UiState`.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct ActiveDrag {
+    pub rect: RectI16,
+    pub kind: DragKind,
+    pub last_y: u16,
+}
+
+/// Optional embedded RGBA8 frame pushed from a live CLAP plugin GUI window.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct ClapGuiFrame {
+    pub target: FxSlotTarget,
+    pub width: u16,
+    pub height: u16,
+    pub pixels: Vec<u8>,
+}
+
+/// Pure UI-session transient state (zero hardware/IO, deterministic, multi-instance safe).
+#[derive(Clone, PartialEq, Debug)]
+pub struct UiState {
+    pub mixer_mode: MixerViewMode,
+    pub home_mode: HomeViewMode,
+    pub seq_submode: SeqSubmode,
+    pub seq_selected_step: u8,
+    pub seq_motion_lane: u8,
+    pub euclid_pulses: u8,
+    pub euclid_steps: u8,
+    pub euclid_rotation: u8,
+    pub wave_zoom: u8,
+    pub wave_overdub: bool,
+    pub wave_threshold_db: i8,
+    pub wave_quantize_bars: u8,
+    pub wave_zero_cross: bool,
+    pub wave_slice_count: u8,
+    pub utility_storage_view: UtilityStorageSubView,
+    pub fx_presets_open: bool,
+    pub keyboard: SoftwareKeyboardState,
+    pub active_drag: Option<ActiveDrag>,
+    pub clap_gui: Option<ClapGuiFrame>,
+    pub last_screen: Option<ScreenId>,
+    pub last_revision: u64,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UiState {
+    pub fn new() -> Self {
+        Self {
+            mixer_mode: MixerViewMode::Split,
+            home_mode: HomeViewMode::DualSplit,
+            seq_submode: SeqSubmode::Steps,
+            seq_selected_step: 0,
+            seq_motion_lane: 0,
+            euclid_pulses: 5,
+            euclid_steps: 16,
+            euclid_rotation: 0,
+            wave_zoom: 1,
+            wave_overdub: false,
+            wave_threshold_db: -24,
+            wave_quantize_bars: 1,
+            wave_zero_cross: true,
+            wave_slice_count: 8,
+            utility_storage_view: UtilityStorageSubView::StorageUsb,
+            fx_presets_open: false,
+            keyboard: SoftwareKeyboardState::default(),
+            active_drag: None,
+            clap_gui: None,
+            last_screen: None,
+            last_revision: 0,
+        }
+    }
+
+    /// Derives deterministic default `UiState` from an `AppSnapshot` for stateless `view(&snap)`.
+    pub fn from_snapshot(snap: &AppSnapshot) -> Self {
+        let mut s = Self::new();
+        s.home_mode = if snap.rack_layer_view {
+            HomeViewMode::Racks4x4
+        } else {
+            HomeViewMode::DualSplit
+        };
+        s
+    }
+}
+
+/// Pure Elm/TEA message space covering resistive touch (`Down`/`Move`/`Up`),
+/// hardware surface actions, persistent chrome navigation, Split-Screen Mixer,
+/// Track View DSP editors, 64-step Sequencer + P-Locks + Motion curves,
+/// Sampling & 64-Slice Wave Edit, Hierarchical Browser + SoftwareKeyboard,
+/// Touch Strip, Arranger, Project/Render, and Utility calibration.
 #[derive(Copy, Clone, PartialEq, Debug)]
 pub enum UiMsg {
     // --- M0 Core & Platform Messages (preserved 100%) ---
     TouchDown(TouchPoint),
+    TouchMove(TouchPoint),
+    TouchUp(TouchPoint),
     Surface(SurfaceAction),
     NavScreen(ScreenId),
     SelectMiniRack(RackId),
     TapMatrixCell(u8),
     ToggleRackLayerView,
     SetRackLayerView(bool),
+    SetHomeViewMode(HomeViewMode),
+    OpenTouchStripScreen,
     TogglePlay,
     SelectTrack(TrackId),
     ToggleTrackMute(TrackId),
@@ -163,8 +379,41 @@ pub enum UiMsg {
         slot_a: u8,
         slot_b: u8,
     },
+    ToggleFxPresetsDrawer,
+    ApplyFxPresetIndex(usize),
+    AdjustFxSlotParam {
+        target: FxSlotTarget,
+        param_idx: u8,
+        delta: f32,
+    },
 
-    // --- M1 Live Kit-Build SampleBrowser (WF-04, WF-06, INV-V3-09/10) ---
+    // --- Wave 2A Track SRC / ADSR / LFO / ModMatrix / Scale ---
+    CycleTrackStretchMode,
+    ToggleTrackReverse,
+    ToggleTrackLoop,
+    AdjustTrackAdsr {
+        field: u8,
+        delta: f32,
+    },
+    CycleLfoShape,
+    CycleLfoMode,
+    ToggleLfoSync,
+    CycleLfoDest,
+    AdjustLfoRate(f32),
+    AdjustLfoDepth(f32),
+    ToggleModSlot(u8),
+    CycleModSlotSource(u8),
+    CycleModSlotDest(u8),
+    AdjustModSlotAmount {
+        slot: u8,
+        delta: f32,
+    },
+    ToggleScaleChordEnabled,
+    CycleScaleType,
+    CycleChordMode,
+    AdjustScaleRoot(i8),
+
+    // --- M1/W2A Hierarchical Live Kit-Build SampleBrowser ---
     OpenSampleBrowser,
     SelectBrowserTarget {
         rack: RackId,
@@ -174,9 +423,15 @@ pub enum UiMsg {
     ScrollBrowser(i8),
     ToggleBrowserPreview,
     BrowserLoadSelected,
+    SetBrowserStorageRoot(BrowserStorageRoot),
+    BrowserEnterSelectedDir,
+    BrowserNavigateUp,
+    CycleBrowserSortOrder,
+    AdjustBrowserPreviewVolume(f32),
 
-    // --- M1 2-Level Mixer & Arm Mute Latch (WF-05, WF-10, WF-11, WF-12, INV-V3-14) ---
+    // --- M1/W2A Split-Screen Two-Layer 16-Ch Simultaneous Mixer & Arm Mute Latch ---
     SetMixerLevel(MixerLevel),
+    SetMixerViewMode(MixerViewMode),
     ToggleRackMute(RackId),
     ToggleRackSolo(RackId),
     ToggleTrackSolo(TrackId),
@@ -184,16 +439,37 @@ pub enum UiMsg {
         rack: RackId,
         delta_pct: i8,
     },
+    SetRackVolume {
+        rack: RackId,
+        volume: f32,
+    },
     AdjustTrackVolume {
         track: TrackId,
         delta_pct: i8,
+    },
+    SetTrackVolume {
+        rack: RackId,
+        track: TrackId,
+        volume: f32,
+    },
+    AdjustTrackPan {
+        track: TrackId,
+        delta: f32,
+    },
+    AdjustTrackSendA {
+        track: TrackId,
+        delta: f32,
+    },
+    AdjustTrackSendB {
+        track: TrackId,
+        delta: f32,
     },
     CycleTrackOutputRoute(TrackId),
     ToggleArmMuteLatch,
     ArmMuteCommit,
     ArmMuteCancel,
 
-    // --- M1 Sequencer, Polymeter & 3-Scope Pattern Launch (WF-08, WF-10, WF-11) ---
+    // --- M1/W2A Real 64-Step Sequencer, P-Locks, Motion Curves & Euclidean ---
     SetSequencerPage(u8),
     SetPatternLaunchScope(PatternLaunchScope),
     CyclePatternLaunchScope,
@@ -203,11 +479,60 @@ pub enum UiMsg {
     AdjustTrackPatternLength(i8),
     TogglePolymeterBanner,
     SetPatternHold(bool),
+    ToggleSeqStep(u8),
+    SelectSeqStep(u8),
+    CycleSeqStepKind(u8),
+    SetSeqSubmode(SeqSubmode),
+    AdjustStepVelocity {
+        step: u8,
+        delta: i8,
+    },
+    AdjustStepProbability {
+        step: u8,
+        delta: i8,
+    },
+    AdjustStepMicroOffset {
+        step: u8,
+        delta: i8,
+    },
+    AdjustStepRatchet {
+        step: u8,
+        delta: i8,
+    },
+    CycleStepCondition(u8),
+    ToggleStepPLock {
+        step: u8,
+        param_idx: u8,
+    },
+    SetStepPLock {
+        step: u8,
+        param_idx: u8,
+        value: Option<f32>,
+    },
+    ClearStepPLocks(u8),
+    SelectMotionLane(u8),
+    ToggleMotionLane(u8),
+    SetMotionLaneStep {
+        lane: u8,
+        step: u8,
+        value: u8,
+    },
+    AdjustEuclidPulses(i8),
+    AdjustEuclidSteps(i8),
+    AdjustEuclidRotation(i8),
+    ApplyEuclidean,
+    AdjustPatternSwing(i8),
+    ClearTrackPattern,
 
-    // --- M2 Arranger 4x4 Visual Rack Mask (WF-14, INV-V3-11) ---
+    // --- M2/W2A Arranger 4x4 Visual Rack Mask & BPM Override ---
     ArrangerAddSection,
     ArrangerRemoveSection(usize),
     ArrangerSelectSection(usize),
+    ArrangerDuplicateSection(usize),
+    ArrangerMoveSection {
+        section: usize,
+        delta: i8,
+    },
     ArrangerToggleRackMask {
         section: usize,
         rack: RackId,
@@ -220,16 +545,25 @@ pub enum UiMsg {
         section: usize,
         delta: i8,
     },
+    ArrangerAdjustTempoOverride {
+        section: usize,
+        delta_bpm: i16,
+    },
+    ArrangerClearTempoOverride(usize),
     ArrangerCycleRackPattern {
         section: usize,
         rack: RackId,
     },
     ArrangerTogglePlayingSong,
 
-    // --- M2 Live Sampling & Wave Edit (WF-15) ---
+    // --- M2/W2A Live Sampling & 64-Slice Wave Edit ---
     WaveEditToggleRecord,
     WaveEditStopRecord,
     WaveEditToggleResample,
+    WaveEditToggleOverdub,
+    WaveEditCycleThreshold,
+    WaveEditCycleQuantize,
+    WaveEditToggleZeroCross,
     WaveEditTrim {
         start: usize,
         end: usize,
@@ -241,10 +575,20 @@ pub enum UiMsg {
     },
     WaveEditReverse,
     WaveEditAutoSlice,
+    WaveEditSliceCountStep(i8),
+    WaveEditCycleStretchMode,
+    WaveEditZoomStep(i8),
     WaveEditScale(u16),
     WaveEditScaleStep(i16),
 
-    // --- M2 Prophet-6 AFS Exclusive Arbitration (WF-16, ERR-11) ---
+    // --- Wave 2A Touch Strip / Perf Strip ---
+    SetTouchStripMode(TouchStripMode),
+    ToggleTouchStripHold,
+    SetTouchStripPosition(f32),
+    ToggleTouchStripTargetEnabled(u8),
+    CycleTouchStripTargetDest(u8),
+
+    // --- M2 Prophet-6 AFS Exclusive Arbitration ---
     Prophet6Claim(Prophet6Owner),
     Prophet6Release,
     Prophet6ToggleBypass,
@@ -253,7 +597,7 @@ pub enum UiMsg {
         delta: i16,
     },
 
-    // --- M2 1-Hand Context Action Sheet & Global Undo/Panic (WF-17) ---
+    // --- M2 1-Hand Context Action Sheet & Global Undo/Panic ---
     OpenContextSheet,
     CloseContextSheet,
     SelectContextAction(usize),
@@ -262,7 +606,7 @@ pub enum UiMsg {
     GlobalRedo,
     GlobalPanic,
 
-    // --- M2 Pro DJ Link & MIDI Settings (WF-17) ---
+    // --- M2 Pro DJ Link & MIDI Settings ---
     SetProDjLinkEnabled(bool),
     SetSyncGuard(bool),
     SetStageLock(bool),
@@ -273,36 +617,303 @@ pub enum UiMsg {
     SetMidiClockTx(bool),
     SetMidiClockRx(bool),
 
-    // --- M3 Pioneer .prj Interop, StorageLease & Prophet-6 Calibration (WF-18) ---
+    // --- M3/W2A Pioneer .prj Interop, StorageLease, Projects, Offline Render, CLAP & P6 Ping Cal ---
     ToggleLaunchMode,
     StorageLeaseBegin,
     StorageLeaseAdvance,
     StorageLeaseReturnLive,
     RequestPrjImport,
     RequestPrjExport,
+    SetUtilityStorageSubView(UtilityStorageSubView),
+    ProjectSelectCursor(usize),
+    ProjectOpenSelected,
+    ProjectSaveCurrent,
+    ProjectDeleteSelected,
+    RenderCycleBitDepth,
+    RenderCycleMode,
+    RenderCycleTailMode,
+    RenderToggleNormalize,
+    RenderAdjustEndBar(i16),
+    StartOfflineRender,
+    RescanClapPlugins,
+    /// Emits `UiEffects::request_prophet6_ping_cal = true` so `sp16-app` measures real audio ping.
+    RunProphet6PingCal,
+    /// Records the measured audio ping correlation returned by `sp16-app` into `AppModel`.
     RunProphet6Calibration {
         lag_samples: u16,
         signed_corr: f32,
         polarity_ok: bool,
     },
+
+    // --- Wave 2A On-Screen Software Keyboard ---
+    OpenKeyboard(KeyboardTarget),
+    KeyboardChar(char),
+    KeyboardBackspace,
+    KeyboardClear,
+    KeyboardToggleShift,
+    KeyboardSubmit,
+    KeyboardCancel,
 }
 
-/// Pure Elm/TEA reducer transforming `AppModel` in response to `UiMsg`.
+/// Pure Elm/TEA stateless reducer transforming `AppModel` in response to `UiMsg`.
 pub fn update(model: &mut AppModel, msg: UiMsg) -> UiEffects {
+    let mut ephemeral = UiState::from_snapshot(&model.snapshot());
+    update_ui(model, &mut ephemeral, msg)
+}
+
+/// Pure Elm/TEA stateful reducer transforming `AppModel` and transient `UiState`
+/// in response to `UiMsg` (including continuous `TouchDown`/`TouchMove`/`TouchUp` drags,
+/// Split Mixer mode, SoftwareKeyboard, and interactive graphs).
+pub fn update_ui(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects {
+    let prev_screen = model.active_screen();
+    let fx = update_ui_inner(model, ui, msg);
+    ui.last_screen = Some(prev_screen);
+    ui.last_revision = model.snapshot().revision;
+    fx
+}
+
+fn update_ui_inner(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects {
     match msg {
         UiMsg::TouchDown(pt) => {
-            let plan = crate::view(&model.snapshot());
+            let snap = model.snapshot();
+            let tel = crate::TelemetrySnapshot::from_snapshot(&snap);
+            let plan = crate::view::view_ui(&snap, &tel, ui);
+
+            // Check if the touch hit a continuous drag region first when no higher modal blocks it.
+            let has_modal = snap.active_modal().is_some() || ui.keyboard.open;
+            if !has_modal {
+                if let Some(drag) = plan.drag_hit_test(pt) {
+                    ui.active_drag = Some(ActiveDrag {
+                        rect: drag.rect,
+                        kind: drag.kind,
+                        last_y: pt.y,
+                    });
+                    // Apply immediate drag response for direct-manipulation graphs/strips,
+                    // while also letting tap hit-targets fire if matched.
+                    let drag_fx = apply_drag_point(model, ui, drag.rect, drag.kind, pt, true);
+                    if let Some(action) = plan.hit_test(pt) {
+                        if !matches!(
+                            action,
+                            UiMsg::TouchDown(_) | UiMsg::TouchMove(_) | UiMsg::TouchUp(_)
+                        ) {
+                            let tap_fx = apply_direct(model, ui, action);
+                            return merge_effects(drag_fx, tap_fx);
+                        }
+                    }
+                    return drag_fx;
+                }
+            }
+
             let Some(action) = plan.hit_test(pt) else {
                 return UiEffects::default();
             };
-            // Guard against recursive TouchDown if a caller ever constructed one.
-            if matches!(action, UiMsg::TouchDown(_)) {
+            if matches!(
+                action,
+                UiMsg::TouchDown(_) | UiMsg::TouchMove(_) | UiMsg::TouchUp(_)
+            ) {
                 return UiEffects::default();
             }
-            apply_direct(model, action)
+            apply_direct(model, ui, action)
         }
-        other => apply_direct(model, other),
+        UiMsg::TouchMove(pt) => {
+            if let Some(mut active) = ui.active_drag {
+                let fx = apply_drag_point(model, ui, active.rect, active.kind, pt, false);
+                active.last_y = pt.y;
+                ui.active_drag = Some(active);
+                fx
+            } else {
+                UiEffects::default()
+            }
+        }
+        UiMsg::TouchUp(pt) => {
+            if let Some(active) = ui.active_drag.take() {
+                if active.kind == DragKind::TouchStripBar && !model.touch_strip().hold {
+                    // Release non-held Touch Strip cleanly back to center on Pitch mode.
+                    if model.touch_strip().mode == TouchStripMode::Pitch {
+                        model.dispatch(Command::SetTouchStripPosition(0.5));
+                    }
+                    return UiEffects::default();
+                }
+                apply_drag_point(model, ui, active.rect, active.kind, pt, false)
+            } else {
+                UiEffects::default()
+            }
+        }
+        other => apply_direct(model, ui, other),
     }
+}
+
+fn merge_effects(a: UiEffects, b: UiEffects) -> UiEffects {
+    UiEffects {
+        write_next_target: b.write_next_target.or(a.write_next_target),
+        save_config: a.save_config || b.save_config,
+        request_panic: a.request_panic || b.request_panic,
+        request_prj_import: a.request_prj_import || b.request_prj_import,
+        request_prj_export: a.request_prj_export || b.request_prj_export,
+        request_prophet6_ping_cal: a.request_prophet6_ping_cal || b.request_prophet6_ping_cal,
+        request_clap_rescan: a.request_clap_rescan || b.request_clap_rescan,
+        request_offline_render: a.request_offline_render || b.request_offline_render,
+        request_project_save: a.request_project_save || b.request_project_save,
+        request_browser_refresh: a.request_browser_refresh || b.request_browser_refresh,
+        request_usb_rescan: a.request_usb_rescan || b.request_usb_rescan,
+    }
+}
+
+/// Maps normalized `(x, y)` coordinates inside `rect` onto the active continuous `DragKind`.
+fn apply_drag_point(
+    model: &mut AppModel,
+    ui: &mut UiState,
+    rect: RectI16,
+    kind: DragKind,
+    pt: TouchPoint,
+    is_initial_down: bool,
+) -> UiEffects {
+    let w = f32::from(rect.w.max(1));
+    let h = f32::from(rect.h.max(1));
+    let norm_x = ((f32::from(pt.x) - f32::from(rect.x)) / w).clamp(0.0, 1.0);
+    let norm_y_top_down = ((f32::from(pt.y) - f32::from(rect.y)) / h).clamp(0.0, 1.0);
+    let norm_y_bottom_up = 1.0 - norm_y_top_down;
+
+    match kind {
+        DragKind::RackFader(rack) => {
+            if !is_initial_down {
+                let vol = (norm_y_bottom_up * MAX_VOLUME).clamp(MIN_VOLUME, MAX_VOLUME);
+                model.dispatch(Command::RackVolume { rack, volume: vol });
+            }
+        }
+        DragKind::TrackFader { rack, track } => {
+            if !is_initial_down {
+                let vol = (norm_y_bottom_up * MAX_VOLUME).clamp(MIN_VOLUME, MAX_VOLUME);
+                model.dispatch(Command::TrackVolume {
+                    rack,
+                    track,
+                    volume: vol,
+                });
+            }
+        }
+        DragKind::GlobalBusFader(bus) => {
+            if !is_initial_down {
+                let bus_idx = match bus {
+                    GlobalBusId::SendA => 0,
+                    GlobalBusId::SendB => 1,
+                    GlobalBusId::Master => 2,
+                };
+                let volume = (norm_y_bottom_up * 127.0).round().clamp(0.0, 127.0) as u8;
+                model.dispatch(Command::SetGlobalBusVolume { bus_idx, volume });
+            }
+        }
+        DragKind::WaveStartHandle => {
+            let total = model.wave_edit().total_frames.max(1_024);
+            let start = ((norm_x * total as f32).round() as usize).min(total.saturating_sub(64));
+            let end = model.wave_edit().trim_end.max(start + 64).min(total);
+            model.dispatch(Command::WaveEditTrim { start, end });
+        }
+        DragKind::WaveLoopHandle => {
+            let total = model.wave_edit().total_frames.max(1_024);
+            let loop_start =
+                ((norm_x * total as f32).round() as usize).min(total.saturating_sub(64));
+            let loop_end = model.wave_edit().loop_end.max(loop_start + 64).min(total);
+            model.dispatch(Command::WaveEditSetLoop {
+                start: loop_start,
+                end: loop_end,
+            });
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            model.dispatch(Command::SetTrackLoop {
+                rack,
+                track,
+                loop_start,
+                loop_end,
+            });
+        }
+        DragKind::WaveEndHandle => {
+            let total = model.wave_edit().total_frames.max(1_024);
+            let start = model.wave_edit().trim_start.min(total.saturating_sub(64));
+            let end = ((norm_x * total as f32).round() as usize)
+                .max(start + 64)
+                .min(total);
+            model.dispatch(Command::WaveEditTrim { start, end });
+        }
+        DragKind::AdsrGraph => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let mut adsr = model.track(rack, track).adsr;
+            if norm_x < 0.25 {
+                adsr.attack_ms = (norm_x / 0.25) * 2_000.0;
+            } else if norm_x < 0.45 {
+                adsr.hold_ms = ((norm_x - 0.25) / 0.20) * 1_000.0;
+            } else if norm_x < 0.75 {
+                adsr.decay_ms = ((norm_x - 0.45) / 0.30) * 4_000.0;
+                adsr.sustain = norm_y_bottom_up;
+            } else {
+                adsr.release_ms = ((norm_x - 0.75) / 0.25) * 4_000.0;
+            }
+            model.dispatch(Command::SetTrackAdsr { rack, track, adsr });
+        }
+        DragKind::EqBodeGraph => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let slot = model.track(rack, track).selected_fx_slot;
+            let target = FxSlotTarget::Track { rack, track, slot };
+            // Horizontal selects band (Low / Mid / High), vertical sets gain (0.0..=1.0).
+            let param_idx = if norm_x < 0.33 {
+                0
+            } else if norm_x < 0.66 {
+                3
+            } else {
+                5
+            };
+            model.dispatch(Command::SetFxSlotParam {
+                target,
+                param_idx,
+                value: norm_y_bottom_up,
+            });
+        }
+        DragKind::MotionCurveLane { lane, page } => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let pattern = model.rack(rack).active_pattern;
+            let step_in_page = ((norm_x * 16.0).floor() as u8).min(15);
+            let step = (page.min(3) * 16).saturating_add(step_in_page);
+            let value = (norm_y_bottom_up * 255.0).round().clamp(0.0, 255.0) as u8;
+            model.dispatch(Command::SetMotionLaneEnabled {
+                rack,
+                track,
+                pattern,
+                lane: lane.min((MOTION_LANE_COUNT - 1) as u8),
+                enabled: true,
+            });
+            model.dispatch(Command::SetMotionLaneStep {
+                rack,
+                track,
+                pattern,
+                lane: lane.min((MOTION_LANE_COUNT - 1) as u8),
+                step,
+                value,
+            });
+        }
+        DragKind::TouchStripBar => {
+            model.dispatch(Command::SetTouchStripPosition(norm_x));
+        }
+        DragKind::BrowserListScroll => {
+            if !is_initial_down {
+                if let Some(active) = ui.active_drag {
+                    let dy = (pt.y as i32) - (active.last_y as i32);
+                    if dy.abs() >= 18 {
+                        let len = model.sample_browser().entries.len();
+                        if len > 0 {
+                            let step = if dy > 0 { -1isize } else { 1isize };
+                            let cur = model.sample_browser().cursor as isize;
+                            let next = (cur + step).clamp(0, (len - 1) as isize) as usize;
+                            model.dispatch(Command::SetBrowserCursor(next));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    UiEffects::default()
 }
 
 fn active_track_rack(model: &AppModel) -> RackId {
@@ -332,6 +943,40 @@ fn next_pattern_scope(current: PatternLaunchScope) -> PatternLaunchScope {
         PatternLaunchScope::All => PatternLaunchScope::Rack,
         PatternLaunchScope::Rack => PatternLaunchScope::Track,
         PatternLaunchScope::Track => PatternLaunchScope::All,
+    }
+}
+
+fn next_stretch_mode(cur: StretchMode) -> StretchMode {
+    match cur {
+        StretchMode::Off => StretchMode::Wsola,
+        StretchMode::Wsola => StretchMode::Pvoc,
+        StretchMode::Pvoc => StretchMode::Off,
+    }
+}
+
+fn next_trig_condition(cur: TrigCondition) -> TrigCondition {
+    match cur {
+        TrigCondition::Always => TrigCondition::Fill,
+        TrigCondition::Fill => TrigCondition::NotFill,
+        TrigCondition::NotFill => TrigCondition::Pre,
+        TrigCondition::Pre => TrigCondition::NotPre,
+        TrigCondition::NotPre => TrigCondition::Nei,
+        TrigCondition::Nei => TrigCondition::NotNei,
+        TrigCondition::NotNei => TrigCondition::First,
+        TrigCondition::First => TrigCondition::Ratio { num: 1, den: 2 },
+        TrigCondition::Ratio { num: 1, den: 2 } => TrigCondition::Ratio { num: 2, den: 2 },
+        TrigCondition::Ratio { num: 2, den: 2 } => TrigCondition::Ratio { num: 1, den: 4 },
+        TrigCondition::Ratio { .. } => TrigCondition::Always,
+    }
+}
+
+fn next_sort_order(cur: BrowserSortOrder) -> BrowserSortOrder {
+    match cur {
+        BrowserSortOrder::DirsFirst => BrowserSortOrder::NameAsc,
+        BrowserSortOrder::NameAsc => BrowserSortOrder::NameDesc,
+        BrowserSortOrder::NameDesc => BrowserSortOrder::DurationAsc,
+        BrowserSortOrder::DurationAsc => BrowserSortOrder::DurationDesc,
+        BrowserSortOrder::DurationDesc => BrowserSortOrder::DirsFirst,
     }
 }
 
@@ -369,13 +1014,23 @@ fn apply_track_chain_node(model: &mut AppModel, node: TrackChainNode) {
     }
 }
 
-fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
+fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects {
     let mut effects = UiEffects::default();
 
     match msg {
-        UiMsg::TouchDown(_) | UiMsg::NoOp => {}
-        UiMsg::Surface(action) => apply_surface_action(model, action, &mut effects),
+        UiMsg::TouchDown(_) | UiMsg::TouchMove(_) | UiMsg::TouchUp(_) | UiMsg::NoOp => {}
+        UiMsg::Surface(action) => apply_surface_action(model, ui, action, &mut effects),
         UiMsg::NavScreen(screen) => {
+            ui.keyboard.open = false;
+            ui.fx_presets_open = false;
+            ui.active_drag = None;
+            if screen == ScreenId::Home && ui.home_mode == HomeViewMode::PerfStrip {
+                ui.home_mode = if model.rack_layer_view() {
+                    HomeViewMode::Racks4x4
+                } else {
+                    HomeViewMode::Tracks4x4
+                };
+            }
             if model.active_screen() == ScreenId::TouchCal && screen != ScreenId::TouchCal {
                 model.dispatch(Command::AbortTouchCal);
             }
@@ -440,11 +1095,41 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
         }
         UiMsg::ToggleRackLayerView => {
             model.dispatch(Command::ToggleRackLayerView);
+            ui.home_mode = if model.rack_layer_view() {
+                HomeViewMode::Racks4x4
+            } else {
+                HomeViewMode::Tracks4x4
+            };
         }
         UiMsg::SetRackLayerView(enabled) => {
             if model.rack_layer_view() != enabled {
                 model.dispatch(Command::ToggleRackLayerView);
             }
+            ui.home_mode = if enabled {
+                HomeViewMode::Racks4x4
+            } else {
+                HomeViewMode::Tracks4x4
+            };
+        }
+        UiMsg::SetHomeViewMode(mode) => {
+            ui.home_mode = mode;
+            match mode {
+                HomeViewMode::Tracks4x4 | HomeViewMode::DualSplit => {
+                    if model.rack_layer_view() {
+                        model.dispatch(Command::ToggleRackLayerView);
+                    }
+                }
+                HomeViewMode::Racks4x4 => {
+                    if !model.rack_layer_view() {
+                        model.dispatch(Command::ToggleRackLayerView);
+                    }
+                }
+                HomeViewMode::PerfStrip => {}
+            }
+        }
+        UiMsg::OpenTouchStripScreen => {
+            ui.home_mode = HomeViewMode::PerfStrip;
+            model.dispatch(Command::SetScreen(ScreenId::Home));
         }
         UiMsg::TogglePlay => {
             model.dispatch(Command::TogglePlay);
@@ -494,6 +1179,7 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
             effects.save_config = true;
         }
         UiMsg::StartTouchCal => {
+            ui.keyboard.open = false;
             if model.power_sheet().visible {
                 model.dispatch(Command::ClosePowerSheet);
             }
@@ -549,41 +1235,26 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
             model.dispatch(Command::ClosePowerSheet);
         }
         UiMsg::TapKnobCol(col) => {
-            if model.shift_held() {
-                if model.active_screen() == ScreenId::FxBuses
-                    && (col as usize) < PROPHET6_PARAM_COUNT
-                {
-                    if let Some(def) = Prophet6State::default_param(col) {
-                        model.dispatch(Command::Prophet6SetParam {
-                            index: col,
-                            value: def,
-                        });
-                    }
-                } else {
-                    model.dispatch(Command::ResetKnobToDefault(col));
-                }
-            }
+            apply_tap_knob_col(model, ui, col);
         }
         UiMsg::TurnKnob { col, delta } => {
-            let fine = model.shift_held();
-            if model.active_screen() == ScreenId::FxBuses && (col as usize) < PROPHET6_PARAM_COUNT {
-                if let Some(cur) = model.prophet6().param(col) {
-                    let step = if fine { 0.005 } else { 0.02 };
-                    let next = (cur + (delta as f32) * step).clamp(0.0, 1.0);
-                    model.dispatch(Command::Prophet6SetParam {
-                        index: col,
-                        value: next,
-                    });
-                }
-            } else {
-                model.dispatch(Command::AdjustKnob { col, delta, fine });
-            }
+            apply_turn_knob(model, ui, col, delta);
         }
         UiMsg::SetShift(held) => {
             model.dispatch(Command::SetShiftHeld(held));
         }
         UiMsg::NavigateBack => {
-            apply_navigate_back(model);
+            if ui.keyboard.open {
+                ui.keyboard.open = false;
+            } else if ui.fx_presets_open {
+                ui.fx_presets_open = false;
+            } else if ui.home_mode == HomeViewMode::PerfStrip
+                && model.active_screen() == ScreenId::Home
+            {
+                ui.home_mode = HomeViewMode::Tracks4x4;
+            } else {
+                apply_navigate_back(model);
+            }
         }
         UiMsg::ClearToast => {
             model.dispatch(Command::ClearToast);
@@ -591,9 +1262,11 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
 
         // --- M1 Track View & Unified FxPickerSheet ---
         UiMsg::SelectTrackChainNode(node) => {
+            ui.fx_presets_open = false;
             apply_track_chain_node(model, node);
         }
         UiMsg::SelectTrackFxSlot(slot) => {
+            ui.fx_presets_open = false;
             let clamped = (slot as usize).min(TRACK_FX_SLOT_COUNT - 1) as u8;
             let rack = model.focus().focused_rack;
             let track = model.focus().selected_track;
@@ -611,6 +1284,7 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
             apply_selector_push(model);
         }
         UiMsg::OpenFxPicker(target) => {
+            ui.fx_presets_open = false;
             if let FxSlotTarget::Track { rack, track, slot } = target {
                 model.dispatch(Command::SetRackLayer(RackLayer::Fx));
                 model.dispatch(Command::SelectTrackFxSlot { rack, track, slot });
@@ -681,8 +1355,218 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
                 });
             }
         }
+        UiMsg::ToggleFxPresetsDrawer => {
+            ui.fx_presets_open = !ui.fx_presets_open;
+        }
+        UiMsg::ApplyFxPresetIndex(idx) => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let slot = model.track(rack, track).selected_fx_slot;
+            let target = FxSlotTarget::Track { rack, track, slot };
+            if let Some(entry) = model.fx_presets().get(idx).cloned() {
+                let preset = FxPreset::new(entry.name, entry.category, entry.descriptor, [0.5; 6]);
+                model.dispatch(Command::ApplyFxPreset { target, preset });
+                ui.fx_presets_open = false;
+            }
+        }
+        UiMsg::AdjustFxSlotParam {
+            target,
+            param_idx,
+            delta,
+        } => {
+            let cur = current_fx_slot_param(model, target, param_idx);
+            let next = (cur + delta).clamp(0.0, 1.0);
+            model.dispatch(Command::SetFxSlotParam {
+                target,
+                param_idx,
+                value: next,
+            });
+        }
 
-        // --- M1 Live Kit-Build SampleBrowser ---
+        // --- Wave 2A Track SRC / ADSR / LFO / ModMatrix / Scale ---
+        UiMsg::CycleTrackStretchMode => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let next = next_stretch_mode(model.track(rack, track).stretch_mode);
+            model.dispatch(Command::SetTrackStretchMode {
+                rack,
+                track,
+                mode: next,
+            });
+        }
+        UiMsg::ToggleTrackReverse => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let reverse = !model.track(rack, track).reverse;
+            model.dispatch(Command::SetTrackReverse {
+                rack,
+                track,
+                reverse,
+            });
+        }
+        UiMsg::ToggleTrackLoop => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let trk = model.track(rack, track);
+            let (loop_start, loop_end) = if trk.loop_end > trk.loop_start {
+                (0, 0)
+            } else {
+                let total = model.wave_edit().total_frames.max(44_100);
+                (0, total)
+            };
+            model.dispatch(Command::SetTrackLoop {
+                rack,
+                track,
+                loop_start,
+                loop_end,
+            });
+        }
+        UiMsg::AdjustTrackAdsr { field, delta } => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let mut adsr = model.track(rack, track).adsr;
+            match field {
+                0 => adsr.attack_ms = (adsr.attack_ms + delta).clamp(0.0, 10_000.0),
+                1 => adsr.hold_ms = (adsr.hold_ms + delta).clamp(0.0, 10_000.0),
+                2 => adsr.decay_ms = (adsr.decay_ms + delta).clamp(0.0, 10_000.0),
+                3 => adsr.sustain = (adsr.sustain + delta).clamp(0.0, 1.0),
+                4 => adsr.release_ms = (adsr.release_ms + delta).clamp(0.0, 10_000.0),
+                _ => adsr.curve = (adsr.curve + delta).clamp(-1.0, 1.0),
+            }
+            model.dispatch(Command::SetTrackAdsr { rack, track, adsr });
+        }
+        UiMsg::CycleLfoShape => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let mut lfo = model.track(rack, track).lfo;
+            lfo.shape = LfoShape::from_u8((lfo.shape.as_u8() + 1) % 8);
+            model.dispatch(Command::SetTrackLfo { rack, track, lfo });
+        }
+        UiMsg::CycleLfoMode => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let mut lfo = model.track(rack, track).lfo;
+            lfo.mode = LfoMode::from_u8((lfo.mode.as_u8() + 1) % 4);
+            model.dispatch(Command::SetTrackLfo { rack, track, lfo });
+        }
+        UiMsg::ToggleLfoSync => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let mut lfo = model.track(rack, track).lfo;
+            lfo.sync = !lfo.sync;
+            model.dispatch(Command::SetTrackLfo { rack, track, lfo });
+        }
+        UiMsg::CycleLfoDest => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let mut lfo = model.track(rack, track).lfo;
+            lfo.dest = LfoDest::from_u8((lfo.dest.as_u8() + 1) % (LfoDest::ALL.len() as u8));
+            model.dispatch(Command::SetTrackLfo { rack, track, lfo });
+        }
+        UiMsg::AdjustLfoRate(delta) => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let mut lfo = model.track(rack, track).lfo;
+            lfo.rate_hz = (lfo.rate_hz + delta).clamp(0.05, 40.0);
+            model.dispatch(Command::SetTrackLfo { rack, track, lfo });
+        }
+        UiMsg::AdjustLfoDepth(delta) => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let mut lfo = model.track(rack, track).lfo;
+            lfo.depth = (lfo.depth + delta).clamp(-1.0, 1.0);
+            model.dispatch(Command::SetTrackLfo { rack, track, lfo });
+        }
+        UiMsg::ToggleModSlot(slot) => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let idx = (slot as usize).min(3);
+            let mut ms = model.track(rack, track).mod_matrix[idx];
+            ms.enabled = !ms.enabled;
+            if ms.enabled && ms.dest == LfoDest::None {
+                ms.dest = LfoDest::Cutoff;
+                ms.amount = 0.5;
+            }
+            model.dispatch(Command::SetTrackModSlot {
+                rack,
+                track,
+                slot: idx as u8,
+                mod_slot: ms,
+            });
+        }
+        UiMsg::CycleModSlotSource(slot) => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let idx = (slot as usize).min(3);
+            let mut ms = model.track(rack, track).mod_matrix[idx];
+            ms.source = ModSource::from_u8((ms.source.as_u8() + 1) % 8);
+            model.dispatch(Command::SetTrackModSlot {
+                rack,
+                track,
+                slot: idx as u8,
+                mod_slot: ms,
+            });
+        }
+        UiMsg::CycleModSlotDest(slot) => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let idx = (slot as usize).min(3);
+            let mut ms = model.track(rack, track).mod_matrix[idx];
+            ms.dest = LfoDest::from_u8((ms.dest.as_u8() + 1) % (LfoDest::ALL.len() as u8));
+            ms.enabled = ms.dest != LfoDest::None;
+            model.dispatch(Command::SetTrackModSlot {
+                rack,
+                track,
+                slot: idx as u8,
+                mod_slot: ms,
+            });
+        }
+        UiMsg::AdjustModSlotAmount { slot, delta } => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let idx = (slot as usize).min(3);
+            let mut ms = model.track(rack, track).mod_matrix[idx];
+            ms.amount = (ms.amount + delta).clamp(-1.0, 1.0);
+            model.dispatch(Command::SetTrackModSlot {
+                rack,
+                track,
+                slot: idx as u8,
+                mod_slot: ms,
+            });
+        }
+        UiMsg::ToggleScaleChordEnabled => {
+            let mut sc = *model.scale_chord();
+            sc.enabled = !sc.enabled;
+            model.dispatch(Command::SetScaleChordConfig(sc));
+        }
+        UiMsg::CycleScaleType => {
+            let mut sc = *model.scale_chord();
+            let pos = ScaleType::ALL
+                .iter()
+                .position(|&s| s == sc.scale)
+                .unwrap_or(0);
+            sc.scale = ScaleType::ALL[(pos + 1) % ScaleType::ALL.len()];
+            sc.enabled = true;
+            model.dispatch(Command::SetScaleChordConfig(sc));
+        }
+        UiMsg::CycleChordMode => {
+            let mut sc = *model.scale_chord();
+            let pos = ChordMode::ALL
+                .iter()
+                .position(|&c| c == sc.chord_mode)
+                .unwrap_or(0);
+            sc.chord_mode = ChordMode::ALL[(pos + 1) % ChordMode::ALL.len()];
+            sc.enabled = true;
+            model.dispatch(Command::SetScaleChordConfig(sc));
+        }
+        UiMsg::AdjustScaleRoot(delta) => {
+            let mut sc = *model.scale_chord();
+            sc.root_note = ((sc.root_note as i16 + delta as i16).rem_euclid(12)) as u8;
+            sc.enabled = true;
+            model.dispatch(Command::SetScaleChordConfig(sc));
+        }
+
+        // --- M1/W2A Hierarchical Live Kit-Build SampleBrowser ---
         UiMsg::OpenSampleBrowser => {
             let rack = model.focus().focused_rack;
             let track = model.focus().selected_track;
@@ -707,15 +1591,61 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
             model.dispatch(Command::SetBrowserPreviewActive(next));
         }
         UiMsg::BrowserLoadSelected => {
-            model.dispatch(Command::BrowserLoadSelected);
+            if let Some(entry) = model.sample_browser().selected_entry().cloned() {
+                if entry.is_dir {
+                    model.dispatch(Command::BrowserEnterDir(entry.name));
+                    effects.request_browser_refresh = true;
+                } else {
+                    model.dispatch(Command::BrowserLoadSelected);
+                }
+            } else {
+                model.dispatch(Command::BrowserLoadSelected);
+            }
+        }
+        UiMsg::SetBrowserStorageRoot(root) => {
+            model.dispatch(Command::SetBrowserStorageRoot(root));
+            effects.request_browser_refresh = true;
+        }
+        UiMsg::BrowserEnterSelectedDir => {
+            if let Some(entry) = model.sample_browser().selected_entry().cloned() {
+                if entry.is_dir {
+                    model.dispatch(Command::BrowserEnterDir(entry.name));
+                    effects.request_browser_refresh = true;
+                }
+            }
+        }
+        UiMsg::BrowserNavigateUp => {
+            model.dispatch(Command::BrowserNavigateUp);
+            effects.request_browser_refresh = true;
+        }
+        UiMsg::CycleBrowserSortOrder => {
+            let next = next_sort_order(model.sample_browser().sort_order);
+            model.dispatch(Command::SetBrowserSortOrder(next));
+        }
+        UiMsg::AdjustBrowserPreviewVolume(delta) => {
+            let next = (model.sample_browser().preview_volume + delta).clamp(0.0, 1.0);
+            model.dispatch(Command::SetBrowserPreviewVolume(next));
         }
 
-        // --- M1 2-Level Mixer & Arm Mute Latch ---
+        // --- M1/W2A Split-Screen Two-Layer 16-Ch Simultaneous Mixer & Arm Mute Latch ---
         UiMsg::SetMixerLevel(level) => {
             if let MixerLevel::RackTracks(rack) = level {
                 model.dispatch(Command::SelectRack(rack));
             }
             model.dispatch(Command::SetMixerLevel(level));
+        }
+        UiMsg::SetMixerViewMode(mode) => {
+            ui.mixer_mode = mode;
+            match mode {
+                MixerViewMode::Racks => {
+                    model.dispatch(Command::SetMixerLevel(MixerLevel::Racks1To16));
+                }
+                MixerViewMode::Tracks => {
+                    let rack = model.focus().focused_rack;
+                    model.dispatch(Command::SetMixerLevel(MixerLevel::RackTracks(rack)));
+                }
+                MixerViewMode::Split => {}
+            }
         }
         UiMsg::ToggleRackMute(rack) => {
             if model.arm_mute_latch().armed {
@@ -739,6 +1669,12 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
             let next = (cur + (delta_pct as f32) / 100.0).clamp(MIN_VOLUME, MAX_VOLUME);
             model.dispatch(Command::RackVolume { rack, volume: next });
         }
+        UiMsg::SetRackVolume { rack, volume } => {
+            model.dispatch(Command::RackVolume {
+                rack,
+                volume: volume.clamp(MIN_VOLUME, MAX_VOLUME),
+            });
+        }
         UiMsg::AdjustTrackVolume { track, delta_pct } => {
             let rack = active_track_rack(model);
             let cur = model.track(rack, track).volume;
@@ -747,6 +1683,40 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
                 rack,
                 track,
                 volume: next,
+            });
+        }
+        UiMsg::SetTrackVolume {
+            rack,
+            track,
+            volume,
+        } => {
+            model.dispatch(Command::TrackVolume {
+                rack,
+                track,
+                volume: volume.clamp(MIN_VOLUME, MAX_VOLUME),
+            });
+        }
+        UiMsg::AdjustTrackPan { track, delta } => {
+            let rack = active_track_rack(model);
+            let pan = (model.track(rack, track).pan + delta).clamp(-1.0, 1.0);
+            model.dispatch(Command::TrackPan { rack, track, pan });
+        }
+        UiMsg::AdjustTrackSendA { track, delta } => {
+            let rack = active_track_rack(model);
+            let send_a = (model.track(rack, track).send_a + delta).clamp(0.0, 1.0);
+            model.dispatch(Command::TrackSendA {
+                rack,
+                track,
+                send_a,
+            });
+        }
+        UiMsg::AdjustTrackSendB { track, delta } => {
+            let rack = active_track_rack(model);
+            let send_b = (model.track(rack, track).send_b + delta).clamp(0.0, 1.0);
+            model.dispatch(Command::TrackSendB {
+                rack,
+                track,
+                send_b,
             });
         }
         UiMsg::CycleTrackOutputRoute(track) => {
@@ -768,7 +1738,7 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
             model.dispatch(Command::ArmMuteCancel);
         }
 
-        // --- M1 Sequencer, Polymeter & Pattern Launch Scope ---
+        // --- M1/W2A Real 64-Step Sequencer, P-Locks, Motion Curves & Euclidean ---
         UiMsg::SetSequencerPage(page) => {
             model.dispatch(Command::SetRackLayer(RackLayer::from_bits(page & 0x03)));
         }
@@ -822,8 +1792,277 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
                 model.dispatch(Command::SetPadMode(PadMode::TrackTrigger));
             }
         }
+        UiMsg::ToggleSeqStep(step) => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let pattern = model.rack(rack).active_pattern;
+            let clamped = step.min(63);
+            ui.seq_selected_step = clamped;
+            model.dispatch(Command::ToggleStep {
+                rack,
+                track,
+                pattern,
+                step: clamped,
+            });
+        }
+        UiMsg::SelectSeqStep(step) => {
+            ui.seq_selected_step = step.min(63);
+        }
+        UiMsg::CycleSeqStepKind(step) => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let pattern = model.rack(rack).active_pattern;
+            let clamped = step.min(63);
+            ui.seq_selected_step = clamped;
+            let mut data =
+                model.track(rack, track).pattern_or_default(pattern).steps[usize::from(clamped)];
+            let (next_active, next_kind) = match data.kind {
+                StepKind::Off => (true, StepKind::Trigger),
+                StepKind::Trigger => (true, StepKind::Accent),
+                StepKind::Accent => (true, StepKind::Tie),
+                StepKind::Tie => (false, StepKind::Skip),
+                StepKind::Skip => (false, StepKind::Off),
+            };
+            data.active = next_active;
+            data.kind = next_kind;
+            if next_kind == StepKind::Accent {
+                data.velocity = 127;
+            }
+            model.dispatch(Command::SetStepData {
+                rack,
+                track,
+                pattern,
+                step: clamped,
+                data,
+            });
+        }
+        UiMsg::SetSeqSubmode(mode) => {
+            ui.seq_submode = mode;
+        }
+        UiMsg::AdjustStepVelocity { step, delta } => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let pattern = model.rack(rack).active_pattern;
+            let s = step.min(63);
+            let mut data =
+                model.track(rack, track).pattern_or_default(pattern).steps[usize::from(s)];
+            data.velocity = (data.velocity as i16 + delta as i16).clamp(1, 127) as u8;
+            model.dispatch(Command::SetStepData {
+                rack,
+                track,
+                pattern,
+                step: s,
+                data,
+            });
+        }
+        UiMsg::AdjustStepProbability { step, delta } => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let pattern = model.rack(rack).active_pattern;
+            let s = step.min(63);
+            let mut data =
+                model.track(rack, track).pattern_or_default(pattern).steps[usize::from(s)];
+            data.probability = (data.probability as i16 + delta as i16).clamp(0, 100) as u8;
+            model.dispatch(Command::SetStepData {
+                rack,
+                track,
+                pattern,
+                step: s,
+                data,
+            });
+        }
+        UiMsg::AdjustStepMicroOffset { step, delta } => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let pattern = model.rack(rack).active_pattern;
+            let s = step.min(63);
+            let mut data =
+                model.track(rack, track).pattern_or_default(pattern).steps[usize::from(s)];
+            data.micro_offset = (data.micro_offset as i16 + delta as i16).clamp(-24, 24) as i8;
+            model.dispatch(Command::SetStepData {
+                rack,
+                track,
+                pattern,
+                step: s,
+                data,
+            });
+        }
+        UiMsg::AdjustStepRatchet { step, delta } => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let pattern = model.rack(rack).active_pattern;
+            let s = step.min(63);
+            let mut data =
+                model.track(rack, track).pattern_or_default(pattern).steps[usize::from(s)];
+            data.ratchet = (data.ratchet as i16 + delta as i16).clamp(1, 8) as u8;
+            model.dispatch(Command::SetStepData {
+                rack,
+                track,
+                pattern,
+                step: s,
+                data,
+            });
+        }
+        UiMsg::CycleStepCondition(step) => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let pattern = model.rack(rack).active_pattern;
+            let s = step.min(63);
+            let cur = model.track(rack, track).pattern_or_default(pattern).steps[usize::from(s)]
+                .condition;
+            model.dispatch(Command::SetStepCondition {
+                rack,
+                track,
+                pattern,
+                step: s,
+                condition: next_trig_condition(cur),
+            });
+        }
+        UiMsg::ToggleStepPLock { step, param_idx } => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let pattern = model.rack(rack).active_pattern;
+            let s = step.min(63);
+            let p = param_idx.min(5);
+            let cur = model.track(rack, track).pattern_or_default(pattern).steps[usize::from(s)]
+                .p_locks[usize::from(p)];
+            let next = if cur.is_some() { None } else { Some(0.75) };
+            model.dispatch(Command::SetStepPLock {
+                rack,
+                track,
+                pattern,
+                step: s,
+                param_idx: p,
+                value: next,
+            });
+        }
+        UiMsg::SetStepPLock {
+            step,
+            param_idx,
+            value,
+        } => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let pattern = model.rack(rack).active_pattern;
+            model.dispatch(Command::SetStepPLock {
+                rack,
+                track,
+                pattern,
+                step: step.min(63),
+                param_idx: param_idx.min(5),
+                value: value.map(|v| v.clamp(0.0, 1.0)),
+            });
+        }
+        UiMsg::ClearStepPLocks(step) => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let pattern = model.rack(rack).active_pattern;
+            model.dispatch(Command::ClearStepPLocks {
+                rack,
+                track,
+                pattern,
+                step: step.min(63),
+            });
+        }
+        UiMsg::SelectMotionLane(lane) => {
+            ui.seq_motion_lane = lane.min((MOTION_LANE_COUNT - 1) as u8);
+        }
+        UiMsg::ToggleMotionLane(lane) => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let pattern = model.rack(rack).active_pattern;
+            let l = lane.min((MOTION_LANE_COUNT - 1) as u8);
+            let enabled = !model
+                .track(rack, track)
+                .pattern_or_default(pattern)
+                .motion_enabled[usize::from(l)];
+            model.dispatch(Command::SetMotionLaneEnabled {
+                rack,
+                track,
+                pattern,
+                lane: l,
+                enabled,
+            });
+        }
+        UiMsg::SetMotionLaneStep { lane, step, value } => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let pattern = model.rack(rack).active_pattern;
+            let l = lane.min((MOTION_LANE_COUNT - 1) as u8);
+            model.dispatch(Command::SetMotionLaneEnabled {
+                rack,
+                track,
+                pattern,
+                lane: l,
+                enabled: true,
+            });
+            model.dispatch(Command::SetMotionLaneStep {
+                rack,
+                track,
+                pattern,
+                lane: l,
+                step: step.min(63),
+                value,
+            });
+        }
+        UiMsg::AdjustEuclidPulses(delta) => {
+            ui.euclid_pulses =
+                (ui.euclid_pulses as i16 + delta as i16).clamp(0, ui.euclid_steps as i16) as u8;
+        }
+        UiMsg::AdjustEuclidSteps(delta) => {
+            ui.euclid_steps = (ui.euclid_steps as i16 + delta as i16).clamp(1, 64) as u8;
+            if ui.euclid_pulses > ui.euclid_steps {
+                ui.euclid_pulses = ui.euclid_steps;
+            }
+        }
+        UiMsg::AdjustEuclidRotation(delta) => {
+            let steps = ui.euclid_steps.max(1) as i16;
+            ui.euclid_rotation =
+                ((ui.euclid_rotation as i16 + delta as i16).rem_euclid(steps)) as u8;
+        }
+        UiMsg::ApplyEuclidean => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let pattern = model.rack(rack).active_pattern;
+            model.dispatch(Command::ApplyEuclideanPattern {
+                rack,
+                track,
+                pattern,
+                pulses: ui.euclid_pulses,
+                steps: ui.euclid_steps,
+                rotation: ui.euclid_rotation,
+                velocity: 112,
+            });
+        }
+        UiMsg::AdjustPatternSwing(delta) => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let pattern = model.rack(rack).active_pattern;
+            let cur = model
+                .track(rack, track)
+                .pattern_or_default(pattern)
+                .swing_pct
+                .unwrap_or(model.swing_pct());
+            let next = (cur as i16 + delta as i16).clamp(50, 75) as u8;
+            model.dispatch(Command::SetPatternSwing {
+                rack,
+                track,
+                pattern,
+                swing_pct: Some(next),
+            });
+        }
+        UiMsg::ClearTrackPattern => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let pattern = model.rack(rack).active_pattern;
+            model.dispatch(Command::ClearTrackPattern {
+                rack,
+                track,
+                pattern,
+            });
+        }
 
-        // --- M2 Arranger 4x4 Visual Rack Mask (WF-14, INV-V3-11) ---
+        // --- M2/W2A Arranger 4x4 Visual Rack Mask & BPM Override ---
         UiMsg::ArrangerAddSection => {
             model.dispatch(Command::ArrangerAddSection);
         }
@@ -832,6 +2071,76 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
         }
         UiMsg::ArrangerSelectSection(section) => {
             model.dispatch(Command::ArrangerSelectSection(section));
+        }
+        UiMsg::ArrangerDuplicateSection(section) => {
+            if let Some(src) = model.arranger().sections.get(section).cloned() {
+                model.dispatch(Command::ArrangerAddSection);
+                let new_idx = model.arranger().sections.len().saturating_sub(1);
+                model.dispatch(Command::ArrangerSetSectionBars {
+                    section: new_idx,
+                    bars: src.bars,
+                });
+                model.dispatch(Command::ArrangerSetTempoOverride {
+                    section: new_idx,
+                    tempo_override_x100: src.tempo_override_x100,
+                });
+                for r in 0..RACK_COUNT {
+                    let rid = RackId::clamped(r as u8);
+                    if src.is_rack_enabled(rid) {
+                        model.dispatch(Command::ArrangerToggleRackMask {
+                            section: new_idx,
+                            rack: rid,
+                        });
+                    }
+                    let pat = src.rack_pattern(rid);
+                    if pat != 0 {
+                        model.dispatch(Command::ArrangerSetRackPattern {
+                            section: new_idx,
+                            rack: rid,
+                            pattern: pat,
+                        });
+                    }
+                }
+                model.dispatch(Command::ArrangerSelectSection(new_idx));
+            }
+        }
+        UiMsg::ArrangerMoveSection { section, delta } => {
+            let len = model.arranger().sections.len();
+            if len > 1 && section < len {
+                let target =
+                    (section as isize + delta as isize).clamp(0, (len - 1) as isize) as usize;
+                if target != section {
+                    // Swap bars, tempo override, rack mask & patterns via model commands.
+                    let a = model.arranger().sections[section].clone();
+                    let b = model.arranger().sections[target].clone();
+                    for (dst_idx, src) in [(section, &b), (target, &a)] {
+                        model.dispatch(Command::ArrangerSetSectionBars {
+                            section: dst_idx,
+                            bars: src.bars,
+                        });
+                        model.dispatch(Command::ArrangerSetTempoOverride {
+                            section: dst_idx,
+                            tempo_override_x100: src.tempo_override_x100,
+                        });
+                        for r in 0..RACK_COUNT {
+                            let rid = RackId::clamped(r as u8);
+                            let cur_en = model.arranger().sections[dst_idx].is_rack_enabled(rid);
+                            if cur_en != src.is_rack_enabled(rid) {
+                                model.dispatch(Command::ArrangerToggleRackMask {
+                                    section: dst_idx,
+                                    rack: rid,
+                                });
+                            }
+                            model.dispatch(Command::ArrangerSetRackPattern {
+                                section: dst_idx,
+                                rack: rid,
+                                pattern: src.rack_pattern(rid),
+                            });
+                        }
+                    }
+                    model.dispatch(Command::ArrangerSelectSection(target));
+                }
+            }
         }
         UiMsg::ArrangerToggleRackMask { section, rack } => {
             if model.arranger().sections.is_empty() && section == 0 {
@@ -853,6 +2162,24 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
                 });
             }
         }
+        UiMsg::ArrangerAdjustTempoOverride { section, delta_bpm } => {
+            if let Some(sec) = model.arranger().sections.get(section) {
+                let base = sec
+                    .tempo_override_x100
+                    .unwrap_or_else(|| u32::from(model.bpm_x100()));
+                let next = (base as i64 + (delta_bpm as i64) * 100).clamp(3_000, 30_000) as u32;
+                model.dispatch(Command::ArrangerSetTempoOverride {
+                    section,
+                    tempo_override_x100: Some(next),
+                });
+            }
+        }
+        UiMsg::ArrangerClearTempoOverride(section) => {
+            model.dispatch(Command::ArrangerSetTempoOverride {
+                section,
+                tempo_override_x100: None,
+            });
+        }
         UiMsg::ArrangerCycleRackPattern { section, rack } => {
             if let Some(sec) = model.arranger().sections.get(section) {
                 let cur = sec.rack_pattern(rack);
@@ -869,7 +2196,7 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
             model.dispatch(Command::ArrangerSetPlayingSong(next));
         }
 
-        // --- M2 Live Sampling & Wave Edit (WF-15) ---
+        // --- M2/W2A Live Sampling & 64-Slice Wave Edit ---
         UiMsg::WaveEditToggleRecord => {
             if model.wave_edit().recording {
                 model.dispatch(Command::WaveEditStopRecord);
@@ -883,6 +2210,30 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
         UiMsg::WaveEditToggleResample => {
             let next = !model.wave_edit().resample_armed;
             model.dispatch(Command::WaveEditSetResampleArmed(next));
+        }
+        UiMsg::WaveEditToggleOverdub => {
+            ui.wave_overdub = !ui.wave_overdub;
+        }
+        UiMsg::WaveEditCycleThreshold => {
+            ui.wave_threshold_db = match ui.wave_threshold_db {
+                -48 => -36,
+                -36 => -24,
+                -24 => -12,
+                -12 => -6,
+                _ => -48,
+            };
+        }
+        UiMsg::WaveEditCycleQuantize => {
+            ui.wave_quantize_bars = match ui.wave_quantize_bars {
+                0 => 1,
+                1 => 2,
+                2 => 4,
+                4 => 8,
+                _ => 0,
+            };
+        }
+        UiMsg::WaveEditToggleZeroCross => {
+            ui.wave_zero_cross = !ui.wave_zero_cross;
         }
         UiMsg::WaveEditTrim { start, end } => {
             model.dispatch(Command::WaveEditTrim { start, end });
@@ -915,9 +2266,48 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
             } else {
                 total
             };
-            let span = end.saturating_sub(start).max(8);
-            let markers: Vec<usize> = (0..8usize).map(|i| start + (span * i) / 8).collect();
-            model.dispatch(Command::WaveEditAutoSlice(markers));
+            let count = usize::from(ui.wave_slice_count.clamp(2, 64));
+            let span = end.saturating_sub(start).max(count);
+            let markers: Vec<usize> = (0..count).map(|i| start + (span * i) / count).collect();
+            let rack = we.source_rack;
+            let track = we.source_track;
+            model.dispatch(Command::WaveEditAutoSlice(markers.clone()));
+            model.dispatch(Command::SetTrackSlices {
+                rack,
+                track,
+                markers,
+            });
+        }
+        UiMsg::WaveEditSliceCountStep(delta) => {
+            let presets: [u8; 6] = [4, 8, 16, 32, 48, 64];
+            let pos = presets
+                .iter()
+                .position(|&p| p == ui.wave_slice_count)
+                .unwrap_or(1);
+            let next = if delta >= 0 {
+                (pos + 1) % presets.len()
+            } else {
+                (pos + presets.len() - 1) % presets.len()
+            };
+            ui.wave_slice_count = presets[next];
+        }
+        UiMsg::WaveEditCycleStretchMode => {
+            let next = next_stretch_mode(model.wave_edit().stretch_mode);
+            let rack = model.wave_edit().source_rack;
+            let track = model.wave_edit().source_track;
+            model.dispatch(Command::WaveEditSetStretchMode(next));
+            model.dispatch(Command::SetTrackStretchMode {
+                rack,
+                track,
+                mode: next,
+            });
+        }
+        UiMsg::WaveEditZoomStep(delta) => {
+            let levels: [u8; 4] = [1, 2, 4, 8];
+            let pos = levels.iter().position(|&z| z == ui.wave_zoom).unwrap_or(0);
+            let next =
+                (pos as isize + delta as isize).clamp(0, (levels.len() - 1) as isize) as usize;
+            ui.wave_zoom = levels[next];
         }
         UiMsg::WaveEditScale(pct) => {
             model.dispatch(Command::WaveEditScale(pct));
@@ -935,7 +2325,38 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
             model.dispatch(Command::WaveEditScale(wrapped));
         }
 
-        // --- M2 Prophet-6 AFS Exclusive Arbitration (WF-16, ERR-11) ---
+        // --- Wave 2A Touch Strip / Perf Strip ---
+        UiMsg::SetTouchStripMode(mode) => {
+            model.dispatch(Command::SetTouchStripMode(mode));
+        }
+        UiMsg::ToggleTouchStripHold => {
+            let next = !model.touch_strip().hold;
+            model.dispatch(Command::SetTouchStripHold(next));
+        }
+        UiMsg::SetTouchStripPosition(pos) => {
+            model.dispatch(Command::SetTouchStripPosition(pos.clamp(0.0, 1.0)));
+        }
+        UiMsg::ToggleTouchStripTargetEnabled(slot) => {
+            let idx = (slot as usize).min(7);
+            let mut tgt = model.touch_strip().user_targets[idx].clone();
+            tgt.enabled = !tgt.enabled;
+            model.dispatch(Command::SetTouchStripUserTarget {
+                slot: idx as u8,
+                target: tgt,
+            });
+        }
+        UiMsg::CycleTouchStripTargetDest(slot) => {
+            let idx = (slot as usize).min(7);
+            let mut tgt = model.touch_strip().user_targets[idx].clone();
+            tgt.dest = LfoDest::from_u8((tgt.dest.as_u8() + 1) % (LfoDest::ALL.len() as u8));
+            tgt.enabled = tgt.dest != LfoDest::None;
+            model.dispatch(Command::SetTouchStripUserTarget {
+                slot: idx as u8,
+                target: tgt,
+            });
+        }
+
+        // --- M2 Prophet-6 AFS Exclusive Arbitration ---
         UiMsg::Prophet6Claim(owner) => {
             model.dispatch(Command::Prophet6Claim(owner));
         }
@@ -954,7 +2375,7 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
             }
         }
 
-        // --- M2 1-Hand Context Action Sheet & Global Undo/Panic (WF-17) ---
+        // --- M2 1-Hand Context Action Sheet & Global Undo/Panic ---
         UiMsg::OpenContextSheet => {
             model.dispatch(Command::OpenContextSheet);
         }
@@ -978,7 +2399,7 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
             effects.request_panic = true;
         }
 
-        // --- M2 Pro DJ Link & MIDI Settings (WF-17) ---
+        // --- M2 Pro DJ Link & MIDI Settings ---
         UiMsg::SetProDjLinkEnabled(enabled) => {
             model.dispatch(Command::SetProDjLinkEnabled(enabled));
             effects.save_config = true;
@@ -1016,7 +2437,7 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
             effects.save_config = true;
         }
 
-        // --- M3 Pioneer .prj Interop, StorageLease & Prophet-6 Calibration (WF-18) ---
+        // --- M3/W2A Pioneer .prj Interop, StorageLease, Projects, Render, CLAP & P6 Ping Cal ---
         UiMsg::ToggleLaunchMode => {
             let next = match model.launch_mode() {
                 LaunchMode::Concurrent => LaunchMode::Exclusive,
@@ -1035,7 +2456,6 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
         }
         UiMsg::RequestPrjImport => {
             if model.pro_dj_link().stage_lock {
-                // Fail-closed under stage_lock via model's destructive load guard (sets toast + error).
                 model.dispatch(Command::LoadProject {
                     project_name: "pioneer.prj".to_owned(),
                 });
@@ -1061,6 +2481,84 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
                 model.dispatch(Command::RecordPrjReport(report));
             }
         }
+        UiMsg::SetUtilityStorageSubView(sub) => {
+            ui.utility_storage_view = sub;
+        }
+        UiMsg::ProjectSelectCursor(idx) => {
+            model.dispatch(Command::SetProjectBrowserCursor(idx));
+        }
+        UiMsg::ProjectOpenSelected => {
+            if let Some(entry) = model.project_browser().selected_entry().cloned() {
+                model.dispatch(Command::RequestProjectAction(ProjectBrowserAction::Open(
+                    entry.path,
+                )));
+            }
+        }
+        UiMsg::ProjectSaveCurrent => {
+            effects.request_project_save = true;
+            let name = model.project_name().to_owned();
+            model.dispatch(Command::RequestProjectAction(ProjectBrowserAction::SaveAs(
+                name,
+            )));
+        }
+        UiMsg::ProjectDeleteSelected => {
+            if let Some(entry) = model.project_browser().selected_entry().cloned() {
+                model.dispatch(Command::RequestProjectAction(ProjectBrowserAction::Delete(
+                    entry.path,
+                )));
+            }
+        }
+        UiMsg::RenderCycleBitDepth => {
+            let mut cfg = model.offline_render().clone();
+            cfg.bit_depth = match cfg.bit_depth {
+                RenderBitDepth::Pcm16 => RenderBitDepth::Pcm24,
+                RenderBitDepth::Pcm24 => RenderBitDepth::Float32,
+                RenderBitDepth::Float32 => RenderBitDepth::Pcm16,
+            };
+            model.dispatch(Command::SetOfflineRenderConfig(cfg));
+        }
+        UiMsg::RenderCycleMode => {
+            let mut cfg = model.offline_render().clone();
+            cfg.mode = match cfg.mode {
+                RenderMode::MasterMix => RenderMode::RackStems,
+                RenderMode::RackStems => RenderMode::TrackStems,
+                RenderMode::TrackStems => RenderMode::MasterMix,
+            };
+            model.dispatch(Command::SetOfflineRenderConfig(cfg));
+        }
+        UiMsg::RenderCycleTailMode => {
+            let mut cfg = model.offline_render().clone();
+            cfg.tail_mode = match cfg.tail_mode {
+                RenderTailMode::CutAtEnd => RenderTailMode::LeaveTail { max_tail_secs: 4 },
+                RenderTailMode::LeaveTail { .. } => RenderTailMode::WrapAround,
+                RenderTailMode::WrapAround => RenderTailMode::CutAtEnd,
+            };
+            model.dispatch(Command::SetOfflineRenderConfig(cfg));
+        }
+        UiMsg::RenderToggleNormalize => {
+            let mut cfg = model.offline_render().clone();
+            cfg.normalize = !cfg.normalize;
+            model.dispatch(Command::SetOfflineRenderConfig(cfg));
+        }
+        UiMsg::RenderAdjustEndBar(delta) => {
+            let mut cfg = model.offline_render().clone();
+            let next = (cfg.end_bar as i32 + delta as i32).clamp(cfg.start_bar as i32, 999) as u16;
+            cfg.end_bar = next;
+            model.dispatch(Command::SetOfflineRenderConfig(cfg));
+        }
+        UiMsg::StartOfflineRender => {
+            effects.request_offline_render = true;
+            model.dispatch(Command::SetOfflineRenderProgress {
+                active: true,
+                progress_pct: 0,
+            });
+        }
+        UiMsg::RescanClapPlugins => {
+            effects.request_clap_rescan = true;
+        }
+        UiMsg::RunProphet6PingCal => {
+            effects.request_prophet6_ping_cal = true;
+        }
         UiMsg::RunProphet6Calibration {
             lag_samples,
             signed_corr,
@@ -1072,9 +2570,437 @@ fn apply_direct(model: &mut AppModel, msg: UiMsg) -> UiEffects {
                 polarity_ok,
             });
         }
+
+        // --- Wave 2A On-Screen Software Keyboard ---
+        UiMsg::OpenKeyboard(target) => {
+            ui.keyboard.open = true;
+            ui.keyboard.target = Some(target);
+            ui.keyboard.uppercase = false;
+            ui.keyboard.buffer = match target {
+                KeyboardTarget::BrowserSearch => model.sample_browser().search_query.clone(),
+                KeyboardTarget::ProjectSaveAs => model.project_name().to_owned(),
+                KeyboardTarget::ProjectNew => "NewProject".to_owned(),
+                KeyboardTarget::RenameTrack => {
+                    let r = model.focus().focused_rack;
+                    let t = model.focus().selected_track;
+                    model.track(r, t).name.clone()
+                }
+                KeyboardTarget::RenameRack => {
+                    let r = model.focus().focused_rack;
+                    model.rack(r).name.clone()
+                }
+            };
+        }
+        UiMsg::KeyboardChar(ch) => {
+            if ui.keyboard.open && ui.keyboard.buffer.len() < 32 {
+                let out = if ui.keyboard.uppercase {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch
+                };
+                ui.keyboard.buffer.push(out);
+            }
+        }
+        UiMsg::KeyboardBackspace => {
+            if ui.keyboard.open {
+                ui.keyboard.buffer.pop();
+            }
+        }
+        UiMsg::KeyboardClear => {
+            if ui.keyboard.open {
+                ui.keyboard.buffer.clear();
+            }
+        }
+        UiMsg::KeyboardToggleShift => {
+            ui.keyboard.uppercase = !ui.keyboard.uppercase;
+        }
+        UiMsg::KeyboardSubmit => {
+            if ui.keyboard.open {
+                let text = ui.keyboard.buffer.trim().to_owned();
+                if let Some(target) = ui.keyboard.target {
+                    match target {
+                        KeyboardTarget::BrowserSearch => {
+                            model.dispatch(Command::SetBrowserSearchQuery(text));
+                        }
+                        KeyboardTarget::ProjectSaveAs => {
+                            if !text.is_empty() {
+                                model.dispatch(Command::SetProjectName(text.clone()));
+                                model.dispatch(Command::RequestProjectAction(
+                                    ProjectBrowserAction::SaveAs(text),
+                                ));
+                                effects.request_project_save = true;
+                            }
+                        }
+                        KeyboardTarget::ProjectNew => {
+                            if !text.is_empty() {
+                                model.dispatch(Command::RequestProjectAction(
+                                    ProjectBrowserAction::New(text),
+                                ));
+                            }
+                        }
+                        KeyboardTarget::RenameTrack => {
+                            if !text.is_empty() {
+                                let rack = model.focus().focused_rack;
+                                let track = model.focus().selected_track;
+                                model.dispatch(Command::SetTrackName {
+                                    rack,
+                                    track,
+                                    name: text,
+                                });
+                            }
+                        }
+                        KeyboardTarget::RenameRack => {
+                            if !text.is_empty() {
+                                let rack = model.focus().focused_rack;
+                                model.dispatch(Command::SetRackName { rack, name: text });
+                            }
+                        }
+                    }
+                }
+                ui.keyboard.open = false;
+            }
+        }
+        UiMsg::KeyboardCancel => {
+            ui.keyboard.open = false;
+        }
     }
 
     effects
+}
+
+fn current_fx_slot_param(model: &AppModel, target: FxSlotTarget, param_idx: u8) -> f32 {
+    let idx = (param_idx as usize).min(5);
+    let slot = match target {
+        FxSlotTarget::Track { rack, track, slot } => {
+            model.track(rack, track).fx_slots.get(slot as usize)
+        }
+        FxSlotTarget::Rack { rack, slot } => model.rack(rack).fx_slots.get(slot as usize),
+        FxSlotTarget::SendA { slot } => model.global_buses().send_a_fx.get(slot as usize),
+        FxSlotTarget::SendB { slot } => model.global_buses().send_b_fx.get(slot as usize),
+        FxSlotTarget::Master { slot } => model.global_buses().master_fx.get(slot as usize),
+    };
+    slot.map_or(0.5, |s| s.params[idx])
+}
+
+/// Handles `TapKnobCol(col)` (SHIFT + Tap resets the exact dynamically-bound parameter to default).
+fn apply_tap_knob_col(model: &mut AppModel, ui: &mut UiState, col: u8) {
+    if !model.shift_held() {
+        return;
+    }
+    let rack = model.focus().focused_rack;
+    let track = model.focus().selected_track;
+    match model.active_screen() {
+        ScreenId::FxBuses if (col as usize) < PROPHET6_PARAM_COUNT => {
+            if let Some(def) = Prophet6State::default_param(col) {
+                model.dispatch(Command::Prophet6SetParam {
+                    index: col,
+                    value: def,
+                });
+            }
+        }
+        ScreenId::TrackView => {
+            let slot = model.track(rack, track).selected_fx_slot;
+            let node = TrackChainNode::from_focus(model.focus().rack_layer, slot);
+            match node {
+                TrackChainNode::Adsr => {
+                    let mut adsr = model.track(rack, track).adsr;
+                    let def = sp16_model::AdsrConfig::new();
+                    match col {
+                        0 => adsr.attack_ms = def.attack_ms,
+                        1 => adsr.hold_ms = def.hold_ms,
+                        2 => adsr.decay_ms = def.decay_ms,
+                        3 => adsr.sustain = def.sustain,
+                        4 => adsr.release_ms = def.release_ms,
+                        _ => adsr.curve = def.curve,
+                    }
+                    model.dispatch(Command::SetTrackAdsr { rack, track, adsr });
+                }
+                TrackChainNode::Lfo => {
+                    let mut lfo = model.track(rack, track).lfo;
+                    let def = sp16_model::LfoConfig::new();
+                    match col {
+                        0 => lfo.rate_hz = def.rate_hz,
+                        1 => lfo.depth = def.depth,
+                        2 => lfo.phase_deg = def.phase_deg,
+                        3 => lfo.shape = def.shape,
+                        4 => lfo.dest = def.dest,
+                        _ => lfo.mode = def.mode,
+                    }
+                    model.dispatch(Command::SetTrackLfo { rack, track, lfo });
+                }
+                TrackChainNode::Fx1 | TrackChainNode::Fx2 | TrackChainNode::Fx3 => {
+                    let target = FxSlotTarget::Track { rack, track, slot };
+                    model.dispatch(Command::SetFxSlotParam {
+                        target,
+                        param_idx: col.min(5),
+                        value: 0.5,
+                    });
+                }
+                TrackChainNode::Src => {
+                    model.dispatch(Command::ResetKnobToDefault(col));
+                }
+            }
+        }
+        ScreenId::Mixer => match col {
+            0 => model.dispatch(Command::TrackVolume {
+                rack,
+                track,
+                volume: 1.0,
+            }),
+            1 => model.dispatch(Command::TrackPan {
+                rack,
+                track,
+                pan: 0.0,
+            }),
+            2 => model.dispatch(Command::TrackSendA {
+                rack,
+                track,
+                send_a: 0.0,
+            }),
+            3 => model.dispatch(Command::TrackSendB {
+                rack,
+                track,
+                send_b: 0.0,
+            }),
+            4 => model.dispatch(Command::RackVolume { rack, volume: 1.0 }),
+            _ => model.dispatch(Command::ResetKnobToDefault(col)),
+        },
+        _ => {
+            let _ = ui;
+            model.dispatch(Command::ResetKnobToDefault(col));
+        }
+    }
+}
+
+/// Handles `TurnKnob { col, delta }` dynamically bound to the active screen/focus.
+fn apply_turn_knob(model: &mut AppModel, ui: &mut UiState, col: u8, delta: i16) {
+    let fine = model.shift_held();
+    let step_f = if fine { 0.005 } else { 0.025 };
+    let rack = model.focus().focused_rack;
+    let track = model.focus().selected_track;
+
+    match model.active_screen() {
+        ScreenId::FxBuses if (col as usize) < PROPHET6_PARAM_COUNT => {
+            if let Some(cur) = model.prophet6().param(col) {
+                let step = if fine { 0.005 } else { 0.02 };
+                let next = (cur + (delta as f32) * step).clamp(0.0, 1.0);
+                model.dispatch(Command::Prophet6SetParam {
+                    index: col,
+                    value: next,
+                });
+            }
+        }
+        ScreenId::TrackView => {
+            let slot = model.track(rack, track).selected_fx_slot;
+            let node = TrackChainNode::from_focus(model.focus().rack_layer, slot);
+            match node {
+                TrackChainNode::Adsr => {
+                    let mut adsr = model.track(rack, track).adsr;
+                    let ms_step = if fine { 2.0 } else { 25.0 };
+                    match col {
+                        0 => {
+                            adsr.attack_ms =
+                                (adsr.attack_ms + delta as f32 * ms_step).clamp(0.0, 10_000.0)
+                        }
+                        1 => {
+                            adsr.hold_ms =
+                                (adsr.hold_ms + delta as f32 * ms_step).clamp(0.0, 10_000.0)
+                        }
+                        2 => {
+                            adsr.decay_ms =
+                                (adsr.decay_ms + delta as f32 * ms_step).clamp(0.0, 10_000.0)
+                        }
+                        3 => adsr.sustain = (adsr.sustain + delta as f32 * step_f).clamp(0.0, 1.0),
+                        4 => {
+                            adsr.release_ms =
+                                (adsr.release_ms + delta as f32 * ms_step).clamp(0.0, 10_000.0)
+                        }
+                        _ => adsr.curve = (adsr.curve + delta as f32 * step_f).clamp(-1.0, 1.0),
+                    }
+                    model.dispatch(Command::SetTrackAdsr { rack, track, adsr });
+                }
+                TrackChainNode::Lfo => {
+                    let mut lfo = model.track(rack, track).lfo;
+                    match col {
+                        0 => {
+                            lfo.rate_hz = (lfo.rate_hz
+                                + delta as f32 * if fine { 0.05 } else { 0.25 })
+                            .clamp(0.05, 40.0)
+                        }
+                        1 => lfo.depth = (lfo.depth + delta as f32 * step_f).clamp(-1.0, 1.0),
+                        2 => {
+                            lfo.phase_deg =
+                                ((lfo.phase_deg as i32 + delta as i32 * 10).rem_euclid(360)) as u16
+                        }
+                        3 => {
+                            lfo.shape = LfoShape::from_u8(
+                                ((lfo.shape.as_u8() as i16 + delta.signum()).rem_euclid(8)) as u8,
+                            )
+                        }
+                        4 => {
+                            let n = LfoDest::ALL.len() as i16;
+                            lfo.dest = LfoDest::from_u8(
+                                ((lfo.dest.as_u8() as i16 + delta.signum()).rem_euclid(n)) as u8,
+                            );
+                        }
+                        _ => {
+                            lfo.mode = LfoMode::from_u8(
+                                ((lfo.mode.as_u8() as i16 + delta.signum()).rem_euclid(4)) as u8,
+                            )
+                        }
+                    }
+                    model.dispatch(Command::SetTrackLfo { rack, track, lfo });
+                }
+                TrackChainNode::Fx1 | TrackChainNode::Fx2 | TrackChainNode::Fx3 => {
+                    let target = FxSlotTarget::Track { rack, track, slot };
+                    let cur = current_fx_slot_param(model, target, col);
+                    let next = (cur + delta as f32 * step_f).clamp(0.0, 1.0);
+                    model.dispatch(Command::SetFxSlotParam {
+                        target,
+                        param_idx: col.min(5),
+                        value: next,
+                    });
+                }
+                TrackChainNode::Src => {
+                    model.dispatch(Command::AdjustKnob { col, delta, fine });
+                }
+            }
+        }
+        ScreenId::Mixer => match col {
+            0 => {
+                let cur = model.track(rack, track).volume;
+                model.dispatch(Command::TrackVolume {
+                    rack,
+                    track,
+                    volume: (cur + delta as f32 * step_f).clamp(MIN_VOLUME, MAX_VOLUME),
+                });
+            }
+            1 => {
+                let cur = model.track(rack, track).pan;
+                model.dispatch(Command::TrackPan {
+                    rack,
+                    track,
+                    pan: (cur + delta as f32 * step_f).clamp(-1.0, 1.0),
+                });
+            }
+            2 => {
+                let cur = model.track(rack, track).send_a;
+                model.dispatch(Command::TrackSendA {
+                    rack,
+                    track,
+                    send_a: (cur + delta as f32 * step_f).clamp(0.0, 1.0),
+                });
+            }
+            3 => {
+                let cur = model.track(rack, track).send_b;
+                model.dispatch(Command::TrackSendB {
+                    rack,
+                    track,
+                    send_b: (cur + delta as f32 * step_f).clamp(0.0, 1.0),
+                });
+            }
+            4 => {
+                let cur = model.rack(rack).volume;
+                model.dispatch(Command::RackVolume {
+                    rack,
+                    volume: (cur + delta as f32 * step_f).clamp(MIN_VOLUME, MAX_VOLUME),
+                });
+            }
+            5 => {
+                let cur = i32::from(model.master_vol());
+                let step = if fine { 1 } else { 3 };
+                let next = (cur + i32::from(delta) * step).clamp(0, 127) as u8;
+                model.dispatch(Command::SetGlobalBusVolume {
+                    bus_idx: 2,
+                    volume: next,
+                });
+            }
+            _ => {
+                model.dispatch(Command::AdjustKnob { col, delta, fine });
+            }
+        },
+        ScreenId::Sequencer => {
+            let pattern = model.rack(rack).active_pattern;
+            let step = ui.seq_selected_step.min(63);
+            let mut data =
+                model.track(rack, track).pattern_or_default(pattern).steps[usize::from(step)];
+            match col {
+                0 => {
+                    data.velocity = (data.velocity as i16 + delta).clamp(1, 127) as u8;
+                    model.dispatch(Command::SetStepData {
+                        rack,
+                        track,
+                        pattern,
+                        step,
+                        data,
+                    });
+                }
+                1 => {
+                    data.probability = (data.probability as i16 + delta).clamp(0, 100) as u8;
+                    model.dispatch(Command::SetStepData {
+                        rack,
+                        track,
+                        pattern,
+                        step,
+                        data,
+                    });
+                }
+                2 => {
+                    data.micro_offset = (data.micro_offset as i16 + delta).clamp(-24, 24) as i8;
+                    model.dispatch(Command::SetStepData {
+                        rack,
+                        track,
+                        pattern,
+                        step,
+                        data,
+                    });
+                }
+                3 => {
+                    data.ratchet = (data.ratchet as i16 + delta.signum()).clamp(1, 8) as u8;
+                    model.dispatch(Command::SetStepData {
+                        rack,
+                        track,
+                        pattern,
+                        step,
+                        data,
+                    });
+                }
+                4 => {
+                    let cur_len = model.track(rack, track).pattern_length as i16;
+                    let next_len = (cur_len + delta.signum())
+                        .clamp(MIN_PATTERN_LENGTH as i16, MAX_PATTERN_LENGTH as i16)
+                        as u8;
+                    model.dispatch(Command::SetTrackPatternLength {
+                        rack,
+                        track,
+                        len: next_len,
+                    });
+                }
+                _ => {
+                    let cur = model
+                        .track(rack, track)
+                        .pattern_or_default(pattern)
+                        .swing_pct
+                        .unwrap_or(model.swing_pct());
+                    let next = (cur as i16 + delta.signum()).clamp(50, 75) as u8;
+                    model.dispatch(Command::SetPatternSwing {
+                        rack,
+                        track,
+                        pattern,
+                        swing_pct: Some(next),
+                    });
+                }
+            }
+        }
+        ScreenId::SampleBrowser if col == 4 => {
+            let next =
+                (model.sample_browser().preview_volume + delta as f32 * step_f).clamp(0.0, 1.0);
+            model.dispatch(Command::SetBrowserPreviewVolume(next));
+        }
+        _ => {
+            model.dispatch(Command::AdjustKnob { col, delta, fine });
+        }
+    }
 }
 
 fn build_prj_compat_preview(model: &AppModel) -> PrjCompatReport {
@@ -1325,6 +3251,12 @@ fn apply_selector_push(model: &mut AppModel) {
             }
         }
         ScreenId::SampleBrowser => {
+            if let Some(entry) = model.sample_browser().selected_entry().cloned() {
+                if entry.is_dir {
+                    model.dispatch(Command::BrowserEnterDir(entry.name));
+                    return;
+                }
+            }
             model.dispatch(Command::BrowserLoadSelected);
         }
         ScreenId::Home => {
@@ -1342,9 +3274,15 @@ fn apply_selector_push(model: &mut AppModel) {
     }
 }
 
-fn apply_surface_action(model: &mut AppModel, action: SurfaceAction, effects: &mut UiEffects) {
+fn apply_surface_action(
+    model: &mut AppModel,
+    ui: &mut UiState,
+    action: SurfaceAction,
+    effects: &mut UiEffects,
+) {
     match action {
         SurfaceAction::OpenScreen(screen) => {
+            ui.keyboard.open = false;
             if model.active_screen() == ScreenId::TouchCal && screen != ScreenId::TouchCal {
                 model.dispatch(Command::AbortTouchCal);
             }
@@ -1370,6 +3308,11 @@ fn apply_surface_action(model: &mut AppModel, action: SurfaceAction, effects: &m
         }
         SurfaceAction::ToggleRackLayer => {
             model.dispatch(Command::ToggleRackLayerView);
+            ui.home_mode = if model.rack_layer_view() {
+                HomeViewMode::Racks4x4
+            } else {
+                HomeViewMode::Tracks4x4
+            };
         }
         SurfaceAction::ToggleSilentTrackMode => {
             let mut next = *model.focus();
@@ -1412,7 +3355,6 @@ fn apply_surface_action(model: &mut AppModel, action: SurfaceAction, effects: &m
         }
         SurfaceAction::TriggerPad { index, .. } => {
             if model.active_screen() == ScreenId::SampleBrowser {
-                // INV-V3-09/10 / WF-04/WF-06: PAD 1..16 updates SoundTarget.track live WITHOUT closing browser.
                 if let Some(track) = TrackId::new(index) {
                     let rack = model.sample_browser().target.rack;
                     model.dispatch(Command::SelectBrowserSoundTarget { rack, track });
@@ -1461,7 +3403,6 @@ fn apply_surface_action(model: &mut AppModel, action: SurfaceAction, effects: &m
         }
         SurfaceAction::SetRack { rack } => {
             if model.active_screen() == ScreenId::SampleBrowser {
-                // INV-V3-09/10: HOLD SCENE + Pad R updates SoundTarget.rack live WITHOUT closing browser.
                 let track = model.sample_browser().target.track;
                 model.dispatch(Command::SelectBrowserSoundTarget { rack, track });
             } else {
@@ -1494,7 +3435,18 @@ fn apply_surface_action(model: &mut AppModel, action: SurfaceAction, effects: &m
                     let pattern = step.get().min(MAX_PATTERN_INDEX);
                     model.dispatch(Command::QueuePattern { rack, pattern });
                 }
-                _ => {}
+                _ => {
+                    let page = model.focus().rack_layer.as_u8() & 0x03;
+                    let abs_step = (page * 16).saturating_add(step.get()).min(63);
+                    let pattern = model.rack(rack).active_pattern;
+                    ui.seq_selected_step = abs_step;
+                    model.dispatch(Command::ToggleStep {
+                        rack,
+                        track,
+                        pattern,
+                        step: abs_step,
+                    });
+                }
             }
         }
         SurfaceAction::ToggleMute(target) => match target {
@@ -1565,16 +3517,10 @@ fn apply_surface_action(model: &mut AppModel, action: SurfaceAction, effects: &m
             model.dispatch(Command::SetScreen(ScreenId::FxBuses));
         }
         SurfaceAction::ResetBoundParam(col) => {
-            if model.active_screen() == ScreenId::FxBuses && (col as usize) < PROPHET6_PARAM_COUNT {
-                if let Some(def) = Prophet6State::default_param(col) {
-                    model.dispatch(Command::Prophet6SetParam {
-                        index: col,
-                        value: def,
-                    });
-                }
-            } else {
-                model.dispatch(Command::ResetKnobToDefault(col));
-            }
+            let was_shift = model.shift_held();
+            model.dispatch(Command::SetShiftHeld(true));
+            apply_tap_knob_col(model, ui, col);
+            model.dispatch(Command::SetShiftHeld(was_shift));
         }
         SurfaceAction::NavigateBack => {
             apply_navigate_back(model);
@@ -1590,15 +3536,63 @@ fn apply_surface_action(model: &mut AppModel, action: SurfaceAction, effects: &m
         SurfaceAction::UsbSafeEject => {
             model.dispatch(Command::StorageLeaseBegin);
         }
-        SurfaceAction::AdjustParam { .. }
-        | SurfaceAction::RecordArmToggle
-        | SurfaceAction::MotionRecordArmToggle
-        | SurfaceAction::SaveProject
-        | SurfaceAction::StripModulate { .. }
-        | SurfaceAction::CycleStripMode
-        | SurfaceAction::OpenStripAssignSheet
-        | SurfaceAction::ToggleStripHold
-        | SurfaceAction::ResetStripHold
-        | SurfaceAction::UsbRescan => {}
+        SurfaceAction::AdjustParam {
+            param_id, delta, ..
+        } => {
+            apply_turn_knob(model, ui, (param_id % 6) as u8, delta);
+        }
+        SurfaceAction::RecordArmToggle => {
+            if model.wave_edit().recording {
+                model.dispatch(Command::WaveEditStopRecord);
+            } else {
+                model.dispatch(Command::WaveEditStartRecord);
+            }
+        }
+        SurfaceAction::MotionRecordArmToggle => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let pattern = model.rack(rack).active_pattern;
+            let lane = ui.seq_motion_lane;
+            let enabled = !model
+                .track(rack, track)
+                .pattern_or_default(pattern)
+                .motion_enabled[usize::from(lane)];
+            model.dispatch(Command::SetMotionLaneEnabled {
+                rack,
+                track,
+                pattern,
+                lane,
+                enabled,
+            });
+            ui.seq_submode = SeqSubmode::Motion;
+        }
+        SurfaceAction::SaveProject => {
+            effects.request_project_save = true;
+        }
+        SurfaceAction::StripModulate { pos, .. } => {
+            let norm = (f32::from(pos) / 255.0).clamp(0.0, 1.0);
+            model.dispatch(Command::SetTouchStripPosition(norm));
+        }
+        SurfaceAction::CycleStripMode => {
+            let cur = model.touch_strip().mode;
+            let next = TouchStripMode::from_u8((cur.as_u8() + 1) % 5);
+            model.dispatch(Command::SetTouchStripMode(next));
+        }
+        SurfaceAction::OpenStripAssignSheet => {
+            ui.home_mode = HomeViewMode::PerfStrip;
+            model.dispatch(Command::SetScreen(ScreenId::Home));
+        }
+        SurfaceAction::ToggleStripHold => {
+            let next = !model.touch_strip().hold;
+            model.dispatch(Command::SetTouchStripHold(next));
+        }
+        SurfaceAction::ResetStripHold => {
+            model.dispatch(Command::SetTouchStripHold(false));
+            model.dispatch(Command::SetTouchStripPosition(0.5));
+        }
+        SurfaceAction::UsbRescan => {
+            effects.request_usb_rescan = true;
+            effects.request_browser_refresh = true;
+        }
     }
 }
