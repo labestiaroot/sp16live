@@ -972,6 +972,10 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
     // Modals render inside body band y: 52..416 preserving header/footer (INV-V3-05).
     if ui.keyboard.open {
         browser_utility::render_software_keyboard_modal(&mut b, ui);
+    } else if ui.bpm_popup_open {
+        browser_utility::render_bpm_quantize_popup(&mut b, snap, ui);
+    } else if ui.scale_popup_open {
+        browser_utility::render_scale_picker_popup(&mut b, snap);
     } else if let Some(modal) = snap.active_modal() {
         match modal {
             ModalSnapshot::PowerSheet => browser_utility::render_power_sheet_modal(&mut b),
@@ -986,7 +990,11 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
     let screen_changed = ui
         .last_screen
         .is_some_and(|prev| prev != snap.active_screen);
-    let full_redraw = screen_changed || ui.keyboard.open || snap.fx_picker.open;
+    let full_redraw = screen_changed
+        || ui.keyboard.open
+        || ui.bpm_popup_open
+        || ui.scale_popup_open
+        || snap.fx_picker.open;
     let dirty_rects = if full_redraw {
         vec![RectI16::FULL_SCREEN]
     } else {
@@ -1232,10 +1240,27 @@ fn render_global_header(
     );
     b.add_target(RectI16::new(4, hit_y, 44, hit_h), UiMsg::OpenContextSheet);
 
-    // 2. BPM Card (x = 52..152) -> cycles telemetry readout mode
+    // 2. BPM Card (x = 52..152) -> opens floating BPM / QUANTIZE popup
     let bpm_vis = RectI16::new(52, card_y, 100, card_h);
-    b.fill_rounded(bpm_vis, 4, SURFACE_2);
-    b.stroke_rounded(bpm_vis, 4, 1, BORDER_HAIRLINE);
+    b.fill_rounded(
+        bpm_vis,
+        4,
+        if ui.bpm_popup_open {
+            BG_CARD_SEL
+        } else {
+            SURFACE_2
+        },
+    );
+    b.stroke_rounded(
+        bpm_vis,
+        4,
+        1,
+        if ui.bpm_popup_open {
+            ACCENT_BLUE
+        } else {
+            BORDER_HAIRLINE
+        },
+    );
     b.styled_text(
         RectI16::new(54, card_y + 1, 96, 11),
         "BPM",
@@ -1252,15 +1277,7 @@ fn render_global_header(
         UiTextAlign::Center,
         TEXT_PRIMARY,
     );
-    let next_tel_mode = match snap.config.header_telemetry {
-        HeaderTelemetryMode::Dsp => HeaderTelemetryMode::Cpu,
-        HeaderTelemetryMode::Cpu => HeaderTelemetryMode::Off,
-        HeaderTelemetryMode::Off => HeaderTelemetryMode::Dsp,
-    };
-    b.add_target(
-        RectI16::new(52, hit_y, 100, hit_h),
-        UiMsg::SetHeaderTelemetry(next_tel_mode),
-    );
+    b.add_target(RectI16::new(52, hit_y, 100, hit_h), UiMsg::OpenBpmPopup);
 
     // 3. BAR:BEAT:STEP Transport Card (x = 156..348) -> TogglePlay
     let bbs_vis = RectI16::new(156, card_y, 192, card_h);

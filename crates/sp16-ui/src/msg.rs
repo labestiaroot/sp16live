@@ -442,6 +442,10 @@ pub struct UiState {
     pub utility_storage_view: UtilityStorageSubView,
     pub utility_page: UtilityPage,
     pub fx_presets_open: bool,
+    pub bpm_popup_open: bool,
+    pub bpm_quantize_idx: u8,
+    pub bpm_rack_launch_idx: u8,
+    pub scale_popup_open: bool,
     pub keyboard: SoftwareKeyboardState,
     pub active_drag: Option<ActiveDrag>,
     pub clap_gui: Option<ClapGuiFrame>,
@@ -489,6 +493,10 @@ impl UiState {
             utility_storage_view: UtilityStorageSubView::StorageUsb,
             utility_page: UtilityPage::Hub,
             fx_presets_open: false,
+            bpm_popup_open: false,
+            bpm_quantize_idx: 3,
+            bpm_rack_launch_idx: 4,
+            scale_popup_open: false,
             keyboard: SoftwareKeyboardState::default(),
             active_drag: None,
             clap_gui: None,
@@ -610,6 +618,16 @@ pub enum UiMsg {
     CycleScaleType,
     CycleChordMode,
     AdjustScaleRoot(i8),
+    OpenBpmPopup,
+    CloseBpmPopup,
+    SetBpmX100(u16),
+    AdjustBpm(i16),
+    TapTempo,
+    SetRecordQuantize(u8),
+    SetRackLaunchQuantize(u8),
+    OpenScalePopup,
+    CloseScalePopup,
+    SelectScaleType(ScaleType),
 
     // --- M1/W2A Hierarchical Live Kit-Build SampleBrowser ---
     OpenSampleBrowser,
@@ -1316,6 +1334,8 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             if model.context_sheet().open {
                 model.dispatch(Command::CloseContextSheet);
             }
+            ui.bpm_popup_open = false;
+            ui.scale_popup_open = false;
             if screen == ScreenId::SampleBrowser {
                 let rack = model.focus().focused_rack;
                 let track = model.focus().selected_track;
@@ -1531,6 +1551,10 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
         UiMsg::NavigateBack => {
             if ui.keyboard.open {
                 ui.keyboard.open = false;
+            } else if ui.bpm_popup_open {
+                ui.bpm_popup_open = false;
+            } else if ui.scale_popup_open {
+                ui.scale_popup_open = false;
             } else if ui.fx_presets_open {
                 ui.fx_presets_open = false;
             } else if ui.home_mode == HomeViewMode::PerfStrip
@@ -1852,6 +1876,49 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             sc.root_note = ((sc.root_note as i16 + delta as i16).rem_euclid(12)) as u8;
             sc.enabled = true;
             model.dispatch(Command::SetScaleChordConfig(sc));
+        }
+        UiMsg::OpenBpmPopup => {
+            ui.scale_popup_open = false;
+            ui.bpm_popup_open = true;
+        }
+        UiMsg::CloseBpmPopup => {
+            ui.bpm_popup_open = false;
+        }
+        UiMsg::SetBpmX100(bpm_x100) => {
+            model.dispatch(Command::SetBpmX100(bpm_x100));
+        }
+        UiMsg::AdjustBpm(delta_x100) => {
+            let step = if model.shift_held() {
+                (delta_x100 / 10).clamp(-100, 100)
+            } else {
+                delta_x100
+            };
+            let next = (i32::from(model.bpm_x100()) + i32::from(step)).clamp(2_000, 30_000) as u16;
+            model.dispatch(Command::SetBpmX100(next));
+        }
+        UiMsg::TapTempo => {
+            let cur = model.bpm_x100();
+            model.dispatch(Command::SetBpmX100(cur));
+        }
+        UiMsg::SetRecordQuantize(idx) => {
+            ui.bpm_quantize_idx = idx.min(5);
+        }
+        UiMsg::SetRackLaunchQuantize(idx) => {
+            ui.bpm_rack_launch_idx = idx.min(4);
+        }
+        UiMsg::OpenScalePopup => {
+            ui.bpm_popup_open = false;
+            ui.scale_popup_open = true;
+        }
+        UiMsg::CloseScalePopup => {
+            ui.scale_popup_open = false;
+        }
+        UiMsg::SelectScaleType(scale) => {
+            let mut sc = *model.scale_chord();
+            sc.scale = scale;
+            sc.enabled = true;
+            model.dispatch(Command::SetScaleChordConfig(sc));
+            ui.scale_popup_open = false;
         }
 
         // --- M1/W2A Hierarchical Live Kit-Build SampleBrowser ---

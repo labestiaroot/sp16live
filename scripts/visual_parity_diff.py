@@ -29,7 +29,7 @@ PAIRS = [
     ("utility-hub.png", "util-hub.png", "UTILITY (Hub)"),
     ("utility-display.png", "util-display.png", "UTILITY (Display)"),
     ("utility-system.png", "util-system.png", "UTILITY (System)"),
-    ("overlay-fx-picker.png", "core-device-fx-trk.png", "OVERLAY (FX Picker)"),
+    ("overlay-fx-picker.png", "pop-fx-select.png", "OVERLAY (FX Picker)"),
     ("overlay-keyboard.png", "rt-dialog-keyboard.png", "OVERLAY (Keyboard)"),
 ]
 

@@ -1138,7 +1138,7 @@ fn render_midi_as1_pane(
         RectI16::new(420, BODY_Y + 240, 110, 40),
         "SCALE",
         false,
-        UiMsg::CycleScaleType,
+        UiMsg::OpenScalePopup,
     );
     b.matte_button(
         RectI16::new(536, BODY_Y + 240, 110, 40),

@@ -122,7 +122,7 @@ pub(crate) fn render_home_body(
             RectI16::new(394, BODY_Y, 126, 40),
             sc_label,
             snap.scale_chord.enabled,
-            UiMsg::ToggleScaleChordEnabled,
+            UiMsg::OpenScalePopup,
         );
 
         b.matte_button(

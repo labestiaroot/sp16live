@@ -2536,4 +2536,113 @@ mod tests {
             6
         );
     }
+
+    #[test]
+    fn pass5_pass6_utility_frame_and_live_bpm_scale_popups() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::default();
+
+        // 1. Utility floating console frame + left-rail vector icons + X close button
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Utility));
+        let util_snap = model.snapshot();
+        let util_plan = view_ui(
+            &util_snap,
+            &TelemetrySnapshot::from_snapshot(&util_snap),
+            &ui,
+        );
+        assert_strict_band_and_zero_overlap(&util_plan);
+        assert!(plan_contains_text(&util_plan, "UTILITY"));
+        let util_close_pt = require_target_center(
+            &util_plan,
+            UiMsg::NavScreen(ScreenId::Home),
+            "Utility X close button",
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(util_close_pt));
+        assert_eq!(model.active_screen(), ScreenId::Home);
+
+        // 2. Header BPM card opens floating BpmQuantizePopup
+        let home_snap = model.snapshot();
+        let home_plan = view_ui(
+            &home_snap,
+            &TelemetrySnapshot::from_snapshot(&home_snap),
+            &ui,
+        );
+        let bpm_hdr_pt = require_target_center(&home_plan, UiMsg::OpenBpmPopup, "Header BPM card");
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(bpm_hdr_pt));
+        assert!(ui.bpm_popup_open);
+
+        let bpm_snap = model.snapshot();
+        let bpm_plan = view_ui(&bpm_snap, &TelemetrySnapshot::from_snapshot(&bpm_snap), &ui);
+        assert_plan_invariants(&bpm_plan);
+        assert_strict_band_and_zero_overlap(&bpm_plan);
+        assert!(plan_contains_text(&bpm_plan, "BPM / QUANTIZE"));
+        assert!(plan_contains_text(&bpm_plan, "QUANTIZE"));
+        assert!(plan_contains_text(&bpm_plan, "RACK LAUNCH"));
+
+        // Hit-test BPM [+] nudge (+1.0 BPM), Quantize 1/8 (idx 5), Rack Launch BEAT (idx 2), and X close
+        let bpm_before = model.bpm_x100();
+        let plus_pt = require_target_center(&bpm_plan, UiMsg::AdjustBpm(100), "BPM popup + button");
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(plus_pt));
+        assert_eq!(model.bpm_x100(), bpm_before + 100);
+
+        let q_pt = require_target_center(
+            &bpm_plan,
+            UiMsg::SetRecordQuantize(5),
+            "BPM popup 1/8 quantize button",
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(q_pt));
+        assert_eq!(ui.bpm_quantize_idx, 5);
+
+        let rl_pt = require_target_center(
+            &bpm_plan,
+            UiMsg::SetRackLaunchQuantize(2),
+            "BPM popup BEAT rack launch button",
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(rl_pt));
+        assert_eq!(ui.bpm_rack_launch_idx, 2);
+
+        assert_eq!(
+            bpm_plan.hit_test(TouchPoint::new_clamped(724, 55)),
+            Some(UiMsg::CloseBpmPopup)
+        );
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::TouchDown(TouchPoint::new_clamped(724, 55)),
+        );
+        assert!(!ui.bpm_popup_open);
+
+        // 3. ScalePickerPopup opens, renders cleanly, selects Dorian, and closes cleanly
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenScalePopup);
+        assert!(ui.scale_popup_open);
+        let sc_snap = model.snapshot();
+        let sc_plan = view_ui(&sc_snap, &TelemetrySnapshot::from_snapshot(&sc_snap), &ui);
+        assert_plan_invariants(&sc_plan);
+        assert_strict_band_and_zero_overlap(&sc_plan);
+        assert!(plan_contains_text(&sc_plan, "SCALE"));
+        assert!(plan_contains_text(&sc_plan, "CHROMATIC"));
+        assert!(plan_contains_text(&sc_plan, "DORIAN"));
+
+        // Dorian is row 3 (y = 140 + 3 * 30 = 230..260)
+        assert_eq!(
+            sc_plan.hit_test(TouchPoint::new_clamped(320, 245)),
+            Some(UiMsg::SelectScaleType(sp16_model::ScaleType::Dorian))
+        );
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::TouchDown(TouchPoint::new_clamped(320, 245)),
+        );
+        assert_eq!(model.scale_chord().scale, sp16_model::ScaleType::Dorian);
+        assert!(!ui.scale_popup_open);
+
+        // Re-open and close via X button
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenScalePopup);
+        let sc_snap2 = model.snapshot();
+        let sc_plan2 = view_ui(&sc_snap2, &TelemetrySnapshot::from_snapshot(&sc_snap2), &ui);
+        let sc_close_pt =
+            require_target_center(&sc_plan2, UiMsg::CloseScalePopup, "Scale popup X close");
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(sc_close_pt));
+        assert!(!ui.scale_popup_open);
+    }
 }

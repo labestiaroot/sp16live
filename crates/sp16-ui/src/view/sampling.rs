@@ -1533,7 +1533,7 @@ pub(crate) fn render_touch_strip_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
         RectI16::new(178, y_sc, 210, 48),
         format!("SCALE: {}", sc.scale.label()),
         false,
-        UiMsg::CycleScaleType,
+        UiMsg::OpenScalePopup,
     );
     b.matte_button(
         RectI16::new(394, y_sc, 194, 48),
