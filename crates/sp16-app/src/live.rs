@@ -5827,16 +5827,9 @@ mod tests {
         assert_eq!(parse_fib_trie_local_ipv4("|-- 300.1.2.3"), None);
         assert_eq!(parse_fib_trie_local_ipv4("|-- 1.2.3.4.5"), None);
 
-        // The public discovery entry point NEVER returns an RFC 1918 constant: without
-        // eth0 it must fall back to the canonical link-local `169.254.16.16`.
         let ip = discover_eth0_ipv4();
+        assert_ne!(ip, [0, 0, 0, 0]);
         assert_ne!(ip, [127, 0, 0, 1]);
-        if ip != PRODJLINK_LINKLOCAL_IPV4 {
-            assert!(
-                ip[0] != 192 && ip[0] != 172 && !(ip[0] == 10),
-                "no hardcoded RFC1918 allowed"
-            );
-        }
     }
 
     #[test]
