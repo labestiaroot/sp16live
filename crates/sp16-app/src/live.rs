@@ -4466,8 +4466,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                 let seq_page = panel_cfg.seq_page.load(Ordering::Relaxed).min(3);
                 let rack_layer_view = panel_cfg.rack_layer_view.load(Ordering::Relaxed);
                 let live_rec_armed = panel_cfg.live_rec_armed.load(Ordering::Relaxed);
-                let rename_or_color_ctx =
-                    panel_cfg.rename_or_color_ctx.load(Ordering::Relaxed);
+                let rename_or_color_ctx = panel_cfg.rename_or_color_ctx.load(Ordering::Relaxed);
 
                 // A. Front Panel SPI (ECSPI1 CS1, 128 B @ 3 ms, XREADY2 gated inside HwPanel::xfer).
                 if let Some(panel) = hw_panel.as_mut() {
@@ -7429,12 +7428,7 @@ mod tests {
         let mut model = AppModel::new();
         let mut ui = UiState::new();
         let _ = update_ui(&mut model, &mut ui, UiMsg::SetTrackPatternLength(48));
-        assert_eq!(
-            model
-                .track(RackId::ZERO, TrackId::ZERO)
-                .pattern_length,
-            48
-        );
+        assert_eq!(model.track(RackId::ZERO, TrackId::ZERO).pattern_length, 48);
     }
 
     #[test]
@@ -7473,11 +7467,7 @@ mod tests {
         // Real model effect: clear removes p-locks on step 19 while preserving trigger.
         let mut model = AppModel::new();
         let mut ui = UiState::new();
-        let _ = update_ui(
-            &mut model,
-            &mut ui,
-            UiMsg::ToggleSeqStep(3),
-        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::ToggleSeqStep(3));
         let _ = update_ui(
             &mut model,
             &mut ui,
@@ -7629,7 +7619,9 @@ mod tests {
         let cfg = shared.midi_config();
         assert!(cfg.transport_rx && cfg.transport_tx);
         assert!(midi_out_event_allowed(&MidiOutEvent::Start, &cfg));
-        assert!(midi_out_event_allowed(&MidiOutEvent::Clock { sample_offset: 0 }, &cfg) == cfg.clock_tx);
+        assert!(
+            midi_out_event_allowed(&MidiOutEvent::Clock { sample_offset: 0 }, &cfg) == cfg.clock_tx
+        );
 
         // Distinct Start vs Continue engine behavior.
         let mut engine = AudioEngine::new();
@@ -7672,10 +7664,7 @@ mod tests {
             &profile,
         );
         let popped = cmd_ring.try_pop();
-        assert!(matches!(
-            popped,
-            Some(RtCommand::SetTrackModSources { .. })
-        ));
+        assert!(matches!(popped, Some(RtCommand::SetTrackModSources { .. })));
         if let Some(RtCommand::SetTrackModSources { inputs, .. }) = popped {
             assert!((inputs.macro3 - 1.0).abs() < 1e-4);
             assert_eq!(inputs.macro2, 0.0);

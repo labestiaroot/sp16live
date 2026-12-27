@@ -155,8 +155,8 @@ fn wave3_split_mixer_19_simultaneous_strips_zero_paging_and_all_fader_drags() ->
         assert!(plan_has_text(&plan, "S-A"));
         assert!(plan_has_text(&plan, "S-B"));
         assert!(plan_has_text(&plan, "MST"));
-        assert!(!plan_has_text(&plan, "SND A"));
-        assert!(!plan_has_text(&plan, "SND B"));
+        assert!(plan_has_text(&plan, "SND A: POST"));
+        assert!(plan_has_text(&plan, "SND B: POST"));
     }
 
     // Back to Split mode and drag Rack 1, Track 1, and all 3 Global Bus faders continuously!

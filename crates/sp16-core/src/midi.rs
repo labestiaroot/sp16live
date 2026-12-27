@@ -26,16 +26,33 @@ pub const MIDI_STALE_DROP_US: u64 = 50_000;
 /// Parsed MIDI 1.0 wire message emitted by [`RawMidiParser`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum MidiMessage {
-    NoteOn { ch: u8, note: u8, vel: u8 },
-    NoteOff { ch: u8, note: u8, vel: u8 },
-    ControlChange { ch: u8, cc: u8, val: u8 },
-    ProgramChange { ch: u8, program: u8 },
+    NoteOn {
+        ch: u8,
+        note: u8,
+        vel: u8,
+    },
+    NoteOff {
+        ch: u8,
+        note: u8,
+        vel: u8,
+    },
+    ControlChange {
+        ch: u8,
+        cc: u8,
+        val: u8,
+    },
+    ProgramChange {
+        ch: u8,
+        program: u8,
+    },
     Clock,
     Start,
     Continue,
     Stop,
     /// MIDI Song Position Pointer (`0xF2`, `14`-bit count of `16th` notes).
-    SongPositionPointer { beats_16th: u16 },
+    SongPositionPointer {
+        beats_16th: u16,
+    },
 }
 
 impl MidiMessage {
@@ -522,9 +539,7 @@ mod tests {
         assert_eq!(p.feed(0x01), None);
         assert_eq!(
             p.feed(0x02),
-            Some(MidiMessage::SongPositionPointer {
-                beats_16th: 0x101
-            })
+            Some(MidiMessage::SongPositionPointer { beats_16th: 0x101 })
         );
         // Running status remains cancelled after SPP: orphan data bytes are ignored.
         assert_eq!(p.feed(0x10), None);

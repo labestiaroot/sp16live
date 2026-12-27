@@ -211,16 +211,16 @@ fn navigate_to_utility_via_router(
 
 fn assert_storage_guard_badges(plan: &RenderPlan, label: &str) {
     assert!(
-        plan_has_text(plan, "NO RAW MMCBLK0"),
-        "{label}: missing NO RAW MMCBLK0 safety guard badge"
+        plan_has_text(plan, "FLASH PROTECTED"),
+        "{label}: missing FLASH PROTECTED safety guard badge"
     );
     assert!(
-        plan_has_text(plan, "NO MNT_DETACH"),
-        "{label}: missing NO MNT_DETACH safety guard badge"
+        plan_has_text(plan, "SAFE EJECT"),
+        "{label}: missing SAFE EJECT safety guard badge"
     );
     assert!(
-        plan_has_text(plan, "FAT32 B.COMMIT WAL"),
-        "{label}: missing FAT32 B.COMMIT WAL safety guard badge"
+        plan_has_text(plan, "AUTO-RECOVERY ON"),
+        "{label}: missing AUTO-RECOVERY ON safety guard badge"
     );
     assert_no_hex_strings(plan, label);
 }

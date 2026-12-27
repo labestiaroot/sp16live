@@ -18,13 +18,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `parse_panel_rx_pots` + `PanelPotHysteresis` (`>= 4 LSB` deadband) decoding `RX[0x26..0x2B]` Prophet-6 `DSF_DRIVE`, `DSF_HP_CUTOFF`, and `MAIN_VOLUME` analog pots.
   - `dispatch_pad_aftertouch_or_noteoff` routing pad `NoteOff` release and polyphonic pressure/aftertouch modulation into RT voices and mod sources.
   - `ControlId::{RackPrev, RackNext, ModeBtn, UndoBtn, RedoBtn, SaveBtn}` wired end-to-end in `dispatch_panel_gesture`.
+- **Floating Popup Suite Expansion (`PR #7`, wired in `PR #8`)**: Added Copy Target, Track Type, Slice Grid, Motion Parameter, and Progress floating popups with live touch flow, UI-01 K-column reset fixes, and 3 additional parity captures.
 - **Nightly Hardening & Governance Docs**: Added `.github/workflows/nightly-hardening.yml` (hygiene, 16-rack `rt-audit` soak, ARMv7 QEMU NEON, `cargo-audit`), `SECURITY.md`, `LICENSING.md`, `THIRD_PARTY.md`, and prominent Legal/Trademark non-affiliation disclaimers across `README.md`, `site/docs.html`, and `docs/USER-GUIDE.md`.
 
 ### Changed
 - **Mirror-Parity `800×480` UI Overhaul (Waves UI-1..UI-7 & Passes 1..12)**: Reworked `HOME` (Dual-Pane `16 Racks 4×4` + `16 Tracks 4×4`), `MIXER` (`Tracks`/`Racks`/`Split` `16T` top + `16R` bottom + `S-A/S-B/MST` + clean `MIXER AFS`), `BUSES (19)` (`16×3` matrix), `XY FX`, `TRACK MENU`, `DEVICE FX` (`Studio EQ` Bode hero + subtle FFT, `Studio Comp` Transfer/History/Meters, `Tape Delay` timeline + MIX), `MOD` (`ADSR`, `LFO` 3-col), `SEQUENCER 1..16`, `SAMPLING` (`AUTO TRIM/NORMALIZE/Z-CROSS` + real 44.1k waveform), `SONG ARRANGER` (right-edge `MST` stereo VU), and `UTILITY` (floating console frame with left-rail vector icons).
+- **UI Parity & Hardware Hardening (`PR #6`, `PR #10`, `PR #11`)**:
+  - `PR #6`: Added Studio EQ/Comp/Delay mode chips and accurate Utility settings counts across all 7 tabs.
+  - `PR #10`: Hardened SPI active-LOW panel input and RGB banks, surface gesture combos, RT playhead/MIDI SPP handling, Pro DJ Link sync, and telemetry logging.
+  - `PR #11`: Polished Mixer toolbar pills and selected-strip dB/peak contrast, audited all 7 Utility tabs for musician-facing copy and zero text overlap, exposed `TRANSPORT RX`/`TRANSPORT TX` MIDI toggles, and audited all 24 FX visualizers for clean hierarchy and legibility.
 - **Production Musician UX Scrub**: Removed developer/hardware debug strings (`PIN 133: 0 (DIGITAL SEND/RET)`, `gainTest`, `NO ABS()`, `PWM 0xF8`, `MEASURE`) from musician-facing screens.
 
 ### Fixed
+- **Core Forensic Audit & UI Regression Fixes (`PR #8`, `PR #9`)**:
+  - `PR #8`: Fixed UI-01 K-column resets and wired the expanded floating popup suite end-to-end.
+  - `PR #9`: Applied deep forensic audit fixes (`MOD-01` P0 WAL plus `AUD-01..04/07`, `SEQ-01..03`, and `MOD-03`).
 - **GitHub Actions CI & GitHub Pages**: Made `prodjlink_eth0_discovery` runner-IP agnostic for Azure `10.x` runners, added `libstdc++6-armhf-cross` to the `BOOT-CONTRACT v0.2` bundle job, and enabled GitHub Pages workflow deployment (`https://labestiaroot.github.io/sp16live/`).
 
 ## [2.0.0] - 2026-12-27

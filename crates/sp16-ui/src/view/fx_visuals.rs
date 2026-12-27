@@ -4,9 +4,9 @@ use sp16_model::{AppSnapshot, FxDescriptorId, FxSlotState};
 
 use crate::theme::format_ms;
 use crate::theme::{
-    with_alpha, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED, BG_GRAPH, BG_METER_TRACK,
-    DSP_COPPER, DSP_COPPER_FILL, GRID_LINE, GRID_ZERO, SURFACE_2, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    with_alpha, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED, BG_CARD_SEL, BG_GRAPH,
+    BG_METER_TRACK, DSP_COPPER, DSP_COPPER_FILL, GRID_LINE, GRID_ZERO, SURFACE_2, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::view::{fx_descriptor_display_name, PlanBuilder, TelemetrySnapshot};
 use crate::{RectI16, UiTextAlign, UiTextStyle};
@@ -156,9 +156,18 @@ pub(crate) fn render_fx_visual(
     let title = desc
         .map(|d| fx_descriptor_display_name(snap, d))
         .unwrap_or_else(|| "NONE".to_owned());
+    let header = if kind == FxVisualKind::Plugin {
+        if title.eq_ignore_ascii_case("CLAP PLUGIN") {
+            "PLUGIN CONTROLS".to_owned()
+        } else {
+            format!("{} · PLUGIN CONTROLS", title.to_ascii_uppercase())
+        }
+    } else {
+        format!("{title} · {}", kind_label(kind))
+    };
     b.styled_text(
         RectI16::new(canvas.x + 12, canvas.y + 6, 520, 16),
-        format!("{title} · {}", kind_label(kind)),
+        header,
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
@@ -195,22 +204,9 @@ pub(crate) fn render_fx_visual(
         FxVisualKind::GainTrim => render_gain_trim(b, slot, telemetry, canvas),
         FxVisualKind::MultiReverb | FxVisualKind::Reverb => render_reverb(b, slot, canvas),
         FxVisualKind::Plugin => {
-            let plugin_name = desc
-                .map(|d| fx_descriptor_display_name(snap, d))
-                .unwrap_or_else(|| "PLUGIN".to_owned());
-            b.styled_text(
-                RectI16::new(canvas.x + 12, canvas.y + 6, 520, 16),
-                format!(
-                    "CLAP 1.2 · {} · REMOTE CONTROLS",
-                    plugin_name.to_ascii_uppercase()
-                ),
-                UiTextStyle::Caption,
-                UiTextAlign::Left,
-                TEXT_SECONDARY,
-            );
             b.styled_text(
                 RectI16::new(canvas.x, canvas.y + 108, canvas.w, 22),
-                "CLAP PLUGIN GUI / REMOTE CONTROLS",
+                "PLUGIN GUI · K1..K6 REMOTE CONTROLS",
                 UiTextStyle::Value,
                 UiTextAlign::Center,
                 TEXT_MUTED,
@@ -257,13 +253,29 @@ fn render_filter(b: &mut PlanBuilder, slot: &FxSlotState, canvas: RectI16) {
         pts.push((px, py));
     }
     b.polyline(plot, pts, 2, DSP_COPPER, Some(DSP_COPPER_FILL));
+    b.styled_text(
+        RectI16::new(plot.x + 10, plot.y + 8, 220, 16),
+        format!(
+            "CUTOFF {:>3}% · RESO {:>3}%",
+            (slot.params[0].clamp(0.0, 1.0) * 100.0).round() as u16,
+            (reso * 100.0).round() as u16
+        ),
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
 }
 
 #[allow(dead_code)]
 fn mode_chip(b: &mut PlanBuilder, x: i16, y: i16, w: u16, label: &str, active: bool) {
     let rect = RectI16::new(x, y, w, 18);
-    b.fill_rounded(rect, 3, if active { BG_GRAPH } else { SURFACE_2 });
-    b.stroke_rounded(rect, 3, 1, if active { ACCENT_BLUE } else { GRID_LINE });
+    b.fill_rounded(rect, 3, if active { BG_CARD_SEL } else { SURFACE_2 });
+    b.stroke_rounded(
+        rect,
+        3,
+        if active { 2 } else { 1 },
+        if active { ACCENT_BLUE } else { GRID_LINE },
+    );
     b.styled_text(
         rect,
         label,
@@ -280,13 +292,6 @@ fn render_eq(
     telemetry: &TelemetrySnapshot,
     canvas: RectI16,
 ) {
-    b.styled_text(
-        RectI16::new(canvas.x + 12, canvas.y + 5, 300, 16),
-        "SPECTRUM · EQ CURVE",
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
-    );
     mode_chip(
         b,
         canvas.x + 12,
@@ -331,6 +336,10 @@ fn render_eq(
             UiTextAlign::Right,
             TEXT_MUTED,
         );
+    }
+    for i in 1..8 {
+        let gx = plot.x + ((i32::from(plot.w) * i) / 8) as i16;
+        b.fill(RectI16::new(gx, plot.y, 1, plot.h), GRID_LINE);
     }
     let bin_w = (plot.w / 32).max(10);
     let max_fft_h = (f32::from(plot.h) * 0.72).round().max(24.0) as u16;
@@ -408,6 +417,18 @@ fn render_eq(
             TEXT_PRIMARY,
         );
     }
+    const FREQ_TICKS: [&str; 8] = ["50", "100", "200", "500", "1K", "2K", "5K", "10K"];
+    let col_w = (plot.w / 8).max(12);
+    for (idx, lbl) in FREQ_TICKS.iter().enumerate() {
+        let lx = plot.x + (idx as i16) * (col_w as i16);
+        b.styled_text(
+            RectI16::new(lx, plot.bottom() as i16 + 3, col_w, 14),
+            *lbl,
+            UiTextStyle::Caption,
+            UiTextAlign::Center,
+            TEXT_MUTED,
+        );
+    }
     b.add_drag_target(plot, crate::DragKind::EqBodeGraph);
 }
 
@@ -452,7 +473,7 @@ fn render_comp(
         TEXT_MUTED,
     );
     b.styled_text(
-        RectI16::new(plot.x + 84, plot.y + 4, plot.w - 92, 14),
+        RectI16::new(plot.x + 94, plot.y + 4, plot.w - 102, 14),
         format!("THR {:.0}dB {:.1}:1", thresh_db, ratio),
         UiTextStyle::Caption,
         UiTextAlign::Right,
@@ -591,7 +612,8 @@ fn render_ducker(
     telemetry: &TelemetrySnapshot,
     canvas: RectI16,
 ) {
-    let plot = plot_rect(canvas);
+    let mut plot = plot_rect(canvas);
+    plot.w = plot.w.saturating_sub(96);
     b.fill_rounded(plot, 3, BG_GRAPH);
     b.stroke_rounded(plot, 3, 1, GRID_LINE);
     let depth = slot.params[3].clamp(0.0, 1.0);
@@ -802,6 +824,13 @@ fn render_reverb(b: &mut PlanBuilder, slot: &FxSlotState, canvas: RectI16) {
         pts.push((px, py));
     }
     b.polyline(plot, pts, 2, DSP_COPPER, Some(DSP_COPPER_FILL));
+    b.styled_text(
+        RectI16::new(plot.x + 10, plot.bottom() as i16 - 24, 260, 16),
+        format!("DECAY {:.1} s · PRE {:.0} ms", decay, pred * 1_000.0),
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
 }
 
 #[allow(dead_code)]
@@ -834,6 +863,17 @@ fn render_mod(
     }
     b.polyline(plot, r, 1, with_alpha(TEXT_SECONDARY, 140), None);
     b.polyline(plot, l, 2, DSP_COPPER, Some(DSP_COPPER_FILL));
+    b.styled_text(
+        RectI16::new(plot.x + 10, plot.y + 8, 220, 16),
+        format!(
+            "RATE {:.1}x · DEPTH {:>3}%",
+            cycles,
+            (slot.params[1].clamp(0.0, 1.0) * 100.0).round() as u16
+        ),
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
 }
 
 #[allow(dead_code)]
@@ -859,6 +899,25 @@ fn render_drive(b: &mut PlanBuilder, slot: &FxSlotState, canvas: RectI16, crush:
         pts.push((px, py));
     }
     b.polyline(plot, pts, 2, DSP_COPPER, Some(DSP_COPPER_FILL));
+    b.styled_text(
+        RectI16::new(plot.x + 10, plot.y + 8, 220, 16),
+        if crush {
+            format!(
+                "BIT DEPTH {:>2} · CRUSH {:>3}%",
+                (2.0 + (1.0 - slot.params[0].clamp(0.0, 1.0)) * 12.0).round() as u16,
+                (slot.params[0].clamp(0.0, 1.0) * 100.0).round() as u16
+            )
+        } else {
+            format!(
+                "DRIVE {:.1}x · SAT {:>3}%",
+                drive,
+                (slot.params[0].clamp(0.0, 1.0) * 100.0).round() as u16
+            )
+        },
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
 }
 
 #[allow(dead_code)]
@@ -1052,6 +1111,104 @@ mod tests {
                 "visualizer produced no cmds for kind {:?}",
                 expected_kind
             );
+        }
+    }
+
+    #[test]
+    fn all_24_fx_visuals_have_zero_text_overlap_and_clean_copy() {
+        let model = AppModel::new();
+        let snap = model.snapshot();
+        let tel = TelemetrySnapshot::default();
+        let canvas = RectI16::new(6, 148, 788, 260);
+        let cases: [(FxVisualKind, Option<FxDescriptorId>); 24] = [
+            (FxVisualKind::None, None),
+            (
+                FxVisualKind::AutoFilter,
+                Some(FxDescriptorId::STOCK_AUTO_FILTER),
+            ),
+            (FxVisualKind::Chorus, Some(FxDescriptorId::STOCK_CHORUS)),
+            (
+                FxVisualKind::Compressor,
+                Some(FxDescriptorId::STOCK_MULTIBAND_COMP),
+            ),
+            (FxVisualKind::Delay, Some(FxDescriptorId::STOCK_DELAY)),
+            (
+                FxVisualKind::DelayBus,
+                Some(FxDescriptorId::STOCK_BEAT_REPEAT),
+            ),
+            (FxVisualKind::Distortion, Some(FxDescriptorId::STOCK_DRIVE)),
+            (FxVisualKind::Ducker, Some(FxDescriptorId::STUDIO_DUCKER)),
+            (FxVisualKind::Eq2, Some(FxDescriptorId::STUDIO_MID_SIDE_EQ)),
+            (FxVisualKind::Filter, Some(FxDescriptorId::STOCK_FILTER)),
+            (FxVisualKind::Flanger, Some(FxDescriptorId::STOCK_FLANGER)),
+            (FxVisualKind::GainTrim, Some(FxDescriptorId::STOCK_UTILITY)),
+            (FxVisualKind::Lofi, Some(FxDescriptorId::STOCK_LOFI_VINYL)),
+            (
+                FxVisualKind::MasterLimiter,
+                Some(FxDescriptorId::STOCK_LIMITER),
+            ),
+            (
+                FxVisualKind::MultiDelay,
+                Some(FxDescriptorId::STUDIO_MULTI_DELAY),
+            ),
+            (
+                FxVisualKind::MultiReverb,
+                Some(FxDescriptorId::STUDIO_SHIMMER_REVERB),
+            ),
+            (FxVisualKind::Phaser, Some(FxDescriptorId::STOCK_PHASER)),
+            (
+                FxVisualKind::Plugin,
+                Some(FxDescriptorId::new(FxDescriptorId::PLUGIN_ID_BASE)),
+            ),
+            (FxVisualKind::Reverb, Some(FxDescriptorId::STOCK_REVERB)),
+            (
+                FxVisualKind::Saturator,
+                Some(FxDescriptorId::STUDIO_SATURATOR),
+            ),
+            (FxVisualKind::StudioComp, Some(FxDescriptorId::STUDIO_COMP)),
+            (FxVisualKind::StudioEq, Some(FxDescriptorId::STUDIO_EQ)),
+            (
+                FxVisualKind::Utility,
+                Some(FxDescriptorId::STOCK_STEREO_WIDTH),
+            ),
+            (
+                FxVisualKind::Vpitch,
+                Some(FxDescriptorId::STOCK_VINTAGE_PITCH),
+            ),
+        ];
+        let forbidden = ["CLAP", "ELF32", "ARMHF", "ABI", "DEBUG", "TODO", "0x"];
+        for (expected_kind, desc) in cases {
+            let slot = desc
+                .map(FxSlotState::with_descriptor)
+                .unwrap_or_else(FxSlotState::empty);
+            let mut b = PlanBuilder::new();
+            render_fx_visual(&mut b, &snap, &tel, desc, &slot, canvas);
+            let mut texts: Vec<(RectI16, String)> = Vec::new();
+            for cmd in &b.commands {
+                match cmd {
+                    crate::DrawCmd::StyledText { rect, text, .. }
+                    | crate::DrawCmd::TextLabel { rect, text, .. } => {
+                        for word in forbidden {
+                            assert!(
+                                !text.contains(word),
+                                "FX visual {:?} contains dev jargon '{word}': {text:?}",
+                                expected_kind
+                            );
+                        }
+                        texts.push((*rect, text.clone()));
+                    }
+                    _ => {}
+                }
+            }
+            for (i, (ra, ta)) in texts.iter().enumerate() {
+                for (rb, tb) in &texts[(i + 1)..] {
+                    assert!(
+                        !ra.intersects(*rb),
+                        "FX visual {:?} overlapping text rects: {ta:?} {ra:?} vs {tb:?} {rb:?}",
+                        expected_kind
+                    );
+                }
+            }
         }
     }
 

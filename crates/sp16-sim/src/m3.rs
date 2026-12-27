@@ -903,7 +903,7 @@ fn run_wf18(
     );
     for needle in [
         "USB STOP LEASE: USB EXPORTED",
-        "NO RAW MMCBLK0",
+        "FLASH PROTECTED",
         "PRJ REPORT: 16 SCENES",
     ] {
         if !plan_contains_text(&storage_plan, needle) {
