@@ -842,23 +842,6 @@ impl FxProcessor for VintagePitchFx {
     }
 }
 
-#[cfg(test)]
-mod wave3_audit_tests {
-    use super::*;
-
-    #[test]
-    fn vintage_pitch_reset_restores_deterministic_prng_seed() {
-        let mut fx = VintagePitchFx::new_44k1();
-        fx.set_age(1.0);
-        let mut left = [0.5f32; BLOCK_FRAMES];
-        let mut right = [-0.5f32; BLOCK_FRAMES];
-        fx.process_block(&mut left, &mut right);
-        assert_ne!(fx.prng, 0x0910_0949);
-        fx.reset();
-        assert_eq!(fx.prng, 0x0910_0949);
-    }
-}
-
 // ============================================================================
 // 4. AutoFilterFx (Envelope Follower + Tempo-Synced LFO + 12/24 dB ZDF SVF)
 // ============================================================================
@@ -2172,5 +2155,22 @@ impl FxProcessor for UtilityFx {
         self.corr_rr = 0.0;
         self.correlation = 1.0;
         self.tail_state = TailState::Sleeping;
+    }
+}
+
+#[cfg(test)]
+mod wave3_audit_tests {
+    use super::*;
+
+    #[test]
+    fn vintage_pitch_reset_restores_deterministic_prng_seed() {
+        let mut fx = VintagePitchFx::new_44k1();
+        fx.set_age(1.0);
+        let mut left = [0.5f32; BLOCK_FRAMES];
+        let mut right = [-0.5f32; BLOCK_FRAMES];
+        fx.process_block(&mut left, &mut right);
+        assert_ne!(fx.prng, 0x0910_0949);
+        fx.reset();
+        assert_eq!(fx.prng, 0x0910_0949);
     }
 }
