@@ -10,7 +10,10 @@
 
 **Current release:** `2.0.0` (Keep a Changelog `1.1.0`, SemVer).
 
-**[Official Public Website](https://labestiaroot.github.io/sp16live/)** · **[Developer & Hardware Hub](https://labestiaroot.github.io/sp16live/docs.html)** · **[Musician User Guide](./docs/USER-GUIDE.md)** · **[Changelog](./CHANGELOG.md)** · **[Contributing](./CONTRIBUTING.md)**
+**[Official Public Website](https://labestiaroot.github.io/sp16live/)** · **[Developer & Hardware Hub](https://labestiaroot.github.io/sp16live/docs.html)** · **[Musician User Guide](./docs/USER-GUIDE.md)** · **[Changelog](./CHANGELOG.md)** · **[Contributing](./CONTRIBUTING.md)** · **[Security](./SECURITY.md)** · **[Licensing](./LICENSING.md)** · **[Third-Party](./THIRD_PARTY.md)**
+
+> [!IMPORTANT]
+> **Independent Community Project — Non-Affiliation Disclaimer:** SP16:LIVE is an independent, open-source community project (`AGPL-3.0-only`) with **zero affiliation, endorsement, or sponsorship** from **Pioneer DJ**, **AlphaTheta Corporation**, **Sequential LLC** (Dave Smith Instruments), or any of their affiliates. *Pioneer DJ*, *TORAIZ*, *TORAIZ SP-16*, and *PRO DJ LINK* are trademarks of AlphaTheta Corporation; *Prophet-6* and *Sequential* are trademarks of Sequential LLC. All execution runs strictly in volatile RAM (**Zero-Flash**); your factory firmware is never modified. See [`LICENSING.md`](./LICENSING.md).
 
 ---
 
