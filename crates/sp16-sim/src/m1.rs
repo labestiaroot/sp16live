@@ -1351,14 +1351,14 @@ fn run_wf09(out_dir: &Path, wavs: &mut Vec<WavArtifactReport>) -> Result<Workflo
             if !engine
                 .voices
                 .voice(a_r1_t1.voice_index)
-                .is_some_and(|v| v.sampler.is_fading_out())
+                .is_some_and(|v| v.fade_out_16_rem > 0 || v.sampler.is_fading_out())
             {
                 return Err("WF-09: R1 T1 voice was not choked by R1 T2".to_owned());
             }
             if engine
                 .voices
                 .voice(a_r2_t1.voice_index)
-                .is_some_and(|v| v.sampler.is_fading_out())
+                .is_some_and(|v| v.fade_out_16_rem > 0 || v.sampler.is_fading_out())
             {
                 return Err(
                     "WF-09: INV-V3-12 VIOLATION — R1 ChokeGroup 1 choked R2 voice!".to_owned(),
