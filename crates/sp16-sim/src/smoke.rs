@@ -253,12 +253,12 @@ pub fn render_parity_suite(out_dir: &Path) -> Result<ParitySuiteReport, String> 
 
     let tel = sample_parity_telemetry(&model);
 
-    // HOME (global / rack-focused)
+    // HOME (global / rack-focused — both in flagship DualSplit 16 Racks + 16 Tracks)
     let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Home));
     let _ = update_ui(
         &mut model,
         &mut ui,
-        UiMsg::SetHomeViewMode(HomeViewMode::Tracks4x4),
+        UiMsg::SetHomeViewMode(HomeViewMode::DualSplit),
     );
     let p = view_ui(&model.snapshot(), &tel, &ui);
     verify_plan_invariants(&p, true)?;
@@ -267,11 +267,12 @@ pub fn render_parity_suite(out_dir: &Path) -> Result<ParitySuiteReport, String> 
     let _ = update_ui(
         &mut model,
         &mut ui,
-        UiMsg::SetHomeViewMode(HomeViewMode::Racks4x4),
+        UiMsg::SelectMiniRack(RackId::from_const(3)),
     );
     let p = view_ui(&model.snapshot(), &tel, &ui);
     verify_plan_invariants(&p, true)?;
     png_files.push(render_parity_png("home-rack-focused.png", &p, out_dir)?);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SelectMiniRack(r1));
 
     // MIXER
     let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Mixer));

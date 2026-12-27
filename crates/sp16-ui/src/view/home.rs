@@ -34,12 +34,14 @@ pub(crate) fn render_home_body(
     let armed = snap.arm_mute_latch.armed;
 
     // -----------------------------------------------------------------------
-    // Single compact control bar (y = 52..92, h = 40 px) — reclaim vertical space.
+    // DualSplit reclaims the full 364 px canvas height (y = 52..416) when not
+    // armed, mirroring `core-home-global.png`. Zoomed views & armed latch retain
+    // the 40 px control bar at y = 52..92.
     // -----------------------------------------------------------------------
-    b.fill(RectI16::new(0, BODY_Y, SCREEN_W, 40), BG_PANEL);
-    b.fill(RectI16::new(0, BODY_Y + 39, SCREEN_W, 1), BORDER_HAIRLINE);
-
     if armed {
+        b.fill(RectI16::new(0, BODY_Y, SCREEN_W, 40), BG_PANEL);
+        b.fill(RectI16::new(0, BODY_Y + 39, SCREEN_W, 1), BORDER_HAIRLINE);
+
         let staged_r = snap.arm_mute_latch.staged_rack_toggle_mask.count_ones();
         let staged_t: u32 = snap
             .arm_mute_latch
@@ -70,7 +72,13 @@ pub(crate) fn render_home_body(
             false,
             UiMsg::ArmMuteCancel,
         );
-    } else {
+    } else if matches!(
+        ui.home_mode,
+        HomeViewMode::Tracks4x4 | HomeViewMode::Racks4x4
+    ) {
+        b.fill(RectI16::new(0, BODY_Y, SCREEN_W, 40), BG_PANEL);
+        b.fill(RectI16::new(0, BODY_Y + 39, SCREEN_W, 1), BORDER_HAIRLINE);
+
         let modes: [(HomeViewMode, &str, i16, u16); 4] = [
             (HomeViewMode::DualSplit, "DUAL", 4, 62),
             (HomeViewMode::Tracks4x4, "TRACKS", 70, 74),
@@ -144,11 +152,11 @@ pub(crate) fn render_home_body(
     }
 
     // -----------------------------------------------------------------------
-    // Main Body Region (y = 94..414, h = 320 px)
+    // Main Body Region
     // -----------------------------------------------------------------------
     match ui.home_mode {
         HomeViewMode::DualSplit => {
-            render_dual_split_panes(b, snap, telemetry, focused_r, sel_t);
+            render_dual_split_panes(b, snap, telemetry, focused_r, sel_t, armed);
         }
         HomeViewMode::Tracks4x4 | HomeViewMode::Racks4x4 => {
             render_zoomed_home_grid(b, snap, telemetry, ui, focused_r, sel_t, rack_model);
@@ -157,37 +165,77 @@ pub(crate) fn render_home_body(
     }
 }
 
+fn draw_compact_header_pill(
+    b: &mut PlanBuilder,
+    rect: RectI16,
+    label: &str,
+    active: bool,
+    action: UiMsg,
+) {
+    b.fill_rounded(rect, 3, if active { SURFACE_3 } else { BG_PANEL });
+    b.stroke_rounded(
+        rect,
+        3,
+        1,
+        if active { ACCENT_BLUE } else { BORDER_HAIRLINE },
+    );
+    b.styled_text(
+        rect,
+        label,
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        if active { TEXT_PRIMARY } else { TEXT_MUTED },
+    );
+    b.add_compact_target(rect, action);
+}
+
 fn render_dual_split_panes(
     b: &mut PlanBuilder,
     snap: &AppSnapshot,
     telemetry: &TelemetrySnapshot,
     focused_r: usize,
     sel_t: usize,
+    armed: bool,
 ) {
     let active_rack_count = snap.racks.iter().filter(|r| !r.mute).count();
     let rack_model = &snap.racks[focused_r];
 
-    let grid_y0 = BODY_Y + 62; // 114
-    let tile_h: u16 = 72;
+    let (frame_y, frame_h, header_y, grid_y0, tile_h): (i16, u16, i16, i16, u16) = if armed {
+        (BODY_Y + 42, 320, BODY_Y + 46, BODY_Y + 62, 72)
+    } else {
+        (BODY_Y + 4, 356, BODY_Y + 9, BODY_Y + 30, 79)
+    };
     let gap: i16 = 4;
 
-    let left_frame = RectI16::new(4, BODY_Y + 42, 392, 320);
+    // -----------------------------------------------------------------------
+    // Left Pane: ALL 16 Racks 4x4 (x = 6..396)
+    // -----------------------------------------------------------------------
+    let left_frame = RectI16::new(6, frame_y, 390, frame_h);
     b.fill_rounded(left_frame, 4, BG_GRAPH);
     b.stroke_rounded(left_frame, 4, 1, ACCENT_BLUE);
     b.styled_text(
-        RectI16::new(12, BODY_Y + 46, 250, 16),
+        RectI16::new(14, header_y, 230, 16),
         format!("RACKS ({active_rack_count} ACTIVE)"),
         UiTextStyle::Badge,
         UiTextAlign::Left,
         TEXT_PRIMARY,
     );
-    b.styled_text(
-        RectI16::new(268, BODY_Y + 46, 120, 16),
-        format!("FOCUSED R{:02}", focused_r + 1),
-        UiTextStyle::Caption,
-        UiTextAlign::Right,
-        TEXT_SECONDARY,
-    );
+    if !armed {
+        draw_compact_header_pill(
+            b,
+            RectI16::new(288, frame_y + 4, 50, 18),
+            "RACKS",
+            false,
+            UiMsg::SetHomeViewMode(HomeViewMode::Racks4x4),
+        );
+        draw_compact_header_pill(
+            b,
+            RectI16::new(342, frame_y + 4, 48, 18),
+            "LATCH",
+            false,
+            UiMsg::ToggleArmMuteLatch,
+        );
+    }
 
     let tile_w: u16 = 92;
     for row in 0..4usize {
@@ -197,6 +245,7 @@ fn render_dual_split_panes(
             let r_id = RackId::clamped(idx as u8);
             let rack = &snap.racks[idx];
             let rc = rack_color(idx);
+            let rc_dim = rack_color_dim(idx);
             let is_focused = idx == focused_r;
             let is_zc = telemetry.is_rack_zero_cost(idx);
             let staged = snap.arm_mute_latch.armed && snap.arm_mute_latch.is_rack_staged(r_id);
@@ -209,7 +258,7 @@ fn render_dual_split_panes(
                     .filter(|s| !s.is_empty())
                     .count();
 
-            let x = 10 + (col as i16) * (tile_w as i16 + gap);
+            let x = 11 + (col as i16) * (tile_w as i16 + gap);
             let y = grid_y0 + (row as i16) * (tile_h as i16 + gap);
             let rect = RectI16::new(x, y, tile_w, tile_h);
 
@@ -272,7 +321,7 @@ fn render_dual_split_panes(
             );
 
             b.styled_text(
-                RectI16::new(x + 5, y + 24, tile_w - 10, 16),
+                RectI16::new(x + 5, y + 24, tile_w - 18, 16),
                 rack.name.clone(),
                 UiTextStyle::BodyStrong,
                 UiTextAlign::Left,
@@ -282,22 +331,50 @@ fn render_dual_split_panes(
             let sub_info = if is_zc {
                 "MUTED 0% CPU".to_owned()
             } else if loaded_tracks > 0 || fx_count > 0 {
-                format!("{loaded_tracks}T · {fx_count}FX")
+                format!("P{:02} · {fx_count}FX", rack.active_pattern + 1)
             } else {
-                format!("-- · P{:02}", rack.active_pattern + 1)
+                format!("P{:02} · --", rack.active_pattern + 1)
             };
             b.styled_text(
-                RectI16::new(x + 5, y + 42, tile_w - 10, 14),
+                RectI16::new(x + 5, y + 44, tile_w - 18, 14),
                 sub_info,
                 UiTextStyle::Caption,
                 UiTextAlign::Left,
                 if is_zc { ACCENT_AMBER } else { TEXT_SECONDARY },
             );
 
-            b.meter_bar_h(
-                RectI16::new(x + 5, y + tile_h as i16 - 8, tile_w - 10, 4),
-                if rack.mute { 0 } else { telemetry.rack_vu[idx] },
-                Some(ACCENT_GREEN),
+            // Subtle live VU meter on right edge
+            let vu_lvl = if rack.mute {
+                0.0
+            } else {
+                f32::from(telemetry.rack_vu[idx].min(100)) / 100.0
+            };
+            let vu_pk = if rack.mute {
+                0.0
+            } else {
+                f32::from(telemetry.rack_peak_hold[idx].min(100)) / 100.0
+            };
+            b.led_meter(
+                RectI16::new(x + tile_w as i16 - 7, y + 23, 3, tile_h.saturating_sub(34)),
+                vu_lvl,
+                vu_pk.max(vu_lvl),
+                ACCENT_GREEN,
+                ACCENT_AMBER,
+                ACCENT_RED,
+            );
+
+            // Crisp 3 px colored rack accent bar along bottom edge
+            let accent_col = if rack.mute {
+                SURFACE_3
+            } else if is_focused || loaded_tracks > 0 {
+                rc
+            } else {
+                rc_dim
+            };
+            b.fill_rounded(
+                RectI16::new(x + 4, y + tile_h as i16 - 6, tile_w - 8, 3),
+                1,
+                accent_col,
             );
 
             let action = if snap.arm_mute_latch.armed || snap.focus.pad_mode == PadMode::Mute {
@@ -309,36 +386,56 @@ fn render_dual_split_panes(
         }
     }
 
-    let right_frame = RectI16::new(402, BODY_Y + 42, 394, 320);
+    // -----------------------------------------------------------------------
+    // Right Pane: Focused Rack's 16 Tracks 4x4 (x = 404..794)
+    // -----------------------------------------------------------------------
+    let right_frame = RectI16::new(404, frame_y, 390, frame_h);
     b.fill_rounded(right_frame, 4, BG_GRAPH);
     b.stroke_rounded(right_frame, 4, 1, BORDER_HAIRLINE);
     let rack_tag = format!("R{:02}", focused_r + 1);
     let right_title = if rack_model.name == rack_tag {
-        format!(
-            "TRACKS · {rack_tag} · P{:02}",
-            rack_model.active_pattern + 1
-        )
+        format!("TRACKS · {rack_tag}")
     } else {
-        format!(
-            "TRACKS · {rack_tag} {} · P{:02}",
-            rack_model.name,
-            rack_model.active_pattern + 1
-        )
+        format!("TRACKS · {rack_tag} {}", rack_model.name)
     };
     b.styled_text(
-        RectI16::new(410, BODY_Y + 46, 260, 16),
+        RectI16::new(412, header_y, 212, 16),
         right_title,
         UiTextStyle::Badge,
         UiTextAlign::Left,
         TEXT_SECONDARY,
     );
-    b.styled_text(
-        RectI16::new(676, BODY_Y + 46, 112, 16),
-        format!("T{:02} · BAR {}/4", sel_t + 1, telemetry.beat.clamp(1, 4)),
-        UiTextStyle::Caption,
-        UiTextAlign::Right,
-        TEXT_MUTED,
-    );
+    if !armed {
+        draw_compact_header_pill(
+            b,
+            RectI16::new(628, frame_y + 4, 54, 18),
+            "TRACKS",
+            false,
+            UiMsg::SetHomeViewMode(HomeViewMode::Tracks4x4),
+        );
+        draw_compact_header_pill(
+            b,
+            RectI16::new(686, frame_y + 4, 48, 18),
+            "SMPL",
+            false,
+            UiMsg::OpenSampleBrowser,
+        );
+        b.styled_text(
+            RectI16::new(738, header_y, 50, 16),
+            format!("BAR {}/4", telemetry.beat.clamp(1, 4)),
+            UiTextStyle::Caption,
+            UiTextAlign::Right,
+            TEXT_MUTED,
+        );
+    } else {
+        b.styled_text(
+            RectI16::new(676, header_y, 112, 16),
+            format!("T{:02} · BAR {}/4", sel_t + 1, telemetry.beat.clamp(1, 4)),
+            UiTextStyle::Caption,
+            UiTextAlign::Right,
+            TEXT_MUTED,
+        );
+    }
 
     let t_tile_w: u16 = 92;
     for row in 0..4usize {
@@ -359,7 +456,7 @@ fn render_dual_split_panes(
                 .iter()
                 .any(|s| s.descriptor.is_some_and(|d| d.is_plugin()));
 
-            let x = 408 + (col as i16) * (t_tile_w as i16 + gap);
+            let x = 409 + (col as i16) * (t_tile_w as i16 + gap);
             let y = grid_y0 + (row as i16) * (tile_h as i16 + gap);
             let rect = RectI16::new(x, y, t_tile_w, tile_h);
 
@@ -374,7 +471,7 @@ fn render_dual_split_panes(
             } else if is_sel {
                 ACCENT_BLUE
             } else {
-                SURFACE_3
+                BORDER_HAIRLINE
             };
             b.stroke_rounded(rect, 3, 1, border);
 
@@ -429,7 +526,7 @@ fn render_dual_split_panes(
                 "----".to_owned()
             };
             b.styled_text(
-                RectI16::new(x + 4, y + 24, t_tile_w - 28, 18),
+                RectI16::new(x + 4, y + 25, t_tile_w - 28, 18),
                 sample_name,
                 UiTextStyle::Body,
                 UiTextAlign::Left,
@@ -440,15 +537,16 @@ fn render_dual_split_panes(
                 },
             );
 
+            let meta_y = y + tile_h as i16 - 25;
             b.styled_text(
-                RectI16::new(x + 5, y + 50, 30, 15),
+                RectI16::new(x + 5, meta_y, 30, 15),
                 format!("P{:02}", rack_model.active_pattern + 1),
                 UiTextStyle::Caption,
                 UiTextAlign::Left,
                 if trk.mute { TEXT_MUTED } else { TEXT_SECONDARY },
             );
             if fx_cnt > 0 {
-                let pill = RectI16::new(x + 38, y + 49, 28, 16);
+                let pill = RectI16::new(x + 36, meta_y - 1, 28, 16);
                 b.fill_rounded(pill, 3, ACCENT_BLUE);
                 b.styled_text(
                     pill,
@@ -460,11 +558,30 @@ fn render_dual_split_panes(
             }
 
             b.stereo_meter_v(
-                RectI16::new(x + t_tile_w as i16 - 10, y + 22, 5, tile_h - 28),
+                RectI16::new(
+                    x + t_tile_w as i16 - 9,
+                    y + 22,
+                    5,
+                    tile_h.saturating_sub(33),
+                ),
                 telemetry.track_vu[idx],
                 telemetry.track_vu_r[idx],
                 telemetry.track_peak_hold[idx],
                 trk.mute || !loaded,
+            );
+
+            // Crisp 3 px colored track accent bar along bottom edge
+            let t_accent = if trk.mute {
+                SURFACE_3
+            } else if loaded || is_sel {
+                rack_color(idx)
+            } else {
+                rack_color_dim(idx)
+            };
+            b.fill_rounded(
+                RectI16::new(x + 4, y + tile_h as i16 - 6, t_tile_w - 8, 3),
+                1,
+                t_accent,
             );
 
             let action = if snap.arm_mute_latch.armed || snap.focus.pad_mode == PadMode::Mute {
