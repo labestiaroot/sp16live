@@ -813,7 +813,6 @@ impl PlanBuilder {
     }
 }
 
-
 pub(crate) fn fx_descriptor_display_name(snap: &AppSnapshot, id: FxDescriptorId) -> String {
     for entry in BUILTIN_FX_CATALOG {
         if entry.id == id {
@@ -1377,7 +1376,8 @@ fn dynamic_footer_knobs(snap: &AppSnapshot, ui: &UiState) -> [KnobDisplay; KNOB_
     let rack = &snap.racks[r_idx];
     let trk = &rack.tracks[t_idx];
 
-    let xy_open = ui.xy_fx_open || ui.show_xy_fx || ui.xy_fx_view || ui.xy_fx_active || ui.xy_fx_screen;
+    let xy_open =
+        ui.xy_fx_open || ui.show_xy_fx || ui.xy_fx_view || ui.xy_fx_active || ui.xy_fx_screen;
     match (snap.active_screen, xy_open) {
         (ScreenId::FxBuses, true) => {
             let xy = ui.xy_fx;
@@ -1429,7 +1429,9 @@ fn dynamic_footer_knobs(snap: &AppSnapshot, ui: &UiState) -> [KnobDisplay; KNOB_
                         sp16_core::XyFxTarget::SendA => "S-A".to_owned(),
                         sp16_core::XyFxTarget::SendB => "S-B".to_owned(),
                         sp16_core::XyFxTarget::Rack(r) => format!("R{:02}", r + 1),
-                        sp16_core::XyFxTarget::Track { rack, track } => format!("R{:02}T{:02}", rack + 1, track + 1),
+                        sp16_core::XyFxTarget::Track { rack, track } => {
+                            format!("R{:02}T{:02}", rack + 1, track + 1)
+                        }
                     },
                     norm_01: 0.5,
                     bipolar: false,

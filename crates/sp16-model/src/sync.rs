@@ -623,15 +623,20 @@ impl ExternalControllerProfile {
     }
 }
 
-
 #[cfg(test)]
 mod p1_2_tests {
     use super::*;
 
     #[test]
     fn builtin_cc_tables_non_empty() {
-        assert!(!ExternalControllerProfile::GenericCc.cc_to_macro_table().is_empty());
-        assert!(!ExternalControllerProfile::LaunchControl.cc_to_macro_table().is_empty());
-        assert!(!ExternalControllerProfile::BeatStep.cc_to_macro_table().is_empty());
+        assert!(!ExternalControllerProfile::GenericCc
+            .cc_to_macro_table()
+            .is_empty());
+        assert!(!ExternalControllerProfile::LaunchControl
+            .cc_to_macro_table()
+            .is_empty());
+        assert!(!ExternalControllerProfile::BeatStep
+            .cc_to_macro_table()
+            .is_empty());
     }
 }

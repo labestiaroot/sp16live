@@ -45,7 +45,11 @@ pub(crate) fn render_sampling_body(
     );
     b.matte_button(
         RectI16::new(92, BODY_Y + 2, 72, 40),
-        if we.resample_armed { "RESAMPLE: ON" } else { "ARM" },
+        if we.resample_armed {
+            "RESAMPLE: ON"
+        } else {
+            "ARM"
+        },
         we.resample_armed,
         UiMsg::WaveEditToggleResample,
     );
@@ -74,7 +78,11 @@ pub(crate) fn render_sampling_body(
     );
     b.matte_button(
         RectI16::new(422, BODY_Y + 2, 72, 40),
-        if ui.wave_quantize_bars == 0 { "LEN FREE".to_owned() } else { format!("LEN {}B", ui.wave_quantize_bars) },
+        if ui.wave_quantize_bars == 0 {
+            "LEN FREE".to_owned()
+        } else {
+            format!("LEN {}B", ui.wave_quantize_bars)
+        },
         false,
         UiMsg::WaveEditCycleQuantize,
     );
@@ -107,12 +115,28 @@ pub(crate) fn render_sampling_body(
         (f32::from(telemetry.master_vu) / 100.0).clamp(0.0, 1.0) * 0.35
     };
     let meter_fill = ((meter_box.w as f32 - 120.0) * in_lvl).round().max(0.0) as u16;
-    b.fill_rounded(RectI16::new(meter_box.x + 70, meter_box.y + 5, meter_fill, 14), 2, ACCENT_GREEN);
+    b.fill_rounded(
+        RectI16::new(meter_box.x + 70, meter_box.y + 5, meter_fill, 14),
+        2,
+        ACCENT_GREEN,
+    );
     let thr_norm = ((ui.wave_threshold_db as f32 + 60.0) / 60.0).clamp(0.0, 1.0);
     let thr_x = meter_box.x + 70 + ((meter_box.w as f32 - 120.0) * thr_norm).round() as i16;
     b.fill(RectI16::new(thr_x, meter_box.y + 2, 2, 20), ACCENT_AMBER);
-    b.styled_text(RectI16::new(10, meter_box.y + 4, 56, 16), "INPUT", UiTextStyle::Caption, UiTextAlign::Left, TEXT_SECONDARY);
-    b.styled_text(RectI16::new(meter_box.right() as i16 - 44, meter_box.y + 4, 40, 16), "LIVE", UiTextStyle::Caption, UiTextAlign::Right, if we.recording { ACCENT_RED } else { TEXT_MUTED });
+    b.styled_text(
+        RectI16::new(10, meter_box.y + 4, 56, 16),
+        "INPUT",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+    b.styled_text(
+        RectI16::new(meter_box.right() as i16 - 44, meter_box.y + 4, 40, 16),
+        "LIVE",
+        UiTextStyle::Caption,
+        UiTextAlign::Right,
+        if we.recording { ACCENT_RED } else { TEXT_MUTED },
+    );
 
     // Real PCM Waveform Cavity (shifted below live meters)
     let wave_box = RectI16::new(6, BODY_Y + 76, 788, 184);
@@ -177,20 +201,55 @@ pub(crate) fn render_sampling_body(
 
     b.fill(RectI16::new(sx, inner.y, 1, inner.h), ACCENT_GREEN);
     b.fill_rounded(RectI16::new(sx, wave_box.y + 4, 18, 16), 2, ACCENT_GREEN);
-    b.styled_text(RectI16::new(sx, wave_box.y + 4, 18, 16), "S", UiTextStyle::Caption, UiTextAlign::Center, BG_CANVAS);
-    b.add_drag_target(RectI16::new(sx.saturating_sub(14), inner.y, 34, inner.h), DragKind::WaveStartHandle);
+    b.styled_text(
+        RectI16::new(sx, wave_box.y + 4, 18, 16),
+        "S",
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        BG_CANVAS,
+    );
+    b.add_drag_target(
+        RectI16::new(sx.saturating_sub(14), inner.y, 34, inner.h),
+        DragKind::WaveStartHandle,
+    );
 
     if we.loop_end > we.loop_start {
         b.fill(RectI16::new(lx, inner.y, 1, inner.h), ACCENT_BLUE);
-        b.fill_rounded(RectI16::new(lx.saturating_sub(9), wave_box.y + 4, 18, 16), 2, ACCENT_BLUE);
-        b.styled_text(RectI16::new(lx.saturating_sub(9), wave_box.y + 4, 18, 16), "L", UiTextStyle::Caption, UiTextAlign::Center, BG_CANVAS);
-        b.add_drag_target(RectI16::new(lx.saturating_sub(14), inner.y, 34, inner.h), DragKind::WaveLoopHandle);
+        b.fill_rounded(
+            RectI16::new(lx.saturating_sub(9), wave_box.y + 4, 18, 16),
+            2,
+            ACCENT_BLUE,
+        );
+        b.styled_text(
+            RectI16::new(lx.saturating_sub(9), wave_box.y + 4, 18, 16),
+            "L",
+            UiTextStyle::Caption,
+            UiTextAlign::Center,
+            BG_CANVAS,
+        );
+        b.add_drag_target(
+            RectI16::new(lx.saturating_sub(14), inner.y, 34, inner.h),
+            DragKind::WaveLoopHandle,
+        );
     }
 
     b.fill(RectI16::new(ex, inner.y, 1, inner.h), ACCENT_RED);
-    b.fill_rounded(RectI16::new(ex.saturating_sub(16), wave_box.y + 4, 18, 16), 2, ACCENT_RED);
-    b.styled_text(RectI16::new(ex.saturating_sub(16), wave_box.y + 4, 18, 16), "E", UiTextStyle::Caption, UiTextAlign::Center, BG_CANVAS);
-    b.add_drag_target(RectI16::new(ex.saturating_sub(20), inner.y, 34, inner.h), DragKind::WaveEndHandle);
+    b.fill_rounded(
+        RectI16::new(ex.saturating_sub(16), wave_box.y + 4, 18, 16),
+        2,
+        ACCENT_RED,
+    );
+    b.styled_text(
+        RectI16::new(ex.saturating_sub(16), wave_box.y + 4, 18, 16),
+        "E",
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        BG_CANVAS,
+    );
+    b.add_drag_target(
+        RectI16::new(ex.saturating_sub(20), inner.y, 34, inner.h),
+        DragKind::WaveEndHandle,
+    );
 
     b.styled_text(
         RectI16::new(wave_box.x + 12, wave_box.bottom() as i16 - 19, 764, 16),
@@ -216,35 +275,130 @@ pub(crate) fn render_sampling_body(
     let fade_len = we.active_frames().max(16) / 16;
 
     let y1 = BODY_Y + 262;
-    b.matte_button(RectI16::new(6, y1, 96, 44), "TRIM", false, UiMsg::WaveEditTrim { start: trim_start, end: trim_end });
-    b.matte_button(RectI16::new(106, y1, 96, 44), "NORM", we.normalized, UiMsg::WaveEditNormalize);
-    b.matte_button(RectI16::new(206, y1, 96, 44), "FADE", false, UiMsg::WaveEditFade { fade_in_frames: fade_len, fade_out_frames: fade_len });
-    b.matte_button(RectI16::new(306, y1, 88, 44), "REV", we.reversed, UiMsg::WaveEditReverse);
-    b.matte_button(RectI16::new(398, y1, 114, 44), format!("SLICE ({})", ui.wave_slice_count), true, UiMsg::WaveEditAutoSlice);
-    b.matte_button(RectI16::new(516, y1, 78, 44), "CNT +", false, UiMsg::WaveEditSliceCountStep(1));
-    b.matte_button(RectI16::new(598, y1, 102, 44), format!("SCALE {}%", we.scale_pct), false, UiMsg::WaveEditScaleStep(25));
-    b.matte_button(RectI16::new(704, y1, 90, 44), format!("ZOOM {}x", ui.wave_zoom), false, UiMsg::WaveEditZoomStep(1));
+    b.matte_button(
+        RectI16::new(6, y1, 96, 44),
+        "TRIM",
+        false,
+        UiMsg::WaveEditTrim {
+            start: trim_start,
+            end: trim_end,
+        },
+    );
+    b.matte_button(
+        RectI16::new(106, y1, 96, 44),
+        "NORM",
+        we.normalized,
+        UiMsg::WaveEditNormalize,
+    );
+    b.matte_button(
+        RectI16::new(206, y1, 96, 44),
+        "FADE",
+        false,
+        UiMsg::WaveEditFade {
+            fade_in_frames: fade_len,
+            fade_out_frames: fade_len,
+        },
+    );
+    b.matte_button(
+        RectI16::new(306, y1, 88, 44),
+        "REV",
+        we.reversed,
+        UiMsg::WaveEditReverse,
+    );
+    b.matte_button(
+        RectI16::new(398, y1, 114, 44),
+        format!("SLICE ({})", ui.wave_slice_count),
+        true,
+        UiMsg::WaveEditAutoSlice,
+    );
+    b.matte_button(
+        RectI16::new(516, y1, 78, 44),
+        "CNT +",
+        false,
+        UiMsg::WaveEditSliceCountStep(1),
+    );
+    b.matte_button(
+        RectI16::new(598, y1, 102, 44),
+        format!("SCALE {}%", we.scale_pct),
+        false,
+        UiMsg::WaveEditScaleStep(25),
+    );
+    b.matte_button(
+        RectI16::new(704, y1, 90, 44),
+        format!("ZOOM {}x", ui.wave_zoom),
+        false,
+        UiMsg::WaveEditZoomStep(1),
+    );
 
     let y2 = BODY_Y + 312;
-    b.matte_button(RectI16::new(6, y2, 96, 44), "ZOOM OUT", false, UiMsg::WaveEditZoomStep(-1));
-    b.matte_button(RectI16::new(106, y2, 96, 44), "SCALE -25%", false, UiMsg::WaveEditScaleStep(-25));
-    b.matte_button(RectI16::new(206, y2, 126, 44), format!("MODE {}", ui.wave_slice_mode.label()), true, UiMsg::WaveEditCycleSliceMode);
-    b.matte_button(RectI16::new(336, y2, 126, 44), "SET SLICE", false, UiMsg::WaveEditAutoSlice);
-    b.matte_button(RectI16::new(466, y2, 120, 44), "OPEN BROWSER", false, UiMsg::OpenSampleBrowser);
-    b.matte_button(RectI16::new(590, y2, 110, 44), "BACK TRACK", false, UiMsg::NavScreen(ScreenId::TrackView));
-    b.semantic_button(RectI16::new(704, y2, 90, 44), "STOP REC", we.recording, ACCENT_RED, UiMsg::WaveEditStopRecord);
+    b.matte_button(
+        RectI16::new(6, y2, 96, 44),
+        "ZOOM OUT",
+        false,
+        UiMsg::WaveEditZoomStep(-1),
+    );
+    b.matte_button(
+        RectI16::new(106, y2, 96, 44),
+        "SCALE -25%",
+        false,
+        UiMsg::WaveEditScaleStep(-25),
+    );
+    b.matte_button(
+        RectI16::new(206, y2, 126, 44),
+        format!("MODE {}", ui.wave_slice_mode.label()),
+        true,
+        UiMsg::WaveEditCycleSliceMode,
+    );
+    b.matte_button(
+        RectI16::new(336, y2, 126, 44),
+        "SET SLICE",
+        false,
+        UiMsg::WaveEditAutoSlice,
+    );
+    b.matte_button(
+        RectI16::new(466, y2, 120, 44),
+        "OPEN BROWSER",
+        false,
+        UiMsg::OpenSampleBrowser,
+    );
+    b.matte_button(
+        RectI16::new(590, y2, 110, 44),
+        "BACK TRACK",
+        false,
+        UiMsg::NavScreen(ScreenId::TrackView),
+    );
+    b.semantic_button(
+        RectI16::new(704, y2, 90, 44),
+        "STOP REC",
+        we.recording,
+        ACCENT_RED,
+        UiMsg::WaveEditStopRecord,
+    );
 
     // 64-slice marker display (non-interactive) + mode label.
     let grid = RectI16::new(6, BODY_Y + 228, 788, 30);
     b.fill_rounded(grid, 3, BG_PANEL);
     b.stroke_rounded(grid, 3, 1, BORDER_HAIRLINE);
-    b.styled_text(RectI16::new(10, BODY_Y + 235, 120, 16), format!("SET SLICE {}", ui.wave_slice_mode.label()), UiTextStyle::Caption, UiTextAlign::Left, TEXT_SECONDARY);
+    b.styled_text(
+        RectI16::new(10, BODY_Y + 235, 120, 16),
+        format!("SET SLICE {}", ui.wave_slice_mode.label()),
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
     let active = we.slice_markers.len().min(64);
     for i in 0..64usize {
         let col = i as i16;
         let x = 140 + col * 10;
         let on = i < active;
-        b.fill(RectI16::new(x, BODY_Y + 234, 8, 18), if on { with_alpha(DSP_COPPER, 180) } else { SURFACE_2 });
+        b.fill(
+            RectI16::new(x, BODY_Y + 234, 8, 18),
+            if on {
+                with_alpha(DSP_COPPER, 180)
+            } else {
+                SURFACE_2
+            },
+        );
     }
 }
 
@@ -497,7 +651,12 @@ pub(crate) fn render_fx_buses_body(
     let tab_bar = RectI16::new(0, BODY_Y, SCREEN_W, 40);
     b.fill(tab_bar, BG_PANEL);
     b.fill(RectI16::new(0, BODY_Y + 39, SCREEN_W, 1), BORDER_HAIRLINE);
-    let tabs = [BusesTab::Tracks, BusesTab::Racks, BusesTab::GlobalBuses, BusesTab::Outputs];
+    let tabs = [
+        BusesTab::Tracks,
+        BusesTab::Racks,
+        BusesTab::GlobalBuses,
+        BusesTab::Outputs,
+    ];
     let labels = ["Tracks", "Racks 1-16", "Global Buses", "Outputs"];
     let tab_w: u16 = 196;
     for (idx, (tab, label)) in tabs.iter().zip(labels.iter()).enumerate() {

@@ -42,9 +42,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sp16_audio::offline_render;
 use sp16_audio::{
-    spawn_rt_thread, AudioEngine, BlockOutput, ClapQuarantineLedger,
+    spawn_rt_thread, AudioBeatSync, AudioEngine, BlockOutput, ClapQuarantineLedger,
     ClapSlotRuntime, DiskStreamer, DynClapPlugin, LiveSamplerSource, MidiOutEvent,
-    AudioBeatSync, OffRtBpmAnalyzer, OutputRoute as AudioOutputRoute, OwnedBudgetGuard,
+    OffRtBpmAnalyzer, OutputRoute as AudioOutputRoute, OwnedBudgetGuard,
     Prophet6Owner as AudioProphet6Owner, Prophet6PingReport, RetiredObject, RtCommand, RtRing,
     RtTelemetry, RtThreadConfig, RtThreadRole, SampleBuffer, SliceRegion,
     StretchMode as AudioStretchMode, TrackAudioConfig, BPM_ANALYSIS_RING_CHUNKS,
@@ -79,13 +79,13 @@ use sp16_hal_sys::{
 use sp16_model::{
     export_pioneer_prj, export_pioneer_sp16_zip, import_pioneer_prj_into, import_pioneer_sp16_zip,
     register_statvfs_hook, AdsrConfig, AppModel, AtomicFs, BundleError, ChordMode, Command,
-    ExitRequest, FxDescriptorId, FxPreset, FxSlotState, FxSlotTarget, LfoConfig, LfoDest, LfoMode as ModelLfoMode,
-    LfoShape as ModelLfoShape, MidiConfig, ModMatrixSlot, ModSource as ModelModSource,
-    OutputRoute as ModelOutputRoute, PatternLaunchScope as ModelLaunchScope, PlatformConfig,
-    ProjectBrowserAction, Prophet6Owner as ModelProphet6Owner, PresetStore, RenderBitDepth, RenderMode, RenderTailMode,
+    ExitRequest, ExternalControllerProfile, FxDescriptorId, FxPreset, FxSlotState, FxSlotTarget,
+    LfoConfig, LfoDest, LfoMode as ModelLfoMode, LfoShape as ModelLfoShape, MidiConfig,
+    ModMatrixSlot, ModSource as ModelModSource, OutputRoute as ModelOutputRoute,
+    PatternLaunchScope as ModelLaunchScope, PlatformConfig, PresetStore, ProjectBrowserAction,
+    Prophet6Owner as ModelProphet6Owner, RenderBitDepth, RenderMode, RenderTailMode,
     ResumeDecision, ResumeGuard, ScaleChordConfig, ScaleType, StepKind as ModelStepKind,
     StorageLease, StorageLeasePhase, StorageOsBackend, StorageUnmountFlags,
-    ExternalControllerProfile,
     StretchMode as ModelStretchMode, TouchStripMode, TrigCondition as ModelTrigCondition,
     MASTER_FX_SLOT_COUNT, MOD_MATRIX_SLOT_COUNT, PRJ_MAX_INFLATE_BYTES, PROPHET6_PARAM_DRIVE,
     RACK_FX_SLOT_COUNT, SEND_FX_SLOT_COUNT, TRACK_FX_SLOT_COUNT,
@@ -2550,19 +2550,33 @@ pub fn encode_midi_out_event(ev: MidiOutEvent) -> ([u8; 12], usize) {
             (bytes, 3)
         }
         MidiOutEvent::Nrpn {
-            channel, param, value,
+            channel,
+            param,
+            value,
         } => {
             let ch = channel & 0x0F;
             let status = 0xB0 | ch;
             let mut i = 0;
             // CC 99 param MSB
-            bytes[i] = status; bytes[i+1] = 99; bytes[i+2] = ((param >> 7) & 0x7F) as u8; i += 3;
+            bytes[i] = status;
+            bytes[i + 1] = 99;
+            bytes[i + 2] = ((param >> 7) & 0x7F) as u8;
+            i += 3;
             // CC 98 param LSB
-            bytes[i] = status; bytes[i+1] = 98; bytes[i+2] = (param & 0x7F) as u8; i += 3;
+            bytes[i] = status;
+            bytes[i + 1] = 98;
+            bytes[i + 2] = (param & 0x7F) as u8;
+            i += 3;
             // CC 6 data MSB
-            bytes[i] = status; bytes[i+1] = 6; bytes[i+2] = ((value >> 7) & 0x7F) as u8; i += 3;
+            bytes[i] = status;
+            bytes[i + 1] = 6;
+            bytes[i + 2] = ((value >> 7) & 0x7F) as u8;
+            i += 3;
             // CC 38 data LSB
-            bytes[i] = status; bytes[i+1] = 38; bytes[i+2] = (value & 0x7F) as u8; i += 3;
+            bytes[i] = status;
+            bytes[i + 1] = 38;
+            bytes[i + 2] = (value & 0x7F) as u8;
+            i += 3;
             (bytes, i)
         }
         MidiOutEvent::BankProgram {
@@ -2573,9 +2587,14 @@ pub fn encode_midi_out_event(ev: MidiOutEvent) -> ([u8; 12], usize) {
         } => {
             let ch = channel & 0x0F;
             let status = 0xB0 | ch;
-            bytes[0] = status; bytes[1] = 0; bytes[2] = bank_msb & 0x7F;
-            bytes[3] = status; bytes[4] = 32; bytes[5] = bank_lsb & 0x7F;
-            bytes[6] = 0xC0 | ch; bytes[7] = program & 0x7F;
+            bytes[0] = status;
+            bytes[1] = 0;
+            bytes[2] = bank_msb & 0x7F;
+            bytes[3] = status;
+            bytes[4] = 32;
+            bytes[5] = bank_lsb & 0x7F;
+            bytes[6] = 0xC0 | ch;
+            bytes[7] = program & 0x7F;
             (bytes, 8)
         }
     }
@@ -2718,7 +2737,8 @@ impl SharedPanelConfig {
         self.rack_layer_view
             .store(model.rack_layer_view(), Ordering::Relaxed);
         self.live_rec_armed.store(live_rec_armed, Ordering::Relaxed);
-        self.xy_strip_enabled.store(model.xy_fx().strip_enabled, Ordering::Relaxed);
+        self.xy_strip_enabled
+            .store(model.xy_fx().strip_enabled, Ordering::Relaxed);
         if let Ok(mut g) = self.xy_fx.lock() {
             *g = *model.xy_fx();
         }
@@ -3183,12 +3203,10 @@ fn execute_offline_render(
     let new_tail = match cfg.tail_mode {
         RenderTailMode::CutAtEnd => offline_render::RenderTailMode::Cut,
         RenderTailMode::WrapAround => offline_render::RenderTailMode::Wrap,
-        RenderTailMode::LeaveTail { max_tail_secs } => {
-            offline_render::RenderTailMode::Leave {
-                max_tail_seconds: max_tail_secs as f32,
-                silence_threshold_db: -60.0,
-            }
-        }
+        RenderTailMode::LeaveTail { max_tail_secs } => offline_render::RenderTailMode::Leave {
+            max_tail_seconds: max_tail_secs as f32,
+            silence_threshold_db: -60.0,
+        },
     };
     let new_cfg = offline_render::OfflineRenderConfig {
         mode: new_mode,
@@ -3260,11 +3278,7 @@ fn save_fx_preset_to_disk(data_dir: &Path, preset: &FxPreset) -> Result<PathBuf,
 }
 
 #[allow(dead_code)]
-fn delete_fx_preset_from_disk(
-    data_dir: &Path,
-    fx_id: &str,
-    filename: &str,
-) -> Result<(), String> {
+fn delete_fx_preset_from_disk(data_dir: &Path, fx_id: &str, filename: &str) -> Result<(), String> {
     let dir = fx_presets_dir(data_dir, fx_id);
     PresetStore::delete_preset(&dir, filename).map_err(|e| format!("{e:?}"))
 }
@@ -6449,7 +6463,8 @@ pub fn apply_destructive_wave_edit_to_track(
     let _ = std::fs::create_dir_all(&samples_dir);
     let file_name = format!("track-{}-{}.wav", rack.index(), track.index());
     let wav_path = samples_dir.join(&file_name);
-    let wav_bytes = sp16_audio::encode_wav_stereo_bytes(&buf, &buf, 44_100, sp16_audio::WavBitDepth::Float32);
+    let wav_bytes =
+        sp16_audio::encode_wav_stereo_bytes(&buf, &buf, 44_100, sp16_audio::WavBitDepth::Float32);
     std::fs::write(&wav_path, wav_bytes).map_err(|e| e.to_string())?;
     let rel = format!("samples/{}", file_name);
     model.set_track_sample_id(rack, track, Some(rel.clone()));

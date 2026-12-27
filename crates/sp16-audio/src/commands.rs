@@ -5,7 +5,8 @@
 //! perform zero heap allocations on real-time paths (`INV-V3-13`).
 
 use sp16_core::{
-    FxSlotTarget, PatternId, RackId, SendBusId, StepIdx, TrackId, XyFxParams, RACK_COUNT, TRACK_COUNT,
+    FxSlotTarget, PatternId, RackId, SendBusId, StepIdx, TrackId, XyFxParams, RACK_COUNT,
+    TRACK_COUNT,
 };
 use sp16_dsp::{
     peak_abs, scrub_f32, AhdsrParams, DelayMode, FxParams, FxVisualSnapshot, LfoMode, LfoShape,
@@ -56,11 +57,7 @@ pub enum MidiOutEvent {
     /// MIDI Song Position (`0xF2`, 14-bit count of 16th-note MIDI beats).
     SongPosition { beats16: u16 },
     /// NRPN as 4 CCs.
-    Nrpn {
-        channel: u8,
-        param: u16,
-        value: u16,
-    },
+    Nrpn { channel: u8, param: u16, value: u16 },
     /// Bank select + program change.
     BankProgram {
         channel: u8,

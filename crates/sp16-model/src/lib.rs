@@ -25,7 +25,6 @@ use sp16_core::{
     TouchCalibration, TouchPoint, TrackId, RACK_COUNT,
 };
 
-pub use sp16_core::{XyFxMode, XyFxParams, XyFxTarget};
 pub use arranger::{
     ArrangerSection, ArrangerState, DEFAULT_SECTION_BARS, MAX_ARRANGER_SECTIONS, MAX_SECTION_BARS,
     MIN_SECTION_BARS,
@@ -96,15 +95,16 @@ pub use prophet6::{
     DEFAULT_PROPHET6_RESONANCE, MAX_PROPHET6_LAG_SAMPLES, PROPHET6_PARAM_COUNT,
     PROPHET6_PARAM_CUTOFF, PROPHET6_PARAM_DRIVE, PROPHET6_PARAM_HPF, PROPHET6_PARAM_RESONANCE,
 };
+pub use sp16_core::{XyFxMode, XyFxParams, XyFxTarget};
 pub use storage_lease::{
     is_safe_partition_device_path, NoopStorageOsBackend, StorageExportTarget, StorageLease,
     StorageLeaseError, StorageLeasePhase, StorageOsBackend, StorageUnmountFlags,
 };
 pub use sync::{
-    As1NrpnParam, As1Nrpn, As1Param, ChordMode, ExternalControllerProfile,
+    As1Nrpn, As1NrpnParam, As1Param, ChordMode, ExternalControllerProfile,
     ExternalControllerProfileKind, MidiConfig, MidiControllerProfile, MidiTrackConfig, ModelError,
-    NrpnParam, ProDjLinkConfig, ScaleChordConfig, ScaleType, TrackKind, DEFAULT_PRO_DJ_LINK_BPM_X100,
-    MAX_BEAT_PHASE, MAX_MIDI_CC_ASSIGNMENTS, MIDI_TRACK_CC_SLOTS,
+    NrpnParam, ProDjLinkConfig, ScaleChordConfig, ScaleType, TrackKind,
+    DEFAULT_PRO_DJ_LINK_BPM_X100, MAX_BEAT_PHASE, MAX_MIDI_CC_ASSIGNMENTS, MIDI_TRACK_CC_SLOTS,
 };
 pub use wave_edit::{
     StretchMode, WaveEditState, DEFAULT_WAVE_SCALE_PCT, MAX_SLICE_MARKERS, MAX_WAVEFORM_PEAKS,
@@ -5149,12 +5149,24 @@ impl AppModel {
                 limiter,
             } => {
                 let mut after = self.xy_fx;
-                if let Some(v) = hold { after.hold = v; }
-                if let Some(v) = latch { after.latch = v; }
-                if let Some(v) = strip_enabled { after.strip_enabled = v; }
-                if let Some(v) = bypass { after.bypass = v; }
-                if let Some(v) = reverse { after.reverse = v; }
-                if let Some(v) = limiter { after.limiter = v; }
+                if let Some(v) = hold {
+                    after.hold = v;
+                }
+                if let Some(v) = latch {
+                    after.latch = v;
+                }
+                if let Some(v) = strip_enabled {
+                    after.strip_enabled = v;
+                }
+                if let Some(v) = bypass {
+                    after.bypass = v;
+                }
+                if let Some(v) = reverse {
+                    after.reverse = v;
+                }
+                if let Some(v) = limiter {
+                    after.limiter = v;
+                }
                 if after == self.xy_fx {
                     None
                 } else {

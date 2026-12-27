@@ -160,7 +160,12 @@ impl VectorIcons {
         // Subtle XY crosshair converging on an offset focal puck
         let fx = 0.58f32;
         let fy = 0.42f32;
-        let line_col = ColorRgba8::rgba(color.r, color.g, color.b, (u16::from(color.a) * 3 / 4) as u8);
+        let line_col = ColorRgba8::rgba(
+            color.r,
+            color.g,
+            color.b,
+            (u16::from(color.a) * 3 / 4) as u8,
+        );
         ctx.line_t(surface, fx, 0.20, fx, 0.80, ctx.stroke * 0.85, line_col);
         ctx.line_t(surface, 0.20, fy, 0.80, fy, ctx.stroke * 0.85, line_col);
         let (px, py) = ctx.pt(fx, fy);

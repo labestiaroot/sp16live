@@ -151,7 +151,8 @@ where
         return Err("use either --headless-smoke or --render-parity-suite (not both)".to_owned());
     }
     if render_parity_suite {
-        let out_dir = out_dir.ok_or_else(|| "missing --render-parity-suite <out_dir>".to_owned())?;
+        let out_dir =
+            out_dir.ok_or_else(|| "missing --render-parity-suite <out_dir>".to_owned())?;
         return Ok(CliAction::RenderParitySuite { out_dir });
     }
     if !headless_smoke {

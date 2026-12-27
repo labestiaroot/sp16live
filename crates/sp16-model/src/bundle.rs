@@ -1256,7 +1256,8 @@ impl AtomicFs {
         let manifest_sha256 = sha256(&manifest_bytes);
 
         // Detect legacy `.sixteen` CBOR v1 bundle (format_version == 1) and migrate read-only.
-        if let Err(BundleError::UnsupportedFormatVersion(1)) = decode_manifest_cbor(&manifest_bytes) {
+        if let Err(BundleError::UnsupportedFormatVersion(1)) = decode_manifest_cbor(&manifest_bytes)
+        {
             let v1_manifest = decode_v1_manifest_cbor(&manifest_bytes, &paths.live)?;
             let mut model = import_v1_bundle_readonly(&paths.live)?;
             model.mark_all_scenes_dirty();
@@ -3301,15 +3302,30 @@ fn encode_xy_fx_target_cbor(t: &XyFxTarget) -> CborValue {
     match t {
         XyFxTarget::Master => CborValue::Text("master".to_owned()),
         XyFxTarget::Rack(r) => CborValue::Map(vec![
-            (CborValue::Text("kind".to_owned()), CborValue::Text("rack".to_owned())),
-            (CborValue::Text("rack".to_owned()), CborValue::Unsigned(*r as u64)),
+            (
+                CborValue::Text("kind".to_owned()),
+                CborValue::Text("rack".to_owned()),
+            ),
+            (
+                CborValue::Text("rack".to_owned()),
+                CborValue::Unsigned(*r as u64),
+            ),
         ]),
         XyFxTarget::SendA => CborValue::Text("send_a".to_owned()),
         XyFxTarget::SendB => CborValue::Text("send_b".to_owned()),
         XyFxTarget::Track { rack, track } => CborValue::Map(vec![
-            (CborValue::Text("kind".to_owned()), CborValue::Text("track".to_owned())),
-            (CborValue::Text("rack".to_owned()), CborValue::Unsigned(*rack as u64)),
-            (CborValue::Text("track".to_owned()), CborValue::Unsigned(*track as u64)),
+            (
+                CborValue::Text("kind".to_owned()),
+                CborValue::Text("track".to_owned()),
+            ),
+            (
+                CborValue::Text("rack".to_owned()),
+                CborValue::Unsigned(*rack as u64),
+            ),
+            (
+                CborValue::Text("track".to_owned()),
+                CborValue::Unsigned(*track as u64),
+            ),
         ]),
     }
 }
@@ -3330,7 +3346,9 @@ fn decode_xy_fx_target_cbor(val: &CborValue) -> Result<XyFxTarget, BundleError> 
     let mut rack = 0u8;
     let mut track = 0u8;
     for (k, v) in map {
-        let Some(key) = k.as_text() else { continue; };
+        let Some(key) = k.as_text() else {
+            continue;
+        };
         match key {
             "kind" => {
                 if let Some(t) = v.as_text() {
@@ -3359,24 +3377,65 @@ fn decode_xy_fx_target_cbor(val: &CborValue) -> Result<XyFxTarget, BundleError> 
 
 fn encode_xy_fx_cbor(xf: &XyFxParams) -> CborValue {
     CborValue::Map(vec![
-        (CborValue::Text("mode".to_owned()), CborValue::Unsigned(xf.mode as u8 as u64)),
-        (CborValue::Text("x".to_owned()), CborValue::Float64(xf.x as f64)),
-        (CborValue::Text("y".to_owned()), CborValue::Float64(xf.y as f64)),
-        (CborValue::Text("touch".to_owned()), CborValue::Bool(xf.touch)),
+        (
+            CborValue::Text("mode".to_owned()),
+            CborValue::Unsigned(xf.mode as u8 as u64),
+        ),
+        (
+            CborValue::Text("x".to_owned()),
+            CborValue::Float64(xf.x as f64),
+        ),
+        (
+            CborValue::Text("y".to_owned()),
+            CborValue::Float64(xf.y as f64),
+        ),
+        (
+            CborValue::Text("touch".to_owned()),
+            CborValue::Bool(xf.touch),
+        ),
         (CborValue::Text("hold".to_owned()), CborValue::Bool(xf.hold)),
-        (CborValue::Text("latch".to_owned()), CborValue::Bool(xf.latch)),
-        (CborValue::Text("mix".to_owned()), CborValue::Float64(xf.mix as f64)),
-        (CborValue::Text("strip_enabled".to_owned()), CborValue::Bool(xf.strip_enabled)),
-        (CborValue::Text("target".to_owned()), encode_xy_fx_target_cbor(&xf.target)),
-        (CborValue::Text("bypass".to_owned()), CborValue::Bool(xf.bypass)),
-        (CborValue::Text("release_ms".to_owned()), CborValue::Float64(xf.release_ms as f64)),
-        (CborValue::Text("reverse".to_owned()), CborValue::Bool(xf.reverse)),
-        (CborValue::Text("limiter".to_owned()), CborValue::Bool(xf.limiter)),
-        (CborValue::Text("looper_speed".to_owned()), CborValue::Float64(xf.looper_speed as f64)),
-        (CborValue::Text("track_mask".to_owned()), CborValue::Unsigned(xf.track_mask as u64)),
+        (
+            CborValue::Text("latch".to_owned()),
+            CborValue::Bool(xf.latch),
+        ),
+        (
+            CborValue::Text("mix".to_owned()),
+            CborValue::Float64(xf.mix as f64),
+        ),
+        (
+            CborValue::Text("strip_enabled".to_owned()),
+            CborValue::Bool(xf.strip_enabled),
+        ),
+        (
+            CborValue::Text("target".to_owned()),
+            encode_xy_fx_target_cbor(&xf.target),
+        ),
+        (
+            CborValue::Text("bypass".to_owned()),
+            CborValue::Bool(xf.bypass),
+        ),
+        (
+            CborValue::Text("release_ms".to_owned()),
+            CborValue::Float64(xf.release_ms as f64),
+        ),
+        (
+            CborValue::Text("reverse".to_owned()),
+            CborValue::Bool(xf.reverse),
+        ),
+        (
+            CborValue::Text("limiter".to_owned()),
+            CborValue::Bool(xf.limiter),
+        ),
+        (
+            CborValue::Text("looper_speed".to_owned()),
+            CborValue::Float64(xf.looper_speed as f64),
+        ),
+        (
+            CborValue::Text("track_mask".to_owned()),
+            CborValue::Unsigned(xf.track_mask as u64),
+        ),
     ])
 }
-
 
 fn encode_touch_strip_cbor(ts: &TouchStripConfig) -> CborValue {
     let targets = CborValue::Array(
@@ -3436,7 +3495,9 @@ fn decode_xy_fx_cbor(val: &CborValue) -> Result<XyFxParams, BundleError> {
     };
     let mut out = XyFxParams::default();
     for (k, v) in map {
-        let Some(key) = k.as_text() else { continue; };
+        let Some(key) = k.as_text() else {
+            continue;
+        };
         match key {
             "mode" => {
                 if let Some(n) = v.as_u64() {
@@ -3448,34 +3509,58 @@ fn decode_xy_fx_cbor(val: &CborValue) -> Result<XyFxParams, BundleError> {
             "x" => out.x = decode_finite_f32(v, 0.0, 1.0, "xy_fx.x").unwrap_or(out.x),
             "y" => out.y = decode_finite_f32(v, 0.0, 1.0, "xy_fx.y").unwrap_or(out.y),
             "touch" => {
-                if let Some(b) = v.as_bool() { out.touch = b; }
+                if let Some(b) = v.as_bool() {
+                    out.touch = b;
+                }
             }
             "hold" => {
-                if let Some(b) = v.as_bool() { out.hold = b; }
+                if let Some(b) = v.as_bool() {
+                    out.hold = b;
+                }
             }
             "latch" => {
-                if let Some(b) = v.as_bool() { out.latch = b; }
+                if let Some(b) = v.as_bool() {
+                    out.latch = b;
+                }
             }
             "mix" => out.mix = decode_finite_f32(v, 0.0, 1.0, "xy_fx.mix").unwrap_or(out.mix),
             "strip_enabled" => {
-                if let Some(b) = v.as_bool() { out.strip_enabled = b; }
+                if let Some(b) = v.as_bool() {
+                    out.strip_enabled = b;
+                }
             }
             "target" => {
-                if let Ok(t) = decode_xy_fx_target_cbor(v) { out.target = t; }
+                if let Ok(t) = decode_xy_fx_target_cbor(v) {
+                    out.target = t;
+                }
             }
             "bypass" => {
-                if let Some(b) = v.as_bool() { out.bypass = b; }
+                if let Some(b) = v.as_bool() {
+                    out.bypass = b;
+                }
             }
-            "release_ms" => out.release_ms = decode_finite_f32(v, 0.0, 2000.0, "xy_fx.release_ms").unwrap_or(out.release_ms),
+            "release_ms" => {
+                out.release_ms =
+                    decode_finite_f32(v, 0.0, 2000.0, "xy_fx.release_ms").unwrap_or(out.release_ms)
+            }
             "reverse" => {
-                if let Some(b) = v.as_bool() { out.reverse = b; }
+                if let Some(b) = v.as_bool() {
+                    out.reverse = b;
+                }
             }
             "limiter" => {
-                if let Some(b) = v.as_bool() { out.limiter = b; }
+                if let Some(b) = v.as_bool() {
+                    out.limiter = b;
+                }
             }
-            "looper_speed" => out.looper_speed = decode_finite_f32(v, 0.25, 2.0, "xy_fx.looper_speed").unwrap_or(out.looper_speed),
+            "looper_speed" => {
+                out.looper_speed = decode_finite_f32(v, 0.25, 2.0, "xy_fx.looper_speed")
+                    .unwrap_or(out.looper_speed)
+            }
             "track_mask" => {
-                if let Some(n) = v.as_u64() { out.track_mask = n as u16; }
+                if let Some(n) = v.as_u64() {
+                    out.track_mask = n as u16;
+                }
             }
             _ => {}
         }

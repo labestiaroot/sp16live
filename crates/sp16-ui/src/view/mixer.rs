@@ -462,8 +462,14 @@ fn render_track_strip_compact(
     );
 
     // Interactive S (Solo) and P (Pan/Prophet-6) mini ring knobs
-    b.add_compact_target(RectI16::new(x + 4, y + 15, 14, 14), UiMsg::ToggleTrackSolo(t_id));
-    b.add_compact_target(RectI16::new(x + 22, y + 15, 14, 14), UiMsg::CycleTrackOutputRoute(t_id));
+    b.add_compact_target(
+        RectI16::new(x + 4, y + 15, 14, 14),
+        UiMsg::ToggleTrackSolo(t_id),
+    );
+    b.add_compact_target(
+        RectI16::new(x + 22, y + 15, 14, 14),
+        UiMsg::CycleTrackOutputRoute(t_id),
+    );
 
     // Muted matte M | S pills
     let m_rect = RectI16::new(x + 2, y + 32, 17, 13);
@@ -559,8 +565,14 @@ fn render_rack_strip_full(
     );
     b.mini_ring_knob(x + 29, y + 27, 8, 0.5, true, 'P', ACCENT_BLUE, SURFACE_2);
 
-    b.add_compact_target(RectI16::new(x + 3, y + 19, 16, 16), UiMsg::ToggleRackSolo(r_id));
-    b.add_compact_target(RectI16::new(x + 21, y + 19, 16, 16), UiMsg::Prophet6Claim(Prophet6Owner::Rack(r_id)));
+    b.add_compact_target(
+        RectI16::new(x + 3, y + 19, 16, 16),
+        UiMsg::ToggleRackSolo(r_id),
+    );
+    b.add_compact_target(
+        RectI16::new(x + 21, y + 19, 16, 16),
+        UiMsg::Prophet6Claim(Prophet6Owner::Rack(r_id)),
+    );
 
     let m_rect = RectI16::new(x + 2, y + 40, 17, 15);
     let s_rect = RectI16::new(x + 21, y + 40, 17, 15);
@@ -880,7 +892,11 @@ fn render_mixer_afs_panel(
         panel,
         4,
         1,
-        if p6.owner.is_claimed() && !p6.bypassed { DSP_COPPER } else { BORDER_HAIRLINE },
+        if p6.owner.is_claimed() && !p6.bypassed {
+            DSP_COPPER
+        } else {
+            BORDER_HAIRLINE
+        },
     );
 
     let owner_txt = match p6.owner {
@@ -909,11 +925,38 @@ fn render_mixer_afs_panel(
         UiTextAlign::Right,
         TEXT_SECONDARY,
     );
-    b.fill_rounded(RectI16::new(panel.x + 12, panel.y + 38, 88, 24), 3, SURFACE_2);
-    b.stroke_rounded(RectI16::new(panel.x + 12, panel.y + 38, 88, 24), 3, 1, BORDER_HAIRLINE);
-    b.styled_text(RectI16::new(panel.x + 12, panel.y + 41, 88, 18), "EXTERNAL", UiTextStyle::Caption, UiTextAlign::Center, TEXT_PRIMARY);
-    b.styled_text(RectI16::new(panel.x + 110, panel.y + 42, 260, 16), owner_txt, UiTextStyle::Caption, UiTextAlign::Left, TEXT_PRIMARY);
-    b.styled_text(RectI16::new(panel.x + 110, panel.y + 60, 260, 16), target_txt, UiTextStyle::Caption, UiTextAlign::Left, TEXT_SECONDARY);
+    b.fill_rounded(
+        RectI16::new(panel.x + 12, panel.y + 38, 88, 24),
+        3,
+        SURFACE_2,
+    );
+    b.stroke_rounded(
+        RectI16::new(panel.x + 12, panel.y + 38, 88, 24),
+        3,
+        1,
+        BORDER_HAIRLINE,
+    );
+    b.styled_text(
+        RectI16::new(panel.x + 12, panel.y + 41, 88, 18),
+        "EXTERNAL",
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        TEXT_PRIMARY,
+    );
+    b.styled_text(
+        RectI16::new(panel.x + 110, panel.y + 42, 260, 16),
+        owner_txt,
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_PRIMARY,
+    );
+    b.styled_text(
+        RectI16::new(panel.x + 110, panel.y + 60, 260, 16),
+        target_txt,
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
     let mode_label = if p6.bypassed { "BYPASSED" } else { "ACTIVE" };
     b.semantic_button(
         RectI16::new(panel.x + 392, panel.y + 38, 130, 40),
@@ -922,7 +965,12 @@ fn render_mixer_afs_panel(
         ACCENT_GREEN,
         UiMsg::Prophet6ToggleBypass,
     );
-    b.matte_button(RectI16::new(panel.x + 528, panel.y + 38, 128, 40), "RELEASE", false, UiMsg::Prophet6Release);
+    b.matte_button(
+        RectI16::new(panel.x + 528, panel.y + 38, 128, 40),
+        "RELEASE",
+        false,
+        UiMsg::Prophet6Release,
+    );
 
     // Claim row
     b.matte_button(
@@ -970,12 +1018,21 @@ fn render_mixer_afs_panel(
     let mut pts: Vec<(i16, i16)> = Vec::with_capacity(64);
     for i in 0..64 {
         let u = (i as f32) / 63.0;
-        let hp_att = if u < hp_u { ((hp_u - u) * 6.0).min(1.0) } else { 0.0 };
-        let lp_att = if u > lp_u { ((u - lp_u) * 5.0).min(1.0) } else { 0.0 };
+        let hp_att = if u < hp_u {
+            ((hp_u - u) * 6.0).min(1.0)
+        } else {
+            0.0
+        };
+        let lp_att = if u > lp_u {
+            ((u - lp_u) * 5.0).min(1.0)
+        } else {
+            0.0
+        };
         let d = (u - lp_u) / 0.05;
         let bump = reso * 28.0 * (-0.5 * d * d).exp();
         let px = plot.x + 8 + (u * f32::from(plot.w - 16)).round() as i16;
-        let py = (f32::from(pass_y) + (hp_att + lp_att).min(1.0) * f32::from(base_y - pass_y) - bump)
+        let py = (f32::from(pass_y) + (hp_att + lp_att).min(1.0) * f32::from(base_y - pass_y)
+            - bump)
             .clamp(f32::from(plot.y + 8), f32::from(base_y))
             .round() as i16;
         pts.push((px, py));
@@ -1002,7 +1059,15 @@ fn render_mixer_afs_panel(
     let info_y = panel.bottom() as i16 - 40;
     b.styled_text(
         RectI16::new(panel.x + 12, info_y, 220, 14),
-        format!("CAL: {} · LAG {}sm", if p6.calibration.calibrated { "OK" } else { "PENDING" }, p6.calibration.measured_lag_samples),
+        format!(
+            "CAL: {} · LAG {}sm",
+            if p6.calibration.calibrated {
+                "OK"
+            } else {
+                "PENDING"
+            },
+            p6.calibration.measured_lag_samples
+        ),
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_MUTED,

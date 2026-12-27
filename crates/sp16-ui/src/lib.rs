@@ -11,9 +11,10 @@ pub mod view;
 use sp16_core::{LampFrame, ScreenId, TouchPoint};
 
 pub use msg::{
-    update, update_ui, ActiveDrag, ClapGuiFrame, DragKind, DragTarget, GlobalBusId, HomeViewMode,
-    BusesTab, BusesView, BusesViewMode, BusesSubTab, BusesMode, BusesScreenTab, KeyboardTarget, MixerViewMode, SeqSubmode, SoftwareKeyboardState, TrackChainNode, UiEffects,
-    UiMsg, UiState, UtilityStorageSubView, UtilityPage,
+    update, update_ui, ActiveDrag, BusesMode, BusesScreenTab, BusesSubTab, BusesTab, BusesView,
+    BusesViewMode, ClapGuiFrame, DragKind, DragTarget, GlobalBusId, HomeViewMode, KeyboardTarget,
+    MixerViewMode, SeqSubmode, SoftwareKeyboardState, TrackChainNode, UiEffects, UiMsg, UiState,
+    UtilityPage, UtilityStorageSubView,
 };
 pub use view::{view, view_ui, view_with_telemetry, FxVisualSnapshot, TelemetrySnapshot};
 
@@ -2274,7 +2275,11 @@ mod tests {
             );
             assert_eq!(plan.active_screen, ScreenId::Utility);
             assert_plan_invariants(&plan);
-            assert!(!plan.hit_targets.is_empty(), "no hit targets for {:?}", page);
+            assert!(
+                !plan.hit_targets.is_empty(),
+                "no hit targets for {:?}",
+                page
+            );
         }
     }
 

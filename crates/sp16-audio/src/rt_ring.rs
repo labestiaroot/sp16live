@@ -143,11 +143,11 @@ impl<T, const N: usize> RtRing<T, N> {
         }
 
         let idx = Self::slot_index(w);
-    // SAFETY: SPSC single-producer/single-consumer invariant — slot `idx` is not readable
-    // by the consumer because `dist(w, r) < N` proves the producer has not yet published
-    // it, and `write.busy` (Acquire/Release) grants this producer exclusive ownership of
-    // `idx` for the duration of the write. No other producer may touch the slot.
-    unsafe {
+        // SAFETY: SPSC single-producer/single-consumer invariant — slot `idx` is not readable
+        // by the consumer because `dist(w, r) < N` proves the producer has not yet published
+        // it, and `write.busy` (Acquire/Release) grants this producer exclusive ownership of
+        // `idx` for the duration of the write. No other producer may touch the slot.
+        unsafe {
             (*self.slots[idx].get()).write(value);
         }
 
@@ -182,11 +182,11 @@ impl<T, const N: usize> RtRing<T, N> {
         }
 
         let idx = Self::slot_index(r);
-    // SAFETY: SPSC single-producer/single-consumer invariant — `w != r` with Acquire
-    // ordering on `write.pos` (Release) guarantees the producer finished writing slot
-    // `idx` before publishing it, and `read.busy` (Acquire/Release) grants this consumer
-    // exclusive ownership of `idx` for the duration of the read.
-    let value = unsafe { (*self.slots[idx].get()).assume_init_read() };
+        // SAFETY: SPSC single-producer/single-consumer invariant — `w != r` with Acquire
+        // ordering on `write.pos` (Release) guarantees the producer finished writing slot
+        // `idx` before publishing it, and `read.busy` (Acquire/Release) grants this consumer
+        // exclusive ownership of `idx` for the duration of the read.
+        let value = unsafe { (*self.slots[idx].get()).assume_init_read() };
 
         self.read.pos.store(Self::advance(r), Ordering::Release);
         self.read.busy.store(false, Ordering::Release);

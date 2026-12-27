@@ -10,10 +10,12 @@
 
 use core::f32::consts::PI;
 
-use sp16_dsp::{peak_abs, scrub_f32, BpmDetector, BpmEstimate, OnsetEnvelope, BLOCK_FRAMES, SAMPLE_RATE_HZ};
 use sp16_core::MemoryBudget;
-use std::sync::Arc;
 use sp16_dsp::math::sqrt_f32;
+use sp16_dsp::{
+    peak_abs, scrub_f32, BpmDetector, BpmEstimate, OnsetEnvelope, BLOCK_FRAMES, SAMPLE_RATE_HZ,
+};
+use std::sync::Arc;
 
 use crate::voice::{SampleBuffer, DEFAULT_OVERVIEW_BINS};
 
@@ -511,7 +513,10 @@ impl LiveSampler {
     /// Commit the currently captured take to a 24-bit PCM WAV file at `path` (atomic write),
     /// load it back into a [`SampleBuffer`] charged against an internal [`MemoryBudget`], store it
     /// as the committed sample, and return it for lock-free swap into the target track.
-    pub fn commit_to_wav(&mut self, path: &std::path::Path) -> Result<SampleBuffer, crate::sample_io::SampleIoError> {
+    pub fn commit_to_wav(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Result<SampleBuffer, crate::sample_io::SampleIoError> {
         let sample = self
             .extract_sample_buffer()
             .ok_or(crate::sample_io::SampleIoError::UnsupportedFormat)?;
@@ -838,7 +843,11 @@ impl AudioBeatSync {
                 eb += b * b;
             }
             let denom = sqrt_f32(ea * eb);
-            let r1 = if denom <= 1.0e-6 { 0.0 } else { (num / denom).clamp(0.0, 1.0) };
+            let r1 = if denom <= 1.0e-6 {
+                0.0
+            } else {
+                (num / denom).clamp(0.0, 1.0)
+            };
             let mut r2 = 0.0f32;
             if lag * 2 < frames {
                 let mut num2 = 0.0f32;
@@ -853,7 +862,11 @@ impl AudioBeatSync {
                     eb2 += b * b;
                 }
                 let denom2 = sqrt_f32(ea2 * eb2);
-                r2 = if denom2 <= 1.0e-6 { 0.0 } else { (num2 / denom2).clamp(0.0, 1.0) };
+                r2 = if denom2 <= 1.0e-6 {
+                    0.0
+                } else {
+                    (num2 / denom2).clamp(0.0, 1.0)
+                };
             }
             let score = r1 + 0.35 * r2;
             if score > best_score {
@@ -882,7 +895,11 @@ impl AudioBeatSync {
                     eb += bb * bb;
                 }
                 let denom = sqrt_f32(ea * eb);
-                let r1 = if denom <= 1.0e-6 { 0.0 } else { (num / denom).clamp(0.0, 1.0) };
+                let r1 = if denom <= 1.0e-6 {
+                    0.0
+                } else {
+                    (num / denom).clamp(0.0, 1.0)
+                };
                 let mut r2 = 0.0f32;
                 if lag * 2 < frames {
                     let mut num2 = 0.0f32;
@@ -897,7 +914,11 @@ impl AudioBeatSync {
                         eb2 += bb * bb;
                     }
                     let denom2 = sqrt_f32(ea2 * eb2);
-                    r2 = if denom2 <= 1.0e-6 { 0.0 } else { (num2 / denom2).clamp(0.0, 1.0) };
+                    r2 = if denom2 <= 1.0e-6 {
+                        0.0
+                    } else {
+                        (num2 / denom2).clamp(0.0, 1.0)
+                    };
                 }
                 let score = r1 + 0.35 * r2;
                 if score > fine_best_score {

@@ -3,8 +3,7 @@
 use sp16_core::XyFxParams;
 
 use crate::math::{
-    clamp_f32, clamp_unit, map_exp_freq, scrub_f32, sin_f32, tanh_approx_f32, time_const_coeff,
-    TAU,
+    clamp_f32, clamp_unit, map_exp_freq, scrub_f32, sin_f32, tanh_approx_f32, time_const_coeff, TAU,
 };
 use crate::svf::{SvfFilter, SvfMode};
 use crate::{BLOCK_FRAMES, SAMPLE_RATE_F32};
@@ -246,8 +245,16 @@ impl XyFxProcessor {
             sp16_core::XyFxMode::Phaser => {
                 let rate = 0.1 + x * 6.0;
                 let depth = y;
-                self.svf_l.set_params(SvfMode::Notch, map_exp_freq(0.5 + 0.4 * (y), 200.0, 8000.0), 0.7);
-                self.svf_r.set_params(SvfMode::Notch, map_exp_freq(0.5 + 0.4 * (y), 200.0, 8000.0), 0.7);
+                self.svf_l.set_params(
+                    SvfMode::Notch,
+                    map_exp_freq(0.5 + 0.4 * (y), 200.0, 8000.0),
+                    0.7,
+                );
+                self.svf_r.set_params(
+                    SvfMode::Notch,
+                    map_exp_freq(0.5 + 0.4 * (y), 200.0, 8000.0),
+                    0.7,
+                );
                 for i in 0..m {
                     self.lfo_phase += TAU * rate / sr;
                     if self.lfo_phase > TAU {
@@ -269,8 +276,20 @@ impl XyFxProcessor {
                 let mut cnt = 0usize;
                 for i in 0..m {
                     if cnt == 0 {
-                        let q = dry_l[i] / step; let rq = if q >= 0.0 { (q + 0.5) as i32 as f32 } else { (q - 0.5) as i32 as f32 }; hold_l = rq * step;
-                        let q = dry_r[i] / step; let rq = if q >= 0.0 { (q + 0.5) as i32 as f32 } else { (q - 0.5) as i32 as f32 }; hold_r = rq * step;
+                        let q = dry_l[i] / step;
+                        let rq = if q >= 0.0 {
+                            (q + 0.5) as i32 as f32
+                        } else {
+                            (q - 0.5) as i32 as f32
+                        };
+                        hold_l = rq * step;
+                        let q = dry_r[i] / step;
+                        let rq = if q >= 0.0 {
+                            (q + 0.5) as i32 as f32
+                        } else {
+                            (q - 0.5) as i32 as f32
+                        };
+                        hold_r = rq * step;
                     }
                     cnt += 1;
                     if cnt >= down {
@@ -304,8 +323,10 @@ impl XyFxProcessor {
                     }
                     let lfo = sin_f32(self.lfo_phase);
                     let lfo2 = sin_f32(self.lfo_phase + core::f32::consts::FRAC_PI_2);
-                    let dl_d = (base as f32 + (depth as f32) * lfo).clamp(1.0, (DLY - 1) as f32) as usize;
-                    let dr_d = (base as f32 + (depth as f32) * lfo2).clamp(1.0, (DLY - 1) as f32) as usize;
+                    let dl_d =
+                        (base as f32 + (depth as f32) * lfo).clamp(1.0, (DLY - 1) as f32) as usize;
+                    let dr_d =
+                        (base as f32 + (depth as f32) * lfo2).clamp(1.0, (DLY - 1) as f32) as usize;
                     let ri_l = (self.dly_w + DLY - dl_d) & DLY_MASK;
                     let ri_r = (self.dly_w + DLY - dr_d) & DLY_MASK;
                     let delayed_l = self.delay_l[ri_l];
@@ -522,14 +543,14 @@ impl XyFxProcessor {
                     self.tape_w = (self.tape_w + 1) & DLY_MASK;
                 }
                 let speed_target = if reverse { 0.0 } else { 1.0 - y }; // y controls stop
-                // readhead
+                                                                        // readhead
                 for i in 0..m {
                     let idx = (self.tape_w as i32 + (self.tape_phase as i32)) & (DLY_MASK as i32);
                     let idx = idx as usize;
                     wl[i] = self.tape_buf_l[idx];
                     wr[i] = self.tape_buf_r[idx];
                     self.tape_phase -= 1.0 + speed_target * 0.0; // slow
-                    // ramp
+                                                                 // ramp
                     self.tape_phase -= 0.5 * (1.0 - x);
                     if self.tape_phase < -(DLY as f32) {
                         self.tape_phase += DLY as f32;
@@ -710,7 +731,8 @@ mod tests {
             let mut right = [0.0f32; BLOCK_FRAMES];
             for i in 0..BLOCK_FRAMES {
                 left[i] = 0.5 * (core::f32::consts::TAU * 440.0 * i as f32 / SAMPLE_RATE_F32).sin();
-                right[i] = 0.35 * (core::f32::consts::TAU * 660.0 * i as f32 / SAMPLE_RATE_F32).sin();
+                right[i] =
+                    0.35 * (core::f32::consts::TAU * 660.0 * i as f32 / SAMPLE_RATE_F32).sin();
             }
             let in_peak = peak_abs(&left).max(peak_abs(&right));
             for _ in 0..4 {

@@ -1703,7 +1703,12 @@ impl RgbaFramebuffer {
         let clamped_y = py.clamp(f32::from(rect.y) + 4.0, rect.bottom() as f32 - 4.0);
 
         if touched {
-            self.fill_circle_aa(clamped_x, clamped_y, 9.0, ColorRgba8::rgba(0x56, 0x9D, 0xFF, 70));
+            self.fill_circle_aa(
+                clamped_x,
+                clamped_y,
+                9.0,
+                ColorRgba8::rgba(0x56, 0x9D, 0xFF, 70),
+            );
         }
         self.fill_circle_aa(clamped_x, clamped_y, 5.0, accent);
     }
@@ -1723,8 +1728,16 @@ impl RgbaFramebuffer {
         if rect.is_empty() {
             return;
         }
-        let lvl = if level_01.is_finite() { level_01.clamp(0.0, 1.0) } else { 0.0 };
-        let raw_pk = if peak_01.is_finite() { peak_01.clamp(0.0, 1.0) } else { 0.0 };
+        let lvl = if level_01.is_finite() {
+            level_01.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let raw_pk = if peak_01.is_finite() {
+            peak_01.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let pk = raw_pk.max(lvl);
 
         // Recessed trough.

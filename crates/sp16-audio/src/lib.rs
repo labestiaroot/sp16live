@@ -40,9 +40,10 @@ pub use codec::{
 };
 pub use commands::{MidiOutEvent, RtCommand, RtTelemetry, VuMeter};
 pub use engine::{
-    send_fx_target, track_fx_target, AudioEngine, AudioEngineError, MidiPolyTracker, RackAudioConfig,
-    TrackAudioConfig, BPM_ANALYSIS_RING_CHUNKS, CMD_RING_CAPACITY, MIDI_OUT_RING_CAPACITY,
-    MUTED_RACK_SILENCE_THRESHOLD, MUTED_RACK_SILENT_BLOCKS_REQUIRED, TELEMETRY_RING_CAPACITY,
+    send_fx_target, track_fx_target, AudioEngine, AudioEngineError, MidiPolyTracker,
+    RackAudioConfig, TrackAudioConfig, BPM_ANALYSIS_RING_CHUNKS, CMD_RING_CAPACITY,
+    MIDI_OUT_RING_CAPACITY, MUTED_RACK_SILENCE_THRESHOLD, MUTED_RACK_SILENT_BLOCKS_REQUIRED,
+    TELEMETRY_RING_CAPACITY,
 };
 pub use fx_pool::{
     ActiveTrackFxPool, BusFxSlot, DelayBufferPool, FxPoolError, FxSlotKind, FxSlotProcessor,
@@ -85,13 +86,14 @@ pub use clap_abi::{
     clap_dso_is_quarantined, clap_dso_registry_refcount, probe_clap_in_process,
     probe_clap_out_of_process, probe_clap_with_binary, run_clap_probe_cli, scan_clap_directory,
     ClapAudioBuffer, ClapDescriptorInfo, ClapEventHeader, ClapEventNote, ClapEventParamValue,
-    ClapEventTransport, ClapGuiBridge, ClapGuiFrame, ClapGuiResizeHints, ClapHost, ClapHostLatency, ClapHostLog, ClapHostParams,
-    ClapHostRemoteControls, ClapHostState, ClapHostTail, ClapHostThreadCheck, ClapIStream,
-    ClapInputEvents, ClapLoadError, ClapOStream, ClapOutputEvents, ClapParamInfo, ClapPlugin,
-    ClapPluginDescriptor, ClapPluginEntry, ClapPluginFactory, ClapPluginGui, ClapPluginLatency,
-    ClapPluginParams, ClapPluginRemoteControls, ClapPluginState, ClapPluginTail, ClapProbeOutcome,
-    ClapProcess, ClapRemoteControlsPage, ClapRemotePageInfo, ClapVersion, DynClapPlugin,
-    ScannedClapBinary, CLAP_VERSION_INIT,
+    ClapEventTransport, ClapGuiBridge, ClapGuiFrame, ClapGuiResizeHints, ClapHost, ClapHostLatency,
+    ClapHostLog, ClapHostParams, ClapHostRemoteControls, ClapHostState, ClapHostTail,
+    ClapHostThreadCheck, ClapIStream, ClapInputEvents, ClapLoadError, ClapOStream,
+    ClapOutputEvents, ClapParamInfo, ClapPlugin, ClapPluginDescriptor, ClapPluginEntry,
+    ClapPluginFactory, ClapPluginGui, ClapPluginLatency, ClapPluginParams,
+    ClapPluginRemoteControls, ClapPluginState, ClapPluginTail, ClapProbeOutcome, ClapProcess,
+    ClapRemoteControlsPage, ClapRemotePageInfo, ClapVersion, DynClapPlugin, ScannedClapBinary,
+    CLAP_VERSION_INIT,
 };
 pub use disk_streamer::{
     DiskStreamSource, DiskStreamer, DiskStreamerError, DEFAULT_STREAM_RING_FRAMES,
@@ -103,10 +105,13 @@ pub use fork_join::{
 };
 pub use live_sampler::{
     AudioBeatSync, AudioBeatSyncEstimate, BeatSyncEstimate, LiveSampler, LiveSamplerSource,
-    LiveSamplerState, OffRtBpmAnalyzer,
-    BPM_ANALYSIS_SAMPLE_RATE_HZ, BPM_ANALYSIS_WINDOW_FRAMES, BPM_BLOCK_DOWNSAMPLED_SAMPLES,
-    BPM_DOWNSAMPLE_FACTOR, DEFAULT_PRE_ROLL_FRAMES, DEFAULT_RETRO_CAPACITY_FRAMES,
-    DEFAULT_SAMPLER_CAPACITY_FRAMES, OVERDUB_SEAM_FRAMES,
+    LiveSamplerState, OffRtBpmAnalyzer, BPM_ANALYSIS_SAMPLE_RATE_HZ, BPM_ANALYSIS_WINDOW_FRAMES,
+    BPM_BLOCK_DOWNSAMPLED_SAMPLES, BPM_DOWNSAMPLE_FACTOR, DEFAULT_PRE_ROLL_FRAMES,
+    DEFAULT_RETRO_CAPACITY_FRAMES, DEFAULT_SAMPLER_CAPACITY_FRAMES, OVERDUB_SEAM_FRAMES,
+};
+pub use offline_render::{
+    render_offline, OfflineRenderConfig, OfflineRenderMode, OfflineRenderReport, RenderTailMode,
+    WavBitDepth as OfflineWavBitDepth,
 };
 pub use prophet6::{
     Prophet6Arbiter, Prophet6Owner, Prophet6PingReport, P6_PING_CAL_LEN, PIN133_LOCKED_ZERO,
@@ -119,10 +124,6 @@ pub use sample_io::{
     flac_crc8, render_offline_stems, resample_kaiser_sinc, resample_kaiser_sinc_to_44k1,
     DecodedSample, SampleFormat, SampleIoError, StemRenderConfig, StemRenderReport, WavBitDepth,
     WavFileWriter,
-};
-pub use offline_render::{
-    render_offline, OfflineRenderConfig, OfflineRenderMode, OfflineRenderReport, RenderTailMode,
-    WavBitDepth as OfflineWavBitDepth,
 };
 
 /// Deterministic self-check exercising `sp16-dsp` (`sp16-neon` C11) and `sp16-seq`.

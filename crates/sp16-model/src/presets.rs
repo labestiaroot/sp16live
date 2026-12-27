@@ -435,7 +435,11 @@ impl PresetStore {
 
     /// Renames an existing preset file in `dir` to a new safe filename derived from
     /// `new_name`, updating the stored preset `name` field atomically.
-    pub fn rename_preset(dir: &Path, old_filename: &str, new_name: &str) -> Result<PathBuf, PresetError> {
+    pub fn rename_preset(
+        dir: &Path,
+        old_filename: &str,
+        new_name: &str,
+    ) -> Result<PathBuf, PresetError> {
         validate_preset_path(dir)?;
         if old_filename.is_empty()
             || old_filename.contains('/')

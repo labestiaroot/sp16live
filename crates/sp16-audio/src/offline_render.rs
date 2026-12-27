@@ -148,9 +148,10 @@ where
                         muted,
                     });
                 }
-                let path = config
-                    .output_dir
-                    .join(format!("{}-rack-{:02}.wav", config.base_name, r + 1));
+                let path =
+                    config
+                        .output_dir
+                        .join(format!("{}-rack-{:02}.wav", config.base_name, r + 1));
                 let (frames, peak) = render_one_pass(
                     engine,
                     &path,
@@ -343,8 +344,7 @@ where
             max_tail_seconds,
             silence_threshold_db,
         } => {
-            let max_tail_frames =
-                (max_tail_seconds.max(0.0) * sample_rate as f32).round() as usize;
+            let max_tail_frames = (max_tail_seconds.max(0.0) * sample_rate as f32).round() as usize;
             let threshold_lin = 10.0f32.powf(silence_threshold_db / 20.0);
             let mut tail_l: Vec<f32> = Vec::new();
             let mut tail_r: Vec<f32> = Vec::new();
@@ -402,8 +402,8 @@ where
 
     let tpdf = matches!(config.bit_depth, WavBitDepth::Pcm16Tpdf);
 
-    let mut writer =
-        WavFileWriter::create(&tmp_path, sample_rate, sample_depth).map_err(|e| format!("{e:?}"))?;
+    let mut writer = WavFileWriter::create(&tmp_path, sample_rate, sample_depth)
+        .map_err(|e| format!("{e:?}"))?;
 
     let total = final_l.len();
     let mut posw = 0usize;
@@ -448,13 +448,11 @@ fn tpdf_dither(state: &mut u32) -> f32 {
     (a - b) / 32768.0
 }
 
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::AudioEngine;
     use crate::commands::RtCommand;
+    use crate::engine::AudioEngine;
     use sp16_core::{RackId, TrackId};
     use std::env;
     use std::fs;
@@ -507,7 +505,8 @@ mod tests {
             WavBitDepth::Float32 => {
                 let mut i = start;
                 while i + 4 <= end {
-                    let v = f32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+                    let v =
+                        f32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
                     if v.abs() > peak {
                         peak = v.abs();
                     }
@@ -544,7 +543,11 @@ mod tests {
 
     #[test]
     fn offline_render_all_bit_depths() -> Result<(), String> {
-        for depth in [WavBitDepth::Pcm16Tpdf, WavBitDepth::Pcm24, WavBitDepth::Float32] {
+        for depth in [
+            WavBitDepth::Pcm16Tpdf,
+            WavBitDepth::Pcm24,
+            WavBitDepth::Float32,
+        ] {
             let dir = temp_dir("depths");
             let mut engine = make_engine();
             let cfg = OfflineRenderConfig {

@@ -26,15 +26,16 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use sp16_core::{
-    FxSlotId, FxSlotTarget, MemoryBudget, PatternId, RackId, SendBusId, StepIdx, TrackId, XyFxParams,
-    XyFxTarget, PATTERN_COUNT, RACK_COUNT, TRACK_COUNT,
+    FxSlotId, FxSlotTarget, MemoryBudget, PatternId, RackId, SendBusId, StepIdx, TrackId,
+    XyFxParams, XyFxTarget, PATTERN_COUNT, RACK_COUNT, TRACK_COUNT,
 };
 use sp16_dsp::{
     equal_power_gains, mix_add_gain, peak_abs, scrub_f32, scrub_stereo_block, AhdsrParams,
     Block64Stereo, DelayMode, FxParams, FxVisualSnapshot, Lfo, LfoMode, LfoShape, ModDest,
     ModEvalOutput, ModMatrixGrid, ModSource, ModSourcesInput, PlaybackMode, SamplerQuality,
     ScratchScrubber, SelectorFade, SidechainCycleError, SidechainGraph, SidechainNode, StockFxKind,
-    StudioFxKind, SvfMode, TempoDivision, XyFxProcessor, BLOCK_FRAMES, SAMPLE_RATE_HZ, SIDECHAIN_NODE_COUNT,
+    StudioFxKind, SvfMode, TempoDivision, XyFxProcessor, BLOCK_FRAMES, SAMPLE_RATE_HZ,
+    SIDECHAIN_NODE_COUNT,
 };
 use sp16_seq::{
     gate_ticks_to_samples, ArrangerAdvanceEvent, NoteOffEvent, NoteOffScheduler, PatternData,
@@ -3368,9 +3369,6 @@ impl AudioEngine {
             });
         });
 
-
-
-
         // 5C. Deterministically collect all active racks in order `0..16` on Core 3!
         let hw_p6_ret = hw_io.map(|(_, _, p6l, p6r)| (p6l, p6r));
         let ping_cal_active = self.prophet6.is_ping_cal_active();
@@ -3566,17 +3564,19 @@ impl AudioEngine {
 
             // XY FX performance pad on selected Rack/Track target.
             let apply_xy = match self.xy_fx_params.target {
-                XyFxTarget::Rack(rr) => {
-                    rr == rack_id.get() && self.xy_fx_params.track_mask != 0
-                }
-                XyFxTarget::Track { rack: rr, track: tt } => {
+                XyFxTarget::Rack(rr) => rr == rack_id.get() && self.xy_fx_params.track_mask != 0,
+                XyFxTarget::Track {
+                    rack: rr,
+                    track: tt,
+                } => {
                     rr == rack_id.get()
                         && (self.xy_fx_params.track_mask >> usize::from(tt)) & 1 != 0
                 }
                 _ => false,
             };
             if apply_xy && !self.xy_fx.is_idle() {
-                self.xy_fx.process_block(&mut buf_l, &mut buf_r, bpm_f32, SAMPLE_RATE_HZ as f32);
+                self.xy_fx
+                    .process_block(&mut buf_l, &mut buf_r, bpm_f32, SAMPLE_RATE_HZ as f32);
             }
 
             self.last_rack_blocks[r] = Block64Stereo {
@@ -3722,10 +3722,20 @@ impl AudioEngine {
         let _ = scrub_stereo_block(&mut self.send_b_l, &mut self.send_b_r);
 
         if matches!(self.xy_fx_params.target, XyFxTarget::SendA) && !self.xy_fx.is_idle() {
-            self.xy_fx.process_block(&mut self.send_a_l, &mut self.send_a_r, bpm_f32, SAMPLE_RATE_HZ as f32);
+            self.xy_fx.process_block(
+                &mut self.send_a_l,
+                &mut self.send_a_r,
+                bpm_f32,
+                SAMPLE_RATE_HZ as f32,
+            );
         }
         if matches!(self.xy_fx_params.target, XyFxTarget::SendB) && !self.xy_fx.is_idle() {
-            self.xy_fx.process_block(&mut self.send_b_l, &mut self.send_b_r, bpm_f32, SAMPLE_RATE_HZ as f32);
+            self.xy_fx.process_block(
+                &mut self.send_b_l,
+                &mut self.send_b_r,
+                bpm_f32,
+                SAMPLE_RATE_HZ as f32,
+            );
         }
 
         if has_sidechain_edges {
@@ -3817,7 +3827,12 @@ impl AudioEngine {
             }
         }
         if matches!(self.xy_fx_params.target, XyFxTarget::Master) && !self.xy_fx.is_idle() {
-            self.xy_fx.process_block(&mut self.master_l, &mut self.master_r, bpm_f32, SAMPLE_RATE_HZ as f32);
+            self.xy_fx.process_block(
+                &mut self.master_l,
+                &mut self.master_r,
+                bpm_f32,
+                SAMPLE_RATE_HZ as f32,
+            );
         }
 
         for i in 0..BLOCK_FRAMES {
@@ -4055,7 +4070,7 @@ mod b4b_tests {
         let mut engine = AudioEngine::new();
         for i in 0..5u8 {
             engine.trigger_track_voice(RackId::ZERO, TrackId::ZERO, 100, 0, 0);
-            // vary midi base note by setting? base note fixed 60; simulate distinct by direct? 
+            // vary midi base note by setting? base note fixed 60; simulate distinct by direct?
             let _ = i;
         }
         // Count NoteOff events in midi_out_ring

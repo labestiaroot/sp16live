@@ -5,8 +5,7 @@ use sp16_model::AppSnapshot;
 
 use crate::msg::{DragKind, UiState};
 use crate::theme::{
-    ACCENT_BLUE, ACCENT_GREEN, BG_PANEL, BORDER_HAIRLINE, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    ACCENT_BLUE, ACCENT_GREEN, BG_PANEL, BORDER_HAIRLINE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::view::{PlanBuilder, TelemetrySnapshot, BODY_Y};
 use crate::{RectI16, UiMsg, UiTextAlign, UiTextStyle};
@@ -58,7 +57,12 @@ pub(crate) fn render_xy_fx_body(
     let rail_x: i16 = 464;
     let rail_y = BODY_Y + 52;
     b.fill_rounded(RectI16::new(rail_x, rail_y, 324, 300), 4, BG_PANEL);
-    b.stroke_rounded(RectI16::new(rail_x, rail_y, 324, 300), 4, 1, BORDER_HAIRLINE);
+    b.stroke_rounded(
+        RectI16::new(rail_x, rail_y, 324, 300),
+        4,
+        1,
+        BORDER_HAIRLINE,
+    );
 
     let mode_idx = XyFxMode::ALL
         .iter()
@@ -134,11 +138,7 @@ pub(crate) fn render_xy_fx_body(
                 limiter: None,
             },
         ),
-        (
-            "OUTPUT/ROUTING",
-            true,
-            UiMsg::CycleXyFxTarget,
-        ),
+        ("OUTPUT/ROUTING", true, UiMsg::CycleXyFxTarget),
     ];
     for (idx, (label, active, msg)) in toggles.iter().enumerate() {
         let col = idx % 3;

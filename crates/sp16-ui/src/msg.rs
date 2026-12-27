@@ -970,7 +970,9 @@ fn update_ui_inner(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffe
                 if moved < 4
                     && matches!(
                         active.kind,
-                        DragKind::RackFader(_) | DragKind::TrackFader { .. } | DragKind::GlobalBusFader(_)
+                        DragKind::RackFader(_)
+                            | DragKind::TrackFader { .. }
+                            | DragKind::GlobalBusFader(_)
                     )
                 {
                     return UiEffects::default();
@@ -1102,7 +1104,9 @@ fn apply_drag_point(
             let slot = model.track(rack, track).selected_fx_slot;
             let target = FxSlotTarget::Track { rack, track, slot };
             // 2D drag on StudioEq Bode: horizontal selects band/freq, vertical sets gain.
-            for (param_idx, value) in crate::view::fx_visuals::studio_eq_drag_params(norm_x, norm_y_bottom_up) {
+            for (param_idx, value) in
+                crate::view::fx_visuals::studio_eq_drag_params(norm_x, norm_y_bottom_up)
+            {
                 model.dispatch(Command::SetFxSlotParam {
                     target,
                     param_idx,
@@ -2584,10 +2588,26 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
         UiMsg::WaveEditCommit => {
             let (rack, track, markers, loop_start, loop_end, mode) = {
                 let we = model.wave_edit();
-                (we.source_rack, we.source_track, we.slice_markers.clone(), we.loop_start, we.loop_end, we.stretch_mode)
+                (
+                    we.source_rack,
+                    we.source_track,
+                    we.slice_markers.clone(),
+                    we.loop_start,
+                    we.loop_end,
+                    we.stretch_mode,
+                )
             };
-            model.dispatch(Command::SetTrackSlices { rack, track, markers });
-            model.dispatch(Command::SetTrackLoop { rack, track, loop_start, loop_end });
+            model.dispatch(Command::SetTrackSlices {
+                rack,
+                track,
+                markers,
+            });
+            model.dispatch(Command::SetTrackLoop {
+                rack,
+                track,
+                loop_start,
+                loop_end,
+            });
             model.dispatch(Command::SetTrackStretchMode { rack, track, mode });
         }
         UiMsg::WaveEditToggleResample => {

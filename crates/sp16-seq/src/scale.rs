@@ -567,6 +567,9 @@ mod scale_type_tests {
 
     #[test]
     fn diminished_exact_intervals() {
-        assert_eq!(ScaleType::Diminished.intervals(), &[0, 2, 3, 5, 6, 8, 9, 11]);
+        assert_eq!(
+            ScaleType::Diminished.intervals(),
+            &[0, 2, 3, 5, 6, 8, 9, 11]
+        );
     }
 }
