@@ -1784,6 +1784,12 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                 ui.home_mode = HomeViewMode::Tracks4x4;
             } else {
                 apply_navigate_back(model);
+                if model.active_screen() == ScreenId::Home
+                    && !model.rack_layer_view()
+                    && ui.home_mode == HomeViewMode::Racks4x4
+                {
+                    ui.home_mode = HomeViewMode::Tracks4x4;
+                }
             }
         }
         UiMsg::ClearToast => {
@@ -3987,6 +3993,16 @@ fn apply_tap_knob_col(model: &mut AppModel, ui: &mut UiState, col: u8) {
                 send_b: 0.0,
             }),
             4 => model.dispatch(Command::RackVolume { rack, volume: 1.0 }),
+            5 => model.dispatch(Command::SetGlobalBusVolume {
+                bus_idx: 2,
+                volume: DEFAULT_BUS_VOL,
+            }),
+            _ => model.dispatch(Command::ResetKnobToDefault(col)),
+        },
+        ScreenId::SampleBrowser => match col {
+            4 => model.dispatch(Command::SetBrowserPreviewVolume(
+                sp16_model::SampleBrowserState::default().preview_volume,
+            )),
             _ => model.dispatch(Command::ResetKnobToDefault(col)),
         },
         ScreenId::Sequencer => {
