@@ -11,9 +11,9 @@ use sp16_model::{AppSnapshot, MixerLevel, Prophet6Owner};
 
 use crate::msg::{DragKind, GlobalBusId, MixerViewMode, UiState};
 use crate::theme::{
-    rack_color, rack_color_dim, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED, BG_CANVAS,
-    BG_GRAPH, BG_PANEL, BORDER_HAIRLINE, BORDER_STRONG, DSP_COPPER, DSP_COPPER_FILL, GRID_LINE,
-    SURFACE_1, SURFACE_2, SURFACE_3, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    rack_color, rack_color_dim, with_alpha, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED,
+    BG_CANVAS, BG_GRAPH, BG_PANEL, BORDER_HAIRLINE, BORDER_STRONG, DSP_COPPER, DSP_COPPER_FILL,
+    GRID_LINE, SURFACE_1, SURFACE_2, SURFACE_3, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::view::{format_freq_hz, format_output_route, PlanBuilder, TelemetrySnapshot, BODY_Y};
 use crate::{RectI16, UiMsg, UiTextAlign, UiTextStyle, SCREEN_W};
@@ -899,122 +899,215 @@ fn render_mixer_afs_panel(
         },
     );
 
-    let owner_txt = match p6.owner {
-        Prophet6Owner::None => "OWNER: NONE".to_owned(),
-        Prophet6Owner::Master => "OWNER: MASTER".to_owned(),
-        Prophet6Owner::Rack(r) => format!("OWNER: R{:02}", r.get() + 1),
-        Prophet6Owner::Track(r, t) => format!("OWNER: R{:02}·T{:02}", r.get() + 1, t.get() + 1),
-    };
-    let target_txt = match p6.owner {
-        Prophet6Owner::None => "TARGET: NONE".to_owned(),
-        Prophet6Owner::Master => "TARGET: MASTER".to_owned(),
-        Prophet6Owner::Rack(_) => "TARGET: RACK".to_owned(),
-        Prophet6Owner::Track(_, _) => "TARGET: TRACK".to_owned(),
-    };
     b.styled_text(
-        RectI16::new(panel.x + 12, panel.y + 10, 320, 20),
+        RectI16::new(panel.x + 10, panel.y + 8, 320, 18),
         "PROPHET-6 ANALOG FILTER SYSTEM",
         UiTextStyle::BodyStrong,
         UiTextAlign::Left,
         DSP_COPPER,
     );
     b.styled_text(
-        RectI16::new(panel.x + 336, panel.y + 10, 320, 20),
-        "PIN 133: 0 (LOCKED) · 180 DEG PHASE INV",
+        RectI16::new(panel.x + 360, panel.y + 9, 296, 16),
+        "PIN 133: 0 (DIGITAL SEND/RET) · 180 DEG PHASE INV",
         UiTextStyle::Caption,
         UiTextAlign::Right,
         TEXT_SECONDARY,
     );
-    b.fill_rounded(
-        RectI16::new(panel.x + 12, panel.y + 38, 88, 24),
-        3,
-        SURFACE_2,
-    );
-    b.stroke_rounded(
-        RectI16::new(panel.x + 12, panel.y + 38, 88, 24),
-        3,
-        1,
-        BORDER_HAIRLINE,
-    );
+
+    // Row 1: PROCESSOR / EXTERNAL / OWNER / ACTIVE
+    let row1_y = panel.y + 30;
     b.styled_text(
-        RectI16::new(panel.x + 12, panel.y + 41, 88, 18),
+        RectI16::new(panel.x + 10, row1_y + 8, 90, 16),
+        "PROCESSOR",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+    let ext = RectI16::new(panel.x + 104, row1_y, 96, 32);
+    b.fill_rounded(ext, 4, with_alpha(ACCENT_BLUE, 45));
+    b.stroke_rounded(ext, 4, 1, ACCENT_BLUE);
+    b.styled_text(
+        ext,
         "EXTERNAL",
         UiTextStyle::Caption,
         UiTextAlign::Center,
         TEXT_PRIMARY,
     );
+    let owner_txt = match p6.owner {
+        Prophet6Owner::None => "OWNER: NONE".to_owned(),
+        Prophet6Owner::Master => "OWNER: MASTER".to_owned(),
+        Prophet6Owner::Rack(r) => format!("OWNER: R{:02}", r.get() + 1),
+        Prophet6Owner::Track(r, t) => format!("OWNER: R{:02}·T{:02}", r.get() + 1, t.get() + 1),
+    };
     b.styled_text(
-        RectI16::new(panel.x + 110, panel.y + 42, 260, 16),
+        RectI16::new(panel.x + 210, row1_y + 8, 180, 16),
         owner_txt,
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_PRIMARY,
     );
-    b.styled_text(
-        RectI16::new(panel.x + 110, panel.y + 60, 260, 16),
-        target_txt,
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
-    );
     let mode_label = if p6.bypassed { "BYPASSED" } else { "ACTIVE" };
     b.semantic_button(
-        RectI16::new(panel.x + 392, panel.y + 38, 130, 40),
+        RectI16::new(panel.x + 402, row1_y - 2, 120, 36),
         mode_label,
         !p6.bypassed,
         ACCENT_GREEN,
         UiMsg::Prophet6ToggleBypass,
     );
     b.matte_button(
-        RectI16::new(panel.x + 528, panel.y + 38, 128, 40),
+        RectI16::new(panel.x + 528, row1_y - 2, 128, 36),
         "RELEASE",
         false,
         UiMsg::Prophet6Release,
     );
 
-    // Claim row
+    // Row 2: TARGET
+    let row2_y = panel.y + 72;
+    b.styled_text(
+        RectI16::new(panel.x + 10, row2_y + 8, 90, 16),
+        "TARGET",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
     b.matte_button(
-        RectI16::new(panel.x + 12, panel.y + 88, 132, 44),
-        "CLAIM MST",
+        RectI16::new(panel.x + 104, row2_y - 2, 104, 36),
+        "MASTER",
         p6.owner == Prophet6Owner::Master,
         UiMsg::Prophet6Claim(Prophet6Owner::Master),
     );
     b.matte_button(
-        RectI16::new(panel.x + 150, panel.y + 88, 132, 44),
-        format!("CLAIM R{:02}", r_id.get() + 1),
-        p6.owner == Prophet6Owner::Rack(r_id),
+        RectI16::new(panel.x + 214, row2_y - 2, 104, 36),
+        "RACK",
+        matches!(p6.owner, Prophet6Owner::Rack(_)),
         UiMsg::Prophet6Claim(Prophet6Owner::Rack(r_id)),
     );
     b.matte_button(
-        RectI16::new(panel.x + 288, panel.y + 88, 152, 44),
-        format!("CLAIM R{:02}·T{:02}", r_id.get() + 1, t_id.get() + 1),
-        p6.owner == Prophet6Owner::Track(r_id, t_id),
+        RectI16::new(panel.x + 324, row2_y - 2, 140, 36),
+        "RACK > TRACK",
+        matches!(p6.owner, Prophet6Owner::Track(_, _)),
         UiMsg::Prophet6Claim(Prophet6Owner::Track(r_id, t_id)),
     );
+    let pre = RectI16::new(panel.x + 470, row2_y - 2, 90, 36);
+    b.fill_rounded(pre, 4, SURFACE_2);
+    b.stroke_rounded(pre, 4, 1, BORDER_HAIRLINE);
     b.styled_text(
-        RectI16::new(panel.x + 452, panel.y + 94, 204, 16),
-        "SEND/RETURN · EXTERNAL ROUTE",
+        pre,
+        "PRE FX",
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        TEXT_SECONDARY,
+    );
+
+    // Row 3: RACK 01-16
+    let row3_y = panel.y + 114;
+    b.styled_text(
+        RectI16::new(panel.x + 10, row3_y + 6, 90, 16),
+        "RACK 01-16",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+    for i in 0..16u8 {
+        let rid = RackId::clamped(i);
+        let rx = panel.x + 104 + (i as i16) * 34;
+        let rr = RectI16::new(rx, row3_y - 2, 32, 28);
+        let active = p6.owner == Prophet6Owner::Rack(rid)
+            || matches!(p6.owner, Prophet6Owner::Track(r, _) if r == rid);
+        b.fill_rounded(
+            rr,
+            3,
+            if active {
+                with_alpha(rack_color(i as usize), 70)
+            } else {
+                SURFACE_2
+            },
+        );
+        b.stroke_rounded(rr, 3, 1, if active { ACCENT_BLUE } else { BORDER_HAIRLINE });
+        b.styled_text(
+            rr,
+            format!("R{:02}", i + 1),
+            UiTextStyle::Caption,
+            UiTextAlign::Center,
+            if active { TEXT_PRIMARY } else { TEXT_MUTED },
+        );
+        b.add_target(rr, UiMsg::Prophet6Claim(Prophet6Owner::Rack(rid)));
+    }
+
+    // Row 4: TRACK 01-16
+    let row4_y = panel.y + 150;
+    b.styled_text(
+        RectI16::new(panel.x + 10, row4_y + 6, 90, 16),
+        "TRACK 01-16",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+    for i in 0..16u8 {
+        let tid = TrackId::clamped(i);
+        let tx = panel.x + 104 + (i as i16) * 34;
+        let tr = RectI16::new(tx, row4_y - 2, 32, 28);
+        let active = matches!(p6.owner, Prophet6Owner::Track(_, t) if t == tid);
+        b.fill_rounded(
+            tr,
+            3,
+            if active {
+                with_alpha(ACCENT_BLUE, 60)
+            } else {
+                SURFACE_2
+            },
+        );
+        b.stroke_rounded(tr, 3, 1, if active { ACCENT_BLUE } else { BORDER_HAIRLINE });
+        b.styled_text(
+            tr,
+            format!("T{:02}", i + 1),
+            UiTextStyle::Caption,
+            UiTextAlign::Center,
+            if active { TEXT_PRIMARY } else { TEXT_MUTED },
+        );
+        b.add_target(tr, UiMsg::Prophet6Claim(Prophet6Owner::Track(r_id, tid)));
+    }
+
+    // Row 5: SEND/RETURN
+    let row5_y = panel.y + 186;
+    b.styled_text(
+        RectI16::new(panel.x + 10, row5_y + 8, 90, 16),
+        "SEND/RETURN",
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
     );
     b.styled_text(
-        RectI16::new(panel.x + 452, panel.y + 112, 204, 16),
-        "LPF / RESO / DRIVE / HPF",
+        RectI16::new(panel.x + 104, row5_y + 8, 330, 16),
+        format!(
+            "LOOP: {} SMP · PIN 133: 0 · 180° INV · {}",
+            p6.calibration.measured_lag_samples,
+            if p6.calibration.calibrated {
+                "CAL OK"
+            } else {
+                "NOT CAL"
+            }
+        ),
         UiTextStyle::Caption,
         UiTextAlign::Left,
-        TEXT_MUTED,
+        TEXT_PRIMARY,
+    );
+    b.matte_button(
+        RectI16::new(panel.x + 452, row5_y - 2, 110, 36),
+        "MEASURE",
+        false,
+        UiMsg::RunProphet6PingCal,
     );
 
-    // Copper response curve
-    let plot = RectI16::new(panel.x + 12, panel.y + 146, 644, 122);
+    // Row 6: compact response curve
+    let plot = RectI16::new(panel.x + 10, panel.y + 224, 646, h.saturating_sub(236));
     b.fill_rounded(plot, 3, BG_GRAPH);
     b.stroke_rounded(plot, 3, 1, GRID_LINE);
     let lp_u = p6.cutoff.clamp(0.12, 0.96);
     let hp_u = (p6.hpf * 0.45).clamp(0.0, 0.45);
     let reso = p6.resonance.clamp(0.0, 1.0);
     let base_y = plot.bottom() as i16 - 6;
-    let pass_y = plot.y + 34;
+    let pass_y = plot.y + 24;
     let mut pts: Vec<(i16, i16)> = Vec::with_capacity(64);
     for i in 0..64 {
         let u = (i as f32) / 63.0;
@@ -1029,16 +1122,15 @@ fn render_mixer_afs_panel(
             0.0
         };
         let d = (u - lp_u) / 0.05;
-        let bump = reso * 28.0 * (-0.5 * d * d).exp();
+        let bump = reso * 22.0 * (-0.5 * d * d).exp();
         let px = plot.x + 8 + (u * f32::from(plot.w - 16)).round() as i16;
         let py = (f32::from(pass_y) + (hp_att + lp_att).min(1.0) * f32::from(base_y - pass_y)
             - bump)
-            .clamp(f32::from(plot.y + 8), f32::from(base_y))
+            .clamp(f32::from(plot.y + 6), f32::from(base_y))
             .round() as i16;
         pts.push((px, py));
     }
     b.polyline(plot, pts, 2, DSP_COPPER, Some(DSP_COPPER_FILL));
-
     let lp_hz = 20.0 * (1000.0_f32).powf(p6.cutoff.clamp(0.0, 1.0));
     let hp_hz = 20.0 * (250.0_f32).powf(p6.hpf.clamp(0.0, 1.0));
     b.styled_text(
@@ -1053,30 +1145,5 @@ fn render_mixer_afs_panel(
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
-    );
-
-    // Bottom control summary
-    let info_y = panel.bottom() as i16 - 40;
-    b.styled_text(
-        RectI16::new(panel.x + 12, info_y, 220, 14),
-        format!(
-            "CAL: {} · LAG {}sm",
-            if p6.calibration.calibrated {
-                "OK"
-            } else {
-                "PENDING"
-            },
-            p6.calibration.measured_lag_samples
-        ),
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_MUTED,
-    );
-    b.styled_text(
-        RectI16::new(panel.x + 240, info_y, 412, 14),
-        "K1 LPF  K2 RESO  K3 DRIVE  K4 HPF  (GLOBAL)",
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_MUTED,
     );
 }
