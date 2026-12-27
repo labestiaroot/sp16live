@@ -972,6 +972,10 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
     // Modals render inside body band y: 52..416 preserving header/footer (INV-V3-05).
     if ui.keyboard.open {
         browser_utility::render_software_keyboard_modal(&mut b, ui);
+    } else if ui.preset_popup_open {
+        browser_utility::render_preset_browser_popup(&mut b, snap, ui);
+    } else if ui.project_popup_open {
+        browser_utility::render_project_modal_popup(&mut b, snap);
     } else if ui.bpm_popup_open {
         browser_utility::render_bpm_quantize_popup(&mut b, snap, ui);
     } else if ui.scale_popup_open {
@@ -992,6 +996,8 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
         .is_some_and(|prev| prev != snap.active_screen);
     let full_redraw = screen_changed
         || ui.keyboard.open
+        || ui.preset_popup_open
+        || ui.project_popup_open
         || ui.bpm_popup_open
         || ui.scale_popup_open
         || snap.fx_picker.open;
@@ -1215,9 +1221,9 @@ fn render_global_header(
     let hit_y: i16 = 12;
     let hit_h: u16 = 40;
 
-    // 1. Project / Context Document Icon Card (x = 4..48)
+    // 1. Project Document Icon Card (x = 4..48) -> opens floating PROJECT modal
     let doc_vis = RectI16::new(4, card_y, 44, card_h);
-    let doc_active = snap.context_sheet.open;
+    let doc_active = ui.project_popup_open || snap.context_sheet.open;
     b.fill_rounded(doc_vis, 4, if doc_active { BG_CARD_SEL } else { SURFACE_2 });
     b.stroke_rounded(
         doc_vis,
@@ -1238,7 +1244,7 @@ fn render_global_header(
             TEXT_PRIMARY
         },
     );
-    b.add_target(RectI16::new(4, hit_y, 44, hit_h), UiMsg::OpenContextSheet);
+    b.add_target(RectI16::new(4, hit_y, 44, hit_h), UiMsg::OpenProjectPopup);
 
     // 2. BPM Card (x = 52..152) -> opens floating BPM / QUANTIZE popup
     let bpm_vis = RectI16::new(52, card_y, 100, card_h);

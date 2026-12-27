@@ -2174,3 +2174,398 @@ pub(crate) fn render_scale_picker_popup(b: &mut PlanBuilder, snap: &AppSnapshot)
     let thumb_y = if page_start == 0 { 144 } else { 256 };
     b.fill_rounded(RectI16::new(594, thumb_y, 3, 118), 1, BORDER_STRONG);
 }
+
+// ===========================================================================
+// 6. Live Floating Modals: PRESET BROWSER & PROJECT (Pass 9 / 10)
+// ===========================================================================
+const PRESET_MODAL_SCRIM: ColorRgba8 = ColorRgba8::rgba(0, 0, 0, 175);
+
+pub(crate) fn render_preset_browser_popup(b: &mut PlanBuilder, snap: &AppSnapshot, ui: &UiState) {
+    b.touch_targets.clear();
+    b.hit_targets.clear();
+    b.compact_hit_targets.clear();
+    b.drag_targets.clear();
+    b.fill(RectI16::FULL_SCREEN, PRESET_MODAL_SCRIM);
+    b.add_target(RectI16::new(0, BODY_Y, SCREEN_W, BODY_H), UiMsg::NoOp);
+
+    // Centered floating modal (x = 28..772, y = 28..444)
+    let modal = RectI16::new(28, 28, 744, 416);
+    b.shadow(modal, 5, 10, SHADOW_MODAL);
+    b.fill_rounded(modal, 5, BG_MODAL);
+    b.fill(RectI16::new(29, 28, 742, 2), OVERLAY_PRIMARY_BLUE);
+    b.fill(RectI16::new(29, 96, 742, 1), KB_HEADER_DIVIDER);
+    b.stroke_rounded(modal, 5, 1, BORDER_STRONG);
+
+    b.styled_text(
+        RectI16::new(44, 54, 320, 24),
+        "PRESETS",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Left,
+        TEXT_PRIMARY,
+    );
+    let close_rect = RectI16::new(720, 52, 44, 40);
+    b.styled_text(
+        close_rect,
+        "X",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Center,
+        TEXT_SECONDARY,
+    );
+    b.add_target(close_rect, UiMsg::ClosePresetPopup);
+
+    // Left preset list pane (x = 42..508, y = 104..402)
+    let list_box = RectI16::new(42, 104, 466, 298);
+    b.fill_rounded(list_box, 4, BG_GRAPH);
+    b.stroke_rounded(list_box, 4, 1, BORDER_HAIRLINE);
+    b.fill(RectI16::new(43, 105, 464, 22), SURFACE_2);
+    b.fill(RectI16::new(43, 127, 464, 1), BORDER_HAIRLINE);
+    b.styled_text(
+        RectI16::new(54, 109, 220, 16),
+        "FACTORY",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+
+    let selected = ui.preset_selected_idx;
+    for row in 0..5usize {
+        let (name, meta) = if row == 0 {
+            ("INIT".to_owned(), "defaults".to_owned())
+        } else if let Some(entry) = snap.fx_presets.get(row - 1) {
+            (
+                entry.name.clone(),
+                if entry.category.is_empty() {
+                    "user".to_owned()
+                } else {
+                    entry.category.clone()
+                },
+            )
+        } else {
+            break;
+        };
+        let y = 132 + (row as i16) * 46;
+        let row_rect = RectI16::new(48, y, 454, 42);
+        let is_sel = row == selected;
+        b.fill_rounded(row_rect, 3, if is_sel { BG_CARD_SEL } else { SURFACE_2 });
+        b.stroke_rounded(
+            row_rect,
+            3,
+            1,
+            if is_sel {
+                OVERLAY_PRIMARY_BLUE
+            } else {
+                BORDER_HAIRLINE
+            },
+        );
+        if is_sel {
+            b.fill(
+                RectI16::new(row_rect.x, row_rect.y + 1, 3, row_rect.h - 2),
+                OVERLAY_PRIMARY_BLUE,
+            );
+        }
+        b.styled_text(
+            RectI16::new(row_rect.x + 14, row_rect.y + 11, 290, 20),
+            name,
+            if is_sel {
+                UiTextStyle::BodyStrong
+            } else {
+                UiTextStyle::Body
+            },
+            UiTextAlign::Left,
+            if is_sel {
+                OVERLAY_PRIMARY_BLUE
+            } else {
+                TEXT_PRIMARY
+            },
+        );
+        b.styled_text(
+            RectI16::new(row_rect.x + 284, row_rect.y + 12, 118, 16),
+            meta,
+            UiTextStyle::Caption,
+            UiTextAlign::Right,
+            TEXT_SECONDARY,
+        );
+        if is_sel {
+            b.icon(
+                UiIcon::Check,
+                RectI16::new(row_rect.x + 422, row_rect.y + 14, 14, 14),
+                OVERLAY_PRIMARY_BLUE,
+            );
+        }
+        b.add_target(row_rect, UiMsg::SelectPresetIndex(row));
+    }
+
+    // Right CURRENT PRESET card (x = 520..760, y = 104..176)
+    let cur_card = RectI16::new(520, 104, 240, 72);
+    b.fill_rounded(cur_card, 4, SURFACE_2);
+    b.stroke_rounded(cur_card, 4, 1, BORDER_HAIRLINE);
+    b.styled_text(
+        RectI16::new(532, 110, 216, 14),
+        "CURRENT PRESET",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+    let (cur_name, cur_sub) = if selected == 0 {
+        ("INIT".to_owned(), "INIT".to_owned())
+    } else if let Some(entry) = snap.fx_presets.get(selected - 1) {
+        (
+            entry.name.clone(),
+            if entry.category.is_empty() {
+                "USER".to_owned()
+            } else {
+                entry.category.clone()
+            },
+        )
+    } else {
+        ("INIT".to_owned(), "INIT".to_owned())
+    };
+    b.styled_text(
+        RectI16::new(532, 128, 216, 20),
+        cur_name,
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Left,
+        TEXT_PRIMARY,
+    );
+    b.styled_text(
+        RectI16::new(532, 148, 216, 14),
+        cur_sub,
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+    b.styled_text(
+        RectI16::new(532, 162, 216, 12),
+        "Unchanged since loaded or saved",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+
+    // Bright blue [LOAD] + matte [SAVE], [SAVE AS...], [RENAME...], [DELETE...]
+    let load_rect = RectI16::new(520, 184, 240, 40);
+    b.fill_rounded(load_rect, 4, OVERLAY_PRIMARY_BLUE);
+    b.styled_text(
+        load_rect,
+        "LOAD",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Center,
+        BG_CANVAS,
+    );
+    b.add_target(load_rect, UiMsg::LoadSelectedPreset);
+
+    let action_buttons: [(&str, UiMsg); 4] = [
+        ("SAVE", UiMsg::SaveSelectedPreset),
+        ("SAVE AS...", UiMsg::SaveSelectedPreset),
+        ("RENAME...", UiMsg::SaveSelectedPreset),
+        ("DELETE...", UiMsg::SaveSelectedPreset),
+    ];
+    for (idx, (label, action)) in action_buttons.iter().enumerate() {
+        let rect = RectI16::new(520, 228 + (idx as i16) * 44, 240, 40);
+        b.fill_rounded(rect, 4, SURFACE_2);
+        b.stroke_rounded(rect, 4, 1, BORDER_HAIRLINE);
+        b.styled_text(
+            rect,
+            *label,
+            UiTextStyle::Badge,
+            UiTextAlign::Center,
+            TEXT_SECONDARY,
+        );
+        b.add_target(rect, *action);
+    }
+
+    b.styled_text(
+        RectI16::new(44, 414, 580, 16),
+        "Turn to browse · push or tap loads · BACK closes",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+    b.styled_text(
+        RectI16::new(620, 414, 120, 16),
+        format!("{} USER · 1 FACTORY", snap.fx_presets.len()),
+        UiTextStyle::Caption,
+        UiTextAlign::Right,
+        TEXT_MUTED,
+    );
+}
+
+pub(crate) fn render_project_modal_popup(b: &mut PlanBuilder, snap: &AppSnapshot) {
+    b.touch_targets.clear();
+    b.hit_targets.clear();
+    b.compact_hit_targets.clear();
+    b.drag_targets.clear();
+    b.fill(RectI16::FULL_SCREEN, PRESET_MODAL_SCRIM);
+    b.add_target(RectI16::new(0, BODY_Y, SCREEN_W, BODY_H), UiMsg::NoOp);
+
+    // Centered floating modal (x = 42..758, y = 28..448)
+    let modal = RectI16::new(42, 28, 716, 420);
+    b.shadow(modal, 5, 10, SHADOW_MODAL);
+    b.fill_rounded(modal, 5, BG_MODAL);
+    b.fill(RectI16::new(43, 30, 714, 64), SURFACE_2);
+    b.fill(RectI16::new(43, 28, 714, 2), OVERLAY_PRIMARY_BLUE);
+    b.fill(RectI16::new(42, 96, 716, 1), KB_HEADER_DIVIDER);
+    b.stroke_rounded(modal, 5, 1, BORDER_STRONG);
+
+    b.styled_text(
+        RectI16::new(56, 54, 320, 24),
+        "PROJECT",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Left,
+        TEXT_PRIMARY,
+    );
+    let close_rect = RectI16::new(706, 52, 44, 40);
+    b.styled_text(
+        close_rect,
+        "X",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Center,
+        TEXT_SECONDARY,
+    );
+    b.add_target(close_rect, UiMsg::CloseProjectPopup);
+
+    // CURRENT PROJECT banner (x = 56..744, y = 104..132)
+    let banner = RectI16::new(56, 104, 688, 28);
+    b.fill_rounded(banner, 4, SURFACE_2);
+    b.stroke_rounded(banner, 4, 1, BORDER_HAIRLINE);
+    b.styled_text(
+        RectI16::new(banner.x + 12, banner.y + 6, 160, 16),
+        "CURRENT PROJECT",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+    b.styled_text(
+        RectI16::new(banner.x + 176, banner.y + 5, banner.w - 188, 18),
+        snap.project_name.clone(),
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Right,
+        TEXT_PRIMARY,
+    );
+
+    let left_cards: [(&str, &str, bool, UiMsg); 5] = [
+        (
+            "CREATE NEW",
+            "Start an empty project",
+            true,
+            UiMsg::OpenKeyboard(KeyboardTarget::ProjectNew),
+        ),
+        (
+            "OPEN",
+            "Load from internal or USB",
+            false,
+            UiMsg::ProjectOpenSelected,
+        ),
+        (
+            "SAVE",
+            "Overwrite current project",
+            false,
+            UiMsg::ProjectSaveCurrent,
+        ),
+        (
+            "SAVE AS",
+            "Save a copy or to USB",
+            false,
+            UiMsg::OpenKeyboard(KeyboardTarget::ProjectSaveAs),
+        ),
+        (
+            "DELETE",
+            "Move a project to Trash",
+            true,
+            UiMsg::ProjectDeleteSelected,
+        ),
+    ];
+    let right_cards: [(&str, &str, UiMsg); 4] = [
+        (
+            "SAVE AS PACKAGE",
+            "Bundle project + samples",
+            UiMsg::ProjectSaveCurrent,
+        ),
+        (
+            "RENDER AUDIO",
+            "Export racks & track stems",
+            UiMsg::SetUtilityStorageSubView(UtilityStorageSubView::OfflineRender),
+        ),
+        (
+            "EXPORT RACK",
+            "Save active rack file",
+            UiMsg::RequestPrjExport,
+        ),
+        ("IMPORT RACK", "Load rack file", UiMsg::RequestPrjImport),
+    ];
+
+    for (row, (title, desc, destructive, action)) in left_cards.iter().enumerate() {
+        draw_project_modal_card(
+            b,
+            56,
+            140 + (row as i16) * 56,
+            title,
+            desc,
+            row == 0,
+            *destructive,
+            *action,
+        );
+    }
+    for (row, (title, desc, action)) in right_cards.iter().enumerate() {
+        draw_project_modal_card(
+            b,
+            408,
+            140 + (row as i16) * 56,
+            title,
+            desc,
+            false,
+            false,
+            *action,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_project_modal_card(
+    b: &mut PlanBuilder,
+    x: i16,
+    y: i16,
+    title: &str,
+    desc: &str,
+    primary: bool,
+    destructive: bool,
+    action: UiMsg,
+) {
+    let rect = RectI16::new(x, y, 336, 48);
+    let fill = if primary { BG_CARD_SEL } else { SURFACE_2 };
+    let border = if primary {
+        OVERLAY_PRIMARY_BLUE
+    } else {
+        BORDER_HAIRLINE
+    };
+    b.fill_rounded(rect, 4, fill);
+    b.stroke_rounded(rect, 4, if primary { 2 } else { 1 }, border);
+    b.styled_text(
+        RectI16::new(x + 12, y + 6, 284, 16),
+        title,
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Left,
+        if destructive {
+            ACCENT_RED
+        } else {
+            TEXT_PRIMARY
+        },
+    );
+    b.styled_text(
+        RectI16::new(x + 12, y + 25, 284, 14),
+        desc,
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+    b.icon(
+        UiIcon::ChevronRight,
+        RectI16::new(x + 306, y + 17, 12, 14),
+        if primary {
+            OVERLAY_PRIMARY_BLUE
+        } else {
+            TEXT_MUTED
+        },
+    );
+    b.add_target(rect, action);
+}
