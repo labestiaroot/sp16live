@@ -3277,4 +3277,225 @@ mod tests {
         let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Home));
         assert!(!ui.motion_param_popup_open);
     }
+
+    #[test]
+    fn pr8_ui01_sequencer_and_fxbuses_k5_k6_bindings_and_shift_reset() {
+        use sp16_model::{DEFAULT_BUS_VOL, DEFAULT_PATTERN_LENGTH, DEFAULT_SWING_PCT};
+        let mut model = AppModel::new();
+        let mut ui = UiState::default();
+        let r0 = RackId::from_const(0);
+        let t0 = sp16_core::TrackId::from_const(0);
+
+        // FxBuses K5 = SEND A and K6 = MASTER: turn adjusts global bus volumes, SHIFT+tap resets.
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::FxBuses));
+        assert_eq!(model.send_a_vol(), DEFAULT_BUS_VOL);
+        assert_eq!(model.master_vol(), DEFAULT_BUS_VOL);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TurnKnob { col: 4, delta: -5 });
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TurnKnob { col: 5, delta: 5 });
+        assert!(model.send_a_vol() < DEFAULT_BUS_VOL);
+        assert!(model.master_vol() > DEFAULT_BUS_VOL);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SetShift(true));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TapKnobCol(4));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TapKnobCol(5));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SetShift(false));
+        assert_eq!(model.send_a_vol(), DEFAULT_BUS_VOL);
+        assert_eq!(model.master_vol(), DEFAULT_BUS_VOL);
+
+        // Sequencer K1..K6 = VEL / PROB / MICRO / RATCHET / LENGTH / SWING.
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Sequencer));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectSeqStep(5));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TurnKnob { col: 0, delta: 10 });
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TurnKnob { col: 1, delta: -10 });
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TurnKnob { col: 2, delta: 4 });
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TurnKnob { col: 3, delta: 1 });
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TurnKnob { col: 4, delta: 1 });
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TurnKnob { col: 5, delta: 1 });
+        let pat = model.rack(r0).active_pattern;
+        let step = model.track(r0, t0).pattern_or_default(pat).steps[5];
+        assert_eq!(step.velocity, 110);
+        assert_eq!(step.probability, 90);
+        assert_eq!(step.micro_offset, 4);
+        assert_eq!(step.ratchet, 2);
+        assert_eq!(model.track(r0, t0).pattern_length, 17);
+        assert_eq!(
+            model.track(r0, t0).pattern_or_default(pat).swing_pct,
+            Some(51)
+        );
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SetShift(true));
+        for col in 0..=5u8 {
+            let _ = update_ui(&mut model, &mut ui, UiMsg::TapKnobCol(col));
+        }
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SetShift(false));
+        let step = model.track(r0, t0).pattern_or_default(pat).steps[5];
+        assert_eq!(step.velocity, 100);
+        assert_eq!(step.probability, 100);
+        assert_eq!(step.micro_offset, 0);
+        assert_eq!(step.ratchet, 1);
+        assert_eq!(model.track(r0, t0).pattern_length, DEFAULT_PATTERN_LENGTH);
+        assert_eq!(
+            model.track(r0, t0).pattern_or_default(pat).swing_pct,
+            Some(DEFAULT_SWING_PCT)
+        );
+    }
+
+    #[test]
+    fn pr8_popup_triggers_and_real_model_actions() {
+        use crate::msg::{ModSubTab, WaveSliceMode};
+        let mut model = AppModel::new();
+        let mut ui = UiState::default();
+        let r0 = RackId::from_const(0);
+        let t0 = sp16_core::TrackId::from_const(0);
+
+        // 1. TRACK MENU track-type badge -> TrackTypePopup -> SelectTrackType mutates model.
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::TrackView));
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        let type_pt = require_target_center(
+            &plan,
+            UiMsg::OpenTrackTypePopup,
+            "TRACK MENU track-type badge",
+        );
+        assert_eq!(plan.hit_test(type_pt), Some(UiMsg::OpenTrackTypePopup));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(type_pt));
+        assert!(ui.track_type_popup_open);
+
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        let midi_row = compact_target_center(&plan, UiMsg::SelectTrackType(2));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(midi_row));
+        assert!(!ui.track_type_popup_open);
+        assert!(model.track(r0, t0).midi_track.is_midi_track);
+        assert!(!model.track(r0, t0).midi_track.as1_mode);
+        assert_eq!(model.track(r0, t0).output_route, sp16_model::OutputRoute::Main);
+        assert_eq!(ui.toast_message.as_deref(), Some("TRACK TYPE: MIDI"));
+        assert_eq!(ui.toast_kind, 1);
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectTrackType(3));
+        assert!(model.track(r0, t0).midi_track.is_midi_track);
+        assert!(model.track(r0, t0).midi_track.as1_mode);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectTrackType(1));
+        assert_eq!(model.track(r0, t0).output_route, sp16_model::OutputRoute::Cue);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectTrackType(4));
+        assert!(model.track(r0, t0).fx_slots[0]
+            .descriptor
+            .is_some_and(|d| d.is_plugin()));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectTrackType(0));
+        assert!(!model.track(r0, t0).midi_track.is_midi_track);
+        assert!(!model.track(r0, t0).midi_track.as1_mode);
+        assert_eq!(model.track(r0, t0).output_route, sp16_model::OutputRoute::Main);
+        assert!(!model.track(r0, t0).fx_slots[0]
+            .descriptor
+            .is_some_and(|d| d.is_plugin()));
+
+        // 2. MOTION lane "+ PARAM" triggers (Sequencer Motion + TrackView Motion tab).
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Sequencer));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SetSeqSubmode(SeqSubmode::Motion));
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        let add_param_pt = require_target_center(
+            &plan,
+            UiMsg::OpenMotionParamPopup,
+            "Sequencer Motion [+ PARAM]",
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(add_param_pt));
+        assert!(ui.motion_param_popup_open);
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        let param_row = compact_target_center(&plan, UiMsg::AddMotionParam(4));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(param_row));
+        assert!(!ui.motion_param_popup_open);
+        let pat = model.rack(r0).active_pattern;
+        assert!(model.track(r0, t0).pattern_or_default(pat).motion_enabled[4]);
+        assert_eq!(ui.seq_motion_lane, 4);
+        assert_eq!(ui.toast_message.as_deref(), Some("MOTION PARAM: RESONANCE"));
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::TrackView));
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::SelectTrackChainNode(TrackChainNode::Lfo),
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SetModSubTab(ModSubTab::Motion));
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        let _ = require_target_center(
+            &plan,
+            UiMsg::OpenMotionParamPopup,
+            "TrackView Motion [+ PARAM]",
+        );
+
+        // 3. SAMPLING slice-grid pill -> SliceGridPopup -> updates UI + model slice markers.
+        model.dispatch(Command::WaveEditLoadBuffer {
+            rack: r0,
+            track: t0,
+            total_frames: 44_100,
+        });
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Sampling));
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        let grid_pt = require_target_center(
+            &plan,
+            UiMsg::OpenSliceGridPopup,
+            "Sampling slice-grid pill",
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(grid_pt));
+        assert!(ui.slice_grid_popup_open);
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        let slice_row = compact_target_center(&plan, UiMsg::SelectSliceGridCount(2));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(slice_row));
+        assert!(!ui.slice_grid_popup_open);
+        assert_eq!(ui.wave_slice_count, 16);
+        assert_eq!(ui.wave_slice_mode, WaveSliceMode::Grid);
+        assert_eq!(model.track(r0, t0).slice_markers.len(), 16);
+        assert_eq!(model.wave_edit().slice_markers.len(), 16);
+        assert_eq!(ui.toast_message.as_deref(), Some("SLICES: 16"));
+        assert_eq!(ui.toast_kind, 1);
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectSliceGridCount(5));
+        assert_eq!(ui.wave_slice_mode, WaveSliceMode::Transient);
+        assert_eq!(ui.toast_message.as_deref(), Some("SLICES: TRANSIENT"));
+
+        // 4. COPY TARGET track & rack destinations perform real model copies + toast.
+        model.dispatch(Command::SetTrackSample {
+            rack: r0,
+            track: t0,
+            sample_id: Some("drums/kick.wav".to_owned()),
+        });
+        let dest_t = sp16_core::TrackId::from_const(3);
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::OpenCopyPopup(CopyTargetKind::Track),
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectCopyDestination(3));
+        assert_eq!(
+            model.track(r0, dest_t).sample_id.as_deref(),
+            Some("drums/kick.wav")
+        );
+        assert_eq!(model.focus().selected_track, t0);
+        assert_eq!(ui.toast_message.as_deref(), Some("COPIED TO T04"));
+        assert_eq!(ui.toast_kind, 1);
+
+        let t1 = sp16_core::TrackId::from_const(1);
+        model.dispatch(Command::SetTrackSample {
+            rack: r0,
+            track: t1,
+            sample_id: Some("drums/snare.wav".to_owned()),
+        });
+        let dest_r = RackId::from_const(2);
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::OpenCopyPopup(CopyTargetKind::Rack),
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectCopyDestination(2));
+        assert_eq!(
+            model.track(dest_r, t1).sample_id.as_deref(),
+            Some("drums/snare.wav")
+        );
+        assert_eq!(ui.toast_message.as_deref(), Some("COPIED TO R03"));
+        assert_eq!(ui.toast_kind, 1);
+    }
 }

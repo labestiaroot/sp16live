@@ -541,6 +541,28 @@ pub fn render_parity_suite(out_dir: &Path) -> Result<ParitySuiteReport, String> 
     png_files.push(render_parity_png("popup-scale.png", &p, out_dir)?);
     let _ = update_ui(&mut model, &mut ui, UiMsg::CloseScalePopup);
 
+    let _ = update_ui(
+        &mut model,
+        &mut ui,
+        UiMsg::OpenCopyPopup(sp16_ui::CopyTargetKind::Track),
+    );
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("popup-copy-target.png", &p, out_dir)?);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::CloseCopyPopup);
+
+    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenTrackTypePopup);
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("popup-track-type.png", &p, out_dir)?);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::CloseTrackTypePopup);
+
+    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenSliceGridPopup);
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("popup-slice-grid.png", &p, out_dir)?);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::CloseSliceGridPopup);
+
     let elapsed = started.elapsed();
     let render_ms =
         (elapsed.as_secs() as f64) * 1000.0 + (elapsed.subsec_nanos() as f64) / 1_000_000.0;

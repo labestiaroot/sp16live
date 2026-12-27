@@ -475,7 +475,7 @@ pub(crate) fn render_sampling_body(
             crate::msg::WaveSliceMode::Manual => "MAN",
         },
         true,
-        UiMsg::WaveEditCycleSliceMode,
+        UiMsg::OpenSliceGridPopup,
     );
     b.matte_button(
         RectI16::new(304, y2, 72, 40),
