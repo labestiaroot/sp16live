@@ -11,10 +11,11 @@ use sp16_model::{
     Command, ContextAction, FxCategoryChip, FxDescriptorId, FxPickerTab, FxPreset, FxSlotTarget,
     HeaderTelemetryMode, LaunchMode, LfoDest, LfoMode, LfoShape, MixerLevel, ModSource,
     OutputRoute, PatternLaunchScope, PrjCompatReport, ProjectBrowserAction, Prophet6Owner,
-    Prophet6State, RenderBitDepth, RenderMode, RenderTailMode, ScaleType, StepKind, StretchMode,
-    TouchCalState, TouchStripMode, TrigCondition, UtilityTab, MAX_PATTERN_INDEX,
-    MAX_PATTERN_LENGTH, MAX_SECTION_BARS, MAX_VOLUME, MIN_PATTERN_LENGTH, MIN_SECTION_BARS,
-    MIN_VOLUME, MOTION_LANE_COUNT, PROPHET6_PARAM_COUNT, TRACK_FX_SLOT_COUNT,
+    Prophet6State, RenderBitDepth, RenderMode, RenderTailMode, ScaleType, StepData, StepKind,
+    StretchMode, TouchCalState, TouchStripMode, TrigCondition, UtilityTab, DEFAULT_BUS_VOL,
+    DEFAULT_PATTERN_LENGTH, DEFAULT_SWING_PCT, MAX_PATTERN_INDEX, MAX_PATTERN_LENGTH,
+    MAX_SECTION_BARS, MAX_VOLUME, MIN_PATTERN_LENGTH, MIN_SECTION_BARS, MIN_VOLUME,
+    MOTION_LANE_COUNT, PROPHET6_PARAM_COUNT, TRACK_FX_SLOT_COUNT,
 };
 
 use crate::RectI16;
@@ -1354,6 +1355,24 @@ fn next_pattern_scope(current: PatternLaunchScope) -> PatternLaunchScope {
         PatternLaunchScope::Rack => PatternLaunchScope::Track,
         PatternLaunchScope::Track => PatternLaunchScope::All,
     }
+}
+
+fn grid_slice_markers(model: &AppModel, count: usize) -> Vec<usize> {
+    let we = model.wave_edit();
+    let total = if we.total_frames > 0 {
+        we.total_frames
+    } else {
+        44_100
+    };
+    let start = we.trim_start.min(total);
+    let end = if we.trim_end > start && we.trim_end <= total {
+        we.trim_end
+    } else {
+        total
+    };
+    let count = count.clamp(2, 64);
+    let span = end.saturating_sub(start).max(count);
+    (0..count).map(|i| start + (span * i) / count).collect()
 }
 
 fn next_stretch_mode(cur: StretchMode) -> StretchMode {
@@ -3049,21 +3068,9 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             model.dispatch(Command::WaveEditReverse);
         }
         UiMsg::WaveEditAutoSlice => {
-            let we = model.wave_edit();
-            let total = if we.total_frames > 0 {
-                we.total_frames
-            } else {
-                44_100
-            };
-            let start = we.trim_start.min(total);
-            let end = if we.trim_end > start && we.trim_end <= total {
-                we.trim_end
-            } else {
-                total
-            };
             let count = usize::from(ui.wave_slice_count.clamp(2, 64));
-            let span = end.saturating_sub(start).max(count);
-            let markers: Vec<usize> = (0..count).map(|i| start + (span * i) / count).collect();
+            let markers = grid_slice_markers(model, count);
+            let we = model.wave_edit();
             let rack = we.source_rack;
             let track = we.source_track;
             model.dispatch(Command::WaveEditAutoSlice(markers.clone()));
@@ -3495,8 +3502,29 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.copy_popup = None;
         }
         UiMsg::SelectCopyDestination(idx) => {
-            let clamped = idx.min((TRACK_COUNT as u8).saturating_sub(1));
             if let Some(kind) = ui.copy_popup.take() {
+                let source_rack = model.focus().focused_rack;
+                let source_track = model.focus().selected_track;
+                let clamped = match kind {
+                    CopyTargetKind::Track => {
+                        let dst = idx.min((TRACK_COUNT as u8).saturating_sub(1));
+                        model.dispatch(Command::CopyTrackTo {
+                            source_rack,
+                            source_track,
+                            destination_rack: source_rack,
+                            destination_track: TrackId::clamped(dst),
+                        });
+                        dst
+                    }
+                    CopyTargetKind::Rack => {
+                        let dst = idx.min((RACK_COUNT as u8).saturating_sub(1));
+                        model.dispatch(Command::CopyRackTo {
+                            source_rack,
+                            destination_rack: RackId::clamped(dst),
+                        });
+                        dst
+                    }
+                };
                 ui.toast_message = Some(format!(
                     "COPIED TO {}{:02}",
                     kind.prefix(),
@@ -3512,8 +3540,80 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
         UiMsg::CloseTrackTypePopup => {
             ui.track_type_popup_open = false;
         }
-        UiMsg::SelectTrackType(_idx) => {
+        UiMsg::SelectTrackType(idx) => {
+            const TRACK_TYPE_LABELS: [&str; 5] =
+                ["SAMPLE", "THRU", "MIDI", "AS-1", "CLAP INSTRUMENT"];
+            let kind = idx.min(4);
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let mut midi = model.track(rack, track).midi_track;
+            match kind {
+                0 => {
+                    midi.is_midi_track = false;
+                    midi.as1_mode = false;
+                }
+                1 => {
+                    midi.is_midi_track = false;
+                    midi.as1_mode = false;
+                }
+                2 => {
+                    midi.is_midi_track = true;
+                    midi.as1_mode = false;
+                }
+                3 => {
+                    midi.is_midi_track = true;
+                    midi.as1_mode = true;
+                }
+                _ => {
+                    midi.is_midi_track = false;
+                    midi.as1_mode = false;
+                }
+            }
+            model.dispatch(Command::SetTrackMidiConfig {
+                rack,
+                track,
+                midi,
+            });
+            model.dispatch(Command::TrackOutputRoute {
+                rack,
+                track,
+                route: if kind == 1 {
+                    OutputRoute::Cue
+                } else {
+                    OutputRoute::Main
+                },
+            });
+            if kind == 4 {
+                let has_plugin = model.track(rack, track).fx_slots.iter().any(|slot| {
+                    slot.descriptor.is_some_and(|desc| desc.is_plugin())
+                });
+                if !has_plugin {
+                    model.dispatch(Command::AssignFxSlot {
+                        target: FxSlotTarget::Track {
+                            rack,
+                            track,
+                            slot: 0,
+                        },
+                        descriptor: FxDescriptorId::new(FxDescriptorId::PLUGIN_ID_BASE),
+                    });
+                }
+            } else {
+                for slot in 0..TRACK_FX_SLOT_COUNT {
+                    let is_plugin = model.track(rack, track).fx_slots[slot]
+                        .descriptor
+                        .is_some_and(|desc| desc.is_plugin());
+                    if is_plugin {
+                        model.dispatch(Command::RemoveFxSlot(FxSlotTarget::Track {
+                            rack,
+                            track,
+                            slot: slot as u8,
+                        }));
+                    }
+                }
+            }
             ui.track_type_popup_open = false;
+            ui.toast_message = Some(format!("TRACK TYPE: {}", TRACK_TYPE_LABELS[usize::from(kind)]));
+            ui.toast_kind = 1;
         }
         UiMsg::OpenSliceGridPopup => {
             dismiss_modal_popups(ui);
@@ -3523,31 +3623,33 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.slice_grid_popup_open = false;
         }
         UiMsg::SelectSliceGridCount(idx) => {
-            match idx.min(5) {
-                0 => {
-                    ui.wave_slice_count = 4;
-                    ui.wave_slice_mode = WaveSliceMode::Grid;
-                }
-                1 => {
-                    ui.wave_slice_count = 8;
-                    ui.wave_slice_mode = WaveSliceMode::Grid;
-                }
-                2 => {
-                    ui.wave_slice_count = 16;
-                    ui.wave_slice_mode = WaveSliceMode::Grid;
-                }
-                3 => {
-                    ui.wave_slice_count = 32;
-                    ui.wave_slice_mode = WaveSliceMode::Grid;
-                }
-                4 => {
-                    ui.wave_slice_count = 64;
-                    ui.wave_slice_mode = WaveSliceMode::Grid;
-                }
-                _ => {
-                    ui.wave_slice_mode = WaveSliceMode::Transient;
-                }
+            let count = match idx.min(5) {
+                0 => 4u8,
+                1 => 8,
+                2 => 16,
+                3 => 32,
+                4 => 64,
+                _ => 0,
+            };
+            if count > 0 {
+                ui.wave_slice_count = count;
+                ui.wave_slice_mode = WaveSliceMode::Grid;
+                let markers = grid_slice_markers(model, usize::from(count));
+                let we = model.wave_edit();
+                let rack = we.source_rack;
+                let track = we.source_track;
+                model.dispatch(Command::WaveEditAutoSlice(markers.clone()));
+                model.dispatch(Command::SetTrackSlices {
+                    rack,
+                    track,
+                    markers,
+                });
+                ui.toast_message = Some(format!("SLICES: {count}"));
+            } else {
+                ui.wave_slice_mode = WaveSliceMode::Transient;
+                ui.toast_message = Some("SLICES: TRANSIENT".to_owned());
             }
+            ui.toast_kind = 1;
             ui.slice_grid_popup_open = false;
         }
         UiMsg::OpenMotionParamPopup => {
@@ -3557,8 +3659,35 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
         UiMsg::CloseMotionParamPopup => {
             ui.motion_param_popup_open = false;
         }
-        UiMsg::AddMotionParam(_idx) => {
+        UiMsg::AddMotionParam(idx) => {
+            const MOTION_PARAM_LABELS: [&str; 8] = [
+                "LEVEL",
+                "PAN",
+                "PITCH",
+                "CUTOFF",
+                "RESONANCE",
+                "AMP DECAY",
+                "SEND A",
+                "SEND B",
+            ];
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let pattern = model.rack(rack).active_pattern;
+            let lane = idx.min((MOTION_LANE_COUNT - 1) as u8);
+            model.dispatch(Command::SetMotionLaneEnabled {
+                rack,
+                track,
+                pattern,
+                lane,
+                enabled: true,
+            });
+            ui.seq_motion_lane = lane;
             ui.motion_param_popup_open = false;
+            ui.toast_message = Some(format!(
+                "MOTION PARAM: {}",
+                MOTION_PARAM_LABELS[usize::from(idx.min(7))]
+            ));
+            ui.toast_kind = 1;
         }
         UiMsg::ShowProgressModal(title, pct) => {
             ui.progress_modal = Some((title, pct.min(100)));
@@ -3718,6 +3847,17 @@ fn apply_tap_knob_col(model: &mut AppModel, ui: &mut UiState, col: u8) {
                 });
             }
         }
+        ScreenId::FxBuses => match col {
+            4 => model.dispatch(Command::SetGlobalBusVolume {
+                bus_idx: 0,
+                volume: DEFAULT_BUS_VOL,
+            }),
+            5 => model.dispatch(Command::SetGlobalBusVolume {
+                bus_idx: 2,
+                volume: DEFAULT_BUS_VOL,
+            }),
+            _ => model.dispatch(Command::ResetKnobToDefault(col)),
+        },
         ScreenId::TrackView => {
             let slot = model.track(rack, track).selected_fx_slot;
             let node = TrackChainNode::from_focus(model.focus().rack_layer, slot);
@@ -3785,6 +3925,43 @@ fn apply_tap_knob_col(model: &mut AppModel, ui: &mut UiState, col: u8) {
             4 => model.dispatch(Command::RackVolume { rack, volume: 1.0 }),
             _ => model.dispatch(Command::ResetKnobToDefault(col)),
         },
+        ScreenId::Sequencer => {
+            let pattern = model.rack(rack).active_pattern;
+            let step = ui.seq_selected_step.min(63);
+            match col {
+                0..=3 => {
+                    let mut data = model
+                        .track(rack, track)
+                        .pattern_or_default(pattern)
+                        .steps[usize::from(step)];
+                    let default = StepData::empty();
+                    match col {
+                        0 => data.velocity = default.velocity,
+                        1 => data.probability = default.probability,
+                        2 => data.micro_offset = default.micro_offset,
+                        _ => data.ratchet = default.ratchet,
+                    }
+                    model.dispatch(Command::SetStepData {
+                        rack,
+                        track,
+                        pattern,
+                        step,
+                        data,
+                    });
+                }
+                4 => model.dispatch(Command::SetTrackPatternLength {
+                    rack,
+                    track,
+                    len: DEFAULT_PATTERN_LENGTH,
+                }),
+                _ => model.dispatch(Command::SetPatternSwing {
+                    rack,
+                    track,
+                    pattern,
+                    swing_pct: Some(DEFAULT_SWING_PCT),
+                }),
+            }
+        }
         _ => {
             let _ = ui;
             model.dispatch(Command::ResetKnobToDefault(col));
@@ -3810,6 +3987,29 @@ fn apply_turn_knob(model: &mut AppModel, ui: &mut UiState, col: u8, delta: i16) 
                 });
             }
         }
+        ScreenId::FxBuses => match col {
+            4 => {
+                let cur = i32::from(model.send_a_vol());
+                let step = if fine { 1 } else { 3 };
+                let next = (cur + i32::from(delta) * step).clamp(0, 127) as u8;
+                model.dispatch(Command::SetGlobalBusVolume {
+                    bus_idx: 0,
+                    volume: next,
+                });
+            }
+            5 => {
+                let cur = i32::from(model.master_vol());
+                let step = if fine { 1 } else { 3 };
+                let next = (cur + i32::from(delta) * step).clamp(0, 127) as u8;
+                model.dispatch(Command::SetGlobalBusVolume {
+                    bus_idx: 2,
+                    volume: next,
+                });
+            }
+            _ => {
+                model.dispatch(Command::AdjustKnob { col, delta, fine });
+            }
+        },
         ScreenId::TrackView => {
             let slot = model.track(rack, track).selected_fx_slot;
             let node = TrackChainNode::from_focus(model.focus().rack_layer, slot);

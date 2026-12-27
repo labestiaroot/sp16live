@@ -609,6 +609,16 @@ pub enum Command {
     CloseContextSheet,
     SelectContextAction(usize),
     ExecuteContextAction(ContextAction),
+    CopyTrackTo {
+        source_rack: RackId,
+        source_track: TrackId,
+        destination_rack: RackId,
+        destination_track: TrackId,
+    },
+    CopyRackTo {
+        source_rack: RackId,
+        destination_rack: RackId,
+    },
 
     // --- M2 Global Panic (SHIFT + STOP) ---
     GlobalPanic,
@@ -4023,6 +4033,45 @@ impl AppModel {
                         after: sanitized,
                     })
                 }
+            }
+            Command::CopyTrackTo {
+                source_rack,
+                source_track,
+                destination_rack,
+                destination_track,
+            } => {
+                if source_rack == destination_rack && source_track == destination_track {
+                    return None;
+                }
+                let copied = self.track(source_rack, source_track).clone();
+                let before_trk = self.track(destination_rack, destination_track).clone();
+                if before_trk == copied {
+                    return None;
+                }
+                Some(UndoEntry::TrackReplace {
+                    rack: destination_rack,
+                    track: destination_track,
+                    before: Box::new(before_trk),
+                    after: Box::new(copied),
+                })
+            }
+            Command::CopyRackTo {
+                source_rack,
+                destination_rack,
+            } => {
+                if source_rack == destination_rack {
+                    return None;
+                }
+                let copied = self.rack(source_rack).clone();
+                let before_rack = self.rack(destination_rack).clone();
+                if before_rack == copied {
+                    return None;
+                }
+                Some(UndoEntry::RackReplace {
+                    rack: destination_rack,
+                    before: Box::new(before_rack),
+                    after: Box::new(copied),
+                })
             }
             Command::ExecuteContextAction(ContextAction::PasteTrack) => {
                 let rack = self.focus.focused_rack;

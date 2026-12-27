@@ -234,6 +234,10 @@ fn render_src_pane(
         UiTextAlign::Left,
         TEXT_SECONDARY,
     );
+    b.add_target(
+        RectI16::new(6, BODY_Y + 46, 268, 40),
+        UiMsg::OpenTrackTypePopup,
+    );
     b.semantic_button(
         RectI16::new(276, BODY_Y + 46, 72, 40),
         if trk.mute { "MUTED" } else { "MUTE" },

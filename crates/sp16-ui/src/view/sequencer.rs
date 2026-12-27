@@ -709,12 +709,11 @@ fn render_motion_lane_editor(
         ACCENT_GREEN,
         UiMsg::ToggleMotionLane(lane_idx as u8),
     );
-    b.styled_text(
-        RectI16::new(panel.x + 658, panel.y + 14, 128, 24),
-        "DRAG TO DRAW",
-        UiTextStyle::Caption,
-        UiTextAlign::Center,
-        TEXT_SECONDARY,
+    b.matte_button(
+        RectI16::new(panel.x + 658, panel.y + 6, 124, 40),
+        "+ PARAM",
+        false,
+        UiMsg::OpenMotionParamPopup,
     );
 
     let curve_rect = RectI16::new(panel.x + 10, panel.y + 52, panel.w - 20, panel.h - 60);
