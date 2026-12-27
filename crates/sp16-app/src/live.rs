@@ -40,6 +40,17 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::lamp_rules::{LampDynamicContext, LampRules};
+use crate::lifecycle::DEFAULT_NEXT_PATH;
+use crate::telemetry_log::{
+    TelemetryChannel, TelemetryKind, TelemetryRecord, TelemetryWriter, DEFAULT_MAX_FILES,
+    DEFAULT_MAX_FILE_BYTES,
+};
+use crate::wav_kit::{
+    load_audio_file_budgeted, load_starter_kit_and_samples, rescan_clap_plugins_with_quarantine,
+    resolve_browser_root, safe_join_browser_path, scan_browser_directory, scan_projects_dir,
+    synthesize_starter_pad, DiscoveredClapPlugin, LinuxStorageOsBackend, STARTER_KIT_SPECS,
+};
 use sp16_audio::offline_render;
 use sp16_audio::{
     spawn_rt_thread, AudioBeatSync, AudioEngine, BlockOutput, ClapQuarantineLedger,
@@ -51,8 +62,8 @@ use sp16_audio::{
     BPM_BLOCK_DOWNSAMPLED_SAMPLES, TDM_CHANNELS,
 };
 use sp16_core::panel::{
-    ButtonEdge, ButtonEdgeTracker, EncoderDeltaTracker, PadEvent, PadVelocityTracker, PotDecoder,
-    PotId, PANEL_BUTTON_MAP,
+    ButtonEdge, ButtonEdgeTracker, EncoderDeltaTracker, PadEvent, PadVelocityTracker,
+    PANEL_BUTTON_MAP,
 };
 use sp16_core::{
     encode_keepalive_packet, modifier, parse_packet, BudgetPool, ControlId, Dsx1128Debouncer,
@@ -98,14 +109,6 @@ use sp16_seq::{
 use sp16_ui::{
     update_ui, view_ui, FxVisualSnapshot as UiFxVisualSnapshot, RectI16, TelemetrySnapshot,
     UiEffects, UiMsg, UiState, SCREEN_H, SCREEN_W,
-};
-
-use crate::lamp_rules::{LampDynamicContext, LampRules};
-use crate::lifecycle::DEFAULT_NEXT_PATH;
-use crate::wav_kit::{
-    load_audio_file_budgeted, load_starter_kit_and_samples, rescan_clap_plugins_with_quarantine,
-    resolve_browser_root, safe_join_browser_path, scan_browser_directory, scan_projects_dir,
-    synthesize_starter_pad, DiscoveredClapPlugin, LinuxStorageOsBackend, STARTER_KIT_SPECS,
 };
 
 pub const AUDIO_BLOCK_FRAMES: usize = 64;
@@ -174,6 +177,8 @@ pub struct LiveOptions {
     pub next_path: String,
     pub headless_frames: Option<u32>,
     pub capture_dir: Option<PathBuf>,
+    pub telemetry_stdout: bool,
+    pub telemetry_dir: Option<PathBuf>,
 }
 
 impl Default for LiveOptions {
@@ -183,6 +188,8 @@ impl Default for LiveOptions {
             next_path: DEFAULT_NEXT_PATH.to_owned(),
             headless_frames: None,
             capture_dir: None,
+            telemetry_stdout: false,
+            telemetry_dir: None,
         }
     }
 }
@@ -3728,6 +3735,40 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
     let midi_audio_ring = Arc::new(RtRing::<RtCommand, 128>::new());
     let pdjl_audio_ring = Arc::new(RtRing::<RtCommand, 256>::new());
     let telemetry_ring = Arc::new(RtRing::<RtTelemetry, 64>::new());
+    let (live_tel_tx, live_tel_rx) = TelemetryChannel::new().split();
+    let telemetry_enabled = opts.telemetry_stdout || opts.telemetry_dir.is_some();
+    let resolved_tel_dir = if let Some(ref dir) = opts.telemetry_dir {
+        Some(dir.clone())
+    } else if telemetry_enabled {
+        std::env::var_os("BOOTMENU_STICK")
+            .filter(|v| !v.is_empty())
+            .map(|stick| PathBuf::from(stick).join("sp16live").join("logs"))
+    } else {
+        None
+    };
+    let mut live_telemetry_writer = if telemetry_enabled {
+        Some(
+            TelemetryWriter::new(
+                live_tel_rx,
+                resolved_tel_dir,
+                DEFAULT_MAX_FILE_BYTES,
+                DEFAULT_MAX_FILES,
+                opts.telemetry_stdout,
+            )
+            .map_err(|e| format!("invalid telemetry configuration: {e}"))?,
+        )
+    } else {
+        None
+    };
+    if telemetry_enabled {
+        let _ = live_tel_tx.try_push(TelemetryRecord::now(TelemetryKind::Boot).with_detail(
+            if headless {
+                "headless-live"
+            } else {
+                "hardware-live"
+            },
+        ));
+    }
     let shared_midi_out_ring = Arc::new(RtRing::<MidiOutEvent, 256>::new());
     let ping_report_ring = Arc::new(RtRing::<Prophet6PingReport, 4>::new());
     let audio_ctrl = Arc::new(AudioControlChannel::new());
@@ -3960,7 +4001,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
     )
     .map_err(|e| format!("failed to spawn Core 3 audio-rt thread: {e:?}"))?;
 
-    // 10b. Launch Thread 2b — Core 2 (`sp16-midi`, `SCHED_FIFO 75` + bounded `2.5 ms` sleep).
+    // 10b. Launch Core 2 `sp16-midi` (`SCHED_FIFO 75` + bounded `2.5 ms` sleep).
     //      ALL RawMIDI hotplug rescan, DIN/USB classification, MIDI IN parsing/routing, and
     //      MIDI OUT ring draining live here so the Panel `FIFO 90` thread performs ZERO
     //      `/dev/snd/` scanning or MIDI I/O (`ADR-V3 §3.1` Core 2 `MidiIo` role).
@@ -4116,7 +4157,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
             let mut encoder_tracker = EncoderDeltaTracker::new();
             let mut encoder_accel = EncoderAccel::new();
             let mut pad_tracker = PadVelocityTracker::new();
-            let mut pot_decoder = PotDecoder::new();
+            let mut pot_hysteresis = PanelPotHysteresis::new();
 
             let initial_cal = panel_tcal
                 .try_lock()
@@ -4251,6 +4292,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                                         pad_mode,
                                         shift_held,
                                         seq_page,
+                                        focus_snap.focused_rack,
                                         &panel_ui_tx,
                                     );
                                 }
@@ -4266,6 +4308,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                                     pad_mode,
                                     shift_held,
                                     seq_page,
+                                    focus_snap.focused_rack,
                                     &panel_ui_tx,
                                 );
                             }
@@ -4467,81 +4510,30 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                                             }
                                         }
                                     }
-                                    PadEvent::Aftertouch { pad, pressure } => {
-                                        let norm_at = f32::from(pressure) / 127.0;
-                                        let target_track = if pad_mode == PadMode::TrackTrigger {
-                                            TrackId::clamped(pad)
-                                        } else {
-                                            focus_snap.selected_track
-                                        };
-                                        let inputs = ModSourcesInput {
-                                            macro1: norm_at,
-                                            ..ModSourcesInput::default()
-                                        };
-                                        let _ =
-                                            panel_cmd_tx.try_push(RtCommand::SetTrackModSources {
-                                                rack,
-                                                track: target_track,
-                                                inputs,
-                                            });
-                                        let _ =
-                                            panel_cmd_tx.try_push(RtCommand::SetTrackAftertouch {
-                                                rack,
-                                                track: target_track,
-                                                pressure: norm_at,
-                                            });
-                                    }
-                                    PadEvent::NoteOff { pad } => {
-                                        // Only release gated voices when pads are in a playing mode
-                                        // (never cut audio on Mute/Pattern/Scene/RackSelect/StepSelect!).
-                                        let is_playing_pad_mode = !rack_layer_view
-                                            && matches!(
-                                                pad_mode,
-                                                PadMode::TrackTrigger
-                                                    | PadMode::Chromatic
-                                                    | PadMode::Slice
-                                            );
-                                        if !focus_snap.pads_captured
-                                            && !focus_snap.pads_silent
-                                            && is_playing_pad_mode
-                                        {
-                                            let target_track = match pad_mode {
-                                                PadMode::Chromatic | PadMode::Slice => {
-                                                    focus_snap.selected_track
-                                                }
-                                                _ => TrackId::clamped(pad),
-                                            };
-                                            let _ =
-                                                panel_cmd_tx.try_push(RtCommand::ReleaseTrack {
-                                                    rack,
-                                                    track: target_track,
-                                                });
-                                        }
-                                    }
-                                }
-                            }
-
-                            // 5. All 3 Analog Potentiometers via `PotDecoder` (`DSF_DRIVE`, `MAIN_VOLUME`, `DSF_HP_CUTOFF`).
-                            let pot_readings = pot_decoder.update_from_rx(&rx);
-                            for reading in pot_readings.into_iter().flatten() {
-                                match reading.pot {
-                                    PotId::DsfDrive => {
-                                        let _ = panel_ui_tx
-                                            .try_send(Core2Event::SetDsfDrive(reading.normalized));
-                                    }
-                                    PotId::MainVolume => {
-                                        let _ = panel_cmd_tx.try_push(RtCommand::SetMasterGain {
-                                            gain: reading.normalized * 1.5,
-                                        });
-                                    }
-                                    PotId::DsfHpCutoff => {
-                                        panel_dac_target.store(
-                                            u32::from(reading.value_10bit),
-                                            Ordering::Relaxed,
+                                    PadEvent::Aftertouch { .. } | PadEvent::NoteOff { .. } => {
+                                        dispatch_pad_aftertouch_or_noteoff(
+                                            ev,
+                                            rack,
+                                            focus_snap.selected_track,
+                                            pad_mode,
+                                            rack_layer_view,
+                                            focus_snap.pads_captured,
+                                            focus_snap.pads_silent,
+                                            &panel_cmd_tx,
                                         );
                                     }
                                 }
                             }
+
+                            // 5. All 3 Analog Potentiometers via `parse_panel_rx_pots` + deadband hysteresis
+                            //    (`RX[0x26..0x2B]`: `DSF_DRIVE`, `MAIN_VOLUME`, `DSF_HP_CUTOFF`).
+                            dispatch_panel_pots(
+                                &mut pot_hysteresis,
+                                rx.raw_bytes(),
+                                &panel_ui_tx,
+                                &panel_cmd_tx,
+                                &panel_dac_target,
+                            );
 
                             // 6. DSX1128 4-wire resistive touch (`Down`, `Move`, `Up` -> fluid dragging!).
                             if let Ok(cal_guard) = panel_tcal.try_lock() {
@@ -4982,6 +4974,23 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                     eprintln!("sp16live: USB-A OVER-CURRENT FAULT DETECTED (USBPWR_OC)");
                 }
             }
+            if live_telemetry_writer.is_some() {
+                let mut rec = TelemetryRecord::now(TelemetryKind::ThermalRam);
+                rec.dsp_load_pct = if latest_rt_tel.dsp_load_pct.is_finite() {
+                    latest_rt_tel.dsp_load_pct.clamp(0.0, 100.0) as u8
+                } else {
+                    0
+                };
+                rec.xrun_count = alsa_xruns_counter
+                    .load(Ordering::Relaxed)
+                    .min(u64::from(u32::MAX)) as u32;
+                rec.temp_mc = (tel_agg.thermal_c.clamp(0.0, 65.0) * 1000.0).round() as u16;
+                rec.ram_used_mib = tel_agg.ram_used_mib;
+                let _ = live_tel_tx.try_push(rec);
+            }
+        }
+        if let Some(ref mut writer) = live_telemetry_writer {
+            let _ = writer.drain();
         }
 
         // H. Periodic background `Autosave` (60 s idle / 5 min playing) when dirty & unlocked!
@@ -5364,6 +5373,7 @@ fn handle_ui_effects(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_panel_gesture(
     gest: PanelGestureEvent,
     router: &InputRouter,
@@ -5371,6 +5381,7 @@ fn dispatch_panel_gesture(
     pad_mode: PadMode,
     shift_held: bool,
     seq_page: u8,
+    focused_rack: RackId,
     ui_tx: &SyncSender<Core2Event>,
 ) {
     match gest {
@@ -5394,6 +5405,25 @@ fn dispatch_panel_gesture(
         PanelGestureEvent::LongPress(ControlId::StripModeBtn) => {
             let _ = ui_tx.try_send(Core2Event::Ui(UiMsg::OpenTouchStripScreen));
         }
+        PanelGestureEvent::Tap(ControlId::RackPrev)
+        | PanelGestureEvent::DoubleTap(ControlId::RackPrev)
+        | PanelGestureEvent::LongPress(ControlId::RackPrev) => {
+            let prev = (focused_rack.get() + (RACK_COUNT as u8) - 1) % (RACK_COUNT as u8);
+            let _ = ui_tx.try_send(Core2Event::Ui(UiMsg::SelectMiniRack(RackId::clamped(prev))));
+        }
+        PanelGestureEvent::Tap(ControlId::RackNext)
+        | PanelGestureEvent::DoubleTap(ControlId::RackNext)
+        | PanelGestureEvent::LongPress(ControlId::RackNext) => {
+            let next = (focused_rack.get() + 1) % (RACK_COUNT as u8);
+            let _ = ui_tx.try_send(Core2Event::Ui(UiMsg::SelectMiniRack(RackId::clamped(next))));
+        }
+        PanelGestureEvent::Tap(ControlId::ModeBtn(target_mode))
+        | PanelGestureEvent::DoubleTap(ControlId::ModeBtn(target_mode))
+        | PanelGestureEvent::LongPress(ControlId::ModeBtn(target_mode)) => {
+            let _ = ui_tx.try_send(Core2Event::Ui(UiMsg::Surface(
+                sp16_core::SurfaceAction::SetPadMode(target_mode),
+            )));
+        }
         PanelGestureEvent::Tap(control)
         | PanelGestureEvent::DoubleTap(control)
         | PanelGestureEvent::LongPress(control) => {
@@ -5405,6 +5435,176 @@ fn dispatch_panel_gesture(
                 let _ = ui_tx.try_send(Core2Event::Ui(UiMsg::SelectorPush));
             }
         }
+    }
+}
+
+/// Resting ADC jitter deadband for `RX[0x26..0x2B]` pots (`subucom-spi-protocol.md` §3).
+pub const PANEL_POT_DEADBAND_LSB: u16 = 4;
+const PANEL_POT_ADC_MAX: u16 = 1023;
+const PANEL_RX_POT_MIN_LEN: usize = 0x2C;
+
+/// Decoded analog potentiometer values from `M2 uCOM` SPI `RX[0x26..0x2B]`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct PanelPotReadings {
+    /// `RX[0x26..0x27]` (`AD7`, inverted `1023 - raw`) raw 10-bit code (`0..=1023`).
+    pub dsf_drive_raw: u16,
+    /// Normalized Prophet-6 Drive (`0.0..=1.0`).
+    pub dsf_drive: f32,
+    /// `RX[0x28..0x29]` (`AD3`, direct `raw`) raw 10-bit code (`0..=1023`).
+    pub main_volume_raw: u16,
+    /// Normalized Master Volume (`0.0..=1.0`).
+    pub main_volume: f32,
+    /// `RX[0x2A..0x2B]` (`AD5`, inverted `1023 - raw`) raw 10-bit code (`0..=1023`).
+    pub dsf_hp_cutoff_raw: u16,
+    /// Normalized Prophet-6 HPF Cutoff (`0.0..=1.0`).
+    pub dsf_hp_cutoff: f32,
+}
+
+/// Parses the 3 analog potentiometers from `RX[0x26..0x2B]` (`subucom-spi-protocol.md` §3):
+/// - `0x26..0x27`: `DSF_DRIVE` (`1023 - raw`)
+/// - `0x28..0x29`: `MAIN_VOLUME` (`raw`)
+/// - `0x2A..0x2B`: `DSF_HP_CUTOFF` (`1023 - raw`)
+///
+/// Returns `None` if `rx.len() < 0x2C`.
+pub fn parse_panel_rx_pots(rx: &[u8]) -> Option<PanelPotReadings> {
+    if rx.len() < PANEL_RX_POT_MIN_LEN {
+        return None;
+    }
+    let raw_drive = u16::from_be_bytes([rx[0x26], rx[0x27]]).min(PANEL_POT_ADC_MAX);
+    let raw_vol = u16::from_be_bytes([rx[0x28], rx[0x29]]).min(PANEL_POT_ADC_MAX);
+    let raw_hpf = u16::from_be_bytes([rx[0x2A], rx[0x2B]]).min(PANEL_POT_ADC_MAX);
+
+    let dsf_drive_raw = PANEL_POT_ADC_MAX - raw_drive;
+    let main_volume_raw = raw_vol;
+    let dsf_hp_cutoff_raw = PANEL_POT_ADC_MAX - raw_hpf;
+
+    let inv_max = 1.0 / f32::from(PANEL_POT_ADC_MAX);
+    Some(PanelPotReadings {
+        dsf_drive_raw,
+        dsf_drive: f32::from(dsf_drive_raw) * inv_max,
+        main_volume_raw,
+        main_volume: f32::from(main_volume_raw) * inv_max,
+        dsf_hp_cutoff_raw,
+        dsf_hp_cutoff: f32::from(dsf_hp_cutoff_raw) * inv_max,
+    })
+}
+
+/// Stateful `>= 4 LSB` deadband hysteresis filter for the 3 SP-16 analog pots.
+#[derive(Copy, Clone, Debug, Default)]
+struct PanelPotHysteresis {
+    last_drive: Option<u16>,
+    last_vol: Option<u16>,
+    last_hpf: Option<u16>,
+}
+
+impl PanelPotHysteresis {
+    const fn new() -> Self {
+        Self {
+            last_drive: None,
+            last_vol: None,
+            last_hpf: None,
+        }
+    }
+
+    fn update_slot(slot: &mut Option<u16>, next_raw: u16) -> bool {
+        match *slot {
+            None => {
+                *slot = Some(next_raw);
+                true
+            }
+            Some(prev) if prev.abs_diff(next_raw) >= PANEL_POT_DEADBAND_LSB => {
+                *slot = Some(next_raw);
+                true
+            }
+            Some(_) => false,
+        }
+    }
+}
+
+/// Decodes `RX[0x26..0x2B]` with deadband hysteresis and dispatches Prophet-6 Drive,
+/// Prophet-6 HPF Cutoff (`DAC7811` target), and Master Volume.
+fn dispatch_panel_pots(
+    hyst: &mut PanelPotHysteresis,
+    rx: &[u8],
+    ui_tx: &SyncSender<Core2Event>,
+    cmd_tx: &RtRing<RtCommand, 128>,
+    dac_target: &AtomicU32,
+) {
+    let Some(pots) = parse_panel_rx_pots(rx) else {
+        return;
+    };
+    if PanelPotHysteresis::update_slot(&mut hyst.last_drive, pots.dsf_drive_raw) {
+        let _ = ui_tx.try_send(Core2Event::SetDsfDrive(pots.dsf_drive));
+    }
+    if PanelPotHysteresis::update_slot(&mut hyst.last_vol, pots.main_volume_raw) {
+        let _ = cmd_tx.try_push(RtCommand::SetMasterGain {
+            gain: pots.main_volume * 1.5,
+        });
+    }
+    if PanelPotHysteresis::update_slot(&mut hyst.last_hpf, pots.dsf_hp_cutoff_raw) {
+        dac_target.store(u32::from(pots.dsf_hp_cutoff_raw), Ordering::Relaxed);
+    }
+}
+
+/// Dispatches FSR pad `Aftertouch` (poly/channel pressure -> mod source + track aftertouch)
+/// and `NoteOff` (releasing gated voices in playing pad modes only).
+#[allow(clippy::too_many_arguments)]
+fn dispatch_pad_aftertouch_or_noteoff(
+    ev: PadEvent,
+    rack: RackId,
+    selected_track: TrackId,
+    pad_mode: PadMode,
+    rack_layer_view: bool,
+    pads_captured: bool,
+    pads_silent: bool,
+    cmd_tx: &RtRing<RtCommand, 128>,
+) {
+    match ev {
+        PadEvent::Aftertouch { pad, pressure } => {
+            if pads_captured || rack_layer_view {
+                return;
+            }
+            let norm_at = f32::from(pressure.min(127)) / 127.0;
+            let target_track = if pad_mode == PadMode::TrackTrigger {
+                TrackId::clamped(pad)
+            } else {
+                selected_track
+            };
+            let inputs = ModSourcesInput {
+                macro1: norm_at,
+                ..ModSourcesInput::default()
+            };
+            let _ = cmd_tx.try_push(RtCommand::SetTrackModSources {
+                rack,
+                track: target_track,
+                inputs,
+            });
+            let _ = cmd_tx.try_push(RtCommand::SetTrackAftertouch {
+                rack,
+                track: target_track,
+                pressure: norm_at,
+            });
+        }
+        PadEvent::NoteOff { pad } => {
+            // Only release gated voices when pads are in a playing mode
+            // (never cut audio on Mute/Pattern/Scene/RackSelect/StepSelect!).
+            let is_playing_pad_mode = !rack_layer_view
+                && matches!(
+                    pad_mode,
+                    PadMode::TrackTrigger | PadMode::Chromatic | PadMode::Slice
+                );
+            if !pads_captured && !pads_silent && is_playing_pad_mode {
+                let target_track = match pad_mode {
+                    PadMode::Chromatic | PadMode::Slice => selected_track,
+                    _ => TrackId::clamped(pad),
+                };
+                let _ = cmd_tx.try_push(RtCommand::ReleaseTrack {
+                    rack,
+                    track: target_track,
+                });
+            }
+        }
+        PadEvent::NoteOn { .. } => {}
     }
 }
 
@@ -5978,6 +6178,8 @@ mod tests {
             next_path: next_path.to_string_lossy().into_owned(),
             headless_frames: Some(18),
             capture_dir: Some(cap_dir.clone()),
+            telemetry_stdout: false,
+            telemetry_dir: None,
         };
 
         let res = run_live(&opts);
@@ -6397,6 +6599,271 @@ mod tests {
             }
         }
         assert!(got_send_a && got_send_b && got_master);
+    }
+
+    #[test]
+    fn hw01_parse_panel_rx_pots_polarity_deadband_and_dispatch() {
+        assert!(parse_panel_rx_pots(&[0u8; 0x2B]).is_none());
+
+        let mut rx = [0u8; PANEL_FRAME_LEN];
+        // DSF_DRIVE raw = 0 -> inverted 1023 (1.0)
+        rx[0x26..=0x27].copy_from_slice(&0u16.to_be_bytes());
+        // MAIN_VOLUME raw = 512 -> direct 512 (~0.5)
+        rx[0x28..=0x29].copy_from_slice(&512u16.to_be_bytes());
+        // DSF_HP_CUTOFF raw = 223 -> inverted 800
+        rx[0x2A..=0x2B].copy_from_slice(&223u16.to_be_bytes());
+
+        let parsed_opt = parse_panel_rx_pots(&rx);
+        assert!(parsed_opt.is_some());
+        if let Some(parsed) = parsed_opt {
+            assert_eq!(parsed.dsf_drive_raw, 1023);
+            assert!((parsed.dsf_drive - 1.0).abs() < 1e-4);
+            assert_eq!(parsed.main_volume_raw, 512);
+            assert!((parsed.main_volume - (512.0 / 1023.0)).abs() < 1e-4);
+            assert_eq!(parsed.dsf_hp_cutoff_raw, 800);
+        }
+
+        let mut hyst = PanelPotHysteresis::new();
+        let (ui_tx, ui_rx) = mpsc::sync_channel::<Core2Event>(16);
+        let cmd_ring = RtRing::<RtCommand, 128>::new();
+        let dac_target = AtomicU32::new(0);
+
+        // First sample seeds hysteresis and dispatches all 3 pots.
+        dispatch_panel_pots(&mut hyst, &rx, &ui_tx, &cmd_ring, &dac_target);
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(Core2Event::SetDsfDrive(v)) if (v - 1.0).abs() < 1e-4
+        ));
+        assert!(matches!(
+            cmd_ring.try_pop(),
+            Some(RtCommand::SetMasterGain { gain }) if (gain - (512.0 / 1023.0) * 1.5).abs() < 1e-3
+        ));
+        assert_eq!(dac_target.load(Ordering::Relaxed), 800);
+
+        // Small jitter (<= 3 LSB) MUST be suppressed by deadband hysteresis.
+        rx[0x26..=0x27].copy_from_slice(&3u16.to_be_bytes());
+        rx[0x28..=0x29].copy_from_slice(&515u16.to_be_bytes());
+        rx[0x2A..=0x2B].copy_from_slice(&226u16.to_be_bytes());
+        dispatch_panel_pots(&mut hyst, &rx, &ui_tx, &cmd_ring, &dac_target);
+        assert!(ui_rx.try_recv().is_err());
+        assert!(cmd_ring.try_pop().is_none());
+        assert_eq!(dac_target.load(Ordering::Relaxed), 800);
+
+        // Movement >= 4 LSB MUST pass through and update all targets.
+        rx[0x26..=0x27].copy_from_slice(&200u16.to_be_bytes());
+        rx[0x28..=0x29].copy_from_slice(&1023u16.to_be_bytes());
+        rx[0x2A..=0x2B].copy_from_slice(&500u16.to_be_bytes());
+        dispatch_panel_pots(&mut hyst, &rx, &ui_tx, &cmd_ring, &dac_target);
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(Core2Event::SetDsfDrive(v)) if (v - (823.0 / 1023.0)).abs() < 1e-4
+        ));
+        assert!(matches!(
+            cmd_ring.try_pop(),
+            Some(RtCommand::SetMasterGain { gain }) if (gain - 1.5).abs() < 1e-3
+        ));
+        assert_eq!(dac_target.load(Ordering::Relaxed), 523);
+    }
+
+    #[test]
+    fn hw02_pad_aftertouch_and_noteoff_dispatch() {
+        let cmd_ring = RtRing::<RtCommand, 128>::new();
+        let rack = RackId::clamped(2);
+        let sel_track = TrackId::clamped(5);
+
+        // 1. TrackTrigger poly aftertouch targets pad's track and pushes ModSources + Aftertouch.
+        dispatch_pad_aftertouch_or_noteoff(
+            PadEvent::Aftertouch {
+                pad: 3,
+                pressure: 100,
+            },
+            rack,
+            sel_track,
+            PadMode::TrackTrigger,
+            false,
+            false,
+            false,
+            &cmd_ring,
+        );
+        assert!(matches!(
+            cmd_ring.try_pop(),
+            Some(RtCommand::SetTrackModSources { rack: r, track: t, inputs })
+                if r == rack && t == TrackId::clamped(3) && (inputs.macro1 - (100.0 / 127.0)).abs() < 1e-4
+        ));
+        assert!(matches!(
+            cmd_ring.try_pop(),
+            Some(RtCommand::SetTrackAftertouch { rack: r, track: t, pressure })
+                if r == rack && t == TrackId::clamped(3) && (pressure - (100.0 / 127.0)).abs() < 1e-4
+        ));
+
+        // 2. Chromatic NoteOff releases selected_track.
+        dispatch_pad_aftertouch_or_noteoff(
+            PadEvent::NoteOff { pad: 7 },
+            rack,
+            sel_track,
+            PadMode::Chromatic,
+            false,
+            false,
+            false,
+            &cmd_ring,
+        );
+        assert!(matches!(
+            cmd_ring.try_pop(),
+            Some(RtCommand::ReleaseTrack { rack: r, track: t }) if r == rack && t == sel_track
+        ));
+
+        // 3. Mute mode NoteOff MUST NOT release audio voices.
+        dispatch_pad_aftertouch_or_noteoff(
+            PadEvent::NoteOff { pad: 3 },
+            rack,
+            sel_track,
+            PadMode::Mute,
+            false,
+            false,
+            false,
+            &cmd_ring,
+        );
+        assert!(cmd_ring.try_pop().is_none());
+
+        // 4. Captured pads suppress Aftertouch & NoteOff.
+        dispatch_pad_aftertouch_or_noteoff(
+            PadEvent::Aftertouch {
+                pad: 3,
+                pressure: 127,
+            },
+            rack,
+            sel_track,
+            PadMode::TrackTrigger,
+            false,
+            true,
+            false,
+            &cmd_ring,
+        );
+        assert!(cmd_ring.try_pop().is_none());
+    }
+
+    #[test]
+    fn hw04_control_id_rack_mode_undo_redo_save_dispatch() {
+        let router = InputRouter::new();
+        let (ui_tx, ui_rx) = mpsc::sync_channel::<Core2Event>(16);
+
+        // RackPrev wraps 0 -> 15; RackNext wraps 15 -> 0.
+        dispatch_panel_gesture(
+            PanelGestureEvent::Tap(ControlId::RackPrev),
+            &router,
+            modifier::NONE,
+            PadMode::TrackTrigger,
+            false,
+            0,
+            RackId::ZERO,
+            &ui_tx,
+        );
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(Core2Event::Ui(UiMsg::SelectMiniRack(r))) if r == RackId::clamped(15)
+        ));
+
+        dispatch_panel_gesture(
+            PanelGestureEvent::Tap(ControlId::RackNext),
+            &router,
+            modifier::NONE,
+            PadMode::TrackTrigger,
+            false,
+            0,
+            RackId::clamped(15),
+            &ui_tx,
+        );
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(Core2Event::Ui(UiMsg::SelectMiniRack(r))) if r == RackId::ZERO
+        ));
+
+        // ModeBtn(PadMode::Chromatic) -> SurfaceAction::SetPadMode(PadMode::Chromatic).
+        dispatch_panel_gesture(
+            PanelGestureEvent::Tap(ControlId::ModeBtn(PadMode::Chromatic)),
+            &router,
+            modifier::NONE,
+            PadMode::TrackTrigger,
+            false,
+            0,
+            RackId::ZERO,
+            &ui_tx,
+        );
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(Core2Event::Ui(UiMsg::Surface(
+                sp16_core::SurfaceAction::SetPadMode(PadMode::Chromatic)
+            )))
+        ));
+
+        // UndoBtn (plain -> Undo, SHIFT -> Redo), RedoBtn -> Redo, SaveBtn -> SaveProject.
+        dispatch_panel_gesture(
+            PanelGestureEvent::Tap(ControlId::UndoBtn),
+            &router,
+            modifier::NONE,
+            PadMode::TrackTrigger,
+            false,
+            0,
+            RackId::ZERO,
+            &ui_tx,
+        );
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(Core2Event::Ui(UiMsg::Surface(
+                sp16_core::SurfaceAction::Undo
+            )))
+        ));
+
+        dispatch_panel_gesture(
+            PanelGestureEvent::Tap(ControlId::UndoBtn),
+            &router,
+            modifier::SHIFT,
+            PadMode::TrackTrigger,
+            true,
+            0,
+            RackId::ZERO,
+            &ui_tx,
+        );
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(Core2Event::Ui(UiMsg::Surface(
+                sp16_core::SurfaceAction::Redo
+            )))
+        ));
+
+        dispatch_panel_gesture(
+            PanelGestureEvent::Tap(ControlId::RedoBtn),
+            &router,
+            modifier::NONE,
+            PadMode::TrackTrigger,
+            false,
+            0,
+            RackId::ZERO,
+            &ui_tx,
+        );
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(Core2Event::Ui(UiMsg::Surface(
+                sp16_core::SurfaceAction::Redo
+            )))
+        ));
+
+        dispatch_panel_gesture(
+            PanelGestureEvent::Tap(ControlId::SaveBtn),
+            &router,
+            modifier::NONE,
+            PadMode::TrackTrigger,
+            false,
+            0,
+            RackId::ZERO,
+            &ui_tx,
+        );
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(Core2Event::Ui(UiMsg::Surface(
+                sp16_core::SurfaceAction::SaveProject
+            )))
+        ));
     }
 }
 

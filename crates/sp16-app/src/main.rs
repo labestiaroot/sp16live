@@ -5,6 +5,7 @@ mod lamp_rules;
 mod lifecycle;
 mod live;
 mod self_check;
+mod telemetry_log;
 mod wav_kit;
 
 use std::env;
@@ -75,6 +76,8 @@ fn parse_compound_args(items: &[String]) -> Result<CliAction, String> {
     let mut next_path: Option<String> = None;
     let mut fault_kind: Option<TestFaultKind> = None;
     let mut crash_log: Option<String> = None;
+    let mut telemetry_stdout: bool = false;
+    let mut telemetry_dir: Option<std::path::PathBuf> = None;
 
     let mut idx = 0usize;
     while idx < items.len() {
@@ -184,6 +187,24 @@ fn parse_compound_args(items: &[String]) -> Result<CliAction, String> {
             };
             crash_log = Some(val.clone());
             idx += 2;
+        } else if arg == "--telemetry-stdout" {
+            telemetry_stdout = true;
+            idx += 1;
+        } else if let Some(val) = arg.strip_prefix("--telemetry-dir=") {
+            if val.is_empty() {
+                return Err("empty value for --telemetry-dir".to_owned());
+            }
+            telemetry_dir = Some(PathBuf::from(val));
+            idx += 1;
+        } else if arg == "--telemetry-dir" {
+            let Some(val) = items.get(idx + 1) else {
+                return Err("missing value for --telemetry-dir".to_owned());
+            };
+            if val.is_empty() {
+                return Err("empty value for --telemetry-dir".to_owned());
+            }
+            telemetry_dir = Some(PathBuf::from(val));
+            idx += 2;
         } else if arg == "--hil-probe" {
             return Err("--hil-probe cannot be combined with other runtime flags".to_owned());
         } else {
@@ -191,8 +212,12 @@ fn parse_compound_args(items: &[String]) -> Result<CliAction, String> {
         }
     }
 
-    let has_live_flags =
-        explicit_live || data_dir.is_some() || headless_frames.is_some() || capture_dir.is_some();
+    let has_live_flags = explicit_live
+        || data_dir.is_some()
+        || headless_frames.is_some()
+        || capture_dir.is_some()
+        || telemetry_stdout
+        || telemetry_dir.is_some();
 
     if let Some(path) = clap_probe_path {
         if has_live_flags
@@ -241,6 +266,8 @@ fn parse_compound_args(items: &[String]) -> Result<CliAction, String> {
             next_path: next_path.unwrap_or_else(|| DEFAULT_NEXT_PATH.to_owned()),
             headless_frames,
             capture_dir,
+            telemetry_stdout,
+            telemetry_dir,
         }));
     }
 
@@ -253,18 +280,22 @@ fn print_usage() {
     println!("  sp16live [--live] [--data-dir <dir>] [--next-path <path>]");
     println!("           [--headless-live-frames <N>] [--capture-dir <dir>]");
     println!("  sp16live --clap-probe <path>");
-    println!("  sp16live [--version | -V]");
+    println!("  sp16live --version | -V]");
     println!("  sp16live --self-check");
     println!("  sp16live --hil-probe");
     println!("  sp16live --exit-next <target> [--next-path <path>]");
     println!("  sp16live --test-fault <abort|panic> [--crash-log <path>]");
-    println!("  sp16live [--help | -h]");
+    println!("  sp16live --help | -h]");
+    println!("  sp16live [--telemetry-stdout] [--telemetry-dir <path>]");
     println!();
     println!("Options:");
     println!("  --hil-probe    Safe non-destructive Linux 6.12 hardware probe: ALSA cards,");
-    println!("                 GPIO_V2 named lines, Panel SPI + XREADY2, AD7147 DEVID, DRM");
-    println!("                 display, pwm-backlight*, thermal zone. ZERO-FLASH, never pin 93.");
+    println!("                 GPIO_V2 named lines, Panel SPI + XREADY2 handshake,");
+    println!("                 AD7147 DEVID, DRM display + fb0 mode, pwm-backlight*,");
+    println!("                 thermal zone. ZERO-FLASH, never pin 93.");
     println!("                 Exits 0 (non-zero only on fatal safety violation).");
+    println!("  --telemetry-stdout  Emit telemetry JSONL lines to stdout for live SSH streaming.");
+    println!("  --telemetry-dir    Directory for telemetry JSONL log files (default: $BOOTMENU_STICK/sp16live/logs/).");
 }
 
 fn main() -> ExitCode {
@@ -411,8 +442,37 @@ mod tests {
                 next_path: "/tmp/sp16-next".to_owned(),
                 headless_frames: Some(20),
                 capture_dir: Some(PathBuf::from("/tmp/sp16-caps")),
+                telemetry_stdout: false,
+                telemetry_dir: None,
             }))
         );
+        assert_eq!(
+            parse_cli_args([
+                "--telemetry-stdout".to_owned(),
+                "--telemetry-dir".to_owned(),
+                "/tmp/sp16-tlog".to_owned(),
+            ]),
+            Ok(CliAction::Live(LiveOptions {
+                telemetry_stdout: true,
+                telemetry_dir: Some(PathBuf::from("/tmp/sp16-tlog")),
+                ..LiveOptions::default()
+            }))
+        );
+        assert_eq!(
+            parse_cli_args(["--telemetry-dir=/tmp/sp16-tlog2".to_owned()]),
+            Ok(CliAction::Live(LiveOptions {
+                telemetry_stdout: false,
+                telemetry_dir: Some(PathBuf::from("/tmp/sp16-tlog2")),
+                ..LiveOptions::default()
+            }))
+        );
+        assert!(parse_cli_args(["--telemetry-dir".to_owned()]).is_err());
+        assert!(parse_cli_args(["--telemetry-dir=".to_owned()]).is_err());
+        assert!(parse_cli_args([
+            "--clap-probe=/tmp/a.clap".to_owned(),
+            "--telemetry-stdout".to_owned(),
+        ])
+        .is_err());
         assert_eq!(parse_cli_args(["--help".to_owned()]), Ok(CliAction::Help));
         assert_eq!(parse_cli_args(["-h".to_owned()]), Ok(CliAction::Help));
         assert_eq!(

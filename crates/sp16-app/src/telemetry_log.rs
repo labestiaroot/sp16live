@@ -1,0 +1,786 @@
+#![forbid(unsafe_code)]
+
+//! Non-blocking USB/SSH live telemetry logger for SP16:LIVE v3.
+//!
+//! Architecture:
+//! - RT Core 3 / Core 2 producers push fixed-size `TelemetryRecord` values into a
+//!   preallocated bounded `TelemetryChannel` (`sync_channel(512)`). `try_push()`
+//!   never blocks and never allocates on the heap; overflow records are dropped
+//!   and counted atomically in `dropped_records`.
+//! - Off-RT Core 0 drains records via `TelemetryWriter` into rotating JSONL files
+//!   (`sp16live-0.jsonl`..`sp16live-4.jsonl`) and/or `stdout` (`--telemetry-stdout`).
+//! - Strict `ZERO-FLASH` path validation refuses `/dev/mtd*`, `/dev/ubi*`,
+//!   `/dev/mmcblk0*`, `/boot`, `/sys`, and `/proc`.
+//! - Read-only or unmounted storage fails closed (`io_errors` incremented, zero panics).
+
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Default bounded channel capacity (preallocated ring, zero alloc on `try_push`).
+pub const TELEMETRY_CHANNEL_CAP: usize = 512;
+/// Default maximum bytes per rotating JSONL log file (2 MiB).
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Default maximum number of rotated JSONL files (`sp16live-0.jsonl`..`sp16live-4.jsonl`).
+pub const DEFAULT_MAX_FILES: u32 = 5;
+
+#[allow(dead_code)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum TelemetryKind {
+    AudioTick,
+    Xrun,
+    MidiEvent,
+    PanelEvent,
+    ThermalRam,
+    Boot,
+    Crash,
+    HilProbe,
+}
+
+impl fmt::Display for TelemetryKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AudioTick => f.write_str("AudioTick"),
+            Self::Xrun => f.write_str("Xrun"),
+            Self::MidiEvent => f.write_str("MidiEvent"),
+            Self::PanelEvent => f.write_str("PanelEvent"),
+            Self::ThermalRam => f.write_str("ThermalRam"),
+            Self::Boot => f.write_str("Boot"),
+            Self::Crash => f.write_str("Crash"),
+            Self::HilProbe => f.write_str("HilProbe"),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct TelemetryRecord {
+    pub ts_us: u64,
+    pub kind: TelemetryKind,
+    pub dsp_load_pct: u8,
+    pub xrun_count: u32,
+    pub temp_mc: u16,
+    pub ram_used_mib: u16,
+    pub active_voices: u8,
+    pub code: u32,
+    pub detail: [u8; 64],
+    pub detail_len: u8,
+}
+
+impl Default for TelemetryRecord {
+    fn default() -> Self {
+        Self {
+            ts_us: 0,
+            kind: TelemetryKind::AudioTick,
+            dsp_load_pct: 0,
+            xrun_count: 0,
+            temp_mc: 0,
+            ram_used_mib: 0,
+            active_voices: 0,
+            code: 0,
+            detail: [0; 64],
+            detail_len: 0,
+        }
+    }
+}
+
+impl TelemetryRecord {
+    /// Creates a record stamped with the current UNIX microsecond clock.
+    pub fn now(kind: TelemetryKind) -> Self {
+        Self {
+            ts_us: current_unix_us(),
+            kind,
+            ..Self::default()
+        }
+    }
+
+    /// Copies up to 64 UTF-8 bytes into the fixed inline `detail` buffer (zero heap alloc).
+    pub fn with_detail(mut self, text: &str) -> Self {
+        let bytes = text.as_bytes();
+        let len = bytes.len().min(self.detail.len());
+        self.detail[..len].copy_from_slice(&bytes[..len]);
+        self.detail_len = len as u8;
+        self
+    }
+
+    /// Returns the active detail slice clamped to `0..=64`.
+    pub fn detail_bytes(&self) -> &[u8] {
+        let len = usize::from(self.detail_len).min(self.detail.len());
+        &self.detail[..len]
+    }
+
+    /// Serializes the record as a single newline-terminated JSONL line (no serde dependency).
+    #[allow(clippy::wrong_self_convention)]
+    pub fn to_json_line(&self) -> String {
+        let detail_raw = String::from_utf8_lossy(self.detail_bytes());
+        let mut detail_escaped = String::with_capacity(detail_raw.len() + 8);
+        for ch in detail_raw.chars() {
+            match ch {
+                '"' => detail_escaped.push_str("\\\""),
+                '\\' => detail_escaped.push_str("\\\\"),
+                '\n' => detail_escaped.push_str("\\n"),
+                '\r' => detail_escaped.push_str("\\r"),
+                '\t' => detail_escaped.push_str("\\t"),
+                c if (c as u32) < 0x20 => {
+                    let _ = fmt::write(&mut detail_escaped, format_args!("\\u{:04x}", c as u32));
+                }
+                c => detail_escaped.push(c),
+            }
+        }
+
+        format!(
+            "{{\"ts_us\":{},\"kind\":\"{}\",\"dsp_load_pct\":{},\"xrun_count\":{},\"temp_mc\":{},\"ram_used_mib\":{},\"active_voices\":{},\"code\":{},\"detail\":\"{}\"}}\n",
+            self.ts_us,
+            self.kind,
+            self.dsp_load_pct,
+            self.xrun_count,
+            self.temp_mc,
+            self.ram_used_mib,
+            self.active_voices,
+            self.code,
+            detail_escaped,
+        )
+    }
+}
+
+/// Cloneable RT-safe sender half of a [`TelemetryChannel`].
+#[derive(Clone, Debug)]
+pub struct TelemetrySender {
+    tx: SyncSender<TelemetryRecord>,
+    dropped_records: Arc<AtomicU64>,
+}
+
+impl TelemetrySender {
+    /// Non-blocking push. Never allocates; increments `dropped_records` on overflow.
+    #[inline]
+    pub fn try_push(&self, record: TelemetryRecord) -> bool {
+        match self.tx.try_send(record) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                self.dropped_records.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    /// Total number of records dropped due to channel saturation or disconnect.
+    #[allow(dead_code)]
+    #[inline]
+    pub fn dropped_records(&self) -> u64 {
+        self.dropped_records.load(Ordering::Relaxed)
+    }
+}
+
+/// Off-RT receiver half of a [`TelemetryChannel`].
+pub struct TelemetryReceiver {
+    rx: Receiver<TelemetryRecord>,
+    dropped_records: Arc<AtomicU64>,
+}
+
+impl TelemetryReceiver {
+    /// Non-blocking pop of one queued record.
+    #[inline]
+    pub fn try_pop(&self) -> Option<TelemetryRecord> {
+        match self.rx.try_recv() {
+            Ok(rec) => Some(rec),
+            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => None,
+        }
+    }
+
+    /// Total number of records dropped by senders.
+    #[inline]
+    pub fn dropped_records(&self) -> u64 {
+        self.dropped_records.load(Ordering::Relaxed)
+    }
+}
+
+/// Preallocated bounded telemetry channel (`sync_channel(512)`) with atomic drop tracking.
+pub struct TelemetryChannel {
+    tx: SyncSender<TelemetryRecord>,
+    rx: Receiver<TelemetryRecord>,
+    dropped_records: Arc<AtomicU64>,
+}
+
+impl TelemetryChannel {
+    /// Creates a bounded channel with the default [`TELEMETRY_CHANNEL_CAP`] (`512`) slots.
+    pub fn new() -> Self {
+        Self::with_capacity(TELEMETRY_CHANNEL_CAP)
+    }
+
+    /// Creates a bounded channel with `capacity` preallocated slots (clamped to `>= 1`).
+    pub fn with_capacity(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        let (tx, rx) = mpsc::sync_channel(cap);
+        Self {
+            tx,
+            rx,
+            dropped_records: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Returns a cloneable RT-safe sender handle.
+    #[allow(dead_code)]
+    pub fn sender(&self) -> TelemetrySender {
+        TelemetrySender {
+            tx: self.tx.clone(),
+            dropped_records: Arc::clone(&self.dropped_records),
+        }
+    }
+
+    /// Splits the channel into `(TelemetrySender, TelemetryReceiver)` halves.
+    pub fn split(self) -> (TelemetrySender, TelemetryReceiver) {
+        let sender = TelemetrySender {
+            tx: self.tx,
+            dropped_records: Arc::clone(&self.dropped_records),
+        };
+        let receiver = TelemetryReceiver {
+            rx: self.rx,
+            dropped_records: self.dropped_records,
+        };
+        (sender, receiver)
+    }
+
+    /// Non-blocking push. Never allocates; increments `dropped_records` on overflow.
+    #[allow(dead_code)]
+    #[inline]
+    pub fn try_push(&self, record: TelemetryRecord) -> bool {
+        match self.tx.try_send(record) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                self.dropped_records.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    /// Non-blocking pop.
+    #[allow(dead_code)]
+    #[inline]
+    pub fn try_pop(&self) -> Option<TelemetryRecord> {
+        match self.rx.try_recv() {
+            Ok(rec) => Some(rec),
+            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => None,
+        }
+    }
+
+    /// Total number of records dropped on overflow.
+    #[allow(dead_code)]
+    #[inline]
+    pub fn dropped_records(&self) -> u64 {
+        self.dropped_records.load(Ordering::Relaxed)
+    }
+}
+
+impl Default for TelemetryChannel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Validates a telemetry output directory against the `ZERO-FLASH` hardware invariant.
+///
+/// Refuses `/dev/mtd*`, `/dev/ubi*`, `/dev/mmcblk0*`, `/boot`, `/sys`, `/proc`,
+/// and empty paths.
+pub fn validate_telemetry_dir(path: &Path) -> Result<(), &'static str> {
+    if path.as_os_str().is_empty() {
+        return Err("telemetry directory path is empty");
+    }
+
+    let Some(raw) = path.to_str() else {
+        return Err("telemetry directory path is not valid UTF-8");
+    };
+
+    const FORBIDDEN_RAW_PREFIXES: &[&str] = &[
+        "/dev/mtd",
+        "/dev/ubi",
+        "/dev/mmcblk0",
+        "/dev/subucom_spi0.0",
+        "/dev/ttymxc1",
+        "/dev/watchdog",
+        "/dev/mem",
+    ];
+    for prefix in FORBIDDEN_RAW_PREFIXES {
+        if raw.starts_with(prefix) {
+            return Err("telemetry directory violates ZERO-FLASH / forbidden device prefix");
+        }
+    }
+
+    const FORBIDDEN_DIRS: &[&str] = &["/boot", "/sys", "/proc"];
+    for dir in FORBIDDEN_DIRS {
+        if path.starts_with(dir) {
+            return Err("telemetry directory violates ZERO-FLASH (/boot, /sys, /proc forbidden)");
+        }
+    }
+
+    Ok(())
+}
+
+/// Live snapshot of [`TelemetryWriter`] health and counters.
+#[allow(dead_code)]
+#[derive(Clone, Eq, PartialEq, Debug, Default)]
+pub struct TelemetryStatus {
+    pub enabled: bool,
+    pub usb_ready: bool,
+    pub written_records: u64,
+    pub dropped_records: u64,
+    pub io_errors: u64,
+    pub rotated_files: u32,
+    pub active_path: String,
+}
+
+/// Off-RT rotating JSONL file writer and optional live SSH stdout streamer.
+pub struct TelemetryWriter {
+    rx: TelemetryReceiver,
+    dir: Option<PathBuf>,
+    max_file_bytes: u64,
+    max_files: u32,
+    stdout_stream: bool,
+    file: Option<BufWriter<File>>,
+    current_file_bytes: u64,
+    current_file_index: u32,
+    usb_ready: bool,
+    written_records: u64,
+    io_errors: u64,
+    rotated_files: u32,
+    active_path: String,
+}
+
+impl TelemetryWriter {
+    /// Creates a new off-RT telemetry writer.
+    ///
+    /// - Returns `Err` if `dir` is `Some(path)` and fails [`validate_telemetry_dir`] (`ZERO-FLASH`).
+    /// - If `dir` is valid but unmounted or read-only, succeeds in fail-closed mode
+    ///   (`usb_ready = false`, `io_errors = 1`, zero panics).
+    pub fn new(
+        rx: TelemetryReceiver,
+        dir: Option<PathBuf>,
+        max_file_bytes: u64,
+        max_files: u32,
+        stdout_stream: bool,
+    ) -> Result<Self, &'static str> {
+        let max_file_bytes = max_file_bytes.max(128);
+        let max_files = max_files.max(1);
+
+        if let Some(ref path) = dir {
+            validate_telemetry_dir(path)?;
+        }
+
+        let mut writer = Self {
+            rx,
+            dir,
+            max_file_bytes,
+            max_files,
+            stdout_stream,
+            file: None,
+            current_file_bytes: 0,
+            current_file_index: 0,
+            usb_ready: false,
+            written_records: 0,
+            io_errors: 0,
+            rotated_files: 0,
+            active_path: String::new(),
+        };
+
+        if writer.dir.is_some() && writer.open_index(0).is_err() {
+            writer.usb_ready = false;
+            writer.io_errors = writer.io_errors.saturating_add(1);
+        }
+
+        Ok(writer)
+    }
+
+    fn open_index(&mut self, index: u32) -> io::Result<()> {
+        let Some(ref dir) = self.dir else {
+            return Ok(());
+        };
+        fs::create_dir_all(dir)?;
+        let path = dir.join(format!("sp16live-{index}.jsonl"));
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)?;
+        self.file = Some(BufWriter::new(file));
+        self.current_file_index = index;
+        self.current_file_bytes = 0;
+        self.usb_ready = true;
+        self.active_path = path.to_string_lossy().into_owned();
+        Ok(())
+    }
+
+    fn rotate_file(&mut self) -> io::Result<()> {
+        if let Some(ref mut f) = self.file {
+            let _ = f.flush();
+        }
+        self.file = None;
+        let next_index = (self.current_file_index + 1) % self.max_files;
+        self.open_index(next_index)?;
+        self.rotated_files = self.rotated_files.saturating_add(1);
+        Ok(())
+    }
+
+    fn write_record(&mut self, record: &TelemetryRecord) -> bool {
+        let line = record.to_json_line();
+        let bytes = line.as_bytes();
+        let byte_len = bytes.len() as u64;
+        let mut wrote_any = false;
+
+        if self.dir.is_some() {
+            if self.file.is_none() && self.open_index(self.current_file_index).is_err() {
+                self.usb_ready = false;
+                self.io_errors = self.io_errors.saturating_add(1);
+            }
+
+            if self.file.is_some()
+                && self.current_file_bytes > 0
+                && self.current_file_bytes.saturating_add(byte_len) > self.max_file_bytes
+                && self.rotate_file().is_err()
+            {
+                self.usb_ready = false;
+                self.io_errors = self.io_errors.saturating_add(1);
+            }
+
+            if let Some(ref mut f) = self.file {
+                match f.write_all(bytes).and_then(|()| f.flush()) {
+                    Ok(()) => {
+                        self.current_file_bytes = self.current_file_bytes.saturating_add(byte_len);
+                        self.usb_ready = true;
+                        wrote_any = true;
+                    }
+                    Err(_) => {
+                        self.file = None;
+                        self.usb_ready = false;
+                        self.io_errors = self.io_errors.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        if self.stdout_stream {
+            let stdout = io::stdout();
+            let mut lock = stdout.lock();
+            match lock.write_all(bytes).and_then(|()| lock.flush()) {
+                Ok(()) => {
+                    wrote_any = true;
+                }
+                Err(_) => {
+                    self.io_errors = self.io_errors.saturating_add(1);
+                }
+            }
+        }
+
+        wrote_any
+    }
+
+    /// Drains all currently queued records off-RT. Returns the number of records written.
+    pub fn drain(&mut self) -> u64 {
+        let mut written_now: u64 = 0;
+        while let Some(record) = self.rx.try_pop() {
+            if self.write_record(&record) {
+                self.written_records = self.written_records.saturating_add(1);
+                written_now = written_now.saturating_add(1);
+            }
+        }
+        written_now
+    }
+
+    /// Returns a snapshot of current telemetry writer status and counters.
+    #[allow(dead_code)]
+    pub fn status(&self) -> TelemetryStatus {
+        TelemetryStatus {
+            enabled: self.dir.is_some() || self.stdout_stream,
+            usb_ready: self.usb_ready,
+            written_records: self.written_records,
+            dropped_records: self.rx.dropped_records(),
+            io_errors: self.io_errors,
+            rotated_files: self.rotated_files,
+            active_path: self.active_path.clone(),
+        }
+    }
+
+    /// Atomically writes a crash dump (`crash-<ts>.log`) into `dir` using a temp file + rename.
+    ///
+    /// Refuses `ZERO-FLASH` paths with `ErrorKind::PermissionDenied`.
+    #[allow(dead_code)]
+    pub fn write_crash_dump(dir: &Path, reason: &str, snapshot: &str) -> io::Result<PathBuf> {
+        if let Err(msg) = validate_telemetry_dir(dir) {
+            return Err(io::Error::new(ErrorKind::PermissionDenied, msg));
+        }
+
+        fs::create_dir_all(dir)?;
+        let ts = current_unix_us();
+        let final_path = dir.join(format!("crash-{ts}.log"));
+        let tmp_path = dir.join(format!("crash-{ts}.tmp"));
+
+        {
+            let mut tmp_file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            writeln!(tmp_file, "ts_us: {ts}")?;
+            writeln!(tmp_file, "reason: {reason}")?;
+            writeln!(tmp_file, "snapshot: {snapshot}")?;
+            tmp_file.flush()?;
+            tmp_file.sync_all()?;
+        }
+
+        fs::rename(&tmp_path, &final_path)?;
+        Ok(final_path)
+    }
+}
+
+fn current_unix_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros().min(u128::from(u64::MAX)) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicU64;
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let pid = std::process::id();
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("sp16live_telemetry_{tag}_{pid}_{seq}"))
+    }
+
+    #[test]
+    fn bounded_channel_push_pop_and_overflow_drop_counting() {
+        let ch = TelemetryChannel::with_capacity(8);
+        for i in 0..8u64 {
+            let rec = TelemetryRecord {
+                ts_us: i,
+                kind: TelemetryKind::AudioTick,
+                dsp_load_pct: (i * 10) as u8,
+                ..TelemetryRecord::default()
+            };
+            assert!(ch.try_push(rec), "push {i} within capacity must succeed");
+        }
+        assert_eq!(ch.dropped_records(), 0);
+
+        for i in 8..13u64 {
+            let rec = TelemetryRecord {
+                ts_us: i,
+                kind: TelemetryKind::Xrun,
+                ..TelemetryRecord::default()
+            };
+            assert!(!ch.try_push(rec), "push {i} beyond capacity must drop");
+        }
+        assert_eq!(ch.dropped_records(), 5);
+
+        for expected in 0..8u64 {
+            let popped = ch.try_pop();
+            assert!(popped.is_some());
+            if let Some(rec) = popped {
+                assert_eq!(rec.ts_us, expected);
+                assert_eq!(rec.kind, TelemetryKind::AudioTick);
+            }
+        }
+        assert!(ch.try_pop().is_none());
+    }
+
+    #[test]
+    fn telemetry_record_jsonl_format_and_escaping() {
+        let rec = TelemetryRecord {
+            ts_us: 1_234_567,
+            kind: TelemetryKind::Xrun,
+            dsp_load_pct: 42,
+            xrun_count: 5,
+            temp_mc: 45_200,
+            ram_used_mib: 128,
+            active_voices: 8,
+            code: 0x1A2B,
+            detail: [0; 64],
+            detail_len: 0,
+        }
+        .with_detail("alsa \"ak4458\"\nrecover");
+
+        let line = rec.to_json_line();
+        assert!(line.ends_with('\n'), "JSONL line must end with newline");
+        assert_eq!(
+            line.matches('\n').count(),
+            1,
+            "JSONL must be single-line terminated"
+        );
+        assert!(line.contains("\"ts_us\":1234567"));
+        assert!(line.contains("\"kind\":\"Xrun\""));
+        assert!(line.contains("\"dsp_load_pct\":42"));
+        assert!(line.contains("\"xrun_count\":5"));
+        assert!(line.contains("\"temp_mc\":45200"));
+        assert!(line.contains("\"ram_used_mib\":128"));
+        assert!(line.contains("\"active_voices\":8"));
+        assert!(line.contains("\"code\":6699"));
+        assert!(line.contains("\"detail\":\"alsa \\\"ak4458\\\"\\nrecover\""));
+    }
+
+    #[test]
+    fn telemetry_writer_rotates_and_caps_max_files() {
+        let dir = unique_temp_dir("rotate");
+        let (tx, rx) = TelemetryChannel::with_capacity(64).split();
+        let writer_res = TelemetryWriter::new(rx, Some(dir.clone()), 180, 3, false);
+        assert!(writer_res.is_ok());
+        if let Ok(mut writer) = writer_res {
+            for i in 0..20u64 {
+                let rec = TelemetryRecord {
+                    ts_us: 1000 + i,
+                    kind: TelemetryKind::ThermalRam,
+                    dsp_load_pct: 25,
+                    temp_mc: 48_000,
+                    ram_used_mib: 210,
+                    ..TelemetryRecord::default()
+                }
+                .with_detail("tick");
+                assert!(tx.try_push(rec));
+            }
+
+            let written = writer.drain();
+            assert_eq!(written, 20);
+
+            let st = writer.status();
+            assert!(st.enabled);
+            assert!(st.usb_ready);
+            assert_eq!(st.written_records, 20);
+            assert_eq!(st.io_errors, 0);
+            assert!(
+                st.rotated_files >= 3,
+                "expected multiple rotations, got {}",
+                st.rotated_files
+            );
+
+            let read_dir_res = fs::read_dir(&dir);
+            assert!(read_dir_res.is_ok());
+            if let Ok(entries) = read_dir_res {
+                let files: Vec<_> = entries.filter_map(Result::ok).collect();
+                assert!(
+                    files.len() <= 3,
+                    "file count {} must not exceed max_files=3",
+                    files.len()
+                );
+            }
+            assert!(dir.join("sp16live-0.jsonl").exists());
+            assert!(dir.join("sp16live-1.jsonl").exists());
+            assert!(dir.join("sp16live-2.jsonl").exists());
+            assert!(!dir.join("sp16live-3.jsonl").exists());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_flash_path_rejection() {
+        for forbidden in [
+            "/dev/mtd",
+            "/dev/mtd0",
+            "/dev/mtdblock0",
+            "/dev/ubi0",
+            "/dev/mmcblk0",
+            "/dev/mmcblk0p1",
+            "/boot",
+            "/boot/logs",
+            "/sys/class/backlight",
+            "/proc/sys",
+            "",
+        ] {
+            assert!(
+                validate_telemetry_dir(Path::new(forbidden)).is_err(),
+                "forbidden path '{forbidden}' must be rejected"
+            );
+            let (_, rx) = TelemetryChannel::with_capacity(4).split();
+            assert!(
+                TelemetryWriter::new(rx, Some(PathBuf::from(forbidden)), 1024, 2, false).is_err(),
+                "TelemetryWriter::new must reject '{forbidden}'"
+            );
+        }
+
+        assert!(validate_telemetry_dir(Path::new("/tmp/sp16live-logs")).is_ok());
+        assert!(validate_telemetry_dir(Path::new("/mnt/usb/sp16live/logs")).is_ok());
+    }
+
+    #[test]
+    fn read_only_dir_fails_closed_without_panic() {
+        let dir = unique_temp_dir("readonly");
+        assert!(fs::create_dir_all(&dir).is_ok());
+        assert!(fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).is_ok());
+
+        let (tx, rx) = TelemetryChannel::with_capacity(8).split();
+        let writer_res = TelemetryWriter::new(rx, Some(dir.clone()), 1024, 2, false);
+        assert!(writer_res.is_ok());
+        if let Ok(mut writer) = writer_res {
+            let initial = writer.status();
+            assert!(!initial.usb_ready);
+            assert!(initial.io_errors >= 1);
+
+            assert!(tx.try_push(TelemetryRecord::now(TelemetryKind::Boot).with_detail("ro-test")));
+            let written = writer.drain();
+            assert_eq!(written, 0);
+
+            let after = writer.status();
+            assert!(!after.usb_ready);
+            assert!(after.io_errors >= 2);
+        }
+
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crash_dump_writes_atomically_and_rejects_zero_flash() {
+        assert!(
+            TelemetryWriter::write_crash_dump(Path::new("/dev/mtd0"), "fault", "snap").is_err()
+        );
+
+        let dir = unique_temp_dir("crash");
+        let dump_res = TelemetryWriter::write_crash_dump(&dir, "SIGABRT", "dsp=44% ram=210MiB");
+        assert!(dump_res.is_ok());
+        if let Ok(path) = dump_res {
+            assert!(path.exists());
+            let name_opt = path.file_name().and_then(|n| n.to_str());
+            assert!(name_opt.is_some());
+            if let Some(name) = name_opt {
+                assert!(name.starts_with("crash-"));
+                assert!(name.ends_with(".log"));
+            }
+
+            let content_res = fs::read_to_string(&path);
+            assert!(content_res.is_ok());
+            if let Ok(content) = content_res {
+                assert!(content.contains("reason: SIGABRT"));
+                assert!(content.contains("snapshot: dsp=44% ram=210MiB"));
+            }
+
+            let read_dir_res = fs::read_dir(&dir);
+            assert!(read_dir_res.is_ok());
+            if let Ok(entries) = read_dir_res {
+                let tmp_leftovers = entries
+                    .filter_map(Result::ok)
+                    .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"))
+                    .count();
+                assert_eq!(tmp_leftovers, 0);
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn telemetry_kind_display_covers_all_variants() {
+        assert_eq!(TelemetryKind::AudioTick.to_string(), "AudioTick");
+        assert_eq!(TelemetryKind::Xrun.to_string(), "Xrun");
+        assert_eq!(TelemetryKind::MidiEvent.to_string(), "MidiEvent");
+        assert_eq!(TelemetryKind::PanelEvent.to_string(), "PanelEvent");
+        assert_eq!(TelemetryKind::ThermalRam.to_string(), "ThermalRam");
+        assert_eq!(TelemetryKind::Boot.to_string(), "Boot");
+        assert_eq!(TelemetryKind::Crash.to_string(), "Crash");
+        assert_eq!(TelemetryKind::HilProbe.to_string(), "HilProbe");
+    }
+}
