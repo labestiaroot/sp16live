@@ -39,6 +39,7 @@ jobs:
           DIFF_BASE: ${{ inputs.diff_base }}
         run: |
           set -euo pipefail
+          ulimit -c 0
           ARGS=(
             mutants
             --no-shuffle

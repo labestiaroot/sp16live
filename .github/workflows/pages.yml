@@ -29,13 +29,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify site/ entrypoints exist
+      - name: Verify site/ entrypoints and screenshots exist
         run: |
           set -euo pipefail
           test -f site/index.html
           test -f site/docs.html
           test -f site/styles.css
           test -f site/app.js
+          for png in $(grep -oE 'assets/screenshots/[A-Za-z0-9._-]+\.png' site/index.html | sort -u); do
+            test -s "site/${png}" || { echo "MISSING/EMPTY: site/${png}"; exit 1; }
+          done
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
