@@ -1304,6 +1304,9 @@ struct ModelAudioBridge {
     wave_resample_armed: bool,
     analog_limiter: bool,
     midi_pass: bool,
+    arm_mute_armed: bool,
+    staged_rack_mask: u16,
+    staged_track_masks: [u16; RACK_COUNT],
 }
 
 fn hash_track_pattern(pat: &sp16_model::TrackPatternData) -> u64 {
@@ -1728,6 +1731,7 @@ impl ModelAudioBridge {
         let knobs = core::array::from_fn(|i| model.knobs()[i].value);
         let gb = model.global_buses();
         let arr = model.arranger();
+        let latch = model.arm_mute_latch();
 
         Self {
             playing: model.is_playing(),
@@ -1767,6 +1771,9 @@ impl ModelAudioBridge {
             wave_resample_armed: model.wave_edit().resample_armed,
             analog_limiter: model.config().analog_limiter,
             midi_pass: model.config().midi_pass,
+            arm_mute_armed: latch.armed,
+            staged_rack_mask: latch.staged_rack_toggle_mask,
+            staged_track_masks: latch.staged_track_toggle_masks,
         }
     }
 
@@ -1961,7 +1968,47 @@ impl ModelAudioBridge {
             });
         }
 
-        // 5. All 16 Racks + 256 Tracks (mix, sends, routes, ADSR, LFO, ModMatrix, FX, Stretch, Patterns).
+        // 5. Arm Mute Latch staging -> Core 3 RT (quantized bar-boundary atomic mute commits).
+        let latch = model.arm_mute_latch();
+        if latch.armed != self.arm_mute_armed {
+            self.arm_mute_armed = latch.armed;
+            let _ = cmd_ring.try_push(RtCommand::ArmMuteLatch { armed: latch.armed });
+        }
+        if latch.armed {
+            let rack_diff = latch.staged_rack_toggle_mask ^ self.staged_rack_mask;
+            if rack_diff != 0 {
+                self.staged_rack_mask = latch.staged_rack_toggle_mask;
+                for r_idx in 0..RACK_COUNT {
+                    if (rack_diff & (1u16 << r_idx)) != 0 {
+                        if let Some(rack) = RackId::new(r_idx as u8) {
+                            let _ = cmd_ring.try_push(RtCommand::StageRackMute { rack });
+                        }
+                    }
+                }
+            }
+            for r_idx in 0..RACK_COUNT {
+                let diff = latch.staged_track_toggle_masks[r_idx] ^ self.staged_track_masks[r_idx];
+                if diff == 0 {
+                    continue;
+                }
+                self.staged_track_masks[r_idx] = latch.staged_track_toggle_masks[r_idx];
+                if let Some(rack) = RackId::new(r_idx as u8) {
+                    for t_idx in 0..TRACK_COUNT {
+                        if (diff & (1u16 << t_idx)) != 0 {
+                            if let Some(track) = TrackId::new(t_idx as u8) {
+                                let _ =
+                                    cmd_ring.try_push(RtCommand::StageTrackMute { rack, track });
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            self.staged_rack_mask = 0;
+            self.staged_track_masks = [0; RACK_COUNT];
+        }
+
+        // 6. All 16 Racks + 256 Tracks (mix, sends, routes, ADSR, LFO, ModMatrix, FX, Stretch, Patterns).
         let launch_scope = match model.pattern_launch_scope() {
             ModelLaunchScope::All => SeqLaunchScope::All,
             ModelLaunchScope::Rack => SeqLaunchScope::Rack(self.focused_rack),
@@ -7344,6 +7391,44 @@ mod tests {
                 t * 3
             );
         }
+    }
+
+    #[test]
+    fn model_audio_bridge_syncs_arm_mute_latch_staging_to_core3_rt() {
+        let mut model = AppModel::new();
+        let mut bridge = ModelAudioBridge::from_model(&model);
+        let cmd_ring = RtRing::<RtCommand, 256>::new();
+        let ctrl_chan = AudioControlChannel::new();
+        let clap_reg = BTreeMap::new();
+        let dac_target = AtomicU32::new(512);
+
+        let r0 = RackId::ZERO;
+        let r1 = RackId::from_const(1);
+        let t3 = TrackId::from_const(3);
+
+        model.dispatch(Command::ArmMuteEnter);
+        bridge.sync_diff(&model, &cmd_ring, &ctrl_chan, &clap_reg, &dac_target, true);
+
+        let mut engine = AudioEngine::new();
+        ctrl_chan.drain_into(&mut engine);
+        while let Some(cmd) = cmd_ring.try_pop() {
+            engine.apply_command(cmd);
+        }
+        assert!(
+            engine.seq.arm_mute.armed,
+            "ArmMuteLatch(armed=true) must reach Core 3 RT"
+        );
+
+        model.dispatch(Command::ArmMuteToggleRack(r0));
+        model.dispatch(Command::ArmMuteToggleTrack(r1, t3));
+        bridge.sync_diff(&model, &cmd_ring, &ctrl_chan, &clap_reg, &dac_target, true);
+
+        ctrl_chan.drain_into(&mut engine);
+        while let Some(cmd) = cmd_ring.try_pop() {
+            engine.apply_command(cmd);
+        }
+        assert_eq!(engine.seq.arm_mute.staged_rack_mute_mask, 1);
+        assert_eq!(engine.seq.arm_mute.staged_track_mute_mask[1], 1 << 3);
     }
 
     #[test]

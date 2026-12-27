@@ -28,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `MOD-02`: Replaced 1-byte placeholder `MemoryBudget` reservations with truthful long-lived preallocated pool footprints (`Ui 4 MiB`, `Fx 12 MiB`, `Clap 8 MiB`, `Undo 8 MiB`, `Core 8 MiB`, `Import 4 MiB`) inside the `832 MiB` App ceiling, leaving headroom for `SamplePool` + dynamic CLAP loads.
   - `PDJ-03`: Pro DJ Link KeepAlive now sends to the directed subnet broadcast address derived from `eth0` IP + netmask (`169.254.16.16/16 -> 169.254.255.255`, `255.255.255.255` fallback) alongside `255.255.255.255`, with pure `/proc/net/route` netmask and directed-broadcast unit tests; no `unsafe` added (`#![forbid(unsafe_code)]` intact).
 - **Nightly Hardening & Governance Docs**: Added `.github/workflows/nightly-hardening.yml` (hygiene, 16-rack `rt-audit` soak, ARMv7 QEMU NEON, `cargo-audit`), `SECURITY.md`, `LICENSING.md`, `THIRD_PARTY.md`, and prominent Legal/Trademark non-affiliation disclaimers across `README.md`, `site/docs.html`, and `docs/USER-GUIDE.md`.
-- **Wave-2 Audit Closure (`PR #20–#26`):**
+- **Wave-2/Wave-3 Audit Closure (`PR #20–#29`):**
   - `PR #20`: Header active-pill exclusivity, live XY FX X/Y readout cards, Buses label dedup, and Sequencer/Motion toolbar polish.
   - `PR #21`: TrackMenu BAR clamp, Sampling STOP/status polish, and CLAP ABI exhaustive unit tests.
   - `PR #22`: Exhaustive Studio FX (EQ/Comp/Delay/Reverb/Limiter/Sidechain) and `sp16-hal-sys` 6.12 safety suites.
@@ -36,6 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `PR #24`: Deep bundle WAL/v1 migration and voice/sample_io/DiskStreamer edge suites.
   - `PR #25`: Arranger RT continuity/jump, TouchStrip UI + `User1`/`User2` multi-target routing, Preset delete/rename, ConfirmDialog flow, and RenderAudio navigation.
   - `PR #26`: Final six Wave-2 wiring items — Arranger `SHIFT+TAP` per-rack pattern cycling (G-11), independent audio beat-sync toggle with real detected-BPM/lock readout (G-14), honest `BUFFER SIZE SAVED · APPLIES ON NEXT START` toast (G-13), and Project modal selected-entry subtitle with prev/next cursor navigation + Save-As Package keyboard binding + import/export path toasts (G-05/G-07/G-08).
+  - `PR #27`: Exhaustive `live.rs` unit coverage for `handle_ui_effects`, project browser, storage lease FSM, Pro DJ Link, and thermal telemetry.
+  - `PR #28`: Wave-3 deep audit fixes (F1–F4, F6–F10, F12) across RT/audio/model/app plus `DiskStreamer` CI de-flake.
+  - `PR #29`: Final Wave-3 audit closure — F5 tie lookahead now extends only across unconditional 100%-probability Tie steps (conditional/probabilistic ties defer to emitted-step `extend_track_due`), and F11 `ArmMuteLatch` live staging now syncs from `ModelAudioBridge::sync_diff` to Core 3 RT for quantized bar-boundary atomic mute commits.
 
 ### Changed
 - **Mirror-Parity `800×480` UI Overhaul (Waves UI-1..UI-7 & Passes 1..12)**: Reworked `HOME` (Dual-Pane `16 Racks 4×4` + `16 Tracks 4×4`), `MIXER` (`Tracks`/`Racks`/`Split` `16T` top + `16R` bottom + `S-A/S-B/MST` + clean `MIXER AFS`), `BUSES (19)` (`16×3` matrix), `XY FX`, `TRACK MENU`, `DEVICE FX` (`Studio EQ` Bode hero + subtle FFT, `Studio Comp` Transfer/History/Meters, `Tape Delay` timeline + MIX), `MOD` (`ADSR`, `LFO` 3-col), `SEQUENCER 1..16`, `SAMPLING` (`AUTO TRIM/NORMALIZE/Z-CROSS` + real 44.1k waveform), `SONG ARRANGER` (right-edge `MST` stereo VU), and `UTILITY` (floating console frame with left-rail vector icons).

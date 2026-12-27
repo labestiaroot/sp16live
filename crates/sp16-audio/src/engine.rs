@@ -40,7 +40,7 @@ use sp16_dsp::{
 use sp16_seq::{
     gate_ticks_to_samples, ArrangerAdvanceEvent, ArrangerRtSection, NoteOffEvent, NoteOffScheduler,
     PatternData, RecPhase, RecordHitInput, ScaleEngine, SeqTrigger, SequencerGrid, StepEvent,
-    DEFAULT_BAR_LENGTH_TICKS, MAX_PENDING_NOTE_OFFS, MOTION_LANE_COUNT, PPQ,
+    TrigCondition, DEFAULT_BAR_LENGTH_TICKS, MAX_PENDING_NOTE_OFFS, MOTION_LANE_COUNT, PPQ,
 };
 
 use crate::clap::{ClapHostPool, ClapQuarantineLedger, ClapSlotBinding, ClapSlotRuntime};
@@ -2547,6 +2547,9 @@ impl AudioEngine {
             if !ev.effective_kind().is_tie() {
                 break;
             }
+            if ev.condition != TrigCondition::Always || ev.clamped_probability() < 100 {
+                break;
+            }
             let tie_gate = if ev.gate_ticks > 0 {
                 ev.gate_ticks
             } else {
@@ -4545,6 +4548,49 @@ mod b4b_tests {
             note_offs_total >= 1,
             "note must still release after the tied step finishes"
         );
+    }
+
+    #[test]
+    fn conditional_or_zero_probability_tie_does_not_extend_note() {
+        for (label, cond, prob) in [
+            ("zero_prob", TrigCondition::Always, 0u8),
+            ("fill_inactive", TrigCondition::Fill, 100u8),
+        ] {
+            let mut engine = AudioEngine::new();
+            let r0 = RackId::ZERO;
+            let t0 = TrackId::ZERO;
+            let mut pat = PatternData::new();
+            pat.set_length_steps(2);
+            let mut note = StepEvent::trigger(100);
+            note.gate_ticks = 240;
+            let mut tie = StepEvent::tie();
+            tie.gate_ticks = 240;
+            tie.condition = cond;
+            tie.probability = prob;
+            pat.set_step(StepIdx::from_const(0), note);
+            pat.set_step(StepIdx::from_const(1), tie);
+            engine.set_pattern_data(r0, t0, pat);
+            engine.apply_command(RtCommand::Play);
+
+            let mut note_offs_before_tie_end = 0usize;
+            let mut note_offs_total = 0usize;
+            for block in 0..220u32 {
+                let _ = engine.process_block();
+                while let Some(ev) = engine.pop_midi_out() {
+                    if matches!(ev, MidiOutEvent::NoteOff { .. }) {
+                        note_offs_total += 1;
+                        if block < 165 {
+                            note_offs_before_tie_end += 1;
+                        }
+                    }
+                }
+            }
+            assert!(
+                note_offs_before_tie_end >= 1,
+                "{label}: conditional/probabilistic tie must not extend initial note"
+            );
+            assert!(note_offs_total >= 1, "{label}: note must still release");
+        }
     }
 
     #[test]
