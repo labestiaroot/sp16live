@@ -12,7 +12,7 @@ use sp16_core::{LampFrame, ScreenId, TouchPoint};
 
 pub use msg::{
     update, update_ui, ActiveDrag, ClapGuiFrame, DragKind, DragTarget, GlobalBusId, HomeViewMode,
-    KeyboardTarget, MixerViewMode, SeqSubmode, SoftwareKeyboardState, TrackChainNode, UiEffects,
+    BusesTab, BusesView, BusesViewMode, BusesSubTab, BusesMode, BusesScreenTab, KeyboardTarget, MixerViewMode, SeqSubmode, SoftwareKeyboardState, TrackChainNode, UiEffects,
     UiMsg, UiState, UtilityStorageSubView,
 };
 pub use view::{view, view_ui, view_with_telemetry, FxVisualSnapshot, TelemetrySnapshot};

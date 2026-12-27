@@ -4,7 +4,7 @@
 
 use sp16_core::{
     PadMode, RackId, RackLayer, RawTouchSample, ScreenId, SoundTarget, SurfaceAction, TouchPoint,
-    TrackId, RACK_COUNT, TRACK_COUNT,
+    TrackId, XyFxMode, XyFxParams, XyFxTarget, RACK_COUNT, TRACK_COUNT,
 };
 use sp16_model::{
     AlsaBufferFrames, AppModel, AppSnapshot, BrowserSortOrder, BrowserStorageRoot, ChordMode,
@@ -130,7 +130,28 @@ pub enum MixerViewMode {
     Racks,
     /// Full-height surgical Focused Rack Tracks 1-16 faders.
     Tracks,
+    /// Prophet-6 AFS (analog filter drive/cutoff/resonance/routing).
+    Afs,
+    /// Prophet-6 AFS (analog filter drive/cutoff/resonance/routing) (alias).
+    AFS,
 }
+
+/// BUSES (19) sub-tab selector.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum BusesTab {
+    #[default]
+    Tracks,
+    Racks,
+    GlobalBuses,
+    Outputs,
+}
+
+/// Type aliases for BUSES (19) sub-tab selectors (compatibility).
+pub type BusesView = BusesTab;
+pub type BusesViewMode = BusesTab;
+pub type BusesSubTab = BusesTab;
+pub type BusesMode = BusesTab;
+pub type BusesScreenTab = BusesTab;
 
 /// Home / Perform sub-layout selector (`DualSplit` matches flagship dual-pane Racks+Tracks).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
@@ -215,6 +236,7 @@ pub enum DragKind {
     MotionCurveLane { lane: u8, page: u8 },
     TouchStripBar,
     BrowserListScroll,
+    XyFxPad,
 }
 
 /// Interactive drag-sensitive hit region emitted on `RenderPlan`.
@@ -230,6 +252,7 @@ pub struct ActiveDrag {
     pub rect: RectI16,
     pub kind: DragKind,
     pub last_y: u16,
+    pub down_y: u16,
 }
 
 /// Optional embedded RGBA8 frame pushed from a live CLAP plugin GUI window.
@@ -245,6 +268,17 @@ pub struct ClapGuiFrame {
 #[derive(Clone, PartialEq, Debug)]
 pub struct UiState {
     pub mixer_mode: MixerViewMode,
+    pub buses_tab: BusesTab,
+    pub buses_view: BusesTab,
+    pub buses_subtab: BusesTab,
+    pub buses_mode: BusesTab,
+    pub buses_screen_tab: BusesTab,
+    pub xy_fx_open: bool,
+    pub show_xy_fx: bool,
+    pub xy_fx_view: bool,
+    pub xy_fx_active: bool,
+    pub xy_fx_screen: bool,
+    pub xy_fx: XyFxParams,
     pub home_mode: HomeViewMode,
     pub seq_submode: SeqSubmode,
     pub seq_selected_step: u8,
@@ -277,6 +311,17 @@ impl UiState {
     pub fn new() -> Self {
         Self {
             mixer_mode: MixerViewMode::Split,
+            buses_tab: BusesTab::Tracks,
+            buses_view: BusesTab::Tracks,
+            buses_subtab: BusesTab::Tracks,
+            buses_mode: BusesTab::Tracks,
+            buses_screen_tab: BusesTab::Tracks,
+            xy_fx_open: false,
+            show_xy_fx: false,
+            xy_fx_view: false,
+            xy_fx_active: false,
+            xy_fx_screen: false,
+            xy_fx: XyFxParams::default(),
             home_mode: HomeViewMode::DualSplit,
             seq_submode: SeqSubmode::Steps,
             seq_selected_step: 0,
@@ -432,6 +477,39 @@ pub enum UiMsg {
     // --- M1/W2A Split-Screen Two-Layer 16-Ch Simultaneous Mixer & Arm Mute Latch ---
     SetMixerLevel(MixerLevel),
     SetMixerViewMode(MixerViewMode),
+    // BUSES (19) sub-tabs
+    SetBusesTab(BusesTab),
+    SetBusesView(BusesTab),
+    SetBusesViewMode(BusesTab),
+    SetBusesSubTab(BusesTab),
+    SetBusesMode(BusesTab),
+    SetBusesScreenTab(BusesTab),
+    SelectBusesTab(BusesTab),
+    SwitchBusesTab(BusesTab),
+    SetBusesTabIndex(usize),
+    // XY FX
+    SetXyFxMode(XyFxMode),
+    SetXyFxToggle {
+        hold: Option<bool>,
+        latch: Option<bool>,
+        strip_enabled: Option<bool>,
+        bypass: Option<bool>,
+        reverse: Option<bool>,
+        limiter: Option<bool>,
+    },
+    SetXyFxMix(f32),
+    SetXyFxTarget(XyFxTarget),
+    CycleXyFxMode,
+    CycleXyFxTarget,
+    OpenXyFx,
+    OpenXyFxScreen,
+    ShowXyFx,
+    SetXyFxOpen(bool),
+    SetXyFxView(bool),
+    SetXyFxActive(bool),
+    SetXyFxScreen(bool),
+    ToggleXyFx,
+    NavXyFx,
     ToggleRackMute(RackId),
     ToggleRackSolo(RackId),
     ToggleTrackSolo(TrackId),
@@ -673,6 +751,7 @@ pub fn update_ui(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffect
 }
 
 fn update_ui_inner(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects {
+    ui.xy_fx = *model.xy_fx();
     match msg {
         UiMsg::TouchDown(pt) => {
             let snap = model.snapshot();
@@ -687,6 +766,7 @@ fn update_ui_inner(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffe
                         rect: drag.rect,
                         kind: drag.kind,
                         last_y: pt.y,
+                        down_y: pt.y,
                     });
                     // Apply immediate drag response for direct-manipulation graphs/strips,
                     // while also letting tap hit-targets fire if matched.
@@ -734,6 +814,24 @@ fn update_ui_inner(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffe
                     }
                     return UiEffects::default();
                 }
+                if active.kind == DragKind::XyFxPad {
+                    let w = f32::from(active.rect.w.max(1));
+                    let h = f32::from(active.rect.h.max(1));
+                    let x = ((f32::from(pt.x) - f32::from(active.rect.x)) / w).clamp(0.0, 1.0);
+                    let y = ((f32::from(pt.y) - f32::from(active.rect.y)) / h).clamp(0.0, 1.0);
+                    model.dispatch(Command::SetXyFxPosition { x, y, touch: false });
+                    return UiEffects::default();
+                }
+                // 4 px deadzone: tapping a fader strip selects it without jumping its level.
+                let moved = (pt.y as i32 - active.down_y as i32).abs();
+                if moved < 4
+                    && matches!(
+                        active.kind,
+                        DragKind::RackFader(_) | DragKind::TrackFader { .. } | DragKind::GlobalBusFader(_)
+                    )
+                {
+                    return UiEffects::default();
+                }
                 apply_drag_point(model, ui, active.rect, active.kind, pt, false)
             } else {
                 UiEffects::default()
@@ -775,6 +873,11 @@ fn apply_drag_point(
     let norm_y_bottom_up = 1.0 - norm_y_top_down;
 
     match kind {
+        DragKind::XyFxPad => {
+            let x = norm_x;
+            let y = norm_y_top_down;
+            model.dispatch(Command::SetXyFxPosition { x, y, touch: true });
+        }
         DragKind::RackFader(rack) => {
             if !is_initial_down {
                 let vol = (norm_y_bottom_up * MAX_VOLUME).clamp(MIN_VOLUME, MAX_VOLUME);
@@ -1024,6 +1127,13 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.keyboard.open = false;
             ui.fx_presets_open = false;
             ui.active_drag = None;
+            if screen == ScreenId::FxBuses {
+                ui.xy_fx_open = false;
+                ui.show_xy_fx = false;
+                ui.xy_fx_view = false;
+                ui.xy_fx_active = false;
+                ui.xy_fx_screen = false;
+            }
             if screen == ScreenId::Home && ui.home_mode == HomeViewMode::PerfStrip {
                 ui.home_mode = if model.rack_layer_view() {
                     HomeViewMode::Racks4x4
@@ -1645,7 +1755,107 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                     model.dispatch(Command::SetMixerLevel(MixerLevel::RackTracks(rack)));
                 }
                 MixerViewMode::Split => {}
+                MixerViewMode::Afs | MixerViewMode::AFS => {}
             }
+        }
+        // BUSES (19) sub-tabs
+        UiMsg::SetBusesTab(tab)
+        | UiMsg::SetBusesView(tab)
+        | UiMsg::SetBusesViewMode(tab)
+        | UiMsg::SetBusesSubTab(tab)
+        | UiMsg::SetBusesMode(tab)
+        | UiMsg::SetBusesScreenTab(tab)
+        | UiMsg::SelectBusesTab(tab)
+        | UiMsg::SwitchBusesTab(tab) => {
+            ui.buses_tab = tab;
+            ui.buses_view = tab;
+            ui.buses_subtab = tab;
+            ui.buses_mode = tab;
+            ui.buses_screen_tab = tab;
+        }
+        UiMsg::SetBusesTabIndex(idx) => {
+            let tab = match idx % 4 {
+                0 => BusesTab::Tracks,
+                1 => BusesTab::Racks,
+                2 => BusesTab::GlobalBuses,
+                _ => BusesTab::Outputs,
+            };
+            ui.buses_tab = tab;
+            ui.buses_view = tab;
+            ui.buses_subtab = tab;
+            ui.buses_mode = tab;
+            ui.buses_screen_tab = tab;
+        }
+        // XY FX controls
+        UiMsg::SetXyFxMode(mode) => {
+            model.dispatch(Command::SetXyFxMode(mode));
+        }
+        UiMsg::SetXyFxToggle {
+            hold,
+            latch,
+            strip_enabled,
+            bypass,
+            reverse,
+            limiter,
+        } => {
+            model.dispatch(Command::SetXyFxToggle {
+                hold,
+                latch,
+                strip_enabled,
+                bypass,
+                reverse,
+                limiter,
+            });
+        }
+        UiMsg::SetXyFxMix(mix) => {
+            model.dispatch(Command::SetXyFxMix(mix));
+        }
+        UiMsg::SetXyFxTarget(target) => {
+            model.dispatch(Command::SetXyFxTarget(target));
+        }
+        UiMsg::CycleXyFxMode => {
+            let cur = model.xy_fx().mode;
+            let idx = XyFxMode::ALL.iter().position(|m| *m == cur).unwrap_or(0);
+            let next = XyFxMode::ALL[(idx + 1) % XyFxMode::ALL.len()];
+            model.dispatch(Command::SetXyFxMode(next));
+        }
+        UiMsg::CycleXyFxTarget => {
+            let next = match model.xy_fx().target {
+                XyFxTarget::Master => XyFxTarget::SendA,
+                XyFxTarget::SendA => XyFxTarget::SendB,
+                XyFxTarget::SendB => XyFxTarget::Track {
+                    rack: model.focus().focused_rack.get(),
+                    track: model.focus().selected_track.get(),
+                },
+                _ => XyFxTarget::Master,
+            };
+            model.dispatch(Command::SetXyFxTarget(next));
+        }
+        // XY FX screen toggles
+        UiMsg::OpenXyFx | UiMsg::OpenXyFxScreen | UiMsg::ShowXyFx | UiMsg::NavXyFx => {
+            ui.xy_fx_open = true;
+            ui.show_xy_fx = true;
+            ui.xy_fx_view = true;
+            ui.xy_fx_active = true;
+            ui.xy_fx_screen = true;
+        }
+        UiMsg::ToggleXyFx => {
+            let v = !ui.xy_fx_open;
+            ui.xy_fx_open = v;
+            ui.show_xy_fx = v;
+            ui.xy_fx_view = v;
+            ui.xy_fx_active = v;
+            ui.xy_fx_screen = v;
+        }
+        UiMsg::SetXyFxOpen(v)
+        | UiMsg::SetXyFxView(v)
+        | UiMsg::SetXyFxActive(v)
+        | UiMsg::SetXyFxScreen(v) => {
+            ui.xy_fx_open = v;
+            ui.show_xy_fx = v;
+            ui.xy_fx_view = v;
+            ui.xy_fx_active = v;
+            ui.xy_fx_screen = v;
         }
         UiMsg::ToggleRackMute(rack) => {
             if model.arm_mute_latch().armed {

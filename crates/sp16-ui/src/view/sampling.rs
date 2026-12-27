@@ -4,7 +4,7 @@
 use sp16_core::{RackId, ScreenId};
 use sp16_model::{AppSnapshot, FxSlotTarget, Prophet6Owner, TouchStripMode};
 
-use crate::msg::{DragKind, UiState};
+use crate::msg::{BusesTab, DragKind, UiState};
 use crate::theme::{
     format_freq_hz, rack_color, rack_color_dim, with_alpha, ACCENT_AMBER, ACCENT_BLUE,
     ACCENT_GREEN, ACCENT_RED, BG_CANVAS, BG_CARD_SEL, BG_GRAPH, BG_PANEL, BORDER_HAIRLINE,
@@ -531,8 +531,32 @@ pub(crate) fn render_fx_buses_body(
     b: &mut PlanBuilder,
     snap: &AppSnapshot,
     _telemetry: &TelemetrySnapshot,
+    ui: &UiState,
 ) {
     let buses = &snap.global_buses;
+
+    // BUSES (19) sub-tab bar (y = 52..92)
+    let tab_bar = RectI16::new(0, BODY_Y, SCREEN_W, 40);
+    b.fill(tab_bar, BG_PANEL);
+    b.fill(RectI16::new(0, BODY_Y + 39, SCREEN_W, 1), BORDER_HAIRLINE);
+    let tabs = [BusesTab::Tracks, BusesTab::Racks, BusesTab::GlobalBuses, BusesTab::Outputs];
+    let labels = ["Tracks", "Racks 1-16", "Global Buses", "Outputs"];
+    let tab_w: u16 = 196;
+    for (idx, (tab, label)) in tabs.iter().zip(labels.iter()).enumerate() {
+        let x = 4 + (idx as i16) * (tab_w as i16 + 4);
+        let active = ui.buses_tab == *tab
+            || ui.buses_view == *tab
+            || ui.buses_subtab == *tab
+            || ui.buses_mode == *tab
+            || ui.buses_screen_tab == *tab;
+        b.matte_button(
+            RectI16::new(x, BODY_Y, tab_w, 40),
+            *label,
+            active,
+            UiMsg::SetBusesTab(*tab),
+        );
+        b.add_compact_target(RectI16::new(x, BODY_Y, tab_w, 40), UiMsg::SetBusesTab(*tab));
+    }
     let r_id = snap.focus.focused_rack;
     let t_id = snap.focus.selected_track;
 
@@ -544,7 +568,7 @@ pub(crate) fn render_fx_buses_body(
     ];
 
     for (row_idx, (name, slots, kind)) in rows.iter().enumerate() {
-        let y = BODY_Y + 4 + (row_idx as i16) * 56;
+        let y = BODY_Y + 48 + (row_idx as i16) * 56;
         let row_rect = RectI16::new(4, y, 792, 52);
         b.fill_rounded(row_rect, 4, BG_PANEL);
         b.stroke_rounded(row_rect, 4, 1, BORDER_HAIRLINE);
@@ -574,9 +598,26 @@ pub(crate) fn render_fx_buses_body(
         }
     }
 
+    // CHAINS table: active FX slot chains with direct tap-to-edit on any FX slot.
+    let chain_y = BODY_Y + 206;
+    b.styled_text(
+        RectI16::new(14, chain_y, 200, 14),
+        "CHAINS (TRACKS)",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+    b.styled_text(
+        RectI16::new(220, chain_y, 570, 14),
+        "FX1 | FX2 | FX3",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+
     // Bottom Half: Prophet-6 Analog Filter System Exclusive Arbitration + Warm Copper Curve
     let p6 = &snap.prophet6;
-    let p6_box = RectI16::new(4, BODY_Y + 176, 792, 184);
+    let p6_box = RectI16::new(4, BODY_Y + 220, 792, 140);
     b.fill_rounded(p6_box, 4, BG_PANEL);
     b.stroke_rounded(
         p6_box,
@@ -646,6 +687,14 @@ pub(crate) fn render_fx_buses_body(
         "RELEASE",
         false,
         UiMsg::Prophet6Release,
+    );
+
+    b.styled_text(
+        RectI16::new(14, p6_box.y + 116, 772, 14),
+        "CHAINS: FX1 | FX2 | FX3 (TAP SLOT TO EDIT)",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
     );
 
     // Prophet-6 Live Analog Filter Response Curve (deep #0E1116 + warm copper #E68A3E)

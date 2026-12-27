@@ -7,7 +7,7 @@
 //!   with crisp white peak-hold ticks), and `DrawCmd::MiniRingKnob` (`S` / `P` circular dials).
 
 use sp16_core::{RackId, ScreenId, TrackId, RACK_COUNT, TRACK_COUNT};
-use sp16_model::{AppSnapshot, MixerLevel};
+use sp16_model::{AppSnapshot, MixerLevel, Prophet6Owner};
 
 use crate::msg::{DragKind, GlobalBusId, MixerViewMode, UiState};
 use crate::theme::{
@@ -88,7 +88,7 @@ pub(crate) fn render_mixer_body(
         let next_mode = match ui.mixer_mode {
             MixerViewMode::Split => MixerViewMode::Racks,
             MixerViewMode::Racks => MixerViewMode::Tracks,
-            MixerViewMode::Tracks => MixerViewMode::Split,
+            MixerViewMode::Tracks | MixerViewMode::Afs | MixerViewMode::AFS => MixerViewMode::Split,
         };
         b.matte_button(
             RectI16::new(442, BODY_Y + 2, 108, 40),
@@ -96,6 +96,7 @@ pub(crate) fn render_mixer_body(
                 MixerViewMode::Split => "SPLIT",
                 MixerViewMode::Racks => "RACKS",
                 MixerViewMode::Tracks => "TRACKS",
+                MixerViewMode::Afs | MixerViewMode::AFS => "AFS",
             },
             true,
             UiMsg::SetMixerViewMode(next_mode),
@@ -197,16 +198,8 @@ pub(crate) fn render_mixer_body(
 
     match ui.mixer_mode {
         MixerViewMode::Split => {
-            // Top Half: ALL 16 Racks (R01..R16) simultaneously (y = 98..253, h = 155 px)
+            // Top Half: ALL 16 Tracks (T01..T16) of focused Rack simultaneously (Tracks on TOP)
             let half_h: u16 = 155;
-            for r in 0..RACK_COUNT {
-                render_rack_strip_compact(b, snap, telemetry, r, focused_r, strips_top_y, half_h);
-            }
-            // Crisp matte divider between Racks top half and Tracks bottom half
-            let div_y = strips_top_y + half_h as i16 + 2;
-            b.fill(RectI16::new(4, div_y, 670, 1), BORDER_STRONG);
-            // Bottom Half: ALL 16 Tracks (T01..T16) of focused Rack simultaneously (y = 258..413, h = 155 px)
-            let bot_y = div_y + 3;
             for t in 0..TRACK_COUNT {
                 render_track_strip_compact(
                     b,
@@ -215,9 +208,17 @@ pub(crate) fn render_mixer_body(
                     focused_r_id,
                     t,
                     sel_t,
-                    bot_y,
+                    strips_top_y,
                     half_h,
                 );
+            }
+            // Crisp matte divider between Tracks top half and Racks bottom half
+            let div_y = strips_top_y + half_h as i16 + 2;
+            b.fill(RectI16::new(4, div_y, 670, 1), BORDER_STRONG);
+            // Bottom Half: ALL 16 Racks (R01..R16) simultaneously (Racks on BOTTOM)
+            let bot_y = div_y + 3;
+            for r in 0..RACK_COUNT {
+                render_rack_strip_compact(b, snap, telemetry, r, focused_r, bot_y, half_h);
             }
         }
         MixerViewMode::Racks => {
@@ -240,6 +241,9 @@ pub(crate) fn render_mixer_body(
                     total_h,
                 );
             }
+        }
+        MixerViewMode::Afs | MixerViewMode::AFS => {
+            // AFS mode: render nothing extra in strips area (AFS handled on FxBuses screen).
         }
     }
 
@@ -400,10 +404,7 @@ fn render_rack_strip_compact(
         UiTextAlign::Center,
         if lit { BG_CANVAS } else { TEXT_PRIMARY },
     );
-    b.add_compact_target(
-        pill_rect,
-        UiMsg::SetMixerLevel(MixerLevel::RackTracks(r_id)),
-    );
+    b.add_compact_target(pill_rect, UiMsg::SelectMiniRack(r_id));
 }
 
 /// Renders one half-height Track strip inside the Bottom Half of Split Mixer (`40 x 155 px`).
@@ -460,6 +461,10 @@ fn render_track_strip_compact(
         SURFACE_2,
     );
 
+    // Interactive S (Solo) and P (Pan/Prophet-6) mini ring knobs
+    b.add_compact_target(RectI16::new(x + 4, y + 15, 14, 14), UiMsg::ToggleTrackSolo(t_id));
+    b.add_compact_target(RectI16::new(x + 22, y + 15, 14, 14), UiMsg::CycleTrackOutputRoute(t_id));
+
     // Muted matte M | S pills
     let m_rect = RectI16::new(x + 2, y + 32, 17, 13);
     let s_rect = RectI16::new(x + 21, y + 32, 17, 13);
@@ -499,7 +504,7 @@ fn render_track_strip_compact(
         UiTextAlign::Center,
         if lit { BG_CANVAS } else { TEXT_PRIMARY },
     );
-    b.add_compact_target(pill_rect, UiMsg::CycleTrackOutputRoute(t_id));
+    b.add_compact_target(pill_rect, UiMsg::SelectTrack(t_id));
 }
 
 /// Renders one FULL-HEIGHT Rack strip (`40 x 316 px`, exact `core-mixer-racks.png` craft).
@@ -554,6 +559,9 @@ fn render_rack_strip_full(
     );
     b.mini_ring_knob(x + 29, y + 27, 8, 0.5, true, 'P', ACCENT_BLUE, SURFACE_2);
 
+    b.add_compact_target(RectI16::new(x + 3, y + 19, 16, 16), UiMsg::ToggleRackSolo(r_id));
+    b.add_compact_target(RectI16::new(x + 21, y + 19, 16, 16), UiMsg::Prophet6Claim(Prophet6Owner::Rack(r_id)));
+
     let m_rect = RectI16::new(x + 2, y + 40, 17, 15);
     let s_rect = RectI16::new(x + 21, y + 40, 17, 15);
     draw_ms_pills(b, m_rect, s_rect, rack.mute, rack.solo, staged);
@@ -584,10 +592,7 @@ fn render_rack_strip_full(
         UiTextAlign::Center,
         if lit { BG_CANVAS } else { TEXT_PRIMARY },
     );
-    b.add_compact_target(
-        pill_rect,
-        UiMsg::SetMixerLevel(MixerLevel::RackTracks(r_id)),
-    );
+    b.add_compact_target(pill_rect, UiMsg::SelectMiniRack(r_id));
 }
 
 /// Renders one FULL-HEIGHT Track strip (`40 x 316 px`, exact `core-mixer-tracks.png` craft).
@@ -832,11 +837,12 @@ fn draw_console_fader_and_meters(
     } else {
         f32::from(vu_r.min(100)) / 100.0
     };
-    let pk = if muted {
+    let pk_raw = if muted {
         0.0
     } else {
         f32::from(peak_hold.min(100)) / 100.0
     };
+    let pk = pk_raw.max(lvl_l).max(lvl_r);
     b.led_meter(
         RectI16::new(rail_x - 4, meter_y, 3, meter_h),
         lvl_l,

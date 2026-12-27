@@ -9,11 +9,13 @@
 //! - `LampFrame` LED channels strictly clamped `<= 74` and dimmer `1..=4`.
 
 mod browser_utility;
+mod buses;
 mod home;
 mod mixer;
 mod sampling;
 mod sequencer;
 mod track;
+mod xyfx;
 
 use sp16_core::{
     LampFrame, PadMode, RackId, ScreenId, TrackId, RACK_COUNT, SPI_LED_RGB_MAX, TRACK_COUNT,
@@ -943,7 +945,18 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
         }
         ScreenId::TrackView => track::render_track_view_body(&mut b, snap, telemetry, ui),
         ScreenId::Mixer => mixer::render_mixer_body(&mut b, snap, telemetry, ui),
-        ScreenId::FxBuses => sampling::render_fx_buses_body(&mut b, snap, telemetry),
+        ScreenId::FxBuses => {
+            let xy_open = ui.xy_fx_open
+                || ui.show_xy_fx
+                || ui.xy_fx_view
+                || ui.xy_fx_active
+                || ui.xy_fx_screen;
+            if xy_open {
+                xyfx::render_xy_fx_body(&mut b, snap, telemetry, ui);
+            } else {
+                buses::render_buses_body(&mut b, snap, telemetry, ui);
+            }
+        }
         ScreenId::Sequencer => sequencer::render_sequencer_body(&mut b, snap, telemetry, ui),
         ScreenId::Arranger => sampling::render_arranger_body(&mut b, snap),
         ScreenId::Sampling => sampling::render_sampling_body(&mut b, snap, ui),
@@ -1300,7 +1313,12 @@ fn render_global_header(
             UiTextAlign::Center,
             if active { ACCENT_BLUE } else { TEXT_SECONDARY },
         );
-        b.add_target(RectI16::new(x, hit_y, *w, hit_h), UiMsg::NavScreen(*screen));
+        let target = if *label == "XY FX" {
+            UiMsg::OpenXyFx
+        } else {
+            UiMsg::NavScreen(*screen)
+        };
+        b.add_target(RectI16::new(x, hit_y, *w, hit_h), target);
     }
 }
 
@@ -1345,8 +1363,68 @@ fn dynamic_footer_knobs(snap: &AppSnapshot, ui: &UiState) -> [KnobDisplay; KNOB_
     let rack = &snap.racks[r_idx];
     let trk = &rack.tracks[t_idx];
 
-    match snap.active_screen {
-        ScreenId::FxBuses => {
+    let xy_open = ui.xy_fx_open || ui.show_xy_fx || ui.xy_fx_view || ui.xy_fx_active || ui.xy_fx_screen;
+    match (snap.active_screen, xy_open) {
+        (ScreenId::FxBuses, true) => {
+            let xy = ui.xy_fx;
+            [
+                KnobDisplay {
+                    label: "EFFECT".to_owned(),
+                    value_text: xy.mode.label().to_owned(),
+                    norm_01: (xy.mode as u8 as f32) / 21.0,
+                    bipolar: false,
+                    stepped_enum: true,
+                    lockable: true,
+                },
+                KnobDisplay {
+                    label: "X".to_owned(),
+                    value_text: format!("{:.2}", xy.x),
+                    norm_01: xy.x,
+                    bipolar: false,
+                    stepped_enum: false,
+                    lockable: true,
+                },
+                KnobDisplay {
+                    label: "Y".to_owned(),
+                    value_text: format!("{:.2}", xy.y),
+                    norm_01: xy.y,
+                    bipolar: false,
+                    stepped_enum: false,
+                    lockable: true,
+                },
+                KnobDisplay {
+                    label: "MIX".to_owned(),
+                    value_text: format!("{}%", (xy.mix * 100.0).round() as u16),
+                    norm_01: xy.mix,
+                    bipolar: false,
+                    stepped_enum: false,
+                    lockable: true,
+                },
+                KnobDisplay {
+                    label: "HOLD/REL".to_owned(),
+                    value_text: if xy.hold { "HOLD" } else { "REL" }.to_owned(),
+                    norm_01: if xy.hold { 1.0 } else { 0.0 },
+                    bipolar: false,
+                    stepped_enum: true,
+                    lockable: true,
+                },
+                KnobDisplay {
+                    label: "TARGET".to_owned(),
+                    value_text: match xy.target {
+                        sp16_core::XyFxTarget::Master => "MST".to_owned(),
+                        sp16_core::XyFxTarget::SendA => "S-A".to_owned(),
+                        sp16_core::XyFxTarget::SendB => "S-B".to_owned(),
+                        sp16_core::XyFxTarget::Rack(r) => format!("R{:02}", r + 1),
+                        sp16_core::XyFxTarget::Track { rack, track } => format!("R{:02}T{:02}", rack + 1, track + 1),
+                    },
+                    norm_01: 0.5,
+                    bipolar: false,
+                    stepped_enum: true,
+                    lockable: true,
+                },
+            ]
+        }
+        (ScreenId::FxBuses, false) => {
             let p6 = &snap.prophet6;
             let freq_hz = 20.0 * (1000.0_f32).powf(p6.cutoff.clamp(0.0, 1.0));
             let hpf_hz = 20.0 * (250.0_f32).powf(p6.hpf.clamp(0.0, 1.0));
@@ -1405,7 +1483,7 @@ fn dynamic_footer_knobs(snap: &AppSnapshot, ui: &UiState) -> [KnobDisplay; KNOB_
                 },
             ]
         }
-        ScreenId::Mixer => [
+        (ScreenId::Mixer, _) => [
             KnobDisplay {
                 label: "VOLUME".to_owned(),
                 value_text: format_gain_db(trk.volume),
@@ -1457,7 +1535,7 @@ fn dynamic_footer_knobs(snap: &AppSnapshot, ui: &UiState) -> [KnobDisplay; KNOB_
                 lockable: false,
             },
         ],
-        ScreenId::TrackView => {
+        (ScreenId::TrackView, _) => {
             let node = TrackChainNode::from_focus(snap.focus.rack_layer, trk.selected_fx_slot);
             match node {
                 TrackChainNode::Adsr => {
@@ -1592,7 +1670,7 @@ fn dynamic_footer_knobs(snap: &AppSnapshot, ui: &UiState) -> [KnobDisplay; KNOB_
                 TrackChainNode::Src => core::array::from_fn(|i| knob_from_model(&snap.knobs[i])),
             }
         }
-        ScreenId::Sequencer => {
+        (ScreenId::Sequencer, _) => {
             let pat = trk.pattern_or_default(rack.active_pattern);
             let step = &pat.steps[usize::from(ui.seq_selected_step.min(63))];
             let swg = pat.swing_pct.unwrap_or(snap.swing_pct);
@@ -1647,7 +1725,7 @@ fn dynamic_footer_knobs(snap: &AppSnapshot, ui: &UiState) -> [KnobDisplay; KNOB_
                 },
             ]
         }
-        ScreenId::Sampling => {
+        (ScreenId::Sampling, _) => {
             let we = &snap.wave_edit;
             let total = we.total_frames.max(1) as f32;
             [
@@ -1705,7 +1783,7 @@ fn dynamic_footer_knobs(snap: &AppSnapshot, ui: &UiState) -> [KnobDisplay; KNOB_
                 },
             ]
         }
-        ScreenId::SampleBrowser => [
+        (ScreenId::SampleBrowser, _) => [
             KnobDisplay {
                 label: "VOLUME".to_owned(),
                 value_text: match snap.sample_browser.root {
@@ -1786,7 +1864,7 @@ fn dynamic_footer_knobs(snap: &AppSnapshot, ui: &UiState) -> [KnobDisplay; KNOB_
                 lockable: false,
             },
         ],
-        ScreenId::Home if ui.home_mode == HomeViewMode::PerfStrip => {
+        (ScreenId::Home, _) if ui.home_mode == HomeViewMode::PerfStrip => {
             let ts = &snap.touch_strip;
             [
                 KnobDisplay {
