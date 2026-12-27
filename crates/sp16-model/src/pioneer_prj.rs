@@ -2268,12 +2268,19 @@ fn parse_stock_scene_pattern_node(
     version_no: i32,
     max_inflate_bytes: usize,
 ) -> Result<(), PrjError> {
-    let pat_len = node
+    let length_prop = node
         .prop("Length")
         .or_else(|| node.prop("length"))
-        .and_then(VtVar::as_i64)
+        .and_then(VtVar::as_i64);
+    let pat_len = length_prop
         .map(|l| l.clamp(i64::from(MIN_PATTERN_LENGTH), i64::from(MAX_PATTERN_LENGTH)) as u8)
         .unwrap_or(16);
+    let swing_prop = node
+        .prop("swing")
+        .or_else(|| node.prop("Swing"))
+        .and_then(VtVar::as_i64);
+    let pat_swing = swing_prop.map(|sw| sw.clamp(0, i64::from(MAX_SWING_PCT)) as u8);
+    let has_metadata = length_prop.is_some() || swing_prop.is_some();
 
     if pat_idx == rack.active_pattern {
         if let Some(mutes) = node.prop("TrackMutes").and_then(VtVar::as_array) {
@@ -2292,7 +2299,17 @@ fn parse_stock_scene_pattern_node(
         }
     }
 
-    let Some(steps_blob) = node.prop("Steps").and_then(VtVar::as_binary) else {
+    let steps_blob = node.prop("Steps").and_then(VtVar::as_binary);
+    let Some(steps_blob) = steps_blob else {
+        if has_metadata {
+            for trk in rack.tracks.iter_mut() {
+                let mut pat = TrackPatternData::new();
+                pat.length = pat_len;
+                pat.swing_pct = pat_swing;
+                trk.pattern_length = pat_len;
+                *trk.pattern_mut(pat_idx) = pat;
+            }
+        }
         return Ok(());
     };
     let records = decode_stock_steps_zlib(steps_blob, version_no, max_inflate_bytes)?;
@@ -2300,6 +2317,7 @@ fn parse_stock_scene_pattern_node(
     for (t_idx, trk) in rack.tracks.iter_mut().enumerate() {
         let mut pat = TrackPatternData::new();
         pat.length = pat_len;
+        pat.swing_pct = pat_swing;
         let mut any_step = false;
 
         for s_idx in 0..STOCK_STEP_COUNT {
@@ -2390,7 +2408,7 @@ fn parse_stock_scene_pattern_node(
             }
         }
 
-        if any_step {
+        if any_step || has_metadata {
             trk.pattern_length = pat_len;
             *trk.pattern_mut(pat_idx) = pat;
         }
@@ -2727,6 +2745,7 @@ fn parse_vt_track_node(node: &ValueTreeNode, trk: &mut TrackModel) -> Result<(),
                 };
                 if (0..(PATTERN_COUNT as i64)).contains(&pat_idx) {
                     let pat = parse_vt_pattern_node(child);
+                    trk.pattern_length = pat.length;
                     if !pat.is_default_empty() {
                         *trk.pattern_mut(pat_idx as u8) = pat;
                     }
@@ -4579,6 +4598,36 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_stock_scene_pattern_preserves_length_and_mirrors_track_pattern_length() {
+        let mut node = ValueTreeNode::new("PatternData0");
+        node.set_prop("Length", VtVar::Int(24));
+        let records = vec![StockStepRecord::empty(); STOCK_TRACK_COUNT * STOCK_STEP_COUNT];
+        node.set_prop("Steps", VtVar::Binary(encode_stock_steps_zlib(&records)));
+        let mut rack = RackModel::new(0);
+        assert!(
+            parse_stock_scene_pattern_node(&node, 0, &mut rack, 3, PRJ_MAX_INFLATE_BYTES).is_ok()
+        );
+        for trk in &rack.tracks {
+            assert_eq!(trk.pattern_length, 24);
+            let pat = trk.pattern(0);
+            assert!(pat.is_some(), "empty pattern metadata must be preserved");
+            if let Some(pat) = pat {
+                assert_eq!(pat.length, 24);
+                assert_eq!(pat.active_step_count(), 0);
+            }
+        }
+
+        let mut track_node = ValueTreeNode::new("TrackData0");
+        let mut pat_node = ValueTreeNode::new("PatternData0");
+        pat_node.set_prop("length", VtVar::Int(24));
+        track_node.add_child(pat_node);
+        let mut trk = TrackModel::new(0);
+        assert!(parse_vt_track_node(&track_node, &mut trk).is_ok());
+        assert_eq!(trk.pattern_length, 24);
+        assert_eq!(trk.pattern(0).map(|p| p.length), Some(24));
     }
 
     #[test]

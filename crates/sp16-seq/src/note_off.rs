@@ -252,6 +252,27 @@ impl NoteOffScheduler {
         None
     }
 
+    /// Extends any pending Note-Offs for `(rack, track)` so their `due_sample` is at least
+    /// `min_due_sample` (used by `StepKind::Tie` to sustain a held note across tie steps).
+    ///
+    /// Returns the number of updated entries.
+    pub fn extend_track_due(&mut self, rack: RackId, track: TrackId, min_due_sample: u64) -> usize {
+        let mut changed = 0usize;
+        let mut i = 0usize;
+        while i < self.len {
+            let ev = &mut self.heap[i];
+            if ev.rack == rack && ev.track == track && ev.due_sample < min_due_sample {
+                ev.due_sample = min_due_sample;
+                changed += 1;
+            }
+            i += 1;
+        }
+        if changed > 0 {
+            self.heapify();
+        }
+        changed
+    }
+
     /// Cancels all pending Note-Offs for `(rack, track)` and writes them into `out_cancelled`.
     pub fn cancel_track(
         &mut self,

@@ -40,7 +40,7 @@ use sp16_dsp::{
 use sp16_seq::{
     gate_ticks_to_samples, ArrangerAdvanceEvent, NoteOffEvent, NoteOffScheduler, PatternData,
     RecPhase, RecordHitInput, ScaleEngine, SeqTrigger, SequencerGrid, StepEvent,
-    DEFAULT_BAR_LENGTH_TICKS, PPQ,
+    DEFAULT_BAR_LENGTH_TICKS, MOTION_LANE_COUNT, PPQ,
 };
 
 use crate::clap::{ClapHostPool, ClapQuarantineLedger, ClapSlotBinding, ClapSlotRuntime};
@@ -214,6 +214,60 @@ fn stereo_pan_gains(gain: f32, pan: f32) -> (f32, f32) {
     let gl = (pl * norm).min(core::f32::consts::SQRT_2);
     let gr = (pr * norm).min(core::f32::consts::SQRT_2);
     (scrub_f32(gain * gl), scrub_f32(gain * gr))
+}
+
+/// Per-track deterministic motion-lane interpolation state (fixed-size, zero heap allocations).
+#[derive(Copy, Clone, Debug)]
+struct MotionLaneState {
+    current: [f32; MOTION_LANE_COUNT],
+    from: [f32; MOTION_LANE_COUNT],
+    target: [f32; MOTION_LANE_COUNT],
+    remaining: [u32; MOTION_LANE_COUNT],
+    total: [u32; MOTION_LANE_COUNT],
+    active_mask: u8,
+}
+
+impl MotionLaneState {
+    const fn new() -> Self {
+        Self {
+            current: [0.0; MOTION_LANE_COUNT],
+            from: [0.0; MOTION_LANE_COUNT],
+            target: [0.0; MOTION_LANE_COUNT],
+            remaining: [0; MOTION_LANE_COUNT],
+            total: [0; MOTION_LANE_COUNT],
+            active_mask: 0,
+        }
+    }
+}
+
+#[inline]
+fn apply_motion_lane_norm(cfg: &mut TrackAudioConfig, lane: usize, norm: f32) {
+    let v = scrub_f32(norm).clamp(0.0, 1.0);
+    match lane {
+        0 => cfg.filter_cutoff_hz = (20.0 * 1000.0_f32.powf(v)).clamp(20.0, 20_000.0),
+        1 => cfg.filter_resonance = (v * 0.98).clamp(0.0, 0.98),
+        2 => cfg.gain = clean_gain(v * 2.0, 2.0),
+        3 => cfg.pan = clean_pan(v * 2.0 - 1.0),
+        4 => cfg.send_a = clean_gain(v, 1.0),
+        5 => cfg.send_b = clean_gain(v, 1.0),
+        _ => {}
+    }
+}
+
+#[inline]
+fn current_motion_lane_norm(cfg: &TrackAudioConfig, lane: usize) -> f32 {
+    match lane {
+        0 => {
+            let hz = scrub_f32(cfg.filter_cutoff_hz).clamp(20.0, 20_000.0);
+            ((hz / 20.0).ln() / 1000.0_f32.ln()).clamp(0.0, 1.0)
+        }
+        1 => (scrub_f32(cfg.filter_resonance).clamp(0.0, 0.98)) / 0.98,
+        2 => scrub_f32(cfg.gain).clamp(0.0, 2.0) * 0.5,
+        3 => (clean_pan(cfg.pan) + 1.0) * 0.5,
+        4 => clean_gain(cfg.send_a, 1.0),
+        5 => clean_gain(cfg.send_b, 1.0),
+        _ => 0.0,
+    }
 }
 
 #[inline]
@@ -995,6 +1049,7 @@ pub struct AudioEngine {
     rt_pattern_free_pool: Vec<Box<PatternData>>,
 
     tracks: [[TrackAudioConfig; TRACK_COUNT]; RACK_COUNT],
+    motion_lanes: Box<[MotionLaneState]>,
     racks: [RackAudioConfig; RACK_COUNT],
     sidechain_taps: Box<[Block64Stereo]>,
     last_rack_blocks: Box<[Block64Stereo]>,
@@ -1053,6 +1108,15 @@ fn alloc_rt_pattern_free_pool() -> Vec<Box<PatternData>> {
         pool.push(Box::new(PatternData::new()));
     }
     pool
+}
+
+#[inline(never)]
+fn alloc_motion_lanes() -> Box<[MotionLaneState]> {
+    let mut lanes = Vec::with_capacity(RACK_COUNT * TRACK_COUNT);
+    for _ in 0..RACK_COUNT * TRACK_COUNT {
+        lanes.push(MotionLaneState::new());
+    }
+    lanes.into_boxed_slice()
 }
 
 impl AudioEngine {
@@ -1124,6 +1188,7 @@ impl AudioEngine {
             rt_pattern_free_pool,
 
             tracks,
+            motion_lanes: alloc_motion_lanes(),
             racks: [RackAudioConfig::default(); RACK_COUNT],
             sidechain_taps: sc_taps.into_boxed_slice(),
             last_rack_blocks: last_racks.into_boxed_slice(),
@@ -2305,7 +2370,7 @@ impl AudioEngine {
         Some(alloc)
     }
 
-    /// Apply P-locks (6 params) & motion lanes from a `SeqTrigger` onto `(rack, track)` cleanly.
+    /// Apply P-locks (6 params) & active motion lanes from a `SeqTrigger` onto `(rack, track)`.
     ///
     /// Mapping:
     /// - `plock[0]` -> track gain (`0.0..=2.0`)
@@ -2314,6 +2379,9 @@ impl AudioEngine {
     /// - `plock[3]` -> filter resonance (`0.0..=0.98`)
     /// - `plock[4]` -> Send A (`0.0..=1.0`)
     /// - `plock[5]` -> Send B (`0.0..=1.0`)
+    ///
+    /// Motion lanes (`0..=5`) map to cutoff (log), resonance, gain, pan, send A, send B and are
+    /// linearly interpolated across one sequencer step in [`Self::advance_motion_smoothing`].
     fn apply_step_plocks_and_motion(&mut self, trig: &SeqTrigger) {
         let r = trig.rack.index();
         let t = trig.track.index();
@@ -2345,6 +2413,32 @@ impl AudioEngine {
                 cfg.send_b = clean_gain(v, 1.0);
             }
         }
+        let step_div = self
+            .seq
+            .track(trig.rack, trig.track)
+            .effective_step_div()
+            .clamp(1, i64::from(u16::MAX)) as u16;
+        let ramp_samples =
+            gate_ticks_to_samples(step_div, self.seq.effective_bpm_x100(), SAMPLE_RATE_HZ)
+                .clamp(1, u64::from(u32::MAX)) as u32;
+        let state = &mut self.motion_lanes[r * TRACK_COUNT + t];
+        for lane in 0..MOTION_LANE_COUNT {
+            let val = trig.motion_values[lane];
+            if val == 0 {
+                continue;
+            }
+            let bit = 1u8 << lane;
+            if (state.active_mask & bit) == 0 {
+                state.current[lane] = current_motion_lane_norm(cfg, lane);
+            }
+            let target = (f32::from(val) / 255.0).clamp(0.0, 1.0);
+            state.from[lane] = state.current[lane];
+            state.target[lane] = target;
+            state.total[lane] = ramp_samples;
+            state.remaining[lane] = ramp_samples;
+            state.active_mask |= bit;
+            apply_motion_lane_norm(cfg, lane, target);
+        }
         // Emit non-zero motion lanes as MIDI CCs (CC 20..25) for external hardware/DAW sync.
         let ch = cfg.midi_channel;
         for (lane, &val) in trig.motion_values.iter().enumerate() {
@@ -2357,6 +2451,71 @@ impl AudioEngine {
                 });
             }
         }
+    }
+
+    /// Deterministically advances all active motion-lane interpolators by one audio block.
+    /// Fixed-size arrays only (`0` heap allocations on RT).
+    fn advance_motion_smoothing(&mut self) {
+        for r in 0..RACK_COUNT {
+            for t in 0..TRACK_COUNT {
+                let state = &mut self.motion_lanes[r * TRACK_COUNT + t];
+                if state.active_mask == 0 {
+                    continue;
+                }
+                let cfg = &mut self.tracks[r][t];
+                for lane in 0..MOTION_LANE_COUNT {
+                    let bit = 1u8 << lane;
+                    if (state.active_mask & bit) == 0 {
+                        continue;
+                    }
+                    if state.remaining[lane] == 0 {
+                        state.active_mask &= !bit;
+                        continue;
+                    }
+                    let advance = (BLOCK_FRAMES as u32).min(state.remaining[lane]);
+                    state.remaining[lane] = state.remaining[lane].saturating_sub(advance);
+                    let total = state.total[lane].max(1) as f32;
+                    let progress = 1.0 - (state.remaining[lane] as f32 / total);
+                    let value =
+                        state.from[lane] + (state.target[lane] - state.from[lane]) * progress;
+                    state.current[lane] = scrub_f32(value).clamp(0.0, 1.0);
+                    apply_motion_lane_norm(cfg, lane, state.current[lane]);
+                    if state.remaining[lane] == 0 {
+                        state.active_mask &= !bit;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sums gate duration of consecutive `StepKind::Tie` steps immediately after `trig`.
+    fn tie_sustain_lookahead_samples(&self, trig: &SeqTrigger, bpm_x100: u32) -> u64 {
+        let step_div = self
+            .seq
+            .track(trig.rack, trig.track)
+            .effective_step_div()
+            .clamp(1, i64::from(u16::MAX)) as u16;
+        let step_samples = gate_ticks_to_samples(step_div, bpm_x100, SAMPLE_RATE_HZ).max(1);
+        let pat = self.pattern_data_for(trig.rack, trig.track, trig.pattern);
+        let len = usize::from(pat.clamped_length()).max(1);
+        let cur = trig.step.index();
+        let mut last_tie_end = 0u64;
+        for offset in 1..=len {
+            let idx = (cur + offset) % len;
+            let ev = pat.steps[idx];
+            if !ev.effective_kind().is_tie() {
+                break;
+            }
+            let tie_gate = if ev.gate_ticks > 0 {
+                ev.gate_ticks
+            } else {
+                step_div
+            };
+            let tie_samples = gate_ticks_to_samples(tie_gate, bpm_x100, SAMPLE_RATE_HZ).max(1);
+            let tie_start = (offset as u64).saturating_mul(step_samples);
+            last_tie_end = last_tie_end.max(tie_start.saturating_add(tie_samples));
+        }
+        last_tie_end
     }
 
     /// Apply a single [`RtCommand`] immediately on the RT thread (zero allocations).
@@ -3118,40 +3277,7 @@ impl AudioEngine {
         // 1. Drain lock-free UI/Model -> Audio RT command ring.
         self.drain_command_ring();
 
-        // 2. Pop due gate note-offs from 256-slot `NoteOffScheduler` min-heap with generation-checked
-        //    voice tags so a stale Note-Off NEVER kills a stolen voice!
-        let due_count = self
-            .note_off_scheduler
-            .pop_due(block_end_sample, &mut self.due_note_offs_scratch);
-        for i in 0..due_count {
-            let ev = self.due_note_offs_scratch[i];
-            if let Some((v_idx, seq_26)) = unpack_voice_tag(ev.voice_tag) {
-                let _ = self
-                    .voices
-                    .release_voice_checked(v_idx, ev.rack, ev.track, seq_26);
-            } else {
-                self.voices.release_track_note(ev.rack, ev.track, ev.note);
-            }
-            let _ = self.clap_pool.with_slot_lockfree(
-                ClapSlotBinding::TrackInstrument {
-                    rack: ev.rack,
-                    track: ev.track,
-                },
-                |rt| rt.note_off(ev.note),
-            );
-            let ch = self.tracks[ev.rack.index()][ev.track.index()].midi_channel;
-            let sample_offset = ev
-                .due_sample
-                .saturating_sub(block_start_sample)
-                .min((BLOCK_FRAMES - 1) as u64) as u16;
-            self.emit_midi(MidiOutEvent::NoteOff {
-                channel: ch,
-                note: ev.note,
-                sample_offset,
-            });
-        }
-
-        // 2B. Advance LiveRec pre-count phase if active; when pre-count completes, start playback!
+        // 2. Advance LiveRec pre-count phase if active; when pre-count completes, start playback!
         if self.seq.live_rec.phase == RecPhase::PreCount {
             let pre_bpm = self.seq.effective_bpm_x100();
             let bar_len = u64::from(self.seq.bar_length_ticks.max(DEFAULT_BAR_LENGTH_TICKS));
@@ -3195,6 +3321,67 @@ impl AudioEngine {
             }
         }
 
+        let bpm_x100 = self.seq.effective_bpm_x100();
+
+        // 3B. Extend the previous note's scheduled NoteOff for any `StepKind::Tie` trigger
+        //     BEFORE popping due NoteOffs so ties sustain across the exact gate boundary.
+        if !self.suppress_triggers_this_block {
+            for idx in 0..advance_report.triggers_emitted {
+                let trig = self.trigger_scratch[idx];
+                if !trig.audible || !trig.is_tie() {
+                    continue;
+                }
+                let tie_gate = if trig.gate_ticks > 0 {
+                    trig.gate_ticks
+                } else {
+                    self.seq
+                        .track(trig.rack, trig.track)
+                        .effective_step_div()
+                        .clamp(1, i64::from(u16::MAX)) as u16
+                };
+                let tie_samples = gate_ticks_to_samples(tie_gate, bpm_x100, SAMPLE_RATE_HZ).max(1);
+                let tie_end = block_start_sample
+                    .saturating_add(u64::from(trig.sample_offset))
+                    .saturating_add(tie_samples);
+                let _ = self
+                    .note_off_scheduler
+                    .extend_track_due(trig.rack, trig.track, tie_end);
+            }
+        }
+
+        // 3C. Pop due gate note-offs from 256-slot `NoteOffScheduler` min-heap with generation-checked
+        //     voice tags so a stale Note-Off NEVER kills a stolen voice!
+        let due_count = self
+            .note_off_scheduler
+            .pop_due(block_end_sample, &mut self.due_note_offs_scratch);
+        for i in 0..due_count {
+            let ev = self.due_note_offs_scratch[i];
+            if let Some((v_idx, seq_26)) = unpack_voice_tag(ev.voice_tag) {
+                let _ = self
+                    .voices
+                    .release_voice_checked(v_idx, ev.rack, ev.track, seq_26);
+            } else {
+                self.voices.release_track_note(ev.rack, ev.track, ev.note);
+            }
+            let _ = self.clap_pool.with_slot_lockfree(
+                ClapSlotBinding::TrackInstrument {
+                    rack: ev.rack,
+                    track: ev.track,
+                },
+                |rt| rt.note_off(ev.note),
+            );
+            let ch = self.tracks[ev.rack.index()][ev.track.index()].midi_channel;
+            let sample_offset = ev
+                .due_sample
+                .saturating_sub(block_start_sample)
+                .min((BLOCK_FRAMES - 1) as u64) as u16;
+            self.emit_midi(MidiOutEvent::NoteOff {
+                channel: ch,
+                note: ev.note,
+                sample_offset,
+            });
+        }
+
         // Emit 24-PPQN MIDI Clock Out pulses (`0xF8`) across `[start_tick, end_tick)`.
         let mut bar_boundary_crossed = false;
         if self.seq.playing && advance_report.end_tick > advance_report.start_tick {
@@ -3228,9 +3415,8 @@ impl AudioEngine {
             self.emit_midi(MidiOutEvent::Stop);
         }
 
-        // 4. Dispatch sample-accurate sequencer triggers (honoring `StepKind::ParamOnly`,
+        // 4. Dispatch sample-accurate sequencer triggers (honoring `StepKind::ParamOnly`/`Tie`,
         //    P-locks, motion lanes, ratchets, pitch, velocity, and `gate_ticks` -> `NoteOffScheduler`).
-        let bpm_x100 = self.seq.effective_bpm_x100();
         let bpm_f32 = (bpm_x100 as f32) * 0.01;
         let beat_phase = ((self.seq.global_tick % u64::from(PPQ)) as f32) / (PPQ as f32);
         let transport_playing = self.seq.playing;
@@ -3243,8 +3429,9 @@ impl AudioEngine {
                     continue;
                 }
                 self.apply_step_plocks_and_motion(&trig);
-                if trig.is_param_only() || !trig.retriggers_voice() {
-                    // `StepKind::ParamOnly`: apply P-locks/motion WITHOUT retriggering voice!
+                if trig.is_param_only() || trig.is_tie() || !trig.retriggers_voice() {
+                    // `StepKind::ParamOnly` / `StepKind::Tie`: apply P-locks/motion WITHOUT
+                    // retriggering the voice (Tie already extended its scheduled NoteOff above).
                     continue;
                 }
                 let alloc = self.trigger_track_voice(
@@ -3257,9 +3444,13 @@ impl AudioEngine {
                 if trig.gate_ticks > 0 {
                     let gate_samples =
                         gate_ticks_to_samples(trig.gate_ticks, bpm_x100, SAMPLE_RATE_HZ).max(1);
-                    let due_sample = block_start_sample
-                        .saturating_add(u64::from(trig.sample_offset))
-                        .saturating_add(gate_samples);
+                    let base_sample =
+                        block_start_sample.saturating_add(u64::from(trig.sample_offset));
+                    let mut due_sample = base_sample.saturating_add(gate_samples);
+                    let tie_sustain = self.tie_sustain_lookahead_samples(&trig, bpm_x100);
+                    if tie_sustain > 0 {
+                        due_sample = due_sample.max(base_sample.saturating_add(tie_sustain));
+                    }
                     let cfg = self.tracks[trig.rack.index()][trig.track.index()];
                     let note = (i16::from(cfg.midi_base_note) + i16::from(trig.pitch_semitones))
                         .clamp(0, 127) as u8;
@@ -3281,6 +3472,9 @@ impl AudioEngine {
                 }
             }
         }
+
+        // 4B. Advance deterministic motion-lane smoothing across this audio block.
+        self.advance_motion_smoothing();
 
         // 5. Clear pre-allocated bus and output buffers.
         self.output.clear();
@@ -4172,6 +4366,80 @@ mod b4b_tests {
         assert!((cfg.gain - 1.0).abs() < 1e-6);
         assert!((cfg.filter_resonance - 0.49).abs() < 1e-6);
         assert!((cfg.send_a - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn motion_lanes_modulate_internal_track_params_and_interpolate() {
+        let mut engine = AudioEngine::new();
+        let r0 = RackId::ZERO;
+        let t0 = TrackId::ZERO;
+        let before_cutoff = engine.track_config(r0, t0).filter_cutoff_hz;
+        let mut trig = SeqTrigger::empty();
+        trig.rack = r0;
+        trig.track = t0;
+        trig.motion_values = [128, 64, 200, 0, 255, 64];
+        engine.apply_step_plocks_and_motion(&trig);
+        let cfg = *engine.track_config(r0, t0);
+        let expected_cutoff = 20.0 * 1000.0_f32.powf(128.0 / 255.0);
+        assert!((cfg.filter_cutoff_hz - expected_cutoff).abs() < 1.0);
+        assert!((cfg.filter_resonance - (64.0 / 255.0) * 0.98).abs() < 1e-4);
+        assert!((cfg.gain - (200.0 / 255.0) * 2.0).abs() < 1e-4);
+        assert!(cfg.pan.abs() < 1e-6, "zero lane value must stay inactive");
+        assert!((cfg.send_a - 1.0).abs() < 1e-4);
+        assert!((cfg.send_b - (64.0 / 255.0)).abs() < 1e-3);
+
+        engine.advance_motion_smoothing();
+        let smoothed = *engine.track_config(r0, t0);
+        assert!(
+            smoothed.filter_cutoff_hz > expected_cutoff
+                && smoothed.filter_cutoff_hz < before_cutoff,
+            "motion lane must interpolate between previous and target value"
+        );
+    }
+
+    #[test]
+    fn note_followed_by_tie_sustains_across_both_steps() {
+        let mut engine = AudioEngine::new();
+        let r0 = RackId::ZERO;
+        let t0 = TrackId::ZERO;
+        let mut pat = PatternData::new();
+        pat.set_length_steps(2);
+        let mut note = StepEvent::trigger(100);
+        note.gate_ticks = 240;
+        let mut tie = StepEvent::tie();
+        tie.gate_ticks = 240;
+        pat.set_step(StepIdx::from_const(0), note);
+        pat.set_step(StepIdx::from_const(1), tie);
+        engine.set_pattern_data(r0, t0, pat);
+        engine.apply_command(RtCommand::Play);
+
+        let mut note_ons = 0usize;
+        let mut note_offs_before_tie_end = 0usize;
+        let mut note_offs_total = 0usize;
+        for block in 0..220u32 {
+            let _ = engine.process_block();
+            while let Some(ev) = engine.pop_midi_out() {
+                match ev {
+                    MidiOutEvent::NoteOn { .. } => note_ons += 1,
+                    MidiOutEvent::NoteOff { .. } => {
+                        note_offs_total += 1;
+                        if block < 165 {
+                            note_offs_before_tie_end += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(note_ons >= 1, "note step must trigger NoteOn");
+        assert_eq!(
+            note_offs_before_tie_end, 0,
+            "tie step must sustain the note past the first step gate boundary"
+        );
+        assert!(
+            note_offs_total >= 1,
+            "note must still release after the tied step finishes"
+        );
     }
 
     #[test]
