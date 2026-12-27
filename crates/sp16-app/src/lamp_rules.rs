@@ -708,10 +708,10 @@ mod tests {
     #[test]
     fn lamp_playhead_wraps_polymeter_pattern_lengths_past_step_64() {
         for (pat_len, abs_step, expected_local) in [
-            (7u8, 7u64, 0usize),   // 7 wraps exactly to 0
-            (7, 65, 2),            // 65 % 7 = 2
-            (12, 64, 4),           // 64 % 12 = 4
-            (24, 70, 22),          // 70 % 24 = 22
+            (7u8, 7u64, 0usize), // 7 wraps exactly to 0
+            (7, 65, 2),          // 65 % 7 = 2
+            (12, 64, 4),         // 64 % 12 = 4
+            (24, 70, 22),        // 70 % 24 = 22
         ] {
             let mut model = AppModel::new();
             model.dispatch(Command::SetTrackPatternLength {
@@ -731,7 +731,8 @@ mod tests {
             let frame = rules.render(&model, &ctx);
             let local = expected_local % 16;
             assert_eq!(
-                frame.step_rgb[local], [74, 74, 74],
+                frame.step_rgb[local],
+                [74, 74, 74],
                 "pat_len={pat_len} abs_step={abs_step} expected playhead at local step {local}"
             );
         }

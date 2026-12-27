@@ -507,11 +507,16 @@ pub(crate) fn render_utility_body(
     }
 }
 
-fn util_row_frame(pane: RectI16, row: i16, _h: u16) -> (RectI16, RectI16, RectI16, i16) {
+fn util_row_frame_with_label_w(
+    pane: RectI16,
+    row: i16,
+    _h: u16,
+    label_w: u16,
+) -> (RectI16, RectI16, RectI16, i16) {
     let y = pane.y + 30 + row * 42;
     let row_h: u16 = 40;
     let row_rect = RectI16::new(pane.x + 8, y, pane.w - 16, row_h);
-    let label = RectI16::new(pane.x + 14, y + 10, 222, 18);
+    let label = RectI16::new(pane.x + 14, y + 10, label_w, 18);
     let divider_x = pane.x + 240;
     let value = RectI16::new(pane.x + 248, y, 320, row_h);
     (row_rect, label, value, divider_x)
@@ -524,7 +529,19 @@ fn draw_util_row_shell(
     h: u16,
     label: &str,
 ) -> RectI16 {
-    let (row_rect, label_rect, value_rect, divider_x) = util_row_frame(pane, row, h);
+    draw_util_row_shell_with_label_w(b, pane, row, h, label, 222)
+}
+
+fn draw_util_row_shell_with_label_w(
+    b: &mut PlanBuilder,
+    pane: RectI16,
+    row: i16,
+    h: u16,
+    label: &str,
+    label_w: u16,
+) -> RectI16 {
+    let (row_rect, label_rect, value_rect, divider_x) =
+        util_row_frame_with_label_w(pane, row, h, label_w);
     b.fill_rounded(row_rect, 3, SURFACE_2);
     b.stroke_rounded(row_rect, 3, 1, BORDER_HAIRLINE);
     b.fill(
@@ -545,7 +562,7 @@ fn render_util_audio(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16) {
     let v0 = draw_util_row_shell(b, pane, 0, 40, "AUDIO ENGINE");
     b.styled_text(
         RectI16::new(v0.x + 6, v0.y + 8, v0.w - 12, 16),
-        "44.1 kHz FIXED PLL4 · RED-09 SLAVE-FIRST",
+        "44.1 kHz STUDIO CLOCK · LOCKED",
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_PRIMARY,
@@ -554,13 +571,13 @@ fn render_util_audio(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16) {
     let v1 = draw_util_row_shell(b, pane, 1, 40, "DEVICE ROUTING");
     b.styled_text(
         RectI16::new(v1.x + 6, v1.y + 8, v1.w - 12, 16),
-        "OUT ak4458audio,0 · IN/AFS ak4452audio,{0,1}",
+        "MAIN OUT · LINE IN / AFS RETURN",
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
     );
 
-    let v2 = draw_util_row_shell(b, pane, 2, 52, "ALSA PERIOD FRAMES");
+    let v2 = draw_util_row_shell(b, pane, 2, 52, "BUFFER SIZE");
     for (idx, frames) in [
         AlsaBufferFrames::F64,
         AlsaBufferFrames::F128,
@@ -570,9 +587,9 @@ fn render_util_audio(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16) {
     .enumerate()
     {
         let lbl = match frames {
-            AlsaBufferFrames::F64 => "64 (1.45ms)",
-            AlsaBufferFrames::F128 => "128 (2.9ms)",
-            AlsaBufferFrames::F256 => "256 (5.8ms)",
+            AlsaBufferFrames::F64 => "64 · 1.5 ms",
+            AlsaBufferFrames::F128 => "128 · 2.9 ms",
+            AlsaBufferFrames::F256 => "256 · 5.8 ms",
         };
         b.matte_button(
             RectI16::new(v2.x + (idx as i16) * 106, v2.y + 2, 102, 40),
@@ -594,19 +611,19 @@ fn render_util_audio(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16) {
         UiMsg::SetAnalogLimiter(!snap.config.analog_limiter),
     );
 
-    let v4 = draw_util_row_shell(b, pane, 4, 52, "MIDI THRU PASS");
+    let v4 = draw_util_row_shell(b, pane, 4, 52, "MIDI THRU");
     b.matte_button(
         RectI16::new(v4.x, v4.y + 2, 314, 40),
         if snap.config.midi_pass {
-            "MIDI THRU PASS: ON"
+            "MIDI THRU: ON"
         } else {
-            "MIDI THRU PASS: OFF"
+            "MIDI THRU: OFF"
         },
         snap.config.midi_pass,
         UiMsg::SetMidiPass(!snap.config.midi_pass),
     );
 
-    let v5 = draw_util_row_shell(b, pane, 5, 40, "AUDIO ENGINE");
+    let v5 = draw_util_row_shell(b, pane, 5, 40, "AUDIO STATUS");
     b.styled_text(
         RectI16::new(v5.x + 6, v5.y + 8, v5.w - 12, 16),
         "STUDIO AUDIO OUTPUT READY",
@@ -630,7 +647,7 @@ fn render_util_display(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16) {
         TEXT_PRIMARY,
     );
 
-    let v1 = draw_util_row_shell(b, pane, 1, 52, "SCREEN BRIGHTNESS (1-5)");
+    let v1 = draw_util_row_shell(b, pane, 1, 52, "BRIGHTNESS LEVEL");
     for lvl in MIN_BACKLIGHT_LEVEL..=MAX_BACKLIGHT_LEVEL {
         let x = v1.x + i16::from(lvl - 1) * 62;
         b.matte_button(
@@ -652,7 +669,7 @@ fn render_util_display(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16) {
         );
     }
 
-    let v3 = draw_util_row_shell(b, pane, 3, 52, "HEADER TELEMETRY");
+    let v3 = draw_util_row_shell(b, pane, 3, 52, "HEADER INFO");
     for (idx, (mode, lbl)) in [
         (HeaderTelemetryMode::Dsp, "DSP + °C"),
         (HeaderTelemetryMode::Cpu, "RAM + °C"),
@@ -674,33 +691,33 @@ fn render_util_touch_cal(b: &mut PlanBuilder, _snap: &AppSnapshot, pane: RectI16
     let v0 = draw_util_row_shell(b, pane, 0, 40, "TOUCH CONTROLLER");
     b.styled_text(
         RectI16::new(v0.x + 6, v0.y + 8, v0.w - 12, 16),
-        "DSX1128 RESISTIVE · 5-POINT AFFINE CALIBRATION",
+        "5-POINT RESISTIVE TOUCH CALIBRATION",
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_PRIMARY,
     );
 
     // Row 1 (y=172..212): covers (300, 200) for WF-02 TouchCal tests.
-    let v1 = draw_util_row_shell(b, pane, 1, 52, "CALIBRATION");
+    let v1 = draw_util_row_shell_with_label_w(b, pane, 1, 52, "CALIBRATION", 80);
     b.matte_button(
-        RectI16::new(pane.x + 80, v1.y, 360, 40),
+        RectI16::new(pane.x + 100, v1.y, 360, 40),
         "START 5-POINT CALIBRATION",
         true,
         UiMsg::StartTouchCal,
     );
 
-    let v2 = draw_util_row_shell(b, pane, 2, 52, "RESET");
+    let v2 = draw_util_row_shell_with_label_w(b, pane, 2, 52, "RESET", 80);
     b.matte_button(
-        RectI16::new(pane.x + 80, v2.y, 360, 40),
-        "RESET CALIBRATION DEFAULT",
+        RectI16::new(pane.x + 100, v2.y, 360, 40),
+        "RESET TO DEFAULT",
         false,
         UiMsg::ResetTouchCalDefault,
     );
 
-    let v3 = draw_util_row_shell(b, pane, 3, 40, "FILTER / GUARD");
+    let v3 = draw_util_row_shell(b, pane, 3, 40, "TOUCH FILTER");
     b.styled_text(
         RectI16::new(v3.x + 6, v3.y + 8, v3.w - 12, 16),
-        "4-SAMPLE 12 ms DEBOUNCE · JUMP MAX 48 · |DET| >= 1E-6",
+        "SMOOTHING ON · MOVE GUARD ON · ACCURACY CHECK ON",
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
@@ -711,17 +728,25 @@ fn render_util_midi_sync(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16)
     let pdl = &snap.pro_dj_link;
     let m = &snap.midi;
 
+    let (beat_lbl, beat_color) = if pdl.sync_guard && pdl.enabled {
+        ("LOCKED", ACCENT_GREEN)
+    } else if pdl.sync_guard {
+        ("READY", TEXT_PRIMARY)
+    } else {
+        ("STANDBY", TEXT_SECONDARY)
+    };
     let v0 = draw_util_row_shell(b, pane, 0, 40, "PRO DJ LINK");
     b.styled_text(
         RectI16::new(v0.x + 6, v0.y + 8, v0.w - 12, 16),
         format!(
-            "PEERS: {} · BPM {:.1}",
+            "PEERS: {} · BPM {:.1} · AUDIO BEAT SYNC: {}",
             pdl.peer_count,
-            (pdl.master_bpm_x100 as f32) / 100.0
+            (pdl.master_bpm_x100 as f32) / 100.0,
+            beat_lbl
         ),
         UiTextStyle::Caption,
         UiTextAlign::Left,
-        TEXT_PRIMARY,
+        beat_color,
     );
 
     let v1 = draw_util_row_shell(b, pane, 1, 52, "LINK / GUARD");
@@ -821,20 +846,28 @@ fn render_util_midi_sync(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16)
         UiMsg::SetMidiClockRx(!m.clock_rx),
     );
 
-    let v5 = draw_util_row_shell(b, pane, 5, 40, "AUDIO BEAT SYNC");
-    let (beat_lbl, beat_color) = if pdl.sync_guard && pdl.enabled {
-        ("AUDIO BEAT SYNC: LOCKED", ACCENT_GREEN)
-    } else if pdl.sync_guard {
-        ("AUDIO BEAT SYNC: READY", TEXT_PRIMARY)
-    } else {
-        ("AUDIO BEAT SYNC: STANDBY", TEXT_SECONDARY)
-    };
-    b.styled_text(
-        RectI16::new(v5.x + 6, v5.y + 11, v5.w - 12, 18),
-        beat_lbl,
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        beat_color,
+    let v5 = draw_util_row_shell(b, pane, 5, 52, "TRANSPORT");
+    b.semantic_button(
+        RectI16::new(v5.x, v5.y + 2, 154, 40),
+        if m.transport_rx {
+            "TRANSPORT RX: ON"
+        } else {
+            "TRANSPORT RX: OFF"
+        },
+        m.transport_rx,
+        ACCENT_GREEN,
+        UiMsg::SetMidiTransportRx(!m.transport_rx),
+    );
+    b.semantic_button(
+        RectI16::new(v5.x + 160, v5.y + 2, 154, 40),
+        if m.transport_tx {
+            "TRANSPORT TX: ON"
+        } else {
+            "TRANSPORT TX: OFF"
+        },
+        m.transport_tx,
+        ACCENT_GREEN,
+        UiMsg::SetMidiTransportTx(!m.transport_tx),
     );
 }
 
@@ -891,13 +924,13 @@ fn render_util_storage_projects_render(
             let v1 = draw_util_row_shell(b, pane, 2, 40, "SAFETY");
             b.styled_text(
                 RectI16::new(v1.x + 6, v1.y + 8, v1.w - 12, 16),
-                "NO RAW MMCBLK0 · NO MNT_DETACH · FAT32 B.COMMIT WAL",
+                "FLASH PROTECTED · SAFE EJECT · AUTO-RECOVERY ON",
                 UiTextStyle::Caption,
                 UiTextAlign::Left,
                 TEXT_SECONDARY,
             );
 
-            let v2 = draw_util_row_shell(b, pane, 3, 52, "LEASE CONTROL");
+            let v2 = draw_util_row_shell(b, pane, 3, 52, "USB EXPORT");
             match phase {
                 StorageLeasePhase::LiveMounted => {
                     b.matte_button(
@@ -917,7 +950,7 @@ fn render_util_storage_projects_render(
                     );
                     b.matte_button(
                         RectI16::new(v2.x + 160, v2.y + 2, 154, 40),
-                        "ADVANCE RECLAIM",
+                        "NEXT STEP",
                         false,
                         UiMsg::StorageLeaseAdvance,
                     );
@@ -925,7 +958,7 @@ fn render_util_storage_projects_render(
                 _ => {
                     b.matte_button(
                         RectI16::new(v2.x, v2.y + 2, 154, 40),
-                        "ADVANCE PHASE",
+                        "NEXT STEP",
                         true,
                         UiMsg::StorageLeaseAdvance,
                     );
@@ -939,7 +972,7 @@ fn render_util_storage_projects_render(
                 }
             }
 
-            let v3 = draw_util_row_shell(b, pane, 4, 52, "LAUNCH / .PRJ");
+            let v3 = draw_util_row_shell(b, pane, 4, 52, "LAUNCH / PROJECT");
             let lm_lbl = match snap.launch_mode {
                 LaunchMode::Concurrent => "LAUNCH: CONCURRENT",
                 LaunchMode::Exclusive => "LAUNCH: EXCLUSIVE",
@@ -1205,26 +1238,26 @@ fn render_util_storage_projects_render(
 }
 
 fn render_util_plugins_clap(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16) {
-    let v0 = draw_util_row_shell(b, pane, 0, 40, "CLAP 1.2 PLUGINS");
+    let v0 = draw_util_row_shell(b, pane, 0, 40, "PLUGINS");
     b.styled_text(
-        RectI16::new(v0.x + 6, v0.y + 8, 180, 16),
-        format!("{} DISCOVERED", snap.clap_catalog.len()),
+        RectI16::new(v0.x + 6, v0.y + 8, 158, 16),
+        format!("{} FOUND", snap.clap_catalog.len()),
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_PRIMARY,
     );
     b.matte_button(
         RectI16::new(v0.x + 170, v0.y + 2, 144, 40),
-        "RESCAN CLAP PLUGINS",
+        "RESCAN PLUGINS",
         true,
         UiMsg::RescanClapPlugins,
     );
 
-    let v1 = draw_util_row_shell(b, pane, 1, 270, "CATALOG");
+    let v1 = draw_util_row_shell(b, pane, 1, 270, "INSTALLED PLUGINS");
     if snap.clap_catalog.is_empty() {
         b.styled_text(
             RectI16::new(v1.x + 8, v1.y + 110, v1.w - 16, 24),
-            "NO ELF32 ARMHF CLAP PLUGINS FOUND · TAP [RESCAN CLAP PLUGINS]",
+            "NO COMPATIBLE PLUGINS FOUND · TAP [RESCAN PLUGINS]",
             UiTextStyle::Body,
             UiTextAlign::Center,
             TEXT_MUTED,
@@ -1248,12 +1281,12 @@ fn render_util_plugins_clap(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI
             b.styled_text(
                 RectI16::new(card.x + 10, card.y + 25, 290, 15),
                 format!(
-                    "ID: {} · ABI: {}",
+                    "ID: {} · {}",
                     desc.id,
                     if desc.abi_verified {
-                        "ELF32 ARMHF OK"
+                        "VERIFIED"
                     } else {
-                        "UNVERIFIED"
+                        "NOT VERIFIED"
                     }
                 ),
                 UiTextStyle::Caption,
@@ -1297,7 +1330,7 @@ fn render_util_system_power(
     );
 
     // Row 1: ANALOG FILTER CAL
-    let v1 = draw_util_row_shell(b, pane, 1, 40, "ANALOG FILTER CAL");
+    let v1 = draw_util_row_shell(b, pane, 1, 40, "ANALOG FILTER");
     let (cal_label, cal_color) = if cal.calibrated {
         ("ANALOG FILTER: CALIBRATED", ACCENT_GREEN)
     } else if cal.last_run_epoch > 0 {
@@ -1331,7 +1364,7 @@ fn render_util_system_power(
     );
 
     // Row 3: TELEMETRY LOG / DISK STREAM sub-status (compact, y = 256..296).
-    let v3 = draw_util_row_shell(b, pane, 3, 40, "TELEMETRY / STREAM");
+    let v3 = draw_util_row_shell(b, pane, 3, 40, "LOG / STREAM");
     let usb_status = if snap.storage_lease.phase() == StorageLeasePhase::UsbExported {
         "USB READY"
     } else {
@@ -1339,7 +1372,7 @@ fn render_util_system_power(
     };
     b.styled_text(
         RectI16::new(v3.x + 6, v3.y + 11, v3.w - 12, 18),
-        format!("TELEMETRY LOG: {usb_status} · DISK STREAM: OK"),
+        format!("USB LOG: {usb_status} · DISK STREAM: OK"),
         UiTextStyle::Caption,
         UiTextAlign::Left,
         if usb_status == "USB READY" {

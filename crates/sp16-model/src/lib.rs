@@ -640,6 +640,8 @@ pub enum Command {
     SetMidiUsbBOut(bool),
     SetMidiClockTx(bool),
     SetMidiClockRx(bool),
+    SetMidiTransportTx(bool),
+    SetMidiTransportRx(bool),
     /// Destructive project reset — blocked with `ModelError::StageLockActive` when `stage_lock == true`.
     ResetProject,
     /// Destructive project load/overwrite by name — blocked when `stage_lock == true`.
@@ -3317,6 +3319,18 @@ impl AppModel {
             Command::SetMidiClockRx(v) => {
                 if self.midi.clock_rx != v {
                     self.midi.clock_rx = v;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::SetMidiTransportTx(v) => {
+                if self.midi.transport_tx != v {
+                    self.midi.transport_tx = v;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::SetMidiTransportRx(v) => {
+                if self.midi.transport_rx != v {
+                    self.midi.transport_rx = v;
                     self.revision = self.revision.wrapping_add(1);
                 }
             }

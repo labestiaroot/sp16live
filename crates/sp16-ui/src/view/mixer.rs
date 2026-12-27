@@ -12,8 +12,8 @@ use sp16_model::{AppSnapshot, MixerLevel, Prophet6Owner};
 use crate::msg::{DragKind, GlobalBusId, MixerViewMode, UiState};
 use crate::theme::{
     rack_color, rack_color_dim, with_alpha, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED,
-    BG_CANVAS, BG_GRAPH, BG_PANEL, BORDER_HAIRLINE, BORDER_STRONG, DSP_COPPER, DSP_COPPER_FILL,
-    GRID_LINE, SURFACE_1, SURFACE_2, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    BG_CANVAS, BG_CARD_SEL, BG_GRAPH, BG_PANEL, BORDER_HAIRLINE, BORDER_STRONG, DSP_COPPER,
+    DSP_COPPER_FILL, GRID_LINE, SURFACE_1, SURFACE_2, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::view::{format_freq_hz, format_output_route, PlanBuilder, TelemetrySnapshot, BODY_Y};
 use crate::{RectI16, UiMsg, UiTextAlign, UiTextStyle, SCREEN_W};
@@ -21,6 +21,10 @@ use crate::{RectI16, UiMsg, UiTextAlign, UiTextStyle, SCREEN_W};
 const STRIP_W: u16 = 40;
 const STRIP_PITCH: i16 = 42;
 const STRIPS_START_X: i16 = 4;
+const TOOLBAR_X: i16 = 6;
+const TOOLBAR_GAP: i16 = 4;
+const TOOLBAR_PILL_W: u16 = 95;
+const TOOLBAR_PILL_H: u16 = 40;
 
 fn short_db_str(linear: f32) -> String {
     if !linear.is_finite() || linear <= 0.001 {
@@ -51,8 +55,6 @@ pub(crate) fn render_mixer_body(
     let focused_r = focused_r_id.index();
     let sel_t_id = snap.focus.selected_track;
     let sel_t = sel_t_id.index();
-    let rack_model = &snap.racks[focused_r];
-    let sel_trk = &rack_model.tracks[sel_t];
 
     // -----------------------------------------------------------------------
     // Calm Matte Console Sub-Bar (y = 52..96, h = 44 px) — ZERO rainbow borders!
@@ -115,79 +117,54 @@ pub(crate) fn render_mixer_body(
             UiMsg::ArmMuteCancel,
         );
     } else {
-        // 1-tap mode toggle: SPLIT | RACKS | R01 TRK (#569DFF ONLY on active)
-        b.matte_button(
-            RectI16::new(4, BODY_Y + 2, 68, 40),
-            "SPLIT",
-            ui.mixer_mode == MixerViewMode::Split,
-            UiMsg::SetMixerViewMode(MixerViewMode::Split),
-        );
-        b.matte_button(
-            RectI16::new(76, BODY_Y + 2, 72, 40),
-            "RACKS",
+        let mut x = TOOLBAR_X;
+        let mut pill = |b: &mut PlanBuilder, label: String, active: bool, action: UiMsg| {
+            mixer_toolbar_pill(b, x, label, active, action);
+            x += TOOLBAR_PILL_W as i16 + TOOLBAR_GAP;
+        };
+        pill(
+            b,
+            "RACKS".to_owned(),
             ui.mixer_mode == MixerViewMode::Racks,
             UiMsg::SetMixerViewMode(MixerViewMode::Racks),
         );
-        b.matte_button(
-            RectI16::new(152, BODY_Y + 2, 86, 40),
-            format!("R{:02} TRK", focused_r + 1),
+        pill(
+            b,
+            "TRACKS".to_owned(),
             ui.mixer_mode == MixerViewMode::Tracks,
             UiMsg::SetMixerViewMode(MixerViewMode::Tracks),
         );
-
-        // ARM MUTE latch trigger (calm matte at rest)
-        b.matte_button(
-            RectI16::new(242, BODY_Y + 2, 98, 40),
-            "ARM MUTE",
-            false,
+        pill(
+            b,
+            "SPLIT".to_owned(),
+            ui.mixer_mode == MixerViewMode::Split,
+            UiMsg::SetMixerViewMode(MixerViewMode::Split),
+        );
+        pill(
+            b,
+            "ARM MUTE".to_owned(),
+            snap.arm_mute_latch.armed,
             UiMsg::ToggleArmMuteLatch,
         );
-
-        // Focused Track OUT Route pill (calm matte at rest)
-        let route_str = format_output_route(sel_trk.output_route);
-        b.matte_button(
-            RectI16::new(344, BODY_Y + 2, 98, 40),
-            format!("OUT:{route_str}"),
-            false,
-            UiMsg::CycleTrackOutputRoute(sel_t_id),
+        pill(
+            b,
+            format!("SND A: {}", if ui.send_a_post { "POST" } else { "PRE" }),
+            ui.send_a_post,
+            UiMsg::ToggleSendAPost,
         );
-
-        // Focused Track M / S quick console toggles (lit ONLY when active!)
-        b.semantic_button(
-            RectI16::new(446, BODY_Y + 2, 60, 40),
-            format!("T{:02} M", sel_t + 1),
-            sel_trk.mute,
-            ACCENT_RED,
-            UiMsg::ToggleTrackMute(sel_t_id),
+        pill(
+            b,
+            format!("SND B: {}", if ui.send_b_post { "POST" } else { "PRE" }),
+            ui.send_b_post,
+            UiMsg::ToggleSendBPost,
         );
-        b.semantic_button(
-            RectI16::new(510, BODY_Y + 2, 56, 40),
-            "SOLO",
-            sel_trk.solo,
-            ACCENT_AMBER,
-            UiMsg::ToggleTrackSolo(sel_t_id),
+        pill(
+            b,
+            "AFS".to_owned(),
+            matches!(ui.mixer_mode, MixerViewMode::Afs | MixerViewMode::AFS),
+            UiMsg::SetMixerViewMode(MixerViewMode::Afs),
         );
-
-        // Focused Rack M + FX BUS + STRIP (calm matte at rest)
-        b.semantic_button(
-            RectI16::new(570, BODY_Y + 2, 64, 40),
-            format!("R{:02} M", focused_r + 1),
-            rack_model.mute,
-            ACCENT_RED,
-            UiMsg::ToggleRackMute(focused_r_id),
-        );
-        b.matte_button(
-            RectI16::new(638, BODY_Y + 2, 78, 40),
-            "FX BUS",
-            false,
-            UiMsg::NavScreen(ScreenId::FxBuses),
-        );
-        b.matte_button(
-            RectI16::new(720, BODY_Y + 2, 76, 40),
-            "STRIP",
-            false,
-            UiMsg::OpenTouchStripScreen,
-        );
+        pill(b, "CLR".to_owned(), false, UiMsg::ClearMixerSoloMute);
     }
 
     // -----------------------------------------------------------------------
@@ -302,6 +279,41 @@ pub(crate) fn render_mixer_body(
     );
 }
 
+fn mixer_toolbar_pill(
+    b: &mut PlanBuilder,
+    x: i16,
+    label: impl Into<String>,
+    active: bool,
+    action: UiMsg,
+) {
+    let rect = RectI16::new(x, BODY_Y + 2, TOOLBAR_PILL_W, TOOLBAR_PILL_H);
+    if active {
+        b.fill_rounded(rect, 4, BG_CARD_SEL);
+        b.stroke_rounded(rect, 4, 2, ACCENT_BLUE);
+    } else {
+        b.fill_rounded(rect, 4, SURFACE_2);
+        b.stroke_rounded(rect, 4, 1, BORDER_HAIRLINE);
+    }
+    let text_rect = RectI16::new(
+        rect.x + 6,
+        rect.y + 2,
+        rect.w.saturating_sub(12),
+        rect.h.saturating_sub(4),
+    );
+    b.styled_text(
+        text_rect,
+        label,
+        if active {
+            UiTextStyle::BodyStrong
+        } else {
+            UiTextStyle::Badge
+        },
+        UiTextAlign::Center,
+        if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+    );
+    b.add_target(rect, action);
+}
+
 fn render_strip_frame(b: &mut PlanBuilder, rect: RectI16, selected: bool, staged: bool) {
     b.fill_rounded(rect, 2, if selected { sel_strip_bg() } else { BG_GRAPH });
     let border = if staged {
@@ -311,20 +323,23 @@ fn render_strip_frame(b: &mut PlanBuilder, rect: RectI16, selected: bool, staged
     } else {
         GRID_LINE
     };
-    b.stroke_rounded(rect, 2, 1, border);
+    let stroke = if staged || selected { 2 } else { 1 };
+    b.stroke_rounded(rect, 2, stroke, border);
 }
 
 #[inline]
 const fn sel_strip_bg() -> crate::ColorRgba8 {
-    // Subtle matte charcoal + slight blue focus wash inside selected mixer channel
-    crate::ColorRgba8::rgb(18, 25, 36)
+    // Stronger matte charcoal + cobalt focus wash for unmistakable selected strip contrast
+    crate::ColorRgba8::rgb(27, 43, 66)
 }
 
-fn db_text_color(vol: f32, active: bool) -> crate::ColorRgba8 {
+fn db_text_color(vol: f32, active: bool, selected: bool) -> crate::ColorRgba8 {
     if !active || vol <= 0.001 {
         TEXT_MUTED
     } else if vol > 1.02 {
         ACCENT_AMBER
+    } else if selected {
+        TEXT_PRIMARY
     } else {
         TEXT_SECONDARY
     }
@@ -374,15 +389,22 @@ fn render_rack_strip_compact(
 
     let fader_top = if is_zc {
         b.styled_text(
-            RectI16::new(x + 1, y + 3, STRIP_W - 2, 12),
+            RectI16::new(x + 1, y + 3, STRIP_W - 2, 13),
             "ZC",
-            UiTextStyle::Caption,
+            UiTextStyle::Badge,
             UiTextAlign::Center,
             ACCENT_AMBER,
         );
         y + 16
     } else {
-        y + 7
+        b.styled_text(
+            RectI16::new(x + 1, y + 5, STRIP_W - 2, 13),
+            short_db_str(rack.volume),
+            UiTextStyle::Badge,
+            UiTextAlign::Center,
+            db_text_color(rack.volume, !rack.mute, is_foc),
+        );
+        y + 19
     };
 
     // Clean tall Studio Console Fader + Dual Stereo LED Meters
@@ -412,6 +434,9 @@ fn render_rack_strip_compact(
         UiTextAlign::Center,
         if lit { BG_CANVAS } else { TEXT_PRIMARY },
     );
+    if is_foc {
+        b.stroke_rounded(pill_rect, 2, 1, ACCENT_BLUE);
+    }
     b.add_compact_target(pill_rect, UiMsg::SelectMiniRack(r_id));
 }
 
@@ -439,10 +464,18 @@ fn render_track_strip_compact(
     render_strip_frame(b, rect, is_sel, staged);
     draw_strip_status_accent(b, x, y + 2, STRIP_W, trk.mute, trk.solo, staged);
 
+    b.styled_text(
+        RectI16::new(x + 1, y + 5, STRIP_W - 2, 13),
+        short_db_str(trk.volume),
+        UiTextStyle::Badge,
+        UiTextAlign::Center,
+        db_text_color(trk.volume, !trk.mute, is_sel),
+    );
+
     // Subtle glyph-free Send / Pan rotary micro-rings (zero squeezed `S P M S` letters)
     b.mini_ring_knob(
         x + 12,
-        y + 12,
+        y + 27,
         6,
         trk.send_a,
         false,
@@ -452,7 +485,7 @@ fn render_track_strip_compact(
     );
     b.mini_ring_knob(
         x + 28,
-        y + 12,
+        y + 27,
         6,
         (trk.pan + 1.0) * 0.5,
         true,
@@ -461,16 +494,16 @@ fn render_track_strip_compact(
         SURFACE_1,
     );
     b.add_compact_target(
-        RectI16::new(x + 5, y + 5, 14, 14),
+        RectI16::new(x + 5, y + 20, 14, 14),
         UiMsg::ToggleTrackSolo(t_id),
     );
     b.add_compact_target(
-        RectI16::new(x + 21, y + 5, 14, 14),
+        RectI16::new(x + 21, y + 20, 14, 14),
         UiMsg::CycleTrackOutputRoute(t_id),
     );
 
     // Clean tall Studio Console Fader + Dual Stereo LED Meters
-    let fader_rect = RectI16::new(x + 2, y + 21, STRIP_W - 4, h - 43);
+    let fader_rect = RectI16::new(x + 2, y + 36, STRIP_W - 4, h - 78);
     draw_console_fader_and_meters(
         b,
         fader_rect,
@@ -490,6 +523,16 @@ fn render_track_strip_compact(
     );
     b.add_compact_target(fader_rect, UiMsg::SelectTrack(t_id));
 
+    if is_sel {
+        b.styled_text(
+            RectI16::new(x + 1, y + h as i16 - 39, STRIP_W - 2, 13),
+            format_output_route(trk.output_route),
+            UiTextStyle::Caption,
+            UiTextAlign::Center,
+            ACCENT_BLUE,
+        );
+    }
+
     // Bottom solid colored Track badge (1..16)
     let pill_rect = RectI16::new(x + 2, y + h as i16 - 19, STRIP_W - 4, 17);
     let lit = !trk.mute && (trk.sample_id.is_some() || is_sel || telemetry.track_vu[t_idx] > 0);
@@ -501,6 +544,9 @@ fn render_track_strip_compact(
         UiTextAlign::Center,
         if lit { BG_CANVAS } else { TEXT_PRIMARY },
     );
+    if is_sel {
+        b.stroke_rounded(pill_rect, 2, 1, ACCENT_BLUE);
+    }
     b.add_compact_target(pill_rect, UiMsg::SelectTrack(t_id));
 }
 
@@ -535,12 +581,12 @@ fn render_rack_strip_full(
         } else {
             short_db_str(rack.volume)
         },
-        UiTextStyle::Caption,
+        UiTextStyle::Badge,
         UiTextAlign::Center,
         if is_zc {
             ACCENT_AMBER
         } else {
-            db_text_color(rack.volume, !rack.mute)
+            db_text_color(rack.volume, !rack.mute, is_foc)
         },
     );
     draw_strip_status_accent(b, x, y + 20, STRIP_W, rack.mute, rack.solo, staged);
@@ -571,6 +617,9 @@ fn render_rack_strip_full(
         UiTextAlign::Center,
         if lit { BG_CANVAS } else { TEXT_PRIMARY },
     );
+    if is_foc {
+        b.stroke_rounded(pill_rect, 2, 1, ACCENT_BLUE);
+    }
     b.add_compact_target(pill_rect, UiMsg::SelectMiniRack(r_id));
 }
 
@@ -598,17 +647,19 @@ fn render_track_strip_full(
     render_strip_frame(b, rect, is_sel, staged);
 
     // Subtle single-line dB readout at top
+    let db_rect = RectI16::new(x + 1, y + 5, STRIP_W - 2, 13);
     b.styled_text(
-        RectI16::new(x + 1, y + 5, STRIP_W - 2, 13),
+        db_rect,
         short_db_str(trk.volume),
-        UiTextStyle::Caption,
+        UiTextStyle::Badge,
         UiTextAlign::Center,
-        db_text_color(trk.volume, !trk.mute),
+        db_text_color(trk.volume, !trk.mute, is_sel),
     );
+    b.add_compact_target(db_rect, UiMsg::CycleTrackOutputRoute(t_id));
     draw_strip_status_accent(b, x, y + 20, STRIP_W, trk.mute, trk.solo, staged);
 
     // Lush full-height Console Fader + Dual Stereo LED Meters
-    let fader_rect = RectI16::new(x + 2, y + 24, STRIP_W - 4, h - 52);
+    let fader_rect = RectI16::new(x + 2, y + 24, STRIP_W - 4, h - 68);
     draw_console_fader_and_meters(
         b,
         fader_rect,
@@ -628,6 +679,16 @@ fn render_track_strip_full(
     );
     b.add_compact_target(fader_rect, UiMsg::SelectTrack(t_id));
 
+    if is_sel {
+        b.styled_text(
+            RectI16::new(x + 1, y + h as i16 - 39, STRIP_W - 2, 13),
+            format_output_route(trk.output_route),
+            UiTextStyle::Caption,
+            UiTextAlign::Center,
+            ACCENT_BLUE,
+        );
+    }
+
     // Solid colored Track badge (1..16)
     let pill_rect = RectI16::new(x + 2, y + h as i16 - 24, STRIP_W - 4, 21);
     let lit = !trk.mute && (trk.sample_id.is_some() || is_sel || telemetry.track_vu[t_idx] > 0);
@@ -639,6 +700,9 @@ fn render_track_strip_full(
         UiTextAlign::Center,
         if lit { BG_CANVAS } else { TEXT_PRIMARY },
     );
+    if is_sel {
+        b.stroke_rounded(pill_rect, 2, 1, ACCENT_BLUE);
+    }
     b.add_compact_target(pill_rect, UiMsg::SelectTrack(t_id));
 }
 
@@ -667,7 +731,7 @@ fn render_global_bus_strip(
     b.styled_text(
         RectI16::new(x + 1, y + 5, w - 2, 13),
         short_db_str(linear),
-        UiTextStyle::Caption,
+        UiTextStyle::Badge,
         UiTextAlign::Center,
         if bus_id == GlobalBusId::Master {
             ACCENT_AMBER

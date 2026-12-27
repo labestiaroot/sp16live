@@ -905,6 +905,29 @@ mod tests {
         found.unwrap_or(TouchPoint::new_clamped(0, 0))
     }
 
+    fn require_any_target_center(plan: &RenderPlan, expected: UiMsg, label: &str) -> TouchPoint {
+        let found = plan
+            .hit_targets
+            .iter()
+            .chain(plan.compact_hit_targets.iter())
+            .rev()
+            .find_map(|t| {
+                if t.action == expected {
+                    let cx = (t.rect.x + (t.rect.w as i16) / 2) as u16;
+                    let cy = (t.rect.y + (t.rect.h as i16) / 2) as u16;
+                    Some(TouchPoint::new_clamped(cx, cy))
+                } else {
+                    None
+                }
+            });
+        assert!(
+            found.is_some(),
+            "missing touch target {label} ({expected:?}) on {:?}",
+            plan.active_screen
+        );
+        found.unwrap_or(TouchPoint::new_clamped(0, 0))
+    }
+
     #[test]
     fn m1_all_screens_modes_and_modals_enforce_zero_overlap_and_touch_bounds() {
         let mut model = AppModel::new();
@@ -1184,13 +1207,14 @@ mod tests {
         let t0 = sp16_core::TrackId::from_const(0);
         let _ = update(&mut model, UiMsg::SetMixerLevel(MixerLevel::RackTracks(r0)));
         let mix_plan = view(&model.snapshot());
-        assert!(plan_contains_text(&mix_plan, "MAIN"));
+        assert!(plan_contains_text(&mix_plan, "RACKS"));
+        assert!(plan_contains_text(&mix_plan, "TRACKS"));
+        assert!(plan_contains_text(&mix_plan, "SPLIT"));
 
         let route_pt =
-            require_target_center(&mix_plan, UiMsg::CycleTrackOutputRoute(t0), "route pill");
+            require_any_target_center(&mix_plan, UiMsg::CycleTrackOutputRoute(t0), "route target");
         let _ = update(&mut model, UiMsg::TouchDown(route_pt));
         assert_eq!(model.track(r0, t0).output_route, OutputRoute::Out12);
-        assert!(plan_contains_text(&view(&model.snapshot()), "1-2"));
 
         // Enter ARM MUTE latch via SHIFT + MUTE -> stages T01 & R02 without muting yet -> COMMIT flips both atomically!
         let _ = update(
@@ -1717,7 +1741,7 @@ mod tests {
         let p0 = view(&model.snapshot());
         assert_strict_band_and_zero_overlap(&p0);
         assert!(plan_contains_text(&p0, "USB STOP LEASE: LIVE MOUNTED"));
-        assert!(plan_contains_text(&p0, "NO RAW MMCBLK0 · NO MNT_DETACH"));
+        assert!(plan_contains_text(&p0, "FLASH PROTECTED · SAFE EJECT"));
         assert!(plan_contains_text(&p0, "LAUNCH: CONCURRENT"));
         assert!(plan_contains_text(&p0, "PRJ REPORT: NONE"));
 
@@ -1898,7 +1922,7 @@ mod tests {
             let plan = view(&model.snapshot());
             assert_strict_band_and_zero_overlap(&plan);
             assert!(plan_contains_text(&plan, badge));
-            assert!(plan_contains_text(&plan, "NO RAW MMCBLK0 · NO MNT_DETACH"));
+            assert!(plan_contains_text(&plan, "FLASH PROTECTED · SAFE EJECT"));
         }
 
         // Verify FAULTED phase snapshot rendering directly without mutating invariants.
@@ -2315,8 +2339,8 @@ mod tests {
         assert!(plan_contains_text(&mix_plan, "S-A"));
         assert!(plan_contains_text(&mix_plan, "S-B"));
         assert!(plan_contains_text(&mix_plan, "MST"));
-        assert!(!plan_contains_text(&mix_plan, "SND A"));
-        assert!(!plan_contains_text(&mix_plan, "SND B"));
+        assert!(plan_contains_text(&mix_plan, "SND A: POST"));
+        assert!(plan_contains_text(&mix_plan, "SND B: POST"));
 
         let knob0_before = model.knobs()[0].value;
         for (bus, expected_idx) in [
@@ -3367,7 +3391,10 @@ mod tests {
         assert!(!ui.track_type_popup_open);
         assert!(model.track(r0, t0).midi_track.is_midi_track);
         assert!(!model.track(r0, t0).midi_track.as1_mode);
-        assert_eq!(model.track(r0, t0).output_route, sp16_model::OutputRoute::Main);
+        assert_eq!(
+            model.track(r0, t0).output_route,
+            sp16_model::OutputRoute::Main
+        );
         assert_eq!(ui.toast_message.as_deref(), Some("TRACK TYPE: MIDI"));
         assert_eq!(ui.toast_kind, 1);
 
@@ -3375,7 +3402,10 @@ mod tests {
         assert!(model.track(r0, t0).midi_track.is_midi_track);
         assert!(model.track(r0, t0).midi_track.as1_mode);
         let _ = update_ui(&mut model, &mut ui, UiMsg::SelectTrackType(1));
-        assert_eq!(model.track(r0, t0).output_route, sp16_model::OutputRoute::Cue);
+        assert_eq!(
+            model.track(r0, t0).output_route,
+            sp16_model::OutputRoute::Cue
+        );
         let _ = update_ui(&mut model, &mut ui, UiMsg::SelectTrackType(4));
         assert!(model.track(r0, t0).fx_slots[0]
             .descriptor
@@ -3383,14 +3413,21 @@ mod tests {
         let _ = update_ui(&mut model, &mut ui, UiMsg::SelectTrackType(0));
         assert!(!model.track(r0, t0).midi_track.is_midi_track);
         assert!(!model.track(r0, t0).midi_track.as1_mode);
-        assert_eq!(model.track(r0, t0).output_route, sp16_model::OutputRoute::Main);
+        assert_eq!(
+            model.track(r0, t0).output_route,
+            sp16_model::OutputRoute::Main
+        );
         assert!(!model.track(r0, t0).fx_slots[0]
             .descriptor
             .is_some_and(|d| d.is_plugin()));
 
         // 2. MOTION lane "+ PARAM" triggers (Sequencer Motion + TrackView Motion tab).
         let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Sequencer));
-        let _ = update_ui(&mut model, &mut ui, UiMsg::SetSeqSubmode(SeqSubmode::Motion));
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::SetSeqSubmode(SeqSubmode::Motion),
+        );
         let snap = model.snapshot();
         let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
         let add_param_pt = require_target_center(
@@ -3434,11 +3471,8 @@ mod tests {
         let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Sampling));
         let snap = model.snapshot();
         let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
-        let grid_pt = require_target_center(
-            &plan,
-            UiMsg::OpenSliceGridPopup,
-            "Sampling slice-grid pill",
-        );
+        let grid_pt =
+            require_target_center(&plan, UiMsg::OpenSliceGridPopup, "Sampling slice-grid pill");
         let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(grid_pt));
         assert!(ui.slice_grid_popup_open);
         let snap = model.snapshot();
@@ -3497,5 +3531,192 @@ mod tests {
         );
         assert_eq!(ui.toast_message.as_deref(), Some("COPIED TO R03"));
         assert_eq!(ui.toast_kind, 1);
+    }
+
+    #[test]
+    fn pr11_mixer_toolbar_utility_audit_and_midi_transport_toggles() {
+        // 1. Mixer toolbar pills: exact labels, uniform 40 px height, balanced 4 px gaps, zero overlap.
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Mixer));
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        assert_strict_band_and_zero_overlap(&plan);
+        for label in [
+            "RACKS",
+            "TRACKS",
+            "SPLIT",
+            "ARM MUTE",
+            "SND A: POST",
+            "SND B: POST",
+            "AFS",
+            "CLR",
+        ] {
+            assert!(
+                plan_contains_text(&plan, label),
+                "Mixer toolbar missing pill '{label}'"
+            );
+        }
+        let toolbar_actions = [
+            UiMsg::SetMixerViewMode(MixerViewMode::Racks),
+            UiMsg::SetMixerViewMode(MixerViewMode::Tracks),
+            UiMsg::SetMixerViewMode(MixerViewMode::Split),
+            UiMsg::ToggleArmMuteLatch,
+            UiMsg::ToggleSendAPost,
+            UiMsg::ToggleSendBPost,
+            UiMsg::SetMixerViewMode(MixerViewMode::Afs),
+            UiMsg::ClearMixerSoloMute,
+        ];
+        let mut rects: Vec<RectI16> = Vec::new();
+        for action in toolbar_actions {
+            let found = plan.hit_targets.iter().find(|t| t.action == action);
+            assert!(found.is_some(), "missing toolbar pill target {action:?}");
+            if let Some(target) = found {
+                assert_eq!(target.rect.y, 54, "toolbar pill {action:?} not aligned");
+                assert_eq!(target.rect.h, 40, "toolbar pill {action:?} height != 40");
+                assert!(target.rect.w >= 44, "toolbar pill {action:?} too narrow");
+                rects.push(target.rect);
+            }
+        }
+        for (i, a) in rects.iter().enumerate() {
+            for b in &rects[(i + 1)..] {
+                assert!(!a.intersects(*b), "toolbar pills overlap: {a:?} vs {b:?}");
+            }
+        }
+        let send_a_pt = require_target_center(&plan, UiMsg::ToggleSendAPost, "[SND A: POST]");
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(send_a_pt));
+        assert!(!ui.send_a_post);
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        assert!(plan_contains_text(&plan, "SND A: PRE"));
+
+        // 2. Utility 7-tab audit: accurate settings counts and zero leftover dev/debug jargon.
+        let _ = update(&mut model, UiMsg::NavScreen(ScreenId::Utility));
+        let expected_counts = [
+            (UtilityTab::Audio, "6 settings"),
+            (UtilityTab::Display, "4 settings"),
+            (UtilityTab::TouchCal, "4 settings"),
+            (UtilityTab::MidiSync, "6 settings"),
+            (UtilityTab::StorageUsb, "6 settings"),
+            (UtilityTab::PluginsClap, "2 settings"),
+            (UtilityTab::SystemPower, "4 settings"),
+        ];
+        let forbidden = [
+            "PLL4",
+            "RED-09",
+            "DSX1128",
+            "AFFINE",
+            "DEBOUNCE",
+            "JUMP MAX",
+            "|DET|",
+            "1E-6",
+            "MMCBLK0",
+            "MNT_DETACH",
+            "B.COMMIT",
+            "ELF32",
+            "ARMHF",
+            "TELEMETRY",
+        ];
+        for (tab, count_lbl) in expected_counts {
+            let _ = update(&mut model, UiMsg::SelectUtilityTab(tab));
+            let tab_plan = view(&model.snapshot());
+            assert_strict_band_and_zero_overlap(&tab_plan);
+            assert!(
+                plan_contains_text(&tab_plan, count_lbl),
+                "Utility {:?} missing '{count_lbl}'",
+                tab
+            );
+            for word in forbidden {
+                assert!(
+                    !plan_contains_text(&tab_plan, word),
+                    "Utility {:?} contains dev jargon '{word}'",
+                    tab
+                );
+            }
+            let mut texts: Vec<(RectI16, String)> = Vec::new();
+            for cmd in &tab_plan.commands {
+                if let DrawCmd::StyledText { rect, text, .. }
+                | DrawCmd::TextLabel { rect, text, .. } = cmd
+                {
+                    if rect.y >= 52 && rect.bottom() <= 416 {
+                        texts.push((*rect, text.clone()));
+                    }
+                }
+            }
+            for (i, (ra, ta)) in texts.iter().enumerate() {
+                for (rb, tb) in &texts[(i + 1)..] {
+                    assert!(
+                        !ra.intersects(*rb),
+                        "Utility {:?} overlapping text: {ta:?} {ra:?} vs {tb:?} {rb:?}",
+                        tab
+                    );
+                }
+            }
+        }
+
+        // Utility Storage subviews: Projects & Offline Render clean copy / zero overlap.
+        let _ = update(&mut model, UiMsg::SelectUtilityTab(UtilityTab::StorageUsb));
+        for sub in [
+            UtilityStorageSubView::Projects,
+            UtilityStorageSubView::OfflineRender,
+        ] {
+            let mut sub_ui = UiState::new();
+            sub_ui.utility_storage_view = sub;
+            let snap = model.snapshot();
+            let sub_plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &sub_ui);
+            assert_strict_band_and_zero_overlap(&sub_plan);
+            for word in forbidden {
+                assert!(
+                    !plan_contains_text(&sub_plan, word),
+                    "Utility Storage {:?} contains dev jargon '{word}'",
+                    sub
+                );
+            }
+            let mut texts: Vec<(RectI16, String)> = Vec::new();
+            for cmd in &sub_plan.commands {
+                if let DrawCmd::StyledText { rect, text, .. }
+                | DrawCmd::TextLabel { rect, text, .. } = cmd
+                {
+                    if rect.y >= 52 && rect.bottom() <= 416 {
+                        texts.push((*rect, text.clone()));
+                    }
+                }
+            }
+            for (i, (ra, ta)) in texts.iter().enumerate() {
+                for (rb, tb) in &texts[(i + 1)..] {
+                    assert!(
+                        !ra.intersects(*rb),
+                        "Utility Storage {:?} overlapping text: {ta:?} {ra:?} vs {tb:?} {rb:?}",
+                        sub
+                    );
+                }
+            }
+        }
+
+        // 3. MidiSync TRANSPORT RX / TX toggles wired to MidiConfig + save_config.
+        let _ = update(&mut model, UiMsg::SelectUtilityTab(UtilityTab::MidiSync));
+        let midi_plan = view(&model.snapshot());
+        assert!(plan_contains_text(&midi_plan, "TRANSPORT RX: ON"));
+        assert!(plan_contains_text(&midi_plan, "TRANSPORT TX: ON"));
+        let rx_pt = require_target_center(
+            &midi_plan,
+            UiMsg::SetMidiTransportRx(false),
+            "TRANSPORT RX toggle",
+        );
+        let fx_rx = update(&mut model, UiMsg::TouchDown(rx_pt));
+        assert!(fx_rx.save_config);
+        assert!(!model.midi().transport_rx);
+        assert!(model.midi().transport_tx);
+        let tx_pt = require_target_center(
+            &view(&model.snapshot()),
+            UiMsg::SetMidiTransportTx(false),
+            "TRANSPORT TX toggle",
+        );
+        let fx_tx = update(&mut model, UiMsg::TouchDown(tx_pt));
+        assert!(fx_tx.save_config);
+        assert!(!model.midi().transport_tx);
+        let off_plan = view(&model.snapshot());
+        assert!(plan_contains_text(&off_plan, "TRANSPORT RX: OFF"));
+        assert!(plan_contains_text(&off_plan, "TRANSPORT TX: OFF"));
     }
 }

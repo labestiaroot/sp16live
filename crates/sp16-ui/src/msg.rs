@@ -476,6 +476,10 @@ impl CopyTargetKind {
 #[derive(Clone, PartialEq, Debug)]
 pub struct UiState {
     pub mixer_mode: MixerViewMode,
+    /// Send A tap point (`true` = post-fader `SND A: POST`, `false` = pre-fader).
+    pub send_a_post: bool,
+    /// Send B tap point (`true` = post-fader `SND B: POST`, `false` = pre-fader).
+    pub send_b_post: bool,
     pub buses_tab: BusesTab,
     pub buses_view: BusesTab,
     pub buses_subtab: BusesTab,
@@ -542,6 +546,8 @@ impl UiState {
     pub fn new() -> Self {
         Self {
             mixer_mode: MixerViewMode::Split,
+            send_a_post: true,
+            send_b_post: true,
             buses_tab: BusesTab::GlobalBuses,
             buses_view: BusesTab::GlobalBuses,
             buses_subtab: BusesTab::GlobalBuses,
@@ -747,6 +753,9 @@ pub enum UiMsg {
     // --- M1/W2A Split-Screen Two-Layer 16-Ch Simultaneous Mixer & Arm Mute Latch ---
     SetMixerLevel(MixerLevel),
     SetMixerViewMode(MixerViewMode),
+    ToggleSendAPost,
+    ToggleSendBPost,
+    ClearMixerSoloMute,
     // BUSES (19) sub-tabs
     SetBusesTab(BusesTab),
     SetBusesView(BusesTab),
@@ -968,6 +977,8 @@ pub enum UiMsg {
     SetMidiUsbBOut(bool),
     SetMidiClockTx(bool),
     SetMidiClockRx(bool),
+    SetMidiTransportTx(bool),
+    SetMidiTransportRx(bool),
 
     // --- M3/W2A Pioneer .prj Interop, StorageLease, Projects, Offline Render, CLAP & P6 Ping Cal ---
     ToggleLaunchMode,
@@ -2326,6 +2337,50 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                 MixerViewMode::Afs | MixerViewMode::AFS => {}
             }
         }
+        UiMsg::ToggleSendAPost => {
+            ui.send_a_post = !ui.send_a_post;
+        }
+        UiMsg::ToggleSendBPost => {
+            ui.send_b_post = !ui.send_b_post;
+        }
+        UiMsg::ClearMixerSoloMute => {
+            let mut cmds: Vec<Command> = Vec::new();
+            for (r_idx, rack) in model.racks().iter().enumerate() {
+                let rack_id = RackId::clamped(r_idx as u8);
+                if rack.mute {
+                    cmds.push(Command::RackMute {
+                        rack: rack_id,
+                        muted: false,
+                    });
+                }
+                if rack.solo {
+                    cmds.push(Command::RackSolo {
+                        rack: rack_id,
+                        solo: false,
+                    });
+                }
+                for (t_idx, trk) in rack.tracks.iter().enumerate() {
+                    let track_id = TrackId::clamped(t_idx as u8);
+                    if trk.mute {
+                        cmds.push(Command::TrackMute {
+                            rack: rack_id,
+                            track: track_id,
+                            muted: false,
+                        });
+                    }
+                    if trk.solo {
+                        cmds.push(Command::TrackSolo {
+                            rack: rack_id,
+                            track: track_id,
+                            solo: false,
+                        });
+                    }
+                }
+            }
+            for cmd in cmds {
+                model.dispatch(cmd);
+            }
+        }
         // BUSES (19) sub-tabs
         UiMsg::SetBusesTab(tab)
         | UiMsg::SetBusesView(tab)
@@ -3241,6 +3296,14 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             model.dispatch(Command::SetMidiClockRx(v));
             effects.save_config = true;
         }
+        UiMsg::SetMidiTransportTx(v) => {
+            model.dispatch(Command::SetMidiTransportTx(v));
+            effects.save_config = true;
+        }
+        UiMsg::SetMidiTransportRx(v) => {
+            model.dispatch(Command::SetMidiTransportRx(v));
+            effects.save_config = true;
+        }
 
         // --- M3/W2A Pioneer .prj Interop, StorageLease, Projects, Render, CLAP & P6 Ping Cal ---
         UiMsg::ToggleLaunchMode => {
@@ -3569,11 +3632,7 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                     midi.as1_mode = false;
                 }
             }
-            model.dispatch(Command::SetTrackMidiConfig {
-                rack,
-                track,
-                midi,
-            });
+            model.dispatch(Command::SetTrackMidiConfig { rack, track, midi });
             model.dispatch(Command::TrackOutputRoute {
                 rack,
                 track,
@@ -3584,9 +3643,11 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                 },
             });
             if kind == 4 {
-                let has_plugin = model.track(rack, track).fx_slots.iter().any(|slot| {
-                    slot.descriptor.is_some_and(|desc| desc.is_plugin())
-                });
+                let has_plugin = model
+                    .track(rack, track)
+                    .fx_slots
+                    .iter()
+                    .any(|slot| slot.descriptor.is_some_and(|desc| desc.is_plugin()));
                 if !has_plugin {
                     model.dispatch(Command::AssignFxSlot {
                         target: FxSlotTarget::Track {
@@ -3612,7 +3673,10 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                 }
             }
             ui.track_type_popup_open = false;
-            ui.toast_message = Some(format!("TRACK TYPE: {}", TRACK_TYPE_LABELS[usize::from(kind)]));
+            ui.toast_message = Some(format!(
+                "TRACK TYPE: {}",
+                TRACK_TYPE_LABELS[usize::from(kind)]
+            ));
             ui.toast_kind = 1;
         }
         UiMsg::OpenSliceGridPopup => {
@@ -3930,10 +3994,8 @@ fn apply_tap_knob_col(model: &mut AppModel, ui: &mut UiState, col: u8) {
             let step = ui.seq_selected_step.min(63);
             match col {
                 0..=3 => {
-                    let mut data = model
-                        .track(rack, track)
-                        .pattern_or_default(pattern)
-                        .steps[usize::from(step)];
+                    let mut data = model.track(rack, track).pattern_or_default(pattern).steps
+                        [usize::from(step)];
                     let default = StepData::empty();
                     match col {
                         0 => data.velocity = default.velocity,

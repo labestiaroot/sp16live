@@ -240,6 +240,7 @@ pub(crate) fn find_hit_center(
 ) -> Result<TouchPoint, String> {
     plan.hit_targets
         .iter()
+        .chain(plan.compact_hit_targets.iter())
         .rev()
         .find_map(|target| {
             if target.action == expected {
@@ -651,11 +652,11 @@ fn run_wf05(
     let r1_tracks_pt = find_hit_center(
         &level1_plan,
         UiMsg::SetMixerViewMode(sp16_ui::MixerViewMode::Tracks),
-        "[R01 TRK] tab",
+        "[TRACKS] tab",
     )?;
     let _ = sp16_ui::update_ui(&mut model, &mut ui, UiMsg::TouchDown(r1_tracks_pt));
     if ui.mixer_mode != sp16_ui::MixerViewMode::Tracks {
-        return Err("WF-05: failed to switch Mixer to [R01 TRK]".to_owned());
+        return Err("WF-05: failed to switch Mixer to [TRACKS]".to_owned());
     }
 
     // Cycle T01 output route Main -> Out12 -> Out34 via touch target.

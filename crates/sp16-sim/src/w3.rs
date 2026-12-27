@@ -142,12 +142,22 @@ fn run_wf19(
     if plan_contains_text(&split_plan, "1-8") || plan_contains_text(&split_plan, "9-16") {
         return Err("WF-19: forbidden 8-channel paging text found on Split Mixer".to_owned());
     }
-    if plan_contains_text(&split_plan, "SND A") || plan_contains_text(&split_plan, "SND B") {
-        return Err(
-            "WF-19: legacy truncated SND A/SND B bus label found on Split Mixer".to_owned(),
-        );
-    }
-    for needle in ["SPLIT", "R1", "R16", "16", "S-A", "S-B", "MST"] {
+    for needle in [
+        "SPLIT",
+        "RACKS",
+        "TRACKS",
+        "ARM MUTE",
+        "SND A: POST",
+        "SND B: POST",
+        "AFS",
+        "CLR",
+        "R1",
+        "R16",
+        "16",
+        "S-A",
+        "S-B",
+        "MST",
+    ] {
         if !plan_contains_text(&split_plan, needle) {
             return Err(format!(
                 "WF-19: Split Mixer missing expected simultaneous strip/label '{needle}'"
