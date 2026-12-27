@@ -132,6 +132,23 @@ const THERMAL_CAUTION_MILLIC: i32 = 80_000; // 80.0 °C
 const RESUME_GOOD_RUNTIME_MS: u64 = 10_000;
 const MIDI_TICK_SLEEP_US: u32 = 2_500; // bounded `sp16-midi` tick (`SCHED_FIFO 75`)
 const MIDI_RESCAN_INTERVAL_TICKS: u32 = 800; // ~2 s @ 2.5 ms MIDI tick
+/// Audio DSP block length in frames (`64` frames @ `44,100 Hz` = `1,451.25 us`).
+const MIDI_OUT_BLOCK_FRAMES: u16 = 64;
+/// Audio engine nominal sample rate used for MIDI-out sample-offset pacing.
+const MIDI_OUT_SAMPLE_RATE_HZ: u64 = 44_100;
+/// Maximum total intra-block MIDI-out pacing wait (`64` frames @ `44.1 kHz`).
+const MIDI_OUT_MAX_BATCH_DELAY_US: u32 = 1_451;
+/// Realistic long-lived pool footprints reserved against the `832 MiB` App budget
+/// (`THREAT-MODEL` §3.1): Core/Audio engine buffers, FX + 8x4 s `DelayBufferPool`,
+/// `800x480` UI framebuffers, `UndoLog` cap, CLAP host baseline and parser scratch.
+const INITIAL_POOL_FOOTPRINTS: [(BudgetPool, usize); 6] = [
+    (BudgetPool::Ui, 4 * MIB),
+    (BudgetPool::Fx, 12 * MIB),
+    (BudgetPool::Clap, 8 * MIB),
+    (BudgetPool::Undo, 8 * MIB),
+    (BudgetPool::Core, 8 * MIB),
+    (BudgetPool::Import, 4 * MIB),
+];
 const PRODJLINK_PEER_EXPIRY_US: u64 = 5_000_000; // 5 s peer expiry
 const PRODJLINK_KEEPALIVE_INTERVAL_US: u64 = 1_500_000; // 1.5 s KeepAlive TX
 pub(crate) const USB_OVERCURRENT_GPIO_LINE: u32 = 14; // GPIO4_IO14 -> /dev/gpiochip3 line 14
@@ -2852,6 +2869,46 @@ fn pack_midi_flags(m: &MidiConfig) -> u8 {
         | (u8::from(m.transport_tx) << 7)
 }
 
+/// Returns the intra-block sample offset of a [`MidiOutEvent`], clamped to one `64`-frame
+/// block (`0` for transport events without an explicit offset).
+pub fn midi_out_event_sample_offset(ev: &MidiOutEvent) -> u16 {
+    let raw = match *ev {
+        MidiOutEvent::NoteOn { sample_offset, .. }
+        | MidiOutEvent::NoteOff { sample_offset, .. }
+        | MidiOutEvent::ControlChange { sample_offset, .. }
+        | MidiOutEvent::Clock { sample_offset } => sample_offset,
+        MidiOutEvent::Start
+        | MidiOutEvent::Continue
+        | MidiOutEvent::Stop
+        | MidiOutEvent::SongPositionPointer { .. }
+        | MidiOutEvent::SongPosition { .. }
+        | MidiOutEvent::Nrpn { .. }
+        | MidiOutEvent::BankProgram { .. } => 0,
+    };
+    raw.min(MIDI_OUT_BLOCK_FRAMES - 1)
+}
+
+/// Converts a delta in audio frames within one `64`-frame block into microseconds
+/// (`~22.67 us/sample` @ `44,100 Hz`), rounded to nearest and bounded to one block.
+pub fn midi_out_sample_delta_us(delta_frames: u16) -> u32 {
+    let capped = u64::from(delta_frames.min(MIDI_OUT_BLOCK_FRAMES));
+    let us = (capped * 1_000_000 + MIDI_OUT_SAMPLE_RATE_HZ / 2) / MIDI_OUT_SAMPLE_RATE_HZ;
+    us.min(u64::from(MIDI_OUT_MAX_BATCH_DELAY_US)) as u32
+}
+
+/// Orders drained `midi_out_ring` events stably by intra-block `sample_offset`.
+pub fn order_midi_out_events_by_offset(events: &mut [MidiOutEvent]) {
+    events.sort_by_key(midi_out_event_sample_offset);
+}
+
+/// Computes the bounded pacing sleep (us) between consecutive MIDI-out events given the
+/// batch delay already consumed (`elapsed_us`), never exceeding one `64`-frame block.
+pub fn midi_out_pacing_wait_us(prev_offset: u16, next_offset: u16, elapsed_us: u32) -> u32 {
+    let delta_us = midi_out_sample_delta_us(next_offset.saturating_sub(prev_offset));
+    let remaining_us = MIDI_OUT_MAX_BATCH_DELAY_US.saturating_sub(elapsed_us);
+    delta_us.min(remaining_us)
+}
+
 /// Returns `true` if an outgoing RT MIDI event is permitted by `MidiConfig`:
 /// `Clock` requires `clock_tx`, Transport (`Start/Continue/Stop/SPP`) requires `transport_tx`.
 fn midi_out_event_allowed(ev: &MidiOutEvent, cfg: &MidiConfig) -> bool {
@@ -2988,6 +3045,79 @@ pub fn parse_fib_trie_local_ipv4(fib_trie_text: &str) -> Option<[u8; 4]> {
         }
     }
     link_local.or(other)
+}
+
+/// Computes the directed subnet broadcast address for an interface IPv4 + netmask
+/// (`169.254.16.16/16 -> 169.254.255.255`). Non-contiguous or zero netmasks fall back
+/// to the limited broadcast `255.255.255.255`.
+pub fn directed_broadcast_ipv4(ip: [u8; 4], netmask: [u8; 4]) -> [u8; 4] {
+    let mask = u32::from_be_bytes(netmask);
+    let host_mask = !mask;
+    if mask == 0 || (host_mask & host_mask.wrapping_add(1)) != 0 {
+        return [255, 255, 255, 255];
+    }
+    let host = u32::from_be_bytes(ip);
+    ((host & mask) | host_mask).to_be_bytes()
+}
+
+/// Pure parser: extracts the longest-prefix netmask for `iface` covering `ip` from a
+/// `/proc/net/route` dump (hex fields are little-endian network-order words).
+pub fn parse_proc_net_route_netmask(route_text: &str, iface: &str, ip: [u8; 4]) -> Option<[u8; 4]> {
+    let ip_word = u32::from_be_bytes(ip);
+    let mut best: Option<(u32, [u8; 4])> = None;
+    for line in route_text.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let Some(row_iface) = cols.next() else {
+            continue;
+        };
+        if row_iface != iface {
+            continue;
+        }
+        let Some(dest_hex) = cols.next() else {
+            continue;
+        };
+        // Skip gateway, flags, refcnt, use, metric to reach mask.
+        let Some(_gateway) = cols.next() else {
+            continue;
+        };
+        let Some(_flags) = cols.next() else { continue };
+        let Some(_refcnt) = cols.next() else { continue };
+        let Some(_use) = cols.next() else { continue };
+        let Some(_metric) = cols.next() else { continue };
+        let Some(mask_hex) = cols.next() else {
+            continue;
+        };
+        let Ok(dest_raw) = u32::from_str_radix(dest_hex, 16) else {
+            continue;
+        };
+        let Ok(mask_raw) = u32::from_str_radix(mask_hex, 16) else {
+            continue;
+        };
+        let dest = u32::from_be_bytes(dest_raw.to_le_bytes());
+        let mask = u32::from_be_bytes(mask_raw.to_le_bytes());
+        if mask == 0 || (ip_word & mask) != (dest & mask) {
+            continue;
+        }
+        let prefix = mask.count_ones();
+        if best.map_or(true, |(best_prefix, _)| prefix > best_prefix) {
+            best = Some((prefix, mask.to_be_bytes()));
+        }
+    }
+    best.map(|(_, mask)| mask)
+}
+
+/// Discovers `eth0`'s IPv4 netmask for `ip` via `/proc/net/route`, falling back to the
+/// canonical link-local `/16` mask or a zero mask (which maps to `255.255.255.255`).
+pub fn discover_eth0_netmask(ip: [u8; 4]) -> [u8; 4] {
+    if let Ok(route) = fs::read_to_string("/proc/net/route") {
+        if let Some(mask) = parse_proc_net_route_netmask(&route, "eth0", ip) {
+            return mask;
+        }
+    }
+    if ip[0] == 169 && ip[1] == 254 {
+        return [255, 255, 0, 0];
+    }
+    [0, 0, 0, 0]
 }
 
 /// Discovers the live IPv4 address of `eth0` for Pro DJ Link KeepAlive packets:
@@ -3167,14 +3297,22 @@ fn spawn_prodjlink_thread(
             // Stamp KeepAlive packets with the LIVE `eth0` IPv4 (never a hardcoded RFC 1918
             // address; falls back to the canonical link-local constant when offline).
             let local_ipv4 = discover_eth0_ipv4();
+            let eth0_netmask = discover_eth0_netmask(local_ipv4);
+            let directed_broadcast = directed_broadcast_ipv4(local_ipv4, eth0_netmask);
             eprintln!(
-                "sp16live: pro dj link thread active on Core 0 ({}/3 UDP sockets, ip={}.{}.{}.{})",
+                "sp16live: pro dj link thread active on Core 0 ({}/3 UDP sockets, ip={}.{}.{}.{}, bcast={}.{}.{}.{})",
                 sockets.len(),
                 local_ipv4[0],
                 local_ipv4[1],
                 local_ipv4[2],
-                local_ipv4[3]
+                local_ipv4[3],
+                directed_broadcast[0],
+                directed_broadcast[1],
+                directed_broadcast[2],
+                directed_broadcast[3]
             );
+            // Note: `sp16-hal-sys` exposes no safe `SO_RCVBUF` helper; keep
+            // `#![forbid(unsafe_code)]` intact and use safe std UDP configuration.
 
             let mut guard = SyncGuard::new(initial_bpm_x100);
             let mut peers: BTreeMap<u8, u64> = BTreeMap::new();
@@ -3207,10 +3345,25 @@ fn spawn_prodjlink_thread(
                             encode_keepalive_packet(&mut tx_ka_buf, 6, local_ipv4, b"TORAIZ SP-16")
                         {
                             if let Some((_, ka_sock)) = sockets.first() {
+                                // Directed subnet broadcast first (works on isolated switches
+                                // and avoids unnecessary limited-broadcast flooding), then
+                                // the limited broadcast `255.255.255.255` alongside it.
                                 let _ = ka_sock.send_to(
                                     &tx_ka_buf[..len],
-                                    ("255.255.255.255", PRO_DJ_LINK_KEEPALIVE_PORT),
+                                    (
+                                        std::net::Ipv4Addr::from(directed_broadcast),
+                                        PRO_DJ_LINK_KEEPALIVE_PORT,
+                                    ),
                                 );
+                                if directed_broadcast != [255, 255, 255, 255] {
+                                    let _ = ka_sock.send_to(
+                                        &tx_ka_buf[..len],
+                                        (
+                                            std::net::Ipv4Addr::new(255, 255, 255, 255),
+                                            PRO_DJ_LINK_KEEPALIVE_PORT,
+                                        ),
+                                    );
+                                }
                             }
                         }
                     }
@@ -3881,14 +4034,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
     // Retain OwnedBudgetGuard reservations for active non-sample pools so RAM telemetry
     // reflects all pools within the 832 MiB App budget.
     let mut _pool_guards: Vec<OwnedBudgetGuard> = Vec::new();
-    for (pool, bytes) in [
-        (BudgetPool::Ui, 1usize),
-        (BudgetPool::Fx, 1usize),
-        (BudgetPool::Clap, 1usize),
-        (BudgetPool::Undo, 1usize),
-        (BudgetPool::Core, 1usize),
-        (BudgetPool::Import, 1usize),
-    ] {
+    for (pool, bytes) in INITIAL_POOL_FOOTPRINTS {
         if let Ok(g) = OwnedBudgetGuard::try_reserve(Arc::clone(&budget), pool, bytes) {
             _pool_guards.push(g);
         }
@@ -4322,6 +4468,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
         let mut midi_clock_prev_us: u64 = 0;
         let mut midi_clock_ema_us: f64 = 0.0;
         let mut midi_rack_sends: [(f32, f32); RACK_COUNT] = [(0.0, 0.0); RACK_COUNT];
+        let mut midi_out_batch: Vec<MidiOutEvent> = Vec::with_capacity(256);
         let mut tick_count: u32 = 0;
         let start_instant = Instant::now();
 
@@ -4384,23 +4531,40 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                 }
             }
 
-            // MIDI OUT: drain Core 3 `midi_out_ring` into every enabled DIN/USB port.
+            // MIDI OUT: drain Core 3 `midi_out_ring`, order by intra-block `sample_offset`,
+            // and pace distinct offsets (`<= 1,451 us` total per 64-frame block) so MIDI
+            // Clock/NoteOn/NoteOff/CC/SPP preserve sample-accurate timing spacing.
+            midi_out_batch.clear();
             while let Some(ev) = midi_out_rx.try_pop() {
-                if !midi_out_event_allowed(&ev, &midi_cfg) {
-                    continue;
+                if midi_out_event_allowed(&ev, &midi_cfg) {
+                    midi_out_batch.push(ev);
                 }
-                let (bytes, len) = encode_midi_out_event(ev);
-                for port in &mut midi_ports {
-                    if !port.writable {
-                        continue;
+            }
+            if !midi_out_batch.is_empty() {
+                order_midi_out_events_by_offset(&mut midi_out_batch);
+                let mut prev_offset = midi_out_event_sample_offset(&midi_out_batch[0]);
+                let mut elapsed_us = 0u32;
+                for &ev in &midi_out_batch {
+                    let offset = midi_out_event_sample_offset(&ev);
+                    let wait_us = midi_out_pacing_wait_us(prev_offset, offset, elapsed_us);
+                    if wait_us > 0 {
+                        let _ = hw_sleep_us(wait_us);
+                        elapsed_us = elapsed_us.saturating_add(wait_us);
                     }
-                    let tx_enabled = if port.is_usb {
-                        midi_cfg.usb_b_out
-                    } else {
-                        midi_cfg.din_out
-                    };
-                    if tx_enabled {
-                        let _ = port.file.write(&bytes[..len]);
+                    prev_offset = offset;
+                    let (bytes, len) = encode_midi_out_event(ev);
+                    for port in &mut midi_ports {
+                        if !port.writable {
+                            continue;
+                        }
+                        let tx_enabled = if port.is_usb {
+                            midi_cfg.usb_b_out
+                        } else {
+                            midi_cfg.din_out
+                        };
+                        if tx_enabled {
+                            let _ = port.file.write(&bytes[..len]);
+                        }
                     }
                 }
             }
@@ -6455,6 +6619,126 @@ mod tests {
         let ip = discover_eth0_ipv4();
         assert_ne!(ip, [0, 0, 0, 0]);
         assert_ne!(ip, [127, 0, 0, 1]);
+    }
+
+    #[test]
+    fn directed_broadcast_and_route_netmask_parsing_are_bounded_and_truthful() {
+        // Canonical Pro DJ Link /16 example and RFC 5737 TEST-NET /24 vector.
+        assert_eq!(
+            directed_broadcast_ipv4([169, 254, 16, 16], [255, 255, 0, 0]),
+            [169, 254, 255, 255]
+        );
+        assert_eq!(
+            directed_broadcast_ipv4([192, 0, 2, 3], [255, 255, 255, 0]),
+            [192, 0, 2, 255]
+        );
+        // Zero and non-contiguous netmasks fall back to limited broadcast.
+        assert_eq!(
+            directed_broadcast_ipv4([169, 254, 16, 16], [0, 0, 0, 0]),
+            [255, 255, 255, 255]
+        );
+        assert_eq!(
+            directed_broadcast_ipv4([192, 0, 2, 3], [255, 0, 255, 0]),
+            [255, 255, 255, 255]
+        );
+
+        // `/proc/net/route` little-endian hex vectors: 192.0.2.0/24 on eth0.
+        let route = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n                     eth0\t000200C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n                     eth0\t00000000\t010200C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n";
+        assert_eq!(
+            parse_proc_net_route_netmask(route, "eth0", [192, 0, 2, 42]),
+            Some([255, 255, 255, 0])
+        );
+        assert_eq!(
+            parse_proc_net_route_netmask(route, "eth0", [198, 51, 100, 7]),
+            None
+        );
+        assert_eq!(
+            parse_proc_net_route_netmask(route, "usb0", [192, 0, 2, 42]),
+            None
+        );
+        // Link-local /16 route vector yields the canonical 169.254.255.255 broadcast.
+        let ll_route =
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+                        eth0\t0000FEA9\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
+        assert_eq!(
+            parse_proc_net_route_netmask(ll_route, "eth0", PRODJLINK_LINKLOCAL_IPV4),
+            Some([255, 255, 0, 0])
+        );
+        assert_eq!(
+            directed_broadcast_ipv4(PRODJLINK_LINKLOCAL_IPV4, [255, 255, 0, 0]),
+            [169, 254, 255, 255]
+        );
+    }
+
+    #[test]
+    fn midi_out_pacing_orders_by_sample_offset_and_bounds_delays() {
+        assert_eq!(
+            midi_out_event_sample_offset(&MidiOutEvent::Clock { sample_offset: 32 }),
+            32
+        );
+        assert_eq!(
+            midi_out_event_sample_offset(&MidiOutEvent::NoteOn {
+                channel: 0,
+                note: 60,
+                velocity: 100,
+                sample_offset: 999, // clamped to one 64-frame block
+            }),
+            MIDI_OUT_BLOCK_FRAMES - 1
+        );
+        assert_eq!(midi_out_event_sample_offset(&MidiOutEvent::Start), 0);
+
+        let mut events = [
+            MidiOutEvent::NoteOn {
+                channel: 1,
+                note: 36,
+                velocity: 120,
+                sample_offset: 48,
+            },
+            MidiOutEvent::Clock { sample_offset: 0 },
+            MidiOutEvent::ControlChange {
+                channel: 1,
+                cc: 74,
+                value: 64,
+                sample_offset: 16,
+            },
+            MidiOutEvent::Start,
+        ];
+        order_midi_out_events_by_offset(&mut events);
+        let offsets: Vec<u16> = events.iter().map(midi_out_event_sample_offset).collect();
+        assert_eq!(offsets, vec![0, 0, 16, 48]);
+
+        // Per-sample pacing: ~22.67 us/sample, rounded to nearest.
+        assert_eq!(midi_out_sample_delta_us(0), 0);
+        assert_eq!(midi_out_sample_delta_us(1), 23);
+        assert_eq!(midi_out_sample_delta_us(15), 340);
+        assert_eq!(midi_out_sample_delta_us(64), MIDI_OUT_MAX_BATCH_DELAY_US);
+        assert_eq!(midi_out_sample_delta_us(200), MIDI_OUT_MAX_BATCH_DELAY_US);
+
+        // Bounded within the 1,451 us 64-frame block budget.
+        assert_eq!(midi_out_pacing_wait_us(0, 16, 0), 363);
+        assert_eq!(midi_out_pacing_wait_us(16, 48, 363), 726);
+        assert_eq!(midi_out_pacing_wait_us(0, 64, 1_400), 51);
+        assert_eq!(midi_out_pacing_wait_us(0, 64, 1_451), 0);
+        assert_eq!(midi_out_pacing_wait_us(32, 0, 0), 0);
+    }
+
+    #[test]
+    fn initial_pool_footprints_match_realistic_budget_pools() {
+        let mut total = 0usize;
+        for (pool, bytes) in INITIAL_POOL_FOOTPRINTS {
+            assert!(
+                bytes >= MIB && bytes <= pool.ceiling_bytes(),
+                "pool {pool:?} footprint {bytes} out of range"
+            );
+            assert_ne!(bytes, 1, "placeholder 1-byte reservation still present");
+            total = total.saturating_add(bytes);
+        }
+        assert!(
+            total <= sp16_core::APP_MAX_BYTES,
+            "initial pool footprints {total} exceed 832 MiB App ceiling"
+        );
+        // Leaves ample headroom for the 448 MiB SamplePool + dynamic CLAP loads.
+        assert!(total <= 64 * MIB);
     }
 
     #[test]

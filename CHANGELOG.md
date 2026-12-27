@@ -19,6 +19,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `dispatch_pad_aftertouch_or_noteoff` routing pad `NoteOff` release and polyphonic pressure/aftertouch modulation into RT voices and mod sources.
   - `ControlId::{RackPrev, RackNext, ModeBtn, UndoBtn, RedoBtn, SaveBtn}` wired end-to-end in `dispatch_panel_gesture`.
 - **Floating Popup Suite Expansion (`PR #7`, wired in `PR #8`)**: Added Copy Target, Track Type, Slice Grid, Motion Parameter, and Progress floating popups with live touch flow, UI-01 K-column reset fixes, and 3 additional parity captures.
+- **Test Parity Surge (`PR #12–#18`, `+17,113` LOC):** Raised workspace `llvm-cov` line/region coverage from `80.54%` to `84.74%+` with exhaustive behavioral suites across DSP, UI/parity, audio/model, render/seq/core, and app runtime:
+  - `PR #12`: 24-FX / 22-XYFX DSP matrix plus all-screens/popups/visualizers UI snapshot suite (`+2` DSP reset fixes).
+  - `PR #13`: Exhaustive `UiMsg` & Sampling behavior suite (`msg.rs 46% -> 87.3%`, `sampling.rs 78% -> 96.1%`, `sp16-ui ~94.5%`).
+  - `PR #15–#18`: Exhaustive `AudioEngine`/voice/sample_io/`DiskStreamer`/FX pool/CLAP, rasterizer/scales/chords/live-rec/SPI/MIDI/ProDJLink, AudioEngine RtCommand/Bundle WAL, and live/wav_kit/Pioneer `.prj`/`.sp16` ZIP suites (all RT suites pass under `rt-audit` with `0` allocations on Core 3 ticks).
+- **PR #19 Deep-Audit Closure (`MID-03`, `MOD-02`, `PDJ-03`):**
+  - `MID-03`: Core 2 MIDI OUT now drains, orders by intra-block `sample_offset`, and paces distinct offsets via `hw_sleep_us` (`<= 1,451 us` per 64-frame block) so Clock/NoteOn/NoteOff/CC/SPP preserve sample-accurate timing spacing, with deterministic pacing unit tests.
+  - `MOD-02`: Replaced 1-byte placeholder `MemoryBudget` reservations with truthful long-lived preallocated pool footprints (`Ui 4 MiB`, `Fx 12 MiB`, `Clap 8 MiB`, `Undo 8 MiB`, `Core 8 MiB`, `Import 4 MiB`) inside the `832 MiB` App ceiling, leaving headroom for `SamplePool` + dynamic CLAP loads.
+  - `PDJ-03`: Pro DJ Link KeepAlive now sends to the directed subnet broadcast address derived from `eth0` IP + netmask (`169.254.16.16/16 -> 169.254.255.255`, `255.255.255.255` fallback) alongside `255.255.255.255`, with pure `/proc/net/route` netmask and directed-broadcast unit tests; no `unsafe` added (`#![forbid(unsafe_code)]` intact).
 - **Nightly Hardening & Governance Docs**: Added `.github/workflows/nightly-hardening.yml` (hygiene, 16-rack `rt-audit` soak, ARMv7 QEMU NEON, `cargo-audit`), `SECURITY.md`, `LICENSING.md`, `THIRD_PARTY.md`, and prominent Legal/Trademark non-affiliation disclaimers across `README.md`, `site/docs.html`, and `docs/USER-GUIDE.md`.
 
 ### Changed
@@ -33,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Core Forensic Audit & UI Regression Fixes (`PR #8`, `PR #9`)**:
   - `PR #8`: Fixed UI-01 K-column resets and wired the expanded floating popup suite end-to-end.
   - `PR #9`: Applied deep forensic audit fixes (`MOD-01` P0 WAL plus `AUD-01..04/07`, `SEQ-01..03`, and `MOD-03`).
+- **RT Motion, ADSR, Tie, Micro-Timing & Pioneer `.prj` Fixes (`PR #14`)**: Restored motion-lane RT modulation, curved/`0 ms` ADSR envelopes, Tie sustain, micro-timing scale, empty-length `.prj` handling, and 16-pad flash behavior with dedicated regression tests.
 - **GitHub Actions CI & GitHub Pages**: Made `prodjlink_eth0_discovery` runner-IP agnostic for Azure `10.x` runners, added `libstdc++6-armhf-cross` to the `BOOT-CONTRACT v0.2` bundle job, and enabled GitHub Pages workflow deployment (`https://labestiaroot.github.io/sp16live/`).
 
 ## [2.0.0] - 2026-12-27
