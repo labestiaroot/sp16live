@@ -809,19 +809,38 @@ impl AtomicFs {
 
             if !staging_exists && live_exists {
                 // Clean interrupt after Phase 5 (live installed, B.commit/.old still present).
-                let _ = fs::remove_file(&paths.commit_marker);
-                if old_exists {
-                    if verify_bundle_dir(&paths.live).is_ok() {
+                // ALWAYS verify live against the B.commit marker BEFORE deleting B.commit or .old.
+                let live_matches_marker = marker_ok
+                    .is_some_and(|m| verify_bundle_dir_matches_marker(&paths.live, m).is_ok());
+                if live_matches_marker {
+                    let _ = fs::remove_file(&paths.commit_marker);
+                    if old_exists {
                         let _ = fs::remove_dir_all(&paths.old);
-                    } else {
-                        let old_orphan = paths.next_orphan_path()?;
-                        fs::rename(&paths.old, &old_orphan)?;
-                        orphan_paths.push(old_orphan);
                     }
+                    sync_dir(&paths.parent)?;
+                    return Ok(RecoveryReport {
+                        outcome: RecoveryOutcome::CleanedAfterCommit,
+                        orphan_paths,
+                        needs_disk_check,
+                    });
                 }
+
+                // Live failed B.commit marker verification: quarantine the corrupt live tree
+                // (never delete live clusters) and restore valid `.old` if present.
+                let live_orphan = paths.next_orphan_path()?;
+                fs::rename(&paths.live, &live_orphan)?;
+                orphan_paths.push(live_orphan);
+                needs_disk_check = true;
+                let outcome = if old_exists {
+                    fs::rename(&paths.old, &paths.live)?;
+                    RecoveryOutcome::RestoredFromOld
+                } else {
+                    RecoveryOutcome::QuarantinedStaging
+                };
+                let _ = fs::remove_file(&paths.commit_marker);
                 sync_dir(&paths.parent)?;
                 return Ok(RecoveryReport {
-                    outcome: RecoveryOutcome::CleanedAfterCommit,
+                    outcome,
                     orphan_paths,
                     needs_disk_check,
                 });
@@ -4075,7 +4094,7 @@ fn decode_project_cbor(bytes: &[u8]) -> Result<DecodedProjectData, BundleError> 
     })
 }
 
-fn encode_track_cbor(track_idx: usize, track: &TrackModel) -> CborValue {
+fn encode_track_cbor(track_idx: usize, track: &TrackModel, active_pattern: u8) -> CborValue {
     let sample_val = match &track.sample_id {
         Some(s) => CborValue::Text(s.clone()),
         None => CborValue::Null,
@@ -4145,12 +4164,25 @@ fn encode_track_cbor(track_idx: usize, track: &TrackModel) -> CborValue {
     ];
 
     // Sparse optional fields for full Wave 1 musician domain state:
+    let active_pat = active_pattern.min(MAX_PATTERN_INDEX);
+    let synced_active_len = track
+        .pattern_length
+        .clamp(MIN_PATTERN_LENGTH, MAX_PATTERN_LENGTH);
     let mut encoded_patterns = Vec::new();
     for pat_idx in 0..PATTERN_COUNT {
+        let is_active = pat_idx as u8 == active_pat;
         if let Some(pat) = track.pattern(pat_idx as u8) {
-            if !pat.is_default_empty() {
-                encoded_patterns.push(encode_track_pattern_cbor(pat_idx as u8, pat));
+            let mut pat_eff = pat.clone();
+            if is_active {
+                pat_eff.length = synced_active_len;
             }
+            if !pat_eff.is_default_empty() {
+                encoded_patterns.push(encode_track_pattern_cbor(pat_idx as u8, &pat_eff));
+            }
+        } else if is_active && synced_active_len != DEFAULT_PATTERN_LENGTH {
+            let mut pat_eff = TrackPatternData::new();
+            pat_eff.length = synced_active_len;
+            encoded_patterns.push(encode_track_pattern_cbor(pat_idx as u8, &pat_eff));
         }
     }
     if !encoded_patterns.is_empty() {
@@ -4925,7 +4957,7 @@ fn encode_scene_cbor(rack_idx: usize, rack: &RackModel) -> Result<Vec<u8>, Bundl
         rack.tracks
             .iter()
             .enumerate()
-            .map(|(i, t)| encode_track_cbor(i, t))
+            .map(|(i, t)| encode_track_cbor(i, t, rack.active_pattern))
             .collect(),
     );
     let mut fields = vec![
@@ -5112,7 +5144,15 @@ fn decode_scene_cbor(expected_rack_idx: usize, bytes: &[u8]) -> Result<RackModel
 
     let _ = schema_version.ok_or(BundleError::MissingField("scene.schema_version"))?;
     let _ = rack_index.ok_or(BundleError::MissingField("scene.rack_index"))?;
-    let parsed_tracks = tracks_vec.ok_or(BundleError::MissingField("scene.tracks"))?;
+    let mut parsed_tracks = tracks_vec.ok_or(BundleError::MissingField("scene.tracks"))?;
+    let active_pat = active_pattern.ok_or(BundleError::MissingField("scene.active_pattern"))?;
+    for trk in &mut parsed_tracks {
+        if let Some(pat) = trk.pattern(active_pat) {
+            trk.pattern_length = pat.length;
+        } else if trk.pattern_length != DEFAULT_PATTERN_LENGTH {
+            trk.pattern_mut(active_pat).length = trk.pattern_length;
+        }
+    }
     let Ok(tracks_arr): Result<[TrackModel; TRACK_COUNT], _> = parsed_tracks.try_into() else {
         return Err(BundleError::InvalidFieldValue("scene.tracks"));
     };
@@ -5122,7 +5162,7 @@ fn decode_scene_cbor(expected_rack_idx: usize, bytes: &[u8]) -> Result<RackModel
         volume: volume.ok_or(BundleError::MissingField("scene.volume"))?,
         mute: mute.ok_or(BundleError::MissingField("scene.mute"))?,
         solo: solo.ok_or(BundleError::MissingField("scene.solo"))?,
-        active_pattern: active_pattern.ok_or(BundleError::MissingField("scene.active_pattern"))?,
+        active_pattern: active_pat,
         queued_pattern: queued_pattern.ok_or(BundleError::MissingField("scene.queued_pattern"))?,
         fx_slots: fx_slots.ok_or(BundleError::MissingField("scene.fx_slots"))?,
         tracks: tracks_arr,
@@ -6005,6 +6045,96 @@ mod tests {
     }
 
     #[test]
+    fn recover_verifies_live_against_commit_marker_and_restores_valid_old_on_corrupt_live() {
+        let Ok(root) = make_temp_dir("recover_corrupt_live_old") else {
+            return;
+        };
+        let bundle_path = root.join("corrupt_live.sixteen");
+        let afs = make_fs_with_space(EMMC_MIN_FREE_BYTES * 4);
+
+        // Commit a valid v1 (120.00 BPM).
+        let mut v1 = AppModel::new();
+        v1.dispatch(Command::SetBpmX100(12_000));
+        assert!(afs.save_bundle(&v1, &bundle_path).is_ok());
+
+        // Attempt v2 (140.00 BPM) and power-cut right after Phase 5 rename:
+        // live == v2, old == v1, B.commit == v2 marker, staging absent.
+        let mut v2 = AppModel::new();
+        v2.dispatch(Command::SetBpmX100(14_000));
+        assert_eq!(
+            afs.save_bundle_with_fault(&v2, &bundle_path, FaultHook::FailAfterPhase5RenameNew)
+                .err(),
+            Some(BundleError::InjectedFault(
+                FaultHook::FailAfterPhase5RenameNew
+            ))
+        );
+
+        // Corrupt the installed live manifest while preserving B.commit marker.
+        assert!(fs::write(bundle_path.join("manifest.cbor"), b"corrupt_live_manifest").is_ok());
+
+        // Recovery MUST NOT keep corrupt live: quarantine live to B.orphan-* and restore `.old`.
+        let recovery = AtomicFs::recover(&bundle_path);
+        assert!(recovery.is_ok());
+        if let Ok(report) = recovery {
+            assert_eq!(report.outcome, RecoveryOutcome::RestoredFromOld);
+            assert!(report.needs_disk_check);
+            assert_eq!(report.orphan_paths.len(), 1);
+            assert!(report.orphan_paths[0].exists());
+            assert!(report.orphan_paths[0]
+                .file_name()
+                .map(|n| n.to_string_lossy().contains(".B.orphan-"))
+                .unwrap_or(false));
+        }
+        assert!(!root.join("corrupt_live.sixteen.B.commit").exists());
+        assert!(!root.join("corrupt_live.sixteen.old").exists());
+
+        // Restored `.old` loads cleanly with v1 BPM content.
+        let loaded = AtomicFs::load_bundle(&bundle_path);
+        assert!(loaded.is_ok());
+        if let Ok(loaded) = loaded {
+            assert_eq!(loaded.model.bpm_x100(), 12_000);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn euclidean_pattern_length_survives_bundle_roundtrip_atomically() {
+        let Ok(root) = make_temp_dir("euclid_roundtrip") else {
+            return;
+        };
+        let bundle_path = root.join("euclid.sixteen");
+        let afs = make_fs_with_space(EMMC_MIN_FREE_BYTES * 4);
+        let r0 = RackId::from_const(0);
+        let t0 = TrackId::from_const(0);
+
+        let mut model = AppModel::new();
+        model.dispatch(Command::ApplyEuclideanPattern {
+            rack: r0,
+            track: t0,
+            pattern: 0,
+            pulses: 5,
+            steps: 12,
+            rotation: 1,
+            velocity: 112,
+        });
+        assert_eq!(model.track(r0, t0).pattern_length, 12);
+        assert_eq!(model.track(r0, t0).pattern_or_default(0).length, 12);
+
+        assert!(afs.save_bundle(&model, &bundle_path).is_ok());
+        let loaded = AtomicFs::load_bundle(&bundle_path);
+        assert!(loaded.is_ok());
+        if let Ok(loaded) = loaded {
+            let trk = loaded.model.track(r0, t0);
+            assert_eq!(trk.pattern_length, 12);
+            let pat = trk.pattern_or_default(0);
+            assert_eq!(pat.length, 12);
+            assert_eq!(pat.active_step_count(), 5);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn torn_rename_quarantines_without_deleting_and_guards_reject_bad_paths_and_symlinks() {
         let Ok(root) = make_temp_dir("torn_and_sec") else {
             return;
@@ -6794,7 +6924,7 @@ mod tests {
             CborValue::Text("preserved".to_owned()),
         ));
 
-        let encoded_val = encode_track_cbor(0, &trk);
+        let encoded_val = encode_track_cbor(0, &trk, 0);
         let decoded_res = decode_track_cbor(0, &encoded_val);
         assert!(decoded_res.is_ok());
         if let Ok(decoded) = decoded_res {

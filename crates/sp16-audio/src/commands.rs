@@ -510,6 +510,11 @@ pub enum RtCommand {
         track: TrackId,
         length_steps: u8,
     },
+    SetPatternSwing {
+        rack: RackId,
+        track: TrackId,
+        swing_pct: u8,
+    },
     QueuePatternLaunch {
         scope: PatternLaunchScope,
         pattern: PatternId,

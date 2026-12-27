@@ -4339,22 +4339,26 @@ impl AppModel {
                 velocity,
             } => {
                 let pat_idx = pattern.min(MAX_PATTERN_INDEX);
-                let before = self.racks[rack.index()].tracks[track.index()].patterns
-                    [usize::from(pat_idx)]
-                .as_ref()
-                .map(Arc::clone);
-                let mut next_pat = before
-                    .as_deref()
+                let before_trk = self.racks[rack.index()].tracks[track.index()].clone();
+                let mut after_trk = before_trk.clone();
+                let mut next_pat = after_trk
+                    .pattern(pat_idx)
                     .cloned()
                     .unwrap_or_else(TrackPatternData::new);
                 next_pat.apply_euclidean(pulses, steps, rotation, velocity);
-                Some(UndoEntry::PatternReplace {
-                    rack,
-                    track,
-                    pattern: pat_idx,
-                    before,
-                    after: Some(Arc::new(next_pat)),
-                })
+                let synced_len = next_pat.length;
+                after_trk.patterns[usize::from(pat_idx)] = Some(Arc::new(next_pat));
+                after_trk.pattern_length = synced_len;
+                if after_trk == before_trk {
+                    None
+                } else {
+                    Some(UndoEntry::TrackReplace {
+                        rack,
+                        track,
+                        before: Box::new(before_trk),
+                        after: Box::new(after_trk),
+                    })
+                }
             }
             Command::SetPatternSwing {
                 rack,
@@ -4633,8 +4637,13 @@ impl AppModel {
             }
             Command::SetTrackPatternLength { rack, track, len } => {
                 let after = len.clamp(MIN_PATTERN_LENGTH, MAX_PATTERN_LENGTH);
-                let before = self.racks[rack.index()].tracks[track.index()].pattern_length;
-                if before == after {
+                let active = self.racks[rack.index()].active_pattern;
+                let trk = &self.racks[rack.index()].tracks[track.index()];
+                let before = trk.pattern_length;
+                let pat_len = trk.pattern(active).map(|p| p.length);
+                let needs_pattern_sync = pat_len.is_some_and(|l| l != after)
+                    || (pat_len.is_none() && after != DEFAULT_PATTERN_LENGTH);
+                if before == after && !needs_pattern_sync {
                     None
                 } else {
                     Some(ReversibleOp::TrackPatternLength {
@@ -5652,7 +5661,15 @@ impl AppModel {
                 rack, track, after, ..
             } => {
                 let racks = Arc::make_mut(&mut self.racks);
-                racks[rack.index()].tracks[track.index()].pattern_length = after;
+                let r_idx = rack.index();
+                let t_idx = track.index();
+                let active = racks[r_idx].active_pattern;
+                let trk = &mut racks[r_idx].tracks[t_idx];
+                trk.pattern_length = after;
+                let active_idx = usize::from(active.min(MAX_PATTERN_INDEX));
+                if trk.patterns[active_idx].is_some() || after != DEFAULT_PATTERN_LENGTH {
+                    trk.pattern_mut(active).length = after;
+                }
             }
             ReversibleOp::TrackStretchRatio {
                 rack,
@@ -5919,7 +5936,15 @@ impl AppModel {
                 ..
             } => {
                 let racks = Arc::make_mut(&mut self.racks);
-                racks[rack.index()].tracks[track.index()].pattern_length = before;
+                let r_idx = rack.index();
+                let t_idx = track.index();
+                let active = racks[r_idx].active_pattern;
+                let trk = &mut racks[r_idx].tracks[t_idx];
+                trk.pattern_length = before;
+                let active_idx = usize::from(active.min(MAX_PATTERN_INDEX));
+                if trk.patterns[active_idx].is_some() || before != DEFAULT_PATTERN_LENGTH {
+                    trk.pattern_mut(active).length = before;
+                }
             }
             ReversibleOp::TrackStretchRatio {
                 rack,
@@ -7097,6 +7122,32 @@ mod tests {
         assert!(snap.prophet6.calibration.inverted_polarity_ok);
         assert_eq!(snap.prophet6.calibration.measured_lag_samples, 36);
         assert!(snap.prophet6.pin133_locked_zero);
+    }
+
+    #[test]
+    fn euclidean_pattern_length_updates_both_track_and_pattern_fields() {
+        let mut model = AppModel::new();
+        let r0 = RackId::ZERO;
+        let t0 = TrackId::ZERO;
+        model.dispatch(Command::ApplyEuclideanPattern {
+            rack: r0,
+            track: t0,
+            pattern: 0,
+            pulses: 5,
+            steps: 12,
+            rotation: 0,
+            velocity: 110,
+        });
+        assert_eq!(model.track(r0, t0).pattern_length, 12);
+        let pat = model.track(r0, t0).pattern_or_default(0);
+        assert_eq!(pat.length, 12);
+        assert_eq!(pat.active_step_count(), 5);
+
+        model.dispatch(Command::Undo);
+        assert_eq!(model.track(r0, t0).pattern_length, DEFAULT_PATTERN_LENGTH);
+        model.dispatch(Command::Redo);
+        assert_eq!(model.track(r0, t0).pattern_length, 12);
+        assert_eq!(model.track(r0, t0).pattern_or_default(0).length, 12);
     }
 
     #[test]

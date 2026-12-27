@@ -972,6 +972,7 @@ enum AudioControlMsg {
         rack: RackId,
         track: TrackId,
         length_steps: u8,
+        swing_pct: u8,
         steps: Box<[StepEvent; 64]>,
     },
     SyncArrangerSections {
@@ -1041,12 +1042,18 @@ impl AudioControlChannel {
                     rack,
                     track,
                     length_steps,
+                    swing_pct,
                     steps,
                 } => {
                     engine.apply_command(RtCommand::SetPatternLength {
                         rack,
                         track,
                         length_steps,
+                    });
+                    engine.apply_command(RtCommand::SetPatternSwing {
+                        rack,
+                        track,
+                        swing_pct,
                     });
                     for (s_idx, &event) in steps.iter().enumerate() {
                         engine.apply_command(RtCommand::SetStepEvent {
@@ -1083,6 +1090,7 @@ struct TrackSyncCache {
     choke_group: u8,
     output_route: ModelOutputRoute,
     pattern_length: u8,
+    swing_pct: u8,
     reverse: bool,
     loop_start: usize,
     loop_end: usize,
@@ -1142,13 +1150,33 @@ fn hash_track_pattern(pat: &sp16_model::TrackPatternData) -> u64 {
         *h = h.wrapping_mul(0x0000_0100_0000_01B3);
     };
     mix(&mut h, pat.length);
+    match pat.swing_pct {
+        Some(sw) => {
+            mix(&mut h, 1);
+            mix(&mut h, sw);
+        }
+        None => {
+            mix(&mut h, 0);
+            mix(&mut h, 0);
+        }
+    }
+    for &enabled in &pat.motion_enabled {
+        mix(&mut h, u8::from(enabled));
+    }
     for step in &pat.steps {
         mix(&mut h, u8::from(step.active));
+        mix(&mut h, step.kind.as_u8());
         mix(&mut h, step.velocity);
         mix(&mut h, step.probability);
         mix(&mut h, step.micro_offset as u8);
         mix(&mut h, step.ratchet);
         mix(&mut h, step.pitch as u8);
+        mix(&mut h, (step.gate_ticks & 0xFF) as u8);
+        mix(&mut h, (step.gate_ticks >> 8) as u8);
+        let (ck, cn, cd) = step.condition.to_code();
+        mix(&mut h, ck);
+        mix(&mut h, cn);
+        mix(&mut h, cd);
         for p in &step.p_locks {
             if let Some(v) = *p {
                 for b in v.to_bits().to_le_bytes() {
@@ -1375,6 +1403,15 @@ fn sync_full_model_to_engine(model: &AppModel, engine: &mut AudioEngine) {
                     apply_fx_slot_direct(engine, target, desc, fx);
                 }
             }
+            let pat_or_default = trk.pattern_or_default(rack.active_pattern);
+            let eff_swing = pat_or_default
+                .swing_pct
+                .unwrap_or_else(|| model.swing_pct());
+            engine.apply_command(RtCommand::SetPatternSwing {
+                rack: r,
+                track: t,
+                swing_pct: eff_swing,
+            });
             if let Some(pat) = trk.pattern(rack.active_pattern) {
                 engine.apply_command(RtCommand::SetPatternLength {
                     rack: r,
@@ -1488,6 +1525,7 @@ impl ModelAudioBridge {
             let rack = &model.racks()[r];
             core::array::from_fn(|t| {
                 let trk = &rack.tracks[t];
+                let pat_for_swing = trk.pattern_or_default(rack.active_pattern);
                 TrackSyncCache {
                     mute: trk.mute,
                     solo: trk.solo,
@@ -1498,6 +1536,7 @@ impl ModelAudioBridge {
                     choke_group: trk.choke_group,
                     output_route: trk.output_route,
                     pattern_length: trk.pattern_length,
+                    swing_pct: pat_for_swing.swing_pct.unwrap_or_else(|| model.swing_pct()),
                     reverse: trk.reverse,
                     loop_start: trk.loop_start,
                     loop_end: trk.loop_end,
@@ -2055,9 +2094,19 @@ impl ModelAudioBridge {
                     );
                 }
 
-                // Sync 64-step pattern edits/p-locks/motion losslessly via `AudioControlChannel`
-                // so full-rack pattern switches / project loads NEVER overflow the 256-slot `RtRing`!
+                // Sync 64-step pattern edits/p-locks/motion/swing length-losslessly via
+                // `AudioControlChannel` so full-rack pattern switches / project loads NEVER
+                // overflow the 256-slot `RtRing`!
                 let pat = trk.pattern_or_default(rack.active_pattern);
+                let eff_swing = pat.swing_pct.unwrap_or_else(|| model.swing_pct());
+                if eff_swing != cache.swing_pct {
+                    cache.swing_pct = eff_swing;
+                    let _ = cmd_ring.try_push(RtCommand::SetPatternSwing {
+                        rack: r,
+                        track: t,
+                        swing_pct: eff_swing,
+                    });
+                }
                 let pat_h = hash_track_pattern(pat);
                 if pattern_switched || pat_h != cache.pattern_hash {
                     cache.pattern_hash = pat_h;
@@ -2068,6 +2117,7 @@ impl ModelAudioBridge {
                         rack: r,
                         track: t,
                         length_steps: trk.pattern_length,
+                        swing_pct: eff_swing,
                         steps,
                     });
                 }
@@ -6740,6 +6790,104 @@ mod tests {
                 if (send_a - (100.0 / 127.0)).abs() < 1e-4
                     && (send_b - (64.0 / 127.0)).abs() < 1e-4
         ));
+    }
+
+    #[test]
+    fn hash_track_pattern_includes_kind_gate_condition_swing_and_motion_enabled() {
+        let mut base = sp16_model::TrackPatternData::new();
+        base.steps[0].active = true;
+        base.steps[0].kind = ModelStepKind::Trigger;
+        let h0 = hash_track_pattern(&base);
+
+        let mut p = base.clone();
+        p.steps[0].kind = ModelStepKind::Accent;
+        assert_ne!(h0, hash_track_pattern(&p), "step.kind not hashed");
+
+        let mut p = base.clone();
+        p.steps[0].gate_ticks = 480;
+        assert_ne!(h0, hash_track_pattern(&p), "step.gate_ticks not hashed");
+
+        let mut p = base.clone();
+        p.steps[0].condition = ModelTrigCondition::Fill;
+        assert_ne!(h0, hash_track_pattern(&p), "step.condition not hashed");
+
+        let mut p = base.clone();
+        p.swing_pct = Some(64);
+        assert_ne!(h0, hash_track_pattern(&p), "pattern swing_pct not hashed");
+
+        let mut p = base.clone();
+        p.motion_enabled[2] = true;
+        assert_ne!(
+            h0,
+            hash_track_pattern(&p),
+            "pattern motion_enabled not hashed"
+        );
+    }
+
+    #[test]
+    fn model_audio_bridge_syncs_global_and_pattern_swing_to_rt_engine() {
+        let mut model = AppModel::new();
+        let mut bridge = ModelAudioBridge::from_model(&model);
+        let cmd_ring = RtRing::<RtCommand, 256>::new();
+        let ctrl_chan = AudioControlChannel::new();
+        let clap_reg = BTreeMap::new();
+        let dac_target = AtomicU32::new(512);
+        let mut engine = AudioEngine::new();
+        let r0 = RackId::ZERO;
+        let t0 = TrackId::ZERO;
+
+        // Global K6 swing change propagates to all tracks via RtCommand::SetPatternSwing.
+        model.dispatch(Command::AdjustKnob {
+            col: 5,
+            delta: 15,
+            fine: false,
+        });
+        assert_eq!(model.swing_pct(), 65);
+        bridge.sync_diff(&model, &cmd_ring, &ctrl_chan, &clap_reg, &dac_target, true);
+        ctrl_chan.drain_into(&mut engine);
+        let mut got_global = false;
+        while let Some(cmd) = cmd_ring.try_pop() {
+            if let RtCommand::SetPatternSwing {
+                rack,
+                track,
+                swing_pct,
+            } = cmd
+            {
+                if rack == r0 && track == t0 && swing_pct == 65 {
+                    got_global = true;
+                }
+            }
+            engine.apply_command(cmd);
+        }
+        assert!(got_global, "global K6 swing did not emit SetPatternSwing");
+        assert_eq!(engine.seq.track(r0, t0).swing_pct, 65);
+
+        // Pattern-specific swing override propagates to both RT seq and active PatternData.
+        model.dispatch(Command::SetPatternSwing {
+            rack: r0,
+            track: t0,
+            pattern: 0,
+            swing_pct: Some(70),
+        });
+        bridge.sync_diff(&model, &cmd_ring, &ctrl_chan, &clap_reg, &dac_target, true);
+        ctrl_chan.drain_into(&mut engine);
+        let mut got_pattern = false;
+        while let Some(cmd) = cmd_ring.try_pop() {
+            if let RtCommand::SetPatternSwing {
+                rack,
+                track,
+                swing_pct,
+            } = cmd
+            {
+                if rack == r0 && track == t0 && swing_pct == 70 {
+                    got_pattern = true;
+                }
+            }
+            engine.apply_command(cmd);
+        }
+        assert!(got_pattern, "pattern swing did not emit SetPatternSwing");
+        assert_eq!(engine.seq.track(r0, t0).swing_pct, 70);
+        assert_eq!(engine.pattern_data(r0, t0).swing_pct, 70);
     }
 
     #[test]

@@ -505,6 +505,8 @@ pub struct VoiceSlot {
     pub stream_end_frame: usize,
     pub last_out_l: f32,
     pub last_out_r: f32,
+    /// Remaining samples of the real 16-sample fast fade-out amp ramp (0 = inactive).
+    pub fade_out_16_rem: u8,
 }
 
 impl VoiceSlot {
@@ -530,7 +532,30 @@ impl VoiceSlot {
             stream_end_frame: 0,
             last_out_l: 0.0,
             last_out_r: 0.0,
+            fade_out_16_rem: 0,
         }
+    }
+
+    /// Arm the real 16-sample anti-click fade-out amp ramp on this voice (applies across
+    /// varispeed, stretched, and disk-streamed playback modes).
+    #[inline]
+    pub fn fade_out_16(&mut self) {
+        if self.active {
+            self.fade_out_16_rem = 16;
+            self.sampler.fade_out_16();
+        }
+    }
+
+    /// Advance the voice-level 16-sample fade ramp by one rendered sample.
+    /// Returns `(gain, finished)` where `finished` is true on the final (silent) sample.
+    #[inline]
+    fn next_fade_gain(&mut self) -> (f32, bool) {
+        if self.fade_out_16_rem == 0 {
+            return (1.0, false);
+        }
+        let gain = f32::from(self.fade_out_16_rem - 1) * (1.0 / 16.0);
+        self.fade_out_16_rem -= 1;
+        (gain, self.fade_out_16_rem == 0)
     }
 
     #[inline]
@@ -545,7 +570,10 @@ impl VoiceSlot {
 
     #[inline]
     pub fn is_releasing(&self) -> bool {
-        self.active && (self.env.stage() == AhdsrStage::Release || self.sampler.is_fading_out())
+        self.active
+            && (self.env.stage() == AhdsrStage::Release
+                || self.sampler.is_fading_out()
+                || self.fade_out_16_rem > 0)
     }
 
     /// Effective current amplitude estimate for stealing priority ordering.
@@ -559,7 +587,12 @@ impl VoiceSlot {
             } else {
                 1.0
             };
-            scrub_f32(self.env.current_level() * g)
+            let fade = if self.fade_out_16_rem > 0 {
+                f32::from(self.fade_out_16_rem) * (1.0 / 16.0)
+            } else {
+                1.0
+            };
+            scrub_f32(self.env.current_level() * g * fade)
         }
     }
 }
@@ -947,17 +980,24 @@ pub(crate) fn render_voice_slot_into(
                 break;
             }
             let i = start_i + k;
+            let (fade_g, fade_done) = v.next_fade_gain();
             let env_v = v.env.next_sample();
-            let fl = v.filter_l.process_sample(raw_l[k]) * env_v;
-            let fr = v.filter_r.process_sample(raw_r[k]) * env_v;
+            let fl = v.filter_l.process_sample(raw_l[k]) * env_v * fade_g;
+            let fr = v.filter_r.process_sample(raw_r[k]) * env_v * fade_g;
             v.last_out_l = fl;
             v.last_out_r = fr;
             out_l[i] = scrub_f32(out_l[i] + fl * gl);
             out_r[i] = scrub_f32(out_r[i] + fr * gr);
             v.stream_frame_pos = v.stream_frame_pos.saturating_add(1);
             rendered_any = true;
+            if fade_done {
+                v.active = false;
+                v.streaming_from_disk = false;
+                break;
+            }
         }
-        if v.env.is_idle()
+        if !v.active
+            || v.env.is_idle()
             || (!v.disk_stream_loop
                 && (v.stream_frame_pos >= v.stream_end_frame || (n < want && streamer.is_eof())))
         {
@@ -1000,17 +1040,24 @@ pub(crate) fn render_voice_slot_into(
                     break;
                 }
                 let i = start_i + k;
+                let (fade_g, fade_done) = v.next_fade_gain();
                 let env_v = v.env.next_sample();
                 // Preserve attack frames starting at `raw_l[0]` when `start_i > 0`!
-                let fl = v.filter_l.process_sample(raw_l[k]) * env_v;
-                let fr = v.filter_r.process_sample(raw_r[k]) * env_v;
+                let fl = v.filter_l.process_sample(raw_l[k]) * env_v * fade_g;
+                let fr = v.filter_r.process_sample(raw_r[k]) * env_v * fade_g;
                 v.last_out_l = fl;
                 v.last_out_r = fr;
                 out_l[i] = scrub_f32(out_l[i] + fl * gl);
                 out_r[i] = scrub_f32(out_r[i] + fr * gr);
                 rendered_any = true;
+                if fade_done {
+                    stretchers.release_slot(v.stretch_mode, st_slot, voice_orig_idx);
+                    v.stretch_slot = None;
+                    v.active = false;
+                    break;
+                }
             }
-            if v.env.is_idle() {
+            if !v.active || v.env.is_idle() {
                 if let Some(slot_rem) = v.stretch_slot.take() {
                     stretchers.release_slot(v.stretch_mode, slot_rem, voice_orig_idx);
                 }
@@ -1052,16 +1099,21 @@ pub(crate) fn render_voice_slot_into(
                 v.active = false;
                 break;
             }
+            let (fade_g, fade_done) = v.next_fade_gain();
             let env_v = v.env.next_sample();
-            let fl = v.filter_l.process_sample(raw_l[i]) * env_v;
-            let fr = v.filter_r.process_sample(raw_r[i]) * env_v;
+            let fl = v.filter_l.process_sample(raw_l[i]) * env_v * fade_g;
+            let fr = v.filter_r.process_sample(raw_r[i]) * env_v * fade_g;
             v.last_out_l = fl;
             v.last_out_r = fr;
             out_l[i] = scrub_f32(out_l[i] + fl * gl);
             out_r[i] = scrub_f32(out_r[i] + fr * gr);
             rendered_any = true;
+            if fade_done {
+                v.active = false;
+                break;
+            }
         }
-        if v.env.is_idle() {
+        if !v.active || v.env.is_idle() {
             v.active = false;
         } else if !v.sampler.is_active() {
             if buf.is_disk_streamed() && v.stream_frame_pos < v.stream_end_frame {
@@ -1124,18 +1176,27 @@ pub(crate) fn render_voice_slot_into(
         };
         let sr = right_probe.next_sample(src_r).unwrap_or(0.0);
 
+        let (fade_g, fade_done) = v.next_fade_gain();
         let env_v = v.env.next_sample();
-        let fl = v.filter_l.process_sample(sl) * env_v;
-        let fr = v.filter_r.process_sample(sr) * env_v;
+        let fl = v.filter_l.process_sample(sl) * env_v * fade_g;
+        let fr = v.filter_r.process_sample(sr) * env_v * fade_g;
         v.last_out_l = fl;
         v.last_out_r = fr;
 
         out_l[i] = scrub_f32(out_l[i] + fl * gl);
         out_r[i] = scrub_f32(out_r[i] + fr * gr);
         rendered_any = true;
+        if fade_done {
+            v.active = false;
+            break;
+        }
     }
-    if v.env.is_idle() || (!v.sampler.is_active() && !v.streaming_from_disk) {
-        if !v.env.is_idle() && buf.is_disk_streamed() && v.stream_frame_pos < v.stream_end_frame {
+    if !v.active || v.env.is_idle() || (!v.sampler.is_active() && !v.streaming_from_disk) {
+        if v.active
+            && !v.env.is_idle()
+            && buf.is_disk_streamed()
+            && v.stream_frame_pos < v.stream_end_frame
+        {
             v.streaming_from_disk = true;
         } else {
             v.active = false;
@@ -1480,7 +1541,7 @@ impl GlobalVoicePool {
         if choke > 0 {
             for v in &mut self.voices {
                 if !v.is_idle() && v.rack == params.rack && v.choke_group == choke {
-                    v.sampler.fade_out_16();
+                    v.fade_out_16();
                     v.env.release();
                     choked_count += 1;
                 }
@@ -1611,6 +1672,7 @@ impl GlobalVoicePool {
         slot.stream_end_frame = stream_end_frame;
         slot.last_out_l = 0.0;
         slot.last_out_r = 0.0;
+        slot.fade_out_16_rem = 0;
 
         slot.sampler.set_owner(params.rack, params.track);
         slot.sampler.set_quality(ext.quality);
@@ -1763,10 +1825,8 @@ impl GlobalVoicePool {
     pub fn fade_out_rack(&mut self, rack: RackId) {
         for v in &mut self.voices {
             if v.active && v.rack == rack {
-                v.sampler.fade_out_16();
-                if v.stretch_mode != StretchMode::Off || v.streaming_from_disk {
-                    v.env.release();
-                }
+                v.fade_out_16();
+                v.env.release();
             }
         }
     }
@@ -1775,10 +1835,8 @@ impl GlobalVoicePool {
     pub fn fade_out_track(&mut self, rack: RackId, track: TrackId) {
         for v in &mut self.voices {
             if v.active && v.rack == rack && v.track == track {
-                v.sampler.fade_out_16();
-                if v.stretch_mode != StretchMode::Off || v.streaming_from_disk {
-                    v.env.release();
-                }
+                v.fade_out_16();
+                v.env.release();
             }
         }
     }
@@ -1874,12 +1932,8 @@ impl GlobalVoicePool {
         }
 
         if let Some((idx, _, _, _)) = candidate {
-            self.voices[idx].sampler.fade_out_16();
-            if self.voices[idx].stretch_mode != StretchMode::Off
-                || self.voices[idx].streaming_from_disk
-            {
-                self.voices[idx].env.release();
-            }
+            self.voices[idx].fade_out_16();
+            self.voices[idx].env.release();
             true
         } else {
             false
