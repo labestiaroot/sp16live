@@ -7741,6 +7741,1657 @@ mod tests {
     }
 
     #[test]
+    fn sync_full_model_and_diff_cover_racks_tracks_fx_mod_sidechain_arranger_xyfx_prophet6() {
+        let mut model = AppModel::new();
+        let r0 = RackId::ZERO;
+        let r1 = RackId::clamped(1);
+        let t0 = TrackId::ZERO;
+        let t2 = TrackId::clamped(2);
+
+        // Initial rich model state (exercises `sync_full_model_to_engine`).
+        model.dispatch(Command::TogglePlay);
+        model.dispatch(Command::SetBpmX100(13_400));
+        model.dispatch(Command::SelectRack(r1));
+        model.dispatch(Command::SelectTrack(t2));
+        model.dispatch(Command::SelectTrackFxSlot {
+            rack: r1,
+            track: t2,
+            slot: 1,
+        });
+        model.dispatch(Command::SetGlobalBusVolume {
+            bus_idx: 0,
+            volume: 64,
+        });
+        model.dispatch(Command::SetGlobalBusVolume {
+            bus_idx: 1,
+            volume: 72,
+        });
+        model.dispatch(Command::SetGlobalBusVolume {
+            bus_idx: 2,
+            volume: 110,
+        });
+        model.dispatch(Command::SetScaleChordConfig(ScaleChordConfig {
+            enabled: true,
+            root_note: 7,
+            scale: ScaleType::Dorian,
+            chord_mode: ChordMode::Triad,
+            octave: 4,
+        }));
+        model.dispatch(Command::RackMute {
+            rack: r0,
+            muted: true,
+        });
+        model.dispatch(Command::RackSolo {
+            rack: r0,
+            solo: true,
+        });
+        model.dispatch(Command::RackVolume {
+            rack: r0,
+            volume: 0.77,
+        });
+        model.dispatch(Command::SetRackActivePattern {
+            rack: r0,
+            pattern: 4,
+        });
+        model.dispatch(Command::QueuePattern {
+            rack: r0,
+            pattern: 5,
+        });
+        model.dispatch(Command::SetRackName {
+            rack: r0,
+            name: "RackMain".to_owned(),
+        });
+        model.dispatch(Command::AssignFxSlot {
+            target: FxSlotTarget::Rack { rack: r0, slot: 0 },
+            descriptor: FxDescriptorId::STOCK_DELAY,
+        });
+        model.dispatch(Command::AssignFxSlot {
+            target: FxSlotTarget::Rack { rack: r0, slot: 1 },
+            descriptor: FxDescriptorId::STUDIO_EQ,
+        });
+        model.dispatch(Command::AssignFxSlot {
+            target: FxSlotTarget::SendA { slot: 0 },
+            descriptor: FxDescriptorId::STOCK_REVERB,
+        });
+        model.dispatch(Command::AssignFxSlot {
+            target: FxSlotTarget::SendB { slot: 0 },
+            descriptor: FxDescriptorId::STUDIO_REVERB,
+        });
+        model.dispatch(Command::AssignFxSlot {
+            target: FxSlotTarget::Master { slot: 0 },
+            descriptor: FxDescriptorId::STOCK_LIMITER,
+        });
+        model.dispatch(Command::AssignFxSlot {
+            target: FxSlotTarget::Master { slot: 1 },
+            descriptor: FxDescriptorId::STUDIO_COMP,
+        });
+
+        let descriptors = [
+            FxDescriptorId::STOCK_FILTER,
+            FxDescriptorId::STUDIO_SATURATOR,
+            sp16_model::clap_descriptor_id("org.sp16.test.fx"),
+        ];
+        for (slot, &desc) in descriptors.iter().enumerate() {
+            model.dispatch(Command::AssignFxSlot {
+                target: FxSlotTarget::Track {
+                    rack: r0,
+                    track: t0,
+                    slot: slot as u8,
+                },
+                descriptor: desc,
+            });
+        }
+        model.dispatch(Command::TrackMute {
+            rack: r0,
+            track: t0,
+            muted: true,
+        });
+        model.dispatch(Command::TrackSolo {
+            rack: r0,
+            track: t0,
+            solo: true,
+        });
+        model.dispatch(Command::TrackVolume {
+            rack: r0,
+            track: t0,
+            volume: 0.81,
+        });
+        model.dispatch(Command::TrackPan {
+            rack: r0,
+            track: t0,
+            pan: -0.3,
+        });
+        model.dispatch(Command::TrackSendA {
+            rack: r0,
+            track: t0,
+            send_a: 0.4,
+        });
+        model.dispatch(Command::TrackSendB {
+            rack: r0,
+            track: t0,
+            send_b: 0.2,
+        });
+        model.dispatch(Command::SetTrackChokeGroup {
+            rack: r0,
+            track: t0,
+            choke_group: 2,
+        });
+        model.dispatch(Command::TrackOutputRoute {
+            rack: r0,
+            track: t0,
+            route: ModelOutputRoute::Out34,
+        });
+        model.dispatch(Command::SetTrackPatternLength {
+            rack: r0,
+            track: t0,
+            len: 32,
+        });
+        model.dispatch(Command::SetTrackLoop {
+            rack: r0,
+            track: t0,
+            loop_start: 100,
+            loop_end: 500,
+        });
+        model.dispatch(Command::SetTrackReverse {
+            rack: r0,
+            track: t0,
+            reverse: true,
+        });
+        model.dispatch(Command::SetTrackStretchMode {
+            rack: r0,
+            track: t0,
+            mode: ModelStretchMode::Wsola,
+        });
+        model.dispatch(Command::SetTrackStretchRatio {
+            rack: r0,
+            track: t0,
+            ratio: 1.5,
+            source_bpm_x100: Some(12_500),
+        });
+        model.dispatch(Command::SetTrackSidechainSource {
+            rack: r0,
+            track: t0,
+            source: Some((1, 2)),
+        });
+        model.dispatch(Command::SetTrackSamplerQuality {
+            rack: r0,
+            track: t0,
+            sinc16: true,
+        });
+        model.dispatch(Command::SetTrackAdsr {
+            rack: r0,
+            track: t0,
+            adsr: AdsrConfig {
+                attack_ms: 100.0,
+                hold_ms: 20.0,
+                decay_ms: 300.0,
+                sustain: 0.6,
+                release_ms: 200.0,
+                curve: 0.5,
+            },
+        });
+        model.dispatch(Command::SetTrackLfo {
+            rack: r0,
+            track: t0,
+            lfo: LfoConfig {
+                shape: ModelLfoShape::Square,
+                mode: ModelLfoMode::Sync,
+                sync: true,
+                rate_hz: 5.0,
+                sync_div: 3,
+                depth: 0.5,
+                dest: LfoDest::Cutoff,
+                phase_deg: 90,
+            },
+        });
+        model.dispatch(Command::SetTrackModSlot {
+            rack: r0,
+            track: t0,
+            slot: 0,
+            mod_slot: ModMatrixSlot {
+                source: ModelModSource::Velocity,
+                dest: LfoDest::Volume,
+                amount: 0.4,
+                enabled: true,
+            },
+        });
+        model.dispatch(Command::SetTrackModSlot {
+            rack: r0,
+            track: t0,
+            slot: 1,
+            mod_slot: ModMatrixSlot {
+                source: ModelModSource::Lfo1,
+                dest: LfoDest::Pan,
+                amount: -0.2,
+                enabled: true,
+            },
+        });
+        model.dispatch(Command::SetTrackSlices {
+            rack: r0,
+            track: t0,
+            markers: vec![0, 100, 200],
+        });
+        model.dispatch(Command::ToggleStep {
+            rack: r0,
+            track: t0,
+            pattern: 4,
+            step: 0,
+        });
+        model.dispatch(Command::SetStepPLock {
+            rack: r0,
+            track: t0,
+            pattern: 4,
+            step: 0,
+            param_idx: 1,
+            value: Some(0.5),
+        });
+        model.dispatch(Command::SetPatternSwing {
+            rack: r0,
+            track: t0,
+            pattern: 4,
+            swing_pct: Some(66),
+        });
+        model.dispatch(Command::SetFxSlotParam {
+            target: FxSlotTarget::Track {
+                rack: r0,
+                track: t0,
+                slot: 0,
+            },
+            param_idx: 1,
+            value: 0.4,
+        });
+        model.dispatch(Command::SetFxSlotBypass {
+            target: FxSlotTarget::Track {
+                rack: r0,
+                track: t0,
+                slot: 0,
+            },
+            bypassed: true,
+        });
+        model.dispatch(Command::SetFxTempoSync {
+            target: FxSlotTarget::Track {
+                rack: r0,
+                track: t0,
+                slot: 0,
+            },
+            enabled: true,
+        });
+        model.dispatch(Command::SetFxDelayMode {
+            target: FxSlotTarget::Track {
+                rack: r0,
+                track: t0,
+                slot: 0,
+            },
+            tape_mode: true,
+        });
+        model.dispatch(Command::Prophet6Claim(ModelProphet6Owner::Master));
+        model.dispatch(Command::ArrangerAddSection);
+        model.dispatch(Command::ArrangerSetSectionBars {
+            section: 0,
+            bars: 8,
+        });
+        model.dispatch(Command::ArrangerToggleRackMask {
+            section: 0,
+            rack: r0,
+        });
+        model.dispatch(Command::ArrangerSetRackPattern {
+            section: 0,
+            rack: r0,
+            pattern: 3,
+        });
+        model.dispatch(Command::ArrangerSetTempoOverride {
+            section: 0,
+            tempo_override_x100: Some(13_500),
+        });
+
+        let mut engine = AudioEngine::new();
+        sync_full_model_to_engine(&model, &mut engine);
+        assert_eq!(engine.seq.track(r0, t0).swing_pct, 66);
+        assert_eq!(engine.prophet6.owner(), sp16_audio::Prophet6Owner::Master);
+
+        let mut bridge = ModelAudioBridge::from_model(&model);
+        let cmd_ring = RtRing::<RtCommand, 256>::new();
+        let ctrl_chan = AudioControlChannel::new();
+        let clap_reg = BTreeMap::new();
+        let dac_target = AtomicU32::new(0);
+
+        // Diff pass 1: transport/BPM/focus/global buses/scale + launch scope Rack.
+        model.dispatch(Command::Stop);
+        model.dispatch(Command::SetBpmX100(13_000));
+        model.dispatch(Command::SelectRack(r0));
+        model.dispatch(Command::SelectTrack(t0));
+        model.dispatch(Command::SelectTrackFxSlot {
+            rack: r0,
+            track: t0,
+            slot: 2,
+        });
+        model.dispatch(Command::SetGlobalBusVolume {
+            bus_idx: 0,
+            volume: 40,
+        });
+        model.dispatch(Command::SetGlobalBusVolume {
+            bus_idx: 1,
+            volume: 90,
+        });
+        model.dispatch(Command::SetGlobalBusVolume {
+            bus_idx: 2,
+            volume: 100,
+        });
+        model.dispatch(Command::SetScaleChordConfig(ScaleChordConfig {
+            enabled: true,
+            root_note: 2,
+            scale: ScaleType::Major,
+            chord_mode: ChordMode::Seventh,
+            octave: 3,
+        }));
+        model.dispatch(Command::SetPatternLaunchScope(ModelLaunchScope::Rack));
+        model.dispatch(Command::QueuePattern {
+            rack: r1,
+            pattern: 2,
+        });
+
+        // Rack diff states.
+        model.dispatch(Command::RackMute {
+            rack: r0,
+            muted: false,
+        });
+        model.dispatch(Command::RackSolo {
+            rack: r0,
+            solo: false,
+        });
+        model.dispatch(Command::RackVolume {
+            rack: r0,
+            volume: 0.5,
+        });
+        model.dispatch(Command::SetRackActivePattern {
+            rack: r0,
+            pattern: 0,
+        });
+
+        // Track diff states: flips every tracked field.
+        model.dispatch(Command::TrackMute {
+            rack: r0,
+            track: t0,
+            muted: false,
+        });
+        model.dispatch(Command::TrackSolo {
+            rack: r0,
+            track: t0,
+            solo: false,
+        });
+        model.dispatch(Command::TrackVolume {
+            rack: r0,
+            track: t0,
+            volume: 0.33,
+        });
+        model.dispatch(Command::TrackPan {
+            rack: r0,
+            track: t0,
+            pan: 0.44,
+        });
+        model.dispatch(Command::TrackSendA {
+            rack: r0,
+            track: t0,
+            send_a: 0.55,
+        });
+        model.dispatch(Command::TrackSendB {
+            rack: r0,
+            track: t0,
+            send_b: 0.66,
+        });
+        model.dispatch(Command::SetTrackChokeGroup {
+            rack: r0,
+            track: t0,
+            choke_group: 3,
+        });
+        model.dispatch(Command::TrackOutputRoute {
+            rack: r0,
+            track: t0,
+            route: ModelOutputRoute::Out56,
+        });
+        model.dispatch(Command::SetTrackPatternLength {
+            rack: r0,
+            track: t0,
+            len: 24,
+        });
+        model.dispatch(Command::SetTrackLoop {
+            rack: r0,
+            track: t0,
+            loop_start: 0,
+            loop_end: 0,
+        });
+        model.dispatch(Command::SetTrackReverse {
+            rack: r0,
+            track: t0,
+            reverse: false,
+        });
+        model.dispatch(Command::SetTrackStretchMode {
+            rack: r0,
+            track: t0,
+            mode: ModelStretchMode::Pvoc,
+        });
+        model.dispatch(Command::SetTrackStretchRatio {
+            rack: r0,
+            track: t0,
+            ratio: 0.8,
+            source_bpm_x100: None,
+        });
+        model.dispatch(Command::SetTrackSidechainSource {
+            rack: r0,
+            track: t0,
+            source: None,
+        });
+        model.dispatch(Command::SetTrackSamplerQuality {
+            rack: r0,
+            track: t0,
+            sinc16: false,
+        });
+        model.dispatch(Command::SetTrackAdsr {
+            rack: r0,
+            track: t0,
+            adsr: AdsrConfig {
+                attack_ms: 5.0,
+                hold_ms: 0.0,
+                decay_ms: 120.0,
+                sustain: 0.9,
+                release_ms: 40.0,
+                curve: -0.3,
+            },
+        });
+        model.dispatch(Command::SetTrackLfo {
+            rack: r0,
+            track: t0,
+            lfo: LfoConfig {
+                dest: LfoDest::None,
+                depth: 0.0,
+                ..LfoConfig::new()
+            },
+        });
+        model.dispatch(Command::SetTrackModSlot {
+            rack: r0,
+            track: t0,
+            slot: 0,
+            mod_slot: ModMatrixSlot::empty(),
+        });
+        model.dispatch(Command::SetTrackModSlot {
+            rack: r0,
+            track: t0,
+            slot: 1,
+            mod_slot: ModMatrixSlot {
+                source: ModelModSource::Velocity,
+                dest: LfoDest::Pitch,
+                amount: 0.3,
+                enabled: true,
+            },
+        });
+        model.dispatch(Command::SetTrackModSlot {
+            rack: r0,
+            track: t0,
+            slot: 2,
+            mod_slot: ModMatrixSlot {
+                source: ModelModSource::ModWheel,
+                dest: LfoDest::Cutoff,
+                amount: 0.2,
+                enabled: true,
+            },
+        });
+        model.dispatch(Command::SetStepData {
+            rack: r0,
+            track: t0,
+            pattern: 0,
+            step: 1,
+            data: sp16_model::StepData::trigger(96),
+        });
+        model.dispatch(Command::SetStepCondition {
+            rack: r0,
+            track: t0,
+            pattern: 0,
+            step: 1,
+            condition: ModelTrigCondition::Fill,
+        });
+        model.dispatch(Command::SetMotionLaneStep {
+            rack: r0,
+            track: t0,
+            pattern: 0,
+            lane: 0,
+            step: 1,
+            value: 77,
+        });
+        model.dispatch(Command::SetMotionLaneEnabled {
+            rack: r0,
+            track: t0,
+            pattern: 0,
+            lane: 0,
+            enabled: true,
+        });
+        model.dispatch(Command::SetPatternSwing {
+            rack: r0,
+            track: t0,
+            pattern: 0,
+            swing_pct: Some(50),
+        });
+
+        // FX diffs: param/bypass/tempo/delay, replace Studio->Stock, remove CLAP & Rack FX.
+        model.dispatch(Command::SetFxSlotParam {
+            target: FxSlotTarget::Track {
+                rack: r0,
+                track: t0,
+                slot: 0,
+            },
+            param_idx: 2,
+            value: 0.7,
+        });
+        model.dispatch(Command::SetFxSlotBypass {
+            target: FxSlotTarget::Track {
+                rack: r0,
+                track: t0,
+                slot: 0,
+            },
+            bypassed: false,
+        });
+        model.dispatch(Command::SetFxTempoSync {
+            target: FxSlotTarget::Track {
+                rack: r0,
+                track: t0,
+                slot: 0,
+            },
+            enabled: false,
+        });
+        model.dispatch(Command::SetFxDelayMode {
+            target: FxSlotTarget::Track {
+                rack: r0,
+                track: t0,
+                slot: 0,
+            },
+            tape_mode: false,
+        });
+        model.dispatch(Command::AssignFxSlot {
+            target: FxSlotTarget::Track {
+                rack: r0,
+                track: t0,
+                slot: 1,
+            },
+            descriptor: FxDescriptorId::STOCK_FILTER,
+        });
+        model.dispatch(Command::RemoveFxSlot(FxSlotTarget::Track {
+            rack: r0,
+            track: t0,
+            slot: 2,
+        }));
+        model.dispatch(Command::RemoveFxSlot(FxSlotTarget::Rack {
+            rack: r0,
+            slot: 0,
+        }));
+        model.dispatch(Command::AssignFxSlot {
+            target: FxSlotTarget::Rack { rack: r0, slot: 1 },
+            descriptor: sp16_model::clap_descriptor_id("org.sp16.test.missing"),
+        });
+        model.dispatch(Command::SetFxSlotParam {
+            target: FxSlotTarget::Master { slot: 0 },
+            param_idx: 0,
+            value: 0.25,
+        });
+        model.dispatch(Command::SetFxSlotParam {
+            target: FxSlotTarget::SendA { slot: 0 },
+            param_idx: 0,
+            value: 0.35,
+        });
+
+        // Arranger, wave sampling, Prophet-6, XY FX, config.
+        model.dispatch(Command::ArrangerAddSection);
+        model.dispatch(Command::ArrangerToggleRackMask {
+            section: 0,
+            rack: r1,
+        });
+        model.dispatch(Command::ArrangerSetPlayingSong(true));
+        model.dispatch(Command::WaveEditSetResampleArmed(true));
+        model.dispatch(Command::WaveEditStartRecord);
+        model.dispatch(Command::Prophet6SetBypass(true));
+        model.dispatch(Command::Prophet6SetParam {
+            index: sp16_model::PROPHET6_PARAM_CUTOFF,
+            value: 0.75,
+        });
+        model.dispatch(Command::Prophet6SetParam {
+            index: sp16_model::PROPHET6_PARAM_DRIVE,
+            value: 0.6,
+        });
+        model.dispatch(Command::SetXyFxMode(sp16_model::XyFxMode::Distortion));
+        model.dispatch(Command::SetXyFxPosition {
+            x: 0.4,
+            y: 0.8,
+            touch: true,
+        });
+        model.dispatch(Command::SetXyFxMix(0.5));
+        model.dispatch(Command::SetXyFxTarget(sp16_model::XyFxTarget::Rack(1)));
+        model.dispatch(Command::SetXyFxReleaseMs(120.0));
+        model.dispatch(Command::SetXyFxTrackMask(0x00FF));
+        model.dispatch(Command::SetXyFxToggle {
+            hold: Some(true),
+            latch: Some(false),
+            strip_enabled: Some(true),
+            bypass: Some(false),
+            reverse: Some(true),
+            limiter: Some(true),
+        });
+        model.dispatch(Command::SetAnalogLimiter(true));
+        model.dispatch(Command::SetMidiPass(true));
+
+        bridge.sync_diff(&model, &cmd_ring, &ctrl_chan, &clap_reg, &dac_target, true);
+
+        let mut saw_stop = false;
+        let mut saw_bpm = false;
+        let mut saw_rack_gain = false;
+        let mut saw_rack_mute = false;
+        let mut saw_queue_rack = false;
+        let mut saw_sidechain_disconnect = false;
+        let mut saw_stretch = false;
+        let mut saw_sampler_quality = false;
+        let mut saw_remove_fx = false;
+        let mut saw_fx_tempo = false;
+        let mut saw_fx_delay = false;
+        let mut saw_start_song = false;
+        let mut saw_live_resample = false;
+        let mut saw_live_rec = false;
+        let mut saw_p6_bypass = false;
+        let mut saw_p6_drive = false;
+        let mut saw_xy_fx = false;
+        let mut saw_scale = false;
+        while let Some(cmd) = cmd_ring.try_pop() {
+            match cmd {
+                RtCommand::Stop => saw_stop = true,
+                RtCommand::SetBpmX100(13_000) => saw_bpm = true,
+                RtCommand::SetRackGain { rack, .. } if rack == r0 => saw_rack_gain = true,
+                RtCommand::SetRackMute { rack, muted } if rack == r0 && !muted => {
+                    saw_rack_mute = true
+                }
+                RtCommand::QueuePatternLaunch { .. } => saw_queue_rack = true,
+                RtCommand::DisconnectSidechain { .. } => saw_sidechain_disconnect = true,
+                RtCommand::SetTrackStretch { .. } => saw_stretch = true,
+                RtCommand::SetTrackSamplerQuality {
+                    quality: SamplerQuality::Hermite4,
+                    ..
+                } => saw_sampler_quality = true,
+                RtCommand::RemoveFx { .. } => saw_remove_fx = true,
+                RtCommand::SetFxTempoSync { enabled: false, .. } => saw_fx_tempo = true,
+                RtCommand::SetFxDelayMode {
+                    mode: DelayMode::Digital,
+                    ..
+                } => saw_fx_delay = true,
+                RtCommand::StartSongFromSection(_) => saw_start_song = true,
+                RtCommand::SetLiveSamplerSource(LiveSamplerSource::MasterResample) => {
+                    saw_live_resample = true
+                }
+                RtCommand::SetLiveRecArmed(true) | RtCommand::StartLiveSamplerNow { .. } => {
+                    saw_live_rec = true
+                }
+                RtCommand::SetProphet6Bypass(true) => saw_p6_bypass = true,
+                RtCommand::SetProphet6Drive(_) => saw_p6_drive = true,
+                RtCommand::SetXyFx(_) => saw_xy_fx = true,
+                RtCommand::SetScale { .. } => saw_scale = true,
+                _ => {}
+            }
+        }
+        assert!(saw_stop, "Stop diff missing");
+        assert!(saw_bpm, "BPM diff missing");
+        assert!(saw_rack_gain && saw_rack_mute, "rack diffs missing");
+        assert!(saw_queue_rack, "QueuePatternLaunch missing");
+        assert!(saw_sidechain_disconnect, "sidechain disconnect missing");
+        assert!(saw_stretch, "stretch diff missing");
+        assert!(saw_sampler_quality, "sampler quality diff missing");
+        assert!(saw_remove_fx, "RemoveFx diff missing");
+        assert!(saw_fx_tempo && saw_fx_delay, "FX tempo/delay diff missing");
+        assert!(saw_start_song, "arranger StartSongFromSection missing");
+        assert!(
+            saw_live_resample && saw_live_rec,
+            "live sampler diffs missing"
+        );
+        assert!(saw_p6_bypass && saw_p6_drive, "Prophet-6 diffs missing");
+        assert!(saw_xy_fx, "XY FX diff missing");
+        assert!(saw_scale, "scale/chord diff missing");
+        assert_eq!(dac_target.load(Ordering::Relaxed), 767);
+        // Drains RemoveClapFx + SyncTrackPattern + SyncArrangerSections control messages.
+        ctrl_chan.drain_into(&mut engine);
+
+        // Diff pass 2: opposite branches (scope Track/All, sidechain connect, arranger stop,
+        // live recording stop, Prophet-6 release, XY FX, headless=false GPIO path).
+        model.dispatch(Command::SetPatternLaunchScope(ModelLaunchScope::Track));
+        model.dispatch(Command::QueuePattern {
+            rack: r1,
+            pattern: 3,
+        });
+        model.dispatch(Command::SetTrackSidechainSource {
+            rack: r0,
+            track: t0,
+            source: Some((2, 4)),
+        });
+        model.dispatch(Command::SetTrackLoop {
+            rack: r0,
+            track: t0,
+            loop_start: 10,
+            loop_end: 90,
+        });
+        model.dispatch(Command::ArrangerSetPlayingSong(false));
+        model.dispatch(Command::ArrangerSetTempoOverride {
+            section: 0,
+            tempo_override_x100: None,
+        });
+        model.dispatch(Command::ArrangerRemoveSection(1));
+        model.dispatch(Command::WaveEditStopRecord);
+        model.dispatch(Command::WaveEditSetResampleArmed(false));
+        model.dispatch(Command::Prophet6Release);
+        model.dispatch(Command::Prophet6SetBypass(false));
+        model.dispatch(Command::Prophet6SetParam {
+            index: sp16_model::PROPHET6_PARAM_CUTOFF,
+            value: 0.25,
+        });
+        model.dispatch(Command::SetXyFxMode(sp16_model::XyFxMode::Filter));
+        model.dispatch(Command::SetAnalogLimiter(false));
+        model.dispatch(Command::SetMidiPass(false));
+
+        bridge.sync_diff(&model, &cmd_ring, &ctrl_chan, &clap_reg, &dac_target, false);
+
+        let mut saw_connect_sidechain = false;
+        let mut saw_stop_song = false;
+        let mut saw_release_p6 = false;
+        let mut saw_stop_rec = false;
+        let mut saw_line_in = false;
+        while let Some(cmd) = cmd_ring.try_pop() {
+            match cmd {
+                RtCommand::ConnectSidechain { .. } => saw_connect_sidechain = true,
+                RtCommand::StopSong => saw_stop_song = true,
+                RtCommand::ReleaseProphet6 => saw_release_p6 = true,
+                RtCommand::StopLiveSampler => saw_stop_rec = true,
+                RtCommand::SetLiveSamplerSource(LiveSamplerSource::LineIn) => saw_line_in = true,
+                _ => {}
+            }
+        }
+        assert!(saw_connect_sidechain, "sidechain connect missing");
+        assert!(saw_stop_song, "StopSong missing");
+        assert!(saw_release_p6, "ReleaseProphet6 missing");
+        assert!(saw_stop_rec && saw_line_in, "live sampler stop missing");
+
+        // Diff pass 3: launch scope All.
+        model.dispatch(Command::SetPatternLaunchScope(ModelLaunchScope::All));
+        model.dispatch(Command::QueuePattern {
+            rack: r0,
+            pattern: 6,
+        });
+        bridge.sync_diff(&model, &cmd_ring, &ctrl_chan, &clap_reg, &dac_target, true);
+        let mut saw_queue_all = false;
+        while let Some(cmd) = cmd_ring.try_pop() {
+            if matches!(
+                cmd,
+                RtCommand::QueuePatternLaunch {
+                    scope: SeqLaunchScope::All,
+                    ..
+                }
+            ) {
+                saw_queue_all = true;
+            }
+        }
+        assert!(saw_queue_all, "QueuePatternLaunch(All) missing");
+    }
+
+    #[test]
+    fn gesture_dispatch_and_panel_fsm_cover_all_modes_encoders_strip_and_pot_hysteresis() {
+        let router = InputRouter::new();
+        let (ui_tx, ui_rx) = mpsc::sync_channel::<Core2Event>(32);
+
+        // DoubleTap / LongPress navigation and secondary screens.
+        dispatch_panel_gesture(
+            PanelGestureEvent::DoubleTap(ControlId::TrackBtn),
+            &router,
+            modifier::NONE,
+            PadMode::TrackTrigger,
+            false,
+            0,
+            RackId::ZERO,
+            &ui_tx,
+        );
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(Core2Event::Ui(UiMsg::NavScreen(ScreenId::TrackView)))
+        ));
+        dispatch_panel_gesture(
+            PanelGestureEvent::DoubleTap(ControlId::SceneBtn),
+            &router,
+            modifier::NONE,
+            PadMode::Mute,
+            false,
+            0,
+            RackId::ZERO,
+            &ui_tx,
+        );
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(Core2Event::Ui(UiMsg::NavScreen(ScreenId::Mixer)))
+        ));
+        dispatch_panel_gesture(
+            PanelGestureEvent::DoubleTap(ControlId::PatternBtn),
+            &router,
+            modifier::NONE,
+            PadMode::Scene,
+            false,
+            0,
+            RackId::ZERO,
+            &ui_tx,
+        );
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(Core2Event::Ui(UiMsg::NavScreen(ScreenId::Sequencer)))
+        ));
+        dispatch_panel_gesture(
+            PanelGestureEvent::LongPress(ControlId::StepBtn(5)),
+            &router,
+            modifier::NONE,
+            PadMode::StepSelect,
+            false,
+            2,
+            RackId::ZERO,
+            &ui_tx,
+        );
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(Core2Event::Ui(UiMsg::SelectSeqStep(37)))
+        ));
+        dispatch_panel_gesture(
+            PanelGestureEvent::LongPress(ControlId::StripModeBtn),
+            &router,
+            modifier::NONE,
+            PadMode::Pattern,
+            false,
+            0,
+            RackId::ZERO,
+            &ui_tx,
+        );
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(Core2Event::Ui(UiMsg::OpenTouchStripScreen))
+        ));
+
+        // RackPrev / RackNext on DoubleTap + LongPress.
+        let rack = RackId::clamped(3);
+        for ev in [
+            PanelGestureEvent::DoubleTap(ControlId::RackPrev),
+            PanelGestureEvent::LongPress(ControlId::RackPrev),
+        ] {
+            dispatch_panel_gesture(
+                ev,
+                &router,
+                modifier::NONE,
+                PadMode::TrackTrigger,
+                false,
+                0,
+                rack,
+                &ui_tx,
+            );
+            assert!(matches!(
+                ui_rx.try_recv(),
+                Ok(Core2Event::Ui(UiMsg::SelectMiniRack(r))) if r == RackId::clamped(2)
+            ));
+        }
+        for ev in [
+            PanelGestureEvent::DoubleTap(ControlId::RackNext),
+            PanelGestureEvent::LongPress(ControlId::RackNext),
+        ] {
+            dispatch_panel_gesture(
+                ev,
+                &router,
+                modifier::NONE,
+                PadMode::TrackTrigger,
+                false,
+                0,
+                rack,
+                &ui_tx,
+            );
+            assert!(matches!(
+                ui_rx.try_recv(),
+                Ok(Core2Event::Ui(UiMsg::SelectMiniRack(r))) if r == RackId::clamped(4)
+            ));
+        }
+
+        // ModeBtn Tap/DoubleTap/LongPress across every pad mode.
+        let all_modes = [
+            PadMode::TrackTrigger,
+            PadMode::Mute,
+            PadMode::Chromatic,
+            PadMode::Slice,
+            PadMode::StepSelect,
+            PadMode::Scene,
+            PadMode::Pattern,
+            PadMode::RackSelect,
+        ];
+        for &mode in &all_modes {
+            for ev in [
+                PanelGestureEvent::Tap(ControlId::ModeBtn(mode)),
+                PanelGestureEvent::DoubleTap(ControlId::ModeBtn(mode)),
+                PanelGestureEvent::LongPress(ControlId::ModeBtn(mode)),
+            ] {
+                dispatch_panel_gesture(
+                    ev,
+                    &router,
+                    modifier::NONE,
+                    PadMode::TrackTrigger,
+                    false,
+                    0,
+                    RackId::ZERO,
+                    &ui_tx,
+                );
+                assert!(matches!(
+                    ui_rx.try_recv(),
+                    Ok(Core2Event::Ui(UiMsg::Surface(
+                        sp16_core::SurfaceAction::SetPadMode(m)
+                    ))) if m == mode
+                ));
+            }
+            // Generic router resolution path across all pad modes.
+            dispatch_panel_gesture(
+                PanelGestureEvent::Tap(ControlId::HomeBtn),
+                &router,
+                modifier::NONE,
+                mode,
+                false,
+                0,
+                RackId::ZERO,
+                &ui_tx,
+            );
+            assert!(matches!(
+                ui_rx.try_recv(),
+                Ok(Core2Event::Ui(UiMsg::Surface(
+                    sp16_core::SurfaceAction::OpenScreen(ScreenId::Home)
+                )))
+            ));
+        }
+        dispatch_panel_gesture(
+            PanelGestureEvent::Tap(ControlId::HomeBtn),
+            &router,
+            modifier::SHIFT,
+            PadMode::TrackTrigger,
+            true,
+            0,
+            RackId::ZERO,
+            &ui_tx,
+        );
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(Core2Event::Ui(UiMsg::Surface(
+                sp16_core::SurfaceAction::OpenScreen(ScreenId::Utility)
+            )))
+        ));
+        // Multi-modifier chord is rejected by `InputRouter` (`INV-V3-03`).
+        dispatch_panel_gesture(
+            PanelGestureEvent::Tap(ControlId::HomeBtn),
+            &router,
+            modifier::SHIFT | modifier::FUNC,
+            PadMode::TrackTrigger,
+            true,
+            0,
+            RackId::ZERO,
+            &ui_tx,
+        );
+        assert!(ui_rx.try_recv().is_err());
+        // SelectorPush fallback: plain emits UiMsg::SelectorPush; SHIFT resolves ContextSheet.
+        dispatch_panel_gesture(
+            PanelGestureEvent::Tap(ControlId::SelectorPush),
+            &router,
+            modifier::NONE,
+            PadMode::TrackTrigger,
+            false,
+            0,
+            RackId::ZERO,
+            &ui_tx,
+        );
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(Core2Event::Ui(UiMsg::SelectorPush))
+        ));
+        dispatch_panel_gesture(
+            PanelGestureEvent::Tap(ControlId::SelectorPush),
+            &router,
+            modifier::SHIFT,
+            PadMode::TrackTrigger,
+            true,
+            0,
+            RackId::ZERO,
+            &ui_tx,
+        );
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(Core2Event::Ui(UiMsg::Surface(
+                sp16_core::SurfaceAction::OpenContextActionSheet
+            )))
+        ));
+
+        // PanelGestureState FSM: Home zero-delay tap, combo modifier, double tap, long press.
+        let mut fsm = PanelGestureState::new();
+        assert_eq!(
+            fsm.on_edge(
+                ButtonEdge {
+                    control: ControlId::HomeBtn,
+                    pressed: true
+                },
+                10
+            ),
+            Some(PanelGestureEvent::Tap(ControlId::HomeBtn))
+        );
+        assert_eq!(
+            fsm.on_edge(
+                ButtonEdge {
+                    control: ControlId::HomeBtn,
+                    pressed: false
+                },
+                20
+            ),
+            None
+        );
+        assert_eq!(
+            fsm.on_edge(
+                ButtonEdge {
+                    control: ControlId::SceneBtn,
+                    pressed: true
+                },
+                100
+            ),
+            None
+        );
+        assert!(fsm.is_down(ControlId::SceneBtn));
+        assert!(fsm.is_held_modifier(ControlId::SceneBtn));
+        assert_eq!(fsm.held_duration_ms(ControlId::SceneBtn, 250), 150);
+        assert_eq!(
+            fsm.on_edge(
+                ButtonEdge {
+                    control: ControlId::SceneBtn,
+                    pressed: false
+                },
+                200
+            ),
+            Some(PanelGestureEvent::Tap(ControlId::SceneBtn))
+        );
+        // Second tap within double-tap window -> DoubleTap.
+        let _ = fsm.on_edge(
+            ButtonEdge {
+                control: ControlId::SceneBtn,
+                pressed: true,
+            },
+            300,
+        );
+        assert_eq!(
+            fsm.on_edge(
+                ButtonEdge {
+                    control: ControlId::SceneBtn,
+                    pressed: false
+                },
+                350
+            ),
+            Some(PanelGestureEvent::DoubleTap(ControlId::SceneBtn))
+        );
+        // Step as held modifier: consume suppresses release tap; held_step returns first.
+        let _ = fsm.on_edge(
+            ButtonEdge {
+                control: ControlId::StepBtn(3),
+                pressed: true,
+            },
+            400,
+        );
+        assert_eq!(fsm.held_step(), Some(3));
+        fsm.consume_modifier(ControlId::StepBtn(3));
+        assert_eq!(
+            fsm.on_edge(
+                ButtonEdge {
+                    control: ControlId::StepBtn(3),
+                    pressed: false
+                },
+                420
+            ),
+            None
+        );
+        assert!(fsm.held_step().is_none());
+        assert_eq!(fsm.held_duration_ms(ControlId::StepBtn(3), 500), 0);
+        // Long press polling.
+        let _ = fsm.on_edge(
+            ButtonEdge {
+                control: ControlId::TrackBtn,
+                pressed: true,
+            },
+            1_000,
+        );
+        let mut out = [None; 4];
+        assert_eq!(fsm.poll_long_presses(1_599, &mut out), 0);
+        let n = fsm.poll_long_presses(1_600, &mut out);
+        assert!(n >= 1);
+        assert!(out
+            .iter()
+            .take(n)
+            .any(|e| *e == Some(PanelGestureEvent::LongPress(ControlId::TrackBtn))));
+        assert_eq!(
+            fsm.on_edge(
+                ButtonEdge {
+                    control: ControlId::TrackBtn,
+                    pressed: false
+                },
+                1_650
+            ),
+            None
+        );
+        // Unknown control id not present in PANEL_BUTTON_MAP.
+        assert_eq!(
+            fsm.on_edge(
+                ButtonEdge {
+                    control: ControlId::PowerKey,
+                    pressed: true
+                },
+                2_000
+            ),
+            None
+        );
+
+        // Encoder acceleration boundaries + SHIFT fine mode + clamp.
+        let mut accel = EncoderAccel::new();
+        assert_eq!(accel.apply(7, 1, 100, false), 0);
+        assert_eq!(accel.apply(0, 0, 100, false), 0);
+        assert_eq!(accel.apply(0, 2, 0, false), 2);
+        assert_eq!(accel.apply(0, 3, 100, false), 3);
+        assert_eq!(accel.apply(0, 3, 111, false), 24);
+        assert_eq!(accel.apply(1, 2, 200, false), 2);
+        assert_eq!(accel.apply(1, 2, 211, false), 16);
+        assert_eq!(accel.apply(1, 2, 231, false), 8);
+        assert_eq!(accel.apply(1, 2, 301, false), 4);
+        assert_eq!(accel.apply(1, 2, 381, false), 2);
+        assert_eq!(accel.apply(2, 20, 400, true), 20);
+        assert_eq!(accel.apply(2, 20, 405, false), 64);
+        assert_eq!(accel.apply(2, -20, 410, false), -64);
+        assert_eq!(accel.apply(2, 7, 415, true), 7);
+
+        // PanelPotHysteresis direct boundary checks + invalid frame no-op.
+        let mut hyst = PanelPotHysteresis::new();
+        let mut drive = None;
+        assert!(PanelPotHysteresis::update_slot(&mut drive, 500));
+        assert!(!PanelPotHysteresis::update_slot(&mut drive, 503));
+        assert!(PanelPotHysteresis::update_slot(&mut drive, 504));
+        assert!(PanelPotHysteresis::update_slot(&mut drive, 500));
+        assert!(!PanelPotHysteresis::update_slot(&mut drive, 502));
+        let mut vol = None;
+        assert!(PanelPotHysteresis::update_slot(&mut vol, 100));
+        assert!(!PanelPotHysteresis::update_slot(&mut vol, 103));
+        assert!(PanelPotHysteresis::update_slot(&mut vol, 104));
+        let mut hpf = None;
+        assert!(PanelPotHysteresis::update_slot(&mut hpf, 100));
+        assert_eq!(hpf, Some(100));
+        let (short_tx, short_rx) = mpsc::sync_channel::<Core2Event>(4);
+        let ring = RtRing::<RtCommand, 128>::new();
+        let dac = AtomicU32::new(7);
+        dispatch_panel_pots(&mut hyst, &[0u8; 0x2B], &short_tx, &ring, &dac);
+        assert!(short_rx.try_recv().is_err());
+        assert!(ring.try_pop().is_none());
+        assert_eq!(dac.load(Ordering::Relaxed), 7);
+    }
+
+    #[test]
+    fn midi_routing_covers_notes_ccs_program_clock_profile_targets_and_tx_gates() {
+        let cmd_ring = RtRing::<RtCommand, 128>::new();
+        let mut clk_prev = 0u64;
+        let mut clk_ema = 0.0f64;
+        let mut rack_sends = [(0.0f32, 0.0f32); RACK_COUNT];
+        let sel = TrackId::clamped(4);
+
+        // NoteOn drum pad range (36..=51) -> track = note - 36, pitch 0, vel clamped.
+        route_incoming_midi_with_transport(
+            MidiMessage::NoteOn {
+                ch: 1,
+                note: 39,
+                vel: 200,
+            },
+            sel,
+            false,
+            true,
+            1_000,
+            &mut clk_prev,
+            &mut clk_ema,
+            &mut rack_sends,
+            &cmd_ring,
+        );
+        assert!(matches!(
+            cmd_ring.try_pop(),
+            Some(RtCommand::TriggerTrack {
+                rack,
+                track,
+                velocity: 127,
+                pitch_semitones: 0,
+                sample_offset: 0,
+            }) if rack == RackId::clamped(1) && track == TrackId::clamped(3)
+        ));
+
+        // NoteOn outside pad range -> selected track + pitch offset (-48..=48).
+        route_incoming_midi_with_transport(
+            MidiMessage::NoteOn {
+                ch: 0,
+                note: 120,
+                vel: 64,
+            },
+            sel,
+            false,
+            true,
+            1_100,
+            &mut clk_prev,
+            &mut clk_ema,
+            &mut rack_sends,
+            &cmd_ring,
+        );
+        assert!(matches!(
+            cmd_ring.try_pop(),
+            Some(RtCommand::TriggerTrack {
+                track,
+                velocity: 64,
+                pitch_semitones: 48,
+                ..
+            }) if track == sel
+        ));
+
+        // NoteOff and NoteOn vel=0 both release the matching track.
+        route_incoming_midi_with_transport(
+            MidiMessage::NoteOff {
+                ch: 0,
+                note: 36,
+                vel: 0,
+            },
+            sel,
+            false,
+            true,
+            1_200,
+            &mut clk_prev,
+            &mut clk_ema,
+            &mut rack_sends,
+            &cmd_ring,
+        );
+        assert!(matches!(
+            cmd_ring.try_pop(),
+            Some(RtCommand::ReleaseTrack { track, .. }) if track == TrackId::ZERO
+        ));
+        route_incoming_midi_with_transport(
+            MidiMessage::NoteOn {
+                ch: 0,
+                note: 60,
+                vel: 0,
+            },
+            sel,
+            false,
+            true,
+            1_300,
+            &mut clk_prev,
+            &mut clk_ema,
+            &mut rack_sends,
+            &cmd_ring,
+        );
+        assert!(matches!(
+            cmd_ring.try_pop(),
+            Some(RtCommand::ReleaseTrack { track, .. }) if track == sel
+        ));
+
+        // CC 7 / 10 / 74 / 120 / 123 / unhandled.
+        let cc_cases: [(u8, u8, u8); 6] = [
+            (7, 127, 0),
+            (10, 0, 1),
+            (74, 64, 2),
+            (120, 0, 3),
+            (123, 0, 4),
+            (55, 127, 5),
+        ];
+        for (cc, val, idx) in cc_cases {
+            route_incoming_midi_with_transport(
+                MidiMessage::ControlChange { ch: 0, cc, val },
+                sel,
+                false,
+                true,
+                2_000 + u64::from(idx),
+                &mut clk_prev,
+                &mut clk_ema,
+                &mut rack_sends,
+                &cmd_ring,
+            );
+            match cc {
+                7 => assert!(matches!(
+                    cmd_ring.try_pop(),
+                    Some(RtCommand::SetTrackGain { gain, .. })
+                        if (gain - 1.5).abs() < 1e-4
+                )),
+                10 => assert!(matches!(
+                    cmd_ring.try_pop(),
+                    Some(RtCommand::SetTrackPan { pan, .. }) if (pan + 1.0).abs() < 1e-4
+                )),
+                74 => assert!(matches!(
+                    cmd_ring.try_pop(),
+                    Some(RtCommand::SetTrackFilter {
+                        mode: SvfMode::LowPass,
+                        ..
+                    })
+                )),
+                120 | 123 => {
+                    assert!(matches!(cmd_ring.try_pop(), Some(RtCommand::GlobalPanic)))
+                }
+                _ => assert!(cmd_ring.try_pop().is_none()),
+            }
+        }
+
+        // ProgramChange -> quantized pattern launch.
+        route_incoming_midi_with_transport(
+            MidiMessage::ProgramChange {
+                ch: 2,
+                program: 0x25,
+            },
+            sel,
+            false,
+            true,
+            2_100,
+            &mut clk_prev,
+            &mut clk_ema,
+            &mut rack_sends,
+            &cmd_ring,
+        );
+        assert!(matches!(
+            cmd_ring.try_pop(),
+            Some(RtCommand::QueuePatternLaunch {
+                scope: SeqLaunchScope::Rack(rack),
+                pattern,
+                quantize: LaunchQuantize::Bar,
+            }) if rack == RackId::clamped(2) && pattern == PatternId::clamped(5)
+        ));
+
+        // Clock gating, EMA filtering, and BPM clamping.
+        route_incoming_midi_with_transport(
+            MidiMessage::Clock,
+            sel,
+            false,
+            true,
+            1_000,
+            &mut clk_prev,
+            &mut clk_ema,
+            &mut rack_sends,
+            &cmd_ring,
+        );
+        assert!(cmd_ring.try_pop().is_none());
+        assert_eq!(clk_prev, 0);
+        route_incoming_midi_with_transport(
+            MidiMessage::Clock,
+            sel,
+            true,
+            true,
+            5_000,
+            &mut clk_prev,
+            &mut clk_ema,
+            &mut rack_sends,
+            &cmd_ring,
+        );
+        assert!(cmd_ring.try_pop().is_none());
+        assert_eq!(clk_prev, 5_000);
+        // dt too small (< 5 ms) ignored but prev updates.
+        route_incoming_midi_with_transport(
+            MidiMessage::Clock,
+            sel,
+            true,
+            true,
+            6_000,
+            &mut clk_prev,
+            &mut clk_ema,
+            &mut rack_sends,
+            &cmd_ring,
+        );
+        assert!(cmd_ring.try_pop().is_none());
+        assert_eq!(clk_prev, 6_000);
+        // Valid 20 ms interval -> 125 BPM.
+        route_incoming_midi_with_transport(
+            MidiMessage::Clock,
+            sel,
+            true,
+            true,
+            26_000,
+            &mut clk_prev,
+            &mut clk_ema,
+            &mut rack_sends,
+            &cmd_ring,
+        );
+        assert!(matches!(
+            cmd_ring.try_pop(),
+            Some(RtCommand::SetBpmX100(bpm)) if (12_000..=13_000).contains(&bpm)
+        ));
+        assert!((clk_ema - 20_000.0).abs() < 1e-3);
+        // EMA blends subsequent valid intervals.
+        route_incoming_midi_with_transport(
+            MidiMessage::Clock,
+            sel,
+            true,
+            true,
+            36_000,
+            &mut clk_prev,
+            &mut clk_ema,
+            &mut rack_sends,
+            &cmd_ring,
+        );
+        assert!(matches!(cmd_ring.try_pop(), Some(RtCommand::SetBpmX100(_))));
+        assert!((clk_ema - 18_500.0).abs() < 1e-3);
+        // Interval > 150 ms ignored.
+        route_incoming_midi_with_transport(
+            MidiMessage::Clock,
+            sel,
+            true,
+            true,
+            200_000,
+            &mut clk_prev,
+            &mut clk_ema,
+            &mut rack_sends,
+            &cmd_ring,
+        );
+        assert!(cmd_ring.try_pop().is_none());
+        // Saturating clock timestamp (now < prev) is ignored.
+        route_incoming_midi_with_transport(
+            MidiMessage::Clock,
+            sel,
+            true,
+            true,
+            100_000,
+            &mut clk_prev,
+            &mut clk_ema,
+            &mut rack_sends,
+            &cmd_ring,
+        );
+        assert!(cmd_ring.try_pop().is_none());
+        // Extreme fast clock -> BPM out of range suppressed.
+        let mut fast_prev = 10_000u64;
+        let mut fast_ema = 0.0f64;
+        route_incoming_midi_with_transport(
+            MidiMessage::Clock,
+            sel,
+            true,
+            true,
+            15_000,
+            &mut fast_prev,
+            &mut fast_ema,
+            &mut rack_sends,
+            &cmd_ring,
+        );
+        assert!(cmd_ring.try_pop().is_none());
+        assert!((fast_ema - 5_000.0).abs() < 1e-3);
+
+        // Profile-driven CC mappings for every target token.
+        let profile = ExternalControllerProfile::Custom {
+            cc_to_macro: vec![
+                (20, "level".to_owned()),
+                (21, "track_pan".to_owned()),
+                (22, "filter".to_owned()),
+                (23, "send_a".to_owned()),
+                (24, "send_b".to_owned()),
+                (25, "macro1".to_owned()),
+                (26, "macro2".to_owned()),
+                (27, "macro3".to_owned()),
+                (28, "no_such_target".to_owned()),
+            ],
+        };
+        for cc in 20u8..=28 {
+            route_incoming_midi_with_profile(
+                MidiMessage::ControlChange {
+                    ch: 0,
+                    cc,
+                    val: 127,
+                },
+                sel,
+                false,
+                3_000 + u64::from(cc),
+                &mut clk_prev,
+                &mut clk_ema,
+                &mut rack_sends,
+                &cmd_ring,
+                &profile,
+            );
+            let popped = cmd_ring.try_pop();
+            match cc {
+                20 => assert!(matches!(popped, Some(RtCommand::SetTrackGain { .. }))),
+                21 => assert!(matches!(popped, Some(RtCommand::SetTrackPan { .. }))),
+                22 => assert!(matches!(popped, Some(RtCommand::SetTrackFilter { .. }))),
+                23 | 24 => assert!(matches!(popped, Some(RtCommand::SetTrackSends { .. }))),
+                25..=27 => {
+                    assert!(matches!(popped, Some(RtCommand::SetTrackModSources { .. })))
+                }
+                _ => assert!(popped.is_none()),
+            }
+        }
+
+        // Transport gating for default wrapper (`route_incoming_midi` uses transport_rx=true).
+        for msg in [
+            MidiMessage::Start,
+            MidiMessage::Continue,
+            MidiMessage::Stop,
+            MidiMessage::SongPositionPointer { beats_16th: 8 },
+        ] {
+            route_incoming_midi(
+                msg,
+                sel,
+                false,
+                9_000,
+                &mut clk_prev,
+                &mut clk_ema,
+                &mut rack_sends,
+                &cmd_ring,
+            );
+            assert!(cmd_ring.try_pop().is_some());
+        }
+
+        // Outgoing MIDI event gating.
+        let mut cfg = MidiConfig::new();
+        cfg.clock_tx = false;
+        cfg.transport_tx = false;
+        assert!(midi_out_event_allowed(
+            &MidiOutEvent::NoteOn {
+                channel: 0,
+                note: 60,
+                velocity: 100,
+                sample_offset: 0,
+            },
+            &cfg
+        ));
+        assert!(!midi_out_event_allowed(
+            &MidiOutEvent::Clock { sample_offset: 0 },
+            &cfg
+        ));
+        for ev in [
+            MidiOutEvent::Start,
+            MidiOutEvent::Continue,
+            MidiOutEvent::Stop,
+            MidiOutEvent::SongPositionPointer { beats_16th: 1 },
+            MidiOutEvent::SongPosition { beats16: 1 },
+        ] {
+            assert!(!midi_out_event_allowed(&ev, &cfg));
+        }
+        cfg.clock_tx = true;
+        cfg.transport_tx = true;
+        assert!(midi_out_event_allowed(
+            &MidiOutEvent::Clock { sample_offset: 0 },
+            &cfg
+        ));
+        for ev in [
+            MidiOutEvent::Start,
+            MidiOutEvent::Continue,
+            MidiOutEvent::Stop,
+            MidiOutEvent::SongPositionPointer { beats_16th: 1 },
+        ] {
+            assert!(midi_out_event_allowed(&ev, &cfg));
+        }
+    }
+
+    #[test]
+    fn telemetry_log_rotation_disabled_and_error_paths() {
+        let pid = std::process::id();
+        let seq = LIVE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("sp16_live_tel_{pid}_{seq}"));
+        let _ = fs::remove_dir_all(&base);
+        assert!(fs::create_dir_all(&base).is_ok());
+
+        // Disabled writer (no dir, no stdout) drains records without writing.
+        let (tx, rx) = TelemetryChannel::with_capacity(4).split();
+        let disabled = TelemetryWriter::new(rx, None, 128, 2, false);
+        assert!(disabled.is_ok());
+        if let Ok(mut writer) = disabled {
+            assert!(tx.try_push(TelemetryRecord::now(TelemetryKind::Boot).with_detail("noop")));
+            assert_eq!(writer.drain(), 0);
+            let st = writer.status();
+            assert!(!st.enabled);
+            assert_eq!(st.written_records, 0);
+        }
+
+        // Forbidden Zero-Flash path rejected at construction.
+        let (_, rx_bad) = TelemetryChannel::with_capacity(2).split();
+        assert!(
+            TelemetryWriter::new(rx_bad, Some(PathBuf::from("/dev/mtd0")), 1024, 2, false).is_err()
+        );
+
+        // Directory path colliding with an existing regular file fails closed.
+        let blocked = base.join("not_a_dir");
+        assert!(fs::write(&blocked, b"x").is_ok());
+        let (tx2, rx2) = TelemetryChannel::with_capacity(4).split();
+        let blocked_writer = TelemetryWriter::new(rx2, Some(blocked.clone()), 512, 2, false);
+        assert!(blocked_writer.is_ok());
+        if let Ok(mut writer) = blocked_writer {
+            assert!(!writer.status().usb_ready);
+            assert!(writer.status().io_errors >= 1);
+            assert!(tx2.try_push(TelemetryRecord::now(TelemetryKind::Xrun)));
+            assert_eq!(writer.drain(), 0);
+            assert!(writer.status().io_errors >= 2);
+        }
+
+        // Rotation with tiny max file bytes and max_files=2 clamps and caps files.
+        let rot_dir = base.join("logs");
+        let (tx3, rx3) = TelemetryChannel::with_capacity(32).split();
+        let rot_writer = TelemetryWriter::new(rx3, Some(rot_dir.clone()), 0, 0, false);
+        assert!(rot_writer.is_ok());
+        if let Ok(mut writer) = rot_writer {
+            for i in 0..6u64 {
+                let rec = TelemetryRecord {
+                    ts_us: 1_000 + i,
+                    kind: TelemetryKind::AudioTick,
+                    dsp_load_pct: 10,
+                    ..TelemetryRecord::default()
+                }
+                .with_detail("rotation-tick");
+                assert!(tx3.try_push(rec));
+            }
+            let written = writer.drain();
+            assert_eq!(written, 6);
+            let st = writer.status();
+            assert!(st.enabled && st.usb_ready);
+            assert_eq!(st.written_records, 6);
+            assert_eq!(st.io_errors, 0);
+            assert!(st.rotated_files >= 1);
+            assert!(rot_dir.join("sp16live-0.jsonl").exists());
+            assert!(!rot_dir.join("sp16live-1.jsonl").exists());
+            let line_res = fs::read_to_string(rot_dir.join("sp16live-0.jsonl"));
+            assert!(line_res.is_ok(), "rotated jsonl file unreadable");
+            if let Ok(line) = line_res {
+                assert!(line.contains("rotation-tick") || line.contains("AudioTick"));
+            }
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn pdj02_flood_limiter_counts_malformed_datagrams_before_parse() {
         let mut guard = SyncGuard::new(12_000);
         guard.set_stage_lock(false);
