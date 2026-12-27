@@ -471,13 +471,13 @@ pub(crate) fn render_utility_body(
     b.stroke_rounded(hdr, 3, 1, BORDER_HAIRLINE);
 
     let (title, settings_count) = match snap.utility_tab {
-        UtilityTab::Audio => ("AUDIO", 3u8),
-        UtilityTab::Display => ("DISPLAY", 3u8),
-        UtilityTab::TouchCal => ("TOUCH CALIBRATION", 2u8),
+        UtilityTab::Audio => ("AUDIO", 6u8),
+        UtilityTab::Display => ("DISPLAY", 4u8),
+        UtilityTab::TouchCal => ("TOUCH CALIBRATION", 4u8),
         UtilityTab::MidiSync => ("MIDI & SYNC", 6u8),
         UtilityTab::StorageUsb => ("STORAGE / PROJECTS / RENDER", 6u8),
-        UtilityTab::PluginsClap => ("CLAP PLUGINS", 1u8),
-        UtilityTab::SystemPower => ("SYSTEM / POWER", 3u8),
+        UtilityTab::PluginsClap => ("CLAP PLUGINS", 2u8),
+        UtilityTab::SystemPower => ("SYSTEM / POWER", 4u8),
     };
     b.styled_text(
         RectI16::new(hdr.x + 10, hdr.y + 4, 340, 18),
