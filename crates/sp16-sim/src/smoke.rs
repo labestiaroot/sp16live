@@ -460,15 +460,16 @@ pub fn render_parity_suite(out_dir: &Path) -> Result<ParitySuiteReport, String> 
     png_files.push(render_parity_png("overlay-fx-picker.png", &p, out_dir)?);
     let _ = update_ui(&mut model, &mut ui, UiMsg::CloseFxPicker);
 
+    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Home));
     let _ = update_ui(
         &mut model,
         &mut ui,
-        UiMsg::NavScreen(ScreenId::SampleBrowser),
+        UiMsg::SetHomeViewMode(HomeViewMode::DualSplit),
     );
     let _ = update_ui(
         &mut model,
         &mut ui,
-        UiMsg::OpenKeyboard(KeyboardTarget::BrowserSearch),
+        UiMsg::OpenKeyboard(KeyboardTarget::RenameTrack),
     );
     let p = view_ui(&model.snapshot(), &tel, &ui);
     verify_plan_invariants(&p, true)?;

@@ -320,6 +320,10 @@ pub enum KeyboardTarget {
     RenameRack,
 }
 
+/// Quick-tag preset pills displayed inside the floating Rename / Keyboard dialog.
+pub const KEYBOARD_QUICK_TAGS: [&str; 8] =
+    ["KICK", "SNARE", "CLAP", "HAT", "BASS", "LEAD", "PAD", "FX"];
+
 impl KeyboardTarget {
     #[inline]
     pub const fn title(self) -> &'static str {
@@ -331,6 +335,17 @@ impl KeyboardTarget {
             Self::RenameRack => "RENAME RACK",
         }
     }
+
+    #[inline]
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::BrowserSearch => "Enter sample search filter",
+            Self::ProjectSaveAs => "Enter project name",
+            Self::ProjectNew => "Enter new project name",
+            Self::RenameTrack => "Enter track name",
+            Self::RenameRack => "Enter rack name",
+        }
+    }
 }
 
 /// On-screen touch QWERTY keyboard state.
@@ -340,6 +355,7 @@ pub struct SoftwareKeyboardState {
     pub target: Option<KeyboardTarget>,
     pub buffer: String,
     pub uppercase: bool,
+    pub symbols: bool,
 }
 
 /// Global bus identifier for fader dragging and level adjustments.
@@ -872,6 +888,8 @@ pub enum UiMsg {
     KeyboardBackspace,
     KeyboardClear,
     KeyboardToggleShift,
+    KeyboardToggleSymbols,
+    KeyboardQuickTag(u8),
     KeyboardSubmit,
     KeyboardCancel,
 }
@@ -2985,6 +3003,7 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.keyboard.open = true;
             ui.keyboard.target = Some(target);
             ui.keyboard.uppercase = false;
+            ui.keyboard.symbols = false;
             ui.keyboard.buffer = match target {
                 KeyboardTarget::BrowserSearch => model.sample_browser().search_query.clone(),
                 KeyboardTarget::ProjectSaveAs => model.project_name().to_owned(),
@@ -3001,7 +3020,7 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             };
         }
         UiMsg::KeyboardChar(ch) => {
-            if ui.keyboard.open && ui.keyboard.buffer.len() < 32 {
+            if ui.keyboard.open && ui.keyboard.buffer.len() < 24 {
                 let out = if ui.keyboard.uppercase {
                     ch.to_ascii_uppercase()
                 } else {
@@ -3022,6 +3041,17 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
         }
         UiMsg::KeyboardToggleShift => {
             ui.keyboard.uppercase = !ui.keyboard.uppercase;
+        }
+        UiMsg::KeyboardToggleSymbols => {
+            ui.keyboard.symbols = !ui.keyboard.symbols;
+        }
+        UiMsg::KeyboardQuickTag(idx) => {
+            if ui.keyboard.open {
+                if let Some(&tag) = KEYBOARD_QUICK_TAGS.get(usize::from(idx)) {
+                    ui.keyboard.buffer.clear();
+                    ui.keyboard.buffer.push_str(tag);
+                }
+            }
         }
         UiMsg::KeyboardSubmit => {
             if ui.keyboard.open {

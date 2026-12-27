@@ -7,14 +7,14 @@ use sp16_model::{
     UtilityTab, MAX_BACKLIGHT_LEVEL, MAX_LED_DIMMER, MIN_BACKLIGHT_LEVEL, MIN_LED_DIMMER,
 };
 
-use crate::msg::{DragKind, KeyboardTarget, UiState, UtilityStorageSubView};
+use crate::msg::{DragKind, KeyboardTarget, UiState, UtilityStorageSubView, KEYBOARD_QUICK_TAGS};
 use crate::theme::{
-    rack_color, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED, BG_CANVAS, BG_GRAPH,
-    BG_METER_TRACK, BG_MODAL, BG_MODAL_SCRIM, BG_PANEL, BORDER_HAIRLINE, BORDER_STRONG,
-    SHADOW_MODAL, SURFACE_2, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    rack_color, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED, BG_CANVAS, BG_GRAPH, BG_MODAL,
+    BG_MODAL_SCRIM, BG_PANEL, BORDER_HAIRLINE, BORDER_STRONG, SHADOW_MODAL, SURFACE_2, SURFACE_3,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::view::{PlanBuilder, TelemetrySnapshot, BODY_Y};
-use crate::{RectI16, UiIcon, UiMsg, UiTextAlign, UiTextStyle, BODY_H, SCREEN_W};
+use crate::{ColorRgba8, RectI16, UiIcon, UiMsg, UiTextAlign, UiTextStyle, BODY_H, SCREEN_W};
 
 // ===========================================================================
 // 1. Hierarchical Live Kit-Build SampleBrowser (INV-V3-10, WF-04/WF-06)
@@ -1065,118 +1065,303 @@ fn render_util_system_power(
 }
 
 // ===========================================================================
-// 3. On-Screen Touch SoftwareKeyboard Modal (y = 52..416)
+// 3. Floating Rename Dialog + Bottom-Docked Compact QWERTY Keyboard Overlay
 // ===========================================================================
-pub(crate) fn render_software_keyboard_modal(b: &mut PlanBuilder, ui: &UiState) {
-    let body_rect = RectI16::new(0, BODY_Y, SCREEN_W, BODY_H);
-    b.fill(body_rect, BG_MODAL_SCRIM);
-    b.add_target(body_rect, UiMsg::NoOp);
+const KB_SCRIM: ColorRgba8 = ColorRgba8::rgba(0, 0, 0, 175);
+const KB_PRIMARY_BLUE: ColorRgba8 = ColorRgba8::rgb(46, 139, 255);
+const KB_HEADER_DIVIDER: ColorRgba8 = ColorRgba8::rgb(58, 67, 82);
 
-    let modal = RectI16::new(16, BODY_Y + 6, 768, 352);
-    b.shadow(modal, 6, 10, SHADOW_MODAL);
-    b.fill_rounded(modal, 6, BG_MODAL);
-    b.stroke_rounded(modal, 6, 2, BORDER_STRONG);
+fn draw_kb_key(
+    b: &mut PlanBuilder,
+    rect: RectI16,
+    label: impl Into<String>,
+    fill: ColorRgba8,
+    text_color: ColorRgba8,
+    border: Option<ColorRgba8>,
+    action: UiMsg,
+) {
+    b.fill_rounded(rect, 3, fill);
+    if let Some(bc) = border {
+        b.stroke_rounded(rect, 3, 1, bc);
+    }
+    b.styled_text(
+        rect,
+        label,
+        UiTextStyle::Body,
+        UiTextAlign::Center,
+        text_color,
+    );
+    b.add_compact_target(rect, action);
+}
+
+pub(crate) fn render_software_keyboard_modal(b: &mut PlanBuilder, ui: &UiState) {
+    // 1. Live dimmed background: full-screen semi-transparent scrim over the active screen.
+    b.compact_hit_targets.clear();
+    b.fill(RectI16::FULL_SCREEN, KB_SCRIM);
+    b.add_target(RectI16::new(0, BODY_Y, SCREEN_W, BODY_H), UiMsg::NoOp);
+
+    // 2. Centered top Rename / Input Dialog card (x=130..670, y=30..242, w=540, h=212).
+    let dialog = RectI16::new(130, 30, 540, 212);
+    b.shadow(dialog, 5, 10, SHADOW_MODAL);
+    b.fill_rounded(dialog, 4, BG_MODAL);
+
+    // Dialog header bar with 2px primary blue top accent strip and bottom divider.
+    b.fill(RectI16::new(131, 31, 538, 31), SURFACE_2);
+    b.fill(RectI16::new(131, 30, 538, 2), KB_PRIMARY_BLUE);
+    b.fill(RectI16::new(130, 62, 540, 1), KB_HEADER_DIVIDER);
+    b.stroke_rounded(dialog, 4, 1, BORDER_STRONG);
 
     let title = ui
         .keyboard
         .target
         .map_or("TEXT INPUT", KeyboardTarget::title);
+    let subtitle = ui
+        .keyboard
+        .target
+        .map_or("Enter text", KeyboardTarget::subtitle);
+
     b.styled_text(
-        RectI16::new(28, BODY_Y + 12, 260, 18),
+        RectI16::new(180, 36, 440, 20),
         title,
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Center,
+        TEXT_PRIMARY,
+    );
+
+    // Top-right close 'X' button.
+    let close_rect = RectI16::new(634, 33, 32, 26);
+    b.styled_text(
+        close_rect,
+        "X",
+        UiTextStyle::Body,
+        UiTextAlign::Center,
+        TEXT_SECONDARY,
+    );
+    b.add_compact_target(close_rect, UiMsg::KeyboardCancel);
+
+    // Contextual subtitle.
+    b.styled_text(
+        RectI16::new(160, 68, 480, 16),
+        subtitle,
         UiTextStyle::Caption,
-        UiTextAlign::Left,
+        UiTextAlign::Center,
         TEXT_SECONDARY,
     );
 
-    let input_rect = RectI16::new(28, BODY_Y + 34, 744, 38);
-    b.fill_rounded(input_rect, 4, BG_METER_TRACK);
-    b.stroke_rounded(input_rect, 4, 1, ACCENT_BLUE);
+    // Crisp blue-bordered input text box (h=34) with live buffer + caret.
+    let input_rect = RectI16::new(160, 87, 480, 34);
+    b.fill_rounded(input_rect, 3, BG_MODAL);
+    b.stroke_rounded(input_rect, 3, 2, KB_PRIMARY_BLUE);
     b.styled_text(
-        RectI16::new(38, BODY_Y + 41, 724, 24),
+        RectI16::new(170, 93, 460, 22),
         format!("{}_", ui.keyboard.buffer),
         UiTextStyle::Value,
         UiTextAlign::Left,
         TEXT_PRIMARY,
     );
 
-    // 4 Touch Rows of Matte Keys (all >= 44 x 40 px, ZERO overlap)
-    const ROWS: [&str; 3] = ["1234567890", "qwertyuiop", "asdfghjkl_"];
-    for (r_idx, row_chars) in ROWS.iter().enumerate() {
-        let y = BODY_Y + 80 + (r_idx as i16) * 52;
-        for (c_idx, ch) in row_chars.chars().enumerate() {
-            let x = 26 + (c_idx as i16) * 75;
-            let disp = if ui.keyboard.uppercase {
-                ch.to_ascii_uppercase()
+    // Character limit caption.
+    b.styled_text(
+        RectI16::new(160, 126, 200, 16),
+        "Max 24 chars",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+
+    // Row of 8 quick-tag pills: [KICK] [SNARE] [CLAP] [HAT] [BASS] [LEAD] [PAD] [FX].
+    for (idx, &tag) in KEYBOARD_QUICK_TAGS.iter().enumerate() {
+        let pill = RectI16::new(160 + (idx as i16) * 60, 147, 56, 28);
+        let selected = ui.keyboard.buffer.eq_ignore_ascii_case(tag);
+        b.fill_rounded(pill, 3, SURFACE_2);
+        b.stroke_rounded(
+            pill,
+            3,
+            1,
+            if selected {
+                KB_PRIMARY_BLUE
             } else {
-                ch
-            };
-            b.matte_button(
-                RectI16::new(x, y, 71, 46),
-                disp.to_string(),
-                false,
-                UiMsg::KeyboardChar(ch),
-            );
-        }
+                BORDER_STRONG
+            },
+        );
+        b.styled_text(
+            pill,
+            tag,
+            UiTextStyle::Caption,
+            UiTextAlign::Center,
+            TEXT_PRIMARY,
+        );
+        b.add_compact_target(pill, UiMsg::KeyboardQuickTag(idx as u8));
     }
 
-    let y4 = BODY_Y + 236;
-    b.matte_button(
-        RectI16::new(26, y4, 86, 46),
-        if ui.keyboard.uppercase {
-            "CAPS"
-        } else {
-            "shift"
-        },
-        ui.keyboard.uppercase,
-        UiMsg::KeyboardToggleShift,
+    // Action row: [CANCEL] + bright blue primary [OK] (both 150x40 inside BODY band).
+    let cancel_rect = RectI16::new(160, 189, 150, 40);
+    b.fill_rounded(cancel_rect, 4, SURFACE_2);
+    b.stroke_rounded(cancel_rect, 4, 1, BORDER_STRONG);
+    b.styled_text(
+        cancel_rect,
+        "CANCEL",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Center,
+        TEXT_PRIMARY,
     );
-    for (c_idx, ch) in "zxcvbnm-".chars().enumerate() {
-        let x = 116 + (c_idx as i16) * 70;
-        let disp = if ui.keyboard.uppercase {
+    b.add_target(cancel_rect, UiMsg::KeyboardCancel);
+
+    let ok_rect = RectI16::new(325, 189, 150, 40);
+    b.fill_rounded(ok_rect, 4, KB_PRIMARY_BLUE);
+    b.styled_text(
+        ok_rect,
+        "OK",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Center,
+        BG_CANVAS,
+    );
+    b.add_target(ok_rect, UiMsg::KeyboardSubmit);
+
+    // 3. Bottom-docked compact 4-row QWERTY keyboard (x=0..800, y=320..480).
+    b.fill(RectI16::new(0, 320, SCREEN_W, 160), BG_MODAL);
+    b.fill(RectI16::new(0, 320, SCREEN_W, 1), BORDER_HAIRLINE);
+
+    let row0_chars = if ui.keyboard.symbols {
+        "1234567890"
+    } else {
+        "qwertyuiop"
+    };
+    let row1_chars = if ui.keyboard.symbols {
+        "!@#$%&*()"
+    } else {
+        "asdfghjkl"
+    };
+    let row2_chars = if ui.keyboard.symbols {
+        "+=/:;?,-_."
+    } else {
+        "zxcvbnm-_."
+    };
+
+    // Row 0 (y=328): q w e r t y u i o p [BKSP]
+    for (c_idx, ch) in row0_chars.chars().enumerate() {
+        let disp = if ui.keyboard.uppercase && !ui.keyboard.symbols {
             ch.to_ascii_uppercase()
         } else {
             ch
         };
-        b.matte_button(
-            RectI16::new(x, y4, 66, 46),
+        let rect = RectI16::new(14 + (c_idx as i16) * 70, 328, 65, 34);
+        draw_kb_key(
+            b,
+            rect,
             disp.to_string(),
-            false,
+            SURFACE_2,
+            TEXT_PRIMARY,
+            None,
             UiMsg::KeyboardChar(ch),
         );
     }
-    b.matte_button(
-        RectI16::new(676, y4, 96, 46),
+    draw_kb_key(
+        b,
+        RectI16::new(714, 328, 72, 34),
         "BKSP",
-        false,
+        SURFACE_3,
+        TEXT_PRIMARY,
+        None,
         UiMsg::KeyboardBackspace,
     );
 
-    let y5 = BODY_Y + 292;
-    b.matte_button(
-        RectI16::new(26, y5, 140, 48),
-        "CANCEL",
-        false,
-        UiMsg::KeyboardCancel,
+    // Row 1 (y=366): a s d f g h j k l [OK (bright blue)]
+    for (c_idx, ch) in row1_chars.chars().enumerate() {
+        let disp = if ui.keyboard.uppercase && !ui.keyboard.symbols {
+            ch.to_ascii_uppercase()
+        } else {
+            ch
+        };
+        let rect = RectI16::new(14 + (c_idx as i16) * 70, 366, 65, 34);
+        draw_kb_key(
+            b,
+            rect,
+            disp.to_string(),
+            SURFACE_2,
+            TEXT_PRIMARY,
+            None,
+            UiMsg::KeyboardChar(ch),
+        );
+    }
+    draw_kb_key(
+        b,
+        RectI16::new(644, 366, 142, 34),
+        "OK",
+        KB_PRIMARY_BLUE,
+        BG_CANVAS,
+        None,
+        UiMsg::KeyboardSubmit,
     );
-    b.matte_button(
-        RectI16::new(172, y5, 290, 48),
+
+    // Row 2 (y=404): [SHIFT] z x c v b n m - _ .
+    draw_kb_key(
+        b,
+        RectI16::new(14, 404, 65, 34),
+        if ui.keyboard.uppercase {
+            "CAPS"
+        } else {
+            "SHIFT"
+        },
+        SURFACE_3,
+        TEXT_PRIMARY,
+        if ui.keyboard.uppercase {
+            Some(KB_PRIMARY_BLUE)
+        } else {
+            None
+        },
+        UiMsg::KeyboardToggleShift,
+    );
+    for (c_idx, ch) in row2_chars.chars().enumerate() {
+        let disp = if ui.keyboard.uppercase && !ui.keyboard.symbols {
+            ch.to_ascii_uppercase()
+        } else {
+            ch
+        };
+        let w = if c_idx == 9 { 72 } else { 65 };
+        let rect = RectI16::new(84 + (c_idx as i16) * 70, 404, w, 34);
+        draw_kb_key(
+            b,
+            rect,
+            disp.to_string(),
+            SURFACE_2,
+            TEXT_PRIMARY,
+            None,
+            UiMsg::KeyboardChar(ch),
+        );
+    }
+
+    // Row 3 (y=442): [123] [SPACE (wide)] [CLR]
+    draw_kb_key(
+        b,
+        RectI16::new(14, 442, 100, 34),
+        if ui.keyboard.symbols { "ABC" } else { "123" },
+        SURFACE_3,
+        TEXT_PRIMARY,
+        if ui.keyboard.symbols {
+            Some(KB_PRIMARY_BLUE)
+        } else {
+            None
+        },
+        UiMsg::KeyboardToggleSymbols,
+    );
+    draw_kb_key(
+        b,
+        RectI16::new(120, 442, 544, 34),
         "SPACE",
-        false,
+        SURFACE_3,
+        TEXT_PRIMARY,
+        None,
         UiMsg::KeyboardChar(' '),
     );
-    b.matte_button(
-        RectI16::new(468, y5, 114, 48),
-        "CLEAR",
-        false,
+    draw_kb_key(
+        b,
+        RectI16::new(670, 442, 116, 34),
+        "CLR",
+        SURFACE_3,
+        TEXT_PRIMARY,
+        None,
         UiMsg::KeyboardClear,
-    );
-    b.semantic_button(
-        RectI16::new(588, y5, 184, 48),
-        "CONFIRM OK",
-        true,
-        ACCENT_GREEN,
-        UiMsg::KeyboardSubmit,
     );
 }
 
@@ -1275,6 +1460,7 @@ pub(crate) fn render_touch_cal_fullscreen(b: &mut PlanBuilder, snap: &AppSnapsho
 
 pub(crate) fn render_power_sheet_modal(b: &mut PlanBuilder) {
     let body_rect = RectI16::new(0, BODY_Y, SCREEN_W, BODY_H);
+    b.compact_hit_targets.clear();
     b.fill(body_rect, BG_MODAL_SCRIM);
     b.add_target(body_rect, UiMsg::NoOp);
 
@@ -1327,6 +1513,7 @@ pub(crate) fn render_power_sheet_modal(b: &mut PlanBuilder) {
 
 pub(crate) fn render_context_sheet_modal(b: &mut PlanBuilder, snap: &AppSnapshot) {
     let body_rect = RectI16::new(0, BODY_Y, SCREEN_W, BODY_H);
+    b.compact_hit_targets.clear();
     b.fill(body_rect, BG_MODAL_SCRIM);
     b.add_target(body_rect, UiMsg::NoOp);
 

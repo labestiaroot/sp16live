@@ -986,7 +986,7 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
     let screen_changed = ui
         .last_screen
         .is_some_and(|prev| prev != snap.active_screen);
-    let full_redraw = screen_changed;
+    let full_redraw = screen_changed || ui.keyboard.open;
     let dirty_rects = if full_redraw {
         vec![RectI16::FULL_SCREEN]
     } else {

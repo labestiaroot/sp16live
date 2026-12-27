@@ -2975,6 +2975,7 @@ fn fx_target_label(target: FxSlotTarget) -> String {
 /// Calm Matte Unified `FxPickerSheet` Modal (`ALL | STOCK | STUDIO | PLUGIN` + 8 Category Chips).
 pub(crate) fn render_fx_picker_sheet(b: &mut PlanBuilder, snap: &AppSnapshot) {
     let body_rect = RectI16::new(0, BODY_Y, SCREEN_W, BODY_H);
+    b.compact_hit_targets.clear();
     b.fill(body_rect, BG_MODAL_SCRIM);
     b.add_target(body_rect, UiMsg::NoOp);
 

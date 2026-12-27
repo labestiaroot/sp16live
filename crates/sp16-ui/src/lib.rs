@@ -447,6 +447,31 @@ impl RenderPlan {
     /// Deterministic hit-testing in reverse Z-order (topmost primary overlay wins,
     /// then compact 16-strip targets).
     pub fn hit_test(&self, pt: TouchPoint) -> Option<UiMsg> {
+        let scrim = RectI16::new(0, HEADER_H as i16, SCREEN_W, BODY_H);
+        if let Some(scrim_pos) = self.hit_targets.iter().position(|t| t.rect == scrim) {
+            if let Some(action) = self.hit_targets[(scrim_pos + 1)..]
+                .iter()
+                .rev()
+                .find(|target| target.rect.contains_point(pt))
+                .map(|target| target.action)
+            {
+                return Some(action);
+            }
+            if let Some(action) = self
+                .compact_hit_targets
+                .iter()
+                .rev()
+                .find(|target| target.rect.contains_point(pt))
+                .map(|target| target.action)
+            {
+                return Some(action);
+            }
+            return self.hit_targets[..=scrim_pos]
+                .iter()
+                .rev()
+                .find(|target| target.rect.contains_point(pt))
+                .map(|target| target.action);
+        }
         if let Some(action) = self
             .hit_targets
             .iter()
