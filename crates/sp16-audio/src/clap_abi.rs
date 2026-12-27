@@ -2448,3 +2448,843 @@ impl ClapGuiBridge {
         self.frame.dirty = true;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn small_cstr(s: &str) -> CString {
+        CString::new(s).unwrap_or_default()
+    }
+
+    fn descriptor_with_features(features: *const *const c_char) -> ClapPluginDescriptor {
+        ClapPluginDescriptor {
+            clap_version: CLAP_VERSION_INIT,
+            id: ptr::null(),
+            name: ptr::null(),
+            vendor: ptr::null(),
+            url: ptr::null(),
+            manual_url: ptr::null(),
+            support_url: ptr::null(),
+            version: ptr::null(),
+            description: ptr::null(),
+            features,
+        }
+    }
+
+    #[test]
+    fn abi_constants_versions_and_struct_layouts() {
+        assert_eq!(CLAP_VERSION_MAJOR, 1);
+        assert_eq!(CLAP_VERSION_MINOR, 2);
+        assert_eq!(CLAP_VERSION_REVISION, 2);
+        assert_eq!(CLAP_VERSION_INIT.major, 1);
+        assert!(ClapVersion {
+            major: 1,
+            minor: 0,
+            revision: 0,
+        }
+        .is_compatible());
+        assert!(!ClapVersion {
+            major: 0,
+            minor: 9,
+            revision: 0,
+        }
+        .is_compatible());
+        assert_eq!(CLAP_CORE_EVENT_SPACE_ID, 0);
+        assert_eq!(CLAP_EVENT_NOTE_ON, 0);
+        assert_eq!(CLAP_EVENT_NOTE_OFF, 1);
+        assert_eq!(CLAP_EVENT_NOTE_CHOKE, 2);
+        assert_eq!(CLAP_EVENT_PARAM_VALUE, 5);
+        assert_eq!(CLAP_EVENT_PARAM_MOD, 6);
+        assert_eq!(CLAP_EVENT_TRANSPORT, 9);
+        assert_eq!(CLAP_EVENT_MIDI, 10);
+        assert_eq!(CLAP_PROCESS_ERROR, 0);
+        assert_eq!(CLAP_PROCESS_CONTINUE, 1);
+        assert_eq!(CLAP_PROCESS_CONTINUE_IF_NOT_QUIET, 2);
+        assert_eq!(CLAP_PROCESS_TAIL, 3);
+        assert_eq!(CLAP_PROCESS_SLEEP, 4);
+        assert_eq!(CLAP_INVALID_ID, u32::MAX);
+        assert!(core::mem::size_of::<ClapVersion>() == 12);
+        assert!(core::mem::align_of::<ClapVersion>() == 4);
+        assert!(core::mem::size_of::<ClapEventHeader>() >= 12);
+        assert!(core::mem::size_of::<ClapEventNote>() > core::mem::size_of::<ClapEventHeader>());
+        assert!(core::mem::size_of::<ClapEventParamValue>() > 16);
+        assert!(core::mem::size_of::<ClapEventTransport>() > 32);
+        assert!(core::mem::size_of::<ClapParamInfo>() >= CLAP_NAME_SIZE + CLAP_PATH_SIZE);
+        assert!(core::mem::size_of::<ClapAudioBuffer>() > 0);
+        assert!(core::mem::size_of::<ClapProcess>() > 0);
+        assert!(core::mem::size_of::<ClapHost>() > 0);
+        assert!(core::mem::size_of::<ClapPlugin>() > 0);
+        assert!(core::mem::size_of::<ClapPluginEntry>() > 0);
+        assert!(core::mem::size_of::<ClapPluginFactory>() > 0);
+
+        let entry = ClapPluginEntry {
+            clap_version: CLAP_VERSION_INIT,
+            init: None,
+            deinit: None,
+            get_factory: None,
+        };
+        assert_eq!(entry.clap_version, CLAP_VERSION_INIT);
+        let factory = ClapPluginFactory {
+            get_plugin_count: None,
+            get_plugin_descriptor: None,
+            create_plugin: None,
+        };
+        assert!(factory.get_plugin_count.is_none());
+        let desc = descriptor_with_features(ptr::null());
+        assert_eq!(desc.clap_version, CLAP_VERSION_INIT);
+        let host_log = ClapHostLog {
+            log: Some(host_log_fn),
+        };
+        assert!(host_log.log.is_some());
+        let host_tc = ClapHostThreadCheck {
+            is_main_thread: Some(host_is_main_thread),
+            is_audio_thread: Some(host_is_audio_thread),
+        };
+        assert!(host_tc.is_main_thread.is_some());
+        let host_params = ClapHostParams {
+            rescan: Some(host_params_rescan),
+            clear: Some(host_params_clear),
+            request_flush: Some(host_params_request_flush),
+        };
+        assert!(host_params.clear.is_some());
+        let host_state = ClapHostState {
+            mark_dirty: Some(host_state_mark_dirty),
+        };
+        assert!(host_state.mark_dirty.is_some());
+        let host_lat = ClapHostLatency {
+            changed: Some(host_latency_changed),
+        };
+        assert!(host_lat.changed.is_some());
+        let host_tail = ClapHostTail {
+            changed: Some(host_tail_changed),
+        };
+        assert!(host_tail.changed.is_some());
+        let host_rc = ClapHostRemoteControls {
+            changed: Some(host_remote_controls_changed),
+            suggest_page: Some(host_remote_controls_suggest_page),
+        };
+        assert!(host_rc.suggest_page.is_some());
+        let plugin = ClapPlugin {
+            desc: &desc,
+            plugin_data: ptr::null_mut(),
+            init: None,
+            destroy: None,
+            activate: None,
+            deactivate: None,
+            start_processing: None,
+            stop_processing: None,
+            reset: None,
+            process: None,
+            get_extension: None,
+            on_main_thread: None,
+        };
+        assert!(std::ptr::eq(plugin.desc, &desc));
+        let in_ev = ClapInputEvents {
+            ctx: ptr::null_mut(),
+            size: Some(in_events_size),
+            get: Some(in_events_get),
+        };
+        assert!(in_ev.size.is_some());
+        let out_ev = ClapOutputEvents {
+            ctx: ptr::null_mut(),
+            try_push: Some(out_events_try_push),
+        };
+        assert!(out_ev.try_push.is_some());
+        let strev = ClapPluginState {
+            save: None,
+            load: None,
+        };
+        assert!(strev.save.is_none());
+        let stream_io = ClapIStream {
+            ctx: ptr::null_mut(),
+            read: Some(istream_read),
+        };
+        let stream_oo = ClapOStream {
+            ctx: ptr::null_mut(),
+            write: Some(ostream_write),
+        };
+        assert!(stream_io.read.is_some());
+        assert!(stream_oo.write.is_some());
+        let params_ext = ClapPluginParams {
+            count: None,
+            get_info: None,
+            get_value: None,
+            value_to_text: None,
+            text_to_value: None,
+            flush: None,
+        };
+        assert!(params_ext.count.is_none());
+        let remote_ext = ClapPluginRemoteControls {
+            count: None,
+            get: None,
+        };
+        assert!(remote_ext.get.is_none());
+        let tail_ext = ClapPluginTail { get: None };
+        let lat_ext = ClapPluginLatency { get: None };
+        assert!(tail_ext.get.is_none());
+        assert!(lat_ext.get.is_none());
+        let gui_ext = ClapPluginGui {
+            is_api_supported: None,
+            get_preferred_api: None,
+            create: None,
+            destroy: None,
+            set_scale: None,
+            get_size: None,
+            can_resize: None,
+            get_resize_hints: None,
+            adjust_size: None,
+            set_size: None,
+            set_parent: None,
+            set_transient: None,
+            suggest_title: None,
+            show: None,
+            hide: None,
+        };
+        assert!(gui_ext.show.is_none());
+        let hints = ClapGuiResizeHints::default();
+        assert!(!hints.can_resize_horizontally);
+        assert!(!hints.preserve_aspect_ratio);
+        assert_eq!(hints.aspect_ratio_width, 0);
+        assert_eq!(hints.aspect_ratio_height, 0);
+    }
+
+    #[test]
+    fn event_structs_and_transport_defaults() {
+        let tr = ClapEventTransport::default_120bpm();
+        assert_eq!(
+            tr.header.size as usize,
+            core::mem::size_of::<ClapEventTransport>()
+        );
+        assert_eq!(tr.header.space_id, CLAP_CORE_EVENT_SPACE_ID);
+        assert_eq!(tr.header.event_type, CLAP_EVENT_TRANSPORT);
+        assert_eq!(tr.tempo, 120.0);
+        assert_eq!(tr.tsig_num, 4);
+        assert_eq!(tr.tsig_denom, 4);
+        assert_ne!(tr.flags & CLAP_TRANSPORT_HAS_TEMPO, 0);
+        assert_ne!(tr.flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE, 0);
+        assert_ne!(tr.flags & CLAP_TRANSPORT_HAS_TIME_SIGNATURE, 0);
+        assert_eq!(tr.flags & CLAP_TRANSPORT_IS_PLAYING, 0);
+        assert_eq!(CLAP_BEATTIME_FACTOR, (1i64 << 31) as f64);
+
+        let hdr = ClapEventHeader {
+            size: 40,
+            time: 7,
+            space_id: CLAP_CORE_EVENT_SPACE_ID,
+            event_type: CLAP_EVENT_NOTE_ON,
+            flags: 1,
+        };
+        let note = ClapEventNote {
+            header: hdr,
+            note_id: 12,
+            port_index: 0,
+            channel: 1,
+            key: 64,
+            velocity: 0.75,
+        };
+        assert_eq!(note.header.time, 7);
+        assert_eq!(note.key, 64);
+        assert_eq!(note.velocity, 0.75);
+        let pv = ClapEventParamValue {
+            header: ClapEventHeader {
+                event_type: CLAP_EVENT_PARAM_VALUE,
+                ..hdr
+            },
+            param_id: 99,
+            cookie: ptr::null_mut(),
+            note_id: -1,
+            port_index: -1,
+            channel: -1,
+            key: -1,
+            value: 0.5,
+        };
+        assert_eq!(pv.param_id, 99);
+        assert_eq!(pv.value, 0.5);
+
+        let info = ClapParamInfo::zeroed();
+        assert_eq!(info.id, CLAP_INVALID_ID);
+        assert_eq!(info.min_value, 0.0);
+        assert_eq!(info.max_value, 1.0);
+        assert_eq!(info.default_value, 0.0);
+        assert_eq!(info.name.len(), CLAP_NAME_SIZE);
+        assert_eq!(info.module.len(), CLAP_PATH_SIZE);
+        let mut info2 = info;
+        info2.id = 5;
+        info2.min_value = -2.0;
+        info2.max_value = 2.0;
+        info2.default_value = 0.25;
+        assert_eq!(info2.id, 5);
+
+        let page = ClapRemoteControlsPage::zeroed();
+        assert_eq!(page.page_id, 0);
+        assert_eq!(page.param_ids.len(), CLAP_REMOTE_CONTROLS_COUNT);
+        assert_eq!(page.param_ids[0], CLAP_INVALID_ID);
+        assert!(!page.is_for_preset);
+
+        let mut audio = ClapAudioBuffer {
+            data32: ptr::null_mut(),
+            data64: ptr::null_mut(),
+            channel_count: 2,
+            latency: 0,
+            constant_mask: 0,
+        };
+        audio.latency = 64;
+        assert_eq!(audio.channel_count, 2);
+        assert_eq!(audio.latency, 64);
+
+        let mut proc = ClapProcess {
+            steady_time: 0,
+            frames_count: BLOCK_FRAMES as u32,
+            transport: ptr::null(),
+            audio_inputs: ptr::null(),
+            audio_outputs: ptr::null_mut(),
+            audio_inputs_count: 0,
+            audio_outputs_count: 0,
+            in_events: ptr::null(),
+            out_events: ptr::null(),
+        };
+        proc.steady_time = 128;
+        assert_eq!(proc.frames_count as usize, BLOCK_FRAMES);
+        assert_eq!(proc.steady_time, 128);
+
+        let remote_page = ClapRemotePageInfo {
+            page_id: 1,
+            section_name: "Main".to_owned(),
+            page_name: "Page 1".to_owned(),
+            param_ids: [1, 2, 3, 4, 5, 6],
+            param_names: core::array::from_fn(|i| format!("P{i}")),
+        };
+        assert_eq!(remote_page.param_ids[5], 6);
+        assert_eq!(remote_page.param_names[0], "P0");
+        let desc = ClapDescriptorInfo {
+            id: "id".to_owned(),
+            name: "name".to_owned(),
+            vendor: "vendor".to_owned(),
+            version: "1.0".to_owned(),
+            description: "desc".to_owned(),
+            kind: ClapPluginKind::Effect,
+            param_count: 6,
+            has_gui: true,
+            remote_pages: vec![remote_page],
+        };
+        assert_eq!(desc.remote_pages.len(), 1);
+        assert_eq!(desc, desc.clone());
+        let scanned = ScannedClapBinary {
+            path: PathBuf::from("/tmp/x.clap"),
+            file_size: 12,
+        };
+        assert_eq!(scanned.file_size, 12);
+        assert_eq!(scanned, scanned.clone());
+    }
+
+    #[test]
+    fn rt_queue_pushes_orders_saturates_and_handles_null_lists() {
+        let mut q = RtClapEventQueue::new();
+        assert_eq!(q.note_count, 0);
+        assert_eq!(q.param_count, 0);
+        assert_eq!(q.total_count, 0);
+        assert!(q.order[0].is_null());
+
+        assert_eq!(unsafe { in_events_size(ptr::null()) }, 0);
+        let null_ctx = ClapInputEvents {
+            ctx: ptr::null_mut(),
+            size: Some(in_events_size),
+            get: Some(in_events_get),
+        };
+        assert_eq!(unsafe { in_events_size(&null_ctx) }, 0);
+        assert!(unsafe { in_events_get(ptr::null(), 0) }.is_null());
+        assert!(unsafe { in_events_get(&null_ctx, 0) }.is_null());
+
+        q.push_note(CLAP_EVENT_NOTE_ON, 60, 1.5, 3);
+        q.push_note(CLAP_EVENT_NOTE_OFF, 61, -0.5, 4);
+        assert_eq!(q.note_count, 2);
+        assert_eq!(q.notes[0].key, 60);
+        assert_eq!(q.notes[0].velocity, 1.0);
+        assert_eq!(q.notes[0].header.time, 3);
+        assert_eq!(q.notes[0].header.event_type, CLAP_EVENT_NOTE_ON);
+        assert_eq!(q.notes[0].note_id, -1);
+        assert_eq!(q.notes[1].velocity, 0.0);
+        assert_eq!(q.notes[1].header.event_type, CLAP_EVENT_NOTE_OFF);
+        for i in 0..MAX_RT_NOTE_EVENTS + 5 {
+            q.push_note(CLAP_EVENT_NOTE_ON, (i % 128) as u8, 0.5, i as u32);
+        }
+        assert_eq!(q.note_count, MAX_RT_NOTE_EVENTS);
+
+        let cookie = &q as *const RtClapEventQueue as *mut c_void;
+        q.push_param(11, cookie, 0.25);
+        assert_eq!(q.param_count, 1);
+        assert_eq!(q.params[0].param_id, 11);
+        assert_eq!(q.params[0].cookie, cookie);
+        assert_eq!(q.params[0].value, 0.25);
+        assert_eq!(q.params[0].header.event_type, CLAP_EVENT_PARAM_VALUE);
+        for i in 0..MAX_RT_PARAM_EVENTS + 5 {
+            q.push_param(20 + i as u32, ptr::null_mut(), 0.1);
+        }
+        assert_eq!(q.param_count, MAX_RT_PARAM_EVENTS);
+
+        q.finalize_pointers();
+        assert_eq!(q.total_count, MAX_RT_TOTAL_EVENTS);
+        let list = ClapInputEvents {
+            ctx: (&mut q as *mut RtClapEventQueue) as *mut c_void,
+            size: Some(in_events_size),
+            get: Some(in_events_get),
+        };
+        assert_eq!(unsafe { in_events_size(&list) }, MAX_RT_TOTAL_EVENTS as u32);
+        let first = unsafe { in_events_get(&list, 0) };
+        assert!(!first.is_null());
+        if !first.is_null() {
+            let pv = unsafe { &*(first as *const ClapEventParamValue) };
+            assert_eq!(pv.param_id, 11);
+            assert_eq!(pv.value, 0.25);
+        }
+        let first_note = unsafe { in_events_get(&list, q.param_count as u32) };
+        assert!(!first_note.is_null());
+        if !first_note.is_null() {
+            let note = unsafe { &*(first_note as *const ClapEventNote) };
+            assert_eq!(note.key, 60);
+        }
+        assert!(unsafe { in_events_get(&list, MAX_RT_TOTAL_EVENTS as u32) }.is_null());
+        assert!(unsafe { in_events_get(&list, u32::MAX) }.is_null());
+
+        let out = ClapOutputEvents {
+            ctx: ptr::null_mut(),
+            try_push: Some(out_events_try_push),
+        };
+        assert!(unsafe { out_events_try_push(&out, first) });
+        q.clear();
+        assert_eq!(q.note_count, 0);
+        assert_eq!(q.param_count, 0);
+        assert_eq!(q.total_count, 0);
+        assert_eq!(unsafe { in_events_size(&list) }, 0);
+    }
+
+    #[test]
+    fn host_callbacks_extensions_and_thread_scope() {
+        assert!(unsafe { host_flags_ptr(ptr::null()) }.is_null());
+        unsafe {
+            host_log_fn(ptr::null(), 1, ptr::null());
+            host_params_rescan(ptr::null(), 1);
+            host_params_clear(ptr::null(), 1, 1);
+            host_params_request_flush(ptr::null());
+            host_state_mark_dirty(ptr::null());
+            host_latency_changed(ptr::null());
+            host_tail_changed(ptr::null());
+            host_remote_controls_changed(ptr::null());
+            host_remote_controls_suggest_page(ptr::null(), 3);
+            host_request_restart(ptr::null());
+            host_request_process(ptr::null());
+            host_request_callback(ptr::null());
+        }
+
+        let mut flags = Box::new(HostCallbackFlags::new());
+        assert_eq!(
+            flags.suggested_remote_page.load(Ordering::Acquire),
+            CLAP_INVALID_ID
+        );
+        assert_eq!(flags.log_count.load(Ordering::Acquire), 0);
+        let host = ClapHost {
+            clap_version: CLAP_VERSION_INIT,
+            host_data: (&mut *flags) as *mut HostCallbackFlags as *mut c_void,
+            name: HOST_NAME_CSTR.as_ptr() as *const c_char,
+            vendor: HOST_VENDOR_CSTR.as_ptr() as *const c_char,
+            url: HOST_URL_CSTR.as_ptr() as *const c_char,
+            version: HOST_VERSION_CSTR.as_ptr() as *const c_char,
+            get_extension: Some(host_get_extension),
+            request_restart: Some(host_request_restart),
+            request_process: Some(host_request_process),
+            request_callback: Some(host_request_callback),
+        };
+        assert!(!unsafe { host_flags_ptr(&host) }.is_null());
+        let msg = small_cstr("hello");
+        unsafe { host_log_fn(&host, 3, msg.as_ptr()) };
+        assert_eq!(flags.log_count.load(Ordering::Acquire), 1);
+        assert_eq!(flags.last_log_severity.load(Ordering::Acquire), 3);
+        unsafe {
+            host_params_rescan(&host, 0x5);
+            host_params_rescan(&host, 0x2);
+            host_params_clear(&host, 1, 2);
+            host_params_request_flush(&host);
+            host_state_mark_dirty(&host);
+            host_latency_changed(&host);
+            host_tail_changed(&host);
+            host_remote_controls_changed(&host);
+            host_remote_controls_suggest_page(&host, 7);
+            host_request_restart(&host);
+            host_request_process(&host);
+            host_request_callback(&host);
+        }
+        assert_eq!(flags.params_rescan_flags.load(Ordering::Acquire), 0x7);
+        assert!(flags.params_flush_requested.load(Ordering::Acquire));
+        assert!(flags.state_dirty.load(Ordering::Acquire));
+        assert!(flags.latency_changed.load(Ordering::Acquire));
+        assert!(flags.tail_changed.load(Ordering::Acquire));
+        assert!(flags.remote_controls_changed.load(Ordering::Acquire));
+        assert_eq!(flags.suggested_remote_page.load(Ordering::Acquire), 7);
+        assert!(flags.restart_requested.load(Ordering::Acquire));
+        assert!(flags.process_requested.load(Ordering::Acquire));
+        assert!(flags.callback_requested.load(Ordering::Acquire));
+
+        assert!(unsafe { host_is_main_thread(&host) });
+        assert!(!unsafe { host_is_audio_thread(&host) });
+        {
+            let _audio = AudioThreadScopeGuard::enter();
+            assert!(!unsafe { host_is_main_thread(&host) });
+            assert!(unsafe { host_is_audio_thread(&host) });
+            let _nested = AudioThreadScopeGuard::enter();
+            assert!(unsafe { host_is_audio_thread(&host) });
+        }
+        assert!(unsafe { host_is_main_thread(&host) });
+        assert!(!unsafe { host_is_audio_thread(&host) });
+
+        assert!(unsafe { host_get_extension(&host, ptr::null()) }.is_null());
+        assert_eq!(
+            unsafe { host_get_extension(&host, CLAP_EXT_LOG.as_ptr() as *const c_char) },
+            (&HOST_EXT_LOG) as *const ClapHostLog as *const c_void
+        );
+        assert_eq!(
+            unsafe { host_get_extension(&host, CLAP_EXT_THREAD_CHECK.as_ptr() as *const c_char) },
+            (&HOST_EXT_THREAD_CHECK) as *const ClapHostThreadCheck as *const c_void
+        );
+        assert_eq!(
+            unsafe { host_get_extension(&host, CLAP_EXT_PARAMS.as_ptr() as *const c_char) },
+            (&HOST_EXT_PARAMS) as *const ClapHostParams as *const c_void
+        );
+        assert_eq!(
+            unsafe { host_get_extension(&host, CLAP_EXT_STATE.as_ptr() as *const c_char) },
+            (&HOST_EXT_STATE) as *const ClapHostState as *const c_void
+        );
+        assert_eq!(
+            unsafe { host_get_extension(&host, CLAP_EXT_LATENCY.as_ptr() as *const c_char) },
+            (&HOST_EXT_LATENCY) as *const ClapHostLatency as *const c_void
+        );
+        assert_eq!(
+            unsafe { host_get_extension(&host, CLAP_EXT_TAIL.as_ptr() as *const c_char) },
+            (&HOST_EXT_TAIL) as *const ClapHostTail as *const c_void
+        );
+        let rc = (&HOST_EXT_REMOTE_CONTROLS) as *const ClapHostRemoteControls as *const c_void;
+        assert_eq!(
+            unsafe {
+                host_get_extension(&host, CLAP_EXT_REMOTE_CONTROLS.as_ptr() as *const c_char)
+            },
+            rc
+        );
+        assert_eq!(
+            unsafe {
+                host_get_extension(
+                    &host,
+                    CLAP_EXT_REMOTE_CONTROLS_DRAFT.as_ptr() as *const c_char,
+                )
+            },
+            rc
+        );
+        let unknown = small_cstr("clap.unknown");
+        assert!(unsafe { host_get_extension(&host, unknown.as_ptr()) }.is_null());
+    }
+
+    #[test]
+    fn streams_guard_null_cap_and_roundtrip() {
+        let data = [1u8, 2, 3, 4, 5];
+        let mut out = Vec::new();
+        let mut ctx = VecOStreamCtx { out: &mut out };
+        let stream = ClapOStream {
+            ctx: (&mut ctx) as *mut VecOStreamCtx<'_> as *mut c_void,
+            write: Some(ostream_write),
+        };
+        assert_eq!(
+            unsafe { ostream_write(&stream, data.as_ptr() as *const c_void, 3) },
+            3
+        );
+        assert_eq!(out, vec![1, 2, 3]);
+        assert_eq!(
+            unsafe { ostream_write(ptr::null(), data.as_ptr() as *const c_void, 3) },
+            -1
+        );
+        assert_eq!(unsafe { ostream_write(&stream, ptr::null(), 3) }, -1);
+        let null_ctx = ClapOStream {
+            ctx: ptr::null_mut(),
+            write: Some(ostream_write),
+        };
+        assert_eq!(
+            unsafe { ostream_write(&null_ctx, data.as_ptr() as *const c_void, 3) },
+            -1
+        );
+
+        let mut full = vec![0u8; MAX_STATE_CHUNK_BYTES];
+        let mut full_ctx = VecOStreamCtx { out: &mut full };
+        let full_stream = ClapOStream {
+            ctx: (&mut full_ctx) as *mut VecOStreamCtx<'_> as *mut c_void,
+            write: Some(ostream_write),
+        };
+        assert_eq!(
+            unsafe { ostream_write(&full_stream, data.as_ptr() as *const c_void, 1) },
+            -1
+        );
+
+        let mut ictx = SliceIStreamCtx {
+            data: &data,
+            offset: 0,
+        };
+        let istream = ClapIStream {
+            ctx: (&mut ictx) as *mut SliceIStreamCtx<'_> as *mut c_void,
+            read: Some(istream_read),
+        };
+        let mut buf = [0u8; 2];
+        assert_eq!(
+            unsafe { istream_read(&istream, buf.as_mut_ptr() as *mut c_void, 2) },
+            2
+        );
+        assert_eq!(buf, [1, 2]);
+        let mut one = [0u8; 4];
+        assert_eq!(
+            unsafe { istream_read(&istream, one.as_mut_ptr() as *mut c_void, 10) },
+            3
+        );
+        assert_eq!(&one[..3], &[3, 4, 5]);
+        assert_eq!(
+            unsafe { istream_read(&istream, one.as_mut_ptr() as *mut c_void, 1) },
+            0
+        );
+        assert_eq!(
+            unsafe { istream_read(ptr::null(), one.as_mut_ptr() as *mut c_void, 1) },
+            -1
+        );
+        assert_eq!(unsafe { istream_read(&istream, ptr::null_mut(), 1) }, -1);
+        let null_ictx = ClapIStream {
+            ctx: ptr::null_mut(),
+            read: Some(istream_read),
+        };
+        assert_eq!(
+            unsafe { istream_read(&null_ictx, one.as_mut_ptr() as *mut c_void, 1) },
+            -1
+        );
+    }
+
+    #[test]
+    fn cstr_helpers_and_descriptor_kind_classification() {
+        assert_eq!(cstr_ptr_to_string(ptr::null()), "");
+        let hello = small_cstr("hello");
+        assert_eq!(cstr_ptr_to_string(hello.as_ptr()), "hello");
+        let empty = small_cstr("");
+        assert_eq!(cstr_ptr_to_string(empty.as_ptr()), "");
+
+        let arr = [
+            b'a' as c_char,
+            b'b' as c_char,
+            b'c' as c_char,
+            0,
+            b'x' as c_char,
+        ];
+        assert_eq!(cchar_array_to_string(&arr), "abc");
+        let zero_arr = [0 as c_char; 4];
+        assert_eq!(cchar_array_to_string(&zero_arr), "");
+        let bad_utf8 = [0xFFu8 as c_char, 0 as c_char];
+        assert!(!cchar_array_to_string(&bad_utf8).is_empty());
+
+        assert_eq!(
+            classify_descriptor_kind(ptr::null()),
+            ClapPluginKind::Effect
+        );
+        let no_features = descriptor_with_features(ptr::null());
+        assert_eq!(
+            classify_descriptor_kind(&no_features),
+            ClapPluginKind::Effect
+        );
+        for feature in ["instrument", "synthesizer", "sampler", "drum-machine"] {
+            let feat = small_cstr(feature);
+            let ptrs = [feat.as_ptr(), ptr::null()];
+            let desc = descriptor_with_features(ptrs.as_ptr());
+            assert_eq!(classify_descriptor_kind(&desc), ClapPluginKind::Instrument);
+        }
+        let fx_feat = small_cstr("effect");
+        let fx_ptrs = [fx_feat.as_ptr(), ptr::null()];
+        let fx_desc = descriptor_with_features(fx_ptrs.as_ptr());
+        assert_eq!(classify_descriptor_kind(&fx_desc), ClapPluginKind::Effect);
+
+        let mut many = vec![fx_feat.as_ptr(); 64];
+        let late_inst = small_cstr("instrument");
+        many.push(late_inst.as_ptr());
+        many.push(ptr::null());
+        let late_desc = descriptor_with_features(many.as_ptr());
+        assert_eq!(classify_descriptor_kind(&late_desc), ClapPluginKind::Effect);
+    }
+
+    #[test]
+    fn probe_stdout_parsing_sanitize_and_drain_pipe() {
+        let line = "CLAP_PLUGIN|sp16.synth|SP16 Synth|labestiaroot|1.2.3|instrument|6|1|warm poly";
+        let fx = "CLAP_PLUGIN|sp16.fx|SP16 FX|labestiaroot|1.0.0|effect|bad|0|clean";
+        let short = "CLAP_PLUGIN|short|only";
+        let total = format!("noise line\n{line}\n{fx}\n{short}\n");
+        let parsed = parse_probe_stdout(&total);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "sp16.synth");
+        assert_eq!(parsed[0].name, "SP16 Synth");
+        assert_eq!(parsed[0].vendor, "labestiaroot");
+        assert_eq!(parsed[0].version, "1.2.3");
+        assert_eq!(parsed[0].kind, ClapPluginKind::Instrument);
+        assert_eq!(parsed[0].param_count, 6);
+        assert!(parsed[0].has_gui);
+        assert_eq!(parsed[0].description, "warm poly");
+        assert!(parsed[0].remote_pages.is_empty());
+        assert_eq!(parsed[1].kind, ClapPluginKind::Effect);
+        assert_eq!(parsed[1].param_count, 0);
+        assert!(!parsed[1].has_gui);
+        assert!(parse_probe_stdout("").is_empty());
+
+        assert_eq!(sanitize_pipe("a|b\nc\rd"), "a b c d");
+        assert_eq!(sanitize_pipe("clean"), "clean");
+
+        let cursor = std::io::Cursor::new(vec![1u8, 2, 3, 4, 5, 6]);
+        let capped = drain_pipe_capped(cursor, 4);
+        assert_eq!(capped, vec![1, 2, 3, 4]);
+        let empty: std::io::Cursor<Vec<u8>> = std::io::Cursor::new(Vec::new());
+        assert!(drain_pipe_capped(empty, 16).is_empty());
+        struct FailingReader;
+        impl Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("fail"))
+            }
+        }
+        assert!(drain_pipe_capped(FailingReader, 16).is_empty());
+    }
+
+    #[test]
+    fn outcomes_errors_and_gui_bridge() {
+        let ok = ClapProbeOutcome::Ok(Vec::new());
+        assert_eq!(ok.quarantine_reason(), None);
+        let timed = ClapProbeOutcome::TimedOut { timeout_ms: 12 };
+        assert_eq!(
+            timed.quarantine_reason(),
+            Some(ClapQuarantineReason::SingleBlockTimeout { elapsed_us: 12_000 })
+        );
+        assert_eq!(
+            ClapProbeOutcome::CrashedSignal { signal: 11 }.quarantine_reason(),
+            Some(ClapQuarantineReason::ProbeCrash)
+        );
+        assert_eq!(
+            ClapProbeOutcome::FailedExit {
+                code: 2,
+                stderr: "boom".to_owned(),
+            }
+            .quarantine_reason(),
+            Some(ClapQuarantineReason::ProbeCrash)
+        );
+        assert_eq!(
+            ClapProbeOutcome::SpawnError("nope".to_owned()).quarantine_reason(),
+            Some(ClapQuarantineReason::ProbeCrash)
+        );
+        assert_eq!(ok, ok.clone());
+        assert_eq!(
+            ClapLoadError::MissingEntrySymbol,
+            ClapLoadError::MissingEntrySymbol
+        );
+        let variants = [
+            ClapLoadError::IoError("io".to_owned()),
+            ClapLoadError::Preflight(ClapPreflightError::TruncatedHeader),
+            ClapLoadError::DlOpenFailed(HalStatus::SysError),
+            ClapLoadError::MissingEntrySymbol,
+            ClapLoadError::IncompatibleVersion(ClapVersion {
+                major: 0,
+                minor: 1,
+                revision: 0,
+            }),
+            ClapLoadError::EntryInitFailed,
+            ClapLoadError::MissingPluginFactory,
+            ClapLoadError::PluginIndexOutOfRange { index: 3, count: 1 },
+            ClapLoadError::NullDescriptor,
+            ClapLoadError::CreatePluginFailed,
+            ClapLoadError::PluginInitFailed,
+            ClapLoadError::PluginActivateFailed,
+            ClapLoadError::StartProcessingFailed,
+        ];
+        for v in &variants {
+            assert_eq!(v, v);
+            assert!(!format!("{v:?}").is_empty());
+        }
+        let mut empty_knob = MappedKnobParam::EMPTY;
+        empty_knob.valid = false;
+        assert!(!empty_knob.valid);
+        assert_eq!(MappedKnobParam::EMPTY.param_id, CLAP_INVALID_ID);
+        assert_eq!(MappedKnobParam::EMPTY.last_norm, -1.0);
+
+        let frame = ClapGuiFrame::new(32, 16);
+        assert_eq!(frame.rgba.len(), 32 * 16 * 4);
+        assert!(!frame.dirty);
+        let mut bridge = ClapGuiBridge::new(32, 16);
+        assert!(!bridge.gui_supported);
+        assert!(bridge.poll_frame().is_none());
+        assert!(bridge.query_gui_extension(true));
+        assert!(bridge.gui_supported);
+        assert!(!bridge.query_gui_extension(false));
+        bridge.mark_dirty();
+        let polled = bridge.poll_frame();
+        assert!(polled.is_some());
+        if let Some(f) = polled {
+            assert!(f.dirty);
+            assert_eq!(f.width, 32);
+            assert_eq!(f.height, 16);
+        }
+        assert!(bridge.poll_frame().is_none());
+        bridge.mark_dirty();
+        bridge.frame.clear();
+        assert!(!bridge.frame.dirty);
+        assert_eq!(bridge.frame.rgba.len(), 32 * 16 * 4);
+    }
+
+    #[test]
+    fn directory_scanner_and_registry_and_probe_processes() {
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("sp16_clap_abi_test_{}_{}", std::process::id(), id));
+        if fs::create_dir_all(&root).is_err() {
+            return;
+        }
+        let nested = root.join("nested");
+        let _ = fs::create_dir_all(&nested);
+        let a = root.join("alpha.clap");
+        let b = nested.join("Beta.CLAP");
+        let c = root.join("ignore.txt");
+        let _ = fs::write(&a, b"abc");
+        let _ = fs::write(&b, b"12345");
+        let _ = fs::write(&c, b"zzz");
+        let found = scan_clap_directory(&root);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].path, a);
+        assert_eq!(found[0].file_size, 3);
+        assert_eq!(found[1].path, b);
+        assert_eq!(found[1].file_size, 5);
+        assert!(scan_clap_directory(&a).is_empty());
+        let _ = fs::remove_dir_all(&root);
+        assert!(scan_clap_directory(&root).is_empty());
+
+        let missing = std::env::temp_dir().join("sp16_clap_abi_missing_never_exists.clap");
+        assert_eq!(clap_dso_registry_refcount(&missing), 0);
+        assert!(!clap_dso_is_quarantined(&missing));
+        assert_eq!(canonical_dso_key(&missing), missing);
+        assert!(matches!(
+            probe_clap_in_process(&missing),
+            Err(ClapLoadError::IoError(_))
+        ));
+        assert_eq!(run_clap_probe_cli(&missing), 2);
+
+        let true_bin = Path::new("/bin/true");
+        if true_bin.exists() {
+            let outcome = probe_clap_with_binary(true_bin, &missing, 1000);
+            assert!(matches!(outcome, ClapProbeOutcome::Ok(ref v) if v.is_empty()));
+        }
+        let false_bin = Path::new("/bin/false");
+        if false_bin.exists() {
+            let outcome = probe_clap_with_binary(false_bin, &missing, 1000);
+            assert!(matches!(
+                outcome,
+                ClapProbeOutcome::FailedExit { code: 1, .. }
+            ));
+        }
+        let absent_bin = Path::new("/definitely/not/a/sp16_probe_binary");
+        let spawn_outcome = probe_clap_with_binary(absent_bin, &missing, 1000);
+        assert!(matches!(
+            spawn_outcome,
+            ClapProbeOutcome::SpawnError(ref msg) if !msg.is_empty()
+        ));
+    }
+}

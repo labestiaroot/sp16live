@@ -351,19 +351,24 @@ pub(crate) fn render_sampling_body(
         DragKind::WaveEndHandle,
     );
 
+    let mut status = format!(
+        "SLICES: {} · TRIM {}..{} · SCALE {}% · ZOOM {}x · MODE {}",
+        we.slice_markers.len(),
+        we.trim_start,
+        we.trim_end,
+        we.scale_pct,
+        ui.wave_zoom,
+        ui.wave_slice_mode.label(),
+    );
+    if we.normalized {
+        status.push_str(" · [NORM]");
+    }
+    if we.reversed {
+        status.push_str(" · [REV]");
+    }
     b.styled_text(
         RectI16::new(wave_box.x + 10, wave_box.bottom() as i16 - 20, 608, 16),
-        format!(
-            "SLICES: {} · TRIM {}..{} · SCALE {}% · ZOOM {}x · MODE {} · {} {}",
-            we.slice_markers.len(),
-            we.trim_start,
-            we.trim_end,
-            we.scale_pct,
-            ui.wave_zoom,
-            ui.wave_slice_mode.label(),
-            if we.normalized { "[NORM]" } else { "" },
-            if we.reversed { "[REV]" } else { "" }
-        ),
+        status,
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
@@ -497,7 +502,7 @@ pub(crate) fn render_sampling_body(
     );
     b.semantic_button(
         RectI16::new(512, y2, 62, 40),
-        "STOP REC",
+        "STOP",
         we.recording,
         ACCENT_RED,
         UiMsg::WaveEditStopRecord,
