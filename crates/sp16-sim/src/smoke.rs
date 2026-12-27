@@ -410,6 +410,25 @@ pub fn render_parity_suite(out_dir: &Path) -> Result<ParitySuiteReport, String> 
     verify_plan_invariants(&p, true)?;
     png_files.push(render_parity_png("mod-lfo.png", &p, out_dir)?);
 
+    for step in 0..16u8 {
+        let t = f32::from(step) / 15.0;
+        let ramp = (18.0 + t * 224.0 + (t * TAU * 2.0).sin() * 10.0).clamp(0.0, 255.0) as u8;
+        model.dispatch(Command::SetMotionLaneStep {
+            rack: r1,
+            track: t1,
+            pattern: 0,
+            lane: 0,
+            step,
+            value: ramp,
+        });
+    }
+    model.dispatch(Command::SetMotionLaneEnabled {
+        rack: r1,
+        track: t1,
+        pattern: 0,
+        lane: 0,
+        enabled: true,
+    });
     let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Sequencer));
     let _ = update_ui(
         &mut model,

@@ -11,6 +11,33 @@ use crate::theme::{
 use crate::view::{PlanBuilder, TelemetrySnapshot, BODY_Y};
 use crate::{RectI16, UiMsg, UiTextAlign, UiTextStyle};
 
+fn xy_axis_names(mode: XyFxMode) -> (&'static str, &'static str) {
+    match mode {
+        XyFxMode::Filter => ("CUTOFF", "RESONANCE"),
+        XyFxMode::Delay => ("TIME", "FEEDBACK"),
+        XyFxMode::Reverb => ("SIZE", "DECAY"),
+        XyFxMode::Flanger => ("RATE", "DEPTH"),
+        XyFxMode::Phaser => ("RATE", "DEPTH"),
+        XyFxMode::LoFi => ("CRUSH", "TONE"),
+        XyFxMode::Distortion => ("DRIVE", "TONE"),
+        XyFxMode::Chorus => ("RATE", "DEPTH"),
+        XyFxMode::VintagePitch => ("PITCH", "FORMANT"),
+        XyFxMode::Looper => ("SPEED", "MODE"),
+        XyFxMode::FilterReverb => ("CUTOFF", "REVERB"),
+        XyFxMode::FilterDelay => ("CUTOFF", "DELAY"),
+        XyFxMode::NoiseSweep => ("CUTOFF", "NOISE"),
+        XyFxMode::SynthSweep => ("PITCH", "FILTER"),
+        XyFxMode::BeatRepeat => ("LENGTH", "GATE"),
+        XyFxMode::Gate => ("THRESH", "RELEASE"),
+        XyFxMode::TapeStop => ("STOP", "SPEED"),
+        XyFxMode::EchoOut => ("TIME", "FEEDBACK"),
+        XyFxMode::Spiral => ("SPEED", "TONE"),
+        XyFxMode::PingPong => ("TIME", "WIDTH"),
+        XyFxMode::FreqShifter => ("FREQ", "MIX"),
+        XyFxMode::Resonator => ("PITCH", "RESONANCE"),
+    }
+}
+
 fn xy_target_label(target: XyFxTarget) -> String {
     match target {
         XyFxTarget::Master => "MASTER".to_owned(),
@@ -319,19 +346,54 @@ pub(crate) fn render_xy_fx_body(
         UiMsg::SetXyFxTarget(next_target(xy.target)),
     );
 
-    // Help micro-copy (y=294..358)
+    let (x_name, y_name) = xy_axis_names(xy.mode);
+    let read_y = col_y + 234;
+    let read_w: u16 = 190;
+    let read_h: u16 = 46;
+    let readouts: [(&str, &str, i16, crate::ColorRgba8); 2] = [
+        ("X AXIS", x_name, col_x, with_alpha(ACCENT_BLUE, 170)),
+        (
+            "Y AXIS",
+            y_name,
+            col_x + col_w as i16 - read_w as i16,
+            ACCENT_GREEN,
+        ),
+    ];
+    for (idx, (axis_lbl, param_name, rx, accent)) in readouts.iter().enumerate() {
+        let card = RectI16::new(*rx, read_y, read_w, read_h);
+        b.fill_rounded(card, 4, SURFACE_2);
+        b.stroke_rounded(card, 4, 1, with_alpha(*accent, 120));
+        b.fill(RectI16::new(card.x + 1, card.y + 1, 3, card.h - 2), *accent);
+        b.styled_text(
+            RectI16::new(card.x + 10, card.y + 5, card.w - 16, 13),
+            format!("{axis_lbl} · {param_name}"),
+            UiTextStyle::Caption,
+            UiTextAlign::Left,
+            TEXT_SECONDARY,
+        );
+        let value_pct = if idx == 0 { xy.x } else { xy.y };
+        b.styled_text(
+            RectI16::new(card.x + 10, card.y + 22, card.w - 16, 18),
+            format!("{:>3}%", (value_pct.clamp(0.0, 1.0) * 100.0).round() as u16),
+            UiTextStyle::BodyStrong,
+            UiTextAlign::Left,
+            TEXT_PRIMARY,
+        );
+        let bar_x = card.x + 72;
+        let bar_w = card.w.saturating_sub(82);
+        let bar = RectI16::new(bar_x, card.y + 28, bar_w, 6);
+        b.fill_rounded(bar, 3, BG_PANEL);
+        let fill_w = ((u32::from(bar_w) * ((value_pct.clamp(0.0, 1.0) * 100.0).round() as u32))
+            / 100) as u16;
+        if fill_w > 0 {
+            b.fill_rounded(RectI16::new(bar_x, bar.y, fill_w.max(2), bar.h), 3, *accent);
+        }
+    }
     b.styled_text(
-        RectI16::new(col_x + 4, col_y + 236, col_w.saturating_sub(8), 18),
-        "Touch pad: drag to move X/Y. Release posts touch off.",
+        RectI16::new(col_x + 4, col_y + 284, col_w.saturating_sub(8), 14),
+        "DRAG PAD OR TOUCH STRIP",
         UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_MUTED,
-    );
-    b.styled_text(
-        RectI16::new(col_x + 4, col_y + 254, col_w.saturating_sub(8), 18),
-        "Bypass suppresses XY FX processing safely.",
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
+        UiTextAlign::Center,
         TEXT_MUTED,
     );
 

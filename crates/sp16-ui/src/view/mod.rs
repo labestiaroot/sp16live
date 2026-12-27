@@ -1373,6 +1373,8 @@ fn render_global_header(
     b.add_target(RectI16::new(156, hit_y, 192, hit_h), UiMsg::TogglePlay);
 
     // 4. Five primary navigation/status cards (MIXER, BUSES (19), XY FX, SONG, UTILITY)
+    let xy_open =
+        ui.xy_fx_open || ui.show_xy_fx || ui.xy_fx_view || ui.xy_fx_active || ui.xy_fx_screen;
     let nav_items: [(ScreenId, UiIcon, &str, u16); 5] = [
         (ScreenId::Mixer, UiIcon::Mixer, "MIXER", 74),
         (ScreenId::FxBuses, UiIcon::Fx, "BUSES (19)", 86),
@@ -1384,7 +1386,13 @@ fn render_global_header(
     for (idx, (screen, icon, label, w)) in nav_items.iter().enumerate() {
         let x = nav_start + (idx as i16) * 90;
         let vis = RectI16::new(x, card_y, *w, card_h);
-        let active = snap.active_screen == *screen;
+        let active = if *label == "BUSES (19)" {
+            snap.active_screen == ScreenId::FxBuses && !xy_open
+        } else if *label == "XY FX" {
+            xy_open
+        } else {
+            snap.active_screen == *screen
+        };
         b.fill_rounded(vis, 4, if active { BG_CARD_SEL } else { SURFACE_2 });
         b.stroke_rounded(
             vis,
