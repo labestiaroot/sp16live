@@ -1,0 +1,671 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SP16:LIVE — Standalone 16×16×16 Rust Groovebox OS for Pioneer DJ TORAIZ SP-16</title>
+  <meta name="description" content="Clean-slate Rust standalone operating system for the Pioneer DJ TORAIZ SP-16 on Mainline Linux 6.12 LTS: 16 concurrent Racks × 16 Tracks × 16 Patterns, 64 voices, 20+ DSP FX, real CLAP 1.2 plugins, WSOLA + Phase Vocoder, 19-strip Split Mixer, and Zero-Flash USB boot.">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a class="brand" href="index.html">
+        <span class="brand-mark" aria-hidden="true"><span></span><span></span><span></span><span></span></span>
+        <span class="brand-title">
+          <strong>SP16:LIVE</strong>
+          <small>RUST · MAINLINE LINUX 6.12 LTS</small>
+        </span>
+      </a>
+
+      <button class="nav-toggle" type="button" data-nav-toggle aria-expanded="false" aria-controls="primary-nav">MENU</button>
+      <ul class="nav-links" id="primary-nav" data-nav-links>
+        <li><a href="#features">Features</a></li>
+        <li><a href="#gallery">Screens</a></li>
+        <li><a href="#architecture">Signal Flow</a></li>
+        <li><a href="#comparison">vs Stock v1.60</a></li>
+        <li><a href="#quickstart">USB Quick-Start</a></li>
+        <li><a href="docs.html">Developer Hub</a></li>
+        <li><a class="nav-cta" href="https://github.com/labestiaroot/sp16live" rel="noopener">GitHub</a></li>
+      </ul>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-grid">
+          <div>
+            <div class="hero-eyebrow">
+              <span class="pill pill-emerald"><span class="led"></span> Zero-Flash RAM Boot</span>
+              <span class="pill pill-cyan">Mainline Linux 6.12 LTS</span>
+              <span class="pill pill-amber">AGPL-3.0 · Clean-Slate Rust</span>
+            </div>
+            <h1>
+              Your TORAIZ SP-16.<br>
+              <span class="accent">16×16×16 Concurrent.</span><br>
+              Zero Flash Touched.
+            </h1>
+            <p class="hero-lead">
+              <strong>SP16:LIVE</strong> is a clean-slate Rust standalone groovebox operating system built specifically for the
+              <strong>Pioneer DJ TORAIZ SP-16</strong> (NXP i.MX6Quad Cortex-A9). Run all 16 Racks simultaneously with 64 NEON voices,
+              20 built-in DSP effects (26+ modes), real <code>armhf</code> CLAP 1.2 plugins, WSOLA + Phase Vocoder time-stretch, a
+              19-strip Split-Screen Mixer, and the real Dave Smith Prophet-6 analog filter — booted safely from a FAT32 USB stick.
+            </p>
+            <div class="hero-actions">
+              <a class="btn btn-primary" href="#quickstart">Zero-Flash USB Quick-Start</a>
+              <a class="btn btn-secondary" href="#gallery">Explore 800×480 Screens</a>
+              <a class="btn btn-amber" href="docs.html">Developer &amp; CLAP Hub</a>
+            </div>
+            <div class="hero-meta">
+              <span>Target: armv7-unknown-linux-gnueabihf</span>
+              <span>Display: 800×480 Native 52+364+64 px</span>
+              <span>RT Core 3: 0 Heap Allocs · 0 Locks</span>
+            </div>
+          </div>
+
+          <aside class="hero-telemetry-card" aria-label="Engine Specifications">
+            <div class="telemetry-top">
+              <span><span class="led led-cyan"></span> SP16:LIVE ENGINE TELEMETRY</span>
+              <span>44.1 kHz · 64-SMP</span>
+            </div>
+            <div class="telemetry-grid">
+              <div class="stat-tile cyan">
+                <strong>16×16×16</strong>
+                <span>Concurrent Racks × Tracks × Patterns (256 Tracks)</span>
+              </div>
+              <div class="stat-tile amber">
+                <strong>64 Voices</strong>
+                <span>NEON Hermite4 &amp; 16-Tap Kaiser Sinc Resampling</span>
+              </div>
+              <div class="stat-tile emerald">
+                <strong>20+ DSP FX</strong>
+                <span>26+ Modes + Real CLAP 1.2 Instruments &amp; Effects</span>
+              </div>
+              <div class="stat-tile violet">
+                <strong>WSOLA + PVoc</strong>
+                <span>Real-Time Time-Stretch &amp; Touch-Strip Scratch</span>
+              </div>
+              <div class="stat-tile">
+                <strong>19 Strips</strong>
+                <span>16-Ch Split-Screen Two-Layer Mixer (0 Paging)</span>
+              </div>
+              <div class="stat-tile">
+                <strong>Prophet-6</strong>
+                <span>Hardware DSF Loop · 36-Smp Signed Ping Cal</span>
+              </div>
+            </div>
+          </aside>
+        </div>
+
+        <div class="stats-strip" id="features">
+          <div class="strip-item">
+            <div class="k">Always-Running Racks</div>
+            <div class="v">Zero-Cost Muted Gating</div>
+            <div class="d">All 16 Racks stay phase-locked at 960 PPQ. Muted racks gate to 0% DSP CPU below -90 dBFS with per-rack Choke Groups 1–8.</div>
+          </div>
+          <div class="strip-item">
+            <div class="k">1-Hand Stage Ergonomics</div>
+            <div class="v">&le; 1 Modifier · 0 Chords</div>
+            <div class="d">Every shortcut needs at most one modifier. Instant HOME tap, SHIFT+BACK Undo, SHIFT+MUTE Arm-Mute Latch, and &ge;44×40 px targets.</div>
+          </div>
+          <div class="strip-item">
+            <div class="k">Real-Time Hardened</div>
+            <div class="v">Isolated Core 3 Audio</div>
+            <div class="d">Dedicated <code>nohz_full=3</code> SCHED_FIFO 95 audio loop with lock-free futex ForkJoin parallelism and <code>rt-audit</code> zero-alloc CI verification.</div>
+          </div>
+          <div class="strip-item">
+            <div class="k">Pioneer Interop &amp; WAL</div>
+            <div class="v">.sixteen + .prj / .sp16</div>
+            <div class="d">Crash-safe 6-phase FAT32 <code>B.commit</code> WAL autosave plus bidirectional binary Pioneer <code>.prj</code> and <code>.sp16</code> ZIP import/export.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Screen Showcase Gallery -->
+    <section class="section" id="gallery" data-gallery>
+      <div class="container">
+        <div class="section-head">
+          <span class="pill pill-cyan">Native 800×480 Hardware UI</span>
+          <h2>Screen Showcase Gallery</h2>
+          <p>
+            Every screen is rendered at exact <code>800×480</code> pixel geometry with an 8-bit anti-aliased GlyphAtlas, analytic SDF rounded controls,
+            persistent <code>52 px</code> global header, <code>364 px</code> workspace, and dynamic <code>64 px</code> <code>K1–K6</code> encoder footer.
+            Click any screen to inspect full-size.
+          </p>
+        </div>
+
+        <div class="gallery-filters" role="toolbar" aria-label="Filter screens by category">
+          <button class="filter-btn active" type="button" data-filter="all">All Screens</button>
+          <button class="filter-btn" type="button" data-filter="perf">Performance &amp; Mixer</button>
+          <button class="filter-btn" type="button" data-filter="dsp">DSP &amp; CLAP</button>
+          <button class="filter-btn" type="button" data-filter="seq">Sequencer &amp; Arranger</button>
+          <button class="filter-btn" type="button" data-filter="sample">Sampling &amp; Hardware</button>
+        </div>
+
+        <div class="bezel-layout">
+          <div class="hardware-bezel">
+            <div class="bezel-bar">
+              <span><span class="led"></span> TORAIZ SP-16 · LVDS0 800×480</span>
+              <span data-info-file>assets/screenshots/wf19-mixer-split.png</span>
+            </div>
+
+            <div class="lcd-stage" data-lcd-stage title="Click to zoom full-size">
+              <img data-lcd-img src="assets/screenshots/wf19-mixer-split.png" alt="16-Channel Split-Screen Two-Layer Mixer">
+              <div class="lcd-fallback" aria-live="polite">
+                <div class="lcd-fallback-header">
+                  <span>SP16:LIVE · 800×480 CHROME (52 + 364 + 64 px)</span>
+                  <span>WF CAPTURE PENDING</span>
+                </div>
+                <div class="lcd-fallback-body">
+                  <strong data-fb-title>16-Channel Split-Screen Two-Layer Mixer</strong>
+                  <span>Rendered PNGs populate automatically from <code>sp16-sim --headless-smoke</code> into <code data-fb-file>assets/screenshots/wf19-mixer-split.png</code>.</span>
+                </div>
+                <div class="lcd-fallback-footer">
+                  <span>K1–K6 CONTEXT STRIP</span>
+                  <span>ZERO-ALLOC RT · 44.1 kHz</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="encoder-strip" aria-label="Contextual K1 through K6 encoder bindings">
+              <div class="enc-cell" data-enc-idx="0"><small>K1</small><span>RACK VOL</span></div>
+              <div class="enc-cell" data-enc-idx="1"><small>K2</small><span>TRK VOL</span></div>
+              <div class="enc-cell" data-enc-idx="2"><small>K3</small><span>PAN</span></div>
+              <div class="enc-cell" data-enc-idx="3"><small>K4</small><span>SEND A</span></div>
+              <div class="enc-cell" data-enc-idx="4"><small>K5</small><span>SEND B</span></div>
+              <div class="enc-cell" data-enc-idx="5"><small>K6</small><span>MASTER</span></div>
+            </div>
+          </div>
+
+          <div class="gallery-info-panel">
+            <span class="pill pill-amber" data-info-wf>WF-19 · MIXER SPLIT</span>
+            <h3 data-info-title>16-Channel Split-Screen Two-Layer Mixer</h3>
+            <p data-info-desc>
+              All 16 Racks (top deck) + all 16 Tracks of the focused Rack (bottom deck) + full-height Send A, Send B, and Master strips
+              visible simultaneously across 800 px — zero 1–8 / 9–16 bank paging, with direct touchscreen fader dragging and stereo peak-hold meters.
+            </p>
+            <div class="gallery-nav-controls">
+              <button class="btn btn-secondary" type="button" data-gallery-prev>&larr; Prev</button>
+              <button class="btn btn-secondary" type="button" data-gallery-next>Next &rarr;</button>
+              <button class="btn btn-amber" type="button" data-gallery-zoom>Zoom</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="thumb-grid" role="list">
+          <button class="thumb-card active" type="button" data-screen-card data-cat="perf"
+            data-src="assets/screenshots/wf19-mixer-split.png"
+            data-wf="WF-19 · MIXER SPLIT"
+            data-title="16-Channel Split-Screen Two-Layer Mixer"
+            data-desc="All 16 Racks (top) + 16 Tracks (bottom) + full-height Send A, Send B &amp; Master strips across 800 px simultaneously with live stereo peak-hold meters and touch fader drag."
+            data-knobs="RACK VOL|TRK VOL|PAN|SEND A|SEND B|MASTER">
+            <div class="thumb-preview"><img src="assets/screenshots/wf19-mixer-split.png" alt="Split Mixer thumbnail" loading="lazy"><span>800×480</span></div>
+            <span class="thumb-title">Split-Screen 16-Ch Mixer</span>
+            <span class="thumb-wf">WF-19</span>
+          </button>
+
+          <button class="thumb-card" type="button" data-screen-card data-cat="perf"
+            data-src="assets/screenshots/wf19-home-dual.png"
+            data-wf="WF-19 · DUAL-PANE HOME"
+            data-title="Dual-Pane Home (16 Racks + 16 Tracks)"
+            data-desc="Simultaneous 4×4 Rack matrix on the left and 4×4 Track matrix on the right with live VU overlays, Mute symmetry, and instant 1-tap Rack/Track focus."
+            data-knobs="RACK VOL|PAN|SEND A|SEND B|CUTOFF|SWING">
+            <div class="thumb-preview"><img src="assets/screenshots/wf19-home-dual.png" alt="Dual Home thumbnail" loading="lazy"><span>800×480</span></div>
+            <span class="thumb-title">Dual-Pane Home</span>
+            <span class="thumb-wf">WF-19</span>
+          </button>
+
+          <button class="thumb-card" type="button" data-screen-card data-cat="dsp"
+            data-src="assets/screenshots/wf20-fx-eq-bode.png"
+            data-wf="WF-20 · STUDIO EQ + FFT"
+            data-title="4-Band Studio EQ Bode Plot &amp; 32-Bin FFT"
+            data-desc="Real-time parametric EQ response curve overlaid on a zero-allocation 32-bin Hann-windowed radix-2 FFT magnitude spectrum."
+            data-knobs="LOW GAIN|LOW FREQ|MID GAIN|MID FREQ|HIGH GAIN|OUTPUT">
+            <div class="thumb-preview"><img src="assets/screenshots/wf20-fx-eq-bode.png" alt="Studio EQ Bode thumbnail" loading="lazy"><span>800×480</span></div>
+            <span class="thumb-title">Studio EQ &amp; 32-Bin FFT</span>
+            <span class="thumb-wf">WF-20</span>
+          </button>
+
+          <button class="thumb-card" type="button" data-screen-card data-cat="dsp"
+            data-src="assets/screenshots/wf20-fx-comp-gr.png"
+            data-wf="WF-20 · STUDIO COMP"
+            data-title="Studio Compressor &amp; Sidechain GR History"
+            data-desc="RMS/Peak soft-knee compressor with cycle-guarded external sidechain routing across all 277 graph nodes and rolling gain-reduction history trace."
+            data-knobs="THRESH|RATIO|ATTACK|RELEASE|MAKEUP|SC MIX">
+            <div class="thumb-preview"><img src="assets/screenshots/wf20-fx-comp-gr.png" alt="Compressor GR thumbnail" loading="lazy"><span>800×480</span></div>
+            <span class="thumb-title">Studio Comp &amp; GR Meter</span>
+            <span class="thumb-wf">WF-20</span>
+          </button>
+
+          <button class="thumb-card" type="button" data-screen-card data-cat="dsp"
+            data-src="assets/screenshots/wf06-fx-picker.png"
+            data-wf="WF-06 · FX PICKER"
+            data-title="Unified 3-Tab FxPickerSheet"
+            data-desc="Single slot-bound picker across [STOCK | STUDIO | CLAP] with category chips. Explicitly bound to the selected slot FX1..FX3 so adjacent slots are never overwritten."
+            data-knobs="SCROLL|CATEGORY|TAB|PREVIEW|LOAD|BYPASS">
+            <div class="thumb-preview"><img src="assets/screenshots/wf06-fx-picker.png" alt="FX Picker thumbnail" loading="lazy"><span>800×480</span></div>
+            <span class="thumb-title">Unified FxPickerSheet</span>
+            <span class="thumb-wf">WF-06</span>
+          </button>
+
+          <button class="thumb-card" type="button" data-screen-card data-cat="dsp"
+            data-src="assets/screenshots/wf13-clap-plugin.png"
+            data-wf="WF-13 · CLAP 1.2 HOST"
+            data-title="Real CLAP 1.2 armhf Plugin Slot"
+            data-desc="Native Linux armhf .clap dynamic plugin running inside the RT KeepDenormalMode sandbox with clap.remote-controls/2 mapped directly to K1–K6."
+            data-knobs="PARAM 1|PARAM 2|PARAM 3|PARAM 4|PARAM 5|WET MIX">
+            <div class="thumb-preview"><img src="assets/screenshots/wf13-clap-plugin.png" alt="CLAP Plugin thumbnail" loading="lazy"><span>800×480</span></div>
+            <span class="thumb-title">CLAP 1.2 Plugin Host</span>
+            <span class="thumb-wf">WF-13</span>
+          </button>
+
+          <button class="thumb-card" type="button" data-screen-card data-cat="dsp"
+            data-src="assets/screenshots/wf20-adsr-lfo.png"
+            data-wf="WF-20 · ADSR &amp; LFO"
+            data-title="Track AHDSR Envelope, LFO &amp; ModMatrix"
+            data-desc="Visual AHDSR envelope shaper, 8-shape tempo-synced LFOs, and sparse 2D ModMatrix routing velocity, aftertouch, touch strip, and envelopes to pitch, filter, and FX."
+            data-knobs="ATTACK|HOLD|DECAY|SUSTAIN|RELEASE|LFO DEPTH">
+            <div class="thumb-preview"><img src="assets/screenshots/wf20-adsr-lfo.png" alt="ADSR LFO thumbnail" loading="lazy"><span>800×480</span></div>
+            <span class="thumb-title">AHDSR, LFO &amp; ModMatrix</span>
+            <span class="thumb-wf">WF-20</span>
+          </button>
+
+          <button class="thumb-card" type="button" data-screen-card data-cat="seq"
+            data-src="assets/screenshots/wf21-seq-motion.png"
+            data-wf="WF-21 · SEQUENCER"
+            data-title="64-Step Polymetric Sequencer &amp; Motion Lanes"
+            data-desc="Per-track 1..64 polymetric lengths, Parameter Locks (HOLD STEP + Turn Knob), Motion Curves, Ratchets, Probability, Trig Conditions, Euclidean generator, and 4-voice Chords."
+            data-knobs="LENGTH|VELO|MICRO|PROB|RATCHET|SWING">
+            <div class="thumb-preview"><img src="assets/screenshots/wf21-seq-motion.png" alt="Sequencer Motion thumbnail" loading="lazy"><span>800×480</span></div>
+            <span class="thumb-title">Polymetric Seq &amp; Motion</span>
+            <span class="thumb-wf">WF-21</span>
+          </button>
+
+          <button class="thumb-card" type="button" data-screen-card data-cat="seq"
+            data-src="assets/screenshots/wf14-arranger-mask.png"
+            data-wf="WF-14 · ARRANGER"
+            data-title="Song Arranger Visual 4×4 Rack Mask"
+            data-desc="Chain song sections with a live visual 4×4 Rack activation mask (zero raw hex strings) and quantized bar transitions across all 16 concurrent Racks."
+            data-knobs="SECTION|BARS|REPEAT|PATTERN|NEXT|LOOP">
+            <div class="thumb-preview"><img src="assets/screenshots/wf14-arranger-mask.png" alt="Arranger Mask thumbnail" loading="lazy"><span>800×480</span></div>
+            <span class="thumb-title">Song Arranger 4×4 Mask</span>
+            <span class="thumb-wf">WF-14</span>
+          </button>
+
+          <button class="thumb-card" type="button" data-screen-card data-cat="sample"
+            data-src="assets/screenshots/wf15-wave-edit.png"
+            data-wf="WF-15 · WAVE &amp; SLICER"
+            data-title="Live Sampling, 64-Slice Slicer &amp; Wave Editor"
+            data-desc="256-bin real PCM waveform overview with zero-crossing snap, 64 transient slices across BAR 1–4 pad banks, Trim/Normalize/Fade/Reverse/Resample, and WSOLA/PVoc stretch."
+            data-knobs="START|END|ZOOM|SLICE THR|STRETCH|PITCH">
+            <div class="thumb-preview"><img src="assets/screenshots/wf15-wave-edit.png" alt="Wave Edit thumbnail" loading="lazy"><span>800×480</span></div>
+            <span class="thumb-title">Sampling &amp; 64-Slice Edit</span>
+            <span class="thumb-wf">WF-15</span>
+          </button>
+
+          <button class="thumb-card" type="button" data-screen-card data-cat="sample"
+            data-src="assets/screenshots/wf16-prophet6-afs.png"
+            data-wf="WF-16 · PROPHET-6 AFS"
+            data-title="Prophet-6 Analog Filter Bus &amp; Calibration"
+            data-desc="Hardware Dave Smith Prophet-6 send/return arbitration with dedicated signed ping lag calibration (36-sample offset, 180° phase invert) and ERR-11 digital bypass safety."
+            data-knobs="LP CUTOFF|RESO|DRIVE|HP CUTOFF|OWNER|CALIB">
+            <div class="thumb-preview"><img src="assets/screenshots/wf16-prophet6-afs.png" alt="Prophet-6 AFS thumbnail" loading="lazy"><span>800×480</span></div>
+            <span class="thumb-title">Prophet-6 Analog Filter</span>
+            <span class="thumb-wf">WF-16</span>
+          </button>
+
+          <button class="thumb-card" type="button" data-screen-card data-cat="sample"
+            data-src="assets/screenshots/wf22-touchstrip.png"
+            data-wf="WF-22 · TOUCH STRIP"
+            data-title="5-Mode AD7147 Capacitive Touch Strip"
+            data-desc="Assign the hardware touch strip across Pitch Bend, Beat Repeat, Scratch Scrubber, User 1, and User 2 with 8-LED strip feedback and latching Hold."
+            data-knobs="MODE|RANGE|SLEW|HOLD|USER1|USER2">
+            <div class="thumb-preview"><img src="assets/screenshots/wf22-touchstrip.png" alt="Touch Strip thumbnail" loading="lazy"><span>800×480</span></div>
+            <span class="thumb-title">5-Mode Touch Strip</span>
+            <span class="thumb-wf">WF-22</span>
+          </button>
+
+          <button class="thumb-card" type="button" data-screen-card data-cat="sample"
+            data-src="assets/screenshots/wf22-browser-kb.png"
+            data-wf="WF-22 · BROWSER &amp; KB"
+            data-title="Hierarchical Sample Browser &amp; Software Keyboard"
+            data-desc="Browse WAV, AIFF, and FLAC libraries across USB and eMMC with live audio preview, Live Kit-Build pad loading, and touch on-screen project/preset naming."
+            data-knobs="FOLDER|SCROLL|PREVIEW|LOAD|SORT|ROOT">
+            <div class="thumb-preview"><img src="assets/screenshots/wf22-browser-kb.png" alt="Browser Keyboard thumbnail" loading="lazy"><span>800×480</span></div>
+            <span class="thumb-title">Browser &amp; Keyboard</span>
+            <span class="thumb-wf">WF-22</span>
+          </button>
+
+          <button class="thumb-card" type="button" data-screen-card data-cat="perf"
+            data-src="assets/screenshots/wf11-arm-mute.png"
+            data-wf="WF-11 · ARM MUTE"
+            data-title="Arm-Mute Latch Performance Staging"
+            data-desc="Stage multiple Rack or Track mutes with SHIFT+MUTE and commit every transition atomically on the exact bar downbeat for drop-ready live sets."
+            data-knobs="SCOPE|QUANTIZE|ARM|COMMIT|CLEAR|BPM">
+            <div class="thumb-preview"><img src="assets/screenshots/wf11-arm-mute.png" alt="Arm Mute thumbnail" loading="lazy"><span>800×480</span></div>
+            <span class="thumb-title">Arm-Mute Latch</span>
+            <span class="thumb-wf">WF-11</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive Signal Flow & 4-Core Architecture -->
+    <section class="section" id="architecture" data-tab-group>
+      <div class="container">
+        <div class="section-head">
+          <span class="pill pill-emerald">Deterministic Silicon Architecture</span>
+          <h2>Signal Flow, 4-Core Pinning &amp; Built-In DSP Suite</h2>
+          <p>
+            Engineered from the silicon up for the NXP i.MX6Quad (4× Cortex-A9 @ 996 MHz, VFPv3-D32 + NEON, 1 GiB DDR3, 0 swap)
+            and the SP-16's Triple-SSI AK4458 + AK4452 audio fabric.
+          </p>
+        </div>
+
+        <div class="tab-bar" role="tablist" aria-label="Architecture views">
+          <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab="signal">Audio Signal Flow</button>
+          <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="cores">4-Core Cortex-A9 Pinning</button>
+          <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="dsp">20+ DSP FX &amp; CLAP Suite</button>
+        </div>
+
+        <div class="tab-panel active" data-tab-panel="signal">
+          <div class="flow-pipeline">
+            <div class="flow-node">
+              <div class="stage-num">01 · Sources</div>
+              <h3>64 Voices + CLAP Inst</h3>
+              <p>WAV/AIFF/FLAC (32-tap Kaiser to 44.1 kHz), 64-slice triggers, WSOLA/PVoc stretch, ScratchScrubber, Core 1 DiskStreamer (&ge;60 s), and CLAP 1.2 instruments.</p>
+            </div>
+            <div class="flow-node">
+              <div class="stage-num">02 · Track Strip</div>
+              <h3>SVF + AHDSR + FX1..3</h3>
+              <p>Per-track 12/24 dB SVF, AHDSR, 8-shape tempo LFOs, sparse 2D ModMatrix, 3 independent insert slots (Stock/Studio/CLAP) with clickless 441-smp reorder crossfade.</p>
+            </div>
+            <div class="flow-node">
+              <div class="stage-num">03 · 16 Racks</div>
+              <h3>Parallel Rack Buses</h3>
+              <p>16 concurrent Racks rendered in lock-free futex ForkJoin across Core 3 &amp; Core 1. Per-rack Choke Groups 1–8, Rack Bus FX, and zero-cost mute gating (&lt;-90 dBFS).</p>
+            </div>
+            <div class="flow-node">
+              <div class="stage-num">04 · Sends &amp; P6</div>
+              <h3>Send A/B + Prophet-6</h3>
+              <p>Stereo Send A/B buses, cycle-guarded 277-node SidechainGraph, and real Dave Smith Prophet-6 analog filter loop (0.5× send, -2.1672× 180° return, 36-smp lag).</p>
+            </div>
+            <div class="flow-node">
+              <div class="stage-num">05 · Triple-SSI</div>
+              <h3>5-Stream ALSA I/O</h3>
+              <p>Master Limiter + OutputRouter into raw kernel ALSA: <code>ak4458</code> 16-ch TDM256 (MAIN/OUT3-8), <code>ak4452,0</code> Phones + Line In, and <code>ak4452,1</code> Prophet-6 Send/Return.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="tab-panel" data-tab-panel="cores">
+          <div class="core-grid">
+            <div class="core-card core-ui">
+              <div class="core-head">
+                <h3>Core 0 — UI, GPU/DRM &amp; Persistence</h3>
+                <span class="pill pill-emerald">SCHED_OTHER</span>
+              </div>
+              <ul>
+                <li>Pure Elm/TEA <code>sp16-ui</code> + damage-tracked <code>FrameDiff</code> (skips zero-damage idle frames).</li>
+                <li><code>DRM/KMS</code> <code>PAGE_FLIP</code> VSync double-buffering on <code>/dev/dri/card0</code> (with <code>/dev/fb0</code> fallback) &amp; <code>etnaviv</code> GLES 2.0 streaming VBOs (&le;128 KiB/pass).</li>
+                <li><code>.sixteen</code> CBOR v2 6-phase FAT32 WAL autosave, <code>UndoLog</code>, <code>StorageLease</code> FSM, and dedicated non-RT Pro DJ Link UDP thread (<code>50000..50002</code>).</li>
+              </ul>
+            </div>
+
+            <div class="core-card core-dsp">
+              <div class="core-head">
+                <h3>Core 1 — Audio IRQs, ForkJoin &amp; DiskStreamer</h3>
+                <span class="pill pill-cyan">FIFO 80 / 45</span>
+              </div>
+              <ul>
+                <li>Pinned Audio &amp; SDMA kernel IRQs via <code>sp16-audio-irqs</code>.</li>
+                <li>100% lock-free futex <code>ForkJoinPool</code> parallelizing full per-rack DSP with deterministic merge and 100 &mu;s inline fallback.</li>
+                <li>Core 1 futex-woken <code>DiskStreamer</code> feeding <code>StreamRing</code> for long stems (&ge;60 s), plus off-RT CLAP plugin scan/load/probe.</li>
+              </ul>
+            </div>
+
+            <div class="core-card core-io">
+              <div class="core-head">
+                <h3>Core 2 — Panel SPI, Touch Strip, MIDI &amp; DAC</h3>
+                <span class="pill pill-amber">FIFO 90 / 75 / 70 / 50</span>
+              </div>
+              <ul>
+                <li>Panel MCU SPI (<code>/dev/spidev0.1</code>, <code>SPI_CS_WORD</code> PIO + <code>GPIO_V2</code> <code>XREADY2</code>, 3 ms tick w/ bounded sleep, CRC-16/X-25, 37 tactile buttons + FSR pads + LEDs &le;74).</li>
+                <li><code>DSX1128</code> 5-point affine touch decoder + <code>AD7147</code> capacitive Touch Strip (<code>/dev/spidev2.0</code>, 5 modes).</li>
+                <li>Bidirectional DIN/USB RawMIDI (2 s hotplug rescan, 50 ms stale-event filter) &amp; <code>DAC7811</code> (<code>/dev/spidev4.0</code>, &ge;50 ms slew, <code>ERR-11</code> <code>GPIO5_IO05=0</code>).</li>
+              </ul>
+            </div>
+
+            <div class="core-card core-rt">
+              <div class="core-head">
+                <h3>Core 3 — Isolated Real-Time Audio Engine</h3>
+                <span class="pill pill-rose">nohz_full=3 · FIFO 95</span>
+              </div>
+              <ul>
+                <li>Kernel-isolated via <code>nohz_full=3 rcu_nocbs=3</code>; created solely through <code>spawn_rt_thread()</code> with <code>FPSCR.FZ|DN = 0x0300_0000</code> and <code>mlockall(MCL_CURRENT)</code>.</li>
+                <li>Verified <strong>0 heap allocations</strong> (<code>--features rt-audit</code>), <strong>0 mutexes/condvars</strong>, and <strong>0 NaN/Inf/subnormals</strong> across 10,000-block 16-rack soak.</li>
+                <li>Raw kernel Triple-SSI ALSA I/O (zero <code>libasound.so</code>) enforcing <code>RED-09</code> slave-first teardown order.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <div class="tab-panel" data-tab-panel="dsp">
+          <div class="card-grid-3">
+            <div class="feature-card">
+              <span class="pill pill-cyan">14 Stock &amp; Flagship FX</span>
+              <h3>Zero-Alloc Inline Processors</h3>
+              <p>
+                <strong>Core 7:</strong> 12/24 dB ZDF Filter, 4,000 ms Tape/Digital Delay, 8-Line Walsh-Hadamard FDN Reverb, Drive, Pre/Post-SVF Bitcrusher, Quadrature Chorus, M/S Stereo Width.<br><br>
+                <strong>Flagship 7:</strong> Bipolar Flanger, 6-Stage Phaser, 10-bit &mu;-Law Vintage Pitch, Envelope Auto-Filter, 2 ms Look-Ahead Master Limiter, Live Beat Repeat, Utility (Bass-Mono + Correlation).
+              </p>
+            </div>
+            <div class="feature-card">
+              <span class="pill pill-amber">6 Studio DSP FX</span>
+              <h3>Mastering &amp; Mixing Tools</h3>
+              <p>
+                4-Band Parametric <strong>Studio EQ</strong> (with 32-bin Hann FFT), <strong>Studio Compressor</strong> (RMS/Peak + cycle-guarded external sidechain),
+                <strong>Studio Ducker</strong>, <strong>Multi-Tap Ping-Pong Delay</strong>, <strong>Multi-Reverb</strong> (Room / Plate / Hall), and <strong>Saturator</strong> (Tape / Tube / Foldback).
+              </p>
+            </div>
+            <div class="feature-card">
+              <span class="pill pill-emerald">CLAP 1.2 + Time-Stretch</span>
+              <h3>Open Ecosystem &amp; Mangling</h3>
+              <p>
+                Real <code>armhf</code> <strong>CLAP 1.2</strong> dynamic host (Effects &amp; Instruments) with <code>clap.params</code>, <code>clap.state</code>, <code>clap.remote-controls/2</code>,
+                out-of-process <code>--clap-probe</code>, and auto-bypass quarantine. Plus real-time <strong>WSOLA</strong>, <strong>1024-pt Phase Vocoder</strong>, and <strong>ScratchScrubber</strong>.
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Comparison Table -->
+    <section class="section" id="comparison">
+      <div class="container">
+        <div class="section-head">
+          <span class="pill pill-amber">Side-by-Side Comparison</span>
+          <h2>SP16:LIVE v3 vs. Pioneer Stock Firmware v1.60</h2>
+          <p>
+            Because SP16:LIVE boots cleanly into volatile DDR3 RAM via <code>sp16boot</code>, your factory v1.60 OS remains 100% untouched on internal flash — switch back anytime.
+          </p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Capability</th>
+                <th>Pioneer Stock v1.60</th>
+                <th>SP16:LIVE v3 (Mainline Linux 6.12 LTS)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Scene / Rack Concurrency</strong></td>
+                <td>1 active Scene (16 Tracks) at a time</td>
+                <td class="cell-win">All 16 Racks × 16 Tracks × 16 Patterns running phase-locked simultaneously</td>
+              </tr>
+              <tr>
+                <td><strong>Polyphony &amp; Resampling</strong></td>
+                <td>16 voices, 44.1 kHz WAV only</td>
+                <td class="cell-win">64 voices (NEON Hermite4 &amp; 16-tap Kaiser Sinc), WAV + AIFF + FLAC auto-resampled</td>
+              </tr>
+              <tr>
+                <td><strong>Mixer Interface (800×480)</strong></td>
+                <td>Paged track mixer</td>
+                <td class="cell-win">19-strip Split-Screen Two-Layer Mixer (16 Racks + 16 Tracks + Send A/B + Master, 0 paging)</td>
+              </tr>
+              <tr>
+                <td><strong>FX Slots &amp; Plugins</strong></td>
+                <td>1 Track FX + Master FX, closed catalog</td>
+                <td class="cell-win">3 Track FX + Rack Bus FX + Send A/B + Master + 20 Built-In FX + Real CLAP 1.2 Plugins</td>
+              </tr>
+              <tr>
+                <td><strong>Time-Stretch &amp; Slicing</strong></td>
+                <td>Basic timestretch, 16 slices</td>
+                <td class="cell-win">Real-time WSOLA + 1024-pt Phase Vocoder, ScratchScrubber, 64 transient slices (BAR 1–4)</td>
+              </tr>
+              <tr>
+                <td><strong>Sequencer &amp; Song Mode</strong></td>
+                <td>4-bar step sequencer, linear scenes</td>
+                <td class="cell-win">64-step per-track polymeter, P-Locks, Motion Curves, Ratchets, Trig Conditions, Euclidean, 4×4 Arranger</td>
+              </tr>
+              <tr>
+                <td><strong>Prophet-6 Analog Filter</strong></td>
+                <td>Master bus only</td>
+                <td class="cell-win">Assignable hardware DSF arbitration + 36-sample signed ping calibration wizard</td>
+              </tr>
+              <tr>
+                <td><strong>Project Storage &amp; Interop</strong></td>
+                <td><code>.prj</code> / <code>.sp16</code> only</td>
+                <td class="cell-win">Crash-safe 6-phase FAT32 <code>.sixteen</code> CBOR v2 WAL + Bidirectional binary <code>.prj</code> / <code>.sp16</code></td>
+              </tr>
+              <tr>
+                <td><strong>RAM &amp; Streaming</strong></td>
+                <td>64 MB project sample RAM limit</td>
+                <td class="cell-win">832 MiB atomic App MemoryBudget + Core 1 DiskStreamer for &ge;60 s stems</td>
+              </tr>
+              <tr>
+                <td><strong>Internal Flash Risk</strong></td>
+                <td>Factory OS on eMMC/NAND</td>
+                <td class="cell-win">ZERO-FLASH RAM boot via <code>sp16boot</code> — internal flash is never opened or modified</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3-Step Zero-Flash USB Quick-Start -->
+    <section class="section" id="quickstart" data-tab-group>
+      <div class="container">
+        <div class="section-head">
+          <span class="pill pill-emerald">Safe · Reversible · Zero-Flash</span>
+          <h2>3-Step Zero-Flash USB Quick-Start</h2>
+          <p>
+            Prepare a FAT32 removable USB pendrive in one command. Both official staging scripts verify removable FAT32 media,
+            back up existing user projects/samples/plugins automatically before cleanup, and validate every file against <code>SHA256SUMS.txt</code>.
+          </p>
+        </div>
+
+        <div class="steps-grid">
+          <div class="step-card">
+            <div class="step-num">1</div>
+            <h3>Insert a FAT32 USB Stick</h3>
+            <p>Use any quality FAT32-formatted removable USB drive. Keep your existing <code>Projects/</code>, <code>Samples/</code>, and <code>Plugins/</code> — the stager backs them up and restores them cleanly.</p>
+          </div>
+          <div class="step-card">
+            <div class="step-num">2</div>
+            <h3>Run the Turnkey Stager</h3>
+            <p>Stage the self-contained <code>apps/sp16live/</code> bundle (plus optional <code>newkernel</code> 6.12 LTS and <code>sp16boot</code>) with SHA-256 verification and zero-flash guards.</p>
+          </div>
+          <div class="step-card">
+            <div class="step-num">3</div>
+            <h3>Boot &amp; Play on Your SP-16</h3>
+            <p>Plug the USB drive into the TORAIZ SP-16, select <strong>SP16:LIVE v3</strong> in <code>sp16boot</code>, and start making music. Hold <code>POWER</code> for 1.5 s anytime to return to menu or power off.</p>
+          </div>
+        </div>
+
+        <div class="tab-bar" role="tablist" aria-label="Operating system staging command">
+          <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab="win">Windows (PowerShell)</button>
+          <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="unix">Linux / WSL / macOS</button>
+        </div>
+
+        <div class="tab-panel active" data-tab-panel="win">
+          <div class="code-block">
+            <div class="code-head">
+              <span>PowerShell — USB drive on D:\ (preview first with -DryRun)</span>
+              <button class="copy-btn" type="button" data-copy-target="cmd-win">Copy</button>
+            </div>
+            <pre id="cmd-win">powershell -ExecutionPolicy Bypass -File scripts/stage-sp16-usb.ps1 -DriveLetter D -CleanLegacy
+
+# Optional: stage Mainline Linux 6.12 kernel + sp16boot in the same run
+powershell -ExecutionPolicy Bypass -File scripts/stage-sp16-usb.ps1 `
+  -DriveLetter D `
+  -CleanLegacy `
+  -NewkernelZip &lt;path-to-newkernel-live-kernel.zip&gt; `
+  -BootmenuDir &lt;path-to-sp16boot-dir&gt;</pre>
+          </div>
+        </div>
+
+        <div class="tab-panel" data-tab-panel="unix">
+          <div class="code-block">
+            <div class="code-head">
+              <span>POSIX Shell — Linux / WSL / macOS (preview first with --dry-run)</span>
+              <button class="copy-btn" type="button" data-copy-target="cmd-unix">Copy</button>
+            </div>
+            <pre id="cmd-unix">bash scripts/stage-sp16-usb.sh --usb-mount /mnt/sp16usb --clean-legacy
+
+# Optional: stage Mainline Linux 6.12 kernel + sp16boot in the same run
+bash scripts/stage-sp16-usb.sh \
+  --usb-mount /mnt/sp16usb \
+  --clean-legacy \
+  --newkernel-zip &lt;path-to-newkernel-live-kernel.zip&gt; \
+  --bootmenu-dir &lt;path-to-sp16boot-dir&gt;</pre>
+          </div>
+        </div>
+
+        <div class="callout callout-safe">
+          <strong>Hardware Survival Guarantee (ZERO-FLASH):</strong> SP16:LIVE never opens or writes to <code>/dev/mtd*</code>,
+          <code>/dev/ubi*</code>, raw <code>/dev/mmcblk0</code>, <code>/dev/subucom_spi0.0</code>, <code>/dev/ttymxc1</code>, or
+          <code>/dev/watchdog</code>. Unplugging the USB stick and rebooting restores factory Pioneer firmware immediately.
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Lightbox Modal -->
+  <div class="lightbox" id="screen-lightbox" role="dialog" aria-modal="true" aria-label="Full-size screen preview">
+    <div class="lightbox-inner">
+      <div class="lightbox-top">
+        <span id="lightbox-caption">800×480 Screen Preview</span>
+        <button class="btn btn-secondary" type="button" id="lightbox-close">Close (ESC)</button>
+      </div>
+      <img id="lightbox-img" src="" alt="Full-size SP16:LIVE screenshot">
+    </div>
+  </div>
+
+  <footer class="site-footer">
+    <div class="container footer-grid">
+      <div>
+        <strong>SP16:LIVE v3</strong> · Clean-Slate Rust OS for Pioneer DJ TORAIZ SP-16 · Licensed under <code>AGPL-3.0-only</code>.<br>
+        Independent community project — not affiliated with Pioneer DJ / AlphaTheta or Sequential.
+      </div>
+      <div class="footer-links">
+        <a href="docs.html">Developer Hub</a>
+        <a href="https://github.com/labestiaroot/sp16live/blob/main/docs/USER-GUIDE.md" rel="noopener">User Guide</a>
+        <a href="https://github.com/labestiaroot/sp16live/blob/main/CHANGELOG.md" rel="noopener">Changelog</a>
+        <a href="https://github.com/labestiaroot/newkernel" rel="noopener">newkernel 6.12</a>
+        <a href="https://github.com/labestiaroot/sp16live" rel="noopener">GitHub Repo</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

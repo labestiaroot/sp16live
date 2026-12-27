@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Developer &amp; Hardware Hub — SP16:LIVE v3 (Mainline Linux 6.12 LTS)</title>
+  <meta name="description" content="Complete technical specification for SP16:LIVE v3: 10-crate Rust DAG, Linux 6.12 LTS HAL & BOOT-CONTRACT v0.2, Hardware Survival Invariants, CLAP 1.2 armhf Plugin SDK Guide, .sixteen CBOR v2 WAL, Pioneer .prj/.sp16 interop, and SSH Dev Deploy.">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a class="brand" href="index.html">
+        <span class="brand-mark" aria-hidden="true"><span></span><span></span><span></span><span></span></span>
+        <span class="brand-title">
+          <strong>SP16:LIVE</strong>
+          <small>DEVELOPER &amp; HARDWARE HUB</small>
+        </span>
+      </a>
+
+      <button class="nav-toggle" type="button" data-nav-toggle aria-expanded="false" aria-controls="docs-nav">MENU</button>
+      <ul class="nav-links" id="docs-nav" data-nav-links>
+        <li><a href="index.html">Showcase</a></li>
+        <li><a href="docs.html" class="active">Developer Hub</a></li>
+        <li><a href="https://github.com/labestiaroot/sp16live/blob/main/docs/USER-GUIDE.md" rel="noopener">User Guide</a></li>
+        <li><a href="https://github.com/labestiaroot/sp16live/blob/main/CONTRIBUTING.md" rel="noopener">Contributing</a></li>
+        <li><a class="nav-cta" href="https://github.com/labestiaroot/sp16live" rel="noopener">GitHub</a></li>
+      </ul>
+    </div>
+  </header>
+
+  <div class="container docs-shell">
+    <aside class="docs-sidebar" aria-label="Documentation table of contents">
+      <h2>Developer Reference</h2>
+      <ul class="docs-toc">
+        <li><a href="#crate-dag" class="active">1. 10-Crate Rust Architecture</a></li>
+        <li><a href="#linux-612-hal">2. Linux 6.12 HAL &amp; Boot Contract</a></li>
+        <li><a href="#hardware-safety">3. Hardware Survival Invariants</a></li>
+        <li><a href="#clap-dev">4. CLAP 1.2 armhf Plugin Guide</a></li>
+        <li><a href="#persistence">5. .sixteen WAL &amp; Pioneer .prj</a></li>
+        <li><a href="#ssh-deploy">6. Ethernet SSH Dev Deploy &amp; CLI</a></li>
+        <li><a href="#ci-gates">7. Build, rt-audit &amp; QEMU Gates</a></li>
+      </ul>
+    </aside>
+
+    <main class="docs-content">
+      <div class="hero-eyebrow">
+        <span class="pill pill-cyan">armv7-unknown-linux-gnueabihf</span>
+        <span class="pill pill-emerald">BOOT-CONTRACT v0.2</span>
+        <span class="pill pill-amber">Clean-Slate Rust 1.80+</span>
+      </div>
+      <h1>SP16:LIVE v3 Developer &amp; Hardware Hub</h1>
+      <p class="hero-lead">
+        Architectural reference for kernel bring-up, <code>sp16-hal</code> Linux 6.12 drivers, real-time audio invariants,
+        <code>armhf</code> CLAP 1.2 plugin authoring, crash-safe FAT32 persistence, and Ethernet HIL iteration on the Pioneer DJ TORAIZ SP-16.
+      </p>
+
+      <!-- 1. Crate DAG -->
+      <section class="docs-section" id="crate-dag">
+        <h2>1. 10-Crate Acyclic Rust Architecture</h2>
+        <p>
+          The workspace enforces strict compile-time separation: <code>4/10</code> crates are pure <code>#![no_std]</code>,
+          <code>6/10</code> crates declare <code>#![forbid(unsafe_code)]</code>, and workspace lints globally deny
+          <code>warnings</code>, <code>unwrap_used</code>, <code>expect_used</code>, <code>panic</code>, <code>todo</code>,
+          <code>unimplemented</code>, and <code>dbg_macro</code>.
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Crate / Library</th>
+                <th>Safety Attributes</th>
+                <th>Responsibility</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>crates/sp16-core</code></td>
+                <td><code>#![no_std]</code> · <code>#![forbid(unsafe_code)]</code></td>
+                <td>Bounded IDs (<code>RackId</code>, <code>TrackId</code>, <code>FxSlotId</code>), <code>RtFocusWord</code>, <code>MemoryBudget</code> (832 MiB atomic CAS), 1-hand <code>GESTURE_RULES</code>, <code>PanelTxFrame</code>/<code>PanelRxFrame</code> (CRC-16/X-25, <code>swab32</code>, 37 buttons, <code>EncoderDeltaTracker</code>, <code>PotDecoder</code>, <code>PadVelocityTracker</code>), <code>DSX1128</code> 5-pt touch cal, Pro DJ Link &amp; RawMIDI parsers.</td>
+              </tr>
+              <tr>
+                <td><code>crates/sp16-hal-sys</code></td>
+                <td><code>#![no_std]</code> · <code>#![deny(unsafe_code)]</code></td>
+                <td>Safe Rust FFI bindings over <code>libsp16_hal.a</code> (<code>native/sp16-hal-612</code>): 5-stream Triple-SSI ALSA, <code>SPI_CS_WORD</code> + <code>GPIO_V2</code>, <code>AD7147</code>, <code>DAC7811</code>, <code>DRM/KMS</code> <code>PAGE_FLIP</code>, thermal/USB-OC, <code>CrashGuard</code>, <code>SIGTERM</code>, <code>SysDynLib</code>, <code>sys_statvfs</code>, futex &amp; <code>SCHED_FIFO</code>.</td>
+              </tr>
+              <tr>
+                <td><code>crates/sp16-dsp</code></td>
+                <td><code>#![no_std]</code> · <code>#![deny(unsafe_code)]</code></td>
+                <td><code>Block64Stereo</code>, <code>libsp16_neon.a</code> ARMv7 NEON kernels (NaN-scrubbed biquads, Hermite4, 16-tap Kaiser Sinc), ZDF SVF, AHDSR, 8-shape LFOs, sparse 2D <code>ModMatrixGrid</code>, 14 Stock/Flagship FX, 6 Studio FX + 32-bin Hann FFT + 277-node <code>SidechainGraph</code>, WSOLA + 1024-pt Phase Vocoder, <code>ScratchScrubber</code>, Prophet-6 DSF, Wave Edit kernels.</td>
+              </tr>
+              <tr>
+                <td><code>crates/sp16-seq</code></td>
+                <td><code>#![no_std]</code> · <code>#![forbid(unsafe_code)]</code></td>
+                <td><code>960</code>-PPQ <code>16×16</code> polymetric sequencer (<code>1..=64</code> steps/track), 3-scope quantized Pattern Launch (<code>All | Rack | Track</code>), P-Locks, Motion lanes, Ratchets, Probability, Trig Conditions, Euclidean rhythms, <code>ArmMuteLatch</code>, <code>NoteOffScheduler</code>, <code>ScaleEngine</code> (4-voice chords), <code>ArrangerRtState</code>, <code>LiveRecState</code>.</td>
+              </tr>
+              <tr>
+                <td><code>crates/sp16-model</code></td>
+                <td><code>#![forbid(unsafe_code)]</code></td>
+                <td><code>16×16×16</code> <code>AppModel</code>, canonical zero-dependency CBOR v2 codec, 6-phase FAT32 <code>B.commit</code> WAL (dirty-scene saves + <code>ResumeGuard</code>), bidirectional binary Pioneer <code>.prj</code>/<code>.sp16</code> ZIP interop, <code>UndoLog</code> (byte-budget + 1000 ms coalescing), <code>StorageLease</code> FSM, Presets &amp; Browser models.</td>
+              </tr>
+              <tr>
+                <td><code>crates/sp16-ui</code></td>
+                <td><code>#![forbid(unsafe_code)]</code></td>
+                <td>Pure Elm/TEA <code>800×480</code> UI planner &amp; reducer (zero GL/ALSA/fs/net): 19-strip Split-Screen Mixer, Dual-Pane Home, Track View (3 FX slots), <code>FxPickerSheet</code>, Sequencer/Motion, Arranger 4×4 mask, Sampling/64-Slice, Prophet-6 Cal, TouchStrip, Browser + <code>SoftwareKeyboard</code>, dynamic <code>K1–K6</code> arcs.</td>
+              </tr>
+              <tr>
+                <td><code>crates/sp16-audio</code></td>
+                <td><code>#![deny(unsafe_code)]</code></td>
+                <td>Lock-free Core 3 <code>AudioEngine</code>, 64-voice <code>GlobalVoicePool</code>, <code>ActiveTrackFxPool</code>, 100% lock-free futex <code>ForkJoinPool</code>, real <code>#[repr(C)]</code> CLAP 1.2 dynamic host + ELF32 preflight + <code>ManuallyDrop</code> quarantine, WAV/AIFF/FLAC + 32-tap Kaiser resampler, Core 1 <code>DiskStreamer</code>, <code>LiveSampler</code>, <code>--features rt-audit</code> allocator tripwire.</td>
+              </tr>
+              <tr>
+                <td><code>crates/sp16-render</code></td>
+                <td><code>#![deny(unsafe_code)]</code></td>
+                <td>Damage-tracked <code>800×480</code> renderer, 8-bit anti-aliased multi-size <code>GlyphAtlas</code>, analytic SDF primitives, 32 vector icons, order-preserving <code>FrameDiff</code> (0-damage idle skip), zero-dep PNG encoder, and triple-buffered <code>Gles2PlanCompiler</code> (&le;128 KiB streaming VBO chunks + damage culling).</td>
+              </tr>
+              <tr>
+                <td><code>crates/sp16-app</code></td>
+                <td><code>#![forbid(unsafe_code)]</code></td>
+                <td>Production <code>sp16live</code> binary: 4-core live runtime, <code>ModelAudioBridge</code>, <code>LampRules</code> expressive LED engine, 5-stream ALSA loop, bidirectional MIDI + Pro DJ Link <code>BeatGrid</code> thread, <code>--clap-probe</code>, <code>--self-check</code> (12 invariants), <code>--headless-live-frames</code> + <code>--capture-dir</code>.</td>
+              </tr>
+              <tr>
+                <td><code>crates/sp16-sim</code></td>
+                <td><code>#![forbid(unsafe_code)]</code></td>
+                <td>Headless Wire-to-Glass E2E simulator verifying real audio + UI pipelines (<code>WF-01..WF-22</code>), emitting deterministic <code>800×480</code> PNG renders, 44.1 kHz stereo WAV captures, and <code>w2g-v1-report.json</code>.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 2. Linux 6.12 HAL & BOOT-CONTRACT v0.2 -->
+      <section class="docs-section" id="linux-612-hal">
+        <h2>2. Mainline Linux 6.12 LTS HAL &amp; <code>BOOT-CONTRACT v0.2</code></h2>
+        <p>
+          SP16:LIVE targets <strong>Mainline Linux 6.12 LTS ONLY</strong> (<a href="https://github.com/labestiaroot/newkernel" rel="noopener"><code>labestiaroot/newkernel</code></a>)
+          and boots directly from community <code>sp16boot</code> via <code>BOOT-CONTRACT v0.2</code>. All hardware drivers live in pure C11
+          (<code>native/sp16-hal-612/src/sp16_hal_hw_612.c</code>) with zero <code>libasound.so</code> dependency — speaking directly to kernel ALSA PCM ioctls,
+          <code>spidev</code>, <code>gpiochip</code> v2, and <code>DRM/KMS</code>.
+        </p>
+
+        <h3>Hardware Bus &amp; Kernel Interface Map</h3>
+        <ul>
+          <li><strong>Triple-SSI ALSA (<code>44,100 Hz</code>, PLL4 <code>45.1584 MHz</code> locked):</strong>
+            <code>hw:ak4458audio,0</code> (16-ch <code>S16_LE</code> TDM256 slots <code>12/14, 8/10, 4/6, 0/2</code> for MAIN &amp; OUT 3–8),
+            <code>hw:ak4452audio,0</code> (master 2-ch <code>S24_LE</code> Phones out + Line In), and
+            <code>hw:ak4452audio,1</code> (slave 2-ch <code>S24_LE</code> Prophet-6 Send/Return). Never calls <code>snd_pcm_link()</code> or <code>alsactl restore</code>.</li>
+          <li><strong>Panel MCU SPI (<code>ECSPI1 CS1</code>, <code>/dev/spidev0.1</code>):</strong> SPI Mode 1, <code>1.5 MHz</code>, 32-bit <code>swab32</code> + <code>SPI_CS_WORD</code> PIO, primed with <code>GPIO_V2</code> <code>XREADY2</code> (<code>GPIO5_IO31</code>). <code>TX[1..48]</code> = Pads 1–16 RGB, <code>TX[49..96]</code> = Steps 1–16 RGB (all clamped <code>0..=74</code>), <code>TX[97..101]</code> = mono &amp; strip LEDs, <code>TX[110]</code> = <code>1..=4</code>, <code>TX[119]=0xAA</code>, CRC-16/X-25 at <code>[124..125]</code>.</li>
+          <li><strong>Touchscreen &amp; Touch Strip:</strong> <code>DSX1128</code> resistive coordinates inside Panel <code>RX[0x2C..0x2F]</code> (4-sample 12 ms debounce, <code>jumpMax=48</code>, 5-point affine <code>|det| &ge; 1e-6</code>); <code>AD7147</code> capacitive strip on <code>ECSPI3 CS0</code> (<code>/dev/spidev2.0</code>, Mode 3, 1.5 MHz, 1 register per CS frame; powers <code>GPIO4_IO25</code> <code>iMX_CDC_Pcon</code>).</li>
+          <li><strong>Prophet-6 DAC (<code>ECSPI5 CS0</code>, <code>/dev/spidev4.0</code>):</strong> <code>DAC7811</code> Mode 1, 1.5 MHz, MSB-first <code>0x1000 | clamp(code, 4, 3276)</code> with verified LUT &amp; <code>&ge; 50 ms</code> slew.</li>
+          <li><strong>Display &amp; Backlight:</strong> <code>DRM/KMS</code> <code>/dev/dri/card0</code> dumb-buffer <code>PAGE_FLIP</code> VSync double-buffering with automatic <code>/dev/fb0</code> fallback and <code>etnaviv</code> GLES 2.0 support. Adaptive <code>/sys/class/backlight/pwm-backlight*/brightness</code> steps (<code>{0x13, 0x2c, 0x5b, 0x9e, 0xf8}</code> or scaled <code>1..=5</code>).</li>
+        </ul>
+
+        <h3>Self-Contained <code>apps/sp16live/</code> Bundle Layout</h3>
+        <div class="code-block">
+          <div class="code-head"><span>BOOT-CONTRACT v0.2 USB Bundle Tree</span></div>
+          <pre>apps/sp16live/
+├── app.ini                     # id=sp16live, kernel=6.12, exe=launch.sh, data=sp16live
+├── launch.sh                   # POSIX launcher invoking bundled ld-linux-armhf.so.3 &amp; /run/sp16-next
+├── bin/sp16live                # Stripped armv7-unknown-linux-gnueabihf release ELF
+├── lib/
+│   ├── ld-linux-armhf.so.3     # Bundled Bookworm armhf dynamic loader (zero host sysroot deps)
+│   ├── libc.so.6
+│   ├── libm.so.6
+│   └── libgcc_s.so.1
+├── share/alsa/alsa.conf        # Minimal initramfs ALSA config
+├── SBOM.spdx.json              # Reproducible SPDX 2.3 Software Bill of Materials
+└── SHA256SUMS.txt              # Sorted SHA-256 verification manifest</pre>
+        </div>
+      </section>
+
+      <!-- 3. Hardware Survival Invariants -->
+      <section class="docs-section" id="hardware-safety">
+        <h2>3. Hardware Survival Invariants (100% Non-Negotiable)</h2>
+        <p>
+          Every invariant below is enforced simultaneously by Rust type boundaries, C11 HAL guards, <code>scripts/check-hygiene.sh</code>,
+          and the 12-invariant <code>sp16live --self-check</code> suite executed under QEMU ARMv7 in CI.
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Invariant</th>
+                <th>Binding Hardware Protection Rule</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong><code>ZERO-FLASH</code></strong></td>
+                <td>Never open, write, or export <code>/dev/mtd*</code>, <code>/dev/mtdblock*</code>, <code>/dev/ubi*</code>, raw <code>/dev/mmcblk0</code>, <code>boot0/boot1/rpmb</code>, <code>/dev/subucom_spi0.0</code>, <code>/dev/ttymxc1</code>, or <code>/dev/mem</code>.</td>
+              </tr>
+              <tr>
+                <td><strong><code>H-05</code></strong></td>
+                <td>Never touch <code>GPIO3_IO29</code> (pin <code>93</code>, <code>SABRESD_POWER_OFF</code>) — asserting or reading it hard-cuts unit power.</td>
+              </tr>
+              <tr>
+                <td><strong><code>ERR-11</code></strong></td>
+                <td>Hold <code>SEL_xDSF_THRU</code> (<code>GPIO5_IO05</code>, pin <code>133</code>) permanently at <code>0</code>; use digital bypass routing only.</td>
+              </tr>
+              <tr>
+                <td><strong><code>ERR-12</code></strong></td>
+                <td>Call <code>mlockall(MCL_CURRENT)</code> ONLY — <code>MCL_FUTURE</code> is banned on 1 GiB / 0-swap i.MX6Q to prevent OOM lockups.</td>
+              </tr>
+              <tr>
+                <td><strong><code>RED-09</code></strong></td>
+                <td>Close Triple-SSI ALSA streams strictly <strong>slave-first</strong>: <code>ak4452,1c &rarr; ak4452,1p &rarr; ak4452,0c &rarr; ak4452,0p &rarr; ak4458,0p</code>.</td>
+              </tr>
+              <tr>
+                <td><strong><code>INV-MS-BL</code></strong></td>
+                <td>Never write <code>/sys/class/backlight/backlight*</code> (stock DataAbort Oops). Use DT-verified <code>pwm-backlight*</code> only.</td>
+              </tr>
+              <tr>
+                <td><strong><code>INV-MS-WDG</code></strong></td>
+                <td>Never open <code>/dev/watchdog</code> — PID 1 <code>/bin/sp16-wdog</code> is sole watchdog owner. Signal exit cleanly via <code>/run/sp16-next</code> (<code>menu</code> | <code>poweroff</code>).</td>
+              </tr>
+              <tr>
+                <td><strong><code>CrashGuard</code> &amp; <code>SIGTERM</code></strong></td>
+                <td><code>SIGTERM</code>/<code>SIGINT</code> sets clean atomic shutdown flag (autosave + <code>RED-09</code> + <code>DRM_IOCTL_DROP_MASTER</code> + preserve standby ACK <code>TX[103]=1</code>). Fatal signals (<code>SIGSEGV/BUS/ILL/FPE/ABRT</code>) run async-signal-safe <code>sigaltstack</code> HardMute + <code>DROP_MASTER</code> + fallback to <code>menu</code>.</td>
+              </tr>
+              <tr>
+                <td><strong><code>FPSCR.FZ|DN</code></strong></td>
+                <td>Every RT/DSP thread is created via <code>spawn_rt_thread()</code> setting ARMv7 <code>FPSCR = 0x0300_0000</code> and scrubbing NaN/Inf/subnormals via <code>0x7F80_0000</code> mask before NEON <code>vmaxq/vminq</code>.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 4. CLAP 1.2 armhf Plugin Development Guide -->
+      <section class="docs-section" id="clap-dev">
+        <h2>4. CLAP 1.2 <code>armhf</code> Plugin Development Guide</h2>
+        <p>
+          SP16:LIVE includes a clean-room <code>#[repr(C)]</code> <strong>CLAP 1.2</strong> dynamic host (<code>crates/sp16-audio/src/clap_abi.rs</code> &amp; <code>clap.rs</code>)
+          supporting both Effects and Instruments loaded from <code>Plugins/*.clap</code> on the USB stick or data partition.
+        </p>
+
+        <h3>1. Required Target &amp; ELF32 Preflight Contract</h3>
+        <p>
+          Before calling <code>dlopen()</code>, SP16:LIVE's zero-<code>unsafe</code> ELF32 preflight parser (<code>validate_armhf_clap_elf</code>) enforces:
+        </p>
+        <ul>
+          <li><strong>Binary format:</strong> ELF32 little-endian shared object (<code>EI_CLASS=1</code>, <code>EI_DATA=1</code>, <code>e_type=ET_DYN</code>, <code>e_machine=EM_ARM</code>).</li>
+          <li><strong>Hard-float ABI:</strong> <code>e_flags &amp; 0x0000_0400</code> (<code>EF_ARM_ABI_FLOAT_HARD</code>) MUST be set.</li>
+          <li><strong>Cortex-A9 ISA safety:</strong> Compile with <code>-march=armv7-a -mfpu=neon-vfpv3 -mfloat-abi=hard</code> (NEVER emit ARMv7VE <code>sdiv</code>/<code>udiv</code> instructions, which cause <code>SIGILL</code> on i.MX6Q Cortex-A9!).</li>
+          <li><strong>Size &amp; Exports:</strong> Binary size <code>&le; 32 MiB</code>, must export defined <code>clap_entry</code>, and MUST NOT interpose host allocator/entry symbols (<code>malloc</code>, <code>free</code>, <code>calloc</code>, <code>realloc</code>, <code>dlopen</code>, <code>main</code>).</li>
+        </ul>
+
+        <h3>2. Supported CLAP 1.2 Extensions &amp; Hardware Control Mapping</h3>
+        <ul>
+          <li><code>clap.params</code> — Parameter discovery, modulation, and automation.</li>
+          <li><code>clap.remote-controls/2</code> — Maps plugin pages directly to the SP-16's 6 physical encoders (<code>K1–K6</code>) in the bottom footer.</li>
+          <li><code>clap.state</code> — Opaque binary state serialized inside <code>.sixteen</code> projects (preserved cleanly even if a plugin is temporarily missing).</li>
+          <li><code>clap.tail</code> &amp; <code>clap.latency</code> — Automatic tail sleep integration and latency reporting.</li>
+        </ul>
+
+        <h3>3. Real-Time Sandbox, <code>KeepDenormalMode</code> &amp; Quarantine</h3>
+        <p>
+          Every CLAP <code>process()</code> call executes inside <code>KeepDenormalMode</code> (restoring <code>FPSCR.FZ|DN = 0x0300_0000</code> immediately after every block)
+          and scrubs output buffers of NaN/Inf/subnormals. Real-time plugins must allocate <strong>0 heap memory</strong> on the audio thread and complete well inside the
+          <code>1,451 &mu;s</code> (64-frame @ 44.1 kHz) budget. A plugin is automatically bypassed to clean dry audio and placed into immortal
+          <code>ManuallyDrop</code> quarantine (capped at <code>128 MiB</code> in <code>MemoryBudget</code>) if it triggers:
+        </p>
+        <ul>
+          <li><strong>3</strong> consecutive RT block overruns (<code>&gt; 1,451 &mu;s</code>), OR</li>
+          <li><strong>1</strong> single block call exceeding <code>10 ms</code> (<code>10,000 &mu;s</code>), OR</li>
+          <li><strong>5</strong> non-finite (<code>NaN</code> / <code>&plusmn;Inf</code>) output events.</li>
+        </ul>
+
+        <h3>4. Compile &amp; Test Locally With <code>--clap-probe</code></h3>
+        <div class="code-block">
+          <div class="code-head">
+            <span>Cross-compile a C/C++ CLAP 1.2 plugin for SP-16 &amp; run crash-isolated probe</span>
+            <button class="copy-btn" type="button" data-copy-target="cmd-clap">Copy</button>
+          </div>
+          <pre id="cmd-clap">arm-linux-gnueabihf-gcc -O3 -shared -fPIC \
+  -march=armv7-a -mtune=cortex-a9 -mfpu=neon-vfpv3 -mfloat-abi=hard \
+  -fvisibility=hidden -o my_fx.clap my_fx.c -lm
+
+# Verify ELF ABI &amp; absence of Cortex-A9 hw-div instructions
+bash scripts/verify-armhf-elf.sh my_fx.clap
+
+# Run SP16:LIVE's out-of-process crash-isolated CLAP probe under QEMU
+qemu-arm -L /usr/arm-linux-gnueabihf \
+  "${CARGO_TARGET_DIR:-$HOME/builds/sp16live}/armv7-unknown-linux-gnueabihf/release/sp16live" \
+  --clap-probe my_fx.clap</pre>
+        </div>
+      </section>
+
+      <!-- 5. Persistence & Pioneer Interop -->
+      <section class="docs-section" id="persistence">
+        <h2>5. Persistence: <code>.sixteen</code> CBOR v2 WAL &amp; Pioneer <code>.prj</code> / <code>.sp16</code></h2>
+        <p>
+          Every project is stored as a directory bundle <code>&lt;name&gt;.sixteen/</code> containing <code>manifest.cbor</code> (CRC-32C Castagnoli + SHA-256),
+          <code>project.cbor</code>, <code>scene-01.cbor..scene-16.cbor</code> (dirty-scene incremental saves), <code>samples/</code>, <code>plugins/</code>,
+          and <code>source/</code> (archiving <code>original.prj</code> when imported from Pioneer stock firmware).
+        </p>
+        <ul>
+          <li><strong>FAT32 6-Phase <code>B.commit</code> WAL:</strong> Runs <code>recover()</code> before <code>carry_over()</code>, enforces <code>fsync(file) + fsync(dir)</code>, preserves interrupted writes as <code>B.orphan-*</code>, and verifies <code>&ge; 256 MiB</code> free space via <code>statvfs(2)</code> before committing.</li>
+          <li><strong>Periodic Autosave &amp; <code>ResumeGuard</code>:</strong> Background autosave runs every 60 s idle / 5 min playing + on clean shutdown; crash-loop quarantine prevents boot loops if a malformed project triggers repeated faults.</li>
+          <li><strong>Bidirectional Pioneer <code>.prj</code> / <code>.sp16</code> Interop:</strong> Clean-room binary JUCE <code>ValueTree</code> RFC 1950 zlib codec and PKWARE ZIP package reader/writer. Imported stock projects automatically set <code>LaunchMode::Exclusive</code>, enforce a hard <code>&le; 64 MiB</code> inflate cap (<code>max_total_nodes &le; 16,384</code>, <code>max_total_vars &le; 262,144</code>), reject symlinks &amp; <code>..</code> traversal, and emit a <code>PrjCompatReport</code> on export.</li>
+          <li><strong>Fail-Closed <code>StorageLease</code> FSM:</strong> Physical <code>USB STOP</code> cleanly tears down open file handles and syncs FAT32 without ever invoking <code>MNT_DETACH</code> or exporting raw flash devices.</li>
+        </ul>
+      </section>
+
+      <!-- 6. SSH Dev Deploy & CLI Reference -->
+      <section class="docs-section" id="ssh-deploy">
+        <h2>6. Fast Ethernet SSH Dev Deploy &amp; CLI Reference</h2>
+        <p>
+          During hardware-in-the-loop (HIL) development over Ethernet (link-local <code>169.254.16.16</code> or your local <code>${SP16_IP}</code>),
+          deploy stripped <code>armhf</code> binaries or full bundles atomically with SHA-256 verification and clean <code>SIGTERM</code> restart:
+        </p>
+
+        <div class="code-block">
+          <div class="code-head">
+            <span>scripts/deploy-sp16-ssh.sh — Fast HIL Hot-Deploy</span>
+            <button class="copy-btn" type="button" data-copy-target="cmd-ssh">Copy</button>
+          </div>
+          <pre id="cmd-ssh"># Preview exact SSH/SCP actions without touching the network
+SP16_IP=169.254.16.16 bash scripts/deploy-sp16-ssh.sh --dry-run --restart
+
+# Hot-deploy newly built armhf binary + atomic restart (/run/sp16-next=sp16live + SIGTERM)
+SP16_IP="${SP16_IP}" bash scripts/deploy-sp16-ssh.sh \
+  --binary "${CARGO_TARGET_DIR:-$HOME/builds/sp16live}/armv7-unknown-linux-gnueabihf/release/sp16live" \
+  --restart
+
+# Or deploy a full staged apps/sp16live/ bundle directory
+SP16_IP="${SP16_IP}" bash scripts/deploy-sp16-ssh.sh \
+  --bundle-dir "${CARGO_TARGET_DIR:-$HOME/builds/sp16live}/release-bundle/apps/sp16live" \
+  --restart</pre>
+        </div>
+
+        <h3><code>sp16live</code> &amp; <code>sp16-sim</code> CLI Reference</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Binary &amp; Flags</th>
+                <th>Purpose</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>sp16live [--live] [--data-dir &lt;dir&gt;] [--next-path &lt;path&gt;]</code></td>
+                <td>Default 4-core live hardware runtime (auto-resolves <code>$SP16LIVE_DATA_DIR</code> / <code>$HOME</code> under <code>BOOTMENU_KERNEL=6.12</code>).</td>
+              </tr>
+              <tr>
+                <td><code>sp16live --headless-live-frames &lt;N&gt; [--capture-dir &lt;dir&gt;]</code></td>
+                <td>Run <code>N</code> deterministic live runtime frames without physical hardware and optionally write <code>800×480</code> PNG captures.</td>
+              </tr>
+              <tr>
+                <td><code>sp16live --clap-probe &lt;path&gt;</code></td>
+                <td>Crash-isolated out-of-process CLAP 1.2 binary preflight &amp; descriptor probe.</td>
+              </tr>
+              <tr>
+                <td><code>sp16live --self-check</code></td>
+                <td>Verify all 12 compiled hardware-safety &amp; runtime invariants (host or under <code>qemu-arm</code>).</td>
+              </tr>
+              <tr>
+                <td><code>sp16live --exit-next &lt;target&gt; [--next-path &lt;path&gt;]</code></td>
+                <td>Atomically write <code>BOOT-CONTRACT v0.2</code> handoff target (<code>menu</code> | <code>poweroff</code>).</td>
+              </tr>
+              <tr>
+                <td><code>sp16live --test-fault &lt;abort|panic&gt; [--crash-log &lt;path&gt;]</code></td>
+                <td>Verify async-signal-safe <code>CrashGuard</code> recovery &amp; fallback log (<code>VG-CRASH-01</code>).</td>
+              </tr>
+              <tr>
+                <td><code>sp16-sim --headless-smoke [--out-dir &lt;dir&gt;] [--wf all|m0|m1|m2|m3] [--soak-blocks &lt;N&gt;]</code></td>
+                <td>Execute full Wire-to-Glass E2E simulation, emitting <code>800×480</code> PNGs, 44.1 kHz WAVs, and <code>w2g-v1-report.json</code>.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 7. Build & CI Quality Gates -->
+      <section class="docs-section" id="ci-gates">
+        <h2>7. Local Build, <code>rt-audit</code> &amp; QEMU Verification Gates</h2>
+        <p>
+          Always build into an out-of-tree native Linux ext4 <code>CARGO_TARGET_DIR</code> and set <code>ulimit -c 0</code> before running tests, QEMU, or mutation sandboxes:
+        </p>
+
+        <div class="code-block">
+          <div class="code-head">
+            <span>Full Pre-PR Verification Suite</span>
+            <button class="copy-btn" type="button" data-copy-target="cmd-verify">Copy</button>
+          </div>
+          <pre id="cmd-verify">ulimit -c 0
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/builds/sp16live}"
+
+# 1. Hygiene, formatting, no_std &amp; clippy (default + rt-audit)
+bash scripts/check-hygiene.sh
+cargo fmt --all -- --check
+cargo check -p sp16-core -p sp16-dsp -p sp16-seq -p sp16-hal-sys --no-default-features
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --features sp16-audio/rt-audit -- -D warnings
+
+# 2. Full host test suite + RT zero-allocation audit
+cargo test --workspace
+cargo test -p sp16-audio --features rt-audit
+
+# 3. ARMv7 armhf cross-build, ELF ABI check, QEMU --self-check &amp; NEON parity
+export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc
+export CC_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc
+export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER="qemu-arm -L /usr/arm-linux-gnueabihf"
+cargo build --release --target armv7-unknown-linux-gnueabihf -p sp16-app
+bash scripts/verify-armhf-elf.sh "${CARGO_TARGET_DIR}/armv7-unknown-linux-gnueabihf/release/sp16live"
+qemu-arm -L /usr/arm-linux-gnueabihf "${CARGO_TARGET_DIR}/armv7-unknown-linux-gnueabihf/release/sp16live" --self-check
+cargo test --target armv7-unknown-linux-gnueabihf -p sp16-core -p sp16-dsp -p sp16-hal-sys -p sp16-seq
+
+# 4. Self-contained bundle &amp; Wire-to-Glass simulator smoke
+bash scripts/package-bundle.sh \
+  "${CARGO_TARGET_DIR}/armv7-unknown-linux-gnueabihf/release/sp16live" \
+  "${CARGO_TARGET_DIR}/release-bundle" \
+  --auto-sysroot --verify-qemu --archive
+cargo run -p sp16-sim --bin sp16-sim -- --headless-smoke --out-dir "${CARGO_TARGET_DIR}/sim-out"</pre>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <div class="container footer-grid">
+      <div>
+        <strong>SP16:LIVE v3</strong> · Developer &amp; Hardware Hub · <code>AGPL-3.0-only</code>
+      </div>
+      <div class="footer-links">
+        <a href="index.html">Musician Showcase</a>
+        <a href="https://github.com/labestiaroot/sp16live/blob/main/docs/USER-GUIDE.md" rel="noopener">User Guide</a>
+        <a href="https://github.com/labestiaroot/sp16live/blob/main/CONTRIBUTING.md" rel="noopener">Contributing</a>
+        <a href="https://github.com/labestiaroot/sp16live" rel="noopener">GitHub Repo</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

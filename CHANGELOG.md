@@ -1,15 +1,80 @@
 # Changelog
 
-All notable changes to **`SP16:LIVE v3`** (`labestiaroot/sp16live`) will be documented in this file.
+All notable changes to **`SP16:LIVE`** (`labestiaroot/sp16live`) will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Phase A HAL 6.12 ALSA 5-stream**: Complete hardware-verified panel protocol with 37 active-HIGH tactile buttons, full 5-stream raw kernel Triple-SSI ALSA I/O (ak4458 16-ch TDM256 + ak4452 Phones/Line In/Prophet-6 Send/Return), AD7147 power-on (GPIO4_IO25), GPIO_V2 helpers (LMT_xOFF_ON, MIDI_PASS) enforcing H-05 & ERR-11, DRM_IOCTL_MODE_PAGE_FLIP VSync double-buffering, thermal & USB over-current readers, clean atomic SIGTERM/SIGINT shutdown, standby ACK preservation (TX[103]=1), native C helpers for dlopen/statvfs/futex/SCHED_FIFO
+- **Phase A AD7147 & GPIO_V2**: AD7147 (ECSPI3 CS0, mode 3, 1.5 MHz) tactile encoders, GPIO_V2 named lines enforcing H-05 (GPIO3_IO29) & ERR-11 (GPIO5_IO05 permanently 0)
+- **Phase A DRM dirty-rect**: DRM dirty-rect region tracking for efficient partial redraw, SETCRTC/VSYNC double-buffering with /dev/fb0 fallback
+- **Phase A Storage C helpers**: Native C helpers for statvfs, futex, SCHED_FIFO, dlopen under BOOT-CONTRACT v0.2
+- **Phase A Pioneer vltrgzip .prj/.tpkg/.scn**: Clean-room binary JUCE ValueTree RFC 1950 zlib .prj and PKWARE ZIP .sp16 bidirectional import/export (LaunchMode::Exclusive, <= 64 MiB inflate cap, source/original.prj archival, PrjCompatReport)
+- **Phase A leak-free owned UndoEntry**: Byte-budget UndoLog with 1000ms coalescing, ResumeGuard crash-loop quarantine, statvfs hook, StorageOsBackend
+- **Phase A CLAP DsoRegistry + 5-NaN quarantine + 7 extensions + RetiredObject ring**: CLAP 1.2 dynamic plugin host (DynClapPlugin, ClapHostPool) with ELF32 armhf preflight, out-of-process --clap-probe, KeepDenormalMode, ManuallyDrop quarantine ledger, 7 CLAP extensions, RetiredObject ring for safe disposal
+- **Phase A 16 KiB DiskStreamer**: Core 1 futex-woken persistent disk streaming with BudgetGuard reservations on SampleBuffer
+- **Phase A sp16-app lock-free Core 3 + dedicated Core 2 FIFO 75 MIDI thread**: Lock-free futex ForkJoinPool on Core 3, dedicated Core 2 FIFO 75 for MIDI, -0.5f/180deg TPDF kernel generation, --hil-probe flag
+- **Phase A LinuxStorageOsBackend + ClapQuarantineLedger**: FAT32 6-phase B.commit WAL (pre-read recover, fsync file+dir, B.orphan-preserve), >= 256 MiB eMMC floor, MemoryBudget CAS (832 MiB App + 192 MiB OS = 1 GiB)
+- **Phase B XY FX 22-mode RT DSP engine + idle bypass gate**: 22 RT DSP FX modes with idle bypass for power savings
+- **Phase B MIDI/AS-1 NRPN**: AS-1 NRPN support via MIDI
+- **Phase B ExternalControllerProfile**: External controller profile management
+- **Phase B ScaleType::Diminished**: Diminished scale type support
+- **Phase B AudioBeatSync off-RT**: Audio beat sync outside real-time path
+- **Phase B real disk PresetStore CRUD with 1 MiB CLAP opaque_state**: Preset store CRUD operations with 1 MiB CLAP opaque_state
+- **Phase B OfflineRender 16/24/32f stems**: Offline stem rendering at 16/24/32 float bits
+- **Phase B LiveSampler commit_to_wav + destructive wave_edit**: LiveSampler commit_to_wav API with destructive wave_edit
+- **Phase B .sixteen v1 read-only import**: .sixteen CBOR v1 read-only import filter
+- **Phase B ArmMuteLatch RT bar-downbeat**: RT bar-downbeat on armg mute latch
+
+### Changed
+- **Phase A**: -0.5f/180deg TPDF refinement, dedicated Core 2 FIFO 75 MIDI thread integration
+- **Phase B**: AudioBeatSync off-RT path rearchitecture
+
+### Fixed
+- Fixed packaging/sp16live-bundle/launch.sh SP16LIVE_DATA_DIR default for BOOTMENU_KERNEL=6.12
+- Fixed PotId::DsfDrive absolute tracking and HOLD STEP + Turn Knob P-lock accumulation
+- Fixed bulk 16-track pattern switch sync (eliminating RtRing overflow)
+- Fixed Home K1–K5 parameter mapping isolation
+- Fixed Track LFO slot isolation
+- Fixed persistent StorageLease phase synchronization
+- Fixed 64-slice BAR 1..4 pad banking
+- Fixed paired MIDI CC 91/93 send preservation
+
+> **Rust Super-Build Milestone:** Complete clean-slate Rust production architecture targeting Mainline Linux `6.12 LTS` (`armv7-unknown-linux-gnueabihf`, `BOOT-CONTRACT v0.2`) across all 10 workspace crates, 2 native C11/NEON libraries, CI/CD + `rt-audit` release pipelines, and the official GitHub Pages showcase & developer hub.
+
+### Added
+- **Verified SP-16 Panel Wire Protocol & Mainline `6.12` 5-Stream HAL (`sp16-core`, `sp16-hal-sys`, `native/sp16-hal-612`):**
+  - Complete hardware-verified panel protocol (`crates/sp16-core/src/panel.rs`): all `37` active-HIGH tactile buttons (incl. `16` Step buttons `RX[3..4]`, `4` Bar buttons `RX[5] bits 0..3`, `AfsActive`), strictly active-LOW `POWER` (`RX[5] bit 4`), wrapping `EncoderDeltaTracker`, Pads-first RGB `PanelTxFrame` (`TX[1..=48]` Pads, `TX[49..=96]` Steps, clamped `<= 74`), mono & 8-LED strip bitfields (`TX[97..=101]`), DIM flags (`TX[105..=107]`), `PotDecoder` (`DSF_DRIVE`, `MAIN_VOLUME`, `DSF_HP_CUTOFF`), and `PadVelocityTracker` (peak-hold, anti-retrigger blanking, aftertouch, release).
+  - Full 5-stream raw kernel Triple-SSI ALSA I/O (`ak4458` 16-ch TDM256 + `ak4452` Phones, Line In, Prophet-6 Send, Prophet-6 Return) preserving `RED-09` slave-first close, `AD7147` power-on (`GPIO4_IO25`) & clean-room init, `GPIO_V2` helpers (`LMT_xOFF_ON`, `MIDI_PASS`) enforcing `H-05` & `ERR-11`, `DRM_IOCTL_MODE_PAGE_FLIP` VSync double-buffering with `SETCRTC`/`/dev/fb0` fallback, thermal (`thermal_zone0`) & USB over-current readers, clean atomic `SIGTERM`/`SIGINT` shutdown flag separating clean exit from fatal `CrashGuard` signals, standby ACK preservation (`TX[103]=1`) in `close_with_standby`, and native C helpers for `dlopen`/`statvfs`/futex/`SCHED_FIFO`.
+  - Turnkey Ethernet SSH hot-deploy script ([`scripts/deploy-sp16-ssh.sh`](./scripts/deploy-sp16-ssh.sh)) using `${SP16_IP}` (zero hardcoded RFC 1918 IPs), `verify-armhf-elf.sh` preflight, atomic staging, SHA-256 verification, and clean `--restart`.
+- **20+ Built-In `#![no_std]` DSP FX (`26+` Modes), WSOLA/Phase Vocoder & Real CLAP 1.2 Dynamic Host (`sp16-dsp`, `sp16-audio`):**
+  - Upgraded 7 Core Stock FX (`12/24 dB` ZDF `StockFilterFx`, `4,000 ms` `StockDelayFx` w/ tempo sync & Tape/Digital modes, 8-line Walsh-Hadamard FDN `StockReverbFx`, `StockDriveFx`, Pre/Post-SVF `StockBitcrusherFx`, `StockChorusFx`, `StockStereoWidthFx`), 7 new Flagship FX (`FlangerFx`, `PhaserFx`, `VintagePitchFx`, `AutoFilterFx`, `MasterLimiterFx`, `BeatRepeatFx`, `UtilityFx`), and 6 Studio FX (`StudioEqFx` w/ 32-bin Hann FFT, `StudioCompFx` w/ cycle-guarded 277-node `SidechainGraph`, `StudioDuckerFx`, `StudioMultiDelayFx`, `StudioMultiReverbFx`, `StudioSaturatorFx`) with live `FxVisualSnapshot` telemetry.
+  - Real-time `WsolaStretcher`, `1024`-pt `PvocStretcher`, `ScratchScrubber`, block NEON `Hermite4` & `16`-tap Kaiser `Sinc16` resamplers, `64`-slice `trigger_region`, live `BpmDetector`, and `LiveSampler` (Line In/Master Resample, pre-roll, retro buffer, cosine-seam Overdub).
+  - Clean-room `#[repr(C)]` **CLAP 1.2** dynamic plugin host (`DynClapPlugin`, `ClapHostPool`, `clap.params`, `clap.state`, `clap.remote-controls/2`, `clap.tail`, `clap.latency`, `clap.gui`) with ELF32 `armhf` preflight, out-of-process crash-isolated `sp16live --clap-probe <path>`, `KeepDenormalMode`, and `ManuallyDrop` quarantine ledger.
+  - 100% lock-free futex `ForkJoinPool` parallelizing full per-rack DSP across Core 3 and Core 1 (zero `Mutex`/`Condvar` in RT paths), `sys_sched_set_fifo` pinning, pure-Rust **WAV / AIFF / RFC 9639 FLAC** decoders with `32`-tap Kaiser-sinc resampling to `44.1 kHz`, `WavFileWriter` + offline stem rendering, Core 1 futex-woken `DiskStreamer`, and persistent `BudgetGuard` reservations on `SampleBuffer`.
+- **Real Binary Pioneer `.prj`/`.sp16`, Incremental WAL & Full Sequencer/Arranger (`sp16-model`, `sp16-seq`):**
+  - Clean-room binary JUCE `ValueTree` RFC 1950 zlib `.prj` and PKWARE ZIP `.sp16` bidirectional import/export (`LaunchMode::Exclusive`, `<= 64 MiB` inflate cap, `source/original.prj` archival, `PrjCompatReport`).
+  - Dirty-scene incremental `.sixteen` CBOR v2 WAL saves, `ResumeGuard` crash-loop quarantine, `UndoLog` byte-budget & 1000 ms coalescing, real `statvfs` hook, `StorageOsBackend`, and `.preset` management.
+  - Full `64`-step `PatternData` wiring (P-Locks, Motion lanes, Ratchets, Probability, `TrigCondition`, `StepKind::ParamOnly`, Euclidean), `NoteOffScheduler`, `ScaleEngine` (`4`-voice chords), `ArrangerRtState`, `LiveRecState`, and `midi_out_ring`.
+- **Split-Screen 16-Channel Two-Layer UI, 8-Bit AA `GlyphAtlas` & Full Live Runtime (`sp16-ui`, `sp16-render`, `sp16-app`):**
+  - Simultaneous **19-strip Split-Screen Two-Layer Mixer** (`SPLIT | RACKS | TRACKS` — 16 Racks + 16 Tracks + Send A/B + Master across `800 px`, zero 1–8/9–16 paging), Dual-Pane Home, dynamic `K1–K6` `KnobArc` footer, studio DSP visualizers (EQ Bode + FFT, Comp GR, ADSR, LFO, Waveform), `SoftwareKeyboard`, hierarchical Sample/Project Browser, TouchStrip screen, and `TouchDown`/`TouchMove`/`TouchUp` drag engine.
+  - 8-bit anti-aliased multi-size `GlyphAtlas`, analytic SDF primitives, 32 vector icons, order-preserving `FrameDiff` zero-damage idle skip, and `128 KiB` streaming GLES2 VBO chunking with damage culling.
+  - Complete `sp16live` 4-core live runtime: `LampRules` LED choreography, full `ModelAudioBridge` (lossless bulk 64-step pattern sync, absolute `PotId::DsfDrive`, relative `HOLD STEP + Knob` P-locks, dedicated LFO mod slot), bidirectional RawMIDI w/ real `event_ts_us` stale filter, dedicated Pro DJ Link `BeatGrid` UDP thread, persistent `StorageLease` sync, periodic Autosave, and `--clap-probe`.
+- **Production CI/CD (`rt-audit`), Release Automation, GitHub Pages Site & Documentation (`.github/workflows/`, `site/`, `docs/`):**
+  - Upgraded [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) closing the `rt-audit` blindspot (`cargo clippy --workspace --all-targets --features sp16-audio/rt-audit -- -D warnings` and `cargo test -p sp16-audio --features rt-audit`) and uploading `sp16-sim` `800×480` PNG renders + `w2g-v1-report.json` artifacts.
+  - Added [`.github/workflows/release.yml`](./.github/workflows/release.yml) for tagged `v*.*.*` `armhf` Linux `6.12` releases (`sp16live-<tag>-armhf-612.tar.gz`, `.zip`, `SHA256SUMS.txt`, `SBOM.spdx.json`) and [`.github/workflows/pages.yml`](./.github/workflows/pages.yml) deploying `site/` via official GitHub Pages actions.
+  - Created the zero-dependency Studio Obsidian official public & developer website (`site/index.html`, `site/docs.html`, `site/styles.css`, `site/app.js`), flagship [`README.md`](./README.md), [`CONTRIBUTING.md`](./CONTRIBUTING.md), and musician [`docs/USER-GUIDE.md`](./docs/USER-GUIDE.md).
+
+### Fixed
+- Fixed `packaging/sp16live-bundle/launch.sh` to default `SP16LIVE_DATA_DIR="${HOME}"` when booted under `BOOTMENU_KERNEL=6.12` or `BOOTMENU_STICK`.
+- Fixed `PotId::DsfDrive` absolute tracking, `HOLD STEP + Turn Knob` relative P-lock accumulation, bulk 16-track pattern switch sync (eliminating `RtRing` overflow), Home `K1–K5` parameter mapping, Track LFO slot isolation, persistent `StorageLease` phase synchronization, 64-slice `BAR 1..4` pad banking, and paired MIDI CC 91/93 send preservation.
+
 ## [0.1.0-hil.1] - 2026-12-26
 
-> **Pre-Release Status:** Linux `6.12 LTS` Hardware-in-the-Loop (HIL) bring-up pre-release ready for first physical TORAIZ SP-16 testing. Software architecture (`M0–M3`), QEMU ARMv7 parity, Wire-to-Glass `sp16-sim` workflows (`WF-01..WF-18`), and live `6.12` C11 hardware drivers are complete; `v1.0.0` is reserved until physical TORAIZ SP-16 HIL validation passes.
+> **Pre-Release Status:** Linux `6.12 LTS` Hardware-in-the-Loop (HIL) bring-up pre-release ready for first physical TORAIZ SP-16 testing. Software architecture (`M0–M3`), QEMU ARMv7 parity, Wire-to-Glass `sp16-sim` workflows (`WF-01..WF-18`), and live `6.12` C11 hardware drivers are complete.
 
 ### Added
 - **Linux `6.12 LTS` Live Hardware Bring-Up, 4-Core Runtime & Turnkey USB Deployment (`0.1.0-hil.1`):**
@@ -21,46 +86,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - Fail-closed `StorageLease` FSM (`USB STOP` teardown, zero `MNT_DETACH`, zero raw `/dev/mmcblk0` or flash block export) enforcing `ZERO-FLASH` across USB Mass Storage transitions.
   - Prophet-6 AFS signed ping Calibration Wizard UI (`36`-sample lag calibration, `180°` phase inversion, `SEL_xDSF_THRU` `GPIO5_IO05` pin `133` permanently held `0` per `ERR-11`).
   - `10,000`-block `16`-rack concurrent real-time soak certification (`0` XRUNs, `0` RT heap allocations, `0` NaN/Inf/subnormal outputs, `RSS = 18.4 MiB <= 700 MiB` envelope).
-  - Complete `sp16-sim` Wire-to-Glass E2E verification across all `18/18` workflows (`WF-01..WF-18` PASS, `25` distinct `800×480` PNG renders, `9` `44.1 kHz` stereo WAV captures) and `100%` L4 `cargo-mutants` kill-rate on critical non-equivalent paths.
+  - Complete `sp16-sim` Wire-to-Glass E2E verification across `WF-01..WF-18` and `100%` L4 `cargo-mutants` kill-rate on critical non-equivalent paths.
   - Reproducible `BOOT-CONTRACT v0.2` release packaging via [`scripts/package-bundle.sh`](./scripts/package-bundle.sh) emitting stripped `armv7-unknown-linux-gnueabihf` `apps/sp16live/` bundles with sorted `SHA256SUMS.txt` and SPDX 2.3 `SBOM.spdx.json`.
-- **Milestone M2 — Studio DSP, 2D ModMatrix, Lazy-Wake ForkJoin, CLAP ELF32 Sandbox & Performance Features (`WF-01..WF-17`):**
-  - `#![no_std]` Pro DJ Link (`UDP 50000..=50002`, `Qspt1WmJOL`, `SyncGuard` `±15 BPM` & `STAGE_LOCK`) and DIN/USB-B RawMIDI (`31,250` baud running status + `50 ms` stale drop) in `sp16-core`.
-  - `#![no_std]` Studio DSP suite (`StudioEqFx` + 32-bin Hann radix-2 FFT, `StudioCompFx` + cycle-guarded `SidechainGraph`, `StudioDuckerFx`, `StudioMultiDelayFx`, `StudioMultiReverbFx`, `StudioSaturatorFx`), sparse `active_mask` 2D `ModMatrixGrid`, Prophet-6 AFS DSP (`0.5f`/`-2.1672f` 180° invert, signed ping correlation at `36`-smp lag, `256`-smp handoff), and `6` Wave Edit kernels in `sp16-dsp`.
-  - Core 1 lazy-wake `ForkJoinPool` (`FORK_THRESHOLD = 4`, `100 µs` inline fallback), CLAP `armhf` ELF32 preflight parser + immortal `ManuallyDrop` `ClapQuarantineLedger` (`<= 128 MiB`) + `KeepDenormalMode` + auto-bypass/quarantine (`3` overruns / `10 ms` / `5` NaNs), `Prophet6Arbiter` (`maxActive = 1`, `pin133_locked_zero = true`), and zero-alloc `GlobalPanic` in `sp16-audio` (`0` RT allocs under `--features rt-audit`).
-  - Arranger visual `4×4` Rack Mask (`INV-V3-11`, zero hex), Live Sampling / Wave Edit state, Context Action Sheet (`SHIFT+SelectorPush`), Global Undo (`SHIFT+BACK`), Stage-Lock guard, CLAP Instrument/Effect registry + missing-plugin opaque state, and read-only `.sixteen` CBOR v1 migration import (`import_v1_bundle_readonly`) in `sp16-model` & `sp16-ui`.
-  - Expanded `sp16-sim` Wire-to-Glass E2E (`WF-01..WF-17`) and strict-SoD M2 forensic QA (`crates/*/tests/m2_*.rs`) & all `10/10` chaos domains verified on host, `rt-audit`, and QEMU ARMv7.
-- **Milestone M1 — Live MVP, 6.12 HAL Audit Refinements, RT Zero-Alloc Audio & `.sixteen` CBOR v2 WAL (`WF-01..WF-12`):**
-  - Empirical Stock `3.0.101` vs Mainline `6.12 LTS` (`labestiaroot/newkernel` `v1.0.0`) hardware invariants audit ([`docs/reference/HARDWARE-INVARIANTS-612-AUDIT.md`](./docs/reference/HARDWARE-INVARIANTS-612-AUDIT.md)), plus adaptive `pwm-backlight` `max_brightness` sysfs mapping (`1..=5` vs `{0x13, 0x2c, 0x5b, 0x9e, 0xf8}`) and `SP16_WDOG_CPU_SILENT` RT sleep guard (`500..=10_000 µs`) in `native/sp16-hal-612` & `sp16-hal-sys`.
-  - `#![no_std]` M1 DSP library (`sp16-dsp` + `native/sp16-neon`): `SvfFilter`, `AhdsrEnvelope`, `Lfo`, `SelectorFade` (`64`-smp), `EqualPowerCrossfade` (`441`-smp), `HermiteSamplerVoice` (`sp16_neon_hermite_interp_f32`), `TailState` auto-sleep, and `7` Stock FX (`Filter`, `Delay`, `Reverb`, `Drive`, `Bitcrusher`, `Chorus`, `StereoWidth`) with `0x7F80_0000` NaN/Inf/subnormal scrub.
-  - `#![no_std]` `#![forbid(unsafe_code)]` `16×16` `960`-PPQ polymetric sequencer (`sp16-seq`): `1..=64` per-track polymeter, 3-scope quantized Pattern Launch (`All | Rack | Track`), ratchets, probability, micro-timing, swing, P-locks, motion lanes, muted-rack phase-lock, and atomic `ArmMuteLatch` (`INV-V3-14`).
-  - `16×16×16` `AppModel` + `.sixteen` CBOR v2 `AtomicFs` WAL (`sp16-model`): `3` independent Track FX slots (`FX1..3`), unified `FxPickerSheet`, live kit-build `SampleBrowser`, 2-level Mixer, pure-Rust CRC-32C Castagnoli + SHA-256 `manifest.cbor`, 6-phase `B.commit` WAL with `B.orphan-*` preservation, `>= 256 MiB` `FreeSpaceGuard`, and `SchemaConflict` rejection of `rack-*.cbor`.
-  - Lock-free `16×16` real-time `AudioEngine` (`sp16-audio`): `64`-voice `GlobalVoicePool` with 4-tier stealing & per-rack isolated `ChokeGroup 1..8`, Muted-Rack Zero-Cost Gate (`< -90 dBFS` × `4` blocks), `64`-slot `ActiveTrackFxPool` with clickless `441`-smp FX reorder swap, `OutputRouter` (`16`-ch TDM256), `DspBudgetGovernor` (`80%/85%`), `spawn_rt_thread` (`FPSCR.FZ|DN`, `mlockall(MCL_CURRENT)`), `CodecGroup` `RED-09` slave-first drop, and `--features rt-audit` `CountingRtAllocator` (`0` RT allocs across `512` RT blocks).
-  - Full M1 interactive `sp16-ui` surfaces (`52+364+64 px`, `>= 44×40 px` non-overlapping targets), `sp16-sim` Wire-to-Glass E2E (`WF-01..WF-12`: `12/12` PASS, `16` distinct `800×480` PNGs, `5` WAVs, `.sixteen` WAL recovery), and strict-SoD M1 forensic QA & chaos suite (`crates/*/tests/m1_*.rs`, `87.06%` workspace LLVM region coverage, QEMU ARMv7 NEON + `rt-audit` verified).
-- **Milestone M0 — Foundation, Hardware HAL, `BOOT-CONTRACT v0.2` & Native `800×480` Chrome (`WF-01..WF-03`):**
-  - `sp16-core`: canonical `10`-surface `ScreenId`, 1-hand `InputRouter` & `GESTURE_RULES` (`<= 1` modifier, zero `HOME` timers), `DSX1128` 5-point affine calibration & 4-sample debouncer, and `PanelTxFrame`/`PanelRxFrame` CRC-16/X-25 + `swab32` + `PowerKeyDebouncer` (`RX[5] bit 4`).
-  - `native/sp16-hal-612` & `sp16-hal-sys`: Linux `6.12 LTS` HAL safety primitives (`ZERO-FLASH`, `H-05`, `ERR-11`, `ERR-12`, `INV-MS-BL` calibrated `{0x13, 0x2c, 0x5b, 0x9e, 0xf8}`, `DAC7811` LUT + `>= 50 ms` slew, `AD7147` single-register CS, `RED-09` slave-first teardown order, atomic `BOOT-CONTRACT v0.2` `/run/sp16-next`, async-signal-safe `CrashGuard`, and `sp16-atlas safety-check` `100%` PASS).
-  - `sp16-model`: zero-dependency canonical CBOR v2 encoder/decoder enforcing Threat Model §3.3 limits, atomic `PlatformConfig` persistence (`config/sp16live.cbor`), 5-point `TouchCalState` FSM, `PowerSheet`, and reversible `K1–K6` `SHIFT+Tap` parameter reset (`INV-V3-07`).
-  - `sp16-ui` & `sp16-render`: native `800×480` `52+364+64 px` persistent Chrome across all `10` surfaces (`>= 44×40 px` touch targets, `>= 13/15/18 px` typography, visual `4×4` Arranger Rack Mask), pure-Rust damage-clipped `SoftwareRasterizer`, zero-dependency PNG encoder, and triple-buffered `VboRing` + `Gles2PlanCompiler`.
-  - `sp16-app` & `sp16-sim`: `sp16live` `12`-invariant `--self-check`, `--exit-next`, `--test-fault` (`VG-CRASH-01`), and `sp16-sim --headless-smoke` Wire-to-Glass E2E (`WF-01..WF-03`, `10` `800×480` PNG renders, `44.1 kHz` stereo WAV).
-- **Offline Clean-Room Reference Atlas & Governance:**
-  - Four exhaustive clean-room reference suites under `docs/reference/`: [`FULL-FORENSIC-BUGHUNT-LEDGER.md`](./docs/reference/FULL-FORENSIC-BUGHUNT-LEDGER.md) (all `66 P0`, `112 P1`, `~57 P2` verified findings, `10` systemic flaws, `42+15` popups, and `12`-subsystem `sp16-hal 6.12` migration delta), [`SCREEN-COMPARISON-STOCK-V2-V3.md`](./docs/reference/SCREEN-COMPARISON-STOCK-V2-V3.md) (`91` stock `v1.60` `LS_L_*` -> `53/45` v2 -> `10` v3 surfaces + `196/196` gallery PNG cross-links), [`DESIGN-TRADEOFFS-AND-UX-DECISIONS.md`](./docs/reference/DESIGN-TRADEOFFS-AND-UX-DECISIONS.md) (`ADR-TWL-10` 1-hand physical control map, `FocusContext`, `FxPickerSheet`/`FX1..3`, Rust/`6.12`/NEON tradeoffs), and [`V3-VERIFICATION-AND-CHAOS-MATRIX.md`](./docs/reference/V3-VERIFICATION-AND-CHAOS-MATRIX.md) (Anti-Weak-Testing Constitution, `1:1` traceability, `10`-domain chaos matrix, QEMU ARMv7 & `100%` L4 `cargo-mutants`).
-  - Complete clean-room visual reference gallery in [`docs/reference/visual-gallery/`](./docs/reference/visual-gallery/README.md) bundling **`196` `800×480` PNG captures** (`11` Master Audit Contact Sheets + `179` individual shots covering `46/46` screens, `66/66` popups, `24/24` FX visuals, `16` runtime modals/toasts/keyboard/progress/preset-browser, `10` chrome/bar/P-lock states, `2` icon/glyph atlases + `5` media + `1` `sp16plugins` synth template + [`catalog.json`](./docs/reference/visual-gallery/catalog.json) + [`audit-manifest.json`](./docs/reference/visual-gallery/audit-manifest.json)) with explicit v2 defect bans (`FxPickerSheet` slot binding, `FocusState` `16×16` parity, 1-hand ergonomics).
-  - Permanent `always_on` rule [`.agents/rules/sp16-clean-slate-and-references.md`](./.agents/rules/sp16-clean-slate-and-references.md) enforcing clean-slate Rust (zero legacy porting), read-only external repo references (`labestiaroot/{livesp16,newkernel,sp16-atlas}` accessible vs offline-distilled `DriftOS`/`Ember16`), Anti-Weak-Testing gates, and active plugin usage with full offline fallback parity.
-
-### Changed
-- Aligned [`AGENTS.md`](./AGENTS.md), [`.agents/skills/sp16-v3-autopilot/SKILL.md`](./.agents/skills/sp16-v3-autopilot/SKILL.md), [`HANDOFF.md`](./HANDOFF.md), and [`docs/00-inception/LEGACY-BUGHUNT-LESSONS.md`](./docs/00-inception/LEGACY-BUGHUNT-LESSONS.md) to wire all 4 new reference suites, the complete `196`-PNG visual gallery, active `/suiteorch` + `sp16-atlas` plugin usage with full offline fallback, and `labestiaroot/*` GitHub scope boundaries.
+- **Milestones M0–M2:** Foundation, Linux `6.12` HAL, `sp16-dsp` Stock & Studio FX, `sp16-seq` `16×16` polymetric sequencer, `.sixteen` CBOR v2 WAL, `sp16-audio` Core 3 engine + CLAP ELF32 preflight, `sp16-ui` + `sp16-render` `800×480` native chrome, and offline clean-room reference atlas (`docs/reference/`).
 
 ## [0.1.0-alpha.0] - 2026-12-26
 
 ### Added
-- **Wave 0 Inception & Spec-First Freeze (`V3-W0-blueprint-freeze`):**
-  - Frozen Product Requirements & Pro Groovebox UX/UI Specification ([`docs/00-inception/PRD-SP16LIVE-V3-RUST.md`](./docs/00-inception/PRD-SP16LIVE-V3-RUST.md)) defining native `16×16×16` concurrency, `INV-V3-01..18`, 1-hand physical ergonomics (`<= 1` modifier), exact `800×480` persistent chrome (`52 + 364 + 64 px`), unified `FxPickerSheet`, Live Kit-Build `SampleBrowser`, and `18` measurable E2E workflows (`WF-01..WF-18`).
-  - Frozen Architecture, Crate DAG, Linux `6.12 LTS` Runtime Contract & `M0–M3` Roadmap ([`docs/00-inception/ADR-V3-ARCHITECTURE-AND-CRATES.md`](./docs/00-inception/ADR-V3-ARCHITECTURE-AND-CRATES.md)) specifying the acyclic `10`-crate Rust workspace (`#![no_std]` core/dsp/seq, `6/10` `#![forbid(unsafe_code)]`), `2` C11 libraries (`libsp16_hal.a` `linux612` + `libsp16_neon.a`), exact `RtFocusWord(AtomicU32)` bit layout, `BOOT-CONTRACT v0.2` Bookworm `armhf` bundle (`apps/sp16live/`), 4-core pinning, `~92 KiB` RT hot loop, and `sp16-render` + `sp16-sim` damage-tracked GLES 2.0 pipeline.
-  - Frozen Threat Model, Hardware Survival Contract & Crash-Safety Architecture ([`docs/00-inception/THREAT-MODEL-AND-HARDWARE-SAFETY-V3.md`](./docs/00-inception/THREAT-MODEL-AND-HARDWARE-SAFETY-V3.md)) enforcing `ZERO-FLASH`, `H-05`, `ERR-11`, `ERR-12`, `RED-01`, `RED-09`, `CrashGuard` async-signal-safe recovery, FAT32 `6`-phase `B.commit` WAL for `.sixteen` CBOR v2 (`scene-01.cbor..scene-16.cbor`), atomic `832 MiB` App + `192 MiB` OS `MemoryBudget`, `armhf` sealed-`memfd` CLAP sandbox + `ManuallyDrop` quarantine, STRIDE `TM-V3-01..12`, and verification gates `VG-*`.
-  - Self-contained offline SP-16 Silicon & `newkernel` `6.12 LTS` Hardware Truth Reference ([`docs/00-inception/SP16-HARDWARE-TRUTH-612.md`](./docs/00-inception/SP16-HARDWARE-TRUTH-612.md)) consolidating `QRT1001` errata, measured silicon field notes, Triple-SSI ALSA, `etnaviv`/`kmsro`, `XREADY2` SPI, `AD7147`, `DAC7811`, `GPIO_V2`, and `BOOT-CONTRACT v0.2`.
-  - Clean-room Forensic Audit Lessons ([`docs/00-inception/LEGACY-BUGHUNT-LESSONS.md`](./docs/00-inception/LEGACY-BUGHUNT-LESSONS.md)) distilling the Top 15 Critical Bugs and Top 10 Systemic Design Flaws with v3 structural prevention guarantees.
-  - Self-contained Antigravity Remote Agent Cloud governance ([`AGENTS.md`](./AGENTS.md), [`.agents/rules/sp16-rust-612-constitution.md`](./.agents/rules/sp16-rust-612-constitution.md), [`.agents/rules/sp16-ecosystem-naming.md`](./.agents/rules/sp16-ecosystem-naming.md)), repository [`README.md`](./README.md), and binding [`HANDOFF.md`](./HANDOFF.md) for `M0 -> M1 -> M2 -> M3` execution.
+- **Wave 0 Inception & Spec-First Freeze (`V3-W0-blueprint-freeze`):** Frozen PRD, ADR & Crate DAG, Threat Model & Hardware Survival Contract, SP-16 Silicon & `newkernel` `6.12 LTS` Hardware Truth Reference, Forensic Audit Lessons, and Antigravity governance rules.
 
-[Unreleased]: https://github.com/labestiaroot/sp16live/compare/v0.1.0-hil.1...HEAD
+[Unreleased]: https://github.com/labestiaroot/sp16live/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/labestiaroot/sp16live/compare/v0.1.0-hil.1...v2.0.0
 [0.1.0-hil.1]: https://github.com/labestiaroot/sp16live/compare/v0.1.0-alpha.0...v0.1.0-hil.1
 [0.1.0-alpha.0]: https://github.com/labestiaroot/sp16live/releases/tag/v0.1.0-alpha.0

@@ -22,9 +22,9 @@ env:
 
 jobs:
   lint-and-policy:
-    name: Lint, Format, no_std & Hygiene
+    name: Lint, Format, no_std, rt-audit & Hygiene
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
 
@@ -46,11 +46,14 @@ jobs:
       - name: Run Clippy across workspace
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Run Clippy with sp16-audio/rt-audit feature enabled
+        run: cargo clippy --workspace --all-targets --features sp16-audio/rt-audit -- -D warnings
+
   host-test-and-coverage:
-    name: Host Tests, Coverage & Smoke
+    name: Host Tests, rt-audit, Coverage & W2G Smoke
     needs: lint-and-policy
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -63,16 +66,29 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run workspace tests with LLVM coverage
-        run: cargo llvm-cov --workspace --lcov --output-path lcov.info --summary-only
+        run: |
+          ulimit -c 0
+          cargo llvm-cov --workspace --lcov --output-path lcov.info --summary-only
+
+      - name: Run sp16-audio RT zero-allocation audit tests
+        run: |
+          ulimit -c 0
+          cargo test -p sp16-audio --features rt-audit
 
       - name: Build host binaries
         run: cargo build -p sp16-app --bin sp16live -p sp16-sim --bin sp16-sim
 
       - name: Run sp16live --self-check
-        run: ./target/debug/sp16live --self-check
+        run: |
+          ulimit -c 0
+          ./target/debug/sp16live --self-check
 
-      - name: Run sp16-sim --headless-smoke
-        run: ./target/debug/sp16-sim --headless-smoke
+      - name: Run sp16-sim --headless-smoke (800x480 PNGs + W2G report)
+        run: |
+          ulimit -c 0
+          mkdir -p dist/sim-artifacts
+          ./target/debug/sp16-sim --headless-smoke --out-dir dist/sim-artifacts
+          ls -la dist/sim-artifacts
 
       - name: Upload LCOV coverage artifact
         uses: actions/upload-artifact@v4
@@ -81,6 +97,16 @@ jobs:
           path: lcov.info
           if-no-files-found: error
           retention-days: 7
+
+      - name: Upload sp16-sim 800x480 PNG renders & W2G JSON report
+        uses: actions/upload-artifact@v4
+        with:
+          name: sp16-sim-w2g-artifacts
+          path: |
+            dist/sim-artifacts/*.png
+            dist/sim-artifacts/w2g-v1-report.json
+          if-no-files-found: error
+          retention-days: 14
 
   armhf-cross-and-qemu:
     name: ARMv7 armhf Cross-Build & QEMU Parity
@@ -118,10 +144,14 @@ jobs:
         run: bash scripts/verify-armhf-elf.sh target/armv7-unknown-linux-gnueabihf/release/sp16live
 
       - name: Execute sp16live --self-check under QEMU
-        run: qemu-arm -L /usr/arm-linux-gnueabihf target/armv7-unknown-linux-gnueabihf/release/sp16live --self-check
+        run: |
+          ulimit -c 0
+          qemu-arm -L /usr/arm-linux-gnueabihf target/armv7-unknown-linux-gnueabihf/release/sp16live --self-check
 
       - name: Run ARMv7 NEON & no_std crate tests under QEMU
-        run: cargo test --target armv7-unknown-linux-gnueabihf -p sp16-core -p sp16-dsp -p sp16-hal-sys -p sp16-seq
+        run: |
+          ulimit -c 0
+          cargo test --target armv7-unknown-linux-gnueabihf -p sp16-core -p sp16-dsp -p sp16-hal-sys -p sp16-seq
 
       - name: Upload sp16live-armhf binary artifact
         uses: actions/upload-artifact@v4
@@ -161,6 +191,7 @@ jobs:
       - name: Stage self-contained apps/sp16live bundle and build archives
         run: |
           set -euo pipefail
+          ulimit -c 0
           chmod 0755 dist/bin/sp16live
           bash scripts/package-bundle.sh \
             dist/bin/sp16live \

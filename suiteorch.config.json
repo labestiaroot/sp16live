@@ -1,0 +1,80 @@
+{
+  "$schema": "../TheOrchestratorSuite/schemas/suiteorch-config.schema.json",
+  "schemaVersion": "1.0.0",
+  "projectName": "sp16live",
+  "workspaceId": "sp16live",
+  "enforceSoD": true,
+  "enforceZeroTouchOrchestrator": true,
+  "coreDirs": [
+    "crates",
+    "native",
+    "packaging"
+  ],
+  "uiDirs": [
+    "crates/sp16-ui",
+    "crates/sp16-render"
+  ],
+  "testDirs": [
+    "tests"
+  ],
+  "docDirs": [
+    "docs",
+    ".agents"
+  ],
+  "orchestration": {
+    "defaultEngine": "auto",
+    "quotaProfile": "balanced",
+    "enforceTreeTopology": "fanout",
+    "maxSubagentChainDepth": 3
+  },
+  "opencodeOffload": {
+    "enabled": true,
+    "enforceFirstPass": true,
+    "firstPassRecencyMs": 1800000,
+    "modeDefault": "plan",
+    "model": "auto",
+    "fallbackModel": "auto",
+    "billing": {
+      "plan": "go",
+      "allowConsoleCredits": false
+    },
+    "budget": {
+      "maxUsdPerMtok": 5.0,
+      "heavyMaxUsdPerMtok": 5.0,
+      "criticalMaxUsdPerMtok": 10.0,
+      "heavyMaxQuotaPctPerMtok": 10.0,
+      "criticalMaxQuotaPctPerMtok": 60.0,
+      "quotaConservePct": 80,
+      "quotaFreeOnlyPct": 95,
+      "quotaConserveHeavyMaxPct": 2.0,
+      "quotaConserveStandardMaxPct": 0.5
+    },
+    "tiers": {
+      "eco": 0.6,
+      "standard": 3.0,
+      "premium": 10.0
+    },
+    "taskByRole": {
+      "docs-architect": "light",
+      "technical-writer": "light",
+      "project-investigator": "light",
+      "qa-coverage-auditor": "light",
+      "qa-test-engineer": "standard",
+      "dev-backend": "heavy",
+      "dev-frontend": "heavy",
+      "dev-persistence": "heavy",
+      "dev-security": "heavy",
+      "dev-core-hardener": "heavy",
+      "qa-mutation-auditor": "heavy"
+    },
+    "modelCacheTtlMs": 900000,
+    "goUsageCacheTtlMs": 30000,
+    "timeoutMs": 600000,
+    "fallbackTimeoutMs": 900000,
+    "idleTimeoutMs": 180000,
+    "useStandalone": false,
+    "maxNormalFallbacks": 3,
+    "rotateFreeModels": true,
+    "excludePatterns": ["nemotron-3.5-super-vl-free"]
+  }
+}

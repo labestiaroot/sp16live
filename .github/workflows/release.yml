@@ -1,0 +1,207 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v2.0.0 or v0.1.0-hil.2)"
+        required: true
+        type: string
+      publish:
+        description: "Create/update a GitHub Release on workflow_dispatch"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  build-and-release:
+    name: Build, Verify & Release (Linux 6.12 armhf)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+      CC_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-gcc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag & semver
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${INPUT_TAG}"
+          fi
+          case "${TAG}" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *)
+              echo "Invalid release tag '${TAG}' (expected vMAJOR.MINOR.PATCH...)" >&2
+              exit 1
+              ;;
+          esac
+          SEMVER="${TAG#v}"
+          IS_PRERELEASE="false"
+          case "${SEMVER}" in
+            *-*) IS_PRERELEASE="true" ;;
+          esac
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "semver=${SEMVER}" >> "${GITHUB_OUTPUT}"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "${GITHUB_OUTPUT}"
+          echo "archive_base=sp16live-${TAG}-armhf-612" >> "${GITHUB_OUTPUT}"
+
+      - name: Run static hygiene & hardware safety gate
+        run: bash scripts/check-hygiene.sh
+
+      - name: Install armhf cross toolchain, runtime sysroot & QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-arm-linux-gnueabihf \
+            libc6-dev-armhf-cross \
+            libc6-armhf-cross \
+            libgcc-s1-armhf-cross \
+            binutils-arm-linux-gnueabihf \
+            qemu-user
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-gnueabihf
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-armhf
+
+      - name: Build stripped armv7-unknown-linux-gnueabihf release binary
+        run: |
+          ulimit -c 0
+          cargo build --release --target armv7-unknown-linux-gnueabihf -p sp16-app
+
+      - name: Verify armhf ELF ABI & Cortex-A9 constraints
+        run: bash scripts/verify-armhf-elf.sh target/armv7-unknown-linux-gnueabihf/release/sp16live
+
+      - name: Verify sp16live --self-check under QEMU
+        run: |
+          ulimit -c 0
+          qemu-arm -L /usr/arm-linux-gnueabihf target/armv7-unknown-linux-gnueabihf/release/sp16live --self-check
+
+      - name: Package self-contained BOOT-CONTRACT v0.2 bundle & verify under QEMU
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          bash scripts/package-bundle.sh \
+            target/armv7-unknown-linux-gnueabihf/release/sp16live \
+            dist/staging \
+            --version "${{ steps.meta.outputs.semver }}" \
+            --auto-sysroot \
+            --verify-qemu \
+            --archive \
+            --archive-name "${{ steps.meta.outputs.archive_base }}"
+
+          mkdir -p dist/release
+          cp -f "dist/staging/${{ steps.meta.outputs.archive_base }}.tar.gz" \
+            "dist/release/${{ steps.meta.outputs.archive_base }}.tar.gz"
+          cp -f "dist/staging/${{ steps.meta.outputs.archive_base }}.zip" \
+            "dist/release/${{ steps.meta.outputs.archive_base }}.zip"
+          cp -f dist/staging/apps/sp16live/SBOM.spdx.json \
+            dist/release/SBOM.spdx.json
+
+          (
+            cd dist/release
+            LC_ALL=C sha256sum \
+              "${{ steps.meta.outputs.archive_base }}.tar.gz" \
+              "${{ steps.meta.outputs.archive_base }}.zip" \
+              SBOM.spdx.json > SHA256SUMS.txt
+          )
+          cat dist/release/SHA256SUMS.txt
+
+      - name: Upload release workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.archive_base }}
+          path: |
+            dist/release/${{ steps.meta.outputs.archive_base }}.tar.gz
+            dist/release/${{ steps.meta.outputs.archive_base }}.zip
+            dist/release/SHA256SUMS.txt
+            dist/release/SBOM.spdx.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' || inputs.publish == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ARCHIVE_BASE: ${{ steps.meta.outputs.archive_base }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="dist/release-notes.md"
+          {
+            echo "## SP16:LIVE ${TAG} (Mainline Linux 6.12 LTS · armhf)"
+            echo ""
+            echo "Self-contained \`BOOT-CONTRACT v0.2\` runtime bundle for the Pioneer DJ TORAIZ SP-16 running Mainline Linux 6.12 LTS (\`labestiaroot/newkernel\` + \`sp16boot\`)."
+            echo ""
+            echo "### Release Assets"
+            echo "- \`${ARCHIVE_BASE}.tar.gz\` — Self-contained \`apps/sp16live/\` bundle (stripped \`armhf\` binary + Bookworm runtime libs + \`app.ini\` + \`launch.sh\` + \`alsa.conf\` + SBOM)"
+            echo "- \`${ARCHIVE_BASE}.zip\` — Same bundle for Windows USB staging"
+            echo "- \`SHA256SUMS.txt\` — Deterministic SHA-256 checksums for all release assets"
+            echo "- \`SBOM.spdx.json\` — SPDX 2.3 Software Bill of Materials"
+            echo ""
+            echo "### Verification"
+            echo "- \`scripts/check-hygiene.sh\`: PASS"
+            echo "- \`scripts/verify-armhf-elf.sh\`: PASS (ELF32 ARM, hard-float VFPv3, zero Cortex-A9 hw-div)"
+            echo "- \`qemu-arm --self-check\`: PASS (12/12 hardware-safety invariants)"
+            echo "- \`scripts/package-bundle.sh --auto-sysroot --verify-qemu\`: PASS (isolated bundled \`ld-linux-armhf.so.3\`)"
+            echo ""
+            echo "### \`SHA256SUMS.txt\`"
+            echo '```text'
+            cat dist/release/SHA256SUMS.txt
+            echo '```'
+          } > "${NOTES_FILE}"
+
+          PRERELEASE_FLAG=()
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            PRERELEASE_FLAG+=(--prerelease)
+          fi
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "dist/release/${ARCHIVE_BASE}.tar.gz" \
+              "dist/release/${ARCHIVE_BASE}.zip" \
+              dist/release/SHA256SUMS.txt \
+              dist/release/SBOM.spdx.json \
+              --clobber
+            gh release edit "${TAG}" \
+              "${PRERELEASE_FLAG[@]}" \
+              --title "SP16:LIVE ${TAG} (Linux 6.12 armhf)" \
+              --notes-file "${NOTES_FILE}"
+          else
+            gh release create "${TAG}" \
+              "dist/release/${ARCHIVE_BASE}.tar.gz" \
+              "dist/release/${ARCHIVE_BASE}.zip" \
+              dist/release/SHA256SUMS.txt \
+              dist/release/SBOM.spdx.json \
+              "${PRERELEASE_FLAG[@]}" \
+              --title "SP16:LIVE ${TAG} (Linux 6.12 armhf)" \
+              --target "${GITHUB_SHA}" \
+              --notes-file "${NOTES_FILE}"
+          fi
