@@ -984,6 +984,16 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
         browser_utility::render_sidechain_source_popup(&mut b, ui);
     } else if ui.strip_param_popup_open {
         browser_utility::render_strip_param_popup(&mut b, ui);
+    } else if ui.copy_popup.is_some() {
+        browser_utility::render_copy_target_popup(&mut b, ui);
+    } else if ui.track_type_popup_open {
+        browser_utility::render_track_type_popup(&mut b, ui);
+    } else if ui.slice_grid_popup_open {
+        browser_utility::render_slice_grid_popup(&mut b, ui);
+    } else if ui.motion_param_popup_open {
+        browser_utility::render_motion_param_popup(&mut b, ui);
+    } else if ui.progress_modal.is_some() {
+        browser_utility::render_progress_modal(&mut b, ui);
     } else if ui.confirm_dialog.is_some() {
         browser_utility::render_confirm_dialog_popup(&mut b, ui);
     } else if let Some(modal) = snap.active_modal() {
@@ -1012,6 +1022,11 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
         || ui.scale_popup_open
         || ui.sidechain_popup_open
         || ui.strip_param_popup_open
+        || ui.copy_popup.is_some()
+        || ui.track_type_popup_open
+        || ui.slice_grid_popup_open
+        || ui.motion_param_popup_open
+        || ui.progress_modal.is_some()
         || ui.confirm_dialog.is_some()
         || ui.toast_message.is_some()
         || snap.fx_picker.open;

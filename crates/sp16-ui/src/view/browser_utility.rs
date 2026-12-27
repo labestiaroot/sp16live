@@ -9,7 +9,9 @@ use sp16_model::{
     MIN_LED_DIMMER,
 };
 
-use crate::msg::{DragKind, KeyboardTarget, UiState, UtilityStorageSubView, KEYBOARD_QUICK_TAGS};
+use crate::msg::{
+    DragKind, KeyboardTarget, UiState, UtilityStorageSubView, WaveSliceMode, KEYBOARD_QUICK_TAGS,
+};
 use crate::theme::{
     rack_color, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED, BG_CANVAS, BG_CARD_SEL,
     BG_GRAPH, BG_MODAL, BG_MODAL_SCRIM, BORDER_HAIRLINE, BORDER_STRONG, SHADOW_MODAL, SURFACE_2,
@@ -2832,4 +2834,292 @@ pub(crate) fn render_confirm_dialog_popup(b: &mut PlanBuilder, ui: &UiState) {
         TEXT_PRIMARY,
     );
     b.add_target(confirm_rect, UiMsg::AcceptConfirmDialog);
+}
+
+// ===========================================================================
+// 8. PR #7 Floating Popups: COPY TARGET, TRACK TYPE, SLICE GRID,
+//    ADD MOTION PARAMETER & PROGRESS MODAL
+// ===========================================================================
+const TRACK_TYPE_LABELS: [&str; 5] = ["SAMPLE", "THRU", "MIDI", "AS-1", "CLAP INSTRUMENT"];
+const SLICE_GRID_LABELS: [&str; 6] = [
+    "4 SLICES",
+    "8 SLICES",
+    "16 SLICES",
+    "32 SLICES",
+    "64 SLICES",
+    "TRANSIENT AUTO",
+];
+const MOTION_PARAM_LABELS: [&str; 8] = [
+    "LEVEL",
+    "PAN",
+    "PITCH",
+    "CUTOFF",
+    "RESONANCE",
+    "AMP DECAY",
+    "SEND A",
+    "SEND B",
+];
+
+fn clear_modal_surfaces(b: &mut PlanBuilder) {
+    b.touch_targets.clear();
+    b.hit_targets.clear();
+    b.compact_hit_targets.clear();
+    b.drag_targets.clear();
+    b.fill(RectI16::FULL_SCREEN, PRESET_MODAL_SCRIM);
+    b.add_target(RectI16::new(0, BODY_Y, SCREEN_W, BODY_H), UiMsg::NoOp);
+}
+
+pub(crate) fn render_copy_target_popup(b: &mut PlanBuilder, ui: &UiState) {
+    let Some(kind) = ui.copy_popup else {
+        return;
+    };
+    clear_modal_surfaces(b);
+
+    // Centered floating modal (x=140..660, y=72..408).
+    let modal = RectI16::new(140, 72, 520, 336);
+    b.shadow(modal, 5, 10, SHADOW_MODAL);
+    b.fill_rounded(modal, 5, BG_MODAL);
+    b.fill(RectI16::new(141, 74, 518, 40), SURFACE_2);
+    b.fill(RectI16::new(141, 72, 518, 2), ACCENT_BLUE);
+    b.fill(RectI16::new(140, 114, 520, 1), BORDER_HAIRLINE);
+    b.stroke_rounded(modal, 5, 1, BORDER_STRONG);
+
+    b.styled_text(
+        RectI16::new(160, 84, 320, 20),
+        kind.title(),
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Left,
+        TEXT_PRIMARY,
+    );
+    let close_rect = RectI16::new(604, 76, 44, 40);
+    b.styled_text(
+        close_rect,
+        "X",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Center,
+        TEXT_SECONDARY,
+    );
+    b.add_target(close_rect, UiMsg::CloseCopyPopup);
+
+    for idx in 0..16usize {
+        let col = idx % 4;
+        let row = idx / 4;
+        let pad = RectI16::new(152 + (col as i16) * 128, 124 + (row as i16) * 68, 112, 54);
+        b.fill_rounded(pad, 4, SURFACE_2);
+        b.stroke_rounded(pad, 4, 1, BORDER_HAIRLINE);
+        b.fill_rounded(
+            RectI16::new(pad.x + 1, pad.y + 1, pad.w.saturating_sub(2), 5),
+            2,
+            rack_color(idx),
+        );
+        b.styled_text(
+            RectI16::new(pad.x + 4, pad.y + 22, pad.w.saturating_sub(8), 20),
+            format!("{}{:02}", kind.prefix(), idx + 1),
+            UiTextStyle::BodyStrong,
+            UiTextAlign::Center,
+            TEXT_PRIMARY,
+        );
+        b.add_target(pad, UiMsg::SelectCopyDestination(idx as u8));
+    }
+
+    b.styled_text(
+        RectI16::new(160, 388, 480, 14),
+        "Tap a destination slot · BACK closes",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+}
+
+pub(crate) fn render_track_type_popup(b: &mut PlanBuilder, _ui: &UiState) {
+    clear_modal_surfaces(b);
+
+    // Centered floating vertical picker (x=200..600, y=80..400).
+    let modal = RectI16::new(200, 80, 400, 320);
+    b.shadow(modal, 5, 10, SHADOW_MODAL);
+    b.fill_rounded(modal, 4, BG_MODAL);
+    b.fill(RectI16::new(201, 82, 398, 40), SURFACE_2);
+    b.fill(RectI16::new(201, 80, 398, 2), ACCENT_BLUE);
+    b.fill(RectI16::new(200, 122, 400, 1), BORDER_HAIRLINE);
+    b.stroke_rounded(modal, 4, 1, BORDER_STRONG);
+
+    b.styled_text(
+        RectI16::new(218, 92, 280, 20),
+        "TRACK TYPE",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Left,
+        TEXT_PRIMARY,
+    );
+    let close_rect = RectI16::new(548, 86, 44, 40);
+    b.styled_text(
+        close_rect,
+        "X",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Center,
+        TEXT_SECONDARY,
+    );
+    b.add_target(close_rect, UiMsg::CloseTrackTypePopup);
+
+    for (row, label) in TRACK_TYPE_LABELS.iter().enumerate() {
+        let y = 134 + (row as i16) * 44;
+        draw_popup_list_row(
+            b,
+            RectI16::new(212, y, 376, 36),
+            label,
+            row == 0,
+            row % 2 == 1,
+            UiMsg::SelectTrackType(row as u8),
+        );
+    }
+}
+
+pub(crate) fn render_slice_grid_popup(b: &mut PlanBuilder, ui: &UiState) {
+    clear_modal_surfaces(b);
+
+    // Centered floating vertical picker (x=200..600, y=64..408).
+    let modal = RectI16::new(200, 64, 400, 344);
+    b.shadow(modal, 5, 10, SHADOW_MODAL);
+    b.fill_rounded(modal, 4, BG_MODAL);
+    b.fill(RectI16::new(201, 66, 398, 40), SURFACE_2);
+    b.fill(RectI16::new(201, 64, 398, 2), ACCENT_BLUE);
+    b.fill(RectI16::new(200, 106, 400, 1), BORDER_HAIRLINE);
+    b.stroke_rounded(modal, 4, 1, BORDER_STRONG);
+
+    b.styled_text(
+        RectI16::new(218, 76, 280, 20),
+        "SLICE GRID",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Left,
+        TEXT_PRIMARY,
+    );
+    let close_rect = RectI16::new(548, 70, 44, 40);
+    b.styled_text(
+        close_rect,
+        "X",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Center,
+        TEXT_SECONDARY,
+    );
+    b.add_target(close_rect, UiMsg::CloseSliceGridPopup);
+
+    let selected = match ui.wave_slice_mode {
+        WaveSliceMode::Grid => match ui.wave_slice_count {
+            4 => 0usize,
+            8 => 1,
+            16 => 2,
+            32 => 3,
+            64 => 4,
+            _ => usize::MAX,
+        },
+        WaveSliceMode::Transient => 5,
+        WaveSliceMode::Manual => usize::MAX,
+    };
+    for (row, label) in SLICE_GRID_LABELS.iter().enumerate() {
+        let y = 118 + (row as i16) * 40;
+        draw_popup_list_row(
+            b,
+            RectI16::new(212, y, 376, 36),
+            label,
+            row == selected,
+            row % 2 == 1,
+            UiMsg::SelectSliceGridCount(row as u8),
+        );
+    }
+
+    b.styled_text(
+        RectI16::new(218, 378, 364, 14),
+        "Tap a grid count · BACK closes",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+}
+
+pub(crate) fn render_motion_param_popup(b: &mut PlanBuilder, ui: &UiState) {
+    clear_modal_surfaces(b);
+
+    // Centered floating vertical picker (x=200..600, y=58..406).
+    let modal = RectI16::new(200, 58, 400, 348);
+    b.shadow(modal, 5, 10, SHADOW_MODAL);
+    b.fill_rounded(modal, 4, BG_MODAL);
+    b.fill(RectI16::new(201, 60, 398, 40), SURFACE_2);
+    b.fill(RectI16::new(201, 58, 398, 2), ACCENT_BLUE);
+    b.fill(RectI16::new(200, 100, 400, 1), BORDER_HAIRLINE);
+    b.stroke_rounded(modal, 4, 1, BORDER_STRONG);
+
+    b.styled_text(
+        RectI16::new(218, 70, 320, 20),
+        "ADD MOTION PARAMETER",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Left,
+        TEXT_PRIMARY,
+    );
+    let close_rect = RectI16::new(548, 64, 44, 40);
+    b.styled_text(
+        close_rect,
+        "X",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Center,
+        TEXT_SECONDARY,
+    );
+    b.add_target(close_rect, UiMsg::CloseMotionParamPopup);
+
+    let selected = usize::from(ui.seq_motion_lane);
+    for (row, label) in MOTION_PARAM_LABELS.iter().enumerate() {
+        let y = 108 + (row as i16) * 36;
+        draw_popup_list_row(
+            b,
+            RectI16::new(212, y, 376, 32),
+            label,
+            row == selected,
+            row % 2 == 1,
+            UiMsg::AddMotionParam(row as u8),
+        );
+    }
+}
+
+pub(crate) fn render_progress_modal(b: &mut PlanBuilder, ui: &UiState) {
+    let Some((title, pct)) = ui.progress_modal.as_ref() else {
+        return;
+    };
+    let pct = (*pct).min(100);
+    clear_modal_surfaces(b);
+
+    // Compact centered floating card (x=190..610, y=168..312).
+    let modal = RectI16::new(190, 168, 420, 144);
+    b.shadow(modal, 5, 10, SHADOW_MODAL);
+    b.fill_rounded(modal, 5, BG_MODAL);
+    b.fill(RectI16::new(191, 168, 418, 2), ACCENT_BLUE);
+    b.stroke_rounded(modal, 5, 1, BORDER_STRONG);
+
+    b.styled_text(
+        RectI16::new(210, 186, 380, 20),
+        title.as_str(),
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Left,
+        TEXT_PRIMARY,
+    );
+
+    let bar_rect = RectI16::new(210, 224, 380, 18);
+    b.fill_rounded(bar_rect, 6, SURFACE_3);
+    let fill_w = (u32::from(bar_rect.w) * u32::from(pct) / 100) as u16;
+    if fill_w > 0 {
+        let radius = ((fill_w / 2).min(6)) as u8;
+        b.fill_rounded(RectI16::new(210, 224, fill_w, 18), radius, ACCENT_BLUE);
+    }
+
+    b.styled_text(
+        RectI16::new(210, 256, 380, 22),
+        format!("{pct}%"),
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Center,
+        TEXT_PRIMARY,
+    );
+    b.styled_text(
+        RectI16::new(210, 284, 380, 14),
+        "WORKING",
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        TEXT_MUTED,
+    );
 }
