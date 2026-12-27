@@ -3255,6 +3255,16 @@ fn clap_presets_dir(data_dir: &Path, plugin_id: &str) -> PathBuf {
     data_dir.join("presets").join("clap").join(plugin_id)
 }
 
+fn focused_track_fx_target(model: &AppModel) -> FxSlotTarget {
+    let rack = model.focus().focused_rack;
+    let track = model.focus().selected_track;
+    let slot = model
+        .track(rack, track)
+        .selected_fx_slot
+        .min(TRACK_FX_SLOT_COUNT as u8 - 1);
+    FxSlotTarget::Track { rack, track, slot }
+}
+
 #[allow(dead_code)]
 fn refresh_fx_presets(model: &mut AppModel, data_dir: &Path, fx_id: &str) {
     let dir = fx_presets_dir(data_dir, fx_id);
@@ -3282,6 +3292,119 @@ fn save_fx_preset_to_disk(data_dir: &Path, preset: &FxPreset) -> Result<PathBuf,
     let fx_id = preset.descriptor.raw().to_string();
     let dir = fx_presets_dir(data_dir, &fx_id);
     PresetStore::save_preset(&dir, preset).map_err(|e| format!("{e:?}"))
+}
+
+fn finish_live_preset_load(
+    data_dir: &Path,
+    model: &mut AppModel,
+    ui_state: &mut UiState,
+    target: FxSlotTarget,
+    entry: Option<sp16_model::PresetEntry>,
+) {
+    let Some(entry) = entry else {
+        return;
+    };
+    let fx_id = entry.descriptor.raw().to_string();
+    match load_and_apply_fx_preset(data_dir, model, &fx_id, &entry.filename, target) {
+        Ok(()) => {
+            ui_state.toast_message = Some(format!("PRESET LOADED: {}", entry.name));
+            ui_state.toast_kind = 1;
+        }
+        Err(_) => {
+            ui_state.toast_message = Some(format!("PRESET LOAD FAILED: {}", entry.name));
+            ui_state.toast_kind = 2;
+        }
+    }
+}
+
+fn finish_live_preset_save(
+    data_dir: &Path,
+    model: &mut AppModel,
+    ui_state: &mut UiState,
+    target: FxSlotTarget,
+) {
+    let Some(slot) = model.fx_slot(target).copied() else {
+        return;
+    };
+    let Some(descriptor) = slot.descriptor else {
+        ui_state.toast_message = Some("NO FX IN SLOT".to_owned());
+        ui_state.toast_kind = 2;
+        return;
+    };
+    let selected = ui_state.preset_selected_idx;
+    let (name, category) = if selected == 0 {
+        ("INIT".to_owned(), "FACTORY".to_owned())
+    } else if let Some(entry) = model.fx_presets().get(selected - 1) {
+        (entry.name.clone(), entry.category.clone())
+    } else {
+        ("USER PRESET".to_owned(), "USER".to_owned())
+    };
+    let mut preset = FxPreset::new(name.clone(), category, descriptor, slot.params);
+    if let Some(clap) = model.clap_slot(target).cloned() {
+        preset = preset.with_clap_state(clap.plugin_id, clap.opaque_state);
+    }
+    match save_fx_preset_to_disk(data_dir, &preset) {
+        Ok(_) => {
+            let fx_id = descriptor.raw().to_string();
+            refresh_fx_presets(model, data_dir, &fx_id);
+            ui_state.toast_message = Some(format!("PRESET SAVED: {name}"));
+            ui_state.toast_kind = 1;
+        }
+        Err(_) => {
+            ui_state.toast_message = Some("PRESET SAVE FAILED".to_owned());
+            ui_state.toast_kind = 3;
+        }
+    }
+}
+
+const TAP_TEMPO_MIN_INTERVAL_MS: u64 = 200;
+const TAP_TEMPO_MAX_INTERVAL_MS: u64 = 2_000;
+
+fn tap_tempo_bpm_x100(interval_ms: u64) -> Option<u16> {
+    if !(TAP_TEMPO_MIN_INTERVAL_MS..=TAP_TEMPO_MAX_INTERVAL_MS).contains(&interval_ms) {
+        return None;
+    }
+    let bpm_x100 = (6_000_000u64 + interval_ms / 2) / interval_ms;
+    if (2_000..=30_000).contains(&bpm_x100) {
+        Some(bpm_x100 as u16)
+    } else {
+        None
+    }
+}
+
+fn apply_live_tempo_feedback(
+    ui_msg: Option<&UiMsg>,
+    model: &mut AppModel,
+    ui_state: &mut UiState,
+    now_ms: u64,
+    last_tap_ms: &mut Option<u64>,
+) {
+    match ui_msg {
+        Some(UiMsg::TapTempo) => {
+            if let Some(prev) = *last_tap_ms {
+                let delta_ms = now_ms.saturating_sub(prev);
+                if let Some(bpm_x100) = tap_tempo_bpm_x100(delta_ms) {
+                    model.dispatch(Command::SetBpmX100(bpm_x100));
+                    ui_state.toast_message = Some(format!(
+                        "TAP TEMPO · {:.1} BPM",
+                        f32::from(bpm_x100) / 100.0
+                    ));
+                    ui_state.toast_kind = 1;
+                } else {
+                    ui_state.toast_message = Some("TAP TEMPO · TAP AGAIN".to_owned());
+                    ui_state.toast_kind = 0;
+                }
+            } else {
+                ui_state.toast_message = Some("TAP TEMPO · TAP AGAIN".to_owned());
+                ui_state.toast_kind = 0;
+            }
+            *last_tap_ms = Some(now_ms);
+        }
+        Some(UiMsg::AdjustBpm(_)) | Some(UiMsg::SetBpmX100(_)) => {
+            *last_tap_ms = None;
+        }
+        _ => {}
+    }
 }
 
 #[allow(dead_code)]
@@ -4776,6 +4899,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
     let mut offrt_bpm = OffRtBpmAnalyzer::new();
     let mut audio_beat_sync = AudioBeatSync::new();
     let mut clap_gui_bridge = sp16_audio::ClapGuiBridge::new(320, 240);
+    let mut last_tap_tempo_ms: Option<u64> = None;
     let loop_start = Instant::now();
 
     // In headless-live mode, engage playback on frame 0 so Core 3 renders live Starter Kit audio
@@ -4881,9 +5005,73 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
         // F. Drain incoming Core 2 (`panel-io`) events and execute all `UiEffects`!
         let mount_point_str = opts.data_dir.to_string_lossy().into_owned();
         while let Ok(ev) = ui_rx.try_recv() {
-            let is_browser_load = matches!(ev, Core2Event::Ui(UiMsg::BrowserLoadSelected));
-            let is_browser_preview = matches!(ev, Core2Event::Ui(UiMsg::ToggleBrowserPreview));
+            let (is_browser_load, is_browser_preview, ui_msg) = match &ev {
+                Core2Event::Ui(msg) => (
+                    matches!(msg, UiMsg::BrowserLoadSelected),
+                    matches!(msg, UiMsg::ToggleBrowserPreview),
+                    Some(msg.clone()),
+                ),
+                _ => (false, false, None),
+            };
+
+            // Refresh real on-disk `.preset` entries when opening the Preset Browser.
+            if matches!(ui_msg.as_ref(), Some(UiMsg::OpenPresetPopup)) {
+                let target = focused_track_fx_target(&model);
+                if let Some(desc) = model.fx_slot(target).and_then(|s| s.descriptor) {
+                    refresh_fx_presets(&mut model, &opts.data_dir, &desc.raw().to_string());
+                }
+            }
+
+            let preset_load_intent = matches!(ui_msg.as_ref(), Some(UiMsg::LoadSelectedPreset))
+                .then(|| {
+                    let target = focused_track_fx_target(&model);
+                    let selected = ui_state.preset_selected_idx;
+                    let entry = if selected > 0 {
+                        model.fx_presets().get(selected - 1).cloned()
+                    } else {
+                        None
+                    };
+                    (target, entry)
+                });
+            let preset_save_target = matches!(ui_msg.as_ref(), Some(UiMsg::SaveSelectedPreset))
+                .then(|| focused_track_fx_target(&model));
+
             let fx = apply_core2_event(ev, &mut model, &mut ui_state);
+
+            if let Some((target, entry)) = preset_load_intent {
+                finish_live_preset_load(&opts.data_dir, &mut model, &mut ui_state, target, entry);
+            }
+            if let Some(target) = preset_save_target {
+                finish_live_preset_save(&opts.data_dir, &mut model, &mut ui_state, target);
+            }
+            apply_live_tempo_feedback(
+                ui_msg.as_ref(),
+                &mut model,
+                &mut ui_state,
+                now_ms,
+                &mut last_tap_tempo_ms,
+            );
+
+            // Immediate Core 3 sync for sidechain route, preset & tempo edits.
+            let needs_immediate_rt_sync = matches!(
+                ui_msg.as_ref(),
+                Some(UiMsg::SelectSidechainSource(_))
+                    | Some(UiMsg::LoadSelectedPreset)
+                    | Some(UiMsg::SaveSelectedPreset)
+                    | Some(UiMsg::TapTempo)
+                    | Some(UiMsg::AdjustBpm(_))
+                    | Some(UiMsg::SetBpmX100(_))
+            );
+            if needs_immediate_rt_sync {
+                bridge.sync_diff(
+                    &model,
+                    &ui_audio_ring,
+                    &audio_ctrl,
+                    &clap_registry,
+                    &shared_dac_target,
+                    headless,
+                );
+            }
 
             if is_browser_load {
                 load_browser_selection_into_audio(

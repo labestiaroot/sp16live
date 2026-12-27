@@ -1740,7 +1740,7 @@ fn render_fx_slot_pane(
     let bar_h: u16 = 26;
     for (i, (lbl, tgt, active)) in scopes.iter().enumerate() {
         b.matte_button(
-            RectI16::new(6 + (i as i16) * 56, bar_y, 52, bar_h),
+            RectI16::new(6 + (i as i16) * 48, bar_y, 44, bar_h),
             *lbl,
             *active,
             UiMsg::OpenFxPicker(*tgt),
@@ -1749,20 +1749,20 @@ fn render_fx_slot_pane(
     for i in 0..3u8 {
         let active = i == slot_idx;
         b.matte_button(
-            RectI16::new(292 + (i as i16) * 44, bar_y, 40, bar_h),
+            RectI16::new(250 + (i as i16) * 42, bar_y, 40, bar_h),
             format!("FX{}", i + 1),
             active,
             UiMsg::SelectTrackFxSlot(i),
         );
     }
     b.matte_button(
-        RectI16::new(424, bar_y, 42, bar_h),
+        RectI16::new(378, bar_y, 42, bar_h),
         "FX4",
         false,
         UiMsg::OpenFxPicker(FxSlotTarget::Master { slot: 3 }),
     );
     b.semantic_button(
-        RectI16::new(472, bar_y, 76, bar_h),
+        RectI16::new(426, bar_y, 70, bar_h),
         if slot.bypassed { "BYPASSED" } else { "BYPASS" },
         slot.bypassed,
         if slot.bypassed {
@@ -1773,17 +1773,28 @@ fn render_fx_slot_pane(
         UiMsg::BypassFxSlot(target),
     );
     b.matte_button(
-        RectI16::new(552, bar_y, 68, bar_h),
+        RectI16::new(500, bar_y, 62, bar_h),
         "PRESET",
         ui.preset_popup_open,
         UiMsg::OpenPresetPopup,
     );
-    b.add_target(RectI16::new(552, bar_y - 1, 68, 40), UiMsg::OpenPresetPopup);
+    b.add_target(RectI16::new(500, bar_y - 1, 62, 40), UiMsg::OpenPresetPopup);
+    let sidechain_active = ui.sidechain_popup_open || trk.sidechain_source.is_some();
+    b.matte_button(
+        RectI16::new(566, bar_y, 60, bar_h),
+        "SC",
+        sidechain_active,
+        UiMsg::OpenSidechainPopup,
+    );
+    b.add_target(
+        RectI16::new(566, bar_y - 1, 60, 40),
+        UiMsg::OpenSidechainPopup,
+    );
     let left_neighbor = if slot_idx > 0 { slot_idx - 1 } else { 2 };
     let right_neighbor = if slot_idx < 2 { slot_idx + 1 } else { 0 };
     for (sx, sw, lbl, slot_a, slot_b) in [
-        (626i16, 80u16, "< SWAP", left_neighbor, slot_idx),
-        (710i16, 84u16, "SWAP >", slot_idx, right_neighbor),
+        (630i16, 80u16, "< SWAP", left_neighbor, slot_idx),
+        (714i16, 80u16, "SWAP >", slot_idx, right_neighbor),
     ] {
         let vis = RectI16::new(sx, bar_y, sw, bar_h);
         b.fill_rounded(vis, 4, SURFACE_2);
