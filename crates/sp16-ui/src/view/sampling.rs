@@ -946,7 +946,7 @@ pub(crate) fn render_fx_buses_body(
     );
     b.styled_text(
         RectI16::new(p6_box.x + 320, p6_box.y + 9, 460, 16),
-        "PIN 133: 0 (DIGITAL SEND/RET)",
+        "ANALOG FILTER · SAFE DIGITAL SEND",
         UiTextStyle::Caption,
         UiTextAlign::Right,
         TEXT_SECONDARY,

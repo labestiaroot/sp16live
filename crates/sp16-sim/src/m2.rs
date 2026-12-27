@@ -906,9 +906,12 @@ fn run_wf16(
     let live_tel = telemetry_from_rt(engine.last_telemetry());
     let p6_plan = view_with_telemetry(&model.snapshot(), &live_tel);
     if !plan_contains_text(&p6_plan, "AFS: R01·T01")
-        || !plan_contains_text(&p6_plan, "PIN 133: 0 (DIGITAL SEND/RET)")
+        || !plan_contains_text(&p6_plan, "ANALOG FILTER · SAFE DIGITAL SEND")
     {
-        return Err("WF-16: FxBuses missing 'AFS: R01·T01' or PIN 133=0 status badge".to_owned());
+        return Err(
+            "WF-16: FxBuses missing 'AFS: R01·T01' or analog filter safe digital send badge"
+                .to_owned(),
+        );
     }
     let colors =
         render_and_capture_png_checked(&p6_plan, out_dir, "wf16-prophet6-afs.png", true, captured)?;

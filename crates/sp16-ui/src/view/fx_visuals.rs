@@ -24,7 +24,7 @@ pub(crate) enum FxVisualKind {
     Eq2,
     Filter,
     Flanger,
-    GainTest,
+    GainTrim,
     Lofi,
     MasterLimiter,
     MultiDelay,
@@ -78,7 +78,7 @@ pub(crate) fn kind_for(desc: Option<FxDescriptorId>) -> FxVisualKind {
         FxDescriptorId::STOCK_VINTAGE_PITCH => FxVisualKind::Vpitch,
         FxDescriptorId::STOCK_AUTO_FILTER => FxVisualKind::AutoFilter,
         FxDescriptorId::STOCK_BEAT_REPEAT => FxVisualKind::DelayBus,
-        FxDescriptorId::STOCK_UTILITY => FxVisualKind::GainTest,
+        FxDescriptorId::STOCK_UTILITY => FxVisualKind::GainTrim,
         FxDescriptorId::STUDIO_EQ => FxVisualKind::StudioEq,
         FxDescriptorId::STUDIO_COMP => FxVisualKind::StudioComp,
         FxDescriptorId::STUDIO_DUCKER => FxVisualKind::Ducker,
@@ -103,7 +103,7 @@ fn kind_label(kind: FxVisualKind) -> &'static str {
         FxVisualKind::Eq2 => "eq2",
         FxVisualKind::Filter => "filter",
         FxVisualKind::Flanger => "flanger",
-        FxVisualKind::GainTest => "gainTest",
+        FxVisualKind::GainTrim => "GAIN TRIM",
         FxVisualKind::Lofi => "lofi",
         FxVisualKind::MasterLimiter => "masterLimiter",
         FxVisualKind::MultiDelay => "multiDelay",
@@ -191,7 +191,7 @@ pub(crate) fn render_fx_visual(
         }
         FxVisualKind::Ducker => render_ducker(b, slot, telemetry, canvas),
         FxVisualKind::Eq2 | FxVisualKind::StudioEq => render_eq(b, slot, telemetry, canvas),
-        FxVisualKind::GainTest => render_gain_test(b, slot, telemetry, canvas),
+        FxVisualKind::GainTrim => render_gain_trim(b, slot, telemetry, canvas),
         FxVisualKind::MultiReverb | FxVisualKind::Reverb => render_reverb(b, slot, canvas),
         FxVisualKind::Plugin => {
             let plugin_name = desc
@@ -643,7 +643,7 @@ fn render_utility(
 }
 
 #[allow(dead_code)]
-fn render_gain_test(
+fn render_gain_trim(
     b: &mut PlanBuilder,
     slot: &FxSlotState,
     telemetry: &TelemetrySnapshot,
@@ -671,7 +671,7 @@ fn render_gain_test(
     );
     b.styled_text(
         RectI16::new(plot.x + 16, plot.y + 110, plot.w - 32, 16),
-        "SINE / NOISE / DC GAIN TEST",
+        "GAIN TRIM · OUTPUT LEVEL",
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
@@ -741,7 +741,7 @@ mod tests {
             (FxVisualKind::Eq2, Some(FxDescriptorId::STUDIO_MID_SIDE_EQ)),
             (FxVisualKind::Filter, Some(FxDescriptorId::STOCK_FILTER)),
             (FxVisualKind::Flanger, Some(FxDescriptorId::STOCK_FLANGER)),
-            (FxVisualKind::GainTest, Some(FxDescriptorId::STOCK_UTILITY)),
+            (FxVisualKind::GainTrim, Some(FxDescriptorId::STOCK_UTILITY)),
             (FxVisualKind::Lofi, Some(FxDescriptorId::STOCK_LOFI_VINYL)),
             (
                 FxVisualKind::MasterLimiter,
