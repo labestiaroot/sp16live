@@ -5,7 +5,8 @@ use sp16_model::{AppSnapshot, FxDescriptorId, FxSlotState};
 use crate::theme::format_ms;
 use crate::theme::{
     with_alpha, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED, BG_GRAPH, BG_METER_TRACK,
-    DSP_COPPER, DSP_COPPER_FILL, GRID_LINE, GRID_ZERO, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    DSP_COPPER, DSP_COPPER_FILL, GRID_LINE, GRID_ZERO, SURFACE_2, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY,
 };
 use crate::view::{fx_descriptor_display_name, PlanBuilder, TelemetrySnapshot};
 use crate::{RectI16, UiTextAlign, UiTextStyle};
@@ -259,6 +260,20 @@ fn render_filter(b: &mut PlanBuilder, slot: &FxSlotState, canvas: RectI16) {
 }
 
 #[allow(dead_code)]
+fn mode_chip(b: &mut PlanBuilder, x: i16, y: i16, w: u16, label: &str, active: bool) {
+    let rect = RectI16::new(x, y, w, 18);
+    b.fill_rounded(rect, 3, if active { BG_GRAPH } else { SURFACE_2 });
+    b.stroke_rounded(rect, 3, 1, if active { ACCENT_BLUE } else { GRID_LINE });
+    b.styled_text(
+        rect,
+        label,
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+    );
+}
+
+#[allow(dead_code)]
 fn render_eq(
     b: &mut PlanBuilder,
     slot: &FxSlotState,
@@ -272,11 +287,27 @@ fn render_eq(
         UiTextAlign::Left,
         TEXT_SECONDARY,
     );
+    mode_chip(
+        b,
+        canvas.x + 12,
+        canvas.y + 22,
+        196,
+        "CH MODE: STEREO | MID/SIDE",
+        true,
+    );
+    mode_chip(
+        b,
+        canvas.x + 216,
+        canvas.y + 22,
+        208,
+        "LOW CUT: OFF | 12 dB | 24 dB",
+        false,
+    );
     let plot = RectI16::new(
         canvas.x + 34,
-        canvas.y + 24,
+        canvas.y + 44,
         canvas.w.saturating_sub(46),
-        canvas.h.saturating_sub(46),
+        canvas.h.saturating_sub(66),
     );
     b.fill_rounded(plot, 3, BG_GRAPH);
     b.stroke_rounded(plot, 3, 1, GRID_LINE);
@@ -388,8 +419,18 @@ fn render_comp(
     canvas: RectI16,
     limiter: bool,
 ) {
-    let panel_y = canvas.y + 24;
-    let panel_h = canvas.h.saturating_sub(34);
+    mode_chip(
+        b,
+        canvas.x + 12,
+        canvas.y + 22,
+        188,
+        "MODE: PEAK | RMS | OPTO",
+        true,
+    );
+    mode_chip(b, canvas.x + 206, canvas.y + 22, 92, "SC FILTER", false);
+    mode_chip(b, canvas.x + 304, canvas.y + 22, 104, "LOOK AHEAD", false);
+    let panel_y = canvas.y + 44;
+    let panel_h = canvas.h.saturating_sub(54);
     let thresh = slot.params[0].clamp(0.1, 0.95);
     let thresh_db = -48.0 + thresh * 48.0;
     let ratio = if limiter {
@@ -593,10 +634,20 @@ fn render_delay(b: &mut PlanBuilder, slot: &FxSlotState, canvas: RectI16, kind: 
     let hi_cut_norm = slot.params[3].clamp(0.10, 1.0);
     let hi_cut_khz = 1.0 + hi_cut_norm * 19.0;
     let mix = slot.params[5].clamp(0.0, 1.0);
+    mode_chip(b, canvas.x + 12, canvas.y + 22, 70, "SYNC", true);
+    mode_chip(
+        b,
+        canvas.x + 88,
+        canvas.y + 22,
+        168,
+        "MODE: DIGITAL | TAPE",
+        false,
+    );
+
     let main_w = canvas.w.saturating_sub(82);
 
     // 1. HI CUT strip
-    let hicut = RectI16::new(canvas.x + 12, canvas.y + 24, main_w, 32);
+    let hicut = RectI16::new(canvas.x + 12, canvas.y + 44, main_w, 32);
     b.fill_rounded(hicut, 3, BG_GRAPH);
     b.stroke_rounded(hicut, 3, 1, GRID_LINE);
     b.styled_text(
@@ -617,9 +668,9 @@ fn render_delay(b: &mut PlanBuilder, slot: &FxSlotState, canvas: RectI16, kind: 
     // 2. Echo-Tap Decay Timeline
     let plot = RectI16::new(
         canvas.x + 12,
-        canvas.y + 62,
+        canvas.y + 82,
         main_w,
-        canvas.h.saturating_sub(74),
+        canvas.h.saturating_sub(94),
     );
     b.fill_rounded(plot, 3, BG_GRAPH);
     b.stroke_rounded(plot, 3, 1, GRID_LINE);
@@ -693,9 +744,9 @@ fn render_delay(b: &mut PlanBuilder, slot: &FxSlotState, canvas: RectI16, kind: 
     // 3. Right-side vertical MIX bar
     let mix_box = RectI16::new(
         plot.right() as i16 + 8,
-        canvas.y + 24,
+        canvas.y + 44,
         54,
-        canvas.h.saturating_sub(36),
+        canvas.h.saturating_sub(56),
     );
     b.fill_rounded(mix_box, 3, BG_GRAPH);
     b.stroke_rounded(mix_box, 3, 1, GRID_LINE);

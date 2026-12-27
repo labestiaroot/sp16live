@@ -1937,6 +1937,24 @@ fn render_fx_slot_pane(
         }
     }
 }
+fn mode_chip(b: &mut PlanBuilder, x: i16, y: i16, w: u16, label: &str, active: bool) {
+    let rect = RectI16::new(x, y, w, 18);
+    b.fill_rounded(rect, 3, if active { BG_CARD_SEL } else { SURFACE_2 });
+    b.stroke_rounded(
+        rect,
+        3,
+        1,
+        if active { ACCENT_BLUE } else { BORDER_HAIRLINE },
+    );
+    b.styled_text(
+        rect,
+        label,
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+    );
+}
+
 fn render_eq_bode_and_fft(
     b: &mut PlanBuilder,
     desc: FxDescriptorId,
@@ -1968,12 +1986,29 @@ fn render_eq_bode_and_fft(
         TEXT_MUTED,
     );
 
+    mode_chip(
+        b,
+        canvas.x + 12,
+        canvas.y + 22,
+        196,
+        "CH MODE: STEREO | MID/SIDE",
+        true,
+    );
+    mode_chip(
+        b,
+        canvas.x + 216,
+        canvas.y + 22,
+        208,
+        "LOW CUT: OFF | 12 dB | 24 dB",
+        false,
+    );
+
     // Plot cavity: bottom <= 390 (strictly <= HEADER_H + 340 = 392)
     let plot = RectI16::new(
         canvas.x + 34,
-        canvas.y + 24,
+        canvas.y + 46,
         canvas.w.saturating_sub(46),
-        canvas.h.saturating_sub(46),
+        canvas.h.saturating_sub(68),
     );
     let mid_y = plot.y + (plot.h as i16 / 2);
 
@@ -2122,8 +2157,19 @@ fn render_dynamics_visualizer(
         TEXT_SECONDARY,
     );
 
-    let panel_y = canvas.y + 24;
-    let panel_h = canvas.h.saturating_sub(34);
+    mode_chip(
+        b,
+        canvas.x + 12,
+        canvas.y + 22,
+        188,
+        "MODE: PEAK | RMS | OPTO",
+        true,
+    );
+    mode_chip(b, canvas.x + 206, canvas.y + 22, 92, "SC FILTER", false);
+    mode_chip(b, canvas.x + 304, canvas.y + 22, 104, "LOOK AHEAD", false);
+
+    let panel_y = canvas.y + 44;
+    let panel_h = canvas.h.saturating_sub(54);
 
     // 1. Left Panel: TRANSFER CURVE (w = 214)
     let sq = RectI16::new(canvas.x + 12, panel_y, 214, panel_h);
@@ -2469,10 +2515,20 @@ fn render_delay_visualizer(
         TEXT_MUTED,
     );
 
+    mode_chip(b, canvas.x + 12, canvas.y + 22, 70, "SYNC", true);
+    mode_chip(
+        b,
+        canvas.x + 88,
+        canvas.y + 22,
+        168,
+        "MODE: DIGITAL | TAPE",
+        false,
+    );
+
     let main_w = canvas.w.saturating_sub(82);
 
     // 1. Top HI CUT low-pass strip (h = 34)
-    let hicut = RectI16::new(canvas.x + 12, canvas.y + 24, main_w, 34);
+    let hicut = RectI16::new(canvas.x + 12, canvas.y + 44, main_w, 34);
     b.fill_rounded(hicut, 3, BG_GRAPH);
     b.stroke_rounded(hicut, 3, 1, BORDER_HAIRLINE);
     b.styled_text(
@@ -2504,12 +2560,12 @@ fn render_delay_visualizer(
         TEXT_SECONDARY,
     );
 
-    // 2. Main Echo-Tap Decay Timeline (y = canvas.y + 64, h = canvas.h - 76)
+    // 2. Main Echo-Tap Decay Timeline (y = canvas.y + 84, h = canvas.h - 96)
     let plot = RectI16::new(
         canvas.x + 12,
-        canvas.y + 64,
+        canvas.y + 84,
         main_w,
-        canvas.h.saturating_sub(76),
+        canvas.h.saturating_sub(96),
     );
     b.fill_rounded(plot, 3, BG_GRAPH);
     b.stroke_rounded(plot, 3, 1, BORDER_HAIRLINE);
@@ -2585,9 +2641,9 @@ fn render_delay_visualizer(
     // 3. Right-side vertical MIX bar (w = 54)
     let mix_box = RectI16::new(
         plot.right() as i16 + 8,
-        canvas.y + 24,
+        canvas.y + 44,
         54,
-        canvas.h.saturating_sub(36),
+        canvas.h.saturating_sub(56),
     );
     b.fill_rounded(mix_box, 3, BG_GRAPH);
     b.stroke_rounded(mix_box, 3, 1, BORDER_HAIRLINE);
