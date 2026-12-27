@@ -1,0 +1,71 @@
+name: Nightly Hardening (RT Soak · ARMv7 NEON · Hygiene · Audit)
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-hardening-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  nightly-hardening:
+    name: RT Soak, ARMv7 NEON QEMU & Security Audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install armhf toolchain & QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-arm-linux-gnueabihf \
+            g++-arm-linux-gnueabihf \
+            libc6-dev-armhf-cross \
+            libstdc++6-armhf-cross \
+            binutils-arm-linux-gnueabihf \
+            qemu-user
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-gnueabihf
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clean-Room Hygiene & Hardware Safety Gate
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          bash scripts/check-hygiene.sh
+
+      - name: 16-Rack RT Zero-Allocation Soak (release + rt-audit)
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          cargo test --release -p sp16-audio --features rt-audit m3_soak_16rack_rt_audit
+
+      - name: ARMv7 Hard-Float Release Build, ELF Verification & QEMU Self-Check
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          cargo build --release --target armv7-unknown-linux-gnueabihf -p sp16-app --bin sp16live
+          bash scripts/verify-armhf-elf.sh target/armv7-unknown-linux-gnueabihf/release/sp16live
+          qemu-arm -L /usr/arm-linux-gnueabihf target/armv7-unknown-linux-gnueabihf/release/sp16live --self-check
+
+      - name: ARMv7 NEON DSP Parity under QEMU
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER="qemu-arm -L /usr/arm-linux-gnueabihf" \
+            cargo test --target armv7-unknown-linux-gnueabihf -p sp16-dsp --lib
+
+      - name: Security Advisory Audit (cargo-audit)
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
