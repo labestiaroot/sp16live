@@ -588,9 +588,10 @@ fn render_src_pane(
         UiTextAlign::Left,
         TEXT_SECONDARY,
     );
+    let total_bars: u8 = 1;
     b.styled_text(
         RectI16::new(seq.x + 450, seq.y + 6, 100, 14),
-        format!("BAR {}/1", telemetry.beat.clamp(1, 4)),
+        format!("BAR {}/{}", telemetry.beat.clamp(1, total_bars), total_bars),
         UiTextStyle::Caption,
         UiTextAlign::Right,
         TEXT_MUTED,
