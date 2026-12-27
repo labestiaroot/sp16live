@@ -165,3 +165,182 @@ pub fn execute_test_fault(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sp16_hal_sys::{
+        crash_guard_format_summary, shutdown_clear, shutdown_requested, shutdown_signal,
+    };
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_next_path(tag: &str) -> Option<(PathBuf, PathBuf)> {
+        let pid = process::id();
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("sp16lifecycle_{tag}_{pid}_{seq}"));
+        if fs::create_dir_all(&dir).is_err() {
+            return None;
+        }
+        let path = dir.join("sp16-next");
+        Some((dir, path))
+    }
+
+    #[test]
+    fn clean_exit_frame_targets_validate_and_assert_hardmute_standby_crc() {
+        for (target, expect_standby) in [("menu", false), ("poweroff", true), ("sp16live", false)] {
+            match build_clean_exit_frame(target) {
+                Ok((sealed, swab, crc)) => {
+                    assert_eq!(sealed[0], sp16_core::PANEL_TX_HEADER);
+                    assert_eq!(sealed[PANEL_TX_HARD_MUTE_IDX], 1);
+                    assert_eq!(
+                        sealed[PANEL_TX_STANDBY_ACK_IDX],
+                        u8::from(expect_standby),
+                        "target {target}"
+                    );
+                    assert_eq!(sealed[PANEL_TX_DIMMER_IDX], SPI_DIMMER_MIN);
+                    assert_eq!(sealed[PANEL_TX_SYNC_IDX], PANEL_TX_SYNC_MARKER);
+                    assert_eq!(u16::from_le_bytes([sealed[124], sealed[125]]), crc);
+                    assert_eq!(
+                        core_crc16_x25(&sealed[..PANEL_CRC_LEN]),
+                        hal_crc16_x25(&sealed[..PANEL_CRC_LEN])
+                    );
+                    assert_eq!(unswab32_rx(&swab), sealed);
+                    for &led in &sealed[1..=PANEL_LED_COUNT] {
+                        assert!(led == 0 && led <= SPI_LED_RGB_MAX);
+                    }
+                }
+                Err(err) => assert_eq!(err, "", "target {target} unexpectedly rejected"),
+            }
+            assert!(is_valid_next_target(target));
+        }
+
+        for bad in ["", "../menu", "MENU", "menu/sub", "reboot.now", "poweroff/"] {
+            assert_eq!(
+                build_clean_exit_frame(bad),
+                Err("invalid BOOT-CONTRACT v0.2 next target"),
+                "bad target {bad:?}"
+            );
+            assert_eq!(
+                execute_clean_exit(bad, "/tmp/sp16-unused"),
+                Err("invalid BOOT-CONTRACT v0.2 next target"),
+                "bad target {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn execute_clean_exit_writes_targets_and_rejects_forbidden_bad_io_paths() {
+        if let Some((dir, next_file)) = temp_next_path("exit") {
+            if let Some(next_str) = next_file.to_str() {
+                match execute_clean_exit("menu", next_str) {
+                    Ok(report) => {
+                        assert!(report.hard_mute);
+                        assert!(!report.standby_ack);
+                        assert_eq!(report.alsa_order, EXPECTED_RED_09_TEARDOWN_ORDER);
+                        assert!(report.frame_crc != 0);
+                    }
+                    Err(err) => assert_eq!(err, "", "menu exit unexpectedly failed"),
+                }
+                assert_eq!(
+                    fs::read_to_string(&next_file).ok().as_deref(),
+                    Some("menu\n")
+                );
+
+                match execute_clean_exit("poweroff", next_str) {
+                    Ok(report) => {
+                        assert!(report.hard_mute);
+                        assert!(report.standby_ack);
+                    }
+                    Err(err) => assert_eq!(err, "", "poweroff exit unexpectedly failed"),
+                }
+                assert_eq!(
+                    fs::read_to_string(&next_file).ok().as_deref(),
+                    Some("poweroff\n")
+                );
+
+                match execute_clean_exit("sp16live", next_str) {
+                    Ok(report) => {
+                        assert!(report.hard_mute);
+                        assert!(!report.standby_ack);
+                    }
+                    Err(err) => assert_eq!(err, "", "chained exit unexpectedly failed"),
+                }
+                assert_eq!(
+                    fs::read_to_string(&next_file).ok().as_deref(),
+                    Some("sp16live\n")
+                );
+
+                // Trailing slash path passes device validation but write rejects it.
+                let trailing = format!("{next_str}/");
+                assert_eq!(
+                    execute_clean_exit("menu", &trailing),
+                    Err("write_next_target rejected invalid argument")
+                );
+
+                // Missing parent directory triggers deterministic I/O failure.
+                let missing = dir.join("missing").join("sp16-next");
+                if let Some(missing_str) = missing.to_str() {
+                    assert_eq!(
+                        execute_clean_exit("menu", missing_str),
+                        Err("write_next_target I/O failure")
+                    );
+                }
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Forbidden device paths and empty paths are rejected before any frame/write.
+        let forbidden = concat!("/dev/", "mtd0");
+        assert_eq!(
+            execute_clean_exit("menu", forbidden),
+            Err("forbidden device path for --next-path")
+        );
+        let forbidden_wdt = concat!("/dev/", "watchdog");
+        assert_eq!(
+            execute_clean_exit("menu", forbidden_wdt),
+            Err("forbidden device path for --next-path")
+        );
+        assert_eq!(
+            execute_clean_exit("menu", ""),
+            Err("invalid --next-path argument")
+        );
+    }
+
+    #[test]
+    fn test_fault_parse_crash_guard_paths_and_summary_signal_helpers() {
+        assert_eq!(TestFaultKind::parse("abort"), Some(TestFaultKind::Abort));
+        assert_eq!(TestFaultKind::parse("panic"), Some(TestFaultKind::Panic));
+        assert_eq!(TestFaultKind::parse(""), None);
+        assert_eq!(TestFaultKind::parse("Abort"), None);
+        assert_eq!(TestFaultKind::parse("segv"), None);
+
+        assert_eq!(
+            execute_test_fault(TestFaultKind::Abort, Some(concat!("/dev/", "mtd0"))),
+            Err("forbidden path for --crash-log")
+        );
+        assert_eq!(
+            execute_test_fault(TestFaultKind::Panic, Some(concat!("/dev/", "watchdog"))),
+            Err("forbidden path for --crash-log")
+        );
+        assert_eq!(
+            execute_test_fault(TestFaultKind::Abort, Some("")),
+            Err("invalid --crash-log path")
+        );
+
+        shutdown_clear();
+        assert!(!shutdown_requested());
+        assert_eq!(shutdown_signal(), 0);
+
+        let mut summary = [0u8; 256];
+        let len = crash_guard_format_summary(11, 3, 0x0123_4567_89ab_cdef, 1_048_576, &mut summary);
+        assert_eq!(
+            core::str::from_utf8(&summary[..len]),
+            Ok("SP16_CRASH sig=11 phase=3 clap=0x0123456789abcdef budget=1048576\n")
+        );
+        assert_eq!(crash_guard_format_summary(11, 0, 0, 0, &mut []), 0);
+    }
+}

@@ -4839,3 +4839,447 @@ fn buses_tabs_midi_storage_touchcal_and_surface_action_dispatch() {
         UiMsg::TouchUp(TouchPoint::new_clamped(10, 10)),
     );
 }
+
+// ===========================================================================
+// 5. PR #25/#26 focused coverage: preset delete/rename, project modal cursor/
+//    SaveAs/RenderAudio, Arranger SHIFT+tile cycle, beat sync, confirm dialogs
+//    and touch-strip parameter selection.
+// ===========================================================================
+
+#[test]
+fn pr32_preset_delete_rename_and_project_modal_cursor_saveas_render_nav() -> Result<(), String> {
+    let mut model = AppModel::new();
+    let mut ui = UiState::new();
+    let _ = send(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::TrackView));
+    model.dispatch(Command::SetFxPresetsList(vec![
+        PresetEntry {
+            filename: "warm_bass.preset".to_owned(),
+            name: "WARM BASS".to_owned(),
+            category: "BASS".to_owned(),
+            descriptor: FxDescriptorId::STOCK_FILTER,
+            plugin_id: None,
+        },
+        PresetEntry {
+            filename: "wide_delay.preset".to_owned(),
+            name: "WIDE DELAY".to_owned(),
+            category: "DELAY".to_owned(),
+            descriptor: FxDescriptorId::STOCK_DELAY,
+            plugin_id: None,
+        },
+    ]));
+
+    // Preset Browser DELETE sends request_preset_delete for selected entry.
+    let _ = send(&mut model, &mut ui, UiMsg::OpenPresetPopup);
+    let _ = send(&mut model, &mut ui, UiMsg::SelectPresetIndex(1));
+    let fx_del = send(&mut model, &mut ui, UiMsg::DeleteSelectedPreset);
+    assert!(fx_del.request_preset_delete);
+    assert!(!ui.preset_popup_open);
+    assert_eq!(
+        ui.toast_message.as_deref(),
+        Some("PRESET DELETED: WARM BASS")
+    );
+    assert_eq!(ui.toast_kind, 1);
+
+    // Deleting with no selected preset warns and keeps modal open.
+    let _ = send(&mut model, &mut ui, UiMsg::OpenPresetPopup);
+    let _ = send(&mut model, &mut ui, UiMsg::SelectPresetIndex(0));
+    let fx_none = send(&mut model, &mut ui, UiMsg::DeleteSelectedPreset);
+    assert!(!fx_none.request_preset_delete);
+    assert!(ui.preset_popup_open);
+    assert_eq!(ui.toast_message.as_deref(), Some("NO PRESET SELECTED"));
+    assert_eq!(ui.toast_kind, 2);
+
+    // Rename with no selection warns; with selection opens PresetRename keyboard.
+    let _ = send(&mut model, &mut ui, UiMsg::RenameSelectedPreset);
+    assert!(!ui.keyboard.open);
+    assert_eq!(ui.toast_message.as_deref(), Some("NO PRESET SELECTED"));
+    let _ = send(&mut model, &mut ui, UiMsg::SelectPresetIndex(2));
+    let _ = send(&mut model, &mut ui, UiMsg::RenameSelectedPreset);
+    assert!(ui.keyboard.open);
+    assert_eq!(ui.keyboard.target, Some(KeyboardTarget::PresetRename));
+    assert_eq!(ui.keyboard.buffer, "WIDE DELAY");
+    assert!(!ui.preset_popup_open);
+    let rename_plan = render_plan(&model, &ui);
+    assert_plan_geometry(&rename_plan, "preset_rename_keyboard");
+    let _ = send(&mut model, &mut ui, UiMsg::KeyboardClear);
+    for ch in "LEAD PAD".chars() {
+        let _ = send(&mut model, &mut ui, UiMsg::KeyboardChar(ch));
+    }
+    let fx_rename = send(&mut model, &mut ui, UiMsg::KeyboardSubmit);
+    assert!(fx_rename.request_preset_rename);
+    assert!(!ui.keyboard.open);
+
+    // Rename cancel closes without request_preset_rename.
+    let _ = send(&mut model, &mut ui, UiMsg::OpenPresetPopup);
+    let _ = send(&mut model, &mut ui, UiMsg::SelectPresetIndex(1));
+    let _ = send(&mut model, &mut ui, UiMsg::RenameSelectedPreset);
+    assert!(ui.keyboard.open);
+    let fx_cancel = send(&mut model, &mut ui, UiMsg::KeyboardCancel);
+    assert!(!fx_cancel.request_preset_rename);
+    assert!(!ui.keyboard.open);
+
+    // Project modal: entry list, prev/next cursor navigation via plan targets.
+    let entries = vec![
+        ProjectBrowserEntry {
+            name: "a.sixteen".to_owned(),
+            path: "/projects/a.sixteen".to_owned(),
+            format: ProjectFormat::SixteenV2,
+            modified_unix_ms: 1,
+            size_bytes: 100,
+        },
+        ProjectBrowserEntry {
+            name: "b.sixteen".to_owned(),
+            path: "/projects/b.sixteen".to_owned(),
+            format: ProjectFormat::SixteenV2,
+            modified_unix_ms: 2,
+            size_bytes: 200,
+        },
+        ProjectBrowserEntry {
+            name: "c.sixteen".to_owned(),
+            path: "/projects/c.sixteen".to_owned(),
+            format: ProjectFormat::SixteenV2,
+            modified_unix_ms: 3,
+            size_bytes: 300,
+        },
+    ];
+    model.dispatch(Command::SetProjectBrowserEntries {
+        root_dir: "/projects".to_owned(),
+        entries,
+    });
+    tap_via_plan(
+        &mut model,
+        &mut ui,
+        &UiMsg::OpenProjectPopup,
+        "pr32_open_project_popup",
+    )?;
+    assert!(ui.project_popup_open);
+    assert_eq!(model.project_browser().cursor, 0);
+    // Prev from cursor 0 wraps to index 2.
+    tap_via_plan(
+        &mut model,
+        &mut ui,
+        &UiMsg::ProjectSelectCursor(2),
+        "pr32_project_cursor_prev_wrap",
+    )?;
+    assert_eq!(model.project_browser().cursor, 2);
+    // Next from cursor 2 wraps to index 0.
+    tap_via_plan(
+        &mut model,
+        &mut ui,
+        &UiMsg::ProjectSelectCursor(0),
+        "pr32_project_cursor_next_wrap",
+    )?;
+    assert_eq!(model.project_browser().cursor, 0);
+    // Next from cursor 0 advances to index 1.
+    tap_via_plan(
+        &mut model,
+        &mut ui,
+        &UiMsg::ProjectSelectCursor(1),
+        "pr32_project_cursor_next",
+    )?;
+    assert_eq!(model.project_browser().cursor, 1);
+
+    // SAVE AS keyboard reachable from modal and commits new project name.
+    tap_via_plan(
+        &mut model,
+        &mut ui,
+        &UiMsg::OpenKeyboard(KeyboardTarget::ProjectSaveAs),
+        "pr32_project_saveas_touch",
+    )?;
+    assert!(ui.keyboard.open);
+    assert_eq!(ui.keyboard.target, Some(KeyboardTarget::ProjectSaveAs));
+    assert!(!ui.project_popup_open);
+    let _ = send(&mut model, &mut ui, UiMsg::KeyboardClear);
+    for ch in "WAVE9".chars() {
+        let _ = send(&mut model, &mut ui, UiMsg::KeyboardChar(ch));
+    }
+    let fx_save = send(&mut model, &mut ui, UiMsg::KeyboardSubmit);
+    assert!(fx_save.request_project_save);
+    assert_eq!(model.project_name(), "WAVE9");
+    assert_eq!(
+        model.project_browser().pending_action,
+        Some(ProjectBrowserAction::SaveAs("WAVE9".to_owned()))
+    );
+
+    // RENDER AUDIO closes modal and jumps Utility -> Storage -> OfflineRender.
+    tap_via_plan(
+        &mut model,
+        &mut ui,
+        &UiMsg::OpenProjectPopup,
+        "pr32_open_project_popup_render",
+    )?;
+    tap_via_plan(
+        &mut model,
+        &mut ui,
+        &UiMsg::ProjectRenderAudio,
+        "pr32_project_render_audio_touch",
+    )?;
+    assert!(!ui.project_popup_open);
+    assert_eq!(
+        ui.utility_storage_view,
+        UtilityStorageSubView::OfflineRender
+    );
+    assert_eq!(
+        ui.utility_page,
+        UtilityPage::from_utility_tab(UtilityTab::StorageUsb)
+    );
+    assert_eq!(model.active_screen(), ScreenId::Utility);
+    assert_eq!(model.utility_tab(), UtilityTab::StorageUsb);
+    assert_plan_geometry(&render_plan(&model, &ui), "pr32_offline_render_nav");
+    Ok(())
+}
+
+#[test]
+fn pr32_arranger_shift_tile_cycle_and_toggle_audio_beat_sync() -> Result<(), String> {
+    let mut model = AppModel::new();
+    let mut ui = UiState::new();
+    let _ = send(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Arranger));
+    let _ = send(&mut model, &mut ui, UiMsg::ArrangerAddSection);
+    assert_eq!(model.arranger().sections.len(), 1);
+    let r0 = R0;
+    let r1 = RackId::from_const(1);
+
+    // SHIFT+TAP a rack tile cycles its pattern instead of toggling the mask.
+    let _ = send(&mut model, &mut ui, UiMsg::SetShift(true));
+    assert!(model.shift_held());
+    let shift_plan = render_plan(&model, &ui);
+    assert!(plan_has_text(
+        &shift_plan,
+        "SHIFT+TAP TILE TO CYCLE PATTERN"
+    ));
+    assert_eq!(model.arranger().sections[0].rack_pattern(r0), 0);
+    tap_via_plan(
+        &mut model,
+        &mut ui,
+        &UiMsg::ArrangerCycleRackPattern {
+            section: 0,
+            rack: r0,
+        },
+        "pr32_arranger_shift_tile_cycle",
+    )?;
+    assert_eq!(model.arranger().sections[0].rack_pattern(r0), 1);
+
+    // Pattern index wraps from 15 back to 0.
+    model.dispatch(Command::ArrangerSetRackPattern {
+        section: 0,
+        rack: r0,
+        pattern: 15,
+    });
+    let wrap_plan = render_plan(&model, &ui);
+    assert_plan_geometry(&wrap_plan, "pr32_arranger_shift_wrap");
+    tap_via_plan(
+        &mut model,
+        &mut ui,
+        &UiMsg::ArrangerCycleRackPattern {
+            section: 0,
+            rack: r0,
+        },
+        "pr32_arranger_shift_wrap_touch",
+    )?;
+    assert_eq!(model.arranger().sections[0].rack_pattern(r0), 0);
+
+    // Without SHIFT the tile target toggles the rack mask bit.
+    let _ = send(&mut model, &mut ui, UiMsg::SetShift(false));
+    assert!(!model.shift_held());
+    let plain_plan = render_plan(&model, &ui);
+    assert!(plan_has_text(&plain_plan, "TAP TILE TO TOGGLE RACK"));
+    assert!(!model.arranger().sections[0].is_rack_enabled(r1));
+    tap_via_plan(
+        &mut model,
+        &mut ui,
+        &UiMsg::ArrangerToggleRackMask {
+            section: 0,
+            rack: r1,
+        },
+        "pr32_arranger_tile_toggle_mask",
+    )?;
+    assert!(model.arranger().sections[0].is_rack_enabled(r1));
+
+    // Pro DJ Link audio beat sync toggles and requests config persistence.
+    assert!(model.pro_dj_link().audio_beat_sync_enabled);
+    let sync_off = send(&mut model, &mut ui, UiMsg::ToggleAudioBeatSync);
+    assert!(sync_off.save_config);
+    assert!(!model.pro_dj_link().audio_beat_sync_enabled);
+    let sync_on = send(&mut model, &mut ui, UiMsg::ToggleAudioBeatSync);
+    assert!(sync_on.save_config);
+    assert!(model.pro_dj_link().audio_beat_sync_enabled);
+    Ok(())
+}
+
+#[test]
+fn pr32_confirm_dialog_all_actions_and_strip_param_targets() -> Result<(), String> {
+    // DELETE TRACK clears the active track pattern + sample slot.
+    let mut model = AppModel::new();
+    let mut ui = UiState::new();
+    model.dispatch(Command::SetTrackSample {
+        rack: R0,
+        track: T0,
+        sample_id: Some("kick.wav".to_owned()),
+    });
+    model.dispatch(Command::ToggleStep {
+        rack: R0,
+        track: T0,
+        pattern: 0,
+        step: 0,
+    });
+    assert_eq!(model.track(R0, T0).sample_id.as_deref(), Some("kick.wav"));
+    let _ = send(
+        &mut model,
+        &mut ui,
+        UiMsg::OpenConfirmDialog(ConfirmDialogKind::DeleteTrack),
+    );
+    tap_via_plan(
+        &mut model,
+        &mut ui,
+        &UiMsg::AcceptConfirmDialog,
+        "pr32_confirm_delete_track_accept",
+    )?;
+    assert!(ui.confirm_dialog.is_none());
+    assert_eq!(model.track(R0, T0).sample_id, None);
+    assert_eq!(
+        model
+            .track(R0, T0)
+            .pattern_or_default(0)
+            .active_step_count(),
+        0
+    );
+    assert_eq!(ui.toast_message.as_deref(), Some("TRACK DELETED"));
+    assert_eq!(ui.toast_kind, 2);
+
+    // DELETE RACK mutes the rack and clears every track sample/pattern.
+    let mut model = AppModel::new();
+    let mut ui = UiState::new();
+    model.dispatch(Command::SetTrackSample {
+        rack: R0,
+        track: T0,
+        sample_id: Some("snare.wav".to_owned()),
+    });
+    model.dispatch(Command::ToggleStep {
+        rack: R0,
+        track: T0,
+        pattern: 0,
+        step: 2,
+    });
+    assert!(!model.rack(R0).mute);
+    let _ = send(
+        &mut model,
+        &mut ui,
+        UiMsg::OpenConfirmDialog(ConfirmDialogKind::DeleteRack),
+    );
+    let _ = send(&mut model, &mut ui, UiMsg::AcceptConfirmDialog);
+    assert!(model.rack(R0).mute);
+    assert_eq!(model.track(R0, T0).sample_id, None);
+    assert_eq!(
+        model
+            .track(R0, T0)
+            .pattern_or_default(0)
+            .active_step_count(),
+        0
+    );
+    assert_eq!(ui.toast_message.as_deref(), Some("RACK DELETED"));
+
+    // DELETE PROJECT queues a Delete action for the selected project entry.
+    let mut model = AppModel::new();
+    let mut ui = UiState::new();
+    model.dispatch(Command::SetProjectBrowserEntries {
+        root_dir: "/projects".to_owned(),
+        entries: vec![ProjectBrowserEntry {
+            name: "set_a.sixteen".to_owned(),
+            path: "/projects/set_a.sixteen".to_owned(),
+            format: ProjectFormat::SixteenV2,
+            modified_unix_ms: 10,
+            size_bytes: 4096,
+        }],
+    });
+    let _ = send(
+        &mut model,
+        &mut ui,
+        UiMsg::OpenConfirmDialog(ConfirmDialogKind::DeleteProject),
+    );
+    let _ = send(&mut model, &mut ui, UiMsg::AcceptConfirmDialog);
+    assert_eq!(
+        model.project_browser().pending_action,
+        Some(ProjectBrowserAction::Delete(
+            "/projects/set_a.sixteen".to_owned()
+        ))
+    );
+    assert_eq!(ui.toast_message.as_deref(), Some("PROJECT DELETED"));
+
+    // DISCARD SAMPLE stops recording and disarms resample.
+    let mut model = AppModel::new();
+    let mut ui = UiState::new();
+    model.dispatch(Command::WaveEditStartRecord);
+    model.dispatch(Command::WaveEditSetResampleArmed(true));
+    assert!(model.wave_edit().recording);
+    assert!(model.wave_edit().resample_armed);
+    let _ = send(
+        &mut model,
+        &mut ui,
+        UiMsg::OpenConfirmDialog(ConfirmDialogKind::DiscardSample),
+    );
+    let _ = send(&mut model, &mut ui, UiMsg::AcceptConfirmDialog);
+    assert!(!model.wave_edit().recording);
+    assert!(!model.wave_edit().resample_armed);
+    assert_eq!(ui.toast_message.as_deref(), Some("SAMPLE DISCARDED"));
+
+    // Accept/Cancel without an open dialog are safe no-ops.
+    let fx_noop = send(&mut model, &mut ui, UiMsg::AcceptConfirmDialog);
+    assert!(!fx_noop.request_panic);
+    let _ = send(&mut model, &mut ui, UiMsg::CancelConfirmDialog);
+
+    // SelectStripParam updates the active touch-strip destination + toasts.
+    let mut model = AppModel::new();
+    let mut ui = UiState::new();
+    let dests = [
+        ("PAN", sp16_model::LfoDest::Pan),
+        ("SEND A", sp16_model::LfoDest::SendA),
+        ("SEND B", sp16_model::LfoDest::SendB),
+        ("PITCH", sp16_model::LfoDest::Pitch),
+        ("CUTOFF", sp16_model::LfoDest::Cutoff),
+        ("RESONANCE", sp16_model::LfoDest::Resonance),
+        ("AMP DECAY", sp16_model::LfoDest::Volume),
+        ("FX MIX", sp16_model::LfoDest::Fx1Param1),
+    ];
+    for (row, (label, expected_dest)) in dests.iter().enumerate() {
+        let _ = send(&mut model, &mut ui, UiMsg::OpenStripParamPopup);
+        let _ = send(&mut model, &mut ui, UiMsg::SelectStripParam(row as u8));
+        assert_eq!(ui.strip_param_idx, row as u8);
+        assert!(!ui.strip_param_popup_open);
+        assert_eq!(
+            ui.toast_message.as_deref(),
+            Some(format!("TOUCH STRIP DEST: {label}").as_str())
+        );
+        assert_eq!(ui.toast_kind, 1);
+        assert!(model
+            .touch_strip()
+            .user_targets
+            .iter()
+            .any(|t| t.enabled && t.dest == *expected_dest));
+    }
+    let _ = send(&mut model, &mut ui, UiMsg::SelectStripParam(99));
+    assert_eq!(ui.strip_param_idx, 7);
+    assert_eq!(
+        ui.toast_message.as_deref(),
+        Some("TOUCH STRIP DEST: FX MIX")
+    );
+
+    // Popup row touch target dispatches SelectStripParam through the plan.
+    let _ = send(&mut model, &mut ui, UiMsg::OpenStripParamPopup);
+    assert!(ui.strip_param_popup_open);
+    let plan = render_plan(&model, &ui);
+    assert_plan_geometry(&plan, "pr32_strip_param_popup");
+    assert!(plan_has_text(&plan, "SELECT PARAMETER"));
+    tap_via_plan(
+        &mut model,
+        &mut ui,
+        &UiMsg::SelectStripParam(4),
+        "pr32_strip_param_row4_touch",
+    )?;
+    assert_eq!(ui.strip_param_idx, 4);
+    assert!(!ui.strip_param_popup_open);
+    assert_eq!(
+        ui.toast_message.as_deref(),
+        Some("TOUCH STRIP DEST: CUTOFF")
+    );
+    Ok(())
+}
