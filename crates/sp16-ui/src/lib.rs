@@ -12,9 +12,9 @@ use sp16_core::{LampFrame, ScreenId, TouchPoint};
 
 pub use msg::{
     update, update_ui, ActiveDrag, BusesMode, BusesScreenTab, BusesSubTab, BusesTab, BusesView,
-    BusesViewMode, ClapGuiFrame, DragKind, DragTarget, GlobalBusId, HomeViewMode, KeyboardTarget,
-    MixerViewMode, SeqSubmode, SoftwareKeyboardState, TrackChainNode, UiEffects, UiMsg, UiState,
-    UtilityPage, UtilityStorageSubView,
+    BusesViewMode, ClapGuiFrame, ConfirmDialogKind, DragKind, DragTarget, GlobalBusId,
+    HomeViewMode, KeyboardTarget, MixerViewMode, SeqSubmode, SoftwareKeyboardState, TrackChainNode,
+    UiEffects, UiMsg, UiState, UtilityPage, UtilityStorageSubView,
 };
 pub use view::{view, view_ui, view_with_telemetry, FxVisualSnapshot, TelemetrySnapshot};
 
@@ -421,7 +421,7 @@ pub enum DrawCmd {
 }
 
 /// Interactive resistive touch target bound to a deterministic `UiMsg`.
-#[derive(Copy, Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct TouchTarget {
     pub rect: RectI16,
     pub action: UiMsg,
@@ -453,7 +453,7 @@ impl RenderPlan {
                 .iter()
                 .rev()
                 .find(|target| target.rect.contains_point(pt))
-                .map(|target| target.action)
+                .map(|target| target.action.clone())
             {
                 return Some(action);
             }
@@ -462,7 +462,7 @@ impl RenderPlan {
                 .iter()
                 .rev()
                 .find(|target| target.rect.contains_point(pt))
-                .map(|target| target.action)
+                .map(|target| target.action.clone())
             {
                 return Some(action);
             }
@@ -470,14 +470,14 @@ impl RenderPlan {
                 .iter()
                 .rev()
                 .find(|target| target.rect.contains_point(pt))
-                .map(|target| target.action);
+                .map(|target| target.action.clone());
         }
         if let Some(action) = self
             .hit_targets
             .iter()
             .rev()
             .find(|target| target.rect.contains_point(pt))
-            .map(|target| target.action)
+            .map(|target| target.action.clone())
         {
             return Some(action);
         }
@@ -485,7 +485,7 @@ impl RenderPlan {
             .iter()
             .rev()
             .find(|target| target.rect.contains_point(pt))
-            .map(|target| target.action)
+            .map(|target| target.action.clone())
     }
 
     /// Deterministic hit-test for continuous touch-drag regions (reverse Z-order).
@@ -2842,5 +2842,200 @@ mod tests {
         let _ = update_ui(&mut model, &mut ui, UiMsg::OpenPresetPopup);
         let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Home));
         assert!(!ui.preset_popup_open);
+    }
+
+    fn compact_target_center(plan: &RenderPlan, expected: UiMsg) -> TouchPoint {
+        let found = plan.compact_hit_targets.iter().rev().find_map(|t| {
+            if t.action == expected {
+                let cx = (t.rect.x + (t.rect.w as i16) / 2) as u16;
+                let cy = (t.rect.y + (t.rect.h as i16) / 2) as u16;
+                Some(TouchPoint::new_clamped(cx, cy))
+            } else {
+                None
+            }
+        });
+        assert!(found.is_some(), "missing compact target {expected:?}");
+        found.unwrap_or(TouchPoint::new_clamped(0, 0))
+    }
+
+    #[test]
+    fn pass10_sidechain_strip_confirm_and_toast_overlays() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::default();
+
+        // 1. SIDECHAIN SOURCE floating vertical list modal.
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenSidechainPopup);
+        assert!(ui.sidechain_popup_open);
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        assert_plan_invariants(&plan);
+        assert_strict_band_and_zero_overlap(&plan);
+        assert!(plan.full_redraw);
+        for label in ["SIDECHAIN SOURCE", "OFF", "T01", "T08", "T09", "T16"] {
+            assert!(
+                plan_contains_text(&plan, label),
+                "missing sidechain popup text {label}"
+            );
+        }
+        let close_pt =
+            require_target_center(&plan, UiMsg::CloseSidechainPopup, "sidechain popup X close");
+        assert_eq!(plan.hit_test(close_pt), Some(UiMsg::CloseSidechainPopup));
+        let row_pt = compact_target_center(&plan, UiMsg::SelectSidechainSource(5));
+        assert_eq!(plan.hit_test(row_pt), Some(UiMsg::SelectSidechainSource(5)));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(row_pt));
+        assert_eq!(ui.sidechain_source_idx, 5);
+        assert!(!ui.sidechain_popup_open);
+        let r0 = RackId::from_const(0);
+        let t0 = sp16_core::TrackId::from_const(0);
+        assert_eq!(model.track(r0, t0).sidechain_source, Some((0, 4)));
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenSidechainPopup);
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        let close_pt = require_target_center(
+            &plan,
+            UiMsg::CloseSidechainPopup,
+            "sidechain popup X close (reopen)",
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(close_pt));
+        assert!(!ui.sidechain_popup_open);
+
+        // BACK closes sidechain popup without navigating.
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenSidechainPopup);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavigateBack);
+        assert!(!ui.sidechain_popup_open);
+        assert_eq!(model.active_screen(), ScreenId::Home);
+
+        // 2. TOUCH STRIP PARAMETER floating grouped list modal.
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenStripParamPopup);
+        assert!(ui.strip_param_popup_open);
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        assert_plan_invariants(&plan);
+        assert_strict_band_and_zero_overlap(&plan);
+        assert!(plan.full_redraw);
+        for label in [
+            "SELECT PARAMETER",
+            "PAN",
+            "SEND A",
+            "SEND B",
+            "PITCH",
+            "CUTOFF",
+            "RESONANCE",
+            "AMP DECAY",
+            "FX MIX",
+        ] {
+            assert!(
+                plan_contains_text(&plan, label),
+                "missing strip param popup text {label}"
+            );
+        }
+        let close_pt = require_target_center(
+            &plan,
+            UiMsg::CloseStripParamPopup,
+            "strip param popup X close",
+        );
+        assert_eq!(plan.hit_test(close_pt), Some(UiMsg::CloseStripParamPopup));
+        let fx_row_pt = compact_target_center(&plan, UiMsg::SelectStripParam(7));
+        assert_eq!(plan.hit_test(fx_row_pt), Some(UiMsg::SelectStripParam(7)));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(fx_row_pt));
+        assert_eq!(ui.strip_param_idx, 7);
+        assert!(!ui.strip_param_popup_open);
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenStripParamPopup);
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        let close_pt = require_target_center(
+            &plan,
+            UiMsg::CloseStripParamPopup,
+            "strip param popup X close (reopen)",
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(close_pt));
+        assert!(!ui.strip_param_popup_open);
+
+        // 3. CONFIRM ACTION centered dialog over dimmed scrim.
+        for kind in ConfirmDialogKind::ALL {
+            let _ = update_ui(&mut model, &mut ui, UiMsg::OpenConfirmDialog(kind));
+            assert_eq!(ui.confirm_dialog, Some(kind));
+            let snap = model.snapshot();
+            let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+            assert_plan_invariants(&plan);
+            assert_strict_band_and_zero_overlap(&plan);
+            assert!(plan.full_redraw);
+            assert!(plan_contains_text(&plan, kind.title()));
+            assert!(plan_contains_text(&plan, kind.message()));
+            assert!(plan_contains_text(&plan, "CANCEL"));
+            assert!(plan_contains_text(&plan, "CONFIRM"));
+            let cancel_pt =
+                require_target_center(&plan, UiMsg::CancelConfirmDialog, "confirm CANCEL");
+            assert_eq!(plan.hit_test(cancel_pt), Some(UiMsg::CancelConfirmDialog));
+            let confirm_pt =
+                require_target_center(&plan, UiMsg::AcceptConfirmDialog, "confirm CONFIRM");
+            assert_eq!(plan.hit_test(confirm_pt), Some(UiMsg::AcceptConfirmDialog));
+            let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(confirm_pt));
+            assert_eq!(ui.confirm_dialog, None);
+        }
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::OpenConfirmDialog(ConfirmDialogKind::DeleteTrack),
+        );
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        let cancel_pt = require_target_center(&plan, UiMsg::CancelConfirmDialog, "cancel button");
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(cancel_pt));
+        assert_eq!(ui.confirm_dialog, None);
+
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::OpenConfirmDialog(ConfirmDialogKind::DeleteProject),
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavigateBack);
+        assert_eq!(ui.confirm_dialog, None);
+
+        // 4. NON-BLOCKING TOAST BANNER (header targets stay live underneath).
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::ShowToast("TRACK COPIED".to_owned(), 1),
+        );
+        assert_eq!(ui.toast_message.as_deref(), Some("TRACK COPIED"));
+        assert_eq!(ui.toast_kind, 1);
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        assert_plan_invariants(&plan);
+        assert_strict_band_and_zero_overlap(&plan);
+        assert!(plan.full_redraw);
+        assert!(plan_contains_text(&plan, "TRACK COPIED"));
+        assert_eq!(
+            plan.hit_test(TouchPoint::new_clamped(520, 24)),
+            Some(UiMsg::NavScreen(ScreenId::FxBuses))
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::DismissToast);
+        assert!(ui.toast_message.is_none());
+        assert_eq!(ui.toast_kind, 0);
+
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::ShowToast("CHECK STORAGE".to_owned(), 99),
+        );
+        assert_eq!(ui.toast_kind, 3);
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        assert!(plan_contains_text(&plan, "CHECK STORAGE"));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::DismissToast);
+        assert!(ui.toast_message.is_none());
+
+        // NavScreen resets all transient popup/dialog flags cleanly.
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenSidechainPopup);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Mixer));
+        assert!(!ui.sidechain_popup_open);
+        assert_eq!(ui.sidechain_source_idx, 0);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenStripParamPopup);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Home));
+        assert!(!ui.strip_param_popup_open);
+        assert_eq!(ui.strip_param_idx, 0);
     }
 }

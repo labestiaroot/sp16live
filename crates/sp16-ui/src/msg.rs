@@ -408,6 +408,44 @@ pub struct ClapGuiFrame {
     pub pixels: Vec<u8>,
 }
 
+/// Destructive actions that require an explicit centered confirmation dialog.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum ConfirmDialogKind {
+    DeleteTrack,
+    DeleteRack,
+    DeleteProject,
+    DiscardSample,
+}
+
+impl ConfirmDialogKind {
+    pub const ALL: [Self; 4] = [
+        Self::DeleteTrack,
+        Self::DeleteRack,
+        Self::DeleteProject,
+        Self::DiscardSample,
+    ];
+
+    #[inline]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::DeleteTrack => "DELETE TRACK?",
+            Self::DeleteRack => "DELETE RACK?",
+            Self::DeleteProject => "DELETE PROJECT?",
+            Self::DiscardSample => "DISCARD SAMPLE?",
+        }
+    }
+
+    #[inline]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::DeleteTrack => "Clear this track's sound, pattern and sequence data.",
+            Self::DeleteRack => "Clear all 16 tracks in this rack and free its state.",
+            Self::DeleteProject => "Move the selected project to Trash. This cannot be undone.",
+            Self::DiscardSample => "Discard unsaved edits to the current sample recording.",
+        }
+    }
+}
+
 /// Pure UI-session transient state (zero hardware/IO, deterministic, multi-instance safe).
 #[derive(Clone, PartialEq, Debug)]
 pub struct UiState {
@@ -449,6 +487,13 @@ pub struct UiState {
     pub bpm_quantize_idx: u8,
     pub bpm_rack_launch_idx: u8,
     pub scale_popup_open: bool,
+    pub sidechain_popup_open: bool,
+    pub sidechain_source_idx: u8,
+    pub strip_param_popup_open: bool,
+    pub strip_param_idx: u8,
+    pub confirm_dialog: Option<ConfirmDialogKind>,
+    pub toast_message: Option<String>,
+    pub toast_kind: u8,
     pub keyboard: SoftwareKeyboardState,
     pub active_drag: Option<ActiveDrag>,
     pub clap_gui: Option<ClapGuiFrame>,
@@ -503,6 +548,13 @@ impl UiState {
             bpm_quantize_idx: 3,
             bpm_rack_launch_idx: 4,
             scale_popup_open: false,
+            sidechain_popup_open: false,
+            sidechain_source_idx: 0,
+            strip_param_popup_open: false,
+            strip_param_idx: 0,
+            confirm_dialog: None,
+            toast_message: None,
+            toast_kind: 0,
             keyboard: SoftwareKeyboardState::default(),
             active_drag: None,
             clap_gui: None,
@@ -529,7 +581,7 @@ impl UiState {
 /// Track View DSP editors, 64-step Sequencer + P-Locks + Motion curves,
 /// Sampling & 64-Slice Wave Edit, Hierarchical Browser + SoftwareKeyboard,
 /// Touch Strip, Arranger, Project/Render, and Utility calibration.
-#[derive(Copy, Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum UiMsg {
     // --- M0 Core & Platform Messages (preserved 100%) ---
     TouchDown(TouchPoint),
@@ -923,6 +975,19 @@ pub enum UiMsg {
     KeyboardQuickTag(u8),
     KeyboardSubmit,
     KeyboardCancel,
+
+    // --- Pass 10/10 Remaining Live Floating Popups ---
+    OpenSidechainPopup,
+    CloseSidechainPopup,
+    SelectSidechainSource(u8),
+    OpenStripParamPopup,
+    CloseStripParamPopup,
+    SelectStripParam(u8),
+    OpenConfirmDialog(ConfirmDialogKind),
+    CancelConfirmDialog,
+    AcceptConfirmDialog,
+    ShowToast(String, u8),
+    DismissToast,
 }
 
 /// Pure Elm/TEA stateless reducer transforming `AppModel` in response to `UiMsg`.
@@ -1319,6 +1384,11 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.fx_presets_open = false;
             ui.preset_popup_open = false;
             ui.project_popup_open = false;
+            ui.sidechain_popup_open = false;
+            ui.sidechain_source_idx = 0;
+            ui.strip_param_popup_open = false;
+            ui.strip_param_idx = 0;
+            ui.confirm_dialog = None;
             ui.active_drag = None;
             if screen == ScreenId::FxBuses {
                 ui.xy_fx_open = false;
@@ -1566,10 +1636,23 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
         UiMsg::NavigateBack => {
             let had_preset_popup = ui.preset_popup_open;
             let had_project_popup = ui.project_popup_open;
+            let had_sidechain_popup = ui.sidechain_popup_open;
+            let had_strip_param_popup = ui.strip_param_popup_open;
+            let had_confirm_dialog = ui.confirm_dialog.is_some();
             ui.preset_popup_open = false;
             ui.project_popup_open = false;
-            if had_preset_popup || had_project_popup {
-                // BACK closes the floating Preset/Project modal without navigating away.
+            ui.sidechain_popup_open = false;
+            ui.sidechain_source_idx = 0;
+            ui.strip_param_popup_open = false;
+            ui.strip_param_idx = 0;
+            ui.confirm_dialog = None;
+            if had_preset_popup
+                || had_project_popup
+                || had_sidechain_popup
+                || had_strip_param_popup
+                || had_confirm_dialog
+            {
+                // BACK closes the active floating modal without navigating away.
             } else if ui.keyboard.open {
                 ui.keyboard.open = false;
             } else if ui.bpm_popup_open {
@@ -1696,6 +1779,9 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.bpm_popup_open = false;
             ui.scale_popup_open = false;
             ui.project_popup_open = false;
+            ui.sidechain_popup_open = false;
+            ui.strip_param_popup_open = false;
+            ui.confirm_dialog = None;
             ui.fx_presets_open = false;
             ui.preset_popup_open = true;
         }
@@ -1961,6 +2047,9 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.scale_popup_open = false;
             ui.preset_popup_open = false;
             ui.project_popup_open = false;
+            ui.sidechain_popup_open = false;
+            ui.strip_param_popup_open = false;
+            ui.confirm_dialog = None;
             ui.bpm_popup_open = true;
         }
         UiMsg::CloseBpmPopup => {
@@ -1992,6 +2081,9 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.bpm_popup_open = false;
             ui.preset_popup_open = false;
             ui.project_popup_open = false;
+            ui.sidechain_popup_open = false;
+            ui.strip_param_popup_open = false;
+            ui.confirm_dialog = None;
             ui.scale_popup_open = true;
         }
         UiMsg::CloseScalePopup => {
@@ -3091,6 +3183,9 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.bpm_popup_open = false;
             ui.scale_popup_open = false;
             ui.preset_popup_open = false;
+            ui.sidechain_popup_open = false;
+            ui.strip_param_popup_open = false;
+            ui.confirm_dialog = None;
             ui.fx_presets_open = false;
             ui.project_popup_open = true;
         }
@@ -3160,12 +3255,86 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             });
         }
 
+        // --- Pass 10/10 Remaining Live Floating Popups & Non-Blocking Toast ---
+        UiMsg::OpenSidechainPopup => {
+            ui.keyboard.open = false;
+            ui.preset_popup_open = false;
+            ui.project_popup_open = false;
+            ui.bpm_popup_open = false;
+            ui.scale_popup_open = false;
+            ui.strip_param_popup_open = false;
+            ui.confirm_dialog = None;
+            ui.sidechain_popup_open = true;
+        }
+        UiMsg::CloseSidechainPopup => {
+            ui.sidechain_popup_open = false;
+        }
+        UiMsg::SelectSidechainSource(idx) => {
+            let clamped = idx.min(TRACK_COUNT as u8);
+            ui.sidechain_source_idx = clamped;
+            ui.sidechain_popup_open = false;
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let source = if clamped == 0 {
+                None
+            } else {
+                let src_track = (clamped - 1).min((TRACK_COUNT as u8).saturating_sub(1));
+                Some((rack.get(), src_track))
+            };
+            model.dispatch(Command::SetTrackSidechainSource {
+                rack,
+                track,
+                source,
+            });
+        }
+        UiMsg::OpenStripParamPopup => {
+            ui.keyboard.open = false;
+            ui.preset_popup_open = false;
+            ui.project_popup_open = false;
+            ui.bpm_popup_open = false;
+            ui.scale_popup_open = false;
+            ui.sidechain_popup_open = false;
+            ui.confirm_dialog = None;
+            ui.strip_param_popup_open = true;
+        }
+        UiMsg::CloseStripParamPopup => {
+            ui.strip_param_popup_open = false;
+        }
+        UiMsg::SelectStripParam(idx) => {
+            ui.strip_param_idx = idx.min(7);
+            ui.strip_param_popup_open = false;
+        }
+        UiMsg::OpenConfirmDialog(kind) => {
+            ui.keyboard.open = false;
+            ui.preset_popup_open = false;
+            ui.project_popup_open = false;
+            ui.bpm_popup_open = false;
+            ui.scale_popup_open = false;
+            ui.sidechain_popup_open = false;
+            ui.strip_param_popup_open = false;
+            ui.confirm_dialog = Some(kind);
+        }
+        UiMsg::CancelConfirmDialog | UiMsg::AcceptConfirmDialog => {
+            ui.confirm_dialog = None;
+        }
+        UiMsg::ShowToast(message, kind) => {
+            ui.toast_message = Some(message);
+            ui.toast_kind = kind.min(3);
+        }
+        UiMsg::DismissToast => {
+            ui.toast_message = None;
+            ui.toast_kind = 0;
+        }
+
         // --- Wave 2A On-Screen Software Keyboard ---
         UiMsg::OpenKeyboard(target) => {
             ui.preset_popup_open = false;
             ui.project_popup_open = false;
             ui.bpm_popup_open = false;
             ui.scale_popup_open = false;
+            ui.sidechain_popup_open = false;
+            ui.strip_param_popup_open = false;
+            ui.confirm_dialog = None;
             ui.keyboard.open = true;
             ui.keyboard.target = Some(target);
             ui.keyboard.uppercase = false;

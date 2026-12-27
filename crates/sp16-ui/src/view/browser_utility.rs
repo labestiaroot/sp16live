@@ -2371,7 +2371,7 @@ pub(crate) fn render_preset_browser_popup(b: &mut PlanBuilder, snap: &AppSnapsho
             UiTextAlign::Center,
             TEXT_SECONDARY,
         );
-        b.add_target(rect, *action);
+        b.add_target(rect, action.clone());
     }
 
     b.styled_text(
@@ -2503,7 +2503,7 @@ pub(crate) fn render_project_modal_popup(b: &mut PlanBuilder, snap: &AppSnapshot
             desc,
             row == 0,
             *destructive,
-            *action,
+            action.clone(),
         );
     }
     for (row, (title, desc, action)) in right_cards.iter().enumerate() {
@@ -2515,7 +2515,7 @@ pub(crate) fn render_project_modal_popup(b: &mut PlanBuilder, snap: &AppSnapshot
             desc,
             false,
             false,
-            *action,
+            action.clone(),
         );
     }
 }
@@ -2568,4 +2568,233 @@ fn draw_project_modal_card(
         },
     );
     b.add_target(rect, action);
+}
+
+// ===========================================================================
+// 7. Pass 10/10 Floating Popups: SIDECHAIN SOURCE, TOUCH STRIP PARAM & CONFIRM
+// ===========================================================================
+const SIDECHAIN_ROW_COUNT: usize = 9;
+const STRIP_PARAM_LABELS: [&str; 8] = [
+    "PAN",
+    "SEND A",
+    "SEND B",
+    "PITCH",
+    "CUTOFF",
+    "RESONANCE",
+    "AMP DECAY",
+    "FX MIX",
+];
+
+fn draw_popup_list_row(
+    b: &mut PlanBuilder,
+    rect: RectI16,
+    label: &str,
+    selected: bool,
+    zebra: bool,
+    action: UiMsg,
+) {
+    let bg = if selected {
+        BG_CARD_SEL
+    } else if zebra {
+        SURFACE_2
+    } else {
+        BG_MODAL
+    };
+    b.fill(rect, bg);
+    if selected {
+        b.fill(
+            RectI16::new(rect.x, rect.y, 3, rect.h),
+            OVERLAY_PRIMARY_BLUE,
+        );
+    }
+    b.styled_text(
+        RectI16::new(rect.x + 14, rect.y + 7, rect.w.saturating_sub(42), 16),
+        label,
+        if selected {
+            UiTextStyle::BodyStrong
+        } else {
+            UiTextStyle::Body
+        },
+        UiTextAlign::Left,
+        if selected {
+            OVERLAY_PRIMARY_BLUE
+        } else {
+            TEXT_PRIMARY
+        },
+    );
+    if selected {
+        b.icon(
+            UiIcon::Check,
+            RectI16::new(rect.x + rect.w as i16 - 26, rect.y + 8, 14, 14),
+            OVERLAY_PRIMARY_BLUE,
+        );
+    }
+    b.add_compact_target(rect, action);
+}
+
+pub(crate) fn render_sidechain_source_popup(b: &mut PlanBuilder, ui: &UiState) {
+    b.touch_targets.clear();
+    b.hit_targets.clear();
+    b.compact_hit_targets.clear();
+    b.drag_targets.clear();
+    b.fill(RectI16::FULL_SCREEN, PRESET_MODAL_SCRIM);
+    b.add_target(RectI16::new(0, BODY_Y, SCREEN_W, BODY_H), UiMsg::NoOp);
+
+    // Centered floating vertical list modal (x=150..650, y=58..408).
+    let modal = RectI16::new(150, 58, 500, 350);
+    b.shadow(modal, 5, 10, SHADOW_MODAL);
+    b.fill_rounded(modal, 4, BG_MODAL);
+    b.fill(RectI16::new(151, 60, 498, 40), SURFACE_2);
+    b.fill(RectI16::new(151, 58, 498, 2), OVERLAY_PRIMARY_BLUE);
+    b.fill(RectI16::new(150, 100, 500, 1), KB_HEADER_DIVIDER);
+    b.stroke_rounded(modal, 4, 1, BORDER_STRONG);
+
+    b.styled_text(
+        RectI16::new(168, 70, 340, 20),
+        "SIDECHAIN SOURCE",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Left,
+        TEXT_PRIMARY,
+    );
+    let close_rect = RectI16::new(596, 64, 44, 40);
+    b.styled_text(
+        close_rect,
+        "X",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Center,
+        TEXT_SECONDARY,
+    );
+    b.add_target(close_rect, UiMsg::CloseSidechainPopup);
+
+    let selected = usize::from(ui.sidechain_source_idx.min(16));
+    for col in 0..2usize {
+        let col_x = if col == 0 { 164 } else { 412 };
+        let first_idx = if col == 0 { 0 } else { SIDECHAIN_ROW_COUNT };
+        let count = if col == 0 { SIDECHAIN_ROW_COUNT } else { 8 };
+        for row in 0..count {
+            let idx = first_idx + row;
+            let y = 110 + (row as i16) * 31;
+            let label = if idx == 0 {
+                "OFF".to_owned()
+            } else {
+                format!("T{idx:02}")
+            };
+            draw_popup_list_row(
+                b,
+                RectI16::new(col_x, y, 224, 30),
+                &label,
+                idx == selected,
+                row % 2 == 1,
+                UiMsg::SelectSidechainSource(idx as u8),
+            );
+        }
+    }
+
+    b.styled_text(
+        RectI16::new(168, 391, 460, 14),
+        "Tap a track to duck against it · BACK closes",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+}
+
+pub(crate) fn render_strip_param_popup(b: &mut PlanBuilder, ui: &UiState) {
+    b.touch_targets.clear();
+    b.hit_targets.clear();
+    b.compact_hit_targets.clear();
+    b.drag_targets.clear();
+    b.fill(RectI16::FULL_SCREEN, PRESET_MODAL_SCRIM);
+    b.add_target(RectI16::new(0, BODY_Y, SCREEN_W, BODY_H), UiMsg::NoOp);
+
+    // Centered floating vertical list modal (x=200..600, y=58..406).
+    let modal = RectI16::new(200, 58, 400, 348);
+    b.shadow(modal, 5, 10, SHADOW_MODAL);
+    b.fill_rounded(modal, 4, BG_MODAL);
+    b.fill(RectI16::new(201, 60, 398, 40), SURFACE_2);
+    b.fill(RectI16::new(201, 58, 398, 2), OVERLAY_PRIMARY_BLUE);
+    b.fill(RectI16::new(200, 100, 400, 1), KB_HEADER_DIVIDER);
+    b.stroke_rounded(modal, 4, 1, BORDER_STRONG);
+
+    b.styled_text(
+        RectI16::new(218, 70, 300, 20),
+        "SELECT PARAMETER",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Left,
+        TEXT_PRIMARY,
+    );
+    let close_rect = RectI16::new(552, 64, 44, 40);
+    b.styled_text(
+        close_rect,
+        "X",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Center,
+        TEXT_SECONDARY,
+    );
+    b.add_target(close_rect, UiMsg::CloseStripParamPopup);
+
+    let selected = usize::from(ui.strip_param_idx.min(7));
+    for (row, label) in STRIP_PARAM_LABELS.iter().enumerate() {
+        let y = 108 + (row as i16) * 36;
+        draw_popup_list_row(
+            b,
+            RectI16::new(212, y, 376, 32),
+            label,
+            row == selected,
+            row % 2 == 1,
+            UiMsg::SelectStripParam(row as u8),
+        );
+    }
+}
+
+pub(crate) fn render_confirm_dialog_popup(b: &mut PlanBuilder, ui: &UiState) {
+    let Some(kind) = ui.confirm_dialog else {
+        return;
+    };
+    b.touch_targets.clear();
+    b.hit_targets.clear();
+    b.compact_hit_targets.clear();
+    b.drag_targets.clear();
+    b.fill(RectI16::FULL_SCREEN, PRESET_MODAL_SCRIM);
+    b.add_target(RectI16::new(0, BODY_Y, SCREEN_W, BODY_H), UiMsg::NoOp);
+
+    // Compact centered floating dialog (x=180..620, y=140..336).
+    let modal = RectI16::new(180, 140, 440, 196);
+    b.shadow(modal, 5, 10, SHADOW_MODAL);
+    b.fill_rounded(modal, 5, BG_MODAL);
+    b.fill(RectI16::new(181, 140, 438, 2), ACCENT_RED);
+    b.stroke_rounded(modal, 5, 1, BORDER_STRONG);
+
+    b.icon(UiIcon::Warn, RectI16::new(204, 162, 24, 24), ACCENT_AMBER);
+    b.styled_text(
+        RectI16::new(240, 163, 360, 22),
+        kind.title(),
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Left,
+        TEXT_PRIMARY,
+    );
+    b.styled_text(
+        RectI16::new(204, 204, 392, 36),
+        kind.message(),
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+
+    b.matte_button(
+        RectI16::new(204, 276, 190, 44),
+        "CANCEL",
+        false,
+        UiMsg::CancelConfirmDialog,
+    );
+    let confirm_rect = RectI16::new(406, 276, 190, 44);
+    b.fill_rounded(confirm_rect, 4, ACCENT_RED);
+    b.styled_text(
+        confirm_rect,
+        "CONFIRM",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Center,
+        TEXT_PRIMARY,
+    );
+    b.add_target(confirm_rect, UiMsg::AcceptConfirmDialog);
 }

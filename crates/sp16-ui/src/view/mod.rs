@@ -30,8 +30,8 @@ use crate::msg::{DragKind, DragTarget, HomeViewMode, TrackChainNode, UiState};
 use crate::theme::{
     format_freq_hz, format_gain_db, format_ms, format_pan, rack_color, swatch_to_led, ACCENT_AMBER,
     ACCENT_BLUE, ACCENT_GREEN, ACCENT_MOD, ACCENT_RED, BG_BODY, BG_CANVAS, BG_CARD_SEL, BG_FOOTER,
-    BG_HEADER, BG_METER_TRACK, BORDER_HAIRLINE, BORDER_STRONG, SURFACE_2, SURFACE_3, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    BG_HEADER, BG_METER_TRACK, BG_MODAL, BORDER_HAIRLINE, BORDER_STRONG, SHADOW_MODAL, SURFACE_2,
+    SURFACE_3, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::{
     ColorRgba8, DrawCmd, FontSize, RectI16, RenderPlan, TouchTarget, UiIcon, UiMsg, UiTextAlign,
@@ -980,6 +980,12 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
         browser_utility::render_bpm_quantize_popup(&mut b, snap, ui);
     } else if ui.scale_popup_open {
         browser_utility::render_scale_picker_popup(&mut b, snap);
+    } else if ui.sidechain_popup_open {
+        browser_utility::render_sidechain_source_popup(&mut b, ui);
+    } else if ui.strip_param_popup_open {
+        browser_utility::render_strip_param_popup(&mut b, ui);
+    } else if ui.confirm_dialog.is_some() {
+        browser_utility::render_confirm_dialog_popup(&mut b, ui);
     } else if let Some(modal) = snap.active_modal() {
         match modal {
             ModalSnapshot::PowerSheet => browser_utility::render_power_sheet_modal(&mut b),
@@ -991,6 +997,10 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
         }
     }
 
+    if let Some(ref message) = ui.toast_message {
+        render_toast_pill(&mut b, message, ui.toast_kind);
+    }
+
     let screen_changed = ui
         .last_screen
         .is_some_and(|prev| prev != snap.active_screen);
@@ -1000,6 +1010,10 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
         || ui.project_popup_open
         || ui.bpm_popup_open
         || ui.scale_popup_open
+        || ui.sidechain_popup_open
+        || ui.strip_param_popup_open
+        || ui.confirm_dialog.is_some()
+        || ui.toast_message.is_some()
         || snap.fx_picker.open;
     let dirty_rects = if full_redraw {
         vec![RectI16::FULL_SCREEN]
@@ -1019,6 +1033,32 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
         drag_targets: b.drag_targets,
         lamp_frame,
     }
+}
+
+/// Non-blocking `x=150..650, y=4..22` top toast pill. Never clears underlying hit targets.
+fn render_toast_pill(b: &mut PlanBuilder, message: &str, kind: u8) {
+    let (accent, icon) = match kind {
+        1 => (ACCENT_GREEN, Some(UiIcon::Check)),
+        2 => (ACCENT_AMBER, Some(UiIcon::Warn)),
+        3 => (ACCENT_RED, Some(UiIcon::Warn)),
+        _ => (ACCENT_BLUE, None),
+    };
+    let pill = RectI16::new(150, 4, 500, 18);
+    b.shadow(pill, 9, 4, SHADOW_MODAL);
+    b.fill_rounded(pill, 9, BG_MODAL);
+    b.stroke_rounded(pill, 9, 1, accent);
+    if let Some(icon) = icon {
+        b.icon(icon, RectI16::new(160, 7, 12, 12), accent);
+    } else {
+        b.fill_rounded(RectI16::new(162, 10, 6, 6), 3, accent);
+    }
+    b.styled_text(
+        RectI16::new(178, 5, 462, 16),
+        message,
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_PRIMARY,
+    );
 }
 
 fn header_breadcrumb(snap: &AppSnapshot, ui: &UiState) -> String {
