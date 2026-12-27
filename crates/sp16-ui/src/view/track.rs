@@ -5,23 +5,22 @@
 
 use sp16_core::{RackId, ScreenId, TrackId};
 use sp16_model::{
-    AppSnapshot, ClapPluginKind, FxCategoryChip, FxDescriptorId, FxPickerTab, FxSlotState,
-    FxSlotTarget, LfoShape, TrackModel, TRACK_FX_SLOT_COUNT,
+    AppSnapshot, ClapPluginKind, FxDescriptorId, FxPickerTab, FxSlotState, FxSlotTarget, LfoShape,
+    TrackModel, BUILTIN_FX_CATALOG, TRACK_FX_SLOT_COUNT,
 };
 
 use crate::msg::{DragKind, ModSubTab, TrackChainNode, UiState};
 use crate::theme::{
     format_ms, with_alpha, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_MOD, ACCENT_RED,
-    BG_CANVAS, BG_CARD_SEL, BG_GRAPH, BG_METER_TRACK, BG_MODAL, BG_MODAL_SCRIM, BG_PANEL,
-    BORDER_HAIRLINE, BORDER_STRONG, DSP_COPPER, DSP_COPPER_FILL, GRID_LINE, GRID_ZERO,
-    KNOB_TRACK_BG, SHADOW_MODAL, SURFACE_2, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WAVE_ROSE,
-    WAVE_ROSE_FILL,
+    BG_CANVAS, BG_CARD_SEL, BG_GRAPH, BG_METER_TRACK, BG_PANEL, BORDER_HAIRLINE, BORDER_STRONG,
+    DSP_COPPER, DSP_COPPER_FILL, GRID_LINE, GRID_ZERO, KNOB_TRACK_BG, SHADOW_MODAL, SURFACE_2,
+    SURFACE_3, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WAVE_ROSE, WAVE_ROSE_FILL,
 };
 use crate::view::{
     compact_sample_name, fx_descriptor_display_name, fx_param_labels, fx_slot_label,
     lfo_dest_label, PlanBuilder, TelemetrySnapshot, BODY_Y,
 };
-use crate::{RectI16, UiIcon, UiMsg, UiTextAlign, UiTextStyle, BODY_H, SCREEN_W};
+use crate::{ColorRgba8, RectI16, UiIcon, UiMsg, UiTextAlign, UiTextStyle, BODY_H, SCREEN_W};
 
 pub(crate) fn render_track_view_body(
     b: &mut PlanBuilder,
@@ -2972,74 +2971,294 @@ fn fx_target_label(target: FxSlotTarget) -> String {
     }
 }
 
-/// Calm Matte Unified `FxPickerSheet` Modal (`ALL | STOCK | STUDIO | PLUGIN` + 8 Category Chips).
+const FX_MODAL_SCRIM: ColorRgba8 = ColorRgba8::rgba(0, 0, 0, 175);
+const FX_MODAL_BG: ColorRgba8 = ColorRgba8::rgb(17, 20, 25);
+const FX_PRIMARY_BLUE: ColorRgba8 = ColorRgba8::rgb(46, 139, 255);
+
+/// Draws a clean centered geometric vector icon inside an FX Picker card mirroring `pop-fx-select.png`.
+fn draw_fx_card_glyph(b: &mut PlanBuilder, card: RectI16, id: FxDescriptorId, color: ColorRgba8) {
+    let cx = card.x + (card.w as i16) / 2;
+    let cy = card.y + 30;
+    let bounds = RectI16::new(cx - 22, cy - 12, 44, 24);
+    let dim = with_alpha(color, 130);
+
+    if id.is_plugin() {
+        b.icon(UiIcon::Plug, RectI16::new(cx - 10, cy - 10, 20, 20), color);
+        return;
+    }
+
+    match id {
+        FxDescriptorId::STOCK_CHORUS => {
+            // Interlocking rings
+            b.stroke_rounded(RectI16::new(cx - 14, cy - 7, 14, 14), 7, 2, color);
+            b.stroke_rounded(RectI16::new(cx - 7, cy - 7, 14, 14), 7, 2, color);
+            b.stroke_rounded(RectI16::new(cx, cy - 7, 14, 14), 7, 2, dim);
+        }
+        FxDescriptorId::STOCK_FLANGER => {
+            // Sweeping parallel wave ribbons
+            let pts1 = vec![
+                (cx - 14, cy + 7),
+                (cx - 5, cy + 2),
+                (cx + 5, cy - 3),
+                (cx + 14, cy - 8),
+            ];
+            let pts2 = vec![
+                (cx - 14, cy + 11),
+                (cx - 5, cy + 6),
+                (cx + 5, cy + 1),
+                (cx + 14, cy - 4),
+            ];
+            b.polyline(bounds, pts1, 2, color, None);
+            b.polyline(bounds, pts2, 1, dim, None);
+        }
+        FxDescriptorId::STUDIO_EQ => {
+            // 2-band / parametric EQ curve
+            let pts = vec![
+                (cx - 16, cy + 4),
+                (cx - 9, cy - 5),
+                (cx, cy + 2),
+                (cx + 9, cy - 7),
+                (cx + 16, cy - 4),
+            ];
+            b.polyline(bounds, pts, 2, color, None);
+            b.fill(RectI16::new(cx - 16, cy + 9, 32, 1), dim);
+        }
+        FxDescriptorId::STOCK_FILTER | FxDescriptorId::STOCK_AUTO_FILTER => {
+            // Low-pass filter response slope
+            let pts = vec![
+                (cx - 15, cy - 5),
+                (cx + 1, cy - 5),
+                (cx + 5, cy - 8),
+                (cx + 14, cy + 9),
+            ];
+            b.polyline(bounds, pts, 2, color, None);
+            b.fill(RectI16::new(cx - 16, cy + 9, 32, 1), dim);
+        }
+        FxDescriptorId::STOCK_DELAY
+        | FxDescriptorId::STOCK_TAPE_ECHO
+        | FxDescriptorId::STUDIO_MULTI_DELAY
+        | FxDescriptorId::STOCK_BEAT_REPEAT => {
+            // Decaying echo taps
+            b.stroke_rounded(RectI16::new(cx - 15, cy - 6, 12, 12), 6, 2, color);
+            b.stroke_rounded(RectI16::new(cx - 2, cy - 5, 10, 10), 5, 1, dim);
+            b.stroke_rounded(RectI16::new(cx + 9, cy - 4, 8, 8), 4, 1, dim);
+        }
+        FxDescriptorId::STOCK_BITCRUSHER | FxDescriptorId::STOCK_LOFI_VINYL => {
+            // Quantized stepped waveform
+            let pts = vec![
+                (cx - 15, cy + 2),
+                (cx - 10, cy + 2),
+                (cx - 10, cy - 6),
+                (cx - 3, cy - 6),
+                (cx - 3, cy + 7),
+                (cx + 4, cy + 7),
+                (cx + 4, cy - 2),
+                (cx + 11, cy - 2),
+                (cx + 11, cy + 3),
+                (cx + 15, cy + 3),
+            ];
+            b.polyline(bounds, pts, 2, color, None);
+        }
+        FxDescriptorId::STOCK_DRIVE | FxDescriptorId::STUDIO_SATURATOR => {
+            // Soft-clipped sine wave between ceiling rails
+            b.fill(RectI16::new(cx - 16, cy - 7, 32, 1), dim);
+            b.fill(RectI16::new(cx - 16, cy + 7, 32, 1), dim);
+            let pts = vec![
+                (cx - 14, cy + 2),
+                (cx - 10, cy - 6),
+                (cx - 4, cy - 6),
+                (cx, cy),
+                (cx + 4, cy + 6),
+                (cx + 10, cy + 6),
+                (cx + 14, cy - 2),
+            ];
+            b.polyline(bounds, pts, 2, color, None);
+        }
+        FxDescriptorId::STUDIO_COMP
+        | FxDescriptorId::STOCK_LIMITER
+        | FxDescriptorId::STOCK_MULTIBAND_COMP => {
+            // Compression transfer knee inside axes
+            b.fill(RectI16::new(cx - 14, cy - 8, 1, 17), dim);
+            b.fill(RectI16::new(cx - 14, cy + 8, 28, 1), dim);
+            let pts = vec![(cx - 13, cy + 7), (cx, cy - 2), (cx + 13, cy - 6)];
+            b.polyline(bounds, pts, 2, color, None);
+        }
+        FxDescriptorId::STOCK_PHASER => {
+            // Swept harmonic notch wave
+            let pts = vec![
+                (cx - 15, cy - 6),
+                (cx - 10, cy + 7),
+                (cx - 5, cy - 6),
+                (cx, cy + 7),
+                (cx + 5, cy - 6),
+                (cx + 10, cy + 5),
+                (cx + 15, cy - 4),
+            ];
+            b.polyline(bounds, pts, 2, color, None);
+        }
+        FxDescriptorId::STUDIO_DUCKER => {
+            // Sidechain ducking dip & recovery curve
+            let pts = vec![
+                (cx - 15, cy - 6),
+                (cx - 7, cy - 6),
+                (cx - 5, cy + 8),
+                (cx + 2, cy - 1),
+                (cx + 10, cy - 5),
+                (cx + 15, cy - 6),
+            ];
+            b.polyline(bounds, pts, 2, color, None);
+            b.fill(RectI16::new(cx - 5, cy - 9, 1, 18), dim);
+        }
+        FxDescriptorId::STOCK_REVERB | FxDescriptorId::STUDIO_REVERB => {
+            // Expanding acoustic reflection arcs
+            b.fill_rounded(RectI16::new(cx - 12, cy - 2, 4, 4), 2, color);
+            b.polyline(
+                bounds,
+                vec![(cx - 4, cy - 5), (cx - 1, cy), (cx - 4, cy + 5)],
+                2,
+                color,
+                None,
+            );
+            b.polyline(
+                bounds,
+                vec![(cx + 2, cy - 8), (cx + 6, cy), (cx + 2, cy + 8)],
+                2,
+                color,
+                None,
+            );
+            b.polyline(
+                bounds,
+                vec![(cx + 8, cy - 10), (cx + 13, cy), (cx + 8, cy + 10)],
+                1,
+                dim,
+                None,
+            );
+        }
+        _ => {
+            b.icon(
+                UiIcon::Sliders,
+                RectI16::new(cx - 10, cy - 10, 20, 20),
+                color,
+            );
+        }
+    }
+}
+
+/// True Floating Modal `FxPickerSheet` Popup (`ALL | STOCK | STUDIO | PLUGIN` + 5×3 Icon Card Grid).
 pub(crate) fn render_fx_picker_sheet(b: &mut PlanBuilder, snap: &AppSnapshot) {
-    let body_rect = RectI16::new(0, BODY_Y, SCREEN_W, BODY_H);
+    // 1. Live dimmed background: full-screen dark scrim over header, body & footer.
     b.compact_hit_targets.clear();
-    b.fill(body_rect, BG_MODAL_SCRIM);
-    b.add_target(body_rect, UiMsg::NoOp);
+    b.fill(RectI16::FULL_SCREEN, FX_MODAL_SCRIM);
+    b.add_target(RectI16::new(0, BODY_Y, SCREEN_W, BODY_H), UiMsg::NoOp);
 
-    let modal = RectI16::new(22, BODY_Y + 8, 756, 348);
+    // 2. Centered floating modal card (x = 28..772, y = 28..444, w = 744, h = 416)
+    let modal = RectI16::new(28, 28, 744, 416);
     b.shadow(modal, 6, 10, SHADOW_MODAL);
-    b.fill_rounded(modal, 6, BG_MODAL);
-    b.stroke_rounded(modal, 6, 2, BORDER_STRONG);
+    b.fill_rounded(modal, 6, FX_MODAL_BG);
+    b.stroke_rounded(modal, 6, 1, BORDER_STRONG);
 
+    // Modal Header Bar (y = 28..64)
+    b.fill(RectI16::new(29, 63, 742, 1), BORDER_HAIRLINE);
     let picker = &snap.fx_picker;
     let target_label = fx_target_label(picker.target);
-    b.label(
-        RectI16::new(34, BODY_Y + 18, 340, 20),
-        format!("FX PICKER · {target_label}"),
+    b.styled_text(
+        RectI16::new(44, 36, 114, 20),
+        "SELECT FX",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Left,
         TEXT_PRIMARY,
-        crate::FontSize::Body,
+    );
+    b.label(
+        RectI16::new(162, 38, 260, 16),
+        target_label,
+        TEXT_SECONDARY,
+        crate::FontSize::Badge,
     );
 
-    // Source Tabs: ALL | STOCK | STUDIO | PLUGIN
+    // Top-right close 'X' button (uses compact target since y=32 is above BODY_Y)
+    let close_rect = RectI16::new(734, 32, 30, 28);
+    b.styled_text(
+        close_rect,
+        "X",
+        UiTextStyle::Body,
+        UiTextAlign::Center,
+        TEXT_SECONDARY,
+    );
+    b.add_compact_target(close_rect, UiMsg::CloseFxPicker);
+
+    // 3. Top Tab Bar Inside Modal (y = 70..110, h = 40): ALL | STOCK | STUDIO | PLUGIN
+    let stock_count = BUILTIN_FX_CATALOG
+        .iter()
+        .filter(|e| !e.id.is_studio())
+        .count();
+    let studio_count = BUILTIN_FX_CATALOG
+        .iter()
+        .filter(|e| e.id.is_studio())
+        .count();
+    let plugin_count = snap.clap_catalog.len();
+    let all_count = stock_count + studio_count + plugin_count;
+
     for (idx, tab) in FxPickerTab::ALL.iter().enumerate() {
-        let tx = 382 + (idx as i16) * 76;
-        b.matte_button(
-            RectI16::new(tx, BODY_Y + 12, 72, 40),
-            tab.label(),
-            picker.tab == *tab,
-            UiMsg::SetFxPickerTab(*tab),
-        );
+        let count = match tab {
+            FxPickerTab::All => all_count,
+            FxPickerTab::Stock => stock_count,
+            FxPickerTab::Studio => studio_count,
+            FxPickerTab::Plugin => plugin_count,
+        };
+        let tx = 44 + (idx as i16) * 180;
+        let rect = RectI16::new(tx, 70, 172, 40);
+        let active = picker.tab == *tab;
+        if active {
+            b.fill_rounded(rect, 4, FX_PRIMARY_BLUE);
+            b.styled_text(
+                rect,
+                format!("{} ({count})", tab.label()),
+                UiTextStyle::BodyStrong,
+                UiTextAlign::Center,
+                BG_CANVAS,
+            );
+        } else {
+            b.fill_rounded(rect, 4, SURFACE_2);
+            b.stroke_rounded(rect, 4, 1, BORDER_HAIRLINE);
+            b.styled_text(
+                rect,
+                format!("{} ({count})", tab.label()),
+                UiTextStyle::Badge,
+                UiTextAlign::Center,
+                TEXT_PRIMARY,
+            );
+        }
+        b.add_target(rect, UiMsg::SetFxPickerTab(*tab));
     }
-    b.matte_button(
-        RectI16::new(692, BODY_Y + 12, 78, 40),
-        "CLOSE",
-        false,
-        UiMsg::CloseFxPicker,
-    );
 
-    // 8 Category Chips (y = 108..148)
-    for (idx, chip) in FxCategoryChip::ALL.iter().enumerate() {
-        let cx = 30 + (idx as i16) * 92;
-        b.matte_button(
-            RectI16::new(cx, BODY_Y + 56, 88, 40),
-            chip.label(),
-            picker.category == *chip,
-            UiMsg::SetFxPickerCategory(*chip),
-        );
-    }
-
-    // Filtered 2-Column Catalog List (8 visible cards per page, y = 152..344)
+    // 4. 5-Column × 3-Row Icon Card Grid (y = 118..364, 15 cards per page, each 136×78 >= 44×40)
     let entries = snap.active_fx_picker_entries();
-    let page_start = (picker.selected_index / 8) * 8;
-    let visible = entries.iter().enumerate().skip(page_start).take(8);
+    const PAGE_SIZE: usize = 15;
+    let page_total = entries.len().div_ceil(PAGE_SIZE).max(1);
+    let page_idx = (picker.selected_index / PAGE_SIZE).min(page_total - 1);
+    let page_start = page_idx * PAGE_SIZE;
 
     if entries.is_empty() {
         b.styled_text(
-            RectI16::new(40, BODY_Y + 140, 720, 24),
+            RectI16::new(44, 224, 712, 24),
             "NO EFFECTS MATCH FILTER · TRY [ALL] OR RESCAN CLAP PLUGINS",
             UiTextStyle::Body,
             UiTextAlign::Center,
             TEXT_MUTED,
         );
     } else {
-        for (slot_pos, (abs_idx, entry)) in visible.enumerate() {
-            let col = slot_pos % 2;
-            let row = slot_pos / 2;
-            let x = 30 + (col as i16) * 372;
-            let y = BODY_Y + 102 + (row as i16) * 48;
+        for (slot_pos, (abs_idx, entry)) in entries
+            .iter()
+            .enumerate()
+            .skip(page_start)
+            .take(PAGE_SIZE)
+            .enumerate()
+        {
+            let col = slot_pos % 5;
+            let row = slot_pos / 5;
+            let x = 44 + (col as i16) * 144;
+            let y = 118 + (row as i16) * 84;
+            let rect = RectI16::new(x, y, 136, 78);
             let is_sel = abs_idx == picker.selected_index;
 
             let is_quarantined = snap.clap_slots.values().any(|rec| {
@@ -3050,53 +3269,140 @@ pub(crate) fn render_fx_picker_sheet(b: &mut PlanBuilder, snap: &AppSnapshot) {
                         .any(|d| d.id == rec.plugin_id && d.descriptor_id() == entry.id)
             });
 
-            let kind_badge = if is_quarantined {
-                "QUARANTINED"
+            let fill = if is_quarantined {
+                SURFACE_3
+            } else if is_sel {
+                BG_CARD_SEL
+            } else {
+                SURFACE_2
+            };
+            let border = if is_quarantined {
+                ACCENT_RED
+            } else if is_sel {
+                FX_PRIMARY_BLUE
+            } else {
+                BORDER_HAIRLINE
+            };
+            b.fill_rounded(rect, 4, fill);
+            b.stroke_rounded(rect, 4, if is_sel { 2 } else { 1 }, border);
+
+            // Subtle category/plugin badge in top-left when applicable
+            let card_name = if is_quarantined {
+                b.styled_text(
+                    RectI16::new(x + 6, y + 4, 102, 12),
+                    "QUARANTINED",
+                    UiTextStyle::Caption,
+                    UiTextAlign::Left,
+                    ACCENT_RED,
+                );
+                format!("{} [QUARANTINED]", entry.name)
             } else if let Some(kind) = entry.plugin_kind {
-                match kind {
+                let kind_tag = match kind {
                     ClapPluginKind::Instrument => "INST",
                     ClapPluginKind::Effect => "FX",
-                }
-            } else if entry.id.is_studio() {
-                "STUDIO"
-            } else {
-                "STOCK"
-            };
-            let text = format!("{} [{}]", entry.name, kind_badge);
-            let rect = RectI16::new(x, y, 364, 44);
-            if is_quarantined {
-                b.semantic_button(
-                    rect,
-                    text,
-                    true,
-                    ACCENT_RED,
-                    UiMsg::SelectFxPickerIndex(abs_idx),
+                };
+                b.styled_text(
+                    RectI16::new(x + 6, y + 4, 60, 12),
+                    "[CLAP]",
+                    UiTextStyle::Caption,
+                    UiTextAlign::Left,
+                    ACCENT_MOD,
                 );
+                format!("{} [{kind_tag}]", entry.name)
             } else {
-                b.matte_button(rect, text, is_sel, UiMsg::SelectFxPickerIndex(abs_idx));
+                if entry.id.is_studio() {
+                    b.styled_text(
+                        RectI16::new(x + 6, y + 4, 64, 12),
+                        "[STUDIO]",
+                        UiTextStyle::Caption,
+                        UiTextAlign::Left,
+                        ACCENT_AMBER,
+                    );
+                }
+                entry.name.clone()
+            };
+
+            // Corner checkmark when selected
+            if is_sel {
+                b.icon(
+                    UiIcon::Check,
+                    RectI16::new(x + 116, y + 5, 14, 14),
+                    FX_PRIMARY_BLUE,
+                );
             }
+
+            // Centered vector/geometric FX icon
+            let icon_col = if is_quarantined {
+                ACCENT_RED
+            } else if is_sel {
+                FX_PRIMARY_BLUE
+            } else {
+                TEXT_PRIMARY
+            };
+            draw_fx_card_glyph(b, rect, entry.id, icon_col);
+
+            // Centered FX name below
+            b.styled_text(
+                RectI16::new(x + 4, y + 54, 128, 18),
+                card_name,
+                UiTextStyle::Caption,
+                UiTextAlign::Center,
+                if is_quarantined {
+                    ACCENT_RED
+                } else if is_sel {
+                    FX_PRIMARY_BLUE
+                } else {
+                    TEXT_PRIMARY
+                },
+            );
+
+            b.add_target(rect, UiMsg::SelectFxPickerIndex(abs_idx));
         }
     }
 
-    // Bottom modal actions (y = 354..394)
+    // 5. Bottom Action Row inside body band (y = 372..412, h = 40) + Hint Bar (y = 420..436)
     b.matte_button(
-        RectI16::new(30, BODY_Y + 302, 110, 44),
+        RectI16::new(44, 372, 88, 40),
         "< PREV",
         false,
         UiMsg::ScrollFxPicker(-1),
     );
     b.matte_button(
-        RectI16::new(146, BODY_Y + 302, 110, 44),
+        RectI16::new(138, 372, 88, 40),
         "NEXT >",
         false,
         UiMsg::ScrollFxPicker(1),
     );
-    b.semantic_button(
-        RectI16::new(560, BODY_Y + 302, 210, 44),
+
+    let assign_rect = RectI16::new(576, 372, 180, 40);
+    b.fill_rounded(assign_rect, 4, FX_PRIMARY_BLUE);
+    b.styled_text(
+        assign_rect,
         "ASSIGN TO SLOT",
-        true,
-        ACCENT_GREEN,
-        UiMsg::AssignSelectedFxFromPicker,
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Center,
+        BG_CANVAS,
+    );
+    b.add_target(assign_rect, UiMsg::AssignSelectedFxFromPicker);
+
+    b.styled_text(
+        RectI16::new(44, 420, 560, 16),
+        "Turn: move · SHIFT+turn: group · push/tap: select · BACK: cancel",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+    b.styled_text(
+        RectI16::new(612, 420, 144, 16),
+        format!(
+            "{} FX · PAGE {}/{}",
+            entries.len(),
+            page_idx + 1,
+            page_total
+        ),
+        UiTextStyle::Caption,
+        UiTextAlign::Right,
+        TEXT_MUTED,
     );
 }
 

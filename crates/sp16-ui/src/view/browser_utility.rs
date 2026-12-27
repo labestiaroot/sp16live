@@ -19,72 +19,89 @@ use crate::{ColorRgba8, RectI16, UiIcon, UiMsg, UiTextAlign, UiTextStyle, BODY_H
 // ===========================================================================
 // 1. Hierarchical Live Kit-Build SampleBrowser (INV-V3-10, WF-04/WF-06)
 // ===========================================================================
+const OVERLAY_CARD_BG: ColorRgba8 = ColorRgba8::rgb(17, 20, 25);
+const OVERLAY_PRIMARY_BLUE: ColorRgba8 = ColorRgba8::rgb(46, 139, 255);
+
 pub(crate) fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot) {
     let sb = &snap.sample_browser;
     let t_rack = sb.target.rack;
     let t_track = sb.target.track;
     let rc = rack_color(t_rack.index());
 
-    // Calm matte top bar (y = 52..96)
-    b.fill(RectI16::new(0, BODY_Y, SCREEN_W, 44), BG_PANEL);
-    b.fill(RectI16::new(0, BODY_Y + 43, SCREEN_W, 1), BORDER_HAIRLINE);
+    // Subtle dimmed backdrop inside the body band so the floating console stands out.
+    b.fill(
+        RectI16::new(0, BODY_Y, SCREEN_W, BODY_H),
+        ColorRgba8::rgba(0, 0, 0, 120),
+    );
 
+    // Floating console overlay window (x = 28..772, y = 56..412, w = 744, h = 356)
+    let win = RectI16::new(28, 56, 744, 356);
+    b.shadow(win, 6, 10, SHADOW_MODAL);
+    b.fill_rounded(win, 6, OVERLAY_CARD_BG);
+    b.stroke_rounded(win, 6, 1, BORDER_STRONG);
+
+    // Header bar (y = 56..99)
+    b.fill(RectI16::new(29, 99, 742, 1), BORDER_HAIRLINE);
+    b.styled_text(
+        RectI16::new(40, 61, 198, 18),
+        "SAMPLE BROWSER",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Left,
+        TEXT_PRIMARY,
+    );
+    let path_str = if sb.current_path.is_empty() {
+        format!("{}:/", sb.root.label())
+    } else {
+        format!("{}:/{}", sb.root.label(), sb.current_path)
+    };
+    b.styled_text(
+        RectI16::new(40, 80, 200, 14),
+        path_str,
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+
+    // Header controls (all >= 44x40, y = 57..97, zero overlap)
     b.matte_button(
-        RectI16::new(4, BODY_Y + 2, 102, 40),
-        "INTERNAL",
+        RectI16::new(246, 57, 56, 40),
+        "INT",
         sb.root == BrowserStorageRoot::Emmc,
         UiMsg::SetBrowserStorageRoot(BrowserStorageRoot::Emmc),
     );
-    b.icon_button(
-        RectI16::new(110, BODY_Y + 2, 74, 40),
-        UiIcon::Usb,
+    b.matte_button(
+        RectI16::new(306, 57, 54, 40),
         "USB",
         sb.root == BrowserStorageRoot::Usb,
-        ACCENT_BLUE,
         UiMsg::SetBrowserStorageRoot(BrowserStorageRoot::Usb),
     );
     b.matte_button(
-        RectI16::new(188, BODY_Y + 2, 66, 40),
+        RectI16::new(364, 57, 58, 40),
         ".. UP",
         false,
         UiMsg::BrowserNavigateUp,
     );
-
-    let search_txt = if sb.search_query.is_empty() {
-        "SEARCH...".to_owned()
-    } else {
-        format!("Q: {}", sb.search_query)
-    };
-    b.icon_button(
-        RectI16::new(258, BODY_Y + 2, 168, 40),
-        UiIcon::Search,
-        search_txt,
-        !sb.search_query.is_empty(),
-        ACCENT_BLUE,
-        UiMsg::OpenKeyboard(KeyboardTarget::BrowserSearch),
-    );
-
     let sort_lbl = match sb.sort_order {
-        BrowserSortOrder::DirsFirst => "SORT: DIRS",
-        BrowserSortOrder::NameAsc => "SORT: A-Z",
-        BrowserSortOrder::NameDesc => "SORT: Z-A",
-        BrowserSortOrder::DurationAsc => "SORT: SHORT",
-        BrowserSortOrder::DurationDesc => "SORT: LONG",
+        BrowserSortOrder::DirsFirst => "DIRS",
+        BrowserSortOrder::NameAsc => "A-Z",
+        BrowserSortOrder::NameDesc => "Z-A",
+        BrowserSortOrder::DurationAsc => "SHORT",
+        BrowserSortOrder::DurationDesc => "LONG",
     };
     b.matte_button(
-        RectI16::new(430, BODY_Y + 2, 110, 40),
+        RectI16::new(426, 57, 72, 40),
         sort_lbl,
         false,
         UiMsg::CycleBrowserSortOrder,
     );
 
-    // Live Kit-Build Target Badge
-    let tgt_rect = RectI16::new(544, BODY_Y + 2, 178, 40);
+    // Live Kit-Build Target Badge (preserves exact "TARGET: R{:02} · T{:02}" contract)
+    let tgt_rect = RectI16::new(504, 57, 186, 40);
     b.fill_rounded(tgt_rect, 4, SURFACE_2);
     b.stroke_rounded(tgt_rect, 4, 1, BORDER_HAIRLINE);
-    b.fill_rounded(RectI16::new(546, BODY_Y + 5, 3, 34), 1, rc);
+    b.fill_rounded(RectI16::new(506, 60, 3, 34), 1, rc);
     b.label(
-        RectI16::new(554, BODY_Y + 11, 162, 20),
+        RectI16::new(514, 67, 170, 20),
         format!(
             "TARGET: R{:02} · T{:02}",
             t_rack.get() + 1,
@@ -103,39 +120,13 @@ pub(crate) fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot
     );
 
     b.matte_button(
-        RectI16::new(726, BODY_Y + 2, 70, 40),
-        "CLOSE",
+        RectI16::new(696, 57, 68, 40),
+        "X CLOSE",
         false,
         UiMsg::NavigateBack,
     );
 
-    // Breadcrumb trail strip (y = 98..118)
-    let path_str = if sb.current_path.is_empty() {
-        format!("{}:/", sb.root.label())
-    } else {
-        format!("{}:/{}", sb.root.label(), sb.current_path)
-    };
-    b.styled_text(
-        RectI16::new(10, BODY_Y + 46, 560, 18),
-        path_str,
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_PRIMARY,
-    );
-    b.styled_text(
-        RectI16::new(580, BODY_Y + 46, 210, 18),
-        format!("{} ITEMS · LIVE KIT-BUILD", sb.entries.len()),
-        UiTextStyle::Caption,
-        UiTextAlign::Right,
-        TEXT_MUTED,
-    );
-
-    // Filtered Scrollable Directory/File List (x = 6..584, y = 118..360)
-    let list_box = RectI16::new(6, BODY_Y + 66, 578, 242);
-    b.fill_rounded(list_box, 4, BG_GRAPH);
-    b.stroke_rounded(list_box, 4, 1, BORDER_HAIRLINE);
-    b.add_drag_target(list_box, DragKind::BrowserListScroll);
-
+    // Filtered list preparation
     let q_lower = sb.search_query.to_ascii_lowercase();
     let filtered: Vec<(usize, &sp16_model::BrowserEntry)> = sb
         .entries
@@ -144,10 +135,38 @@ pub(crate) fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot
         .filter(|(_, e)| q_lower.is_empty() || e.name.to_ascii_lowercase().contains(&q_lower))
         .collect();
 
+    // Left 2/3 Pane: Scrollable File/Folder List (x = 40..520, y = 106..384)
+    let list_box = RectI16::new(40, 106, 480, 278);
+    b.fill_rounded(list_box, 4, BG_GRAPH);
+    b.stroke_rounded(list_box, 4, 1, BORDER_HAIRLINE);
+    b.add_drag_target(list_box, DragKind::BrowserListScroll);
+
+    // List header strip
+    b.fill(RectI16::new(41, 107, 478, 22), SURFACE_2);
+    b.fill(RectI16::new(41, 129, 478, 1), BORDER_HAIRLINE);
+    b.styled_text(
+        RectI16::new(50, 111, 310, 14),
+        if sb.search_query.is_empty() {
+            "FILES & FOLDERS".to_owned()
+        } else {
+            format!("FILTER: {}", sb.search_query)
+        },
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+    b.styled_text(
+        RectI16::new(370, 111, 140, 14),
+        format!("{} ITEMS", filtered.len()),
+        UiTextStyle::Caption,
+        UiTextAlign::Right,
+        TEXT_MUTED,
+    );
+
     if filtered.is_empty() {
         b.styled_text(
-            RectI16::new(20, BODY_Y + 158, 540, 24),
-            "EMPTY DIRECTORY OR NO MATCHES · TAP [.. UP] OR [INTERNAL/USB]",
+            RectI16::new(56, 228, 448, 24),
+            "EMPTY FOLDER OR NO MATCHES · TAP [.. UP] OR [INT/USB]",
             UiTextStyle::Body,
             UiTextAlign::Center,
             TEXT_MUTED,
@@ -155,91 +174,191 @@ pub(crate) fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot
     } else {
         let page_start = (sb.cursor / 5) * 5;
         for (row_idx, &(orig_idx, entry)) in filtered.iter().skip(page_start).take(5).enumerate() {
-            let y = BODY_Y + 72 + (row_idx as i16) * 46;
+            let y = 135 + (row_idx as i16) * 48;
             let is_sel = orig_idx == sb.cursor;
-            let row_rect = RectI16::new(12, y, 566, 42);
-            let label = if entry.is_dir {
-                format!("[DIR] {}", entry.name)
+            let row_rect = RectI16::new(46, y, 468, 44);
+            let fill = if is_sel {
+                crate::theme::BG_CARD_SEL
             } else {
-                format!(
-                    "{} · {}ms · {}ch",
-                    entry.name, entry.duration_ms, entry.channels
-                )
+                SURFACE_2
             };
-            b.icon_button(
+            b.fill_rounded(row_rect, 3, fill);
+            b.stroke_rounded(
                 row_rect,
+                3,
+                1,
+                if is_sel {
+                    OVERLAY_PRIMARY_BLUE
+                } else {
+                    BORDER_HAIRLINE
+                },
+            );
+            if is_sel {
+                b.fill(
+                    RectI16::new(row_rect.x, row_rect.y + 1, 3, row_rect.h - 2),
+                    OVERLAY_PRIMARY_BLUE,
+                );
+            }
+            b.icon(
                 if entry.is_dir {
                     UiIcon::Folder
                 } else {
                     UiIcon::Wave
                 },
-                label,
-                is_sel,
-                ACCENT_BLUE,
-                UiMsg::SelectBrowserCursor(orig_idx),
+                RectI16::new(row_rect.x + 12, row_rect.y + 15, 14, 14),
+                if is_sel {
+                    OVERLAY_PRIMARY_BLUE
+                } else {
+                    TEXT_SECONDARY
+                },
             );
+            b.styled_text(
+                RectI16::new(row_rect.x + 32, row_rect.y + 12, 270, 20),
+                entry.name.clone(),
+                if is_sel {
+                    UiTextStyle::BodyStrong
+                } else {
+                    UiTextStyle::Body
+                },
+                UiTextAlign::Left,
+                if is_sel {
+                    OVERLAY_PRIMARY_BLUE
+                } else {
+                    TEXT_PRIMARY
+                },
+            );
+            let meta = if entry.is_dir {
+                "FOLDER".to_owned()
+            } else {
+                format!("{}ms · {}ch", entry.duration_ms, entry.channels)
+            };
+            b.styled_text(
+                RectI16::new(row_rect.x + 306, row_rect.y + 14, 134, 16),
+                meta,
+                UiTextStyle::Caption,
+                UiTextAlign::Right,
+                TEXT_SECONDARY,
+            );
+            if is_sel {
+                b.icon(
+                    UiIcon::Check,
+                    RectI16::new(row_rect.x + 446, row_rect.y + 15, 14, 14),
+                    OVERLAY_PRIMARY_BLUE,
+                );
+            }
+            b.add_target(row_rect, UiMsg::SelectBrowserCursor(orig_idx));
         }
     }
 
-    // Right Action Deck (x = 590..794, y = 118..360)
+    // Right 1/3 Pane: SELECTED SAMPLE Preview Card + Action Deck (x = 532..760, y = 106..384)
+    let preview_card = RectI16::new(532, 106, 228, 86);
+    b.fill_rounded(preview_card, 4, SURFACE_2);
+    b.stroke_rounded(preview_card, 4, 1, BORDER_HAIRLINE);
+    b.styled_text(
+        RectI16::new(544, 113, 204, 14),
+        "SELECTED SAMPLE",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+    let sel_entry = sb.selected_entry();
+    let sel_name = sel_entry.map_or("NO SELECTION", |e| e.name.as_str());
+    let sel_meta = match sel_entry {
+        Some(e) if e.is_dir => "FOLDER".to_owned(),
+        Some(e) => format!("WAV · {}ms · {}ch", e.duration_ms, e.channels),
+        None => "Select an item to load".to_owned(),
+    };
+    b.styled_text(
+        RectI16::new(544, 131, 204, 20),
+        sel_name,
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Left,
+        TEXT_PRIMARY,
+    );
+    b.styled_text(
+        RectI16::new(544, 154, 204, 14),
+        sel_meta,
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+    b.styled_text(
+        RectI16::new(544, 172, 204, 14),
+        "Live kit-build · stays open",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+
+    // Primary bright blue [LOAD] / [OPEN FOLDER] button
+    let sel_is_dir = sel_entry.is_some_and(|e| e.is_dir);
+    let load_rect = RectI16::new(532, 200, 228, 44);
+    b.fill_rounded(load_rect, 4, OVERLAY_PRIMARY_BLUE);
+    b.styled_text(
+        load_rect,
+        if sel_is_dir { "OPEN FOLDER" } else { "LOAD" },
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Center,
+        BG_CANVAS,
+    );
+    b.add_target(load_rect, UiMsg::BrowserLoadSelected);
+
+    // [AUDITION] toggle button
     b.semantic_button(
-        RectI16::new(590, BODY_Y + 66, 204, 46),
+        RectI16::new(532, 250, 228, 40),
         if sb.preview_active {
-            "PREVIEW: PLAYING"
+            "AUDITION: PLAYING"
         } else {
-            "PREVIEW: OFF"
+            "AUDITION"
         },
         sb.preview_active,
         ACCENT_GREEN,
         UiMsg::ToggleBrowserPreview,
     );
-    b.matte_button(
-        RectI16::new(590, BODY_Y + 118, 98, 44),
-        "VOL -",
-        false,
-        UiMsg::AdjustBrowserPreviewVolume(-0.15),
+
+    // [SEARCH...] keyboard trigger button
+    let search_txt = if sb.search_query.is_empty() {
+        "SEARCH...".to_owned()
+    } else {
+        format!("Q: {}", sb.search_query)
+    };
+    b.icon_button(
+        RectI16::new(532, 296, 228, 40),
+        UiIcon::Search,
+        search_txt,
+        !sb.search_query.is_empty(),
+        ACCENT_BLUE,
+        UiMsg::OpenKeyboard(KeyboardTarget::BrowserSearch),
     );
+
+    // Bottom page navigation row
     b.matte_button(
-        RectI16::new(694, BODY_Y + 118, 100, 44),
-        format!("VOL {}% +", (sb.preview_volume * 100.0).round() as u16),
-        false,
-        UiMsg::AdjustBrowserPreviewVolume(0.15),
-    );
-    b.matte_button(
-        RectI16::new(590, BODY_Y + 168, 98, 44),
+        RectI16::new(532, 342, 110, 40),
         "PG UP",
         false,
         UiMsg::ScrollBrowser(-5),
     );
     b.matte_button(
-        RectI16::new(694, BODY_Y + 168, 100, 44),
+        RectI16::new(650, 342, 110, 40),
         "PG DN",
         false,
         UiMsg::ScrollBrowser(5),
     );
 
-    let sel_is_dir = sb.selected_entry().is_some_and(|e| e.is_dir);
-    b.semantic_button(
-        RectI16::new(590, BODY_Y + 220, 204, 88),
-        if sel_is_dir {
-            "OPEN FOLDER"
-        } else {
-            "LOAD TO TARGET"
-        },
-        true,
-        ACCENT_GREEN,
-        UiMsg::BrowserLoadSelected,
-    );
-
-    // Bottom Hint Strip (y = 364..410)
-    let hint = RectI16::new(6, BODY_Y + 312, 788, 46);
-    b.studio_card(hint, false, BORDER_HAIRLINE);
+    // Bottom hint strip inside floating overlay (y = 390..406)
     b.styled_text(
-        RectI16::new(16, BODY_Y + 324, 768, 20),
-        "LIVE KIT-BUILD: HIT HARDWARE PADS 1..16 OR HOLD SCENE+PAD TO CHANGE TARGET WITHOUT CLOSING BROWSER",
+        RectI16::new(40, 390, 560, 14),
+        "Turn: browse · push/tap: load · pads: switch target · BACK: close",
         UiTextStyle::Caption,
         UiTextAlign::Left,
-        TEXT_SECONDARY,
+        TEXT_MUTED,
+    );
+    b.styled_text(
+        RectI16::new(610, 390, 150, 14),
+        format!("VOL {}%", (sb.preview_volume * 100.0).round() as u16),
+        UiTextStyle::Caption,
+        UiTextAlign::Right,
+        TEXT_MUTED,
     );
 }
 
@@ -776,67 +895,132 @@ fn render_util_storage_projects_render(
             );
         }
         UtilityStorageSubView::Projects => {
-            let pb = &snap.project_browser;
-            let v0 = draw_util_row_shell(b, pane, 1, 40, "ACTIVE PROJECT");
+            // Current Project Banner (x = pane.x + 10, y = pane.y + 78, w = 610, h = 30)
+            let banner = RectI16::new(pane.x + 10, pane.y + 78, pane.w - 20, 30);
+            b.fill_rounded(banner, 4, SURFACE_2);
+            b.stroke_rounded(banner, 4, 1, BORDER_HAIRLINE);
             b.styled_text(
-                RectI16::new(v0.x + 6, v0.y + 8, v0.w - 12, 16),
-                format!("{} (.sixteen CBOR v2)", snap.project_name),
+                RectI16::new(banner.x + 12, banner.y + 7, 180, 16),
+                "CURRENT PROJECT",
                 UiTextStyle::Caption,
                 UiTextAlign::Left,
+                TEXT_MUTED,
+            );
+            b.styled_text(
+                RectI16::new(banner.x + 200, banner.y + 6, banner.w - 212, 18),
+                snap.project_name.clone(),
+                UiTextStyle::BodyStrong,
+                UiTextAlign::Right,
                 TEXT_PRIMARY,
             );
 
-            let v1 = draw_util_row_shell(b, pane, 2, 52, "ACTIONS");
-            b.matte_button(
-                RectI16::new(v1.x, v1.y + 2, 58, 40),
-                "NEW",
-                false,
-                UiMsg::OpenKeyboard(KeyboardTarget::ProjectNew),
-            );
-            b.semantic_button(
-                RectI16::new(v1.x + 62, v1.y + 2, 58, 40),
-                "SAVE",
-                true,
-                ACCENT_GREEN,
-                UiMsg::ProjectSaveCurrent,
-            );
-            b.matte_button(
-                RectI16::new(v1.x + 124, v1.y + 2, 72, 40),
-                "SAVE AS...",
-                false,
-                UiMsg::OpenKeyboard(KeyboardTarget::ProjectSaveAs),
-            );
-            b.matte_button(
-                RectI16::new(v1.x + 200, v1.y + 2, 56, 40),
-                "OPEN",
-                false,
-                UiMsg::ProjectOpenSelected,
-            );
-            b.matte_button(
-                RectI16::new(v1.x + 260, v1.y + 2, 58, 40),
-                "DELETE",
-                false,
-                UiMsg::ProjectDeleteSelected,
-            );
+            // Clean 2-column card grid mirroring `proj-main.png` (4 rows × 2 cols, 300×54 each)
+            let cards: [(&str, &str, bool, bool, UiMsg); 8] = [
+                (
+                    "CREATE NEW",
+                    "Start an empty project",
+                    true,
+                    false,
+                    UiMsg::OpenKeyboard(KeyboardTarget::ProjectNew),
+                ),
+                (
+                    "RENDER AUDIO",
+                    "Export racks & track stems",
+                    false,
+                    false,
+                    UiMsg::SetUtilityStorageSubView(UtilityStorageSubView::OfflineRender),
+                ),
+                (
+                    "OPEN",
+                    "Load from internal or USB",
+                    false,
+                    false,
+                    UiMsg::ProjectOpenSelected,
+                ),
+                (
+                    "IMPORT .PRJ",
+                    "Import Pioneer project",
+                    false,
+                    false,
+                    UiMsg::RequestPrjImport,
+                ),
+                (
+                    "SAVE",
+                    "Overwrite current project",
+                    false,
+                    false,
+                    UiMsg::ProjectSaveCurrent,
+                ),
+                (
+                    "EXPORT .PRJ",
+                    "Export Pioneer project",
+                    false,
+                    false,
+                    UiMsg::RequestPrjExport,
+                ),
+                (
+                    "SAVE AS",
+                    "Save a copy or to USB",
+                    false,
+                    false,
+                    UiMsg::OpenKeyboard(KeyboardTarget::ProjectSaveAs),
+                ),
+                (
+                    "DELETE",
+                    "Move a project to Trash",
+                    false,
+                    true,
+                    UiMsg::ProjectDeleteSelected,
+                ),
+            ];
 
-            let v2 = draw_util_row_shell(b, pane, 3, 170, "PROJECTS");
-            if pb.entries.is_empty() {
+            for (idx, (title, desc, primary, destructive, action)) in cards.into_iter().enumerate()
+            {
+                let col = (idx % 2) as i16;
+                let row = (idx / 2) as i16;
+                let cx = pane.x + 10 + col * 310;
+                let cy = pane.y + 114 + row * 60;
+                let rect = RectI16::new(cx, cy, 300, 54);
+                let fill = if primary {
+                    crate::theme::BG_CARD_SEL
+                } else {
+                    SURFACE_2
+                };
+                let border = if primary {
+                    OVERLAY_PRIMARY_BLUE
+                } else {
+                    BORDER_HAIRLINE
+                };
+                b.fill_rounded(rect, 4, fill);
+                b.stroke_rounded(rect, 4, if primary { 2 } else { 1 }, border);
                 b.styled_text(
-                    RectI16::new(v2.x + 6, v2.y + 54, v2.w - 12, 24),
-                    "NO SAVED PROJECTS DISCOVERED · TAP [SAVE AS...]",
-                    UiTextStyle::Caption,
-                    UiTextAlign::Center,
-                    TEXT_MUTED,
+                    RectI16::new(cx + 12, cy + 8, 254, 18),
+                    title,
+                    UiTextStyle::BodyStrong,
+                    UiTextAlign::Left,
+                    if destructive {
+                        ACCENT_RED
+                    } else {
+                        TEXT_PRIMARY
+                    },
                 );
-            } else {
-                for (idx, entry) in pb.entries.iter().take(4).enumerate() {
-                    b.matte_button(
-                        RectI16::new(v2.x + 4, v2.y + 6 + (idx as i16) * 40, v2.w - 8, 40),
-                        format!("{} [{}]", entry.name, entry.format.label()),
-                        idx == pb.cursor,
-                        UiMsg::ProjectSelectCursor(idx),
-                    );
-                }
+                b.styled_text(
+                    RectI16::new(cx + 12, cy + 30, 254, 14),
+                    desc,
+                    UiTextStyle::Caption,
+                    UiTextAlign::Left,
+                    TEXT_SECONDARY,
+                );
+                b.icon(
+                    UiIcon::ChevronRight,
+                    RectI16::new(cx + 276, cy + 20, 12, 14),
+                    if primary {
+                        OVERLAY_PRIMARY_BLUE
+                    } else {
+                        TEXT_MUTED
+                    },
+                );
+                b.add_target(rect, action);
             }
         }
         UtilityStorageSubView::OfflineRender => {
