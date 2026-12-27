@@ -360,10 +360,10 @@ fn m1_chaos_domain_2_voice_pool_256_note_storm_4_tier_steal_and_per_rack_choke_i
     assert_eq!(v_r0_t1.choked_count, 1);
     assert!(pool
         .voice(v_r0_t0.voice_index)
-        .is_some_and(|v| v.sampler.is_fading_out()));
+        .is_some_and(|v| v.fade_out_16_rem > 0));
     assert!(pool
         .voice(v_r1_t0.voice_index)
-        .is_some_and(|v| !v.sampler.is_fading_out() && !v.is_idle()));
+        .is_some_and(|v| v.fade_out_16_rem == 0 && !v.is_idle()));
 
     // 2. 256-note simultaneous storm across all 16 Racks x 16 Tracks:
     //    active_voice_count() MUST NEVER exceed 64, and rendered audio stays clean & bounded!

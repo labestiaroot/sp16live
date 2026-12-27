@@ -251,6 +251,7 @@ impl ArrangerRtState {
         self.current_section = 0;
         self.current_repeat = 0;
         self.current_bar = 0;
+        self.has_saved_pre_song_state = false;
     }
 
     /// Replaces the section table while preserving active Song Mode playback state.
@@ -283,6 +284,7 @@ impl ArrangerRtState {
             self.current_section = 0;
             self.current_repeat = 0;
             self.current_bar = 0;
+            self.has_saved_pre_song_state = false;
             return false;
         }
 
@@ -338,6 +340,9 @@ impl ArrangerRtState {
             self.current_section = 0;
             self.current_repeat = 0;
             self.current_bar = 0;
+            self.has_saved_pre_song_state = false;
+        } else if idx < (self.current_section as usize) {
+            self.current_section -= 1;
         } else if (self.current_section as usize) >= (self.section_count as usize) {
             self.current_section = self.section_count - 1;
             self.current_repeat = 0;
@@ -567,5 +572,20 @@ mod tests {
         assert_eq!(st.section_count, 0);
         assert_eq!(st.current_section, 0);
         assert_eq!(st.current_bar, 0);
+        assert!(!st.has_saved_pre_song_state);
+    }
+
+    #[test]
+    fn remove_section_decrements_current_section_for_earlier_indices() {
+        let mut st = ArrangerRtState::new();
+        for _ in 0..3 {
+            assert!(st.push_section(ArrangerRtSection::new()).is_some());
+        }
+        assert!(st.start_from_section(2, 0xFFFF, 12_000).is_some());
+        assert_eq!(st.current_section, 2);
+        assert!(st.remove_section(0));
+        assert_eq!(st.current_section, 1);
+        assert!(st.remove_section(1));
+        assert_eq!(st.current_section, 0);
     }
 }

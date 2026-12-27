@@ -2056,6 +2056,7 @@ impl AppModel {
         model.touch_strip = project.touch_strip;
         model.scale_chord = project.scale_chord;
         model.midi_profile = project.midi_profile;
+        model.pro_dj_link = project.pro_dj_link;
         model.offline_render = project.offline_render;
         model.unknown_project_fields = project.unknown_fields;
         model.source_prj_bytes = project.source_prj_bytes;

@@ -2744,8 +2744,12 @@ fn parse_vt_track_node(node: &ValueTreeNode, trk: &mut TrackModel) -> Result<(),
                     rest.parse::<i64>().unwrap_or(-1)
                 };
                 if (0..(PATTERN_COUNT as i64)).contains(&pat_idx) {
+                    let has_explicit_length =
+                        child.prop("length").is_some() || child.prop("Length").is_some();
                     let pat = parse_vt_pattern_node(child);
-                    trk.pattern_length = pat.length;
+                    if !pat.is_default_empty() || has_explicit_length {
+                        trk.pattern_length = pat.length;
+                    }
                     if !pat.is_default_empty() {
                         *trk.pattern_mut(pat_idx as u8) = pat;
                     }
@@ -2760,7 +2764,11 @@ fn parse_vt_track_node(node: &ValueTreeNode, trk: &mut TrackModel) -> Result<(),
 
 fn parse_vt_pattern_node(node: &ValueTreeNode) -> TrackPatternData {
     let mut pat = TrackPatternData::new();
-    if let Some(len) = node.prop("length").and_then(VtVar::as_i64) {
+    if let Some(len) = node
+        .prop("length")
+        .or_else(|| node.prop("Length"))
+        .and_then(VtVar::as_i64)
+    {
         pat.length = len.clamp(i64::from(MIN_PATTERN_LENGTH), i64::from(MAX_PATTERN_LENGTH)) as u8;
     }
     if let Some(sw) = node.prop("swing").and_then(VtVar::as_i64) {
@@ -4628,6 +4636,23 @@ mod tests {
         assert!(parse_vt_track_node(&track_node, &mut trk).is_ok());
         assert_eq!(trk.pattern_length, 24);
         assert_eq!(trk.pattern(0).map(|p| p.length), Some(24));
+    }
+
+    #[test]
+    fn default_empty_pattern_child_preserves_custom_track_pattern_length() {
+        let mut trk = TrackModel::new(0);
+        trk.pattern_length = 12;
+        let mut track_node = ValueTreeNode::new("TrackData0");
+        track_node.add_child(ValueTreeNode::new("PatternData0"));
+        assert!(parse_vt_track_node(&track_node, &mut trk).is_ok());
+        assert_eq!(trk.pattern_length, 12);
+
+        let mut explicit_node = ValueTreeNode::new("PatternData1");
+        explicit_node.set_prop("Length", VtVar::Int(32));
+        let mut track_node2 = ValueTreeNode::new("TrackData0");
+        track_node2.add_child(explicit_node);
+        assert!(parse_vt_track_node(&track_node2, &mut trk).is_ok());
+        assert_eq!(trk.pattern_length, 32);
     }
 
     #[test]

@@ -542,7 +542,6 @@ impl VoiceSlot {
     pub fn fade_out_16(&mut self) {
         if self.active {
             self.fade_out_16_rem = 16;
-            self.sampler.fade_out_16();
         }
     }
 
@@ -1985,5 +1984,29 @@ impl GlobalVoicePool {
 impl Default for GlobalVoicePool {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod wave3_audit_tests {
+    use super::*;
+
+    #[test]
+    fn voice_slot_fade_out_16_uses_single_voice_level_ramp() {
+        let mut slot = VoiceSlot::new();
+        slot.active = true;
+        slot.fade_out_16();
+        assert_eq!(slot.fade_out_16_rem, 16);
+        assert!(!slot.sampler.is_fading_out());
+        let (gain, done) = slot.next_fade_gain();
+        assert!((gain - 15.0 / 16.0).abs() < 1e-6);
+        assert!(!done);
+        for _ in 0..14 {
+            let (_, done) = slot.next_fade_gain();
+            assert!(!done);
+        }
+        let (gain, done) = slot.next_fade_gain();
+        assert!(gain.abs() < 1e-6);
+        assert!(done);
     }
 }

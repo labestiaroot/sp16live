@@ -48,8 +48,8 @@ use crate::prophet6::{
     DEFAULT_PROPHET6_RESONANCE, MAX_PROPHET6_LAG_SAMPLES,
 };
 use crate::sync::{
-    ChordMode, MidiControllerProfile, MidiTrackConfig, ScaleChordConfig, ScaleType,
-    MIDI_TRACK_CC_SLOTS,
+    ChordMode, MidiControllerProfile, MidiTrackConfig, ProDjLinkConfig, ScaleChordConfig,
+    ScaleType, MIDI_TRACK_CC_SLOTS,
 };
 use crate::wave_edit::{StretchMode, WaveEditState};
 use crate::{
@@ -2484,6 +2484,7 @@ pub(crate) struct DecodedProjectData {
     pub touch_strip: TouchStripConfig,
     pub scale_chord: ScaleChordConfig,
     pub midi_profile: MidiControllerProfile,
+    pub pro_dj_link: ProDjLinkConfig,
     pub offline_render: OfflineRenderConfig,
     pub unknown_fields: Vec<(String, CborValue)>,
     pub source_prj_bytes: Option<Vec<u8>>,
@@ -3292,6 +3293,12 @@ fn encode_project_cbor(model: &AppModel) -> Result<Vec<u8>, BundleError> {
             encode_midi_profile_cbor(model.midi_profile()),
         ));
     }
+    if *model.pro_dj_link() != ProDjLinkConfig::new() {
+        fields.push((
+            CborValue::Text("pro_dj_link".to_owned()),
+            encode_pro_dj_link_cbor(model.pro_dj_link()),
+        ));
+    }
     if *model.offline_render() != OfflineRenderConfig::new() {
         fields.push((
             CborValue::Text("offline_render".to_owned()),
@@ -3739,6 +3746,44 @@ fn decode_midi_profile_cbor(val: &CborValue) -> Result<MidiControllerProfile, Bu
     Ok(mp.sanitized())
 }
 
+fn encode_pro_dj_link_cbor(cfg: &ProDjLinkConfig) -> CborValue {
+    CborValue::Map(vec![
+        (
+            CborValue::Text("enabled".to_owned()),
+            CborValue::Bool(cfg.enabled),
+        ),
+        (
+            CborValue::Text("sync_guard".to_owned()),
+            CborValue::Bool(cfg.sync_guard),
+        ),
+        (
+            CborValue::Text("audio_beat_sync_enabled".to_owned()),
+            CborValue::Bool(cfg.audio_beat_sync_enabled),
+        ),
+    ])
+}
+
+fn decode_pro_dj_link_cbor(val: &CborValue) -> Result<ProDjLinkConfig, BundleError> {
+    if val.as_map().is_none() {
+        return Err(BundleError::InvalidFieldType("pro_dj_link"));
+    }
+    let mut cfg = ProDjLinkConfig::new();
+    if let Some(enabled) = val.map_get_text("enabled").and_then(CborValue::as_bool) {
+        cfg.enabled = enabled;
+    }
+    if let Some(sync_guard) = val.map_get_text("sync_guard").and_then(CborValue::as_bool) {
+        cfg.sync_guard = sync_guard;
+    }
+    if let Some(audio_beat_sync_enabled) = val
+        .map_get_text("audio_beat_sync_enabled")
+        .and_then(CborValue::as_bool)
+    {
+        cfg.audio_beat_sync_enabled = audio_beat_sync_enabled;
+    }
+    cfg.stage_lock = false;
+    Ok(cfg.sanitized())
+}
+
 fn encode_offline_render_cbor(rc: &OfflineRenderConfig) -> CborValue {
     let (tail_kind, tail_secs) = match rc.tail_mode {
         RenderTailMode::CutAtEnd => (0u64, 0u64),
@@ -3853,6 +3898,7 @@ fn decode_project_cbor(bytes: &[u8]) -> Result<DecodedProjectData, BundleError> 
     let mut touch_strip = TouchStripConfig::new();
     let mut scale_chord = ScaleChordConfig::new();
     let mut midi_profile = MidiControllerProfile::default();
+    let mut pro_dj_link = ProDjLinkConfig::new();
     let mut offline_render = OfflineRenderConfig::new();
     let mut unknown_fields: Vec<(String, CborValue)> = Vec::new();
     let mut unknown = 0usize;
@@ -4024,6 +4070,9 @@ fn decode_project_cbor(bytes: &[u8]) -> Result<DecodedProjectData, BundleError> 
             "midi_profile" => {
                 midi_profile = decode_midi_profile_cbor(v)?;
             }
+            "pro_dj_link" => {
+                pro_dj_link = decode_pro_dj_link_cbor(v)?;
+            }
             "offline_render" => {
                 offline_render = decode_offline_render_cbor(v)?;
             }
@@ -4088,6 +4137,7 @@ fn decode_project_cbor(bytes: &[u8]) -> Result<DecodedProjectData, BundleError> 
         touch_strip,
         scale_chord,
         midi_profile,
+        pro_dj_link,
         offline_render,
         unknown_fields,
         source_prj_bytes: None,
@@ -5557,6 +5607,7 @@ fn decode_v1_project_cbor(bytes: &[u8]) -> Result<DecodedProjectData, BundleErro
         touch_strip: TouchStripConfig::new(),
         scale_chord: ScaleChordConfig::new(),
         midi_profile: MidiControllerProfile::default(),
+        pro_dj_link: ProDjLinkConfig::new(),
         offline_render: OfflineRenderConfig::new(),
         unknown_fields: Vec::new(),
         source_prj_bytes: None,
@@ -7000,5 +7051,31 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pro_dj_link_audio_beat_sync_roundtrips_project_cbor_without_stage_lock() {
+        let mut model = AppModel::new();
+        model.dispatch(crate::Command::SetProDjLinkConfig(ProDjLinkConfig {
+            enabled: true,
+            sync_guard: false,
+            stage_lock: true,
+            audio_beat_sync_enabled: false,
+            ..ProDjLinkConfig::new()
+        }));
+        let bytes = encode_project_cbor(&model);
+        assert!(bytes.is_ok());
+        let Ok(bytes) = bytes else {
+            return;
+        };
+        let decoded = decode_project_cbor(&bytes);
+        assert!(decoded.is_ok());
+        let Ok(project) = decoded else {
+            return;
+        };
+        assert!(project.pro_dj_link.enabled);
+        assert!(!project.pro_dj_link.sync_guard);
+        assert!(!project.pro_dj_link.audio_beat_sync_enabled);
+        assert!(!project.pro_dj_link.stage_lock);
     }
 }

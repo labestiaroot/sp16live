@@ -40,7 +40,7 @@ use sp16_dsp::{
 use sp16_seq::{
     gate_ticks_to_samples, ArrangerAdvanceEvent, ArrangerRtSection, NoteOffEvent, NoteOffScheduler,
     PatternData, RecPhase, RecordHitInput, ScaleEngine, SeqTrigger, SequencerGrid, StepEvent,
-    DEFAULT_BAR_LENGTH_TICKS, MOTION_LANE_COUNT, PPQ,
+    DEFAULT_BAR_LENGTH_TICKS, MAX_PENDING_NOTE_OFFS, MOTION_LANE_COUNT, PPQ,
 };
 
 use crate::clap::{ClapHostPool, ClapQuarantineLedger, ClapSlotBinding, ClapSlotRuntime};
@@ -90,7 +90,7 @@ pub const MIDI_OUT_RING_CAPACITY: usize = 256;
 pub const BPM_ANALYSIS_RING_CHUNKS: usize = 256;
 
 const MAX_TRIGGERS_PER_BLOCK: usize = 128;
-const MAX_DUE_NOTE_OFFS: usize = 64;
+const MAX_DUE_NOTE_OFFS: usize = MAX_PENDING_NOTE_OFFS;
 const MAX_SIDECHAIN_SOURCES_PER_NODE: usize = 16;
 const MIDI_CLOCK_DIV_TICKS: u64 = (PPQ as u64) / 24; // 960 / 24 = 40 ticks per 24-PPQN MIDI Clock pulse
 const SPARSE_PATTERN_TABLE_LEN: usize = RACK_COUNT * TRACK_COUNT * PATTERN_COUNT;
@@ -1051,7 +1051,8 @@ pub struct AudioEngine {
     tracks: [[TrackAudioConfig; TRACK_COUNT]; RACK_COUNT],
     motion_lanes: Box<[MotionLaneState]>,
     racks: [RackAudioConfig; RACK_COUNT],
-    sidechain_taps: Box<[Block64Stereo]>,
+    prev_sidechain_taps: Box<[Block64Stereo]>,
+    next_sidechain_taps: Box<[Block64Stereo]>,
     last_rack_blocks: Box<[Block64Stereo]>,
     send_a_return_gain: f32,
     send_b_return_gain: f32,
@@ -1075,7 +1076,7 @@ pub struct AudioEngine {
 
     // Pre-allocated RT scratch buffers (zero heap allocations inside process_block).
     trigger_scratch: [SeqTrigger; MAX_TRIGGERS_PER_BLOCK],
-    due_note_offs_scratch: [NoteOffEvent; MAX_DUE_NOTE_OFFS],
+    due_note_offs_scratch: Box<[NoteOffEvent]>,
     sc_sources_scratch: [SidechainNode; MAX_SIDECHAIN_SOURCES_PER_NODE],
     sc_l: [f32; BLOCK_FRAMES],
     sc_r: [f32; BLOCK_FRAMES],
@@ -1119,6 +1120,24 @@ fn alloc_motion_lanes() -> Box<[MotionLaneState]> {
     lanes.into_boxed_slice()
 }
 
+#[inline(never)]
+fn alloc_sidechain_taps() -> Box<[Block64Stereo]> {
+    let mut taps = Vec::with_capacity(SIDECHAIN_NODE_COUNT);
+    for _ in 0..SIDECHAIN_NODE_COUNT {
+        taps.push(Block64Stereo::silent());
+    }
+    taps.into_boxed_slice()
+}
+
+#[inline(never)]
+fn alloc_due_note_offs_scratch() -> Box<[NoteOffEvent]> {
+    let mut scratch = Vec::with_capacity(MAX_DUE_NOTE_OFFS);
+    for _ in 0..MAX_DUE_NOTE_OFFS {
+        scratch.push(NoteOffEvent::empty());
+    }
+    scratch.into_boxed_slice()
+}
+
 impl AudioEngine {
     /// Construct the complete `16x16` audio engine and allocate all fixed pools once off-RT.
     #[inline(never)]
@@ -1142,10 +1161,8 @@ impl AudioEngine {
         ));
         let fork_join = ForkJoinPool::new(Arc::clone(&rack_parallel));
 
-        let mut sc_taps = Vec::with_capacity(SIDECHAIN_NODE_COUNT);
-        for _ in 0..SIDECHAIN_NODE_COUNT {
-            sc_taps.push(Block64Stereo::silent());
-        }
+        let prev_sidechain_taps = alloc_sidechain_taps();
+        let next_sidechain_taps = alloc_sidechain_taps();
 
         let mut last_racks = Vec::with_capacity(RACK_COUNT);
         for _ in 0..RACK_COUNT {
@@ -1190,7 +1207,8 @@ impl AudioEngine {
             tracks,
             motion_lanes: alloc_motion_lanes(),
             racks: [RackAudioConfig::default(); RACK_COUNT],
-            sidechain_taps: sc_taps.into_boxed_slice(),
+            prev_sidechain_taps,
+            next_sidechain_taps,
             last_rack_blocks: last_racks.into_boxed_slice(),
             send_a_return_gain: 1.0,
             send_b_return_gain: 1.0,
@@ -1217,7 +1235,7 @@ impl AudioEngine {
             detected_input_bpm: None,
 
             trigger_scratch: [SeqTrigger::empty(); MAX_TRIGGERS_PER_BLOCK],
-            due_note_offs_scratch: [NoteOffEvent::empty(); MAX_DUE_NOTE_OFFS],
+            due_note_offs_scratch: alloc_due_note_offs_scratch(),
             sc_sources_scratch: [SidechainNode::Master; MAX_SIDECHAIN_SOURCES_PER_NODE],
             sc_l: [0.0; BLOCK_FRAMES],
             sc_r: [0.0; BLOCK_FRAMES],
@@ -1351,6 +1369,37 @@ impl AudioEngine {
                 if *slot == Some(ev.note) {
                     *slot = None;
                 }
+            }
+        }
+    }
+
+    /// Release an evicted `NoteOffScheduler` entry immediately (voice + CLAP + MIDI +
+    /// poly-tracker) so scheduler overflow never leaves stuck external MIDI/CLAP notes.
+    fn release_evicted_note_off(&mut self, ev: NoteOffEvent) {
+        if let Some((v_idx, seq_26)) = unpack_voice_tag(ev.voice_tag) {
+            let _ = self
+                .voices
+                .release_voice_checked(v_idx, ev.rack, ev.track, seq_26);
+        } else {
+            self.voices.release_track_note(ev.rack, ev.track, ev.note);
+        }
+        let _ = self.clap_pool.with_slot_lockfree(
+            ClapSlotBinding::TrackInstrument {
+                rack: ev.rack,
+                track: ev.track,
+            },
+            |rt| rt.note_off(ev.note),
+        );
+        let ch = self.tracks[ev.rack.index()][ev.track.index()].midi_channel;
+        self.emit_midi(MidiOutEvent::NoteOff {
+            channel: ch,
+            note: ev.note,
+            sample_offset: 0,
+        });
+        let slots = &mut self.midi_poly_tracker[ev.rack.index()][ev.track.index()];
+        for slot in slots.iter_mut() {
+            if *slot == Some(ev.note) {
+                *slot = None;
             }
         }
     }
@@ -2205,15 +2254,7 @@ impl AudioEngine {
         let n_off = self
             .note_off_scheduler
             .drain_all(&mut self.due_note_offs_scratch);
-        for i in 0..n_off {
-            let ev = self.due_note_offs_scratch[i];
-            let ch = self.tracks[ev.rack.index()][ev.track.index()].midi_channel;
-            self.emit_midi(MidiOutEvent::NoteOff {
-                channel: ch,
-                note: ev.note,
-                sample_offset: 0,
-            });
-        }
+        self.emit_cancelled_note_offs(n_off);
         for r in 0..RACK_COUNT {
             let rack = RackId::clamped(r as u8);
             for t in 0..TRACK_COUNT {
@@ -2248,7 +2289,7 @@ impl AudioEngine {
         self.sc_r.fill(0.0);
         for i in 0..n {
             let src = self.sc_sources_scratch[i];
-            let tap = &self.sidechain_taps[src.index()];
+            let tap = &self.prev_sidechain_taps[src.index()];
             mix_add_gain(&mut self.sc_l, &tap.left, 1.0);
             mix_add_gain(&mut self.sc_r, &tap.right, 1.0);
         }
@@ -2524,7 +2565,22 @@ impl AudioEngine {
     /// updated section bounds) and reapplies the active rack mask, patterns and BPM override.
     pub fn sync_arranger_sections(&mut self, sections: &[ArrangerRtSection]) {
         let before = self.rack_audibility_mask();
-        if self.seq.arranger.replace_sections(sections) {
+        let pre_song_state = if self.seq.arranger.has_saved_pre_song_state {
+            Some((
+                self.seq.arranger.pre_song_racks_mask,
+                self.seq.arranger.pre_song_bpm_x100,
+            ))
+        } else {
+            None
+        };
+        if sections.is_empty() {
+            self.seq.arranger.clear_sections();
+            if let Some((pre_song_racks_mask, pre_song_bpm_x100)) = pre_song_state {
+                self.seq.rack_muted_mask = !pre_song_racks_mask;
+                self.seq.bpm_x100 = pre_song_bpm_x100;
+            }
+            self.seq.arranger.has_saved_pre_song_state = false;
+        } else if self.seq.arranger.replace_sections(sections) {
             let patterns_ref = &self.patterns;
             self.seq.reapply_current_arranger_section(|r, t, p| {
                 let p_idx = usize::from(p.min(PatternId::MAX));
@@ -2553,9 +2609,13 @@ impl AudioEngine {
             RtCommand::Stop => {
                 self.seq.stop();
                 self.seq.reset_transport();
-                let _ = self
+                let n_off = self
                     .note_off_scheduler
                     .drain_all(&mut self.due_note_offs_scratch);
+                self.emit_cancelled_note_offs(n_off);
+                for r in 0..RACK_COUNT {
+                    self.voices.fade_out_rack(RackId::clamped(r as u8));
+                }
                 self.emit_midi(MidiOutEvent::Stop);
             }
             RtCommand::SetSongPosition { beats_16th } => {
@@ -2570,9 +2630,10 @@ impl AudioEngine {
                 self.seq.stop();
                 self.voices.panic_fade_all();
                 self.reset_all_fx_and_tails();
-                let _ = self
+                let n_off = self
                     .note_off_scheduler
                     .drain_all(&mut self.due_note_offs_scratch);
+                self.emit_cancelled_note_offs(n_off);
                 self.emit_midi(MidiOutEvent::Stop);
             }
             RtCommand::GlobalPanic => {
@@ -3477,14 +3538,16 @@ impl AudioEngine {
                             .map_or(0, |v| v.trigger_seq);
                         pack_voice_tag(a.voice_index, seq)
                     });
-                    let _ = self.note_off_scheduler.schedule(NoteOffEvent {
+                    if let Some(evicted) = self.note_off_scheduler.schedule(NoteOffEvent {
                         due_sample,
                         rack: trig.rack,
                         track: trig.track,
                         note,
                         voice_tag,
                         choke_group: cfg.choke_group,
-                    });
+                    }) {
+                        self.release_evicted_note_off(evicted);
+                    }
                 }
             }
         }
@@ -3631,9 +3694,10 @@ impl AudioEngine {
         rp.samples_ref.scope(&self.samples, || {
             rp.mod_matrix_ref.scope(&self.mod_matrix, || {
                 rp.sidechain_ref.scope(&self.sidechain, || {
-                    rp.sidechain_taps_ref.scope_slice(&self.sidechain_taps, || {
-                        let _fj_report = fork_join.dispatch_mask(dispatch_mask);
-                    });
+                    rp.sidechain_taps_ref
+                        .scope_slice(&self.prev_sidechain_taps, || {
+                            let _fj_report = fork_join.dispatch_mask(dispatch_mask);
+                        });
                 });
             });
         });
@@ -3656,6 +3720,18 @@ impl AudioEngine {
             let rack_bit = 1u16 << r;
             if (dispatch_mask & rack_bit) == 0 {
                 self.last_rack_blocks[r] = Block64Stereo::silent();
+                if has_sidechain_edges {
+                    let rack_id = RackId::clamped(r as u8);
+                    self.next_sidechain_taps[SidechainNode::Rack(rack_id).index()] =
+                        Block64Stereo::silent();
+                    for t in 0..TRACK_COUNT {
+                        let track_node = SidechainNode::Track {
+                            rack: rack_id,
+                            track: TrackId::clamped(t as u8),
+                        };
+                        self.next_sidechain_taps[track_node.index()] = Block64Stereo::silent();
+                    }
+                }
                 continue;
             }
             let rack_id = RackId::clamped(r as u8);
@@ -3754,7 +3830,7 @@ impl AudioEngine {
                     unit.finish_rack_bus_fx(
                         has_sidechain_edges,
                         Some(&self.sidechain),
-                        Some(&self.sidechain_taps),
+                        Some(&self.prev_sidechain_taps),
                         &self.bus_delay_pool,
                         &self.clap_pool,
                         bpm_f32,
@@ -3783,7 +3859,7 @@ impl AudioEngine {
                             rack: rack_id,
                             track: TrackId::clamped(t as u8),
                         };
-                        self.sidechain_taps[track_node.index()] = tap;
+                        self.next_sidechain_taps[track_node.index()] = tap;
                     }
                 }
 
@@ -3854,7 +3930,7 @@ impl AudioEngine {
             };
 
             if has_sidechain_edges {
-                self.sidechain_taps[SidechainNode::Rack(rack_id).index()] = Block64Stereo {
+                self.next_sidechain_taps[SidechainNode::Rack(rack_id).index()] = Block64Stereo {
                     left: buf_l,
                     right: buf_r,
                 };
@@ -3881,6 +3957,17 @@ impl AudioEngine {
             // Muted-Rack Zero-Cost Gate state update (INV-V3-02 / WF-05 / WF-10),
             // including active hosted CLAP tails so muted racks never cut ringing CLAP reverbs!
             if !self.seq.is_rack_audible(rack_id) {
+                if has_sidechain_edges {
+                    self.next_sidechain_taps[SidechainNode::Rack(rack_id).index()] =
+                        Block64Stereo::silent();
+                    for t in 0..TRACK_COUNT {
+                        let track_node = SidechainNode::Track {
+                            rack: rack_id,
+                            track: TrackId::clamped(t as u8),
+                        };
+                        self.next_sidechain_taps[track_node.index()] = Block64Stereo::silent();
+                    }
+                }
                 let quiet_enough = rack_energy_peak < MUTED_RACK_SILENCE_THRESHOLD;
                 let voices_done = !self.voices.has_active_voice_for_rack(rack_id);
                 let track_tails_sleeping = self.track_fx.all_rack_tails_sleeping(rack_id);
@@ -4008,12 +4095,12 @@ impl AudioEngine {
         }
 
         if has_sidechain_edges {
-            self.sidechain_taps[SidechainNode::Send(SendBusId::from_const(0)).index()] =
+            self.next_sidechain_taps[SidechainNode::Send(SendBusId::from_const(0)).index()] =
                 Block64Stereo {
                     left: self.send_a_l,
                     right: self.send_a_r,
                 };
-            self.sidechain_taps[SidechainNode::Send(SendBusId::from_const(1)).index()] =
+            self.next_sidechain_taps[SidechainNode::Send(SendBusId::from_const(1)).index()] =
                 Block64Stereo {
                     left: self.send_b_l,
                     right: self.send_b_r,
@@ -4110,7 +4197,7 @@ impl AudioEngine {
         }
 
         if has_sidechain_edges {
-            self.sidechain_taps[SidechainNode::Master.index()] = Block64Stereo {
+            self.next_sidechain_taps[SidechainNode::Master.index()] = Block64Stereo {
                 left: self.master_l,
                 right: self.master_r,
             };
@@ -4231,6 +4318,8 @@ impl AudioEngine {
             let _ = self.telemetry_ring.try_pop();
             let _ = self.telemetry_ring.try_push(telemetry);
         }
+
+        core::mem::swap(&mut self.prev_sidechain_taps, &mut self.next_sidechain_taps);
 
         &self.output
     }
@@ -4642,5 +4731,95 @@ mod pr25_tests {
         let r1 = RackId::from_const(1);
         let t0 = TrackId::ZERO;
         assert_eq!(engine.seq.track(r1, t0).pattern_index, 3);
+    }
+
+    #[test]
+    fn sync_empty_arranger_restores_pre_song_mask_bpm_and_clears_saved_state() {
+        let mut engine = AudioEngine::new();
+        engine.seq.rack_muted_mask = 0b0001;
+        engine.seq.bpm_x100 = 11_500;
+        let sections = [ArrangerRtSection::with_config(
+            2,
+            1,
+            0b0100,
+            [0u8; RACK_COUNT],
+            Some(14_000),
+        )];
+        engine.sync_arranger_sections(&sections);
+        engine.apply_command(RtCommand::StartSongFromSection(0));
+        assert_eq!(engine.seq.bpm_x100, 14_000);
+        assert_eq!(engine.seq.rack_muted_mask, !0b0100);
+        assert!(engine.seq.arranger.has_saved_pre_song_state);
+
+        engine.sync_arranger_sections(&[]);
+        assert!(!engine.seq.arranger.playing);
+        assert_eq!(engine.seq.rack_muted_mask, 0b0001);
+        assert_eq!(engine.seq.bpm_x100, 11_500);
+        assert!(!engine.seq.arranger.has_saved_pre_song_state);
+    }
+
+    #[test]
+    fn stop_panic_and_global_panic_drain_all_note_offs_past_old_64_scratch_limit() {
+        let mut engine = AudioEngine::new();
+        let r0 = RackId::ZERO;
+        let t0 = TrackId::ZERO;
+        engine.tracks[0][0].midi_channel = 5;
+        assert!(engine.due_note_offs_scratch.len() >= MAX_PENDING_NOTE_OFFS);
+
+        for cmd in [RtCommand::Stop, RtCommand::Panic, RtCommand::GlobalPanic] {
+            for i in 0..100u32 {
+                engine.midi_poly_tracker[0][0][0] = Some(60);
+                let _ = engine.note_off_scheduler.schedule(NoteOffEvent {
+                    due_sample: 1_000_000 + u64::from(i),
+                    rack: r0,
+                    track: t0,
+                    note: 60 + (i % 12) as u8,
+                    voice_tag: u32::MAX,
+                    choke_group: 0,
+                });
+            }
+            assert_eq!(engine.note_off_scheduler.len(), 100);
+            while engine.pop_midi_out().is_some() {}
+            engine.apply_command(cmd);
+            let mut note_offs = 0usize;
+            while let Some(ev) = engine.pop_midi_out() {
+                if let MidiOutEvent::NoteOff { channel, .. } = ev {
+                    assert_eq!(channel, 5);
+                    note_offs += 1;
+                }
+            }
+            assert_eq!(note_offs, 100);
+            assert_eq!(engine.note_off_scheduler.len(), 0);
+            assert_eq!(engine.midi_poly_tracker[0][0][0], None);
+        }
+    }
+
+    #[test]
+    fn sidechain_taps_double_buffer_zeros_skipped_racks_and_swaps() {
+        let mut engine = AudioEngine::new();
+        let r0 = RackId::ZERO;
+        let t0 = TrackId::ZERO;
+        let node = SidechainNode::Track {
+            rack: r0,
+            track: t0,
+        };
+        assert_eq!(
+            engine.sidechain.connect(node, SidechainNode::Master),
+            Ok(())
+        );
+        engine.active_racks_mask = 0;
+        engine.next_sidechain_taps[node.index()] = Block64Stereo {
+            left: [0.5; BLOCK_FRAMES],
+            right: [0.5; BLOCK_FRAMES],
+        };
+        engine.process_block();
+        assert!(engine.prev_sidechain_taps[node.index()]
+            .left
+            .iter()
+            .all(|&v| v == 0.0));
+        assert!(engine.prev_sidechain_taps[node.index()]
+            .right
+            .iter()
+            .all(|&v| v == 0.0));
     }
 }

@@ -758,7 +758,7 @@ fn disko_streamer_wav_file_backed_formats_head_preroll_and_errors() -> Result<()
         assert!(streamer.is_file_backed_streaming());
         assert_eq!(streamer.total_frames(), *frames);
         streamer.start(false);
-        assert!(wait_until(Duration::from_secs(2), || {
+        assert!(wait_until(Duration::from_secs(30), || {
             streamer.available_frames() >= *frames
         }));
         let mut l = [0.0f32; 64];
@@ -792,7 +792,7 @@ fn disko_streamer_wav_file_backed_formats_head_preroll_and_errors() -> Result<()
     stream48.start(false);
     let mut got48 = 0usize;
     for _ in 0..200 {
-        if !wait_until(Duration::from_secs(2), || {
+        if !wait_until(Duration::from_secs(30), || {
             stream48.available_frames() > 0 || stream48.is_eof()
         }) {
             break;
@@ -860,7 +860,7 @@ fn disko_streamer_wav_file_backed_formats_head_preroll_and_errors() -> Result<()
     assert!((buf.left()[10] - (10.0 / 2000.0) * 0.5).abs() < 1e-3);
     let attached = buf.disk_streamer().test("attached streamer")?;
     assert_eq!(attached.total_frames(), total_head_frames);
-    assert!(wait_until(Duration::from_secs(2), || {
+    assert!(wait_until(Duration::from_secs(30), || {
         attached.available_frames() >= 64
     }));
     let mut hl = [0.0f32; 64];

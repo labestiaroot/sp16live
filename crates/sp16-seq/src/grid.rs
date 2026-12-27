@@ -1051,8 +1051,13 @@ impl SequencerGrid {
                 } else {
                     st.length_steps
                 };
-                st.switch_pattern(target_pat, new_len, now_ppq);
-                switched = switched.saturating_add(1);
+                if st.pattern_index != target_pat.get() {
+                    st.switch_pattern(target_pat, new_len, now_ppq);
+                    switched = switched.saturating_add(1);
+                } else {
+                    st.pattern = target_pat;
+                    st.set_length_steps(new_len);
+                }
             }
         }
         switched
@@ -1431,5 +1436,43 @@ impl Default for SequencerGrid {
     #[inline]
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod wave3_audit_tests {
+    use super::*;
+
+    #[test]
+    fn reapply_same_arranger_pattern_preserves_phase_and_updates_meta() {
+        let mut grid = SequencerGrid::new();
+        grid.tracks[0][0].pattern_index = 3;
+        grid.tracks[0][0].pattern = PatternId::from_const(3);
+        grid.tracks[0][0].pattern_start_ppq = 500;
+        grid.tracks[0][0].step_cursor = 2;
+        grid.tracks[0][0].tick_in_step = 77;
+
+        let mut pat = PatternData::new();
+        pat.set_length_steps(8);
+        pat.set_swing_pct(55);
+        for idx in [0usize, 3, 7] {
+            pat.steps[idx] = StepEvent::trigger(100);
+        }
+        let expected_mask = pat.active_steps_mask();
+        let mut patterns = [0u8; RACK_COUNT];
+        patterns[0] = 3;
+        let switched =
+            grid.apply_arranger_section(0x0001, &patterns, Some(13_000), 99_999, &mut |_, _, _| {
+                Some(&pat)
+            });
+        assert_eq!(switched, 15);
+        let st = &grid.tracks[0][0];
+        assert_eq!(st.pattern_index, 3);
+        assert_eq!(st.pattern_start_ppq, 500);
+        assert_eq!(st.step_cursor, 2);
+        assert_eq!(st.tick_in_step, 77);
+        assert_eq!(st.length_steps, 8);
+        assert_eq!(st.swing_pct, 55);
+        assert_eq!(st.steps_mask, expected_mask);
     }
 }
