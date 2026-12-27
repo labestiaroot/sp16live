@@ -856,13 +856,18 @@ pub(crate) fn render_arranger_body(
                 UiTextAlign::Left,
                 if enabled { TEXT_SECONDARY } else { TEXT_MUTED },
             );
-            b.add_target(
-                rect,
+            let action = if snap.shift_held {
+                UiMsg::ArrangerCycleRackPattern {
+                    section: active_idx,
+                    rack: r_id,
+                }
+            } else {
                 UiMsg::ArrangerToggleRackMask {
                     section: active_idx,
                     rack: r_id,
-                },
-            );
+                }
+            };
+            b.add_target(rect, action);
         }
     }
     b.styled_text(
@@ -872,7 +877,11 @@ pub(crate) fn render_arranger_body(
             mask_box.w - 16,
             14,
         ),
-        "TAP TILE TO TOGGLE RACK",
+        if snap.shift_held {
+            "SHIFT+TAP TILE TO CYCLE PATTERN"
+        } else {
+            "TAP TILE TO TOGGLE RACK"
+        },
         UiTextStyle::Caption,
         UiTextAlign::Center,
         TEXT_MUTED,

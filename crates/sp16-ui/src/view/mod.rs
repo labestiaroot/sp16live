@@ -118,6 +118,8 @@ pub struct TelemetrySnapshot {
     pub playhead_step: u8,
     /// Live DSP visualizer metrics.
     pub fx_visual: FxVisualSnapshot,
+    /// Latest locked off-RT detected input BPM (if any).
+    pub detected_input_bpm: Option<f32>,
 }
 
 impl Default for TelemetrySnapshot {
@@ -147,6 +149,7 @@ impl Default for TelemetrySnapshot {
             step: 1,
             playhead_step: 0,
             fx_visual: FxVisualSnapshot::default(),
+            detected_input_bpm: None,
         }
     }
 }

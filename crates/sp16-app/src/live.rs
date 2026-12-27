@@ -462,6 +462,11 @@ impl TelemetryAggregator {
         ui.ram_used_mib = self.ram_used_mib;
         ui.ram_budget_mib = 832;
         self.detected_input_bpm = rt.detected_input_bpm;
+        ui.detected_input_bpm = if model.pro_dj_link().audio_beat_sync_enabled {
+            rt.detected_input_bpm
+        } else {
+            None
+        };
         ui
     }
 }
@@ -477,7 +482,10 @@ fn rt_playhead_abs_step(rt: &RtTelemetry, playing: bool) -> u64 {
 
 /// Converts a live Core 3 `RtTelemetry` packet into the `sp16-ui` `TelemetrySnapshot`.
 pub fn rt_to_ui_telemetry(rt: &RtTelemetry) -> TelemetrySnapshot {
-    let mut ui = TelemetrySnapshot::default();
+    let mut ui = TelemetrySnapshot {
+        detected_input_bpm: rt.detected_input_bpm,
+        ..TelemetrySnapshot::default()
+    };
     for (i, meter) in rt.rack_vu.iter().enumerate() {
         ui.rack_vu[i] = peak_to_pct(meter.peak_l);
         ui.rack_vu_r[i] = peak_to_pct(meter.peak_r);
@@ -2925,6 +2933,16 @@ fn rescan_rawmidi_ports(ports: &mut Vec<MidiPortHandle>) {
             });
         }
     }
+}
+
+/// Returns `true` when audio beat-sync BPM emission from off-RT analysis is enabled.
+fn beat_sync_should_emit_detected_bpm(enabled: bool) -> bool {
+    enabled
+}
+
+/// Returns `true` when the off-RT beat-sync analyzer should be fed a new chunk.
+fn beat_sync_should_feed(enabled: bool) -> bool {
+    enabled
 }
 
 /// Shared runtime mirror of Core 0 `MidiConfig` & `TouchStripConfig` read lock-free by Core 2.
@@ -5425,6 +5443,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
     let mut last_health_poll_ms = 0u64;
     let mut offrt_bpm = OffRtBpmAnalyzer::new();
     let mut audio_beat_sync = AudioBeatSync::new();
+    let mut beat_sync_was_enabled = model.pro_dj_link().audio_beat_sync_enabled;
     let mut clap_gui_bridge = sp16_audio::ClapGuiBridge::new(320, 240);
     let mut last_tap_tempo_ms: Option<u64> = None;
     let loop_start = Instant::now();
@@ -5680,6 +5699,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                 &projects_dir,
                 &plugins_dir,
                 &mut model,
+                &mut ui_state,
                 &atomic_fs,
                 &budget,
                 &ui_audio_ring,
@@ -5783,16 +5803,27 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
             budget.as_ref(),
             16 * MIB,
         );
+        let beat_sync_enabled = model.pro_dj_link().audio_beat_sync_enabled;
+        if beat_sync_was_enabled && !beat_sync_enabled {
+            let _ = ui_audio_ring.try_push(RtCommand::SetDetectedInputBpm(None));
+        }
+        beat_sync_was_enabled = beat_sync_enabled;
         while let Some(chunk) = core0_bpm_ring.try_pop() {
             offrt_bpm.push_samples(&chunk);
-            audio_beat_sync.feed(&chunk);
+            if beat_sync_should_feed(beat_sync_enabled) {
+                audio_beat_sync.feed(&chunk);
+            }
         }
-        if let Some(est) = offrt_bpm.analyze() {
-            let _ = ui_audio_ring.try_push(RtCommand::SetDetectedInputBpm(Some(est.bpm)));
-        }
-        if let Some(est) = audio_beat_sync.analyze() {
-            if est.locked {
+        if beat_sync_should_emit_detected_bpm(model.pro_dj_link().audio_beat_sync_enabled) {
+            if let Some(est) = offrt_bpm.analyze() {
                 let _ = ui_audio_ring.try_push(RtCommand::SetDetectedInputBpm(Some(est.bpm)));
+            }
+        }
+        if model.pro_dj_link().audio_beat_sync_enabled {
+            if let Some(est) = audio_beat_sync.analyze() {
+                if est.locked {
+                    let _ = ui_audio_ring.try_push(RtCommand::SetDetectedInputBpm(Some(est.bpm)));
+                }
             }
         }
 
@@ -6032,6 +6063,7 @@ fn handle_ui_effects(
     projects_dir: &Path,
     plugins_dir: &Path,
     model: &mut AppModel,
+    ui_state: &mut UiState,
     atomic_fs: &AtomicFs,
     budget: &Arc<MemoryBudget>,
     ui_audio_ring: &RtRing<RtCommand, 256>,
@@ -6111,21 +6143,52 @@ fn handle_ui_effects(
         let prj_dir = projects_dir.join("import.prj");
         let zip_file = projects_dir.join("import.sp16");
         if prj_dir.exists() {
-            let _ = import_pioneer_prj_into(model, &prj_dir);
+            let path_used = prj_dir.display().to_string();
+            let ok = import_pioneer_prj_into(model, &prj_dir).is_ok();
+            ui_state.toast_message = Some(if ok {
+                format!("IMPORTED .PRJ: {path_used}")
+            } else {
+                format!("IMPORT FAILED: {path_used}")
+            });
+            ui_state.toast_kind = if ok { 1 } else { 3 };
         } else if zip_file.is_file() {
-            if let Ok(loaded) = import_pioneer_sp16_zip(&zip_file, PRJ_MAX_INFLATE_BYTES) {
-                let _ = model.try_replace_project(loaded);
-            }
+            let path_used = zip_file.display().to_string();
+            let ok = match import_pioneer_sp16_zip(&zip_file, PRJ_MAX_INFLATE_BYTES) {
+                Ok(loaded) => model.try_replace_project(loaded).is_ok(),
+                Err(_) => false,
+            };
+            ui_state.toast_message = Some(if ok {
+                format!("IMPORTED .SP16: {path_used}")
+            } else {
+                format!("IMPORT FAILED: {path_used}")
+            });
+            ui_state.toast_kind = if ok { 1 } else { 3 };
+        } else {
+            ui_state.toast_message = Some(format!(
+                "NO IMPORT FOUND: {} OR {}",
+                prj_dir.display(),
+                zip_file.display()
+            ));
+            ui_state.toast_kind = 2;
         }
     }
     if fx.request_prj_export {
         let out_dir = projects_dir.join("export.prj");
-        if let Ok(report) = export_pioneer_prj(model, &out_dir) {
+        let prj_path = out_dir.display().to_string();
+        let prj_ok = export_pioneer_prj(model, &out_dir).is_ok_and(|report| {
             model.dispatch(Command::RecordPrjReport(report));
-        }
+            true
+        });
         let zip_out = projects_dir.join("export.sp16");
+        let zip_path = zip_out.display().to_string();
         let samples_dir = data_dir.join("samples");
-        let _ = export_pioneer_sp16_zip(model, &zip_out, Some(&samples_dir));
+        let zip_ok = export_pioneer_sp16_zip(model, &zip_out, Some(&samples_dir)).is_ok();
+        ui_state.toast_message = Some(if prj_ok || zip_ok {
+            format!("EXPORTED: {prj_path} · {zip_path}")
+        } else {
+            format!("EXPORT FAILED: {prj_path}")
+        });
+        ui_state.toast_kind = if prj_ok || zip_ok { 1 } else { 3 };
     }
     if fx.request_offline_render {
         let _ = execute_offline_render(data_dir, model, budget);
@@ -10159,6 +10222,32 @@ pub fn apply_destructive_wave_edit_to_track(
 #[cfg(test)]
 mod p1_tests {
     use super::*;
+
+    #[test]
+    fn audio_beat_sync_toggle_gates_detected_bpm_emission() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        assert!(model.pro_dj_link().audio_beat_sync_enabled);
+        assert!(beat_sync_should_feed(true));
+        assert!(beat_sync_should_emit_detected_bpm(true));
+        let fx = update_ui(&mut model, &mut ui, UiMsg::ToggleAudioBeatSync);
+        assert!(fx.save_config);
+        assert!(!model.pro_dj_link().audio_beat_sync_enabled);
+        assert!(!beat_sync_should_feed(
+            model.pro_dj_link().audio_beat_sync_enabled
+        ));
+        assert!(!beat_sync_should_emit_detected_bpm(
+            model.pro_dj_link().audio_beat_sync_enabled
+        ));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::ToggleAudioBeatSync);
+        assert!(model.pro_dj_link().audio_beat_sync_enabled);
+        assert!(beat_sync_should_feed(
+            model.pro_dj_link().audio_beat_sync_enabled
+        ));
+        assert!(beat_sync_should_emit_detected_bpm(
+            model.pro_dj_link().audio_beat_sync_enabled
+        ));
+    }
 
     #[test]
     fn destructive_wave_edit_writes_wav() {

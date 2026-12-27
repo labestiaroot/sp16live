@@ -1238,6 +1238,7 @@ fn model_commands_rename_copy_patterns_coalescing_and_sanitization() -> Result<(
         enabled: true,
         sync_guard: true,
         stage_lock: true,
+        audio_beat_sync_enabled: true,
         peer_count: 4,
         master_bpm_x100: 999_999,
         beat_phase: 250,

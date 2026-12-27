@@ -3917,3 +3917,214 @@ mod pr25_wiring_tests {
         assert_eq!(TouchStripMode::User1.as_u8(), 3);
     }
 }
+
+#[cfg(test)]
+mod pr26_wiring_tests {
+    use sp16_core::{RackId, ScreenId};
+    use sp16_model::{
+        AlsaBufferFrames, AppModel, Command, ProjectBrowserAction, ProjectBrowserEntry,
+        ProjectFormat,
+    };
+
+    use crate::{update_ui, view_ui, KeyboardTarget, TelemetrySnapshot, UiMsg, UiState};
+
+    const R0: RackId = RackId::from_const(0);
+
+    fn target_point(
+        plan: &crate::RenderPlan,
+        expected: UiMsg,
+        label: &str,
+    ) -> sp16_core::TouchPoint {
+        let found = plan.hit_targets.iter().rev().find_map(|t| {
+            if t.action == expected {
+                let cx = (t.rect.x + (t.rect.w as i16) / 2) as u16;
+                let cy = (t.rect.y + (t.rect.h as i16) / 2) as u16;
+                Some(sp16_core::TouchPoint::new_clamped(cx, cy))
+            } else {
+                None
+            }
+        });
+        assert!(found.is_some(), "missing target {label} ({expected:?})");
+        found.unwrap_or_else(|| sp16_core::TouchPoint::new_clamped(0, 0))
+    }
+
+    #[test]
+    fn g11_arranger_shift_tile_cycles_rack_pattern_from_rendered_view() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Arranger));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::ArrangerAddSection);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SetShift(true));
+        let snap = model.snapshot();
+        assert!(snap.shift_held);
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        let pt = target_point(
+            &plan,
+            UiMsg::ArrangerCycleRackPattern {
+                section: 0,
+                rack: R0,
+            },
+            "arranger cycle rack pattern tile",
+        );
+        assert_eq!(
+            plan.hit_test(pt),
+            Some(UiMsg::ArrangerCycleRackPattern {
+                section: 0,
+                rack: R0,
+            })
+        );
+        let before = model.arranger().sections[0].rack_pattern(R0);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(pt));
+        assert_eq!(
+            model.arranger().sections[0].rack_pattern(R0),
+            (before + 1) % (sp16_model::MAX_PATTERN_INDEX + 1)
+        );
+        // Normal (non-shift) tile still toggles mask for existing workflows.
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SetShift(false));
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        let pt = target_point(
+            &plan,
+            UiMsg::ArrangerToggleRackMask {
+                section: 0,
+                rack: R0,
+            },
+            "arranger toggle rack mask tile",
+        );
+        assert_eq!(
+            plan.hit_test(pt),
+            Some(UiMsg::ArrangerToggleRackMask {
+                section: 0,
+                rack: R0,
+            })
+        );
+    }
+
+    #[test]
+    fn g14_audio_beat_sync_toggle_is_reachable_and_persists() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Utility));
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::SelectUtilityTab(sp16_model::UtilityTab::MidiSync),
+        );
+        let before = model.pro_dj_link().audio_beat_sync_enabled;
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        let pt = target_point(&plan, UiMsg::ToggleAudioBeatSync, "audio beat sync toggle");
+        let fx = update_ui(&mut model, &mut ui, UiMsg::TouchDown(pt));
+        assert!(fx.save_config);
+        assert_eq!(model.pro_dj_link().audio_beat_sync_enabled, !before);
+        let has_text = |plan: &crate::RenderPlan, needle: &str| {
+            plan.commands.iter().any(|cmd| match cmd {
+                crate::DrawCmd::TextLabel { text, .. }
+                | crate::DrawCmd::StyledText { text, .. } => text.contains(needle),
+                _ => false,
+            })
+        };
+        // Toggle back to the enabled state if needed, then verify real lock readout.
+        if !model.pro_dj_link().audio_beat_sync_enabled {
+            let _ = update_ui(&mut model, &mut ui, UiMsg::ToggleAudioBeatSync);
+        }
+        assert!(model.pro_dj_link().audio_beat_sync_enabled);
+        let mut tel = TelemetrySnapshot::from_snapshot(&model.snapshot());
+        tel.detected_input_bpm = Some(128.0);
+        let plan = view_ui(&model.snapshot(), &tel, &ui);
+        assert!(has_text(&plan, "IN 128.0 · LOCKED"));
+        // Disabled state suppresses detected BPM display and shows OFF.
+        let _ = update_ui(&mut model, &mut ui, UiMsg::ToggleAudioBeatSync);
+        assert!(!model.pro_dj_link().audio_beat_sync_enabled);
+        let plan = view_ui(&model.snapshot(), &tel, &ui);
+        assert!(has_text(&plan, "IN -- · OFF"));
+    }
+
+    #[test]
+    fn g13_buffer_size_change_toasts_applies_on_next_start() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let fx = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::SetBufferFrames(AlsaBufferFrames::F128),
+        );
+        assert!(fx.save_config);
+        assert_eq!(model.config().buffer_frames, AlsaBufferFrames::F128);
+        assert_eq!(
+            ui.toast_message.as_deref(),
+            Some("BUFFER SIZE SAVED · APPLIES ON NEXT START")
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::DismissToast);
+        let fx = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::SetBufferFrames(AlsaBufferFrames::F128),
+        );
+        assert!(fx.save_config);
+        assert!(ui.toast_message.is_none());
+    }
+
+    #[test]
+    fn g05_g07_project_modal_selects_entries_and_saves_as_package() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        model.dispatch(Command::SetProjectBrowserEntries {
+            root_dir: "/projects".to_owned(),
+            entries: vec![
+                ProjectBrowserEntry {
+                    name: "alpha.sixteen".to_owned(),
+                    path: "/projects/alpha.sixteen".to_owned(),
+                    format: ProjectFormat::SixteenV2,
+                    modified_unix_ms: 10,
+                    size_bytes: 4096,
+                },
+                ProjectBrowserEntry {
+                    name: "beta.sixteen".to_owned(),
+                    path: "/projects/beta.sixteen".to_owned(),
+                    format: ProjectFormat::SixteenV2,
+                    modified_unix_ms: 20,
+                    size_bytes: 8192,
+                },
+            ],
+        });
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenProjectPopup);
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        let text = |plan: &crate::RenderPlan, needle: &str| {
+            plan.commands.iter().any(|cmd| match cmd {
+                crate::DrawCmd::TextLabel { text, .. }
+                | crate::DrawCmd::StyledText { text, .. } => text.contains(needle),
+                _ => false,
+            })
+        };
+        assert!(text(&plan, "SELECTED: alpha.sixteen (1/2)"));
+        let next_pt = target_point(&plan, UiMsg::ProjectSelectCursor(1), "next project");
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(next_pt));
+        assert_eq!(model.project_browser().cursor, 1);
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        assert!(text(&plan, "SELECTED: beta.sixteen (2/2)"));
+        let prev_pt = target_point(&plan, UiMsg::ProjectSelectCursor(0), "prev project");
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(prev_pt));
+        assert_eq!(model.project_browser().cursor, 0);
+
+        let save_as_targets = plan
+            .hit_targets
+            .iter()
+            .filter(|t| t.action == UiMsg::OpenKeyboard(KeyboardTarget::ProjectSaveAs))
+            .count();
+        assert!(
+            save_as_targets >= 2,
+            "SAVE AS PACKAGE must open SoftwareKeyboard Save-As"
+        );
+        let open_pt = target_point(&plan, UiMsg::ProjectOpenSelected, "open selected");
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(open_pt));
+        assert_eq!(
+            model.project_browser().pending_action,
+            Some(ProjectBrowserAction::Open(
+                "/projects/alpha.sixteen".to_owned()
+            ))
+        );
+    }
+}

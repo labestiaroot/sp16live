@@ -628,6 +628,7 @@ pub enum Command {
     SetProDjLinkEnabled(bool),
     SetSyncGuard(bool),
     SetStageLock(bool),
+    SetAudioBeatSyncEnabled(bool),
     UpdateProDjLinkTelemetry {
         peer_count: u8,
         master_bpm_x100: u32,
@@ -3262,6 +3263,12 @@ impl AppModel {
                 if self.pro_dj_link.stage_lock != stage_lock {
                     self.pro_dj_link.stage_lock = stage_lock;
                     self.storage_lease.set_stage_lock(stage_lock);
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::SetAudioBeatSyncEnabled(enabled) => {
+                if self.pro_dj_link.audio_beat_sync_enabled != enabled {
+                    self.pro_dj_link.audio_beat_sync_enabled = enabled;
                     self.revision = self.revision.wrapping_add(1);
                 }
             }

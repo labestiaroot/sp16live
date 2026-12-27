@@ -980,6 +980,7 @@ pub enum UiMsg {
     SetProDjLinkEnabled(bool),
     SetSyncGuard(bool),
     SetStageLock(bool),
+    ToggleAudioBeatSync,
     SetMidiDinIn(bool),
     SetMidiDinOut(bool),
     SetMidiUsbBIn(bool),
@@ -1672,7 +1673,11 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             effects.save_config = true;
         }
         UiMsg::SetBufferFrames(frames) => {
-            model.dispatch(Command::SetBufferFrames(frames));
+            if model.config().buffer_frames != frames {
+                model.dispatch(Command::SetBufferFrames(frames));
+                ui.toast_message = Some("BUFFER SIZE SAVED · APPLIES ON NEXT START".to_owned());
+                ui.toast_kind = 1;
+            }
             effects.save_config = true;
         }
         UiMsg::SetAnalogLimiter(enabled) => {
@@ -3331,6 +3336,11 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
         }
         UiMsg::SetStageLock(stage_lock) => {
             model.dispatch(Command::SetStageLock(stage_lock));
+            effects.save_config = true;
+        }
+        UiMsg::ToggleAudioBeatSync => {
+            let next = !model.pro_dj_link().audio_beat_sync_enabled;
+            model.dispatch(Command::SetAudioBeatSyncEnabled(next));
             effects.save_config = true;
         }
         UiMsg::SetMidiDinIn(v) => {
