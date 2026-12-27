@@ -1775,9 +1775,10 @@ fn render_fx_slot_pane(
     b.matte_button(
         RectI16::new(552, bar_y, 68, bar_h),
         "PRESET",
-        ui.fx_presets_open,
-        UiMsg::ToggleFxPresetsDrawer,
+        ui.preset_popup_open,
+        UiMsg::OpenPresetPopup,
     );
+    b.add_target(RectI16::new(552, bar_y - 1, 68, 40), UiMsg::OpenPresetPopup);
     let left_neighbor = if slot_idx > 0 { slot_idx - 1 } else { 2 };
     let right_neighbor = if slot_idx < 2 { slot_idx + 1 } else { 0 };
     for (sx, sw, lbl, slot_a, slot_b) in [

@@ -2645,4 +2645,202 @@ mod tests {
         let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(sc_close_pt));
         assert!(!ui.scale_popup_open);
     }
+
+    #[test]
+    fn pass9_preset_browser_and_project_floating_modals() {
+        use sp16_model::{FxDescriptorId, PresetEntry};
+
+        let mut model = AppModel::new();
+        let mut ui = UiState::default();
+        model.dispatch(Command::SetFxPresetsList(vec![PresetEntry {
+            filename: "Dub_Tape.preset".to_owned(),
+            name: "DUB TAPE".to_owned(),
+            category: "DELAY".to_owned(),
+            descriptor: FxDescriptorId::STUDIO_MULTI_DELAY,
+            plugin_id: None,
+        }]));
+
+        // 1. TrackView DEVICE FX [PRESET] button opens floating Preset Browser modal.
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::TrackView));
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::SelectTrackChainNode(TrackChainNode::Fx1),
+        );
+        let trk_snap = model.snapshot();
+        let trk_plan = view_ui(&trk_snap, &TelemetrySnapshot::from_snapshot(&trk_snap), &ui);
+        let preset_btn_pt = require_target_center(
+            &trk_plan,
+            UiMsg::OpenPresetPopup,
+            "DEVICE FX [PRESET] button",
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(preset_btn_pt));
+        assert!(ui.preset_popup_open);
+
+        let snap = model.snapshot();
+        let plan = view_ui(&snap, &TelemetrySnapshot::from_snapshot(&snap), &ui);
+        assert_plan_invariants(&plan);
+        assert_strict_band_and_zero_overlap(&plan);
+        for label in [
+            "PRESETS",
+            "FACTORY",
+            "CURRENT PRESET",
+            "LOAD",
+            "SAVE",
+            "SAVE AS...",
+            "RENAME...",
+            "DELETE...",
+            "Turn to browse · push or tap loads · BACK closes",
+        ] {
+            assert!(
+                plan_contains_text(&plan, label),
+                "missing preset modal text {label}"
+            );
+        }
+
+        // Select user preset row, then hit LOAD -> applies preset & closes popup.
+        let row1_pt = require_target_center(&plan, UiMsg::SelectPresetIndex(1), "user preset row");
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(row1_pt));
+        assert_eq!(ui.preset_selected_idx, 1);
+        let sel_snap = model.snapshot();
+        let sel_plan = view_ui(&sel_snap, &TelemetrySnapshot::from_snapshot(&sel_snap), &ui);
+        assert!(plan_contains_text(&sel_plan, "DUB TAPE"));
+
+        let load_pt =
+            require_target_center(&sel_plan, UiMsg::LoadSelectedPreset, "Preset LOAD button");
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(load_pt));
+        assert!(!ui.preset_popup_open);
+        let r0 = RackId::from_const(0);
+        let t0 = sp16_core::TrackId::from_const(0);
+        let slot_idx = usize::from(model.track(r0, t0).selected_fx_slot.min(2));
+        assert_eq!(
+            model.track(r0, t0).fx_slots[slot_idx].descriptor,
+            Some(FxDescriptorId::STUDIO_MULTI_DELAY)
+        );
+
+        // Re-open, hit SAVE (closes cleanly), re-open and close via X.
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenPresetPopup);
+        let save_snap = model.snapshot();
+        let save_plan = view_ui(
+            &save_snap,
+            &TelemetrySnapshot::from_snapshot(&save_snap),
+            &ui,
+        );
+        let save_pt =
+            require_target_center(&save_plan, UiMsg::SaveSelectedPreset, "Preset SAVE button");
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(save_pt));
+        assert!(!ui.preset_popup_open);
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenPresetPopup);
+        let close_snap = model.snapshot();
+        let close_plan = view_ui(
+            &close_snap,
+            &TelemetrySnapshot::from_snapshot(&close_snap),
+            &ui,
+        );
+        let preset_close_pt =
+            require_target_center(&close_plan, UiMsg::ClosePresetPopup, "Preset popup X close");
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(preset_close_pt));
+        assert!(!ui.preset_popup_open);
+
+        // BACK consumes and closes the preset modal without navigating.
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenPresetPopup);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavigateBack);
+        assert!(!ui.preset_popup_open);
+        assert_eq!(model.active_screen(), ScreenId::TrackView);
+
+        // 2. Top-left [Doc] button opens floating PROJECT modal.
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Home));
+        let home_snap = model.snapshot();
+        let home_plan = view_ui(
+            &home_snap,
+            &TelemetrySnapshot::from_snapshot(&home_snap),
+            &ui,
+        );
+        let doc_pt =
+            require_target_center(&home_plan, UiMsg::OpenProjectPopup, "top-left [Doc] button");
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(doc_pt));
+        assert!(ui.project_popup_open);
+
+        let proj_snap = model.snapshot();
+        let proj_plan = view_ui(
+            &proj_snap,
+            &TelemetrySnapshot::from_snapshot(&proj_snap),
+            &ui,
+        );
+        assert_plan_invariants(&proj_plan);
+        assert_strict_band_and_zero_overlap(&proj_plan);
+        for label in [
+            "PROJECT",
+            "CURRENT PROJECT",
+            "CREATE NEW",
+            "OPEN",
+            "SAVE",
+            "SAVE AS",
+            "DELETE",
+            "SAVE AS PACKAGE",
+            "RENDER AUDIO",
+            "EXPORT RACK",
+            "IMPORT RACK",
+        ] {
+            assert!(
+                plan_contains_text(&proj_plan, label),
+                "missing project modal text {label}"
+            );
+        }
+
+        let create_pt = require_target_center(
+            &proj_plan,
+            UiMsg::OpenKeyboard(KeyboardTarget::ProjectNew),
+            "CREATE NEW card",
+        );
+        assert_eq!(
+            proj_plan.hit_test(create_pt),
+            Some(UiMsg::OpenKeyboard(KeyboardTarget::ProjectNew))
+        );
+        let open_pt = require_target_center(&proj_plan, UiMsg::ProjectOpenSelected, "OPEN card");
+        assert_eq!(
+            proj_plan.hit_test(open_pt),
+            Some(UiMsg::ProjectOpenSelected)
+        );
+        let save_card_pt =
+            require_target_center(&proj_plan, UiMsg::ProjectSaveCurrent, "SAVE card");
+        assert_eq!(
+            proj_plan.hit_test(save_card_pt),
+            Some(UiMsg::ProjectSaveCurrent)
+        );
+        let delete_pt =
+            require_target_center(&proj_plan, UiMsg::ProjectDeleteSelected, "DELETE card");
+        assert_eq!(
+            proj_plan.hit_test(delete_pt),
+            Some(UiMsg::ProjectDeleteSelected)
+        );
+        let exp_pt = require_target_center(&proj_plan, UiMsg::RequestPrjExport, "EXPORT RACK card");
+        assert_eq!(proj_plan.hit_test(exp_pt), Some(UiMsg::RequestPrjExport));
+        let imp_pt = require_target_center(&proj_plan, UiMsg::RequestPrjImport, "IMPORT RACK card");
+        assert_eq!(proj_plan.hit_test(imp_pt), Some(UiMsg::RequestPrjImport));
+
+        let close_pt = require_target_center(
+            &proj_plan,
+            UiMsg::CloseProjectPopup,
+            "Project popup X close",
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(close_pt));
+        assert!(!ui.project_popup_open);
+
+        // BACK closes project modal without navigating; NavScreen also resets both flags.
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenProjectPopup);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavigateBack);
+        assert!(!ui.project_popup_open);
+        assert_eq!(model.active_screen(), ScreenId::Home);
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenProjectPopup);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Mixer));
+        assert!(!ui.project_popup_open);
+        assert_eq!(model.active_screen(), ScreenId::Mixer);
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenPresetPopup);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Home));
+        assert!(!ui.preset_popup_open);
+    }
 }

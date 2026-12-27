@@ -442,6 +442,9 @@ pub struct UiState {
     pub utility_storage_view: UtilityStorageSubView,
     pub utility_page: UtilityPage,
     pub fx_presets_open: bool,
+    pub preset_popup_open: bool,
+    pub preset_selected_idx: usize,
+    pub project_popup_open: bool,
     pub bpm_popup_open: bool,
     pub bpm_quantize_idx: u8,
     pub bpm_rack_launch_idx: u8,
@@ -493,6 +496,9 @@ impl UiState {
             utility_storage_view: UtilityStorageSubView::StorageUsb,
             utility_page: UtilityPage::Hub,
             fx_presets_open: false,
+            preset_popup_open: false,
+            preset_selected_idx: 0,
+            project_popup_open: false,
             bpm_popup_open: false,
             bpm_quantize_idx: 3,
             bpm_rack_launch_idx: 4,
@@ -587,6 +593,11 @@ pub enum UiMsg {
     },
     ToggleFxPresetsDrawer,
     ApplyFxPresetIndex(usize),
+    OpenPresetPopup,
+    ClosePresetPopup,
+    SelectPresetIndex(usize),
+    LoadSelectedPreset,
+    SaveSelectedPreset,
     AdjustFxSlotParam {
         target: FxSlotTarget,
         param_idx: u8,
@@ -884,6 +895,8 @@ pub enum UiMsg {
     ProjectOpenSelected,
     ProjectSaveCurrent,
     ProjectDeleteSelected,
+    OpenProjectPopup,
+    CloseProjectPopup,
     RenderCycleBitDepth,
     RenderCycleMode,
     RenderCycleTailMode,
@@ -1304,6 +1317,8 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
         UiMsg::NavScreen(screen) => {
             ui.keyboard.open = false;
             ui.fx_presets_open = false;
+            ui.preset_popup_open = false;
+            ui.project_popup_open = false;
             ui.active_drag = None;
             if screen == ScreenId::FxBuses {
                 ui.xy_fx_open = false;
@@ -1549,7 +1564,13 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             model.dispatch(Command::SetShiftHeld(held));
         }
         UiMsg::NavigateBack => {
-            if ui.keyboard.open {
+            let had_preset_popup = ui.preset_popup_open;
+            let had_project_popup = ui.project_popup_open;
+            ui.preset_popup_open = false;
+            ui.project_popup_open = false;
+            if had_preset_popup || had_project_popup {
+                // BACK closes the floating Preset/Project modal without navigating away.
+            } else if ui.keyboard.open {
                 ui.keyboard.open = false;
             } else if ui.bpm_popup_open {
                 ui.bpm_popup_open = false;
@@ -1669,6 +1690,65 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
         }
         UiMsg::ToggleFxPresetsDrawer => {
             ui.fx_presets_open = !ui.fx_presets_open;
+        }
+        UiMsg::OpenPresetPopup => {
+            ui.keyboard.open = false;
+            ui.bpm_popup_open = false;
+            ui.scale_popup_open = false;
+            ui.project_popup_open = false;
+            ui.fx_presets_open = false;
+            ui.preset_popup_open = true;
+        }
+        UiMsg::ClosePresetPopup => {
+            ui.preset_popup_open = false;
+        }
+        UiMsg::SelectPresetIndex(idx) => {
+            let max_idx = model.fx_presets().len();
+            ui.preset_selected_idx = idx.min(max_idx);
+        }
+        UiMsg::LoadSelectedPreset => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let slot = model
+                .track(rack, track)
+                .selected_fx_slot
+                .min(TRACK_FX_SLOT_COUNT as u8 - 1);
+            let target = FxSlotTarget::Track { rack, track, slot };
+            let selected = ui.preset_selected_idx;
+            if selected == 0 {
+                if let Some(desc) = model.track(rack, track).fx_slots[usize::from(slot)].descriptor
+                {
+                    let preset = FxPreset::new("INIT", "FACTORY", desc, [0.5; 6]);
+                    model.dispatch(Command::ApplyFxPreset { target, preset });
+                }
+            } else if let Some(entry) = model.fx_presets().get(selected - 1).cloned() {
+                let preset = FxPreset::new(entry.name, entry.category, entry.descriptor, [0.5; 6]);
+                model.dispatch(Command::ApplyFxPreset { target, preset });
+            }
+            ui.preset_popup_open = false;
+        }
+        UiMsg::SaveSelectedPreset => {
+            let rack = model.focus().focused_rack;
+            let track = model.focus().selected_track;
+            let slot = model
+                .track(rack, track)
+                .selected_fx_slot
+                .min(TRACK_FX_SLOT_COUNT as u8 - 1);
+            let target = FxSlotTarget::Track { rack, track, slot };
+            let current = &model.track(rack, track).fx_slots[usize::from(slot)];
+            if let Some(desc) = current.descriptor {
+                let selected = ui.preset_selected_idx;
+                let (name, category) = if selected == 0 {
+                    ("INIT".to_owned(), "FACTORY".to_owned())
+                } else if let Some(entry) = model.fx_presets().get(selected - 1) {
+                    (entry.name.clone(), entry.category.clone())
+                } else {
+                    ("USER PRESET".to_owned(), "USER".to_owned())
+                };
+                let preset = FxPreset::new(name, category, desc, current.params);
+                model.dispatch(Command::ApplyFxPreset { target, preset });
+            }
+            ui.preset_popup_open = false;
         }
         UiMsg::ApplyFxPresetIndex(idx) => {
             let rack = model.focus().focused_rack;
@@ -1879,6 +1959,8 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
         }
         UiMsg::OpenBpmPopup => {
             ui.scale_popup_open = false;
+            ui.preset_popup_open = false;
+            ui.project_popup_open = false;
             ui.bpm_popup_open = true;
         }
         UiMsg::CloseBpmPopup => {
@@ -1908,6 +1990,8 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
         }
         UiMsg::OpenScalePopup => {
             ui.bpm_popup_open = false;
+            ui.preset_popup_open = false;
+            ui.project_popup_open = false;
             ui.scale_popup_open = true;
         }
         UiMsg::CloseScalePopup => {
@@ -3002,6 +3086,17 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                 )));
             }
         }
+        UiMsg::OpenProjectPopup => {
+            ui.keyboard.open = false;
+            ui.bpm_popup_open = false;
+            ui.scale_popup_open = false;
+            ui.preset_popup_open = false;
+            ui.fx_presets_open = false;
+            ui.project_popup_open = true;
+        }
+        UiMsg::CloseProjectPopup => {
+            ui.project_popup_open = false;
+        }
         UiMsg::RenderCycleBitDepth => {
             let mut cfg = model.offline_render().clone();
             cfg.bit_depth = match cfg.bit_depth {
@@ -3067,6 +3162,10 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
 
         // --- Wave 2A On-Screen Software Keyboard ---
         UiMsg::OpenKeyboard(target) => {
+            ui.preset_popup_open = false;
+            ui.project_popup_open = false;
+            ui.bpm_popup_open = false;
+            ui.scale_popup_open = false;
             ui.keyboard.open = true;
             ui.keyboard.target = Some(target);
             ui.keyboard.uppercase = false;
