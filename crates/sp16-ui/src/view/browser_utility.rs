@@ -818,6 +818,22 @@ fn render_util_midi_sync(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16)
         m.clock_rx,
         UiMsg::SetMidiClockRx(!m.clock_rx),
     );
+
+    let v5 = draw_util_row_shell(b, pane, 5, 40, "AUDIO BEAT SYNC");
+    let (beat_lbl, beat_color) = if pdl.sync_guard && pdl.enabled {
+        ("AUDIO BEAT SYNC: LOCKED", ACCENT_GREEN)
+    } else if pdl.sync_guard {
+        ("AUDIO BEAT SYNC: READY", TEXT_PRIMARY)
+    } else {
+        ("AUDIO BEAT SYNC: STANDBY", TEXT_SECONDARY)
+    };
+    b.styled_text(
+        RectI16::new(v5.x + 6, v5.y + 11, v5.w - 12, 18),
+        beat_lbl,
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        beat_color,
+    );
 }
 
 fn render_util_storage_projects_render(
@@ -1310,6 +1326,25 @@ fn render_util_system_power(
         false,
         ACCENT_RED,
         UiMsg::OpenPowerSheet,
+    );
+
+    // Row 3: TELEMETRY LOG / DISK STREAM sub-status (compact, y = 256..296).
+    let v3 = draw_util_row_shell(b, pane, 3, 40, "TELEMETRY / STREAM");
+    let usb_status = if snap.storage_lease.phase() == StorageLeasePhase::UsbExported {
+        "USB READY"
+    } else {
+        "STANDBY"
+    };
+    b.styled_text(
+        RectI16::new(v3.x + 6, v3.y + 11, v3.w - 12, 18),
+        format!("TELEMETRY LOG: {usb_status} · DISK STREAM: OK"),
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        if usb_status == "USB READY" {
+            ACCENT_GREEN
+        } else {
+            TEXT_PRIMARY
+        },
     );
 }
 
@@ -2447,7 +2482,7 @@ pub(crate) fn render_project_modal_popup(b: &mut PlanBuilder, snap: &AppSnapshot
         (
             "CREATE NEW",
             "Start an empty project",
-            true,
+            false,
             UiMsg::OpenKeyboard(KeyboardTarget::ProjectNew),
         ),
         (

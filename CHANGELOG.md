@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Floating Live Modal Architecture (`PR #1–#5`, mirror of `livesp16/two-layer` `pop-*` / `rt-*`):**
+  - `SoftwareKeyboard` + `RENAME TRACK` floating modal over dimmed live screen with 8 quick-tags (`KICK..FX`) and bottom-docked QWERTY (`OVERLAY (Keyboard)` RGB delta `17.2 -> 8.2`).
+  - `FxPickerSheet` floating modal over dimmed live screen with 5×3 custom geometric vector-icon FX card grid (`OVERLAY (FX Picker)` vs `pop-fx-select.png` delta `14.6`).
+  - `SampleBrowser` floating console overlay + `PresetBrowserPopup` (`rt-preset-browser.png`) + `ProjectModalPopup` 2×5 action cards (`proj-main.png`) + `BpmQuantizePopup` (`pop-bpm-quantize.png`) + `ScalePickerPopup` (`pop-scale-type.png`) + `SidechainSourcePopup` + `TouchStripParamPopup` + `ConfirmDialogPopup` + non-blocking `Toast` banner.
+  - Wired live popups end-to-end into `sp16-app/src/live.rs` (`SelectSidechainSource` → `RtCommand`, `Load/SavePreset` → `PresetStore`, `TapTempo`/`AdjustBpm`) and exposed `AUDIO BEAT SYNC`, `TELEMETRY LOG`, and `DISK STREAM` cleanly in `UTILITY`.
 - **USB/SSH Live Telemetry Logger (`crates/sp16-app/src/telemetry_log.rs`)**: 100% clean-slate safe Rust (`#![forbid(unsafe_code)]`) bounded non-blocking SPSC telemetry channel (`0` RT allocations on Core 3) draining off-RT into rotating JSONL files (`sp16live-0.jsonl..sp16live-4.jsonl`, `2 MiB × 5` cap) under `$BOOTMENU_STICK/sp16live/logs/` or `--telemetry-dir`, strict `ZERO-FLASH` path validator, fail-closed read-only/unmounted handling, atomic CrashGuard `crash-<ts>.log` dumps, and live SSH `--telemetry-stdout` streaming.
 - **Physical SP-16 Hardware Input Exploitation (`/sp16-atlas`)**:
   - `parse_panel_rx_pots` + `PanelPotHysteresis` (`>= 4 LSB` deadband) decoding `RX[0x26..0x2B]` Prophet-6 `DSF_DRIVE`, `DSF_HP_CUTOFF`, and `MAIN_VOLUME` analog pots.
@@ -16,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Nightly Hardening & Governance Docs**: Added `.github/workflows/nightly-hardening.yml` (hygiene, 16-rack `rt-audit` soak, ARMv7 QEMU NEON, `cargo-audit`), `SECURITY.md`, `LICENSING.md`, `THIRD_PARTY.md`, and prominent Legal/Trademark non-affiliation disclaimers across `README.md`, `site/docs.html`, and `docs/USER-GUIDE.md`.
 
 ### Changed
-- **Mirror-Parity `800×480` UI Overhaul (Waves UI-1..UI-4.5)**: Reworked `XY FX` (exact 4×4 crosshair + halo dot + `PERFORM/ADVANCED`), `SEQUENCER 1..16` (16 physical steps `4+4+4+4` + Motion lane), `BUSES (19)` (full 16-row `T01..T16 × FX1|FX2|FX3` matrix), `MIXER AFS` (compact Prophet-6 table + Bode curve + `S-A/S-B/MST`), `HOME` (high-density tiles + right-edge stereo VU), `TRACK MENU` (3-band 5-module overview), `SAMPLING` (left action rail + VU + non-truncated touch targets), `SONG ARRANGER`, and `UTILITY` (2-column layout), plus refreshed `docs/screenshots/` and `site/assets/screenshots/`.
+- **Mirror-Parity `800×480` UI Overhaul (Waves UI-1..UI-7 & Passes 1..12)**: Reworked `HOME` (Dual-Pane `16 Racks 4×4` + `16 Tracks 4×4`), `MIXER` (`Tracks`/`Racks`/`Split` `16T` top + `16R` bottom + `S-A/S-B/MST` + clean `MIXER AFS`), `BUSES (19)` (`16×3` matrix), `XY FX`, `TRACK MENU`, `DEVICE FX` (`Studio EQ` Bode hero + subtle FFT, `Studio Comp` Transfer/History/Meters, `Tape Delay` timeline + MIX), `MOD` (`ADSR`, `LFO` 3-col), `SEQUENCER 1..16`, `SAMPLING` (`AUTO TRIM/NORMALIZE/Z-CROSS` + real 44.1k waveform), `SONG ARRANGER` (right-edge `MST` stereo VU), and `UTILITY` (floating console frame with left-rail vector icons).
 - **Production Musician UX Scrub**: Removed developer/hardware debug strings (`PIN 133: 0 (DIGITAL SEND/RET)`, `gainTest`, `NO ABS()`, `PWM 0xF8`, `MEASURE`) from musician-facing screens.
 
 ### Fixed
