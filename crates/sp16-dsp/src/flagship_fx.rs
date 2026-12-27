@@ -557,6 +557,9 @@ impl FxProcessor for PhaserFx {
         self.ap_y_r.fill(0.0);
         self.fb_lp_l = 0.0;
         self.fb_lp_r = 0.0;
+        self.lfo_phase_l = 0.0;
+        self.lfo_phase_r = self.phase_spread;
+        self.last_lfo = 0.0;
         self.tail_state = TailState::Sleeping;
     }
 }
@@ -1089,6 +1092,8 @@ impl FxProcessor for AutoFilterFx {
         self.svf_r1.reset();
         self.svf_l2.reset();
         self.svf_r2.reset();
+        self.lfo.reset();
+        self.last_cutoff_hz = self.base_cutoff_hz;
         self.env_state = 0.0;
         self.tail_state = TailState::Sleeping;
     }
