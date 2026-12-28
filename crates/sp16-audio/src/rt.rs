@@ -170,6 +170,9 @@ where
     F: FnOnce(RtThreadStartReport) -> T + Send + 'static,
     T: Send + 'static,
 {
+    #[cfg(debug_assertions)]
+    let stack_size = config.effective_stack_size().max(4 * 1024 * 1024);
+    #[cfg(not(debug_assertions))]
     let stack_size = config.effective_stack_size();
     let thread_name = if config.name.is_empty() {
         "sp16-rt".to_owned()
