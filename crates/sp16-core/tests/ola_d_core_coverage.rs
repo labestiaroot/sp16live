@@ -1,0 +1,1084 @@
+#![allow(clippy::float_cmp)]
+
+use sp16_core::hardware::{DimLevel, LampFrame, LedLevel};
+use sp16_core::lamp_rules::LampSchedule;
+use sp16_core::midi::{
+    elapsed_us_wrap_safe, DinBudget, MidiMessage, MidiSynthProfile, MidiTrackTxGen, NrpnAssembler,
+    NrpnMessage, RawMidiParser, StaleMidiFilter, DIN_MIDI_BAUD, DIN_MIDI_US_PER_BYTE,
+    MIDI_STALE_DROP_US,
+};
+use sp16_core::panel::{
+    crc16_x25, unswab32_rx, ButtonEdgeTracker, EncoderDeltaTracker, MonoLed, PadEvent,
+    PadVelocityTracker, PanelRxError, PanelRxFrame, PanelTxFrame, PotDecoder, PotId,
+    PowerKeyDebouncer, PowerKeyEvent, StripLive, PAD_CONTACT_OFF_THRESHOLD,
+    PAD_CONTACT_ON_THRESHOLD, PAD_HIT_THRESHOLD, PAD_RELEASE_THRESHOLD, PAD_VELOCITY_CEILING,
+    PAD_VELOCITY_FLOOR, PANEL_BUTTON_MAP, PANEL_FRAME_LEN, PANEL_FRAME_WORDS, PANEL_POWER_BIT_MASK,
+    PANEL_POWER_RX_BYTE, PANEL_SHIFT_BIT_MASK, PANEL_SHIFT_RX_BYTE, PANEL_TICK_MS,
+    PANEL_TX_HARD_MUTE_IDX, PANEL_TX_SYNC_IDX, POWER_DEBOUNCE_FRAMES, TX_HARD_MUTE_FRAME,
+    TX_HARD_MUTE_FRAME_SWAB32,
+};
+use sp16_core::params::{
+    clamp_param, denormalize, lock_slot_for_param, normalize, param_by_lock_slot, param_spec,
+    LockSlot, ParamCurve, ParamId, ParamUnit, PARAM_SPECS,
+};
+use sp16_core::surface::{EncoderAccel, POWER_SHEET_HOLD_MS};
+use sp16_core::touch::{
+    Dsx1128Debouncer, RawTouchSample, TouchCalError, TouchCalibration, TouchEvent,
+};
+use sp16_core::xy_fx::{XyFxMode, XyFxParams, XyFxTarget, XyTrackGroup};
+use sp16_core::ControlId;
+
+fn make_rx(power_pressed: bool) -> [u8; PANEL_FRAME_LEN] {
+    let mut raw = [0u8; PANEL_FRAME_LEN];
+    raw[0] = 0x01;
+    for b in &mut raw[1..=5] {
+        *b = 0xFF;
+    }
+    if power_pressed {
+        raw[PANEL_POWER_RX_BYTE] &= !PANEL_POWER_BIT_MASK;
+    }
+    let crc = crc16_x25(&raw[..124]);
+    raw[124] = (crc & 0xFF) as u8;
+    raw[125] = (crc >> 8) as u8;
+    raw
+}
+
+fn seal_rx(raw: &mut [u8; PANEL_FRAME_LEN]) {
+    raw[0] = 0x01;
+    let crc = crc16_x25(&raw[..124]);
+    raw[124] = (crc & 0xFF) as u8;
+    raw[125] = (crc >> 8) as u8;
+}
+
+#[test]
+fn params_registry_exhaustive_contract() {
+    assert_eq!(ParamId::COUNT, 46);
+    assert_eq!(LockSlot::COUNT, 46);
+    assert_eq!(PARAM_SPECS.len(), ParamId::COUNT);
+
+    for idx in 0..ParamId::COUNT {
+        let id = ParamId::from_index(idx).expect("id");
+        let slot = LockSlot::from_index(idx).expect("slot");
+        assert_eq!(id.index(), idx);
+        assert_eq!(slot.index(), idx);
+        assert_eq!(ParamId::from_index_unchecked(idx), id);
+        assert_eq!(LockSlot::from_index_unchecked(idx), slot);
+        assert!(!id.name().is_empty());
+        assert!(!slot.name().is_empty());
+        assert_eq!(format!("{id}"), id.name());
+        assert_eq!(format!("{slot}"), slot.name());
+
+        let spec = param_spec(id);
+        assert_eq!(spec.id, id);
+        assert_eq!(PARAM_SPECS[idx].id, id);
+        assert_eq!(spec.name, id.name());
+        assert!(spec.max >= spec.min);
+        assert!(spec.default_val.is_finite());
+        assert!(spec.default_val >= spec.min && spec.default_val <= spec.max);
+
+        // lock-slot roundtrip and uniqueness-by-slot
+        assert_eq!(lock_slot_for_param(id), Some(slot));
+        assert_eq!(param_by_lock_slot(slot), Some(id));
+
+        let clamped = clamp_param(id, spec.default_val);
+        assert_eq!(clamped, spec.default_val);
+        let n = normalize(id, spec.default_val);
+        assert!(n >= 0.0 && n <= 1.0);
+        let dn = denormalize(id, n);
+        // stepped/ratio params can quantize, but must remain in-range and finite
+        assert!(dn.is_finite());
+        assert!(dn >= spec.min && dn <= spec.max);
+
+        // clamp edges and non-finite
+        assert_eq!(clamp_param(id, f32::NEG_INFINITY), spec.default_val);
+        assert_eq!(clamp_param(id, f32::NAN), spec.default_val);
+        let below = clamp_param(id, spec.min - 9999.0);
+        let above = clamp_param(id, spec.max + 9999.0);
+        assert_eq!(below, spec.min);
+        assert_eq!(above, spec.max);
+
+        // normalize/denormalize bounds
+        assert!(normalize(id, spec.min) <= 0.0001);
+        assert!(normalize(id, spec.max) >= 0.9999);
+        assert_eq!(denormalize(id, -1.0), clamp_param(id, spec.min));
+        assert_eq!(denormalize(id, 2.0), clamp_param(id, spec.max));
+        let den_nan = denormalize(id, f32::NAN);
+        assert!(den_nan >= spec.min && den_nan <= spec.max);
+    }
+
+    assert_eq!(ParamId::from_index(ParamId::COUNT), None);
+    assert_eq!(LockSlot::from_index(LockSlot::COUNT), None);
+
+    // spot-check curve/unit coverage
+    assert_eq!(param_spec(ParamId::TrackPan).curve, ParamCurve::Bipolar);
+    assert_eq!(param_spec(ParamId::TrackPan).unit, ParamUnit::Raw);
+    assert_eq!(
+        param_spec(ParamId::FilterCutoff).curve,
+        ParamCurve::Exponential
+    );
+    assert_eq!(param_spec(ParamId::FilterCutoff).unit, ParamUnit::Hertz);
+    assert_eq!(param_spec(ParamId::PlayMode).curve, ParamCurve::Stepped);
+    assert_eq!(param_spec(ParamId::AmpAttack).unit, ParamUnit::Milliseconds);
+    assert_eq!(param_spec(ParamId::SeqRate).unit, ParamUnit::Ratio);
+    assert_eq!(param_spec(ParamId::TrackVolume).unit, ParamUnit::Percent);
+    assert_eq!(param_spec(ParamId::PitchCoarse).unit, ParamUnit::Semitones);
+}
+
+#[test]
+fn xy_fx_modes_groups_and_params_contract() {
+    assert_eq!(XyFxMode::COUNT, 22);
+    assert_eq!(XyFxMode::ALL.len(), 22);
+
+    for (i, mode) in XyFxMode::ALL.iter().copied().enumerate() {
+        assert_eq!(mode as u8 as usize, i);
+        assert_eq!(XyFxMode::from_u8(mode as u8), Some(mode));
+        assert!(!mode.label().is_empty());
+        assert!(!mode.id().is_empty());
+        assert!(mode
+            .id()
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit()));
+    }
+    assert_eq!(XyFxMode::from_u8(22), None);
+    assert_eq!(XyFxMode::from_u8(255), None);
+
+    // group resolution
+    assert_eq!(
+        XyTrackGroup::All.resolve_track_mask(0x1234, 0x5678, 0x9ABC),
+        0xFFFF
+    );
+    assert_eq!(
+        XyTrackGroup::Output.resolve_track_mask(0x1234, 0x5678, 0x9ABC),
+        0x1234
+    );
+    assert_eq!(
+        XyTrackGroup::GroupA.resolve_track_mask(0x1234, 0x5678, 0x9ABC),
+        0x5678
+    );
+    assert_eq!(
+        XyTrackGroup::GroupB.resolve_track_mask(0x1234, 0x5678, 0x9ABC),
+        0x9ABC
+    );
+    assert_eq!(XyTrackGroup::default(), XyTrackGroup::All);
+
+    // params defaults and active semantics
+    let mut p = XyFxParams::default();
+    assert_eq!(p.mode, XyFxMode::Filter);
+    assert_eq!(p.target, XyFxTarget::Master);
+    assert_eq!(p.track_group, XyTrackGroup::All);
+    assert_eq!(p.track_mask, 0xFFFF);
+    assert!((p.x - 0.5).abs() < f32::EPSILON);
+    assert!((p.y - 0.5).abs() < f32::EPSILON);
+    assert!((p.mix - 1.0).abs() < f32::EPSILON);
+    assert!((p.release_ms - 120.0).abs() < f32::EPSILON);
+    assert!((p.looper_speed - 1.0).abs() < f32::EPSILON);
+    assert!(!p.active());
+    p.touch = true;
+    assert!(p.active());
+    p.touch = false;
+    p.hold = true;
+    assert!(p.active());
+    p.hold = false;
+    p.latch = true;
+    assert!(p.active());
+
+    // target variants are constructible
+    let _ = XyFxTarget::Rack(1);
+    let _ = XyFxTarget::SendA;
+    let _ = XyFxTarget::SendB;
+    let _ = XyFxTarget::Track { rack: 2, track: 7 };
+}
+
+#[test]
+fn lamp_schedule_gap_heartbeat_and_force_behaviors() {
+    let mut s = LampSchedule::new();
+    assert_eq!(s.min_gap_ms(), LampSchedule::DEFAULT_MIN_GAP_MS);
+    assert_eq!(s.heartbeat_ms(), LampSchedule::DEFAULT_HEARTBEAT_MS);
+    assert_eq!(LampSchedule::default(), LampSchedule::new());
+
+    // first send allowed
+    assert!(s.should_send(0));
+    s.record_sent(0);
+
+    // clean, no heartbeat yet
+    assert!(!s.should_send(10));
+    assert!(!s.should_send(249));
+    assert!(s.should_send(250));
+
+    // dirty respects min gap
+    s.record_sent(100);
+    s.mark_dirty();
+    assert!(!s.should_send(100));
+    assert!(!s.should_send(109));
+    assert!(s.should_send(110));
+
+    // force/wake/standby_resend override
+    s.record_sent(200);
+    assert!(!s.should_send(200));
+    s.force_resend();
+    assert!(s.should_send(200));
+    s.record_sent(200);
+    s.wake();
+    assert!(s.should_send(200));
+    s.record_sent(200);
+    s.standby_resend();
+    assert!(s.should_send(200));
+
+    // record clears flags
+    s.mark_dirty();
+    s.record_sent(300);
+    assert!(!s.should_send(300));
+    assert!(!s.should_send(305)); // not dirty anymore, heartbeat not reached
+
+    // custom timings
+    let mut c = LampSchedule::with_timings(5, 20);
+    assert!(c.should_send(0));
+    c.record_sent(0);
+    c.mark_dirty();
+    assert!(!c.should_send(4));
+    assert!(c.should_send(5));
+    c.record_sent(5);
+    assert!(!c.should_send(24));
+    assert!(c.should_send(25));
+}
+
+#[test]
+fn midi_parser_messages_filter_and_bounds() {
+    assert_eq!(DIN_MIDI_BAUD, 31_250);
+    assert_eq!(DIN_MIDI_US_PER_BYTE, 320);
+    assert_eq!(MIDI_STALE_DROP_US, 50_000);
+
+    // MidiMessage helpers
+    let note_on = MidiMessage::NoteOn {
+        ch: 1,
+        note: 60,
+        vel: 99,
+    };
+    let note_on_zero = MidiMessage::NoteOn {
+        ch: 1,
+        note: 60,
+        vel: 0,
+    };
+    let note_off = MidiMessage::NoteOff {
+        ch: 1,
+        note: 60,
+        vel: 0,
+    };
+    let cc = MidiMessage::ControlChange {
+        ch: 2,
+        cc: 74,
+        val: 10,
+    };
+    let pc = MidiMessage::ProgramChange { ch: 0, program: 5 };
+    let pat = MidiMessage::PolyAftertouch {
+        channel: 3,
+        note: 64,
+        pressure: 90,
+    };
+    let pb = MidiMessage::PitchBend {
+        channel: 4,
+        value: -1234,
+    };
+    let spp = MidiMessage::SongPositionPointer { beats_16th: 128 };
+    assert!(!note_on.is_realtime());
+    assert!(note_on_zero.is_note_release());
+    assert!(note_off.is_note_release());
+    assert!(!cc.is_note_release());
+    assert!(MidiMessage::Clock.is_realtime());
+    assert!(MidiMessage::Start.is_realtime());
+    assert!(MidiMessage::Continue.is_realtime());
+    assert!(MidiMessage::Stop.is_realtime());
+    assert!(!spp.is_realtime());
+    // touch variants
+    let _ = (note_on, cc, pc, pat, pb, spp);
+
+    // Parser basics + running status
+    let mut p = RawMidiParser::new();
+    assert_eq!(p.running_status(), None);
+    assert!(!p.in_sysex());
+    assert_eq!(p.feed(0x90), None);
+    assert_eq!(p.feed(60), None);
+    assert_eq!(
+        p.feed(100),
+        Some(MidiMessage::NoteOn {
+            ch: 0,
+            note: 60,
+            vel: 100
+        })
+    );
+    // running status
+    assert_eq!(p.feed(61), None);
+    assert_eq!(
+        p.feed(101),
+        Some(MidiMessage::NoteOn {
+            ch: 0,
+            note: 61,
+            vel: 101
+        })
+    );
+    // note off
+    assert_eq!(p.feed(0x80), None);
+    assert_eq!(p.feed(60), None);
+    assert_eq!(
+        p.feed(64),
+        Some(MidiMessage::NoteOff {
+            ch: 0,
+            note: 60,
+            vel: 64
+        })
+    );
+    // CC
+    assert_eq!(p.feed(0xB2), None);
+    assert_eq!(p.feed(1), None);
+    assert_eq!(
+        p.feed(2),
+        Some(MidiMessage::ControlChange {
+            ch: 2,
+            cc: 1,
+            val: 2
+        })
+    );
+    // program change (1 data byte)
+    assert_eq!(p.feed(0xC5), None);
+    assert_eq!(
+        p.feed(9),
+        Some(MidiMessage::ProgramChange { ch: 5, program: 9 })
+    );
+    // channel pressure (consumed)
+    assert_eq!(p.feed(0xD3), None);
+    assert_eq!(p.feed(77), None);
+    // poly aftertouch
+    assert_eq!(p.feed(0xA1), None);
+    assert_eq!(p.feed(10), None);
+    assert_eq!(
+        p.feed(11),
+        Some(MidiMessage::PolyAftertouch {
+            channel: 1,
+            note: 10,
+            pressure: 11
+        })
+    );
+    // pitch bend
+    assert_eq!(p.feed(0xE6), None);
+    assert_eq!(p.feed(0x00), None);
+    assert_eq!(
+        p.feed(0x40),
+        Some(MidiMessage::PitchBend {
+            channel: 6,
+            value: 0
+        })
+    );
+
+    // realtime interleaving does not clobber state
+    assert_eq!(p.feed(0x90), None);
+    assert_eq!(p.feed(0xF8), Some(MidiMessage::Clock));
+    assert_eq!(p.feed(0xFA), Some(MidiMessage::Start));
+    assert_eq!(p.feed(0xFB), Some(MidiMessage::Continue));
+    assert_eq!(p.feed(0xFC), Some(MidiMessage::Stop));
+    assert_eq!(p.feed(0xFE), None); // active sensing ignored
+    assert_eq!(p.feed(0xFF), None); // reset ignored
+    assert_eq!(p.running_status(), Some(0x90));
+    assert_eq!(p.feed(64), None);
+    assert_eq!(
+        p.feed(1),
+        Some(MidiMessage::NoteOn {
+            ch: 0,
+            note: 64,
+            vel: 1
+        })
+    );
+
+    // SPP parse and cancel
+    let mut p2 = RawMidiParser::new();
+    assert_eq!(p2.feed(0xF2), None);
+    assert_eq!(p2.feed(0x01), None);
+    assert_eq!(
+        p2.feed(0x02),
+        Some(MidiMessage::SongPositionPointer { beats_16th: 0x101 })
+    );
+    // SPP cancelled by status
+    assert_eq!(p2.feed(0xF2), None);
+    assert_eq!(p2.feed(0x01), None);
+    assert_eq!(p2.feed(0x90), None); // cancels pending spp
+    assert_eq!(p2.feed(1), None);
+    assert_eq!(
+        p2.feed(2),
+        Some(MidiMessage::NoteOn {
+            ch: 0,
+            note: 1,
+            vel: 2
+        })
+    );
+
+    // sysex discard and cancel
+    let mut p3 = RawMidiParser::new();
+    assert_eq!(p3.feed(0x90), None); // running status set
+    assert_eq!(p3.feed(0xF0), None);
+    assert!(p3.in_sysex());
+    assert_eq!(p3.running_status(), None);
+    for b in [0x00u8, 0x7F, 0x43, 0x12] {
+        assert_eq!(p3.feed(b), None);
+    }
+    assert_eq!(p3.feed(0xF8), Some(MidiMessage::Clock)); // realtime inside sysex
+    assert!(p3.in_sysex());
+    assert_eq!(p3.feed(0xF7), None);
+    assert!(!p3.in_sysex());
+    // orphan data ignored after sysex end
+    assert_eq!(p3.feed(0x40), None);
+
+    p3.reset();
+    assert_eq!(p3.running_status(), None);
+    assert!(!p3.in_sysex());
+}
+
+#[test]
+fn midi_filter_elapsed_wrap_and_stale_rules() {
+    assert_eq!(elapsed_us_wrap_safe(100, 100), 0);
+    assert_eq!(elapsed_us_wrap_safe(100, 99), 0); // skew/underflow saturates
+    assert_eq!(elapsed_us_wrap_safe(100, 150), 50);
+    // wraparound
+    let before = u64::MAX - 10;
+    let now = 20u64;
+    assert_eq!(elapsed_us_wrap_safe(before, now), 31);
+
+    let mut f = StaleMidiFilter::new();
+    assert_eq!(f.max_age_us(), MIDI_STALE_DROP_US);
+    assert_eq!(f.dropped_count(), 0);
+    let note = MidiMessage::NoteOn {
+        ch: 0,
+        note: 60,
+        vel: 1,
+    };
+    let cc = MidiMessage::ControlChange {
+        ch: 0,
+        cc: 1,
+        val: 2,
+    };
+    let pc = MidiMessage::ProgramChange { ch: 0, program: 3 };
+    let off = MidiMessage::NoteOff {
+        ch: 0,
+        note: 60,
+        vel: 0,
+    };
+
+    // accepted fresh
+    assert_eq!(f.filter_timestamped(note, 1000, 1000), Some((note, 1000)));
+    // exact boundary accepted
+    assert_eq!(f.filter(cc, 1000, 1000 + MIDI_STALE_DROP_US), Some(cc));
+    // stale dropped
+    assert_eq!(f.filter(pc, 1000, 1000 + MIDI_STALE_DROP_US + 1), None);
+    assert_eq!(f.dropped_count(), 1);
+    // realtime never dropped
+    assert_eq!(
+        f.filter(MidiMessage::Clock, 0, 999_999),
+        Some(MidiMessage::Clock)
+    );
+    assert_eq!(
+        f.filter(MidiMessage::Start, 0, 999_999),
+        Some(MidiMessage::Start)
+    );
+    assert_eq!(
+        f.filter(MidiMessage::Continue, 0, 999_999),
+        Some(MidiMessage::Continue)
+    );
+    assert_eq!(
+        f.filter(MidiMessage::Stop, 0, 999_999),
+        Some(MidiMessage::Stop)
+    );
+    assert_eq!(f.dropped_count(), 1);
+
+    // monotonic now high-water and timestamp clamp
+    let mut f2 = StaleMidiFilter::with_max_age_us(100);
+    assert_eq!(f2.filter_timestamped(note, 500, 500), Some((note, 500)));
+    // now goes backward -> effective now stays 500, event age 0 accepted but timestamp clamped
+    assert_eq!(f2.filter_timestamped(cc, 400, 450), Some((cc, 500)));
+    assert_eq!(f2.last_now_us(), Some(500));
+    assert_eq!(f2.last_emitted_ts_us(), Some(500));
+
+    // reset
+    let mut f3 = StaleMidiFilter::default();
+    let _ = f3.filter(off, 1, 1);
+    f3.reset();
+    assert_eq!(f3.dropped_count(), 0);
+    assert_eq!(f3.last_now_us(), None);
+    assert_eq!(f3.last_emitted_ts_us(), None);
+}
+
+#[test]
+fn midi_nrpn_din_budget_and_track_tx_profiles() {
+    // NRPN
+    let nrpn = NrpnMessage {
+        channel: 2,
+        param: 0x1234 & 0x3FFF,
+        value: 0x2345 & 0x3FFF,
+    };
+    let ccs = nrpn.cc_messages();
+    assert_eq!(ccs.len(), 4);
+    assert_eq!(ccs, nrpn.to_ccs());
+    assert_eq!(ccs, nrpn.encode());
+    assert_eq!(ccs, nrpn.messages());
+    assert_eq!(ccs, nrpn.as_ccs());
+    let pairs = nrpn.to_cc_pairs();
+    assert_eq!(pairs[0].0, 99);
+    assert_eq!(pairs[1].0, 98);
+    assert_eq!(pairs[2].0, 6);
+    assert_eq!(pairs[3].0, 38);
+    let bytes = nrpn.to_bytes();
+    assert_eq!(bytes.len(), 12);
+    assert_eq!(bytes[0] & 0xF0, 0xB0);
+    assert_eq!(bytes[0] & 0x0F, 2);
+
+    let mut asm = NrpnAssembler::new();
+    assert_eq!(asm.channel(), 0);
+    assert_eq!(asm.param(), None);
+    assert_eq!(asm.value(), None);
+    assert_eq!(asm.last(), None);
+    assert_eq!(asm.assembled(), None);
+    let mut out = None;
+    for msg in nrpn.cc_messages() {
+        out = asm.feed(msg);
+    }
+    let got = out.expect("nrpn assembled");
+    assert_eq!(got.channel, 2);
+    assert_eq!(got.param, nrpn.param);
+    assert_eq!(got.value, nrpn.value);
+    assert_eq!(asm.last(), Some(got));
+    assert_eq!(asm.message(), Some(got));
+    // feed_raw / aliases
+    let mut asm2 = NrpnAssembler::default();
+    assert_eq!(asm2.feed_raw(1, 99, 1), None);
+    assert_eq!(asm2.feed_control_change(1, 98, 2), None);
+    assert_eq!(asm2.push_cc(1, 6, 3), None);
+    assert_eq!(asm2.update_cc(1, 38, 4).is_some(), true);
+    asm2.reset();
+    assert_eq!(asm2.last(), None);
+
+    // DinBudget basic behavior
+    let mut b = DinBudget::new(DinBudget::DEFAULT_CAPACITY_BYTES);
+    assert_eq!(DinBudget::BYTES_PER_SEC, 3_125);
+    assert_eq!(b.debt_bytes(), 0);
+    b.reset(0);
+    assert!(b.try_consume(0, 3));
+    assert!(b.debt_bytes() >= 3);
+    let pre = b.pre_roll_us(200);
+    assert!(pre > 0);
+    b.tick(1_000_000);
+    assert!(b.debt_bytes() < 200);
+    let mut d = DinBudget::default();
+    d.tick(100);
+    assert!(d.try_consume(100, 1));
+
+    // MidiTrackTxGen / profile
+    let gen = MidiTrackTxGen::new(MidiSynthProfile::PioneerAs1, 3);
+    assert_eq!(gen.profile(), MidiSynthProfile::PioneerAs1);
+    assert_eq!(gen.channel(), 3);
+    let mut out_msgs = [MidiMessage::Clock; MidiTrackTxGen::MAX_MSGS];
+    let n = gen.encode_chord_note_on(&[60, 64, 67, 72], 4, 120, &mut out_msgs);
+    assert_eq!(n, 4);
+    match out_msgs[0] {
+        MidiMessage::NoteOn { ch, note, vel } => {
+            assert_eq!(ch, 3);
+            assert_eq!(note, 60);
+            assert_eq!(vel, 120);
+        }
+        _ => panic!("expected note on"),
+    }
+    let n2 = gen.encode_chord_note_off(&[60, 64, 67, 72], 2, 0, &mut out_msgs);
+    assert_eq!(n2, 2);
+    let n3 = gen.encode_pitch_bend(-100, &mut out_msgs);
+    assert_eq!(n3, 1);
+    let n4 = gen.encode_aftertouch(60, 90, &mut out_msgs);
+    assert_eq!(n4, 1);
+
+    // bank/program mapping per profile
+    assert_eq!(MidiSynthProfile::Generic.default_channel(), 0);
+    assert_eq!(MidiSynthProfile::ExternalCc.default_channel(), 0);
+    assert_eq!(MidiSynthProfile::PioneerAs1.bank_cc(1), Some(16));
+    assert_eq!(MidiSynthProfile::PioneerAs1.bank_cc(2), Some(17));
+    assert_eq!(MidiSynthProfile::Prophet6.bank_cc(1), Some(102));
+    assert_eq!(MidiSynthProfile::Prophet6.bank_cc(2), Some(103));
+    assert_eq!(MidiSynthProfile::ExternalCc.bank_cc(1), Some(74));
+    assert_eq!(MidiSynthProfile::ExternalCc.bank_cc(2), Some(71));
+    assert_eq!(MidiSynthProfile::Generic.bank_cc(1), Some(74));
+    assert_eq!(MidiSynthProfile::Generic.bank_cc(2), Some(71));
+    assert_eq!(MidiSynthProfile::Generic.bank_cc(9), None);
+
+    let mut tmp = [MidiMessage::Clock; 3];
+    let m = MidiSynthProfile::PioneerAs1.encode_as1_bank_program(2, 1, 2, 10, &mut tmp);
+    assert_eq!(m, 3);
+    let m2 = MidiSynthProfile::Generic.encode_as1_bank_program(2, 1, 2, 10, &mut tmp);
+    assert_eq!(m2, 1);
+
+    let perf = MidiTrackTxGen::new(MidiSynthProfile::PioneerAs1, 0);
+    let mut buf = [MidiMessage::Clock; MidiTrackTxGen::MAX_MSGS];
+    let count = perf.encode_performance(
+        &[60, 64, 67, 71],
+        4,
+        100,
+        0,
+        1,
+        Some(5),
+        Some(10),
+        Some(20),
+        Some(100),
+        Some((60, 90)),
+        &mut buf,
+    );
+    assert!(count > 0);
+    assert!(count <= MidiTrackTxGen::MAX_MSGS);
+}
+
+#[test]
+fn panel_frame_encoding_crc_and_rx_decode() {
+    // TX hard mute defaults
+    let tx = PanelTxFrame::new_hard_mute();
+    let sealed = tx.seal();
+    assert_eq!(sealed[0], 0x02);
+    assert_eq!(sealed[PANEL_TX_HARD_MUTE_IDX], 1);
+    assert_eq!(sealed[PANEL_TX_SYNC_IDX], 0xAA);
+    assert_eq!(sealed[110], 1);
+    let crc = crc16_x25(&sealed[..124]);
+    assert_eq!(u16::from_le_bytes([sealed[124], sealed[125]]), crc);
+    let words = tx.seal_swab32();
+    let round = unswab32_rx(&words);
+    assert_eq!(round, sealed);
+    assert_eq!(TX_HARD_MUTE_FRAME[0], 0x02);
+    assert_eq!(unswab32_rx(&TX_HARD_MUTE_FRAME_SWAB32), TX_HARD_MUTE_FRAME);
+
+    // LampFrame -> PanelTxFrame clamps and maps
+    let mut lamp = LampFrame::new();
+    lamp.pads_rgb[0] = [200, 10, 5];
+    lamp.step_rgb[0] = [1, 2, 3];
+    lamp.mono_leds = [0x11, 0x22, 0x33, 0x44, 0x55];
+    lamp.dim_flags = [0x01, 0x02, 0x03];
+    lamp.dimmer = 99;
+    lamp.hard_mute = false;
+    lamp.standby_req = true;
+    lamp.button_leds = 0x00FF;
+    let mut tx2 = PanelTxFrame::from_lamp_frame(&lamp);
+    assert!(tx2.set_pad_rgb(15, [255, 255, 255]));
+    assert!(tx2.set_step_rgb(15, [255, 255, 255]));
+    assert!(!tx2.set_pad_rgb(16, [1, 2, 3]));
+    assert!(!tx2.set_step_rgb(16, [1, 2, 3]));
+    assert!(tx2.set_led(0, LedLevel::MAX));
+    assert!(!tx2.set_led(PANEL_FRAME_LEN, LedLevel::MAX));
+    tx2.set_mono_led(MonoLed::Play, true, true);
+    tx2.set_mono_led(MonoLed::AfsActive, true, false);
+    tx2.set_mono_led(MonoLed::AfsOver, false, false);
+    tx2.set_strip_leds(0xA5);
+    tx2.set_dim_flags([0xAA, 0x55, 0x0F]);
+    tx2.set_dimmer(DimLevel::clamped(0));
+    tx2.set_hard_mute(true);
+    tx2.set_standby_ack(true);
+    let sealed2 = tx2.seal();
+    // clamped dimmer
+    assert_eq!(sealed2[110], 1);
+    // hard mute/standby bits present
+    assert_eq!(sealed2[102] & 1, 1);
+    assert_eq!(sealed2[103] & 1, 1);
+    // sync marker
+    assert_eq!(sealed2[119], 0xAA);
+    // RGB clamp to 74
+    assert!(sealed2[1..=96].iter().all(|&v| v <= 74));
+    // mono leds/strip set
+    assert_eq!(sealed2[98], 0xA5);
+    assert_eq!(tx2.mono_leds()[1], 0xA5);
+    assert_eq!(tx2.dim_flags(), [0xAA, 0x55, 0x0F]);
+
+    // RX parse ok
+    let raw = make_rx(false);
+    let rx = PanelRxFrame::parse(&raw).expect("rx");
+    assert_eq!(rx.raw_bytes()[0], 0x01);
+    assert!(!rx.power_pressed());
+    assert!(!rx.is_shift_pressed());
+    assert!(!rx.hard_mute_echo());
+    let words = {
+        let mut w = [0u32; PANEL_FRAME_WORDS];
+        for (i, chunk) in raw.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        w
+    };
+    assert!(PanelRxFrame::parse_swab32(&words).is_ok());
+
+    // header / crc errors
+    let mut bad = raw;
+    bad[0] = 0x00;
+    seal_rx(&mut bad);
+    // seal_rx sets header back to 0x01, so test bad header directly
+    let mut bad_header = raw;
+    bad_header[0] = 0xFF;
+    let err = PanelRxFrame::parse(&bad_header).unwrap_err();
+    assert!(matches!(err, PanelRxError::InvalidHeader { found: 0xFF }));
+    let mut bad_crc = raw;
+    bad_crc[10] ^= 0x55;
+    let err2 = PanelRxFrame::parse(&bad_crc).unwrap_err();
+    assert!(matches!(err2, PanelRxError::CrcMismatch { .. }));
+
+    // power/shift and control mapping
+    let mut r2 = make_rx(true);
+    r2[PANEL_SHIFT_RX_BYTE] &= !PANEL_SHIFT_BIT_MASK; // shift pressed
+                                                      // press SelectorPush (rx1 bit1), StepBtn(0) (rx3 bit0), BarBtn(2) (rx5 bit2), AfsActiveBtn (rx5 bit5)
+    r2[1] &= !(1 << 1);
+    r2[3] &= !(1 << 0);
+    r2[5] &= !(1 << 2);
+    r2[5] &= !(1 << 5);
+    seal_rx(&mut r2);
+    let rx2 = PanelRxFrame::parse(&r2).expect("rx2");
+    assert!(rx2.power_pressed());
+    assert!(rx2.is_shift_pressed());
+    assert!(rx2.is_control_pressed(ControlId::PowerKey));
+    assert!(rx2.is_control_pressed(ControlId::SelectorPush));
+    assert!(rx2.is_control_pressed(ControlId::StepBtn(0)));
+    assert!(rx2.is_control_pressed(ControlId::BarBtn(2)));
+    assert!(rx2.is_control_pressed(ControlId::AfsActiveBtn));
+    assert!(!rx2.is_control_pressed(ControlId::StepBtn(15)));
+    assert_eq!(rx2.step_buttons_mask() & 0x0001, 0x0001);
+    assert_eq!(rx2.bar_buttons_mask() & 0b0100, 0b0100);
+    // bounds in is_button_pressed
+    assert!(!rx2.is_button_pressed(0, 0));
+    assert!(!rx2.is_button_pressed(6, 0));
+    assert!(!rx2.is_button_pressed(1, 8));
+}
+
+#[test]
+fn panel_decoders_edge_hysteresis_and_power_debounce() {
+    // button edge tracker
+    let mut raw = make_rx(false);
+    // initial frame: baseline only
+    let rx = PanelRxFrame::parse(&raw).expect("rx");
+    let mut edges = [None; 36];
+    let mut tracker = ButtonEdgeTracker::new();
+    assert!(!tracker.is_initialized());
+    let (n, shift_change) = tracker.update(&rx, &mut edges);
+    assert_eq!(n, 0);
+    assert_eq!(shift_change, Some(false));
+    assert!(tracker.is_initialized());
+
+    // press selector push (rx1 bit1) and shift
+    raw[1] &= !(1 << 1);
+    raw[PANEL_SHIFT_RX_BYTE] &= !PANEL_SHIFT_BIT_MASK;
+    seal_rx(&mut raw);
+    let rx2 = PanelRxFrame::parse(&raw).expect("rx2");
+    let (n2, shift2) = tracker.update(&rx2, &mut edges);
+    assert_eq!(shift2, Some(true));
+    assert_eq!(n2, 1);
+    let mut saw_selector = false;
+    for e in edges.iter().flatten() {
+        if e.control == ControlId::SelectorPush && e.pressed {
+            saw_selector = true;
+        }
+    }
+    assert!(saw_selector);
+    tracker.reset();
+    assert!(!tracker.is_initialized());
+
+    // encoder delta tracker wrap-safe
+    let mut enc = EncoderDeltaTracker::new();
+    assert!(!enc.is_initialized());
+    assert_eq!(enc.update([0; 7]), [0; 7]);
+    assert!(enc.is_initialized());
+    let d = enc.update([1, -1, 10, 0, 0, 0, 32767]);
+    assert_eq!(d[0], 1);
+    assert_eq!(d[1], -1);
+    assert_eq!(d[2], 10);
+    // wrap
+    let d2 = enc.update([2, -2, 10, 0, 0, 0, -32768]);
+    assert_eq!(d2[6], 1); // wrapped delta
+    assert_eq!(enc.last_counters()[0], 2);
+    let mut rxenc = make_rx(false);
+    // put encoder 0 = 5 (big endian at 0x30)
+    rxenc[0x30] = 0;
+    rxenc[0x31] = 5;
+    seal_rx(&mut rxenc);
+    let rxenc = PanelRxFrame::parse(&rxenc).unwrap();
+    let d3 = enc.update_from_rx(&rxenc);
+    assert_eq!(d3[0], 3);
+
+    // pot decoder polarity/deadband/endzones
+    let mut pot = PotDecoder::new();
+    let r0 = pot.update_pot(PotId::DsfDrive, 1023).unwrap(); // inverted => 0
+    assert_eq!(r0.value_10bit, 0);
+    assert!((r0.normalized - 0.0).abs() < 0.001);
+    let r1 = pot.update_pot(PotId::MainVolume, 1023).unwrap();
+    assert_eq!(r1.value_10bit, 1023);
+    assert!((r1.normalized - 1.0).abs() < 0.001);
+    // deadband: small move ignored
+    let none = pot.update_pot(PotId::MainVolume, 1021);
+    assert!(none.is_none());
+    // endpoint snaps
+    let r2 = pot.update_pot(PotId::DsfHpCutoff, 0).unwrap(); // inverted => 1023
+    assert_eq!(r2.value_10bit, 1023);
+    assert_eq!(PotDecoder::dsf_drive_gain(0) as i32, 1);
+    assert!(PotDecoder::dsf_drive_gain(1023) > 3.9);
+
+    let mut pot2 = PotDecoder::with_thresholds(1, 2);
+    let all = pot2.update_all([0, 512, 1023]);
+    assert!(all[0].is_some());
+    assert!(all[1].is_some());
+    assert!(all[2].is_some());
+    assert_eq!(pot2.last_value(PotId::MainVolume), Some(512));
+    pot2.reset();
+    assert_eq!(pot2.last_value(PotId::MainVolume), None);
+    let rxpot = PanelRxFrame::parse(&make_rx(false)).unwrap();
+    let _ = pot2.update_from_rx(&rxpot);
+
+    // pad velocity tracker
+    let mut pads = PadVelocityTracker::new();
+    assert!(!pads.is_held(0));
+    assert!(!pads.is_held(99));
+    // no event below threshold
+    assert!(pads.update_pad(0, 10, 0).is_none());
+    // strike
+    let mut ev = None;
+    for _ in 0..4 {
+        ev = pads
+            .update_pad(0, PAD_HIT_THRESHOLD + 100, PAD_CONTACT_ON_THRESHOLD + 10)
+            .or(ev);
+    }
+    match ev {
+        Some(PadEvent::NoteOn { pad, velocity }) => {
+            assert_eq!(pad, 0);
+            assert!(velocity >= 1 && velocity <= 127);
+        }
+        other => panic!("expected note on, got {other:?}"),
+    }
+    assert!(pads.is_held(0));
+    // release
+    let mut off = None;
+    for _ in 0..20 {
+        off = pads
+            .update_pad(0, PAD_RELEASE_THRESHOLD - 1, PAD_CONTACT_OFF_THRESHOLD - 1)
+            .or(off);
+        if off.is_some() {
+            break;
+        }
+    }
+    assert!(matches!(off, Some(PadEvent::NoteOff { pad: 0 })));
+    let mut out = [None; 16];
+    let rxpads = PanelRxFrame::parse(&make_rx(false)).unwrap();
+    let _count = pads.update_from_rx(&rxpads, &mut out);
+
+    // velocity/aftertouch mapping edges
+    assert_eq!(PadVelocityTracker::pressure_to_velocity(0), 16);
+    assert_eq!(
+        PadVelocityTracker::pressure_to_velocity(PAD_VELOCITY_FLOOR),
+        16
+    );
+    assert_eq!(
+        PadVelocityTracker::pressure_to_velocity(PAD_VELOCITY_CEILING),
+        127
+    );
+    assert_eq!(PadVelocityTracker::pressure_to_velocity(500), 68);
+    assert_eq!(PadVelocityTracker::pressure_to_aftertouch(0), 0);
+    assert_eq!(
+        PadVelocityTracker::pressure_to_aftertouch(PAD_RELEASE_THRESHOLD),
+        0
+    );
+    assert_eq!(
+        PadVelocityTracker::pressure_to_aftertouch(PAD_VELOCITY_CEILING),
+        127
+    );
+
+    // power key debouncer
+    let mut pwr = PowerKeyDebouncer::new();
+    assert!(!pwr.idle_observed());
+    assert!(!pwr.is_debounced_pressed());
+    // pressed at boot is ignored until idle observed
+    let pressed = PanelRxFrame::parse(&make_rx(true)).unwrap();
+    let idle = PanelRxFrame::parse(&make_rx(false)).unwrap();
+    assert_eq!(pwr.update(&pressed, PANEL_TICK_MS), PowerKeyEvent::None);
+    assert_eq!(pwr.update(&idle, PANEL_TICK_MS), PowerKeyEvent::None);
+    assert!(pwr.idle_observed());
+
+    let mut got_press = false;
+    let mut got_sheet = false;
+    // hold for > 1500ms
+    let frames = (POWER_SHEET_HOLD_MS as usize / PANEL_TICK_MS as usize)
+        + POWER_DEBOUNCE_FRAMES as usize
+        + 5;
+    for _ in 0..frames {
+        match pwr.update(&pressed, PANEL_TICK_MS) {
+            PowerKeyEvent::DebouncedPress => got_press = true,
+            PowerKeyEvent::PowerSheetRequested => got_sheet = true,
+            _ => {}
+        }
+    }
+    assert!(got_press);
+    assert!(got_sheet);
+    assert!(pwr.power_sheet_triggered());
+    assert!(pwr.is_debounced_pressed());
+    assert!(pwr.consecutive_frames() >= POWER_DEBOUNCE_FRAMES as u32);
+    assert!(pwr.held_ms() >= POWER_SHEET_HOLD_MS as u32);
+    assert_eq!(pwr.update_3ms(&idle), PowerKeyEvent::Released);
+    assert!(!pwr.is_debounced_pressed());
+    pwr.on_invalid_frame();
+    // invalid frame only resets when not active
+    let mut pwr2 = PowerKeyDebouncer::default();
+    pwr2.on_invalid_frame();
+
+    // strip live
+    let mut s = StripLive::default();
+    s.update(true, 100, 10);
+    assert!(s.touched);
+    assert_eq!(s.position, 100);
+    assert_eq!(s.delta, 100);
+    assert_eq!(s.last_touch_ms, 10);
+    s.update(false, 120, 20);
+    assert!(!s.touched);
+    assert_eq!(s.delta, 20);
+    assert_eq!(s.last_touch_ms, 10);
+
+    // button mapping sanity
+    assert!(PANEL_BUTTON_MAP.len() > 20);
+    assert_eq!(PANEL_POWER_RX_BYTE, 5);
+    assert_eq!(PANEL_POWER_BIT_MASK, 0x10);
+    assert_eq!(PANEL_SHIFT_RX_BYTE, 2);
+    assert_eq!(PANEL_SHIFT_BIT_MASK, 0x01);
+}
+
+#[test]
+fn touch_calibration_and_dsx1128_debouncer_contract() {
+    let cal = TouchCalibration::factory_default();
+    // map corners-ish raw samples clamped to screen
+    let p = cal.map(RawTouchSample::new(940, 87));
+    assert!(p.x <= 799 && p.y <= 479);
+    let p2 = cal.map(RawTouchSample::new(72, 866));
+    assert!(p2.x <= 799 && p2.y <= 479);
+
+    // invalid calibration rejected
+    assert!(matches!(
+        TouchCalibration::from_matrix([f32::NAN, 0.0, 0.0, 0.0, 1.0, 0.0]),
+        Err(TouchCalError::NonFiniteInput)
+    ));
+    assert!(matches!(
+        TouchCalibration::from_matrix([0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        Err(TouchCalError::SingularMatrix)
+    ));
+
+    // solve 5-point success and failures
+    let targets = [
+        (40.0, 29.0),
+        (760.0, 29.0),
+        (400.0, 232.0),
+        (40.0, 434.0),
+        (760.0, 434.0),
+    ];
+    let raw = [
+        RawTouchSample::new(940, 87),
+        RawTouchSample::new(72, 87),
+        RawTouchSample::new(506, 476),
+        RawTouchSample::new(940, 866),
+        RawTouchSample::new(72, 866),
+    ];
+    let solved = TouchCalibration::solve_5_point(targets, raw).expect("solve");
+    let mapped = solved.map(raw[2]);
+    assert!(mapped.x.abs_diff(400) <= 20);
+    assert!(mapped.y.abs_diff(232) <= 20);
+
+    // bad inputs
+    assert!(matches!(
+        TouchCalibration::solve_5_point([(f32::NAN, 0.0); 5], raw),
+        Err(TouchCalError::NonFiniteInput)
+    ));
+    // RawTouchSample::new clamps to 0..=1023, so construct an out-of-range sample
+    // directly to exercise the is_in_range() guard.
+    let bad_raw = [
+        RawTouchSample { x: 1024, y: 0 },
+        raw[1],
+        raw[2],
+        raw[3],
+        raw[4],
+    ];
+    assert!(!bad_raw[0].is_in_range());
+    assert!(matches!(
+        TouchCalibration::solve_5_point(targets, bad_raw),
+        Err(TouchCalError::RawOutOfRange)
+    ));
+    let tight = [RawTouchSample::new(100, 100); 5];
+    assert!(matches!(
+        TouchCalibration::solve_5_point(targets, tight),
+        Err(TouchCalError::InsufficientRawSpan)
+    ));
+
+    // debouncer
+    let mut db = Dsx1128Debouncer::default();
+    assert!(!db.is_pressed());
+    assert_eq!(db.last_point(), None);
+    let idle = RawTouchSample::new(0, 0);
+    assert_eq!(db.process(idle), TouchEvent::None);
+
+    let active = RawTouchSample::new(500, 500);
+    assert_eq!(db.process(active), TouchEvent::None); // 1
+    assert_eq!(db.process(active), TouchEvent::None); // 2
+    assert_eq!(db.process(active), TouchEvent::None); // 3
+    match db.process(active) {
+        // 4 -> down
+        TouchEvent::Down(p) => {
+            assert!(p.x <= 799);
+            assert!(p.y <= 479);
+        }
+        other => panic!("expected down, got {other:?}"),
+    }
+    assert!(db.is_pressed());
+    assert!(db.last_point().is_some());
+
+    // small move suppressed, larger move emitted
+    let near = RawTouchSample::new(501, 501);
+    assert_eq!(db.process(near), TouchEvent::None);
+    let moved = RawTouchSample::new(540, 540);
+    match db.process(moved) {
+        TouchEvent::Move(p) => {
+            assert!(p.x <= 799);
+        }
+        other => panic!("expected move, got {other:?}"),
+    }
+
+    // jump rejection then reacquire
+    let jump = RawTouchSample::new(900, 100);
+    assert_eq!(db.process(jump), TouchEvent::None); // rejected
+                                                    // release requires steady idle samples
+    assert_eq!(db.process(idle), TouchEvent::None);
+    assert_eq!(db.process(idle), TouchEvent::None);
+    assert_eq!(db.process(idle), TouchEvent::None);
+    assert_eq!(db.process(idle), TouchEvent::Up);
+    assert!(!db.is_pressed());
+
+    // set calibration/reset
+    db.set_calibration(TouchCalibration::factory_default());
+    db.reset();
+    assert!(!db.is_pressed());
+}
+
+#[test]
+fn encoder_accel_step_caps_and_direction_reset() {
+    let mut a = EncoderAccel::new();
+    assert_eq!(a.accelerate(0, 0, 128), 0);
+    // first 2 detents warm-up
+    assert_eq!(a.accelerate(1, 10, 128), 1);
+    assert_eq!(a.accelerate(1, 20, 128), 1);
+    // fast run increases multiplier
+    let mut last = 1;
+    for i in 0..10 {
+        last = a.accelerate(1, 30 + i * 5, 128);
+    }
+    assert!(last >= 1);
+    assert!(last <= 4); // 128 steps cap
+
+    // direction change resets
+    let r = a.accelerate(-1, 1000, 128);
+    assert_eq!(r, -1);
+
+    // idle reset
+    let mut b = EncoderAccel::new();
+    assert_eq!(b.accelerate(1, 0, 16), 1);
+    assert_eq!(b.accelerate(1, 5000, 16), 1); // idle reset
+
+    assert_eq!(EncoderAccel::max_multiplier_for_steps(8), 1);
+    assert_eq!(EncoderAccel::max_multiplier_for_steps(16), 1);
+    assert_eq!(EncoderAccel::max_multiplier_for_steps(32), 2);
+    assert_eq!(EncoderAccel::max_multiplier_for_steps(64), 2);
+    assert_eq!(EncoderAccel::max_multiplier_for_steps(128), 4);
+    assert_eq!(EncoderAccel::max_multiplier_for_steps(256), 4);
+    assert_eq!(EncoderAccel::max_multiplier_for_steps(512), 8);
+}
