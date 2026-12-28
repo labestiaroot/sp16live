@@ -84,6 +84,14 @@ const STATUS_FLAGS_OFFSET: usize = 0x89;
 const STATUS_PITCH_OFFSET: usize = 0x8C;
 const STATUS_BPM_OFFSET: usize = 0x92;
 
+/// Master selection mode (B3-20).
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub enum MasterSelectMode {
+    #[default]
+    Auto,
+    Player(u8),
+}
+
 /// Decoded zero-allocation Pioneer Pro DJ Link UDP packet.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum ProDjLinkPacket {
@@ -97,6 +105,8 @@ pub enum ProDjLinkPacket {
         bpm_x100: u16,
         beat_in_bar: u8,
         next_beat_ms: u32,
+        /// B3-19: parsed `next_bar_ms` from beat packets when present.
+        next_bar_ms: Option<u32>,
     },
     Status {
         device_num: u8,
@@ -104,6 +114,10 @@ pub enum ProDjLinkPacket {
         master: bool,
         bpm_x100: u16,
         pitch_raw: u32,
+        /// B3-19: parsed beat number from 212-byte status packets.
+        beat_number: Option<u32>,
+        /// B3-19: parsed beat-in-bar from 212-byte status packets.
+        beat_in_bar: Option<u8>,
     },
 }
 
@@ -174,10 +188,14 @@ pub fn parse_packet(port: u16, bytes: &[u8]) -> Result<ProDjLinkPacket, ProDjLin
         });
     }
 
-    let (expected_subtype, min_len) = match port {
-        PRO_DJ_LINK_KEEPALIVE_PORT => (PRO_DJ_LINK_SUBTYPE_KEEPALIVE, PRO_DJ_LINK_KEEPALIVE_LEN),
-        PRO_DJ_LINK_BEAT_PORT => (PRO_DJ_LINK_SUBTYPE_BEAT, PRO_DJ_LINK_BEAT_LEN),
-        PRO_DJ_LINK_STATUS_PORT => (PRO_DJ_LINK_SUBTYPE_STATUS, PRO_DJ_LINK_STATUS_MIN_LEN),
+    let (expected_subtype, min_len, allow_mixer_29) = match port {
+        PRO_DJ_LINK_KEEPALIVE_PORT => (
+            PRO_DJ_LINK_SUBTYPE_KEEPALIVE,
+            PRO_DJ_LINK_KEEPALIVE_LEN,
+            false,
+        ),
+        PRO_DJ_LINK_BEAT_PORT => (PRO_DJ_LINK_SUBTYPE_BEAT, PRO_DJ_LINK_BEAT_LEN, false),
+        PRO_DJ_LINK_STATUS_PORT => (PRO_DJ_LINK_SUBTYPE_STATUS, PRO_DJ_LINK_STATUS_MIN_LEN, true),
         other => return Err(ProDjLinkError::UnsupportedPort(other)),
     };
 
@@ -202,7 +220,7 @@ pub fn parse_packet(port: u16, bytes: &[u8]) -> Result<ProDjLinkPacket, ProDjLin
         }
     };
 
-    if subtype != expected_subtype {
+    if subtype != expected_subtype && !(allow_mixer_29 && subtype == 0x29) {
         return Err(ProDjLinkError::UnexpectedSubtype {
             expected: expected_subtype,
             actual: subtype,
@@ -303,11 +321,15 @@ pub fn parse_packet(port: u16, bytes: &[u8]) -> Result<ProDjLinkPacket, ProDjLin
                 }
             };
 
+            // B3-19: next_bar_ms is at 0x34 in Beat packets (2nd bar offset field) when available.
+            let next_bar_ms = read_be_u32(bytes, 0x34);
+
             Ok(ProDjLinkPacket::Beat {
                 device_num,
                 bpm_x100,
                 beat_in_bar,
                 next_beat_ms,
+                next_bar_ms,
             })
         }
         PRO_DJ_LINK_STATUS_PORT => {
@@ -352,12 +374,26 @@ pub fn parse_packet(port: u16, bytes: &[u8]) -> Result<ProDjLinkPacket, ProDjLin
                 }
             };
 
+            // B3-19: optional 212-byte fields.
+            let beat_number = if bytes.len() >= 212 {
+                read_be_u32(bytes, 0xA0)
+            } else {
+                None
+            };
+            let beat_in_bar = if bytes.len() >= 212 {
+                bytes.get(0xA6).copied().filter(|b| (1..=4).contains(b))
+            } else {
+                None
+            };
+
             Ok(ProDjLinkPacket::Status {
                 device_num,
                 playing: (flags & PRO_DJ_LINK_STATUS_FLAG_PLAYING) != 0,
                 master: (flags & PRO_DJ_LINK_STATUS_FLAG_MASTER) != 0,
                 bpm_x100,
                 pitch_raw,
+                beat_number,
+                beat_in_bar,
             })
         }
         other => Err(ProDjLinkError::UnsupportedPort(other)),
@@ -519,6 +555,9 @@ pub struct SyncGuard {
     max_bpm_x100: u16,
     window_start_us: Option<u64>,
     window_packets: u16,
+    master_mode: MasterSelectMode,
+    allow_all_players: bool,
+    peer_expiry_us: u64,
 }
 
 impl SyncGuard {
@@ -541,6 +580,9 @@ impl SyncGuard {
             max_bpm_x100: SYNC_GUARD_MAX_BPM_X100,
             window_start_us: None,
             window_packets: 0,
+            master_mode: MasterSelectMode::Auto,
+            allow_all_players: true,
+            peer_expiry_us: 5_000_000,
         }
     }
 
@@ -567,6 +609,59 @@ impl SyncGuard {
     #[inline]
     pub fn set_sync_guard_enabled(&mut self, enabled: bool) {
         self.sync_guard_enabled = enabled;
+    }
+
+    #[inline]
+    pub const fn master_select_mode(&self) -> MasterSelectMode {
+        self.master_mode
+    }
+
+    #[inline]
+    pub fn set_master_select_mode(&mut self, mode: MasterSelectMode) {
+        self.master_mode = mode;
+    }
+
+    #[inline]
+    pub const fn allow_all_players(&self) -> bool {
+        self.allow_all_players
+    }
+
+    #[inline]
+    pub fn set_allow_all_players(&mut self, allow: bool) {
+        self.allow_all_players = allow;
+    }
+
+    /// B3-20: configurable peer expiry (default 10_000 ms for this helper).
+    #[inline]
+    pub const fn with_peer_expiry_ms(mut self, ms: u32) -> Self {
+        self.peer_expiry_us = (ms as u64).saturating_mul(1000);
+        self
+    }
+
+    #[inline]
+    pub const fn peer_expiry_us(&self) -> u64 {
+        self.peer_expiry_us
+    }
+
+    /// Returns true if a peer seen at `last_seen_us` is still considered alive at `now_us`.
+    #[inline]
+    pub fn peer_is_alive(&self, last_seen_us: u64, now_us: u64) -> bool {
+        let elapsed = now_us.wrapping_sub(last_seen_us) as i64;
+        elapsed >= 0 && (elapsed as u64) <= self.peer_expiry_us
+    }
+
+    /// B3-18: whether this packet source is allowed by master selection policy.
+    pub fn allows_source(&self, device_num: u8) -> bool {
+        if !self.allow_all_players {
+            return match self.master_mode {
+                MasterSelectMode::Auto => true,
+                MasterSelectMode::Player(p) => p == device_num,
+            };
+        }
+        match self.master_mode {
+            MasterSelectMode::Auto => true,
+            MasterSelectMode::Player(p) => p == device_num,
+        }
     }
 
     /// Updates the local baseline BPM (e.g. from local encoder input) while guarding against
@@ -680,12 +775,24 @@ impl SyncGuard {
     ) -> Result<Option<u16>, SyncGuardError> {
         match *packet {
             ProDjLinkPacket::KeepAlive { .. } => Ok(None),
-            ProDjLinkPacket::Beat { bpm_x100, .. } => self.evaluate_bpm(bpm_x100).map(Some),
+            ProDjLinkPacket::Beat {
+                device_num,
+                bpm_x100,
+                ..
+            } => {
+                if !self.allows_source(device_num) {
+                    return Ok(None);
+                }
+                self.evaluate_bpm(bpm_x100).map(Some)
+            }
             ProDjLinkPacket::Status {
-                master, bpm_x100, ..
+                device_num,
+                master,
+                bpm_x100,
+                ..
             } => {
                 self.allow_transport_change()?;
-                if master {
+                if master && self.allows_source(device_num) {
                     self.evaluate_bpm(bpm_x100).map(Some)
                 } else {
                     Ok(None)
@@ -765,6 +872,7 @@ mod tests {
                 bpm_x100: 12_850,
                 beat_in_bar: 4,
                 next_beat_ms: 466,
+                next_bar_ms: Some(2330),
             })
         );
 
@@ -801,6 +909,8 @@ mod tests {
                 master: true,
                 bpm_x100: 13_200,
                 pitch_raw: 0x0010_5555,
+                beat_number: None,
+                beat_in_bar: None,
             })
         );
     }

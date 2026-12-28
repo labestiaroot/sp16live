@@ -6987,6 +6987,16 @@ fn route_incoming_midi_with_profile_and_transport(
                 track,
             });
         }
+        MidiMessage::PolyAftertouch {
+            channel,
+            note,
+            pressure,
+        } => {
+            let _ = (channel, note, pressure);
+        }
+        MidiMessage::PitchBend { channel, value } => {
+            let _ = (channel, value);
+        }
         MidiMessage::ControlChange { ch, cc, val } => {
             let rack = RackId::clamped(ch);
             let r_idx = rack.index();

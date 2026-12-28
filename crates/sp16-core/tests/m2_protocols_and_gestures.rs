@@ -111,6 +111,7 @@ fn prodjlink_constants_and_all_three_packet_types_roundtrip_cleanly() {
                 bpm_x100: bpm,
                 beat_in_bar,
                 next_beat_ms: next_ms,
+                next_bar_ms: Some(next_ms.saturating_mul(9 - u32::from(beat_in_bar))),
             })
         );
     }
@@ -139,6 +140,8 @@ fn prodjlink_constants_and_all_three_packet_types_roundtrip_cleanly() {
                 master,
                 bpm_x100: 13_050,
                 pitch_raw: pitch,
+                beat_number: None,
+                beat_in_bar: None,
             })
         );
     }
@@ -339,6 +342,7 @@ fn prodjlink_sync_guard_enforces_stage_lock_bpm_bounds_jump_spikes_and_flood_cap
         bpm_x100: 12_900,
         beat_in_bar: 1,
         next_beat_ms: 465,
+        next_bar_ms: None,
     };
     let status_master_129 = ProDjLinkPacket::Status {
         device_num: 1,
@@ -346,6 +350,8 @@ fn prodjlink_sync_guard_enforces_stage_lock_bpm_bounds_jump_spikes_and_flood_cap
         master: true,
         bpm_x100: 12_900,
         pitch_raw: PRO_DJ_LINK_NEUTRAL_PITCH,
+        beat_number: None,
+        beat_in_bar: None,
     };
     let keepalive = ProDjLinkPacket::KeepAlive {
         device_num: 1,
@@ -418,6 +424,8 @@ fn prodjlink_sync_guard_enforces_stage_lock_bpm_bounds_jump_spikes_and_flood_cap
         master: false,
         bpm_x100: 13_500,
         pitch_raw: PRO_DJ_LINK_NEUTRAL_PITCH,
+        beat_number: None,
+        beat_in_bar: None,
     };
     assert_eq!(guard.evaluate_packet(&non_master, 20_000), Ok(None));
     assert_eq!(guard.current_bpm_x100(), 12_800);

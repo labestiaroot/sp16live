@@ -30,8 +30,9 @@ pub use ids::{
     PPQ_PER_QUARTER, RACK_COUNT, SEND_BUS_COUNT, STEP_COUNT, TRACK_COUNT,
 };
 pub use midi::{
-    elapsed_us_wrap_safe, MidiMessage, NrpnAssembler, NrpnMessage, RawMidiParser, StaleMidiFilter,
-    DIN_MIDI_BAUD, DIN_MIDI_US_PER_BYTE, MIDI_STALE_DROP_US,
+    elapsed_us_wrap_safe, DinBudget, MidiMessage, MidiSynthProfile, MidiTrackTxGen, NrpnAssembler,
+    NrpnMessage, RawMidiParser, StaleMidiFilter, DIN_MIDI_BAUD, DIN_MIDI_US_PER_BYTE,
+    MIDI_STALE_DROP_US,
 };
 pub use panel::{
     crc16_x25, unswab32_rx, PanelRxError, PanelRxFrame, PanelTxFrame, PowerKeyDebouncer,
@@ -46,10 +47,10 @@ pub use params::{
 };
 pub use prodjlink::{
     encode_beat_packet, encode_keepalive_packet, encode_status_packet, parse_packet,
-    ProDjLinkError, ProDjLinkPacket, SyncGuard, SyncGuardError, PRO_DJ_LINK_BEAT_LEN,
-    PRO_DJ_LINK_BEAT_PORT, PRO_DJ_LINK_FLOOD_MAX_PKTS, PRO_DJ_LINK_FLOOD_WINDOW_US,
-    PRO_DJ_LINK_KEEPALIVE_LEN, PRO_DJ_LINK_KEEPALIVE_PORT, PRO_DJ_LINK_MAGIC,
-    PRO_DJ_LINK_MAGIC_LEN, PRO_DJ_LINK_MAX_PACKET_LEN, PRO_DJ_LINK_NAME_LEN,
+    MasterSelectMode, ProDjLinkError, ProDjLinkPacket, SyncGuard, SyncGuardError,
+    PRO_DJ_LINK_BEAT_LEN, PRO_DJ_LINK_BEAT_PORT, PRO_DJ_LINK_FLOOD_MAX_PKTS,
+    PRO_DJ_LINK_FLOOD_WINDOW_US, PRO_DJ_LINK_KEEPALIVE_LEN, PRO_DJ_LINK_KEEPALIVE_PORT,
+    PRO_DJ_LINK_MAGIC, PRO_DJ_LINK_MAGIC_LEN, PRO_DJ_LINK_MAX_PACKET_LEN, PRO_DJ_LINK_NAME_LEN,
     PRO_DJ_LINK_NEUTRAL_PITCH, PRO_DJ_LINK_STATUS_FLAG_MASTER, PRO_DJ_LINK_STATUS_FLAG_PLAYING,
     PRO_DJ_LINK_STATUS_MIN_LEN, PRO_DJ_LINK_STATUS_PORT, PRO_DJ_LINK_SUBTYPE_BEAT,
     PRO_DJ_LINK_SUBTYPE_KEEPALIVE, PRO_DJ_LINK_SUBTYPE_STATUS, PRO_DJ_LINK_UNKNOWN_BPM_X100,
@@ -57,7 +58,8 @@ pub use prodjlink::{
 };
 pub use surface::{
     modifier, validate_gesture_rules, validate_no_home_timers, ControlId, FxSlotTarget,
-    GestureRule, GestureTrigger, InputRouter, ScreenId, SoundTarget, SurfaceAction, GESTURE_RULES,
+    GestureRule, GestureTrigger, InputRouter, PadModeHoldState, ScreenId, SoundTarget,
+    StepDebounce, SurfaceAction, TimedHoldGuard, TrackLengthAnchor, GESTURE_RULES,
     POWER_SHEET_HOLD_MS,
 };
 pub use touch::{

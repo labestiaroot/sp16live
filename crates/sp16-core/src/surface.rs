@@ -3,6 +3,282 @@ use crate::ids::{FxSlotId, RackId, SendBusId, StepIdx, TrackId};
 
 pub const POWER_SHEET_HOLD_MS: u16 = 1500;
 
+// B3-04 / B3-05: timed hold safety/utility thresholds.
+pub const USB_STOP_EJECT_HOLD_MS: u32 = 2_000;
+pub const SHIFT_USB_STOP_RESCAN_HOLD_MS: u32 = 1_500;
+pub const SHIFT_HOME_HOLD_MS: u32 = 600;
+pub const STUCK_HOLD_WATCHDOG_MS: u32 = 15_000;
+
+/// Generic no_std timed-hold guard with stuck-hold watchdog auto-release (B3-04/B3-05).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct TimedHoldGuard {
+    threshold_ms: u32,
+    watchdog_ms: u32,
+    held_ms: u32,
+    pressed: bool,
+    fired: bool,
+    watchdog_tripped: bool,
+}
+
+impl TimedHoldGuard {
+    #[inline]
+    pub const fn new(threshold_ms: u32, watchdog_ms: u32) -> Self {
+        Self {
+            threshold_ms,
+            watchdog_ms,
+            held_ms: 0,
+            pressed: false,
+            fired: false,
+            watchdog_tripped: false,
+        }
+    }
+
+    #[inline]
+    pub const fn usb_stop_eject() -> Self {
+        Self::new(USB_STOP_EJECT_HOLD_MS, STUCK_HOLD_WATCHDOG_MS)
+    }
+
+    #[inline]
+    pub const fn shift_usb_stop_rescan() -> Self {
+        Self::new(SHIFT_USB_STOP_RESCAN_HOLD_MS, STUCK_HOLD_WATCHDOG_MS)
+    }
+
+    #[inline]
+    pub const fn shift_home() -> Self {
+        Self::new(SHIFT_HOME_HOLD_MS, STUCK_HOLD_WATCHDOG_MS)
+    }
+
+    /// Update with current pressed state and elapsed delta. Returns true exactly once when threshold is reached.
+    pub fn update(&mut self, pressed: bool, dt_ms: u16) -> bool {
+        if !pressed {
+            self.held_ms = 0;
+            self.pressed = false;
+            self.fired = false;
+            self.watchdog_tripped = false;
+            return false;
+        }
+        self.pressed = true;
+        self.held_ms = self.held_ms.saturating_add(dt_ms as u32);
+        if !self.watchdog_tripped && self.held_ms >= self.watchdog_ms {
+            // Auto-release on stuck hold.
+            self.watchdog_tripped = true;
+            self.pressed = false;
+            self.fired = false;
+            self.held_ms = 0;
+            return false;
+        }
+        if !self.fired && self.held_ms >= self.threshold_ms {
+            self.fired = true;
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    pub const fn held_ms(&self) -> u32 {
+        self.held_ms
+    }
+
+    #[inline]
+    pub const fn is_pressed(&self) -> bool {
+        self.pressed
+    }
+
+    #[inline]
+    pub const fn fired(&self) -> bool {
+        self.fired
+    }
+
+    #[inline]
+    pub const fn watchdog_tripped(&self) -> bool {
+        self.watchdog_tripped
+    }
+
+    #[inline]
+    pub const fn threshold_ms(&self) -> u32 {
+        self.threshold_ms
+    }
+}
+
+/// Per-step debounce (B3-08). 16 step keys.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct StepDebounce {
+    last_change_ms: [u32; 16],
+    stable_pressed: u16,
+}
+
+impl StepDebounce {
+    pub const DEBOUNCE_MS: u32 = 10;
+
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            last_change_ms: [0; 16],
+            stable_pressed: 0,
+        }
+    }
+
+    /// Feed raw pressed bitmask for 16 steps. Returns changed bits that became stable.
+    pub fn feed(&mut self, raw_pressed_mask: u16, now_ms: u32) -> u16 {
+        let mut changed = 0u16;
+        let mut i = 0usize;
+        while i < 16 {
+            let bit = 1u16 << i;
+            let raw = (raw_pressed_mask & bit) != 0;
+            let stable = (self.stable_pressed & bit) != 0;
+            if raw != stable {
+                let last = self.last_change_ms[i];
+                let elapsed = now_ms.wrapping_sub(last);
+                if last == 0 || elapsed >= Self::DEBOUNCE_MS {
+                    if raw {
+                        self.stable_pressed |= bit;
+                    } else {
+                        self.stable_pressed &= !bit;
+                    }
+                    self.last_change_ms[i] = now_ms;
+                    changed |= bit;
+                }
+            } else {
+                self.last_change_ms[i] = now_ms;
+            }
+            i += 1;
+        }
+        changed
+    }
+
+    #[inline]
+    pub const fn stable_pressed_mask(&self) -> u16 {
+        self.stable_pressed
+    }
+}
+
+impl Default for StepDebounce {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Track length anchor helper (B3-08).
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub struct TrackLengthAnchor {
+    pub start: u8,
+    pub end: u8,
+}
+
+impl TrackLengthAnchor {
+    #[inline]
+    pub const fn new(start: u8, end: u8) -> Self {
+        Self { start, end }
+    }
+
+    /// Move start anchor, clamping to <= end.
+    #[inline]
+    pub fn set_start(&mut self, start: u8) {
+        self.start = start.min(self.end);
+    }
+
+    /// Move end anchor, clamping to >= start and <= max.
+    #[inline]
+    pub fn set_end(&mut self, end: u8, max: u8) {
+        let e = if end > max { max } else { end };
+        self.end = if e < self.start { self.start } else { e };
+    }
+
+    #[inline]
+    pub const fn len(&self) -> u8 {
+        self.end.saturating_sub(self.start).saturating_add(1)
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.start > self.end
+    }
+}
+
+/// Pad mode hold-to-temp / release-to-restore state (B3-03).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct PadModeHoldState {
+    active: PadMode,
+    previous: PadMode,
+    held_mode: Option<PadMode>,
+    hold_ms: u32,
+    threshold_ms: u32,
+    engaged: bool,
+}
+
+impl PadModeHoldState {
+    pub const DEFAULT_THRESHOLD_MS: u32 = 300;
+
+    #[inline]
+    pub const fn new(active: PadMode) -> Self {
+        Self {
+            active,
+            previous: active,
+            held_mode: None,
+            hold_ms: 0,
+            threshold_ms: Self::DEFAULT_THRESHOLD_MS,
+            engaged: false,
+        }
+    }
+
+    #[inline]
+    pub const fn active(&self) -> PadMode {
+        self.active
+    }
+
+    #[inline]
+    pub const fn previous(&self) -> PadMode {
+        self.previous
+    }
+
+    #[inline]
+    pub const fn is_engaged(&self) -> bool {
+        self.engaged
+    }
+
+    /// Press a mode button.
+    pub fn press(&mut self, mode: PadMode) {
+        self.held_mode = Some(mode);
+        self.hold_ms = 0;
+        self.engaged = false;
+        // if pressing a different mode, remember current as previous for hold-restore.
+        if mode != self.active {
+            self.previous = self.active;
+        }
+    }
+
+    /// Tick while held. When threshold crossed, temporarily switch to held mode.
+    pub fn tick(&mut self, dt_ms: u16) {
+        if let Some(mode) = self.held_mode {
+            self.hold_ms = self.hold_ms.saturating_add(dt_ms as u32);
+            if !self.engaged && self.hold_ms >= self.threshold_ms {
+                self.engaged = true;
+                self.active = mode;
+            }
+        }
+    }
+
+    /// Release the mode button. Returns the resulting active mode.
+    /// Short tap (< threshold) latches new mode. Hold-and-release restores previous.
+    pub fn release(&mut self, mode: PadMode) -> PadMode {
+        if self.held_mode == Some(mode) {
+            if self.engaged {
+                // hold-and-release restores previous
+                self.active = self.previous;
+            } else {
+                // short tap latches new mode
+                self.previous = self.active;
+                self.active = mode;
+            }
+            self.held_mode = None;
+            self.hold_ms = 0;
+            self.engaged = false;
+        }
+        self.active
+    }
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum FxSlotTarget {
     Track {
