@@ -266,3 +266,77 @@ fn seq_rng_next_u64_and_roll_percent_boundaries() {
     let hits = (0..256).filter(|_| rng.roll_percent(50)).count();
     assert!(hits > 64 && hits < 192, "unexpected 50% hits={hits}");
 }
+
+#[test]
+fn ola_f_live_rec_and_scale_mutant_killers() {
+    use sp16_seq::{ChordType, LiveRecState, RecPhase, ScaleEngine, ScaleKind, PPQ};
+
+    // 1. LiveRecState: erase toggle, begin_session(0) default bar = PPQ*4, stop_session, precount beats, advance_precount_frames zero guards.
+    let mut rec = LiveRecState::new();
+    rec.set_pre_count_bars(2);
+    rec.set_erase_held(true);
+    assert!(rec.erase_held);
+    rec.set_erase_held(false);
+    assert!(!rec.erase_held);
+
+    // bar_length_ticks == 0 falls back to PPQ * 4 (= 192), total = 2 * 192 = 384.
+    rec.begin_session(0);
+    assert!(rec.is_pre_counting());
+    assert_eq!(rec.pre_count_remaining_ticks(), (PPQ as u64) * 4 * 2);
+
+    // Advance partial beat (24 ticks), then full beats to transition cleanly to Recording.
+    let r1 = rec.advance_precount(24, 0, 0);
+    assert!(!r1.recording_started);
+    let r2 = rec.advance_precount(48, 0, 0);
+    assert!(!r2.recording_started);
+    let r3 = rec.advance_precount((PPQ as u64) * 4 * 2, 0, 0);
+    assert!(r3.recording_started);
+    assert!(!rec.is_pre_counting());
+    assert!(rec.is_recording_now());
+
+    // stop_session resets phase to Idle.
+    rec.stop_session();
+    assert_eq!(rec.phase, RecPhase::Idle);
+    assert!(!rec.is_pre_counting());
+    assert!(!rec.is_recording_now());
+
+    // advance_precount_frames zero guards (frames=0, sr=0, bpm=0).
+    rec.begin_session(192);
+    assert!(
+        !rec.advance_precount_frames(0, 44_100, 12_000, 192)
+            .recording_started
+    );
+    assert!(
+        !rec.advance_precount_frames(64, 0, 12_000, 192)
+            .recording_started
+    );
+    assert!(
+        !rec.advance_precount_frames(64, 44_100, 0, 192)
+            .recording_started
+    );
+
+    // 2. ScaleKind::contains_midi_note, ChordType::name, ScaleEngine bounds & clamping.
+    assert!(ScaleKind::Major.contains_midi_note(0, 60));
+    assert!(!ScaleKind::Major.contains_midi_note(0, 61));
+    assert!(ScaleKind::Major.contains_midi_note(2, 62));
+    assert!(!ScaleKind::Major.contains_midi_note(2, 63));
+    assert_ne!(ChordType::Triad.name(), "xyzzy");
+    assert_ne!(ChordType::Seventh.name(), "xyzzy");
+    assert_ne!(ChordType::Sus2.name(), "xyzzy");
+
+    let mut eng = ScaleEngine::new();
+    eng.set_base_midi_note(120);
+    eng.set_octave_shift(3);
+    assert_eq!(eng.pad_midi_note(0), 127);
+    assert_eq!(eng.pad_midi_note(20), eng.pad_midi_note(15));
+    eng.set_inversion(3);
+    let v_oob = eng.pad_chord_voicing(20);
+    let v_15 = eng.pad_chord_voicing(15);
+    assert_eq!(v_oob, v_15);
+    for &n in &v_15.midi_notes[..usize::from(v_15.len)] {
+        assert!(n <= 127);
+    }
+    eng.set_base_midi_note(0);
+    eng.set_octave_shift(-4);
+    assert_eq!(eng.pad_midi_note(0), 0);
+}

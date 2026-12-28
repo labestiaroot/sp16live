@@ -1191,3 +1191,40 @@ fn ola_f_core_mutant_killers_hardware_params_xyfx_pdjl_and_touch_compose() {
         assert!((got - exp).abs() < 1e-4, "compose mismatch: {got} vs {exp}");
     }
 }
+
+#[test]
+fn ola_f_touch_is_plausible_mutant_killers() {
+    use sp16_core::TouchCalibration;
+
+    // 3-4-5 right triangle row: 0.3^2 + 0.4^2 = 0.25 exact lower scale^2 boundary.
+    let min_scale = TouchCalibration::from_matrix([0.3, 0.4, 10.0, -0.4, 0.3, 20.0]).unwrap();
+    let max_scale = TouchCalibration::from_matrix([1.2, 1.6, 10.0, -1.6, 1.2, 20.0]).unwrap(); // 1.44+2.56=4.0
+    let too_small = TouchCalibration::from_matrix([0.2, 0.2, 10.0, -0.2, 0.2, 20.0]).unwrap(); // 0.08 < 0.25
+    let too_large = TouchCalibration::from_matrix([1.5, 1.5, 10.0, -1.5, 1.5, 20.0]).unwrap(); // 4.5 > 4.0
+    let unit = TouchCalibration::from_matrix([1.0, 0.0, 10.0, 0.0, 1.0, 20.0]).unwrap();
+
+    // Exact boundaries pass (kills < -> <= and > -> >=) and out-of-range fail (kills < -> == and > -> ==).
+    assert!(min_scale.is_plausible_against(&unit));
+    assert!(max_scale.is_plausible_against(&unit));
+    assert!(unit.is_plausible_against(&min_scale));
+    assert!(unit.is_plausible_against(&max_scale));
+    assert!(!too_small.is_plausible_against(&unit));
+    assert!(!too_large.is_plausible_against(&unit));
+    assert!(!unit.is_plausible_against(&too_small));
+    assert!(!unit.is_plausible_against(&too_large));
+
+    // Shift boundaries for unit scale (max_x=400, max_y=240).
+    let shift_x_ok = TouchCalibration::from_matrix([1.0, 0.0, 405.0, 0.0, 1.0, 20.0]).unwrap();
+    let shift_x_bad = TouchCalibration::from_matrix([1.0, 0.0, 415.0, 0.0, 1.0, 20.0]).unwrap();
+    let shift_y_ok = TouchCalibration::from_matrix([1.0, 0.0, 10.0, 0.0, 1.0, 255.0]).unwrap();
+    let shift_y_bad = TouchCalibration::from_matrix([1.0, 0.0, 10.0, 0.0, 1.0, 265.0]).unwrap();
+    assert!(shift_x_ok.is_plausible_against(&unit));
+    assert!(!shift_x_bad.is_plausible_against(&unit));
+    assert!(shift_y_ok.is_plausible_against(&unit));
+    assert!(!shift_y_bad.is_plausible_against(&unit));
+
+    // Scaled shift with scale=2.0 (scale_sq=4.0 => max_x=800, max_y=480): shift 600 in X and 350 in Y must pass!
+    let scaled_shift_ok =
+        TouchCalibration::from_matrix([1.2, 1.6, 610.0, -1.6, 1.2, 370.0]).unwrap();
+    assert!(scaled_shift_ok.is_plausible_against(&unit));
+}
