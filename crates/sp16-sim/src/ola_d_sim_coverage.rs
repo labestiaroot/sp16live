@@ -115,14 +115,47 @@ fn workflow_scope_parsing_and_labels() {
     assert_eq!(WorkflowScope::parse("w3"), Some(WorkflowScope::W3));
     assert_eq!(WorkflowScope::parse("zzz"), None);
     assert_eq!(WorkflowScope::All.as_str(), "all");
+    assert_eq!(WorkflowScope::M0.as_str(), "m0");
+    assert_eq!(WorkflowScope::M1.as_str(), "m1");
+    assert_eq!(WorkflowScope::M2.as_str(), "m2");
+    assert_eq!(WorkflowScope::M3.as_str(), "m3");
+    assert_eq!(WorkflowScope::W3.as_str(), "w3");
+    assert_eq!(WorkflowScope::All.label(), "WF-01..WF-22");
     assert_eq!(WorkflowScope::M0.label(), "WF-01..WF-03");
     assert_eq!(WorkflowScope::M1.label(), "WF-04..WF-12");
     assert_eq!(WorkflowScope::M2.label(), "WF-13..WF-17");
     assert_eq!(WorkflowScope::M3.label(), "WF-18");
     assert_eq!(WorkflowScope::W3.label(), "WF-19..WF-22");
     assert!(WorkflowScope::All.includes_m0());
+    assert!(WorkflowScope::All.includes_m1());
+    assert!(WorkflowScope::All.includes_m2());
+    assert!(WorkflowScope::All.includes_m3());
     assert!(WorkflowScope::All.includes_w3());
+    assert!(WorkflowScope::M0.includes_m0());
+    assert!(WorkflowScope::M1.includes_m1());
+    assert!(WorkflowScope::M2.includes_m2());
+    assert!(WorkflowScope::M3.includes_m3());
+    assert!(WorkflowScope::W3.includes_w3());
     assert!(!WorkflowScope::M0.includes_m1());
+    assert!(!WorkflowScope::M0.includes_m2());
+    assert!(!WorkflowScope::M0.includes_m3());
+    assert!(!WorkflowScope::M0.includes_w3());
+    assert!(!WorkflowScope::M1.includes_m0());
+    assert!(!WorkflowScope::M1.includes_m2());
+    assert!(!WorkflowScope::M1.includes_m3());
+    assert!(!WorkflowScope::M1.includes_w3());
+    assert!(!WorkflowScope::M2.includes_m0());
+    assert!(!WorkflowScope::M2.includes_m1());
+    assert!(!WorkflowScope::M2.includes_m3());
+    assert!(!WorkflowScope::M2.includes_w3());
+    assert!(!WorkflowScope::M3.includes_m0());
+    assert!(!WorkflowScope::M3.includes_m1());
+    assert!(!WorkflowScope::M3.includes_m2());
+    assert!(!WorkflowScope::M3.includes_w3());
+    assert!(!WorkflowScope::W3.includes_m0());
+    assert!(!WorkflowScope::W3.includes_m1());
+    assert!(!WorkflowScope::W3.includes_m2());
+    assert!(!WorkflowScope::W3.includes_m3());
 }
 
 #[test]
@@ -284,4 +317,62 @@ fn run_headless_smoke_with_options_m3_small_soak() {
 fn default_out_dir_is_stable() {
     let p = default_out_dir();
     assert!(p.ends_with("sp16live-sim-m1"));
+}
+
+#[test]
+fn smoke_all_workflows_wf01_to_wf22_runs_end_to_end() {
+    let dir = temp_dir("all_wf01_wf22");
+    let rep = run_headless_smoke_with_options(&dir, WorkflowScope::All, 64).unwrap();
+
+    assert_eq!(rep.scope, WorkflowScope::All);
+    assert_eq!(rep.workflows.len(), 22);
+    assert!(rep.workflows.iter().all(|wf| !wf.id.is_empty()));
+    let expected_ids: [&str; 22] = [
+        "WF-01", "WF-02", "WF-03", "WF-04", "WF-05", "WF-06", "WF-07", "WF-08", "WF-09", "WF-10",
+        "WF-11", "WF-12", "WF-13", "WF-14", "WF-15", "WF-16", "WF-17", "WF-18", "WF-19", "WF-20",
+        "WF-21", "WF-22",
+    ];
+    let got_ids: Vec<&str> = rep.workflows.iter().map(|wf| wf.id).collect();
+    assert_eq!(got_ids, expected_ids);
+
+    assert!(rep.report_json_path.is_file());
+    let report = fs::read_to_string(&rep.report_json_path).unwrap();
+    assert!(report.contains("\"schema_version\": 1"));
+    assert!(report.contains("\"scope\": \"all\""));
+    assert!(report.contains("\"workflow_range\": \"WF-01..WF-22\""));
+    assert!(report.contains("\"status\": \"PASS\""));
+    assert!(report.contains("\"passed_workflows\": 22"));
+    assert!(report.contains("\"total_workflows\": 22"));
+    assert!(!report.trim().is_empty());
+
+    assert!(!rep.png_files.is_empty());
+    for name in &rep.png_files {
+        let p = dir.join(name);
+        assert!(p.is_file(), "missing png {}", name);
+        let meta = fs::metadata(&p).unwrap();
+        assert!(meta.len() > 0, "empty png {}", name);
+    }
+
+    assert!(!rep.wav_artifacts.is_empty());
+    for wav in &rep.wav_artifacts {
+        assert!(wav.path.is_file(), "missing wav {}", wav.filename);
+        let meta = fs::metadata(&wav.path).unwrap();
+        assert!(meta.len() > 0, "empty wav {}", wav.filename);
+        assert_eq!(wav.stats.non_finite_scrubbed, 0);
+        assert!(wav.stats.frames > 0);
+    }
+
+    // primary wav convenience fields
+    assert!(rep.wav_path.is_file());
+    assert!(fs::metadata(&rep.wav_path).unwrap().len() > 0);
+
+    // scope-specific outputs present
+    assert!(rep.config_path.as_ref().is_some_and(|p| p.is_file()));
+    assert!(rep.bundle_path.as_ref().is_some_and(|p| p.is_dir()));
+    assert!(rep.prj_dir.as_ref().is_some_and(|p| p.is_dir()));
+    assert_eq!(rep.soak_blocks, Some(64));
+    assert!(rep.rss_bytes.unwrap_or(0) > 0);
+
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(!dir.exists());
 }
