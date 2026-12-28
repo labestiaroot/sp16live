@@ -10,6 +10,11 @@ on:
         required: false
         default: ""
         type: string
+      crate_filter:
+        description: "Optional single crate to run (sp16-core, sp16-seq, sp16-model; empty = all)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -20,9 +25,29 @@ concurrency:
 
 jobs:
   mutants:
-    name: Isolated Mutation Testing (sp16-core, sp16-seq, sp16-model)
+    name: "L4 Mutants (${{ matrix.label }})"
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: sp16-core
+            crate: sp16-core
+            shard: ""
+          - label: sp16-seq
+            crate: sp16-seq
+            shard: ""
+          - label: sp16-model-1of3
+            crate: sp16-model
+            shard: "1/3"
+          - label: sp16-model-2of3
+            crate: sp16-model
+            shard: "2/3"
+          - label: sp16-model-3of3
+            crate: sp16-model
+            shard: "3/3"
+    if: ${{ inputs.crate_filter == '' || inputs.crate_filter == matrix.crate }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,6 +62,8 @@ jobs:
       - name: Run cargo-mutants in isolated scratch workspace
         env:
           DIFF_BASE: ${{ inputs.diff_base }}
+          TARGET_CRATE: ${{ matrix.crate }}
+          TARGET_SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
           ulimit -c 0
@@ -53,11 +80,13 @@ jobs:
           ARGS=(
             mutants
             --no-shuffle
-            -p sp16-core
-            -p sp16-seq
-            -p sp16-model
+            --jobs 2
+            -p "${TARGET_CRATE}"
             --output mutants.out
           )
+          if [ -n "${TARGET_SHARD}" ]; then
+            ARGS+=(--shard "${TARGET_SHARD}")
+          fi
           if [ -n "${DIFF_BASE}" ]; then
             DIFF_FILE="$(mktemp)"
             git diff "${DIFF_BASE}...HEAD" > "${DIFF_FILE}"
@@ -75,7 +104,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: mutants-report
+          name: mutants-report-${{ matrix.label }}
           path: mutants.out
           if-no-files-found: warn
           retention-days: 14
