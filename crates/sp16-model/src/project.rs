@@ -1847,6 +1847,12 @@ impl SampleBrowserState {
     /// Scans a jailed filesystem directory under `root_dir/rel_path` (skipping symlinks & hidden
     /// dot-entries), returning subdirectories and audio files (`.wav`, `.aif`, `.aiff`, `.flac`).
     pub fn scan_directory(root_dir: &Path, rel_path: &str) -> Vec<BrowserEntry> {
+        let Ok(root_meta) = fs::symlink_metadata(root_dir) else {
+            return Vec::new();
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return Vec::new();
+        }
         let mut target = root_dir.to_path_buf();
         if !rel_path.is_empty() {
             for seg in rel_path.split('/') {
@@ -1859,13 +1865,13 @@ impl SampleBrowserState {
                     return Vec::new();
                 }
                 target.push(seg);
+                let Ok(meta) = fs::symlink_metadata(&target) else {
+                    return Vec::new();
+                };
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Vec::new();
+                }
             }
-        }
-        let Ok(meta) = fs::symlink_metadata(&target) else {
-            return Vec::new();
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Vec::new();
         }
         let Ok(read_dir) = fs::read_dir(&target) else {
             return Vec::new();

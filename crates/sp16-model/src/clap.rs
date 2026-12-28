@@ -11,6 +11,7 @@ pub const MAX_CLAP_CATALOG_ENTRIES: usize = 256;
 /// Threat Model §3.1 hard ceiling for a single `.clapstate` opaque blob (`16 MiB`).
 pub const MAX_CLAP_OPAQUE_STATE_BYTES: usize = 16 * 1024 * 1024;
 /// Inline CBOR persistence ceiling inside `project.cbor` (`64 KiB` per slot).
+/// Larger opaque blobs spill losslessly to bundle-internal `plugins/<sha256>.clapstate`.
 pub const MAX_CLAP_INLINE_CBOR_STATE_BYTES: usize = 64 * 1024;
 
 /// Classification of a discovered `armhf` CLAP plugin (`WF-13`).

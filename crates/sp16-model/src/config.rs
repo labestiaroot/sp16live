@@ -587,7 +587,7 @@ mod tests {
     }
 
     #[test]
-    fn default_config_cbor_roundtrip_and_backlight_steps() {
+    fn default_config_cbor_roundtrip_and_backlight_steps() -> Result<(), String> {
         let cfg = PlatformConfig::default();
         assert_eq!(cfg.backlight_level, 5);
         assert_eq!(cfg.backlight_pwm(), 0xf8);
@@ -597,15 +597,16 @@ mod tests {
         assert!(!cfg.midi_pass);
         assert_eq!(cfg.header_telemetry, HeaderTelemetryMode::Dsp);
 
-        let bytes = cfg.to_cbor_bytes();
-        assert!(bytes.is_ok());
-        let Ok(bytes) = bytes else { return };
+        let bytes = cfg
+            .to_cbor_bytes()
+            .map_err(|err| format!("config encode failed: {err:?}"))?;
         let decoded = PlatformConfig::from_cbor_bytes(&bytes);
         assert_eq!(decoded, Ok(cfg));
+        Ok(())
     }
 
     #[test]
-    fn config_validation_rejects_out_of_range_and_malformed_cbor() {
+    fn config_validation_rejects_out_of_range_and_malformed_cbor() -> Result<(), String> {
         let mut bad_bl = PlatformConfig {
             backlight_level: 0,
             ..PlatformConfig::default()
@@ -635,9 +636,9 @@ mod tests {
         );
 
         // Trailing bytes after valid config CBOR must be rejected.
-        let Ok(mut trailing) = PlatformConfig::default().to_cbor_bytes() else {
-            return;
-        };
+        let mut trailing = PlatformConfig::default()
+            .to_cbor_bytes()
+            .map_err(|err| format!("config encode failed: {err:?}"))?;
         trailing.push(0x00);
         assert_eq!(
             PlatformConfig::from_cbor_bytes(&trailing),
@@ -686,9 +687,8 @@ mod tests {
                 CborValue::Text("cpu".to_owned()),
             ),
         ]);
-        let Ok(bad_buf_bytes) = encode_cbor(&bad_buf_cbor) else {
-            return;
-        };
+        let bad_buf_bytes =
+            encode_cbor(&bad_buf_cbor).map_err(|err| format!("encode_cbor failed: {err:?}"))?;
         assert_eq!(
             PlatformConfig::from_cbor_bytes(&bad_buf_bytes),
             Err(ConfigError::InvalidBufferFrames(96))
@@ -736,22 +736,20 @@ mod tests {
                 CborValue::Text("off".to_owned()),
             ),
         ]);
-        let Ok(singular_bytes) = encode_cbor(&singular_cbor) else {
-            return;
-        };
+        let singular_bytes =
+            encode_cbor(&singular_cbor).map_err(|err| format!("encode_cbor failed: {err:?}"))?;
         assert_eq!(
             PlatformConfig::from_cbor_bytes(&singular_bytes),
             Err(ConfigError::InvalidTouchCalibration(
                 TouchCalError::SingularMatrix
             ))
         );
+        Ok(())
     }
 
     #[test]
-    fn save_atomic_and_load_from_file_enforce_path_and_size_guards() {
-        let Ok(dir) = make_temp_dir("atomic") else {
-            return;
-        };
+    fn save_atomic_and_load_from_file_enforce_path_and_size_guards() -> Result<(), String> {
+        let dir = make_temp_dir("atomic").map_err(|err| format!("make_temp_dir: {err}"))?;
         let target = dir.join("sp16live.cbor");
 
         let custom = PlatformConfig {
@@ -807,5 +805,6 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }
