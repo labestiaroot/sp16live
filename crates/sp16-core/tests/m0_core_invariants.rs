@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::thread;
 
 use sp16_core::budget::{
@@ -245,23 +245,61 @@ fn memory_budget_all_pools_exact_ceiling_drop_release_and_overflow() {
 
 #[test]
 fn memory_budget_concurrent_cas_stress_returns_to_zero() {
+    const WORKERS: usize = 4;
+    const CHUNK_BYTES: usize = 16 * MIB;
+    const ITERS: usize = 32;
+
     let budget = Arc::new(MemoryBudget::new());
+    let barrier = Arc::new(Barrier::new(WORKERS));
     let mut handles = Vec::new();
-    for worker in 0..4usize {
+    for _worker in 0..WORKERS {
         let b = Arc::clone(&budget);
+        let bar = Arc::clone(&barrier);
         handles.push(thread::spawn(move || {
-            for iter in 0..100usize {
-                let sz = ((worker + iter) % 16 + 1) * 4096;
-                if let Ok(guard) = b.try_reserve(BudgetPool::SamplePool, sz) {
-                    assert_eq!(guard.pool(), BudgetPool::SamplePool);
-                    assert_eq!(guard.bytes(), sz);
+            let mut guards = Vec::new();
+            let mut reserved = 0usize;
+            for _ in 0..ITERS {
+                bar.wait();
+                match b.try_reserve(BudgetPool::SamplePool, CHUNK_BYTES) {
+                    Ok(guard) => {
+                        assert_eq!(guard.pool(), BudgetPool::SamplePool);
+                        assert_eq!(guard.bytes(), CHUNK_BYTES);
+                        reserved += CHUNK_BYTES;
+                        guards.push(guard);
+                    }
+                    Err(BudgetError::PoolCeilingExceeded {
+                        pool, requested, ..
+                    }) => {
+                        assert_eq!(pool, BudgetPool::SamplePool);
+                        assert_eq!(requested, CHUNK_BYTES);
+                    }
+                    Err(other) => assert!(
+                        matches!(
+                            other,
+                            BudgetError::GlobalCeilingExceeded { .. }
+                                | BudgetError::ArithmeticOverflow
+                        ),
+                        "unexpected budget error: {other:?}"
+                    ),
                 }
+                bar.wait();
             }
+            assert_eq!(guards.iter().map(|g| g.bytes()).sum::<usize>(), reserved);
+            assert!(b.used(BudgetPool::SamplePool) <= SAMPLE_POOL_MAX_BYTES);
+            assert_eq!(b.total_used(), b.used(BudgetPool::SamplePool));
+            reserved
         }));
     }
+    let mut total_reserved = 0usize;
+    let mut all_joined = true;
     for h in handles {
-        assert!(h.join().is_ok());
+        match h.join() {
+            Ok(reserved) => total_reserved += reserved,
+            Err(_) => all_joined = false,
+        }
     }
+    assert!(all_joined, "worker thread panicked");
+    assert_eq!(total_reserved, SAMPLE_POOL_MAX_BYTES);
     assert_eq!(budget.used(BudgetPool::SamplePool), 0);
     assert_eq!(budget.total_used(), 0);
 }
@@ -1123,6 +1161,9 @@ fn panel_tx_rx_crc_swab32_and_power_independence_invariants() {
     lamp.standby_req = true;
 
     let mut tx = PanelTxFrame::from_lamp_frame(&lamp);
+    // Legacy button_leds 0x1234 maps little-endian into mono bytes TX[97..=98]
+    // before set_mono_leds overwrites the full 5-byte monochrome field.
+    assert_eq!(tx.mono_leds(), [0x34, 0x12, 0, 0, 0]);
     tx.set_mono_leds([0x11, 0x22, 0x33, 0x44, 0x55]);
     assert!(tx.set_led(95, LedLevel::clamped(50)));
     assert!(!tx.set_led(96, LedLevel::MAX));

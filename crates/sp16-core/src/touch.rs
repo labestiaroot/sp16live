@@ -26,6 +26,7 @@ pub const FACTORY_OFFSET_Y: f32 = 29.0;
 
 pub const DEBOUNCE_SAMPLES: u8 = 4;
 pub const JUMP_MAX: u16 = 48;
+pub const JUMP_REACQUIRE_SAMPLES: u8 = 3;
 pub const MIN_CAL_DET: f32 = 1e-6;
 pub const MIN_CAL_RAW_SPAN: u16 = 200;
 
@@ -306,6 +307,7 @@ pub struct Dsx1128Debouncer {
     pressed: bool,
     steady_count: u8,
     release_count: u8,
+    jump_count: u8,
     last_raw: Option<RawTouchSample>,
     last_point: Option<TouchPoint>,
 }
@@ -318,6 +320,7 @@ impl Dsx1128Debouncer {
             pressed: false,
             steady_count: 0,
             release_count: 0,
+            jump_count: 0,
             last_raw: None,
             last_point: None,
         }
@@ -348,6 +351,7 @@ impl Dsx1128Debouncer {
         self.pressed = false;
         self.steady_count = 0;
         self.release_count = 0;
+        self.jump_count = 0;
         self.last_raw = None;
         self.last_point = None;
     }
@@ -358,6 +362,7 @@ impl Dsx1128Debouncer {
         if raw.is_idle() || !raw.is_in_range() {
             if !self.pressed {
                 self.steady_count = 0;
+                self.jump_count = 0;
                 self.last_raw = None;
                 return TouchEvent::None;
             }
@@ -384,6 +389,7 @@ impl Dsx1128Debouncer {
             if self.steady_count >= DEBOUNCE_SAMPLES {
                 self.pressed = true;
                 self.release_count = 0;
+                self.jump_count = 0;
                 let pt = self.calibration.map(raw);
                 self.last_point = Some(pt);
                 return TouchEvent::Down(pt);
@@ -395,9 +401,18 @@ impl Dsx1128Debouncer {
         self.release_count = 0;
         if let Some(prev) = self.last_raw {
             if raw.x.abs_diff(prev.x) > JUMP_MAX || raw.y.abs_diff(prev.y) > JUMP_MAX {
-                return TouchEvent::None;
+                self.jump_count = self.jump_count.saturating_add(1);
+                if self.jump_count < JUMP_REACQUIRE_SAMPLES {
+                    return TouchEvent::None;
+                }
+                self.jump_count = 0;
+                self.last_raw = Some(raw);
+                let pt = self.calibration.map(raw);
+                self.last_point = Some(pt);
+                return TouchEvent::Move(pt);
             }
         }
+        self.jump_count = 0;
 
         self.last_raw = Some(raw);
         let pt = self.calibration.map(raw);
@@ -575,5 +590,29 @@ mod tests {
         assert_eq!(db.process(RawTouchSample::IDLE), TouchEvent::None);
         assert_eq!(db.process(RawTouchSample::IDLE), TouchEvent::Up);
         assert!(!db.is_pressed());
+    }
+
+    #[test]
+    fn dsx1128_debouncer_reacquires_after_fast_drag() {
+        let mut db = Dsx1128Debouncer::default();
+        for _ in 0..DEBOUNCE_SAMPLES {
+            let ev = db.process(RawTouchSample::new(200, 200));
+            let _ = ev;
+        }
+        assert!(db.is_pressed());
+
+        // Fast drag: successive samples exceed JUMP_MAX=48 from the last accepted point.
+        assert_eq!(db.process(RawTouchSample::new(300, 200)), TouchEvent::None);
+        assert_eq!(db.process(RawTouchSample::new(400, 200)), TouchEvent::None);
+        assert!(matches!(
+            db.process(RawTouchSample::new(500, 200)),
+            TouchEvent::Move(_)
+        ));
+
+        // Subsequent normal movement continues emitting Move.
+        assert!(matches!(
+            db.process(RawTouchSample::new(520, 210)),
+            TouchEvent::Move(_)
+        ));
     }
 }

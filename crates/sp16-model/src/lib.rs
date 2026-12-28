@@ -869,7 +869,7 @@ pub enum Command {
     SetXyFxTrackMask(u16),
 }
 
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[derive(Copy, Clone, PartialEq, Debug)]
 pub enum ReversibleOp {
     Focus {
         before: FocusContext,

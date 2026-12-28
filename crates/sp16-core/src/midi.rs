@@ -858,11 +858,19 @@ impl NrpnAssembler {
             99 => {
                 self.param_msb = value & 0x7F;
                 self.have_param_msb = true;
+                self.value_msb = 0;
+                self.value_lsb = 0;
+                self.have_value_msb = false;
+                self.have_value_lsb = false;
                 None
             }
             98 => {
                 self.param_lsb = value & 0x7F;
                 self.have_param_lsb = true;
+                self.value_msb = 0;
+                self.value_lsb = 0;
+                self.have_value_msb = false;
+                self.have_value_lsb = false;
                 None
             }
             6 => {
@@ -873,7 +881,11 @@ impl NrpnAssembler {
             38 => {
                 self.value_lsb = value & 0x7F;
                 self.have_value_lsb = true;
-                if self.have_param_msb && self.have_param_lsb {
+                if self.have_param_msb
+                    && self.have_param_lsb
+                    && self.have_value_msb
+                    && self.have_value_lsb
+                {
                     let param = ((self.param_msb as u16) << 7) | self.param_lsb as u16;
                     let value = ((self.value_msb as u16) << 7) | self.value_lsb as u16;
                     let msg = NrpnMessage {
@@ -881,6 +893,10 @@ impl NrpnAssembler {
                         param,
                         value,
                     };
+                    self.value_msb = 0;
+                    self.value_lsb = 0;
+                    self.have_value_msb = false;
+                    self.have_value_lsb = false;
                     self.last = Some(msg);
                     Some(msg)
                 } else {
@@ -963,6 +979,49 @@ mod nrpn_roundtrip_tests {
         }
         // feed last CC again? assembler emits on CC38; ensure last message captured
         assert_eq!(asm.last(), Some(msg));
+    }
+
+    #[test]
+    fn nrpn_assembler_drops_stale_value_across_parameter_change() {
+        let mut asm = NrpnAssembler::new();
+        assert_eq!(asm.feed_cc(0, 99, 1), None);
+        assert_eq!(asm.feed_cc(0, 98, 2), None);
+        assert_eq!(asm.feed_cc(0, 6, 3), None);
+        assert_eq!(
+            asm.feed_cc(0, 38, 4),
+            Some(NrpnMessage {
+                channel: 0,
+                param: (1 << 7) | 2,
+                value: (3 << 7) | 4,
+            })
+        );
+
+        // After emission, a stray CC38 alone must not re-emit using stale state.
+        assert_eq!(asm.feed_cc(0, 38, 5), None);
+
+        // New parameter without a fresh CC6 must not reuse the previous value MSB.
+        assert_eq!(asm.feed_cc(0, 99, 5), None);
+        assert_eq!(asm.feed_cc(0, 98, 6), None);
+        assert_eq!(asm.feed_cc(0, 38, 7), None);
+
+        // CC6 followed by a new parameter clears that pending MSB as well.
+        assert_eq!(asm.feed_cc(0, 6, 8), None);
+        assert_eq!(asm.feed_cc(0, 99, 7), None);
+        assert_eq!(asm.feed_cc(0, 98, 8), None);
+        assert_eq!(asm.feed_cc(0, 38, 9), None);
+
+        // Complete fresh 4-CC sequence emits cleanly.
+        assert_eq!(asm.feed_cc(0, 99, 1), None);
+        assert_eq!(asm.feed_cc(0, 98, 2), None);
+        assert_eq!(asm.feed_cc(0, 6, 3), None);
+        assert_eq!(
+            asm.feed_cc(0, 38, 4),
+            Some(NrpnMessage {
+                channel: 0,
+                param: (1 << 7) | 2,
+                value: (3 << 7) | 4,
+            })
+        );
     }
 
     #[test]
