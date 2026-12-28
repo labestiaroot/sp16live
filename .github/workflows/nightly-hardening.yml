@@ -50,6 +50,14 @@ jobs:
           ulimit -c 0
           cargo test --release -p sp16-audio --features rt-audit --test m3_soak_16rack_rt_audit
 
+      - name: Release Chaos, Concurrency, Fuzz & Golden Sweep
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          cargo test --release -p sp16-core --test ola_d_chaos_and_fuzz
+          cargo test --release -p sp16-model --test ola_d_cbor_prj_fuzz --test ola_d_interop_golden_suite
+          cargo test --release -p sp16-audio --test ola_d_rt_chaos_and_fuzz --test ola_d_audio_golden_suite
+
       - name: ARMv7 Hard-Float Release Build, ELF Verification & QEMU Self-Check
         env:
           CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
