@@ -76,11 +76,9 @@
     "maxNormalFallbacks": 3,
     "rotateFreeModels": true,
     "excludePatterns": [
-      "nemotron-3.5-super-vl-free",
-      "deepseek-v4.1-flash-free",
-      "mimo-v2.6-flash-free",
-      "muse-ember-1.1-free",
+      "nemotron",
       "iceman-contributor-free",
+      "mimo-v2.6-flash-free",
       "flint-v1.1-free",
       "hy4-flash-free"
     ]
