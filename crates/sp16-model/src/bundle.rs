@@ -6963,6 +6963,338 @@ fn decode_v1_scene_cbor(rack_idx: usize, bytes: &[u8]) -> Result<RackModel, Bund
     Ok(rack)
 }
 
+/// Summary of a `.sixteen` project bundle found under a root directory.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct ProjectBundleSummary {
+    pub name: String,
+    pub path: PathBuf,
+    pub modified_secs: u64,
+}
+
+fn validate_project_bundle_base_name(name: &str) -> Result<&str, BundleError> {
+    if name.is_empty() || name.len() > 128 {
+        return Err(BundleError::InvalidFieldValue("project_bundle.name"));
+    }
+    if name == "." || name == ".." {
+        return Err(BundleError::InvalidFieldValue("project_bundle.name"));
+    }
+    if name
+        .as_bytes()
+        .iter()
+        .any(|b| matches!(*b, b'/' | b'\\' | 0))
+    {
+        return Err(BundleError::InvalidFieldValue("project_bundle.name"));
+    }
+    if name.contains("..") {
+        return Err(BundleError::InvalidFieldValue("project_bundle.name"));
+    }
+    if name.starts_with('.') {
+        return Err(BundleError::InvalidFieldValue("project_bundle.name"));
+    }
+    Ok(name)
+}
+
+fn normalize_bundle_base_name(name: &str) -> Result<String, BundleError> {
+    let trimmed = name.trim();
+    let base = trimmed.strip_suffix(".sixteen").unwrap_or(trimmed);
+    let validated = validate_project_bundle_base_name(base)?;
+    Ok(validated.to_owned())
+}
+
+fn bundle_dir_name(base: &str) -> String {
+    let mut out = String::with_capacity(base.len() + ".sixteen".len());
+    out.push_str(base);
+    out.push_str(".sixteen");
+    out
+}
+
+fn ensure_safe_root_dir(root: &Path) -> Result<(), BundleError> {
+    let meta = fs::symlink_metadata(root)?;
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return Err(BundleError::SymlinkNotAllowed);
+    }
+    if !ft.is_dir() {
+        return Err(BundleError::NotADirectory);
+    }
+    Ok(())
+}
+
+fn modified_secs_for(path: &Path) -> u64 {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return 0,
+    };
+    let modified = match meta.modified() {
+        Ok(t) => t,
+        Err(_) => return 0,
+    };
+    match modified.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs(),
+        Err(_) => 0,
+    }
+}
+
+/// Lists `*.sixteen` project bundle directories under `root`.
+///
+/// Skips symlinks, hidden entries, and non-directories. Results are sorted
+/// alphabetically by bundle base name.
+pub fn list_project_bundles(root: &Path) -> Result<Vec<ProjectBundleSummary>, BundleError> {
+    ensure_safe_root_dir(root)?;
+    let mut out: Vec<ProjectBundleSummary> = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(name_os) = file_name.to_str() else {
+            continue;
+        };
+        if name_os.starts_with('.') {
+            continue;
+        }
+        if !name_os.ends_with(".sixteen") {
+            continue;
+        }
+        let ft = entry.file_type()?;
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        let base = match name_os.strip_suffix(".sixteen") {
+            Some(b) if !b.is_empty() => b,
+            _ => continue,
+        };
+        if validate_project_bundle_base_name(base).is_err() {
+            continue;
+        }
+        let path = entry.path();
+        let modified_secs = modified_secs_for(&path);
+        out.push(ProjectBundleSummary {
+            name: base.to_owned(),
+            path,
+            modified_secs,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+/// Atomically renames `<old>.sixteen` to `<new>.sixteen` under `root`.
+///
+/// Validates safe bundle names, refuses symlinks/traversal, refuses overwriting
+/// an existing target, and fsyncs the parent directory after rename.
+pub fn rename_project_bundle(
+    root: &Path,
+    old_name: &str,
+    new_name: &str,
+) -> Result<PathBuf, BundleError> {
+    ensure_safe_root_dir(root)?;
+    let old_base = normalize_bundle_base_name(old_name)?;
+    let new_base = normalize_bundle_base_name(new_name)?;
+    if old_base == new_base {
+        return Err(BundleError::InvalidFieldValue("project_bundle.name"));
+    }
+    let old_path = root.join(bundle_dir_name(&old_base));
+    let new_path = root.join(bundle_dir_name(&new_base));
+
+    let old_meta = fs::symlink_metadata(&old_path)?;
+    if old_meta.file_type().is_symlink() {
+        return Err(BundleError::SymlinkNotAllowed);
+    }
+    if !old_meta.file_type().is_dir() {
+        return Err(BundleError::NotADirectory);
+    }
+
+    match fs::symlink_metadata(&new_path) {
+        Ok(_) => return Err(BundleError::InvalidFieldValue("project_bundle.exists")),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(BundleError::Io(e.kind())),
+    }
+
+    fs::rename(&old_path, &new_path)?;
+    sync_dir(root)?;
+    Ok(new_path)
+}
+
+fn copy_dir_recursive_no_symlinks(src: &Path, dst: &Path) -> Result<(), BundleError> {
+    let meta = fs::symlink_metadata(src)?;
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return Err(BundleError::SymlinkNotAllowed);
+    }
+    if !ft.is_dir() {
+        return Err(BundleError::NotADirectory);
+    }
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            return Err(BundleError::SymlinkNotAllowed);
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive_no_symlinks(&src_path, &dst_path)?;
+        } else if file_type.is_file() {
+            let mut reader = File::open(&src_path)?;
+            let mut writer = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dst_path)?;
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                writer.write_all(&buf[..n])?;
+            }
+            writer.sync_all()?;
+        } else {
+            return Err(BundleError::NotARegularFile);
+        }
+    }
+    sync_dir(dst)?;
+    Ok(())
+}
+
+fn unique_tmp_path(root: &Path, base: &str, suffix: &str) -> PathBuf {
+    let pid = std::process::id();
+    for i in 0u32..1024 {
+        let seq = ORPHAN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut name = String::new();
+        name.push_str(".tmp-");
+        name.push_str(base);
+        name.push('-');
+        name.push_str(&pid.to_string());
+        name.push('-');
+        name.push_str(&seq.to_string());
+        name.push('-');
+        name.push_str(&i.to_string());
+        name.push_str(suffix);
+        let candidate = root.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    root.join(format!(".tmp-{base}-{pid}-overflow{suffix}"))
+}
+
+/// Duplicates `<src>.sixteen` into `<dst>.sixteen` under `root`.
+///
+/// Performs a safe recursive copy (skipping symlinks) into a temp directory
+/// then atomically renames into place. Refuses overwrite of existing target.
+pub fn duplicate_project_bundle(
+    root: &Path,
+    src_name: &str,
+    dst_name: &str,
+) -> Result<PathBuf, BundleError> {
+    ensure_safe_root_dir(root)?;
+    let src_base = normalize_bundle_base_name(src_name)?;
+    let dst_base = normalize_bundle_base_name(dst_name)?;
+    if src_base == dst_base {
+        return Err(BundleError::InvalidFieldValue("project_bundle.name"));
+    }
+    let src_path = root.join(bundle_dir_name(&src_base));
+    let dst_path = root.join(bundle_dir_name(&dst_base));
+
+    let src_meta = fs::symlink_metadata(&src_path)?;
+    if src_meta.file_type().is_symlink() {
+        return Err(BundleError::SymlinkNotAllowed);
+    }
+    if !src_meta.file_type().is_dir() {
+        return Err(BundleError::NotADirectory);
+    }
+    match fs::symlink_metadata(&dst_path) {
+        Ok(_) => return Err(BundleError::InvalidFieldValue("project_bundle.exists")),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(BundleError::Io(e.kind())),
+    }
+
+    let tmp_path = unique_tmp_path(root, &dst_base, ".sixteen.tmpdup");
+    if let Err(e) = copy_dir_recursive_no_symlinks(&src_path, &tmp_path) {
+        let _ = fs::remove_dir_all(&tmp_path);
+        return Err(e);
+    }
+    match fs::symlink_metadata(&dst_path) {
+        Ok(_) => {
+            let _ = fs::remove_dir_all(&tmp_path);
+            return Err(BundleError::InvalidFieldValue("project_bundle.exists"));
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            let _ = fs::remove_dir_all(&tmp_path);
+            return Err(BundleError::Io(e.kind()));
+        }
+    }
+    if let Err(e) = fs::rename(&tmp_path, &dst_path) {
+        let _ = fs::remove_dir_all(&tmp_path);
+        return Err(BundleError::Io(e.kind()));
+    }
+    sync_dir(root)?;
+    Ok(dst_path)
+}
+
+/// Quarantines `<name>.sixteen` under `root/.trash/` instead of deleting it.
+///
+/// Refuses traversal/symlinks. Returns the quarantine destination path.
+pub fn delete_project_bundle(root: &Path, name: &str) -> Result<PathBuf, BundleError> {
+    ensure_safe_root_dir(root)?;
+    let base = normalize_bundle_base_name(name)?;
+    let bundle_path = root.join(bundle_dir_name(&base));
+
+    let meta = fs::symlink_metadata(&bundle_path)?;
+    if meta.file_type().is_symlink() {
+        return Err(BundleError::SymlinkNotAllowed);
+    }
+    if !meta.file_type().is_dir() {
+        return Err(BundleError::NotADirectory);
+    }
+
+    let trash_dir = root.join(".trash");
+    match fs::symlink_metadata(&trash_dir) {
+        Ok(m) => {
+            if m.file_type().is_symlink() {
+                return Err(BundleError::SymlinkNotAllowed);
+            }
+            if !m.file_type().is_dir() {
+                return Err(BundleError::NotADirectory);
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            fs::create_dir_all(&trash_dir)?;
+            sync_dir(root)?;
+        }
+        Err(e) => return Err(BundleError::Io(e.kind())),
+    }
+
+    let epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut quarantine_name = String::new();
+    quarantine_name.push_str(&base);
+    quarantine_name.push('.');
+    quarantine_name.push_str(&epoch.to_string());
+    quarantine_name.push_str(".sixteen");
+    let mut dest = trash_dir.join(&quarantine_name);
+    if dest.exists() {
+        let seq = ORPHAN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut alt = String::new();
+        alt.push_str(&base);
+        alt.push('.');
+        alt.push_str(&epoch.to_string());
+        alt.push('-');
+        alt.push_str(&seq.to_string());
+        alt.push_str(".sixteen");
+        dest = trash_dir.join(alt);
+    }
+
+    fs::rename(&bundle_path, &dest)?;
+    sync_dir(&trash_dir)?;
+    sync_dir(root)?;
+    Ok(dest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8189,6 +8521,85 @@ mod tests {
         assert!(!project.pro_dj_link.sync_guard);
         assert!(!project.pro_dj_link.audio_beat_sync_enabled);
         assert!(!project.pro_dj_link.stage_lock);
+        Ok(())
+    }
+
+    #[test]
+    fn project_store_list_rename_duplicate_delete_roundtrip() -> Result<(), String> {
+        let root = make_temp_dir("project_store_roundtrip").map_err(|e| format!("tmp: {e}"))?;
+        let a = root.join("Alpha.sixteen");
+        let b = root.join("Beta.sixteen");
+        fs::create_dir_all(&a).map_err(|e| format!("mkdir a: {e}"))?;
+        fs::create_dir_all(&b).map_err(|e| format!("mkdir b: {e}"))?;
+        fs::write(a.join("project.cbor"), b"alpha").map_err(|e| format!("write a: {e}"))?;
+
+        let listed = list_project_bundles(&root).map_err(|e| format!("list: {e:?}"))?;
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].name, "Alpha");
+        assert_eq!(listed[1].name, "Beta");
+
+        let renamed =
+            rename_project_bundle(&root, "Alpha", "Gamma").map_err(|e| format!("rename: {e:?}"))?;
+        assert!(renamed.ends_with("Gamma.sixteen"));
+        assert!(!a.exists());
+        assert!(renamed.is_dir());
+
+        let dup = duplicate_project_bundle(&root, "Gamma", "GammaCopy")
+            .map_err(|e| format!("dup: {e:?}"))?;
+        assert!(dup.ends_with("GammaCopy.sixteen"));
+        assert!(dup.join("project.cbor").is_file());
+        let orig = fs::read(renamed.join("project.cbor")).map_err(|e| format!("read orig: {e}"))?;
+        let copied = fs::read(dup.join("project.cbor")).map_err(|e| format!("read copy: {e}"))?;
+        assert_eq!(orig, copied);
+
+        let trashed = delete_project_bundle(&root, "Beta").map_err(|e| format!("delete: {e:?}"))?;
+        assert!(trashed.starts_with(root.join(".trash")));
+        assert!(!root.join("Beta.sixteen").exists());
+        assert!(trashed.is_dir());
+
+        let listed2 = list_project_bundles(&root).map_err(|e| format!("list2: {e:?}"))?;
+        let names: Vec<String> = listed2.into_iter().map(|s| s.name).collect();
+        assert!(names.iter().any(|n| n == "Gamma"));
+        assert!(names.iter().any(|n| n == "GammaCopy"));
+        assert!(!names.iter().any(|n| n == "Beta"));
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn project_store_rejects_unsafe_names_and_overwrite() -> Result<(), String> {
+        let root = make_temp_dir("project_store_safe").map_err(|e| format!("tmp: {e}"))?;
+        let a = root.join("A.sixteen");
+        let b = root.join("B.sixteen");
+        fs::create_dir_all(&a).map_err(|e| format!("mkdir a: {e}"))?;
+        fs::create_dir_all(&b).map_err(|e| format!("mkdir b: {e}"))?;
+
+        assert!(matches!(
+            rename_project_bundle(&root, "A", "../evil"),
+            Err(BundleError::InvalidFieldValue("project_bundle.name"))
+        ));
+        assert!(matches!(
+            rename_project_bundle(&root, "A", "B"),
+            Err(BundleError::InvalidFieldValue("project_bundle.exists"))
+        ));
+        assert!(matches!(
+            duplicate_project_bundle(&root, "A", "B"),
+            Err(BundleError::InvalidFieldValue("project_bundle.exists"))
+        ));
+        assert!(matches!(
+            delete_project_bundle(&root, "../A"),
+            Err(BundleError::InvalidFieldValue("project_bundle.name"))
+        ));
+        assert!(matches!(
+            duplicate_project_bundle(&root, "A", ".hidden"),
+            Err(BundleError::InvalidFieldValue("project_bundle.name"))
+        ));
+
+        let listed = list_project_bundles(&root).map_err(|e| format!("list: {e:?}"))?;
+        assert_eq!(listed.len(), 2);
+
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 }

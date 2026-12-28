@@ -7,7 +7,30 @@ use crate::project::{
 };
 
 pub const CLAP_REMOTE_CONTROL_COUNT: usize = 6;
+pub const CLAP_REMOTE_CONTROLS_PER_PAGE: usize = 8;
 pub const MAX_CLAP_CATALOG_ENTRIES: usize = 256;
+
+/// Maps a physical knob index to a CLAP remote-control slot.
+///
+/// Without shift, knobs `0..=6` map to slots `0..=6`.
+/// With shift held, knobs `0..=2` map to slots `6..=8` (second page overlay).
+/// Out-of-range combinations return `None`.
+#[inline]
+pub fn remote_control_slot_for(knob_index: usize, shift_held: bool) -> Option<usize> {
+    if shift_held {
+        match knob_index {
+            0 => Some(6),
+            1 => Some(7),
+            2 => Some(8),
+            _ => None,
+        }
+    } else {
+        match knob_index {
+            0..=6 => Some(knob_index),
+            _ => None,
+        }
+    }
+}
 /// Threat Model §3.1 hard ceiling for a single `.clapstate` opaque blob (`16 MiB`).
 pub const MAX_CLAP_OPAQUE_STATE_BYTES: usize = 16 * 1024 * 1024;
 /// Inline CBOR persistence ceiling inside `project.cbor` (`64 KiB` per slot).
@@ -176,5 +199,29 @@ mod tests {
         assert!(rec.auto_bypassed);
         assert!(!rec.quarantined);
         assert_eq!(rec.opaque_state, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn remote_control_slot_for_unshifted_maps_0_to_6() {
+        for knob in 0..=6usize {
+            assert_eq!(remote_control_slot_for(knob, false), Some(knob));
+        }
+        assert_eq!(remote_control_slot_for(7, false), None);
+        assert_eq!(remote_control_slot_for(usize::MAX, false), None);
+    }
+
+    #[test]
+    fn remote_control_slot_for_shifted_maps_0_to_2() {
+        assert_eq!(remote_control_slot_for(0, true), Some(6));
+        assert_eq!(remote_control_slot_for(1, true), Some(7));
+        assert_eq!(remote_control_slot_for(2, true), Some(8));
+        assert_eq!(remote_control_slot_for(3, true), None);
+        assert_eq!(remote_control_slot_for(6, true), None);
+    }
+
+    #[test]
+    fn remote_controls_per_page_constant_is_8() {
+        assert_eq!(CLAP_REMOTE_CONTROLS_PER_PAGE, 8);
+        assert_eq!(CLAP_REMOTE_CONTROL_COUNT, 6);
     }
 }
