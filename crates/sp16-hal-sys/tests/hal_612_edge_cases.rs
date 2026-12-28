@@ -1559,3 +1559,35 @@ fn sys_futex_dlopen_statvfs_mount_and_usb_lun_wrappers_cover_edges() -> Result<(
     let _ = std::fs::remove_file(&lun_file);
     Ok(())
 }
+
+#[test]
+fn relative_forbidden_device_nodes_fail_closed() -> Result<(), String> {
+    for bad in [
+        concat!("mt", "d0"),
+        concat!("mt", "dblock0"),
+        concat!("ub", "i0"),
+        concat!("mmcb", "lk0"),
+        concat!("subucom_", "spi0.0"),
+        concat!("ttym", "xc1"),
+        concat!("watch", "dog0"),
+        concat!("me", "m"),
+        concat!("kme", "m"),
+        concat!("po", "rt"),
+        concat!("gpio", "drv"),
+        concat!("boot", "0"),
+        concat!("boot", "1"),
+        concat!("rp", "mb"),
+        concat!("dev/", "mt", "d0"),
+        concat!("foo/../", "mt", "d0"),
+    ] {
+        ensure(
+            is_forbidden_device_path(bad),
+            format!("expected relative forbidden: {bad}"),
+        )?;
+    }
+    ensure(
+        !is_forbidden_device_path("/dev/spidev0.1"),
+        "absolute allowed path must still pass",
+    )?;
+    Ok(())
+}

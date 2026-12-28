@@ -122,6 +122,21 @@ static bool sp16_seg_is_emmc_special_part(sp16_path_seg_t seg)
            sp16_seg_ends_with(seg, "rpmb");
 }
 
+static bool sp16_seg_is_forbidden_dev_node(sp16_path_seg_t node)
+{
+    return sp16_seg_starts_with(node, "mtd") ||
+           sp16_seg_starts_with(node, "ubi") ||
+           sp16_seg_starts_with(node, "mmcblk0") ||
+           sp16_seg_is_emmc_special_part(node) ||
+           sp16_seg_eq(node, "subucom_spi0.0") ||
+           sp16_seg_eq(node, "ttymxc1") ||
+           sp16_seg_starts_with(node, "watchdog") ||
+           sp16_seg_eq(node, "mem") ||
+           sp16_seg_eq(node, "kmem") ||
+           sp16_seg_eq(node, "port") ||
+           sp16_seg_eq(node, "gpiodrv");
+}
+
 static char sp16_ascii_upper(char ch)
 {
     if (ch >= 'a' && ch <= 'z') {
@@ -214,18 +229,7 @@ bool sp16_hal_is_forbidden_device_path(const char *path)
 
     /* Check forbidden device nodes under dev/ */
     if (count >= 2u && sp16_seg_eq(segs[0], "dev")) {
-        const sp16_path_seg_t node = segs[1];
-        if (sp16_seg_starts_with(node, "mtd") ||
-            sp16_seg_starts_with(node, "ubi") ||
-            sp16_seg_starts_with(node, "mmcblk0") ||
-            sp16_seg_is_emmc_special_part(node) ||
-            sp16_seg_eq(node, "subucom_spi0.0") ||
-            sp16_seg_eq(node, "ttymxc1") ||
-            sp16_seg_starts_with(node, "watchdog") ||
-            sp16_seg_eq(node, "mem") ||
-            sp16_seg_eq(node, "kmem") ||
-            sp16_seg_eq(node, "port") ||
-            sp16_seg_eq(node, "gpiodrv")) {
+        if (sp16_seg_is_forbidden_dev_node(segs[1])) {
             return true;
         }
     }
@@ -247,11 +251,9 @@ bool sp16_hal_is_forbidden_device_path(const char *path)
         return true;
     }
 
-    /* Reject bare special partition identifiers passed without directory prefix */
-    if (path[0] != '/' && count == 1u &&
-        (sp16_seg_eq(segs[0], "boot0") ||
-         sp16_seg_eq(segs[0], "boot1") ||
-         sp16_seg_eq(segs[0], "rpmb"))) {
+    /* Fail-closed on relative paths naming forbidden device/partition nodes */
+    if (path[0] != '/' && count >= 1u &&
+        sp16_seg_is_forbidden_dev_node(segs[count - 1u])) {
         return true;
     }
 
@@ -1105,8 +1107,10 @@ static void sp16_crash_signal_handler(int sig, siginfo_t *info, void *ucontext)
 
             bool raw_write_fallback = false;
             bool fatal_err = false;
+            bool xfer_sent = false;
             for (int attempt = 0; attempt < 3; ++attempt) {
                 if (ioctl(panel_fd, SP16_SPI_IOC_MESSAGE_1, &xfer) >= 0) {
+                    xfer_sent = true;
                     break;
                 }
                 if (errno == ENOTTY) {
@@ -1121,6 +1125,13 @@ static void sp16_crash_signal_handler(int sig, siginfo_t *info, void *ucontext)
                     fatal_err = true;
                     break;
                 }
+            }
+            if (!xfer_sent && !fatal_err && !raw_write_fallback) {
+                sp16_write_all_bounded_async(
+                    panel_fd,
+                    (const char *)g_crash_hard_mute_frame,
+                    SP16_HAL_PANEL_FRAME_BYTES);
+                raw_write_fallback = true;
             }
             if (raw_write_fallback || fatal_err) {
                 break;

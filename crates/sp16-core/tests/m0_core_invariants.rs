@@ -287,6 +287,7 @@ fn memory_budget_concurrent_cas_stress_returns_to_zero() {
             assert_eq!(guards.iter().map(|g| g.bytes()).sum::<usize>(), reserved);
             assert!(b.used(BudgetPool::SamplePool) <= SAMPLE_POOL_MAX_BYTES);
             assert_eq!(b.total_used(), b.used(BudgetPool::SamplePool));
+            bar.wait();
             reserved
         }));
     }
