@@ -1164,6 +1164,16 @@ impl PadVelocityTracker {
                     peak_pressure
                 };
                 if frames_left <= 1 {
+                    if !hit {
+                        self.states[pad] = if self.retrigger_blank_frames > 0 {
+                            PadState::ReleaseBlank {
+                                frames_left: self.retrigger_blank_frames,
+                            }
+                        } else {
+                            PadState::Idle
+                        };
+                        return None;
+                    }
                     let vel = Self::pressure_to_velocity(best);
                     let at = Self::pressure_to_aftertouch(pressure);
                     self.states[pad] = PadState::Held {
@@ -1707,6 +1717,30 @@ mod tests {
             tracker.update_pad(0, 500, 90),
             Some(PadEvent::NoteOn { pad: 0, .. })
         ));
+    }
+
+    #[test]
+    fn pad_velocity_tracker_ignores_single_frame_noise_spike() {
+        let mut tracker = PadVelocityTracker::new();
+
+        // Tick 1: single 3 ms noise spike above thresholds enters PeakHold.
+        assert_eq!(tracker.update_pad(0, 500, 120), None);
+        // Tick 2: pressure/contact vanish -> must NOT emit NoteOn; returns to blanking.
+        assert_eq!(tracker.update_pad(0, 0, 0), None);
+        assert!(!tracker.is_held(0));
+
+        for _ in 0..=PAD_RETRIGGER_BLANK_FRAMES {
+            assert_eq!(tracker.update_pad(0, 0, 0), None);
+            assert!(!tracker.is_held(0));
+        }
+
+        // A real sustained strike after blank expiry triggers normally.
+        assert_eq!(tracker.update_pad(0, 500, 120), None);
+        assert!(matches!(
+            tracker.update_pad(0, 600, 120),
+            Some(PadEvent::NoteOn { pad: 0, .. })
+        ));
+        assert!(tracker.is_held(0));
     }
 
     #[test]

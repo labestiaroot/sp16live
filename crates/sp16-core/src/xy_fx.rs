@@ -195,8 +195,6 @@ impl Default for XyFxParams {
     }
 }
 
-impl Eq for XyFxParams {}
-
 impl XyFxParams {
     #[inline]
     pub fn active(&self) -> bool {

@@ -618,6 +618,60 @@ pub struct InputRouter {
     power_sheet_emitted: bool,
 }
 
+fn resolve_rules(
+    rules: &[GestureRule],
+    control: ControlId,
+    trigger: GestureTrigger,
+    active_modifiers: u16,
+    active_pad_mode: PadMode,
+) -> Option<SurfaceAction> {
+    if active_modifiers.count_ones() > 1 {
+        return None;
+    }
+
+    let mut best: Option<&GestureRule> = None;
+    for rule in rules {
+        if rule.control != control {
+            continue;
+        }
+        if rule.modifier_mask != active_modifiers {
+            continue;
+        }
+        if let Some(req_mode) = rule.required_mode {
+            if req_mode != active_pad_mode {
+                continue;
+            }
+        }
+        let trigger_matches = match (rule.trigger, trigger) {
+            (GestureTrigger::LongPressMs(min_ms), GestureTrigger::LongPressMs(held_ms)) => {
+                held_ms >= min_ms
+            }
+            (a, b) => a == b,
+        };
+        if !trigger_matches {
+            continue;
+        }
+
+        let replace = match best {
+            None => true,
+            Some(prev) => {
+                let rule_specific = rule.required_mode.is_some();
+                let prev_specific = prev.required_mode.is_some();
+                if rule_specific != prev_specific {
+                    rule_specific
+                } else {
+                    rule.priority > prev.priority
+                }
+            }
+        };
+        if replace {
+            best = Some(rule);
+        }
+    }
+
+    best.map(|rule| rule.action)
+}
+
 impl InputRouter {
     #[inline]
     pub const fn new() -> Self {
@@ -639,48 +693,13 @@ impl InputRouter {
         active_modifiers: u16,
         active_pad_mode: PadMode,
     ) -> Option<SurfaceAction> {
-        if active_modifiers.count_ones() > 1 {
-            return None;
-        }
-
-        let mut best: Option<&GestureRule> = None;
-        for rule in GESTURE_RULES {
-            if rule.control != control {
-                continue;
-            }
-            if rule.modifier_mask != active_modifiers {
-                continue;
-            }
-            if let Some(req_mode) = rule.required_mode {
-                if req_mode != active_pad_mode {
-                    continue;
-                }
-            }
-            let trigger_matches = match (rule.trigger, trigger) {
-                (GestureTrigger::LongPressMs(min_ms), GestureTrigger::LongPressMs(held_ms)) => {
-                    held_ms >= min_ms
-                }
-                (a, b) => a == b,
-            };
-            if !trigger_matches {
-                continue;
-            }
-
-            let replace = match best {
-                None => true,
-                Some(prev) => {
-                    rule.priority > prev.priority
-                        || (rule.priority == prev.priority
-                            && rule.required_mode.is_some()
-                            && prev.required_mode.is_none())
-                }
-            };
-            if replace {
-                best = Some(rule);
-            }
-        }
-
-        best.map(|rule| rule.action)
+        resolve_rules(
+            GESTURE_RULES,
+            control,
+            trigger,
+            active_modifiers,
+            active_pad_mode,
+        )
     }
 
     /// Tracks continuous `PowerKey` press duration across polling ticks.
@@ -767,6 +786,49 @@ mod tests {
         }];
         assert!(!validate_no_home_timers(&bad_long_press));
         assert!(!validate_gesture_rules(&bad_long_press));
+    }
+
+    #[test]
+    fn input_router_prefers_mode_specific_rule_over_higher_priority_generic() {
+        let rules = [
+            GestureRule {
+                control: ControlId::MuteBtn,
+                trigger: GestureTrigger::Tap,
+                modifier_mask: modifier::NONE,
+                required_mode: None,
+                action: SurfaceAction::ToggleMuteMode,
+                priority: 90,
+            },
+            GestureRule {
+                control: ControlId::MuteBtn,
+                trigger: GestureTrigger::Tap,
+                modifier_mask: modifier::NONE,
+                required_mode: Some(PadMode::Mute),
+                action: SurfaceAction::OpenScreen(ScreenId::Mixer),
+                priority: 10,
+            },
+        ];
+
+        assert_eq!(
+            resolve_rules(
+                &rules,
+                ControlId::MuteBtn,
+                GestureTrigger::Tap,
+                modifier::NONE,
+                PadMode::Mute,
+            ),
+            Some(SurfaceAction::OpenScreen(ScreenId::Mixer))
+        );
+        assert_eq!(
+            resolve_rules(
+                &rules,
+                ControlId::MuteBtn,
+                GestureTrigger::Tap,
+                modifier::NONE,
+                PadMode::TrackTrigger,
+            ),
+            Some(SurfaceAction::ToggleMuteMode)
+        );
     }
 
     #[test]

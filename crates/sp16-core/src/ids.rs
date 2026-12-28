@@ -28,8 +28,7 @@ macro_rules! define_bounded_id {
 
             #[inline]
             pub const fn from_const(raw: u8) -> Self {
-                assert!(raw <= Self::MAX, "bounded ID out of range");
-                Self(raw)
+                Self::clamped(raw)
             }
 
             #[inline]

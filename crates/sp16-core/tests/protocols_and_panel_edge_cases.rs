@@ -74,9 +74,6 @@ fn panel_rx_active_low_edges_crc_and_tx_bank_clamping() -> Result<(), String> {
     // Press each tactile byte bit one at a time and verify edge semantics.
     for byte_idx in 1..=5usize {
         for bit in 0..8u8 {
-            if byte_idx == 5 && bit == 4 {
-                continue;
-            }
             let mut raw = idle_rx();
             raw[byte_idx] &= !(1u8 << bit);
             let rx = parse_rx(&mut raw).map_err(|e| format!("{e:?}"))?;
