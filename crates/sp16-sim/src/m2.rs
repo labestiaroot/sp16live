@@ -510,7 +510,7 @@ fn run_wf14(
     );
     // Strict INV-V3-11: ZERO raw `0x` / `0X` hex strings anywhere in ViewTree!
     for cmd in &final_plan.commands {
-        if let DrawCmd::TextLabel { text, .. } = cmd {
+        if let DrawCmd::TextLabel { text, .. } | DrawCmd::StyledText { text, .. } = cmd {
             if text.contains("0x") || text.contains("0X") {
                 return Err(format!(
                     "WF-14: INV-V3-11 violation — raw hex string '{text}' rendered on Arranger"
@@ -619,10 +619,15 @@ fn run_wf15(
         0.8,
         ResampleQuality::Hermite,
     );
-    if scaled_len < trimmed_len {
+    let expected_scaled_len = ((trimmed_len as f64) / 0.8).round() as usize;
+    if scaled_len <= trimmed_len || scaled_len.abs_diff(expected_scaled_len) > 2 {
         return Err(format!(
-            "WF-15: wave_resample_scale(0.8) returned unexpected length {scaled_len}"
+            "WF-15: wave_resample_scale(0.8) returned length {scaled_len}, expected ~{expected_scaled_len} (> {trimmed_len})"
         ));
+    }
+    let compare_len = trimmed_len.min(scaled_len);
+    if !(0..compare_len).any(|i| (scaled[i] - trimmed[i]).abs() > 1e-4) {
+        return Err("WF-15: wave_resample_scale(0.8) produced identity copy".to_owned());
     }
     for &s in &scaled[..scaled_len] {
         if !is_strictly_clean_f32(s) {
