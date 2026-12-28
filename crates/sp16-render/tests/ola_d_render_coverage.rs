@@ -1146,3 +1146,364 @@ fn gles2_compile_pro_validation_and_error_edges() {
         assert!(src.fragment_src.contains("gl_FragColor"));
     }
 }
+
+#[test]
+fn frame_diff_hashes_every_pro_draw_cmd_and_submit_plan_auto_diff() {
+    use sp16_render::VectorIcon;
+
+    let build_full_pro_plan = |rev: u64, accent_r: u8| -> ProRenderPlan {
+        let mut p = ProRenderPlan::new(rev, ScreenId::Home);
+        p.push(ProDrawCmd::Clear {
+            color: ColorRgba8::rgb(12, 14, 18),
+        });
+        p.push(ProDrawCmd::PushClip {
+            rect: RectI16::new(8, 8, 784, 464),
+        });
+        p.push(ProDrawCmd::FillRect {
+            rect: RectI16::new(10, 10, 40, 20),
+            color: ColorRgba8::rgb(accent_r, 40, 60),
+        });
+        p.push(ProDrawCmd::StrokeRect {
+            rect: RectI16::new(60, 10, 40, 20),
+            color: ColorRgba8::rgb(200, 200, 200),
+            thickness: 2,
+        });
+        p.push(ProDrawCmd::FillRoundedRect {
+            rect: RectI16::new(110, 10, 44, 24),
+            radius_px: 6.0,
+            color: ColorRgba8::rgb(30, 50, 70),
+        });
+        p.push(ProDrawCmd::StrokeRoundedRect {
+            rect: RectI16::new(160, 10, 44, 24),
+            radius_px: 5.0,
+            stroke_px: 1.5,
+            color: ColorRgba8::rgb(220, 180, 60),
+        });
+        p.push(ProDrawCmd::FillVerticalGradient {
+            rect: RectI16::new(210, 10, 44, 30),
+            radius_px: 4.0,
+            top_color: ColorRgba8::rgb(40, 44, 52),
+            bottom_color: ColorRgba8::rgb(20, 22, 26),
+        });
+        p.push(ProDrawCmd::DropShadow {
+            rect: RectI16::new(260, 14, 48, 30),
+            radius_px: 6.0,
+            blur_px: 4.0,
+            color: ColorRgba8::rgba(0, 0, 0, 140),
+        });
+        p.push(ProDrawCmd::LineAa {
+            x0: 320.0,
+            y0: 12.0,
+            x1: 360.0,
+            y1: 42.0,
+            thickness: 1.5,
+            color: ColorRgba8::rgb(90, 190, 255),
+        });
+        p.push(ProDrawCmd::PolylineAa {
+            bounds: RectI16::new(370, 10, 60, 40),
+            points: vec![(372.0, 40.0), (400.0, 16.0), (428.0, 36.0)],
+            thickness: 1.5,
+            color: ColorRgba8::rgb(255, 160, 40),
+            fill_under_color: Some(ColorRgba8::rgba(255, 160, 40, 50)),
+        });
+        p.push(ProDrawCmd::PolylineAa {
+            bounds: RectI16::new(435, 10, 40, 40),
+            points: vec![(436.0, 40.0), (470.0, 16.0)],
+            thickness: 1.0,
+            color: ColorRgba8::rgb(120, 220, 120),
+            fill_under_color: None,
+        });
+        p.push(ProDrawCmd::ArcAa {
+            cx: 500.0,
+            cy: 30.0,
+            radius: 14.0,
+            thickness: 2.5,
+            start_deg: -135.0,
+            end_deg: 90.0,
+            color: ColorRgba8::rgb(255, 100, 80),
+        });
+        p.push(ProDrawCmd::KnobArc {
+            cx: 540.0,
+            cy: 30.0,
+            radius: 14.0,
+            value_01: 0.65,
+            bipolar: true,
+            accent: ColorRgba8::rgb(80, 180, 255),
+            track_bg: ColorRgba8::rgb(40, 44, 50),
+        });
+        p.push(ProDrawCmd::Waveform {
+            rect: RectI16::new(10, 60, 120, 40),
+            peaks: vec![(-60, 60), (-90, 100), (-30, 40), (-120, 120)],
+            fill_color: ColorRgba8::rgb(210, 90, 140),
+            crest_color: ColorRgba8::rgb(255, 160, 200),
+            zero_color: ColorRgba8::rgb(70, 76, 86),
+        });
+        p.push(ProDrawCmd::Icon {
+            icon: VectorIcon::Play,
+            rect: RectI16::new(140, 64, 18, 18),
+            color: ColorRgba8::rgb(80, 220, 110),
+        });
+        p.push(ProDrawCmd::Text {
+            rect: RectI16::new(170, 64, 120, 20),
+            text: "KICK 01".to_owned(),
+            color: ColorRgba8::rgb(240, 240, 240),
+            style: TextStyle::BodyStrong,
+            align: TextAlign::Center,
+            ellipsis: true,
+        });
+        p.push(ProDrawCmd::Crosshair {
+            cx: 320,
+            cy: 80,
+            radius: 12,
+            color: ColorRgba8::rgb(86, 157, 255),
+        });
+        p.push(ProDrawCmd::BlitRgba {
+            dst_rect: RectI16::new(350, 64, 4, 4),
+            src_w: 2,
+            src_h: 2,
+            rgba: vec![255; 16],
+        });
+        p.push(ProDrawCmd::DocumentIcon {
+            rect: RectI16::new(370, 64, 18, 18),
+            color: ColorRgba8::rgb(190, 200, 215),
+        });
+        p.push(ProDrawCmd::ConsoleFader {
+            rect: RectI16::new(400, 60, 28, 120),
+            value_01: 0.72,
+            active: true,
+        });
+        p.push(ProDrawCmd::LedMeter {
+            rect: RectI16::new(440, 60, 12, 120),
+            level_01: 0.85,
+            peak_01: 0.96,
+            low_color: ColorRgba8::rgb(50, 210, 100),
+            mid_color: ColorRgba8::rgb(240, 190, 40),
+            high_color: ColorRgba8::rgb(240, 60, 60),
+        });
+        p.push(ProDrawCmd::MiniRingKnob {
+            cx: 480.0,
+            cy: 90.0,
+            radius: 12.0,
+            value_01: 0.5,
+            bipolar: true,
+            letter: 'P',
+            active_arc: ColorRgba8::rgb(90, 180, 255),
+            bg: ColorRgba8::rgb(35, 38, 44),
+        });
+        p.push(ProDrawCmd::FooterSlider {
+            rect: RectI16::new(20, 420, 110, 36),
+            value_01: 0.6,
+            bipolar: false,
+            stepped_enum: false,
+            active_color: ColorRgba8::rgb(255, 140, 40),
+            track_color: ColorRgba8::rgb(36, 40, 48),
+        });
+        p.push(ProDrawCmd::PopClip);
+        p
+    };
+
+    let mut diff = FrameDiff::new();
+    let p1 = build_full_pro_plan(1, 200);
+    let d1 = diff.diff_pro_plan(&p1);
+    assert!(!d1.is_empty());
+
+    // Identical second frame produces zero dirty tiles.
+    let d2 = diff.diff_pro_plan(&p1);
+    assert!(d2.is_empty());
+
+    // Mutating a single FillRect triggers localized damage.
+    let p2 = build_full_pro_plan(2, 120);
+    let d3 = diff.diff_pro_plan(&p2);
+    assert!(!d3.is_empty());
+
+    // ProRasterizer::submit_plan_auto_diff on legacy RenderPlan: initial draw -> cached 0 -> error rollback.
+    let mut renderer = ProRasterizer::new();
+    let legacy = blank_plan(vec![
+        DrawCmd::Clear {
+            color: ColorRgba8::rgb(10, 12, 16),
+        },
+        DrawCmd::FillRect {
+            rect: RectI16::new(20, 20, 60, 30),
+            color: ColorRgba8::rgb(200, 100, 40),
+        },
+    ]);
+    let (cmds1, dmg1) = renderer
+        .submit_plan_auto_diff(&legacy)
+        .expect("initial legacy auto-diff");
+    assert!(cmds1 > 0);
+    assert!(!dmg1.is_empty());
+
+    let (cmds2, dmg2) = renderer
+        .submit_plan_auto_diff(&legacy)
+        .expect("cached legacy auto-diff");
+    assert_eq!(cmds2, 0);
+    assert!(dmg2.is_empty());
+
+    // Invalid LED level must fail and roll back FrameDiff snapshot.
+    let mut bad_legacy = legacy.clone();
+    bad_legacy.lamp_frame.pads_rgb[0] = [SPI_LED_RGB_MAX + 1, 0, 0];
+    let err = renderer.submit_plan_auto_diff(&bad_legacy).unwrap_err();
+    assert!(matches!(err, sp16_render::RenderError::UnsafeLedLevel(_)));
+}
+
+#[test]
+fn primitives_xy_pad_segmented_led_meter_and_ui_mappers() {
+    use sp16_render::{draw_ui_icon, map_ui_icon, map_ui_text_align, map_ui_text_style};
+    use sp16_ui::{UiIcon, UiTextAlign, UiTextStyle};
+
+    let mut fb = RgbaFramebuffer::new(SCREEN_W, SCREEN_H);
+    fb.fill_rect(RectI16::FULL_SCREEN, ColorRgba8::rgb(0, 0, 0));
+
+    // draw_xy_pad: empty, normalized untouched, normalized touched, absolute coordinates.
+    fb.draw_xy_pad(RectI16::new(0, 0, 0, 0), 0.5, 0.5, false);
+    fb.draw_xy_pad(RectI16::new(10, 10, 120, 100), 0.25, 0.75, false);
+    fb.draw_xy_pad(RectI16::new(140, 10, 120, 100), 0.5, 0.5, true);
+    fb.draw_xy_pad(RectI16::new(270, 10, 120, 100), 310.0, 55.0, true);
+    assert!(fb.pixels().iter().any(|&b| b != 0));
+
+    // draw_segmented_led_meter: empty, NaN/Inf clamping, low/mid/high segments + peak tick.
+    let low = ColorRgba8::rgb(40, 210, 90);
+    let mid = ColorRgba8::rgb(240, 190, 40);
+    let high = ColorRgba8::rgb(240, 50, 50);
+    fb.draw_segmented_led_meter(RectI16::new(0, 0, 0, 0), 0.5, 0.7, 12, low, mid, high);
+    fb.draw_segmented_led_meter(
+        RectI16::new(410, 10, 14, 120),
+        f32::NAN,
+        f32::INFINITY,
+        16,
+        low,
+        mid,
+        high,
+    );
+    fb.draw_segmented_led_meter(
+        RectI16::new(430, 10, 14, 120),
+        0.92,
+        0.98,
+        24,
+        low,
+        mid,
+        high,
+    );
+    assert!(fb.pixels().iter().filter(|&&b| b > 100).count() > 50);
+
+    // All UiTextStyle & UiTextAlign mappers.
+    for style in [
+        UiTextStyle::Caption,
+        UiTextStyle::Badge,
+        UiTextStyle::Body,
+        UiTextStyle::BodyStrong,
+        UiTextStyle::Value,
+        UiTextStyle::Display,
+    ] {
+        let _ = map_ui_text_style(style);
+    }
+    for align in [UiTextAlign::Left, UiTextAlign::Center, UiTextAlign::Right] {
+        let _ = map_ui_text_align(align);
+    }
+
+    // All 32 UiIcon variants mapped and drawn onto framebuffer.
+    let all_icons = [
+        UiIcon::Play,
+        UiIcon::Stop,
+        UiIcon::Rec,
+        UiIcon::Mixer,
+        UiIcon::Fx,
+        UiIcon::Song,
+        UiIcon::Utility,
+        UiIcon::Home,
+        UiIcon::Track,
+        UiIcon::Folder,
+        UiIcon::Document,
+        UiIcon::Usb,
+        UiIcon::Lock,
+        UiIcon::Power,
+        UiIcon::Wave,
+        UiIcon::Mute,
+        UiIcon::Solo,
+        UiIcon::Link,
+        UiIcon::Midi,
+        UiIcon::Plug,
+        UiIcon::Check,
+        UiIcon::Warn,
+        UiIcon::Undo,
+        UiIcon::Sliders,
+        UiIcon::Speaker,
+        UiIcon::Settings,
+        UiIcon::Search,
+        UiIcon::Trash,
+        UiIcon::Plus,
+        UiIcon::Minus,
+        UiIcon::ChevronLeft,
+        UiIcon::ChevronRight,
+        UiIcon::Close,
+    ];
+    for (idx, icon) in all_icons.iter().copied().enumerate() {
+        let _ = map_ui_icon(icon);
+        let x = 10 + ((idx as i16) % 16) * 24;
+        let y = 150 + ((idx as i16) / 16) * 24;
+        draw_ui_icon(
+            &mut fb,
+            icon,
+            RectI16::new(x, y, 18, 18),
+            ColorRgba8::rgb(230, 230, 240),
+        );
+    }
+}
+
+#[test]
+fn gles2_probe_and_footer_slider_quad_variants() {
+    use sp16_render::{ActiveRenderBackend, Gles2Capabilities};
+
+    // Host probe must never panic and must return consistent preferred_backend.
+    let caps = Gles2Capabilities::probe();
+    if caps.hardware_gles2_ready {
+        assert_eq!(caps.preferred_backend, ActiveRenderBackend::Gles2Etnaviv);
+    } else {
+        assert_eq!(caps.preferred_backend, ActiveRenderBackend::SoftwareAa);
+    }
+    let sw = Gles2Capabilities::software_only();
+    assert!(!sw.hardware_gles2_ready);
+    assert_eq!(sw.preferred_backend, ActiveRenderBackend::SoftwareAa);
+
+    // Exercise emit_footer_slider_quads across unipolar, bipolar (left/center/right), stepped_enum, and empty rect.
+    let mut plan = ProRenderPlan::new(7, ScreenId::Mixer);
+    plan.push(ProDrawCmd::Clear {
+        color: ColorRgba8::rgb(10, 12, 16),
+    });
+    for (i, (val, bipolar, stepped)) in [
+        (0.0_f32, false, false),
+        (0.75_f32, false, false),
+        (0.2_f32, true, false),
+        (0.5_f32, true, false),
+        (0.85_f32, true, false),
+        (0.4_f32, false, true),
+        (f32::NAN, true, false),
+    ]
+    .iter()
+    .copied()
+    .enumerate()
+    {
+        plan.push(ProDrawCmd::FooterSlider {
+            rect: RectI16::new(10 + (i as i16) * 110, 424, 100, 32),
+            value_01: val,
+            bipolar,
+            stepped_enum: stepped,
+            active_color: ColorRgba8::rgb(255, 145, 45),
+            track_color: ColorRgba8::rgb(34, 38, 46),
+        });
+    }
+    plan.push(ProDrawCmd::FooterSlider {
+        rect: RectI16::new(0, 0, 0, 0),
+        value_01: 0.5,
+        bipolar: false,
+        stepped_enum: false,
+        active_color: ColorRgba8::rgb(255, 255, 255),
+        track_color: ColorRgba8::rgb(0, 0, 0),
+    });
+
+    let mut compiler = Gles2PlanCompiler::new();
+    let batch = compiler
+        .compile_pro(&plan, &[RectI16::FULL_SCREEN])
+        .expect("footer slider batch compiles");
+    assert!(batch.base.quad_count >= 12);
+}
