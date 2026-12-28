@@ -45,6 +45,17 @@ pub enum MidiMessage {
         ch: u8,
         program: u8,
     },
+    /// MIDI 1.0 Polyphonic Key Pressure (`0xA0`).
+    PolyAftertouch {
+        channel: u8,
+        note: u8,
+        pressure: u8,
+    },
+    /// MIDI 1.0 Pitch Bend (`0xE0`, `-8192..=8191`, center = `0`).
+    PitchBend {
+        channel: u8,
+        value: i16,
+    },
     Clock,
     Start,
     Continue,
@@ -224,12 +235,22 @@ impl RawMidiParser {
                             note: d0,
                             vel: byte,
                         }),
+                        0xA0 => Some(MidiMessage::PolyAftertouch {
+                            channel: ch,
+                            note: d0,
+                            pressure: byte & 0x7F,
+                        }),
                         0xB0 => Some(MidiMessage::ControlChange {
                             ch,
                             cc: d0,
                             val: byte,
                         }),
-                        // 0xA0 Poly Aftertouch, 0xE0 Pitch Bend: consumed cleanly.
+                        0xE0 => {
+                            let lsb = u16::from(d0 & 0x7F);
+                            let msb = u16::from(byte & 0x7F);
+                            let value = ((msb << 7) | lsb) as i16 - 8192;
+                            Some(MidiMessage::PitchBend { channel: ch, value })
+                        }
                         _ => None,
                     }
                 }
@@ -957,6 +978,385 @@ impl Default for NrpnAssembler {
     #[inline]
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Supported external MIDI synth/output profiles (B3-10/12/13).
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub enum MidiSynthProfile {
+    #[default]
+    Generic,
+    PioneerAs1,
+    Prophet6,
+    ExternalCc,
+}
+
+impl MidiSynthProfile {
+    /// Default MIDI channel (0-based) for the profile.
+    #[inline]
+    pub const fn default_channel(self) -> u8 {
+        match self {
+            Self::Generic | Self::ExternalCc | Self::PioneerAs1 | Self::Prophet6 => 0,
+        }
+    }
+
+    /// Default CC mapping for bank1/bank2 knobs.
+    #[inline]
+    pub const fn bank_cc(self, bank: u8) -> Option<u8> {
+        match (self, bank) {
+            (Self::PioneerAs1, 1) => Some(16),
+            (Self::PioneerAs1, 2) => Some(17),
+            (Self::Prophet6, 1) => Some(102),
+            (Self::Prophet6, 2) => Some(103),
+            (Self::ExternalCc, 1) => Some(74),
+            (Self::ExternalCc, 2) => Some(71),
+            (Self::Generic, 1) => Some(74),
+            (Self::Generic, 2) => Some(71),
+            _ => None,
+        }
+    }
+
+    /// AS-1 program-change preamble (Bank Select MSB/LSB + Program Change).
+    /// Returns number of messages written.
+    pub fn encode_as1_bank_program(
+        self,
+        channel: u8,
+        bank_msb: u8,
+        bank_lsb: u8,
+        program: u8,
+        out: &mut [MidiMessage; 3],
+    ) -> usize {
+        let ch = channel & 0x0F;
+        match self {
+            Self::PioneerAs1 => {
+                out[0] = MidiMessage::ControlChange {
+                    ch,
+                    cc: 0,
+                    val: bank_msb & 0x7F,
+                };
+                out[1] = MidiMessage::ControlChange {
+                    ch,
+                    cc: 32,
+                    val: bank_lsb & 0x7F,
+                };
+                out[2] = MidiMessage::ProgramChange {
+                    ch,
+                    program: program & 0x7F,
+                };
+                3
+            }
+            _ => {
+                out[0] = MidiMessage::ProgramChange {
+                    ch,
+                    program: program & 0x7F,
+                };
+                1
+            }
+        }
+    }
+}
+
+/// Fixed-capacity MIDI TX generator for track output (B3-10/12/13).
+/// No heap allocation; bounded to 32 messages per burst.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct MidiTrackTxGen {
+    profile: MidiSynthProfile,
+    channel: u8,
+}
+
+impl MidiTrackTxGen {
+    pub const MAX_MSGS: usize = 32;
+
+    #[inline]
+    pub const fn new(profile: MidiSynthProfile, channel: u8) -> Self {
+        Self {
+            profile,
+            channel: channel & 0x0F,
+        }
+    }
+
+    #[inline]
+    pub const fn profile(&self) -> MidiSynthProfile {
+        self.profile
+    }
+
+    #[inline]
+    pub const fn channel(&self) -> u8 {
+        self.channel
+    }
+
+    /// Encode a chord (up to 4 notes) as NoteOn messages.
+    pub fn encode_chord_note_on(
+        &self,
+        notes: &[u8; 4],
+        count: u8,
+        velocity: u8,
+        out: &mut [MidiMessage; Self::MAX_MSGS],
+    ) -> usize {
+        let n = (count.min(4)) as usize;
+        let vel = velocity.min(127);
+        let mut i = 0;
+        while i < n {
+            out[i] = MidiMessage::NoteOn {
+                ch: self.channel,
+                note: notes[i] & 0x7F,
+                vel,
+            };
+            i += 1;
+        }
+        n
+    }
+
+    /// Encode a chord (up to 4 notes) as NoteOff messages.
+    pub fn encode_chord_note_off(
+        &self,
+        notes: &[u8; 4],
+        count: u8,
+        velocity: u8,
+        out: &mut [MidiMessage; Self::MAX_MSGS],
+    ) -> usize {
+        let n = (count.min(4)) as usize;
+        let vel = velocity.min(127);
+        let mut i = 0;
+        while i < n {
+            out[i] = MidiMessage::NoteOff {
+                ch: self.channel,
+                note: notes[i] & 0x7F,
+                vel,
+            };
+            i += 1;
+        }
+        n
+    }
+
+    /// Encode bank select + program change preamble.
+    pub fn encode_program_preamble(
+        &self,
+        bank_msb: u8,
+        bank_lsb: u8,
+        program: u8,
+        out: &mut [MidiMessage; Self::MAX_MSGS],
+    ) -> usize {
+        let mut tmp = [MidiMessage::Clock; 3];
+        let n = self.profile.encode_as1_bank_program(
+            self.channel,
+            bank_msb,
+            bank_lsb,
+            program,
+            &mut tmp,
+        );
+        let mut i = 0;
+        while i < n {
+            out[i] = tmp[i];
+            i += 1;
+        }
+        n
+    }
+
+    /// Encode a mapped CC for bank 1 or 2.
+    pub fn encode_bank_cc(
+        &self,
+        bank: u8,
+        value: u8,
+        out: &mut [MidiMessage; Self::MAX_MSGS],
+    ) -> usize {
+        match self.profile.bank_cc(bank) {
+            Some(cc) => {
+                out[0] = MidiMessage::ControlChange {
+                    ch: self.channel,
+                    cc,
+                    val: value & 0x7F,
+                };
+                1
+            }
+            None => 0,
+        }
+    }
+
+    /// Encode pitch bend.
+    #[inline]
+    pub fn encode_pitch_bend(&self, value: i16, out: &mut [MidiMessage; Self::MAX_MSGS]) -> usize {
+        let v = value.clamp(-8192, 8191);
+        out[0] = MidiMessage::PitchBend {
+            channel: self.channel,
+            value: v,
+        };
+        1
+    }
+
+    /// Encode polyphonic aftertouch.
+    #[inline]
+    pub fn encode_aftertouch(
+        &self,
+        note: u8,
+        pressure: u8,
+        out: &mut [MidiMessage; Self::MAX_MSGS],
+    ) -> usize {
+        out[0] = MidiMessage::PolyAftertouch {
+            channel: self.channel,
+            note: note & 0x7F,
+            pressure: pressure & 0x7F,
+        };
+        1
+    }
+
+    /// Encode full performance burst: optional preamble, CCs, pitchbend, aftertouch, chord note-on.
+    /// Returns number of messages written.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_performance(
+        &self,
+        notes: &[u8; 4],
+        note_count: u8,
+        velocity: u8,
+        bank_msb: u8,
+        bank_lsb: u8,
+        program: Option<u8>,
+        bank1: Option<u8>,
+        bank2: Option<u8>,
+        pitch_bend: Option<i16>,
+        aftertouch: Option<(u8, u8)>,
+        out: &mut [MidiMessage; Self::MAX_MSGS],
+    ) -> usize {
+        let mut n = 0usize;
+        if let Some(pg) = program {
+            let mut tmp = [MidiMessage::Clock; Self::MAX_MSGS];
+            let c = self.encode_program_preamble(bank_msb, bank_lsb, pg, &mut tmp);
+            let mut i = 0;
+            while i < c && n < Self::MAX_MSGS {
+                out[n] = tmp[i];
+                n += 1;
+                i += 1;
+            }
+        }
+        if let Some(v) = bank1 {
+            let mut tmp = [MidiMessage::Clock; Self::MAX_MSGS];
+            let c = self.encode_bank_cc(1, v, &mut tmp);
+            let mut i = 0;
+            while i < c && n < Self::MAX_MSGS {
+                out[n] = tmp[i];
+                n += 1;
+                i += 1;
+            }
+        }
+        if let Some(v) = bank2 {
+            let mut tmp = [MidiMessage::Clock; Self::MAX_MSGS];
+            let c = self.encode_bank_cc(2, v, &mut tmp);
+            let mut i = 0;
+            while i < c && n < Self::MAX_MSGS {
+                out[n] = tmp[i];
+                n += 1;
+                i += 1;
+            }
+        }
+        if let Some(pb) = pitch_bend {
+            if n < Self::MAX_MSGS {
+                let mut tmp = [MidiMessage::Clock; Self::MAX_MSGS];
+                let c = self.encode_pitch_bend(pb, &mut tmp);
+                if c > 0 {
+                    out[n] = tmp[0];
+                    n += 1;
+                }
+            }
+        }
+        if let Some((note, pressure)) = aftertouch {
+            if n < Self::MAX_MSGS {
+                let mut tmp = [MidiMessage::Clock; Self::MAX_MSGS];
+                let c = self.encode_aftertouch(note, pressure, &mut tmp);
+                if c > 0 {
+                    out[n] = tmp[0];
+                    n += 1;
+                }
+            }
+        }
+        let mut tmp = [MidiMessage::Clock; Self::MAX_MSGS];
+        let c = self.encode_chord_note_on(notes, note_count, velocity, &mut tmp);
+        let mut i = 0;
+        while i < c && n < Self::MAX_MSGS {
+            out[n] = tmp[i];
+            n += 1;
+            i += 1;
+        }
+        n
+    }
+}
+
+/// DIN MIDI pacing budget (B3-15). 31,250 baud ~= 3125 bytes/sec.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct DinBudget {
+    capacity_bytes: u16,
+    debt_bytes: u16,
+    last_us: u64,
+}
+
+impl DinBudget {
+    pub const BYTES_PER_SEC: u32 = 3_125;
+    pub const DEFAULT_CAPACITY_BYTES: u16 = 96;
+
+    #[inline]
+    pub const fn new(capacity_bytes: u16) -> Self {
+        Self {
+            capacity_bytes,
+            debt_bytes: 0,
+            last_us: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn debt_bytes(&self) -> u16 {
+        self.debt_bytes
+    }
+
+    #[inline]
+    pub fn reset(&mut self, now_us: u64) {
+        self.debt_bytes = 0;
+        self.last_us = now_us;
+    }
+
+    /// Refill budget based on elapsed time.
+    pub fn tick(&mut self, now_us: u64) {
+        if self.last_us == 0 {
+            self.last_us = now_us;
+            return;
+        }
+        let elapsed = elapsed_us_wrap_safe(self.last_us, now_us);
+        if elapsed == 0 {
+            return;
+        }
+        let replenished = ((elapsed as u128 * Self::BYTES_PER_SEC as u128) / 1_000_000u128) as u16;
+        if replenished > 0 {
+            self.debt_bytes = self.debt_bytes.saturating_sub(replenished);
+            self.last_us = now_us;
+        }
+    }
+
+    /// Try to consume `bytes` from budget. Returns true if allowed now.
+    pub fn try_consume(&mut self, now_us: u64, bytes: u16) -> bool {
+        self.tick(now_us);
+        let next = self.debt_bytes.saturating_add(bytes);
+        if next > self.capacity_bytes {
+            return false;
+        }
+        self.debt_bytes = next;
+        true
+    }
+
+    /// Recommended pre-roll delay in microseconds for `bytes` given current debt.
+    #[inline]
+    pub fn pre_roll_us(&self, bytes: u16) -> u64 {
+        let needed = self.debt_bytes.saturating_add(bytes);
+        if needed <= self.capacity_bytes {
+            0
+        } else {
+            let over = needed - self.capacity_bytes;
+            ((over as u64) * 1_000_000u64) / (Self::BYTES_PER_SEC as u64)
+        }
+    }
+}
+
+impl Default for DinBudget {
+    #[inline]
+    fn default() -> Self {
+        Self::new(Self::DEFAULT_CAPACITY_BYTES)
     }
 }
 

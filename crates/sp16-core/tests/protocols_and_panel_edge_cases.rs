@@ -672,11 +672,24 @@ fn raw_midi_spp_sysex_realtime_running_status_and_stale_filter() -> Result<(), S
     assert_eq!(p2.running_status(), Some(0xD2));
     assert_eq!(p2.feed(0xA3), None);
     assert_eq!(p2.feed(10), None);
-    assert_eq!(p2.feed(20), None);
+    assert_eq!(
+        p2.feed(20),
+        Some(MidiMessage::PolyAftertouch {
+            channel: 3,
+            note: 10,
+            pressure: 20,
+        })
+    );
     assert_eq!(p2.running_status(), Some(0xA3));
     assert_eq!(p2.feed(0xE4), None);
     assert_eq!(p2.feed(1), None);
-    assert_eq!(p2.feed(2), None);
+    assert_eq!(
+        p2.feed(2),
+        Some(MidiMessage::PitchBend {
+            channel: 4,
+            value: ((2i16 << 7) | 1i16) - 8192,
+        })
+    );
     assert_eq!(p2.running_status(), Some(0xE4));
     // Undefined realtime (F9/FD/FE/FF) ignored without disturbing state.
     for &rt in &[0xF9u8, 0xFD, 0xFE, 0xFF] {
@@ -862,12 +875,15 @@ fn prodjlink_bpm_bounds_jump_flood_and_malformed_packets() -> Result<(), String>
         master: true,
         bpm_x100: 12_400,
         pitch_raw: PRO_DJ_LINK_NEUTRAL_PITCH,
+        beat_number: None,
+        beat_in_bar: None,
     };
     let beat = ProDjLinkPacket::Beat {
         device_num: 1,
         bpm_x100: 12_400,
         beat_in_bar: 1,
         next_beat_ms: 480,
+        next_bar_ms: None,
     };
     assert_eq!(locked.evaluate_packet(&keepalive, 0), Ok(None));
     assert_eq!(
@@ -896,6 +912,7 @@ fn prodjlink_bpm_bounds_jump_flood_and_malformed_packets() -> Result<(), String>
                 bpm_x100: bpm,
                 beat_in_bar: 4,
                 next_beat_ms: 0,
+                next_bar_ms: Some(0),
             })
         );
     }
@@ -934,6 +951,8 @@ fn prodjlink_bpm_bounds_jump_flood_and_malformed_packets() -> Result<(), String>
                 master,
                 bpm_x100: 12_345,
                 pitch_raw: 0x000F_FFFF,
+                beat_number: None,
+                beat_in_bar: None,
             })
         );
     }
