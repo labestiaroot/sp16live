@@ -1,5 +1,6 @@
 //! XY FX screen (`crates/sp16-ui/src/view/xyfx.rs`).
 
+use sp16_core::xy_fx::XyTrackGroup;
 use sp16_core::{XyFxMode, XyFxTarget};
 use sp16_model::AppSnapshot;
 
@@ -9,7 +10,7 @@ use crate::theme::{
     SURFACE_2, SURFACE_3, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::view::{PlanBuilder, TelemetrySnapshot, BODY_Y};
-use crate::{RectI16, UiMsg, UiTextAlign, UiTextStyle};
+use crate::{ColorRgba8, RectI16, UiMsg, UiTextAlign, UiTextStyle};
 
 fn xy_axis_names(mode: XyFxMode) -> (&'static str, &'static str) {
     match mode {
@@ -389,13 +390,84 @@ pub(crate) fn render_xy_fx_body(
             b.fill_rounded(RectI16::new(bar_x, bar.y, fill_w.max(2), bar.h), 3, *accent);
         }
     }
-    b.styled_text(
-        RectI16::new(col_x + 4, col_y + 284, col_w.saturating_sub(8), 14),
-        "DRAG PAD OR TOUCH STRIP",
-        UiTextStyle::Caption,
-        UiTextAlign::Center,
-        TEXT_MUTED,
-    );
+    let panel_y = col_y + 282;
+    let chip_h: u16 = 22;
+    let chip_gap: i16 = 4;
+    let chip_w: u16 = (col_w - (4 * chip_gap as u16)) / 5;
+    if !advanced {
+        let cards: [(String, ColorRgba8); 5] = [
+            (
+                format!(
+                    "X AXIS  {:>3}%",
+                    (xy.x.clamp(0.0, 1.0) * 100.0).round() as u16
+                ),
+                with_alpha(ACCENT_BLUE, 170),
+            ),
+            (
+                format!(
+                    "Y AXIS  {:>3}%",
+                    (xy.y.clamp(0.0, 1.0) * 100.0).round() as u16
+                ),
+                ACCENT_GREEN,
+            ),
+            (
+                format!(
+                    "MIX  {:>3}%",
+                    (xy.mix.clamp(0.0, 1.0) * 100.0).round() as u16
+                ),
+                TEXT_PRIMARY,
+            ),
+            (format!("MODE  {mode_no:02}/22"), TEXT_PRIMARY),
+            (
+                format!("ACTIVE GROUP/TARGET  {}", xy_target_label(xy.target)),
+                ACCENT_AMBER,
+            ),
+        ];
+        for (i, (text, accent)) in cards.iter().enumerate() {
+            let cx = col_x + (i as i16) * (chip_w as i16 + chip_gap);
+            let rect = RectI16::new(cx, panel_y, chip_w, chip_h);
+            b.fill_rounded(rect, 4, SURFACE_2);
+            b.stroke_rounded(rect, 4, 1, with_alpha(*accent, 120));
+            b.styled_text(
+                rect,
+                text.clone(),
+                UiTextStyle::Caption,
+                UiTextAlign::Center,
+                TEXT_PRIMARY,
+            );
+        }
+    } else {
+        let group_txt = match xy.track_group {
+            XyTrackGroup::All => "ALL",
+            XyTrackGroup::Output => "OUT",
+            XyTrackGroup::GroupA => "GRP A",
+            XyTrackGroup::GroupB => "GRP B",
+        };
+        let cards: [String; 5] = [
+            format!("GROUP  {}", group_txt),
+            format!("REV  {}", if xy.reverse { "ON" } else { "OFF" }),
+            format!("LIM  {}", if xy.limiter { "ON" } else { "OFF" }),
+            format!(
+                "LOOP  {}  {:.1}x",
+                if xy.looper_active { "ON" } else { "OFF" },
+                xy.looper_speed
+            ),
+            format!("REL  {}ms", xy.release_ms.round() as u16),
+        ];
+        for (i, text) in cards.iter().enumerate() {
+            let cx = col_x + (i as i16) * (chip_w as i16 + chip_gap);
+            let rect = RectI16::new(cx, panel_y, chip_w, chip_h);
+            b.fill_rounded(rect, 4, SURFACE_2);
+            b.stroke_rounded(rect, 4, 1, BORDER_HAIRLINE);
+            b.styled_text(
+                rect,
+                text.clone(),
+                UiTextStyle::Caption,
+                UiTextAlign::Center,
+                TEXT_PRIMARY,
+            );
+        }
+    }
 
     // Bottom mode switch (y=366, h=42)
     let sw_y = col_y + 308;
@@ -413,4 +485,61 @@ pub(crate) fn render_xy_fx_body(
     );
 
     let _ = snap;
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::msg::{update_ui, UiMsg, UiState};
+    use crate::view::view_ui;
+    use crate::{DrawCmd, ScreenId, TelemetrySnapshot};
+    use sp16_model::AppModel;
+
+    fn collect_text(plan: &crate::RenderPlan) -> Vec<String> {
+        plan.commands
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::StyledText { text, .. } | DrawCmd::TextLabel { text, .. } => {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn xyfx_perform_and_advanced_render_distinct_panels() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::FxBuses));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenXyFx);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SetXyFxAdvanced(false));
+        let snap = model.snapshot();
+        let tel = TelemetrySnapshot::from_snapshot(&snap);
+        let plan_perf = view_ui(&snap, &tel, &ui);
+        let perf_texts = collect_text(&plan_perf);
+        let perf_joined = perf_texts.join(" ");
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SetXyFxAdvanced(true));
+        let snap2 = model.snapshot();
+        let tel2 = TelemetrySnapshot::from_snapshot(&snap2);
+        let plan_adv = view_ui(&snap2, &tel2, &ui);
+        let adv_texts = collect_text(&plan_adv);
+        let adv_joined = adv_texts.join(" ");
+
+        assert_ne!(perf_texts, adv_texts);
+        assert!(perf_joined.contains("X AXIS"));
+        assert!(perf_joined.contains("Y AXIS"));
+        assert!(perf_joined.contains("MIX"));
+        assert!(perf_joined.contains("MODE"));
+        assert!(adv_joined.contains("GROUP"));
+        assert!(adv_joined.contains("REV"));
+        assert!(adv_joined.contains("LIM"));
+        assert!(adv_joined.contains("LOOP"));
+        assert!(adv_joined.contains("REL"));
+
+        for cmd in plan_perf.commands.iter().chain(plan_adv.commands.iter()) {
+            if let DrawCmd::StyledText { rect, .. } = cmd {
+                assert_eq!(rect.clamp_to_screen(), *rect);
+            }
+        }
+    }
 }
