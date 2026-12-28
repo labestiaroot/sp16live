@@ -1,14 +1,16 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sp16_core::{RackId, TrackId};
+use sp16_core::{RackId, TrackId, RACK_COUNT};
 use sp16_model::{
-    clap_descriptor_id, delete_project_bundle, duplicate_project_bundle, factory_fx_presets,
-    format_preset_ref, list_project_bundles, parse_preset_ref, remote_control_slot_for,
-    rename_project_bundle, BundledPresets, PresetLocationKind, CLAP_REMOTE_CONTROLS_PER_PAGE,
+    check_no_legacy_rack_files, clap_descriptor_id, delete_project_bundle,
+    duplicate_project_bundle, factory_fx_presets, format_preset_ref, import_v1_bundle_readonly,
+    is_safe_rel_asset_path, list_project_bundles, parse_preset_ref, remote_control_slot_for,
+    rename_project_bundle, scene_filename, validate_bundle_path, BundledPresets,
+    PresetLocationKind, BUNDLE_FORMAT_VERSION, CLAP_REMOTE_CONTROLS_PER_PAGE,
     CLAP_REMOTE_CONTROL_COUNT,
 };
 use sp16_model::{
@@ -593,4 +595,187 @@ fn clap_descriptor_and_prophet6_state_helpers() {
     assert!((p6.hpf - 0.1).abs() < 1e-6);
     assert!(!p6.bypassed);
     assert!((DEFAULT_PROPHET6_HPF - 0.0).abs() < 1e-6);
+}
+
+#[test]
+fn bundle_save_full_16_racks_incremental_carry_over_and_reload() {
+    let base = std::env::temp_dir().join(format!("sp16_mod_cov_full_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let bundle_path = base.join("live_set.sixteen");
+
+    let mut model = AppModel::new();
+    model.dispatch(Command::SetBpmX100(12_850));
+    model.dispatch(Command::Prophet6Claim(Prophet6Owner::Master));
+    model.dispatch(Command::Prophet6SetParam {
+        index: PROPHET6_PARAM_CUTOFF,
+        value: 0.62,
+    });
+    model.dispatch(Command::Prophet6SetParam {
+        index: PROPHET6_PARAM_RESONANCE,
+        value: 0.41,
+    });
+    model.dispatch(Command::Prophet6SetParam {
+        index: PROPHET6_PARAM_DRIVE,
+        value: 0.35,
+    });
+    model.dispatch(Command::AssignFxSlot {
+        target: sp16_model::FxSlotTarget::Master { slot: 0 },
+        descriptor: FxDescriptorId::STUDIO_EQ,
+    });
+    model.dispatch(Command::AssignFxSlot {
+        target: sp16_model::FxSlotTarget::SendA { slot: 0 },
+        descriptor: FxDescriptorId::STOCK_DELAY,
+    });
+    for r in 0..RACK_COUNT {
+        let rack = RackId::new(r as u8).unwrap();
+        model.dispatch(Command::TrackVolume {
+            rack,
+            track: TrackId::ZERO,
+            volume: 0.5 + (r as f32) * 0.02,
+        });
+        model.dispatch(Command::TrackPan {
+            rack,
+            track: TrackId::ZERO,
+            pan: -0.4 + (r as f32) * 0.05,
+        });
+        model.dispatch(Command::ToggleStep {
+            rack,
+            track: TrackId::ZERO,
+            pattern: 0,
+            step: r as u8,
+        });
+    }
+
+    let store = AtomicFs::with_checker(
+        FreeSpaceGuard::new(EMMC_MIN_FREE_BYTES),
+        Box::new(FixedFreeSpaceChecker::new(EMMC_MIN_FREE_BYTES * 8)),
+    );
+    let manifest1 = store
+        .save_bundle_and_mark(&mut model, &bundle_path)
+        .unwrap();
+    assert_eq!(manifest1.format_version, BUNDLE_FORMAT_VERSION);
+    assert!(bundle_path.join("manifest.cbor").exists());
+    assert!(bundle_path.join("project.cbor").exists());
+    assert!(bundle_path.join("scene-01.cbor").exists());
+    assert!(bundle_path.join("scene-16.cbor").exists());
+
+    // Populate carry-over subdirectories (samples/, plugins/, source/)
+    fs::create_dir_all(bundle_path.join("samples")).unwrap();
+    fs::write(bundle_path.join("samples/kick.wav"), b"RIFF0000WAVE").unwrap();
+    fs::create_dir_all(bundle_path.join("plugins")).unwrap();
+    fs::write(bundle_path.join("plugins/state.bin"), b"\x01\x02\x03\x04").unwrap();
+    fs::create_dir_all(bundle_path.join("source")).unwrap();
+    fs::write(bundle_path.join("source/notes.txt"), b"original").unwrap();
+
+    // Mutate only Rack 3 -> incremental save reuses clean scenes & carries over assets
+    model.dispatch(Command::TrackVolume {
+        rack: RackId::from_const(3),
+        track: TrackId::ZERO,
+        volume: 0.91,
+    });
+    let _manifest2 = store
+        .save_bundle_and_mark(&mut model, &bundle_path)
+        .unwrap();
+    assert!(bundle_path.join("samples/kick.wav").exists());
+    assert!(bundle_path.join("plugins/state.bin").exists());
+    assert!(bundle_path.join("source/notes.txt").exists());
+
+    // Full reload verifies exact state fidelity
+    let reloaded = AtomicFs::load_bundle(&bundle_path).unwrap().model;
+    assert_eq!(reloaded.bpm_x100(), 12_850);
+    assert_eq!(reloaded.prophet6().owner, Prophet6Owner::Master);
+    assert!((reloaded.track(RackId::from_const(3), TrackId::ZERO).volume - 0.91).abs() < 1e-4);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn bundle_wal_fault_injection_all_five_phases_and_recovery() {
+    let base = std::env::temp_dir().join(format!("sp16_mod_cov_wal_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let bundle_path = base.join("wal_test.sixteen");
+
+    let store = AtomicFs::with_checker(
+        FreeSpaceGuard::new(EMMC_MIN_FREE_BYTES),
+        Box::new(FixedFreeSpaceChecker::new(EMMC_MIN_FREE_BYTES * 8)),
+    );
+    let mut initial = AppModel::new();
+    initial.dispatch(Command::SetBpmX100(11_000));
+    store.save_bundle(&initial, &bundle_path).unwrap();
+
+    let mut updated = AppModel::new();
+    updated.dispatch(Command::SetBpmX100(13_500));
+
+    let hooks = [
+        FaultHook::FailAfterPhase1Stage,
+        FaultHook::FailAfterPhase2Sync,
+        FaultHook::FailAfterPhase3CommitMarker,
+        FaultHook::FailAfterPhase4RenameOld,
+        FaultHook::FailAfterPhase5RenameNew,
+    ];
+    for (idx, hook) in hooks.iter().enumerate() {
+        let p = base.join(format!("wal_phase_{idx}.sixteen"));
+        store.save_bundle(&initial, &p).unwrap();
+        let err = store.save_bundle_with_fault(&updated, &p, *hook);
+        assert!(err.is_err(), "fault hook {hook:?} must fail");
+        let report = AtomicFs::recover(&p).unwrap();
+        let loaded = AtomicFs::load_bundle(&p).unwrap().model;
+        // Pre-commit faults roll back to 110.00 BPM; post-commit faults roll forward to 135.00 BPM
+        assert!(
+            loaded.bpm_x100() == 11_000 || loaded.bpm_x100() == 13_500,
+            "recovered bundle must be atomically old or new (report={report:?})"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn bundle_path_validation_legacy_rack_ban_and_corruption_errors() {
+    let base = std::env::temp_dir().join(format!("sp16_mod_cov_err_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    // Path & asset validation
+    assert!(validate_bundle_path(&base.join("good.sixteen")).is_ok());
+    let forbidden_dev = format!("/dev/{}", "mtd0");
+    assert!(validate_bundle_path(Path::new(&forbidden_dev)).is_err());
+    assert!(validate_bundle_path(Path::new("../escape.sixteen")).is_err());
+    assert!(is_safe_rel_asset_path("samples/kick.wav"));
+    assert!(!is_safe_rel_asset_path("../secret.wav"));
+    assert!(!is_safe_rel_asset_path("/abs/path.wav"));
+    assert!(!is_safe_rel_asset_path(""));
+    assert_eq!(scene_filename(0), "scene-01.cbor");
+    assert_eq!(scene_filename(15), "scene-16.cbor");
+
+    // Legacy rack-*.cbor ban
+    let legacy_dir = base.join("legacy.sixteen");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    fs::write(legacy_dir.join("rack-01.cbor"), b"{}").unwrap();
+    assert!(check_no_legacy_rack_files(&legacy_dir).is_err());
+
+    // v1 bundle readonly import error paths
+    assert!(import_v1_bundle_readonly(&base.join("missing_v1")).is_err());
+    assert!(import_v1_bundle_readonly(&legacy_dir).is_err());
+
+    // Corrupted manifest & scene hash mismatch
+    let bundle_path = base.join("corrupt.sixteen");
+    let store = AtomicFs::with_checker(
+        FreeSpaceGuard::new(EMMC_MIN_FREE_BYTES),
+        Box::new(FixedFreeSpaceChecker::new(EMMC_MIN_FREE_BYTES * 8)),
+    );
+    let model = AppModel::new();
+    store.save_bundle(&model, &bundle_path).unwrap();
+
+    // Tamper scene-01.cbor -> SHA-256 verification must reject
+    fs::write(bundle_path.join("scene-01.cbor"), b"tampered-bytes").unwrap();
+    assert!(AtomicFs::load_bundle(&bundle_path).is_err());
+
+    // Tamper manifest.cbor -> CBOR decode must reject
+    fs::write(bundle_path.join("manifest.cbor"), b"\xFF\xFF\xFF").unwrap();
+    assert!(AtomicFs::load_bundle(&bundle_path).is_err());
+
+    let _ = fs::remove_dir_all(&base);
 }

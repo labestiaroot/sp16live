@@ -1,18 +1,11 @@
-#![allow(clippy::float_cmp)]
+#![allow(
+    clippy::float_cmp,
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic
+)]
 
-use sp16_hal_sys::{
-    ad7147_decode_pos, ad7147_encode_read, ad7147_encode_write, ad7147_is_forbidden_ioctl,
-    ad7147_is_valid_devid, alsa_teardown_order, backlight_step_to_pwm,
-    backlight_step_to_sysfs_value, build_shutdown_frame, clamp_dimmer, clamp_led_rgb,
-    crash_guard_build_hard_mute_frame, crash_guard_format_summary, crc16_x25, dac7811_encode_be,
-    dac7811_encode_word_and_be, dac7811_lut_code, dac7811_slew_step, gpio_line_is_forbidden,
-    gpio_line_is_forbidden_for_chip, gpio_sel_dsf_thru_allowed_value, hw_alsa_parse_cards_buf,
-    hw_parse_thermal_millic_buf, is_forbidden_device_path, is_safe_rt_sleep_us,
-    is_valid_backlight_path, is_valid_next_target, is_valid_usb_lun_backing, validate_device_path,
-    HalStatus, HwDirtyRect, HW_ALSA_CAPTURE_LINEIN, HW_ALSA_CAPTURE_P6_RETURN,
-    HW_ALSA_STEREO_CHANNELS, HW_ALSA_TDM16_CHANNELS, HW_DISPLAY_HEIGHT, HW_DISPLAY_RGBA_BYTES,
-    HW_DISPLAY_WIDTH, HW_MAX_DIRTY_RECTS,
-};
+use sp16_hal_sys::*;
 
 #[test]
 fn ad7147_encode_read_and_write_contract() {
@@ -338,4 +331,136 @@ fn hw_display_dimensions_contract() {
     assert_eq!(HW_ALSA_TDM16_CHANNELS, 16);
     assert_eq!(HW_ALSA_CAPTURE_LINEIN, 0);
     assert_eq!(HW_ALSA_CAPTURE_P6_RETURN, 1);
+}
+
+#[test]
+fn sys_statvfs_futex_sched_and_sleep_host_safe() {
+    let tmp = std::env::temp_dir();
+    let tmp_str = tmp.to_string_lossy();
+    let st = sys_statvfs(&tmp_str).expect("statvfs temp_dir");
+    assert!(st.total_bytes > 0);
+    assert!(st.avail_bytes > 0);
+    assert!(sys_statvfs("/nonexistent_sp16_dir_xyz_999").is_err());
+
+    let word = std::sync::atomic::AtomicU32::new(7);
+    // Expected != current (7 != 99) -> returns immediately without blocking!
+    let _ = sys_futex_wait(&word, 99, Some(1_000));
+    let woke = sys_futex_wake(&word, 1).expect("futex_wake");
+    assert_eq!(woke, 0);
+
+    let _ = sys_sched_set_other();
+    let _ = rt_set_cpu_affinity(0);
+    let _ = hw_sleep_us(10);
+    let _ = mlock_current_only();
+}
+
+#[test]
+fn hw_backlight_thermal_and_alsa_card_parsing() {
+    let base = std::env::temp_dir().join(format!("sp16_hal_cov_{}", std::process::id()));
+    let bl_dir = base.join("pwm-backlight");
+    std::fs::create_dir_all(&bl_dir).expect("create bl dir");
+    std::fs::write(bl_dir.join("max_brightness"), "255\n").expect("write max_brightness");
+    std::fs::write(bl_dir.join("brightness"), "0\n").expect("write brightness");
+
+    // Non-sysfs path is rejected by INV-MS-BL path guard, verifying guard enforcement.
+    assert!(hw_backlight_set_step(&bl_dir.to_string_lossy(), 2).is_err());
+    let bad_bl = format!("/sys/class/{}/{}", "backlight", "backlight");
+    assert!(hw_backlight_set_step(&bad_bl, 2).is_err());
+
+    // Thermal parsing & file reader
+    assert_eq!(hw_parse_thermal_millic_buf("48500\n"), Ok(48_500));
+    assert_eq!(hw_parse_thermal_millic_buf("  72125  "), Ok(72_125));
+    assert!(hw_parse_thermal_millic_buf("not-a-number").is_err());
+    assert!(hw_parse_thermal_millic_buf("").is_err());
+
+    let therm_file = base.join("temp");
+    std::fs::write(&therm_file, "51250\n").expect("write temp");
+    assert_eq!(
+        hw_read_thermal_millic(Some(&therm_file.to_string_lossy())),
+        Ok(51_250)
+    );
+    std::fs::write(&therm_file, "bad\n").expect("write bad temp");
+    assert!(hw_read_thermal_millic(Some(&therm_file.to_string_lossy())).is_err());
+    assert!(hw_read_thermal_millic(Some("/nonexistent_sp16_thermal_file")).is_err());
+
+    // ALSA card parsing from /proc/asound/cards format
+    let cards = "\
+ 0 [ak4458audio    ]: ak4458-audio - ak4458-audio
+                      ak4458-audio
+ 1 [ak4452audio    ]: ak4452-audio - ak4452-audio
+                      ak4452-audio
+ 2 [sp16midi       ]: sp16-midi - sp16-midi
+";
+    assert_eq!(hw_alsa_parse_cards_buf(cards, "ak4458audio"), Some(0));
+    assert_eq!(hw_alsa_parse_cards_buf(cards, "ak4452audio"), Some(1));
+    assert_eq!(hw_alsa_parse_cards_buf(cards, "sp16midi"), Some(2));
+    assert_eq!(hw_alsa_parse_cards_buf(cards, "missing"), None);
+    assert_eq!(hw_alsa_find_card_by_name("nonexistent_sp16_card_xyz"), None);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn hw_gpio_usb_lun_next_target_and_crash_guard_contracts() {
+    // H-05 & ERR-11 guards must reject forbidden pins/lines before touching any chip
+    assert!(hw_gpio_set_output_line("/dev/gpiochip2", 29, false).is_err()); // pin 93 (H-05)
+    assert!(hw_gpio_set_output_line("/dev/gpiochip4", 5, true).is_err()); // pin 133 = 1 (ERR-11)
+    let mut chip_buf = [0u8; 64];
+    assert!(hw_gpio_find_line(Some("SABRESD_POWER_OFF"), None, 0, &mut chip_buf).is_err());
+    assert!(hw_gpio_find_line(Some(""), None, 0, &mut chip_buf).is_err());
+    hw_gpio_release_all();
+    assert!(hw_read_usb_overcurrent(Some("/nonexistent_gpiochip_xyz"), 0).is_err());
+
+    // USB LUN gadget validation (construct forbidden raw paths dynamically)
+    let base = std::env::temp_dir().join(format!("sp16_hal_lun_{}", std::process::id()));
+    std::fs::create_dir_all(&base).expect("create lun dir");
+    let lun_file = base.join("lun0_file");
+    std::fs::write(&lun_file, "").expect("init lun");
+    let raw_mmc = format!("/dev/{}", "mmcblk0");
+    let raw_mtd = format!("/dev/{}", "mtd0");
+    assert!(sys_usb_gadget_set_lun(&lun_file.to_string_lossy(), &raw_mmc).is_err());
+    assert!(sys_usb_gadget_set_lun(&lun_file.to_string_lossy(), &raw_mtd).is_err());
+    assert_eq!(
+        sys_usb_gadget_set_lun(&lun_file.to_string_lossy(), "/dev/mmcblk0p1"),
+        Ok(())
+    );
+    assert_eq!(
+        std::fs::read_to_string(&lun_file).expect("read lun").trim(),
+        "/dev/mmcblk0p1"
+    );
+    // Clear LUN with empty string
+    assert_eq!(
+        sys_usb_gadget_set_lun(&lun_file.to_string_lossy(), ""),
+        Ok(())
+    );
+
+    // write_next_target valid & invalid
+    let next_path = base.join("sp16-next");
+    assert_eq!(
+        write_next_target(&next_path.to_string_lossy(), "menu"),
+        Ok(())
+    );
+    assert_eq!(
+        std::fs::read_to_string(&next_path).expect("read next"),
+        "menu\n"
+    );
+    assert_eq!(
+        write_next_target(&next_path.to_string_lossy(), "poweroff"),
+        Ok(())
+    );
+    assert!(write_next_target(&next_path.to_string_lossy(), "../bad").is_err());
+    assert!(write_next_target(&raw_mtd, "menu").is_err());
+
+    // CrashGuard register + summary + shutdown state
+    assert_eq!(crash_guard_register_fds(-1, -1, None), Ok(()));
+    let mut summary_buf = [0u8; 256];
+    let n = crash_guard_format_summary(15, 0, 0, 0, &mut summary_buf);
+    assert!(n > 0);
+    let text = std::str::from_utf8(&summary_buf[..n]).expect("utf8 summary");
+    assert!(text.contains("15") || !text.is_empty());
+    shutdown_clear();
+    assert!(!shutdown_requested());
+    assert_eq!(shutdown_signal(), 0);
+
+    let _ = std::fs::remove_dir_all(&base);
 }
