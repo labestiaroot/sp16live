@@ -3035,7 +3035,12 @@ fn sampling_live_recording_and_wave_edit_all_substates_render_valid_geometry() -
     let plan = assert_sampling_state(&model, &ui, "sampling_slice_mode_grid");
     assert!(plan_has_text(&plan, "EDIT · GRID"));
 
-    for expected in [StretchMode::Wsola, StretchMode::Pvoc, StretchMode::Off] {
+    for expected in [
+        StretchMode::Wsola,
+        StretchMode::Pvoc,
+        StretchMode::MasterTempo,
+        StretchMode::Off,
+    ] {
         let _ = send(&mut model, &mut ui, UiMsg::WaveEditCycleStretchMode);
         assert_eq!(model.wave_edit().stretch_mode, expected);
         assert_eq!(
@@ -4009,6 +4014,7 @@ fn track_source_modulation_and_fx_param_messages_coverage() {
     let stretch0 = model.track(R0, T0).stretch_mode;
     let _ = send(&mut model, &mut ui, UiMsg::CycleTrackStretchMode);
     assert_ne!(model.track(R0, T0).stretch_mode, stretch0);
+    let _ = send(&mut model, &mut ui, UiMsg::CycleTrackStretchMode);
     let _ = send(&mut model, &mut ui, UiMsg::CycleTrackStretchMode);
     let _ = send(&mut model, &mut ui, UiMsg::CycleTrackStretchMode);
     assert_eq!(model.track(R0, T0).stretch_mode, stretch0);
