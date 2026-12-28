@@ -376,3 +376,63 @@ fn smoke_all_workflows_wf01_to_wf22_runs_end_to_end() {
     fs::remove_dir_all(&dir).unwrap();
     assert!(!dir.exists());
 }
+
+#[test]
+fn smoke_render_parity_suite_generates_all_screens_and_popups() {
+    let dir = temp_dir("parity_suite");
+    let rep = crate::smoke::render_parity_suite(&dir).unwrap();
+    assert!(
+        rep.png_files.len() >= 15,
+        "expected >= 15 parity pngs, got {}",
+        rep.png_files.len()
+    );
+    for name in &rep.png_files {
+        let p = dir.join(name);
+        assert!(p.is_file(), "missing parity png {name}");
+        let bytes = fs::read(&p).unwrap();
+        crate::smoke::verify_png_bytes(&bytes, name).unwrap();
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn smoke_helpers_and_cli_parsing_edge_cases() {
+    assert!(!crate::smoke::default_out_dir().as_os_str().is_empty());
+
+    // verify_png_bytes error paths
+    assert!(crate::smoke::verify_png_bytes(b"short", "short").is_err());
+    let mut bad_sig = vec![0u8; 64];
+    bad_sig[0..8].copy_from_slice(b"NOTAPNG!");
+    assert!(crate::smoke::verify_png_bytes(&bad_sig, "bad_sig").is_err());
+    let mut wrong_dims = vec![0u8; 64];
+    wrong_dims[0..8].copy_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+    wrong_dims[16..20].copy_from_slice(&100u32.to_be_bytes());
+    wrong_dims[20..24].copy_from_slice(&100u32.to_be_bytes());
+    assert!(crate::smoke::verify_png_bytes(&wrong_dims, "wrong_dims").is_err());
+
+    // parse_soak_blocks valid & error
+    assert_eq!(crate::parse_soak_blocks("64"), Ok(64));
+    assert!(crate::parse_soak_blocks("0").is_err());
+    assert!(crate::parse_soak_blocks("abc").is_err());
+
+    // parse_cli_args variants & errors (args after argv[0])
+    let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+    assert!(crate::parse_cli_args(s(&["--help"])).is_ok());
+    assert!(crate::parse_cli_args(s(&["--version"])).is_ok());
+    assert!(crate::parse_cli_args(s(&["--render-parity-suite", "/tmp/p"])).is_ok());
+    assert!(crate::parse_cli_args(s(&["--render-parity-suite=/tmp/p"])).is_ok());
+    assert!(crate::parse_cli_args(s(&["--render-parity-suite"])).is_err());
+    assert!(crate::parse_cli_args(s(&[
+        "--headless-smoke",
+        "--wf",
+        "all",
+        "--soak-blocks",
+        "64",
+        "--out-dir",
+        "/tmp/s",
+    ]))
+    .is_ok());
+    assert!(crate::parse_cli_args(s(&["--unknown-flag"])).is_err());
+    assert!(crate::parse_cli_args(s(&["--wf", "invalid_scope"])).is_err());
+    crate::print_usage();
+}
