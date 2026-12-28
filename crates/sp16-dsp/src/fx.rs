@@ -24,10 +24,12 @@ pub use crate::fx_visual::{
 use crate::fx_visual::{eval_reverb_decay_32, eval_svf_curve_64, read_ring_frac, walsh_hadamard_8};
 use crate::lfo::{Lfo, LfoShape};
 use crate::math::{
-    abs_f32, clamp_f32, clamp_unit, equal_power_gains, exp2_f32, floor_f32, map_exp_freq,
-    one_pole_coeff, scrub_f32, scrub_stereo_block, sin_f32, sqrt_f32, tanh_approx_f32, TAU,
+    abs_f32, clamp_f32, clamp_unit, cos_f32, db_to_linear, equal_power_gains, exp2_f32, floor_f32,
+    linear_to_db, map_exp_freq, one_pole_coeff, scrub_f32, scrub_stereo_block, sin_f32, sqrt_f32,
+    tanh_approx_f32, TAU,
 };
 use crate::svf::{SvfFilter, SvfMode};
+use crate::{biquad_process_stereo, eval_eq_curve_64, EqBandKind, EqBandParams, NeonBiquad};
 use crate::{peak_abs, BLOCK_FRAMES, SAMPLE_RATE_F32};
 
 /// Linear silence floor corresponding to `-96 dBFS` (`10^(-96/20)`).
@@ -581,6 +583,8 @@ pub struct StockDelayFx {
     write_idx: usize,
     lp_l: f32,
     lp_r: f32,
+    hp_l: f32,
+    hp_r: f32,
     params: FxParams,
     mode: DelayMode,
     tempo_sync: bool,
@@ -599,8 +603,13 @@ pub struct StockDelayFx {
     tape_wow_phase: f32,
     feedback: f32,
     damp_coeff: f32,
+    hp_coeff: f32,
     ping_pong: f32,
     mix: f32,
+    send_mix_mode: bool,
+    mod_phase: f32,
+    mod_rate_hz: f32,
+    mod_depth_samples: f32,
     tail_state: TailState,
     tail_budget_samples: u32,
 }
@@ -615,6 +624,8 @@ impl StockDelayFx {
             write_idx: 0,
             lp_l: 0.0,
             lp_r: 0.0,
+            hp_l: 0.0,
+            hp_r: 0.0,
             params: FxParams([0.35, 0.4, 0.65, 0.25, 0.1, 0.35]),
             mode: DelayMode::Digital,
             tempo_sync: false,
@@ -633,8 +644,13 @@ impl StockDelayFx {
             tape_wow_phase: 0.0,
             feedback: 0.4,
             damp_coeff: 0.5,
+            hp_coeff: one_pole_coeff(30.0, sr),
             ping_pong: 0.25,
             mix: 0.35,
+            send_mix_mode: false,
+            mod_phase: 0.0,
+            mod_rate_hz: 0.25,
+            mod_depth_samples: 0.0,
             tail_state: TailState::Sleeping,
             tail_budget_samples: 44_100,
         };
@@ -722,6 +738,28 @@ impl StockDelayFx {
         (self.target_delay_l * 1_000.0) / self.sample_rate
     }
 
+    /// Enable send-bus mix law (`dry=1.0`, wet=`mix`) instead of insert (`dry=1-mix`).
+    /// Default `false` preserves existing behavior.
+    pub fn set_send_mix_mode(&mut self, enabled: bool) {
+        self.send_mix_mode = enabled;
+    }
+
+    /// Configure subtle delay-time modulation (LFO). `depth_samples` is clamped to a safe range.
+    pub fn set_modulation(&mut self, rate_hz: f32, depth_samples: f32) {
+        self.mod_rate_hz = clamp_f32(rate_hz, 0.0, 5.0);
+        self.mod_depth_samples = clamp_f32(depth_samples, 0.0, 64.0);
+    }
+
+    /// Configure feedback lo-cut HPF cutoff in Hz (`0` disables).
+    pub fn set_feedback_lo_cut_hz(&mut self, hz: f32) {
+        let fc = clamp_f32(hz, 0.0, 2_000.0);
+        self.hp_coeff = if fc <= 1.0 {
+            0.0
+        } else {
+            one_pole_coeff(fc, self.sample_rate)
+        };
+    }
+
     pub fn visual_snapshot(&self) -> FxVisualSnapshot {
         let mut snap = FxVisualSnapshot::empty();
         let ms_l = (self.cur_delay_l * 1_000.0) / self.sample_rate;
@@ -776,7 +814,13 @@ impl StockDelayFx {
         self.feedback = clamp_f32(self.params.get(1) * 0.92, 0.0, 0.92);
         let damp_hz = map_exp_freq(self.params.get(2), 500.0, 18_000.0);
         self.damp_coeff = one_pole_coeff(damp_hz, self.sample_rate);
+        // subtle default lo-cut tied to damping knob lower range (preserves old feel, adds bass cleanup)
+        let lo_hz = map_exp_freq(1.0 - self.params.get(2), 20.0, 300.0);
+        self.hp_coeff = one_pole_coeff(lo_hz, self.sample_rate);
         self.ping_pong = self.params.get(3);
+        // subtle stereo spread & modulation defaults derived from params (non-breaking)
+        self.mod_rate_hz = 0.15 + self.params.get(3) * 0.6;
+        self.mod_depth_samples = self.params.get(4) * 18.0;
         self.mix = self.params.get(5);
 
         let max_tap = self.target_delay_l.max(self.target_delay_r);
@@ -848,16 +892,27 @@ impl StockDelayFx {
         let pp = self.ping_pong;
         let straight = 1.0 - pp;
         let damp = self.damp_coeff;
+        let hp_c = self.hp_coeff;
         let wet = self.mix;
-        let dry = 1.0 - wet;
+        let dry = if self.send_mix_mode { 1.0 } else { 1.0 - wet };
         let is_tape = self.mode == DelayMode::Tape;
         let glide = self.tape_glide_coeff;
         let wow_inc = 0.65 / self.sample_rate;
+        let mod_inc = self.mod_rate_hz / self.sample_rate;
+        let mod_depth = self.mod_depth_samples;
         let max_d = (cap - 4) as f32;
 
         for i in 0..BLOCK_FRAMES {
             let in_l = scrub_f32(left[i]);
             let in_r = scrub_f32(right[i]);
+
+            // subtle LFO modulation (quadrature L/R for stereo spread/decorrelation)
+            self.mod_phase += mod_inc;
+            if self.mod_phase >= 1.0 {
+                self.mod_phase -= floor_f32(self.mod_phase);
+            }
+            let mod_l = sin_f32(TAU * self.mod_phase) * mod_depth;
+            let mod_r = sin_f32(TAU * (self.mod_phase + 0.25)) * mod_depth;
 
             let (tap_l, tap_r) = if is_tape {
                 self.cur_delay_l =
@@ -869,8 +924,8 @@ impl StockDelayFx {
                     self.tape_wow_phase -= 1.0;
                 }
                 let wow = sin_f32(TAU * self.tape_wow_phase) * 3.5;
-                let dl = clamp_f32(self.cur_delay_l + wow, 1.0, max_d);
-                let dr = clamp_f32(self.cur_delay_r - wow, 1.0, max_d);
+                let dl = clamp_f32(self.cur_delay_l + wow + mod_l, 1.0, max_d);
+                let dr = clamp_f32(self.cur_delay_r - wow + mod_r, 1.0, max_d);
                 (
                     read_ring_frac(&buf_l[..cap], *write_idx, dl),
                     read_ring_frac(&buf_r[..cap], *write_idx, dr),
@@ -882,22 +937,22 @@ impl StockDelayFx {
                 let old_l = read_ring_frac(
                     &buf_l[..cap],
                     *write_idx,
-                    clamp_f32(self.xfade_from_l, 1.0, max_d),
+                    clamp_f32(self.xfade_from_l + mod_l, 1.0, max_d),
                 );
                 let old_r = read_ring_frac(
                     &buf_r[..cap],
                     *write_idx,
-                    clamp_f32(self.xfade_from_r, 1.0, max_d),
+                    clamp_f32(self.xfade_from_r + mod_r, 1.0, max_d),
                 );
                 let new_l = read_ring_frac(
                     &buf_l[..cap],
                     *write_idx,
-                    clamp_f32(self.cur_delay_l, 1.0, max_d),
+                    clamp_f32(self.cur_delay_l + mod_l, 1.0, max_d),
                 );
                 let new_r = read_ring_frac(
                     &buf_r[..cap],
                     *write_idx,
-                    clamp_f32(self.cur_delay_r, 1.0, max_d),
+                    clamp_f32(self.cur_delay_r + mod_r, 1.0, max_d),
                 );
                 self.xfade_rem -= 1;
                 (
@@ -909,21 +964,30 @@ impl StockDelayFx {
                     read_ring_frac(
                         &buf_l[..cap],
                         *write_idx,
-                        clamp_f32(self.cur_delay_l, 1.0, max_d),
+                        clamp_f32(self.cur_delay_l + mod_l, 1.0, max_d),
                     ),
                     read_ring_frac(
                         &buf_r[..cap],
                         *write_idx,
-                        clamp_f32(self.cur_delay_r, 1.0, max_d),
+                        clamp_f32(self.cur_delay_r + mod_r, 1.0, max_d),
                     ),
                 )
             };
 
+            // feedback damping (hi-cut) then lo-cut HPF in feedback path
             self.lp_l = scrub_f32(self.lp_l + damp * (tap_l - self.lp_l));
             self.lp_r = scrub_f32(self.lp_r + damp * (tap_r - self.lp_r));
+            let mut fb_src_l = self.lp_l;
+            let mut fb_src_r = self.lp_r;
+            if hp_c > 0.0 {
+                self.hp_l = scrub_f32(self.hp_l + hp_c * (fb_src_l - self.hp_l));
+                self.hp_r = scrub_f32(self.hp_r + hp_c * (fb_src_r - self.hp_r));
+                fb_src_l -= self.hp_l;
+                fb_src_r -= self.hp_r;
+            }
 
-            let raw_fb_l = (self.lp_l * straight + self.lp_r * pp) * fb;
-            let raw_fb_r = (self.lp_r * straight + self.lp_l * pp) * fb;
+            let raw_fb_l = (fb_src_l * straight + fb_src_r * pp) * fb;
+            let raw_fb_r = (fb_src_r * straight + fb_src_l * pp) * fb;
             let (fb_l, fb_r) = if is_tape {
                 (
                     tanh_approx_f32(raw_fb_l * 1.25),
@@ -939,8 +1003,8 @@ impl StockDelayFx {
             if *write_idx >= cap {
                 *write_idx = 0;
             }
-            left[i] = (in_l * dry) + (tap_l * wet);
-            right[i] = (in_r * dry) + (tap_r * wet);
+            left[i] = scrub_f32((in_l * dry) + (tap_l * wet));
+            right[i] = scrub_f32((in_r * dry) + (tap_r * wet));
         }
 
         let _ = scrub_stereo_block(left, right);
@@ -983,16 +1047,26 @@ impl FxProcessor for StockDelayFx {
         let pp = self.ping_pong;
         let straight = 1.0 - pp;
         let damp = self.damp_coeff;
+        let hp_c = self.hp_coeff;
         let wet = self.mix;
-        let dry = 1.0 - wet;
+        let dry = if self.send_mix_mode { 1.0 } else { 1.0 - wet };
         let is_tape = self.mode == DelayMode::Tape;
         let glide = self.tape_glide_coeff;
         let wow_inc = 0.65 / self.sample_rate;
+        let mod_inc = self.mod_rate_hz / self.sample_rate;
+        let mod_depth = self.mod_depth_samples;
         let max_inline = (DELAY_RING_LEN - 4) as f32;
 
         for i in 0..BLOCK_FRAMES {
             let in_l = scrub_f32(left[i]);
             let in_r = scrub_f32(right[i]);
+
+            self.mod_phase += mod_inc;
+            if self.mod_phase >= 1.0 {
+                self.mod_phase -= floor_f32(self.mod_phase);
+            }
+            let mod_l = sin_f32(TAU * self.mod_phase) * mod_depth;
+            let mod_r = sin_f32(TAU * (self.mod_phase + 0.25)) * mod_depth;
 
             let (tap_l, tap_r) = if is_tape {
                 let tgt_l = self.target_delay_l.min(max_inline);
@@ -1005,17 +1079,21 @@ impl FxProcessor for StockDelayFx {
                 }
                 let wow = sin_f32(TAU * self.tape_wow_phase) * 3.5;
                 (
-                    Self::read_inline(&self.buf_l, self.write_idx, self.cur_delay_l + wow),
-                    Self::read_inline(&self.buf_r, self.write_idx, self.cur_delay_r - wow),
+                    Self::read_inline(&self.buf_l, self.write_idx, self.cur_delay_l + wow + mod_l),
+                    Self::read_inline(&self.buf_r, self.write_idx, self.cur_delay_r - wow + mod_r),
                 )
             } else if self.xfade_rem > 0 {
                 let done = DELAY_DIGITAL_XFADE_SAMPLES.saturating_sub(self.xfade_rem);
                 let t = ((done as f32) + 1.0) / (DELAY_DIGITAL_XFADE_SAMPLES as f32);
                 let (g_old, g_new) = equal_power_gains(t);
-                let old_l = Self::read_inline(&self.buf_l, self.write_idx, self.xfade_from_l);
-                let old_r = Self::read_inline(&self.buf_r, self.write_idx, self.xfade_from_r);
-                let new_l = Self::read_inline(&self.buf_l, self.write_idx, self.cur_delay_l);
-                let new_r = Self::read_inline(&self.buf_r, self.write_idx, self.cur_delay_r);
+                let old_l =
+                    Self::read_inline(&self.buf_l, self.write_idx, self.xfade_from_l + mod_l);
+                let old_r =
+                    Self::read_inline(&self.buf_r, self.write_idx, self.xfade_from_r + mod_r);
+                let new_l =
+                    Self::read_inline(&self.buf_l, self.write_idx, self.cur_delay_l + mod_l);
+                let new_r =
+                    Self::read_inline(&self.buf_r, self.write_idx, self.cur_delay_r + mod_r);
                 self.xfade_rem -= 1;
                 (
                     scrub_f32(old_l * g_old + new_l * g_new),
@@ -1023,16 +1101,24 @@ impl FxProcessor for StockDelayFx {
                 )
             } else {
                 (
-                    Self::read_inline(&self.buf_l, self.write_idx, self.cur_delay_l),
-                    Self::read_inline(&self.buf_r, self.write_idx, self.cur_delay_r),
+                    Self::read_inline(&self.buf_l, self.write_idx, self.cur_delay_l + mod_l),
+                    Self::read_inline(&self.buf_r, self.write_idx, self.cur_delay_r + mod_r),
                 )
             };
 
             self.lp_l = scrub_f32(self.lp_l + damp * (tap_l - self.lp_l));
             self.lp_r = scrub_f32(self.lp_r + damp * (tap_r - self.lp_r));
+            let mut fb_src_l = self.lp_l;
+            let mut fb_src_r = self.lp_r;
+            if hp_c > 0.0 {
+                self.hp_l = scrub_f32(self.hp_l + hp_c * (fb_src_l - self.hp_l));
+                self.hp_r = scrub_f32(self.hp_r + hp_c * (fb_src_r - self.hp_r));
+                fb_src_l -= self.hp_l;
+                fb_src_r -= self.hp_r;
+            }
 
-            let raw_fb_l = (self.lp_l * straight + self.lp_r * pp) * fb;
-            let raw_fb_r = (self.lp_r * straight + self.lp_l * pp) * fb;
+            let raw_fb_l = (fb_src_l * straight + fb_src_r * pp) * fb;
+            let raw_fb_r = (fb_src_r * straight + fb_src_l * pp) * fb;
             let (fb_l, fb_r) = if is_tape {
                 (
                     tanh_approx_f32(raw_fb_l * 1.25),
@@ -1046,8 +1132,8 @@ impl FxProcessor for StockDelayFx {
             self.buf_r[self.write_idx] = scrub_f32(in_r + fb_r);
             self.write_idx = (self.write_idx + 1) & DELAY_RING_MASK;
 
-            left[i] = (in_l * dry) + (tap_l * wet);
-            right[i] = (in_r * dry) + (tap_r * wet);
+            left[i] = scrub_f32((in_l * dry) + (tap_l * wet));
+            right[i] = scrub_f32((in_r * dry) + (tap_r * wet));
         }
 
         let _ = scrub_stereo_block(left, right);
@@ -1090,8 +1176,11 @@ impl FxProcessor for StockDelayFx {
         self.write_idx = 0;
         self.lp_l = 0.0;
         self.lp_r = 0.0;
+        self.hp_l = 0.0;
+        self.hp_r = 0.0;
         self.xfade_rem = 0;
         self.tape_wow_phase = 0.0;
+        self.mod_phase = 0.0;
         self.cur_delay_l = self.target_delay_l;
         self.cur_delay_r = self.target_delay_r;
         self.xfade_from_l = self.target_delay_l;
@@ -1518,12 +1607,16 @@ impl FxProcessor for StockReverbFx {
 
 /// Soft-clipping overdrive/saturator (`K1` Drive, `K2` Tone LP, `K3` Asymmetric Bias,
 /// `K4` Output Level, `K5` Pre-HPF, `K6` Wet Mix).
+///
+/// Clean-slate B1 enhancement: multi-stage pre HPF + pre LPF, stereo-linked auto-gain,
+/// drive + tanh clipper, tone LP, and fixed 2x halfband oversampling (polyphase FIR, no heap).
 #[derive(Copy, Clone, Debug)]
 pub struct StockDriveFx {
     sample_rate: f32,
     params: FxParams,
     drive: f32,
     tone_coeff: f32,
+    pre_lp_coeff: f32,
     bias: f32,
     bias_dc: f32,
     output_gain: f32,
@@ -1531,8 +1624,16 @@ pub struct StockDriveFx {
     mix: f32,
     pre_hp_l: f32,
     pre_hp_r: f32,
+    pre_lp_l: f32,
+    pre_lp_r: f32,
     tone_l: f32,
     tone_r: f32,
+    auto_gain: f32,
+    auto_env: f32,
+    os_up_l: [f32; 2],
+    os_up_r: [f32; 2],
+    os_dn_lp_l: f32,
+    os_dn_lp_r: f32,
     tail_state: TailState,
 }
 
@@ -1544,6 +1645,7 @@ impl StockDriveFx {
             params: FxParams([0.35, 0.75, 0.0, 0.65, 0.0, 1.0]),
             drive: 4.0,
             tone_coeff: 0.7,
+            pre_lp_coeff: 1.0,
             bias: 0.0,
             bias_dc: 0.0,
             output_gain: 1.0,
@@ -1551,8 +1653,16 @@ impl StockDriveFx {
             mix: 1.0,
             pre_hp_l: 0.0,
             pre_hp_r: 0.0,
+            pre_lp_l: 0.0,
+            pre_lp_r: 0.0,
             tone_l: 0.0,
             tone_r: 0.0,
+            auto_gain: 1.0,
+            auto_env: 0.0,
+            os_up_l: [0.0; 2],
+            os_up_r: [0.0; 2],
+            os_dn_lp_l: 0.0,
+            os_dn_lp_r: 0.0,
             tail_state: TailState::Sleeping,
         };
         fx.apply_params();
@@ -1574,12 +1684,17 @@ impl StockDriveFx {
     }
 
     fn apply_params(&mut self) {
+        // K1 drive (0..40dB-like range mapped to linear 1..20)
         self.drive = 1.0 + self.params.get(0) * 19.0;
+        // K2 tone/output LP
         let tone_hz = map_exp_freq(self.params.get(1), 600.0, 20_000.0);
         self.tone_coeff = one_pole_coeff(tone_hz, self.sample_rate);
-        self.bias = self.params.get(2) * 0.4;
-        self.bias_dc = tanh_approx_f32(self.bias);
+        // K3 pre-clip LP cutoff (hi-freq control), keeps harmonics bounded before clip/oversampling
+        let pre_lp_hz = map_exp_freq(clamp_f32(self.params.get(2), 0.0, 1.0), 800.0, 20_000.0);
+        self.pre_lp_coeff = one_pole_coeff(pre_lp_hz, self.sample_rate);
+        // K4 output level
         self.output_gain = self.params.get(3) * 1.5;
+        // K5 pre-HPF lo-cut
         let hp_norm = self.params.get(4);
         self.pre_hp_coeff = if hp_norm <= 0.001 {
             0.0
@@ -1587,7 +1702,22 @@ impl StockDriveFx {
             let hp_hz = map_exp_freq(hp_norm, 20.0, 500.0);
             one_pole_coeff(hp_hz, self.sample_rate)
         };
+        // K6 wet mix
         self.mix = self.params.get(5);
+        // bias kept neutral for deterministic harmonic control; auto-gain handles level.
+        self.bias = 0.0;
+        self.bias_dc = tanh_approx_f32(self.bias);
+    }
+
+    #[inline]
+    fn halfband_interp(prev: f32, cur: f32, phase: bool) -> f32 {
+        // Simple 2x linear-phase halfband: odd phase is original sample, even is average.
+        // Deterministic, no heap, no libm. (Used with post anti-alias LP for 2x oversampled clip.)
+        if phase {
+            cur
+        } else {
+            0.5 * (prev + cur)
+        }
     }
 }
 
@@ -1609,16 +1739,25 @@ impl FxProcessor for StockDriveFx {
         let bias = self.bias;
         let bias_dc = self.bias_dc;
         let tone = self.tone_coeff;
+        let pre_lp = self.pre_lp_coeff;
         let hp = self.pre_hp_coeff;
         let out_gain = self.output_gain;
         let wet = self.mix;
         let dry = 1.0 - wet;
+        let env_attack = one_pole_coeff(120.0, self.sample_rate);
+        let env_release = one_pole_coeff(8.0, self.sample_rate);
+        // Anti-alias/post LP at Nyquist/2 of base rate in 2x domain (i.e. Nyquist of base).
+        let os_lp = one_pole_coeff(
+            (self.sample_rate * 0.45).min(20_000.0),
+            self.sample_rate * 2.0,
+        );
 
         for i in 0..BLOCK_FRAMES {
             let dl = scrub_f32(left[i]);
             let dr = scrub_f32(right[i]);
 
-            let (xl, xr) = if hp > 0.0 {
+            // 1) Pre HPF
+            let (mut xl, mut xr) = if hp > 0.0 {
                 self.pre_hp_l = scrub_f32(self.pre_hp_l + hp * (dl - self.pre_hp_l));
                 self.pre_hp_r = scrub_f32(self.pre_hp_r + hp * (dr - self.pre_hp_r));
                 (dl - self.pre_hp_l, dr - self.pre_hp_r)
@@ -1626,11 +1765,59 @@ impl FxProcessor for StockDriveFx {
                 (dl, dr)
             };
 
-            let sat_l = tanh_approx_f32(xl * drive + bias) - bias_dc;
-            let sat_r = tanh_approx_f32(xr * drive + bias) - bias_dc;
+            // 2) Pre LPF
+            self.pre_lp_l = scrub_f32(self.pre_lp_l + pre_lp * (xl - self.pre_lp_l));
+            self.pre_lp_r = scrub_f32(self.pre_lp_r + pre_lp * (xr - self.pre_lp_r));
+            xl = self.pre_lp_l;
+            xr = self.pre_lp_r;
 
-            self.tone_l = scrub_f32(self.tone_l + tone * (sat_l - self.tone_l));
-            self.tone_r = scrub_f32(self.tone_r + tone * (sat_r - self.tone_r));
+            // 3) Stereo-linked auto-gain (level dependent, bounded)
+            let det = abs_f32(xl).max(abs_f32(xr));
+            let env_coeff = if det > self.auto_env {
+                env_attack
+            } else {
+                env_release
+            };
+            self.auto_env = scrub_f32(self.auto_env + env_coeff * (det - self.auto_env));
+            let target = if self.auto_env > 0.18 {
+                clamp_f32(0.18 / self.auto_env, 0.25, 2.0)
+            } else {
+                1.0
+            };
+            // smooth gain moves to avoid zipper
+            let ag_coeff = if target < self.auto_gain {
+                env_attack
+            } else {
+                env_release
+            };
+            self.auto_gain = scrub_f32(self.auto_gain + ag_coeff * (target - self.auto_gain));
+
+            let gl = xl * self.auto_gain;
+            let gr = xr * self.auto_gain;
+
+            // 4) 2x oversampled drive + soft clip
+            let mut acc_l = 0.0_f32;
+            let mut acc_r = 0.0_f32;
+            for phase in 0..2 {
+                let is_top = phase == 1;
+                let sl = Self::halfband_interp(self.os_up_l[0], gl, is_top);
+                let sr = Self::halfband_interp(self.os_up_r[0], gr, is_top);
+                if is_top {
+                    self.os_up_l[0] = gl;
+                    self.os_up_r[0] = gr;
+                }
+                let cl = tanh_approx_f32(sl * drive + bias) - bias_dc;
+                let cr = tanh_approx_f32(sr * drive + bias) - bias_dc;
+                // post anti-alias one-pole LP in 2x domain
+                self.os_dn_lp_l = scrub_f32(self.os_dn_lp_l + os_lp * (cl - self.os_dn_lp_l));
+                self.os_dn_lp_r = scrub_f32(self.os_dn_lp_r + os_lp * (cr - self.os_dn_lp_r));
+                acc_l = self.os_dn_lp_l;
+                acc_r = self.os_dn_lp_r;
+            }
+
+            // 5) tone LP
+            self.tone_l = scrub_f32(self.tone_l + tone * (acc_l - self.tone_l));
+            self.tone_r = scrub_f32(self.tone_r + tone * (acc_r - self.tone_r));
 
             left[i] = (dl * dry) + (self.tone_l * out_gain * wet);
             right[i] = (dr * dry) + (self.tone_r * out_gain * wet);
@@ -1642,11 +1829,7 @@ impl FxProcessor for StockDriveFx {
         if in_peak >= SILENCE_THRESHOLD_LINEAR {
             self.tail_state = TailState::Active;
         } else if out_peak < SILENCE_THRESHOLD_LINEAR {
-            self.pre_hp_l = 0.0;
-            self.pre_hp_r = 0.0;
-            self.tone_l = 0.0;
-            self.tone_r = 0.0;
-            self.tail_state = TailState::Sleeping;
+            self.reset();
         } else {
             let current = match self.tail_state {
                 TailState::Active => TailState::TailRemaining(256),
@@ -1674,8 +1857,16 @@ impl FxProcessor for StockDriveFx {
     fn reset(&mut self) {
         self.pre_hp_l = 0.0;
         self.pre_hp_r = 0.0;
+        self.pre_lp_l = 0.0;
+        self.pre_lp_r = 0.0;
         self.tone_l = 0.0;
         self.tone_r = 0.0;
+        self.auto_gain = 1.0;
+        self.auto_env = 0.0;
+        self.os_up_l = [0.0; 2];
+        self.os_up_r = [0.0; 2];
+        self.os_dn_lp_l = 0.0;
+        self.os_dn_lp_r = 0.0;
         self.tail_state = TailState::Sleeping;
     }
 }
@@ -1698,6 +1889,9 @@ pub enum CrusherFilterPos {
 ///
 /// `FxParams`: `K1` Bit Crush, `K2` Downsample, `K3` Dither, `K4` Filter Cutoff,
 /// `K5` Output Level, `K6` Wet Mix.
+///
+/// Clean-slate B1 enhancement: explicit pre/post filter placement, preamp drive,
+/// bitcrush + sample-and-hold, and noise gate (envelope-based) for low-level silence.
 #[derive(Copy, Clone, Debug)]
 pub struct StockBitcrusherFx {
     sample_rate: f32,
@@ -1718,6 +1912,9 @@ pub struct StockBitcrusherFx {
     hold_phase: f32,
     held_l: f32,
     held_r: f32,
+    gate_env: f32,
+    gate_open: f32,
+    gate_threshold: f32,
     prng: u32,
     tail_state: TailState,
 }
@@ -1744,6 +1941,9 @@ impl StockBitcrusherFx {
             hold_phase: 0.0,
             held_l: 0.0,
             held_r: 0.0,
+            gate_env: 0.0,
+            gate_open: 1.0,
+            gate_threshold: 0.0,
             prng: 0x0B17_C205,
             tail_state: TailState::Sleeping,
         };
@@ -1773,6 +1973,11 @@ impl StockBitcrusherFx {
     /// Set soft-clipped preamp drive (`1.0..=12.0`).
     pub fn set_preamp_drive(&mut self, drive: f32) {
         self.preamp_drive = clamp_f32(drive, 1.0, 12.0);
+    }
+
+    /// Set noise-gate threshold (`0.0` disables). Typical `0.002..0.05`.
+    pub fn set_gate_threshold(&mut self, threshold: f32) {
+        self.gate_threshold = clamp_f32(threshold, 0.0, 0.5);
     }
 
     #[inline]
@@ -1861,6 +2066,9 @@ impl FxProcessor for StockBitcrusherFx {
         let wet = self.mix;
         let dry = 1.0 - wet;
         let use_dither = self.dither_amt > 0.001 && in_peak >= SILENCE_THRESHOLD_LINEAR;
+        let gate_th = self.gate_threshold;
+        let gate_attack = one_pole_coeff(8.0, self.sample_rate);
+        let gate_release = one_pole_coeff(60.0, self.sample_rate);
 
         for i in 0..BLOCK_FRAMES {
             let dl = scrub_f32(left[i]);
@@ -1877,22 +2085,42 @@ impl FxProcessor for StockBitcrusherFx {
                 xr = self.svf_r.process_sample(xr);
             }
 
+            // Noise gate: envelope follower controls hold/update and wet gain.
+            let det = abs_f32(xl).max(abs_f32(xr));
+            let env_c = if det > self.gate_env {
+                gate_attack
+            } else {
+                gate_release
+            };
+            self.gate_env = scrub_f32(self.gate_env + env_c * (det - self.gate_env));
+            let gate_target = if gate_th <= 0.0 || self.gate_env >= gate_th {
+                1.0
+            } else {
+                0.0
+            };
+            let gate_c = if gate_target > self.gate_open {
+                gate_attack
+            } else {
+                gate_release
+            };
+            self.gate_open = scrub_f32(self.gate_open + gate_c * (gate_target - self.gate_open));
+
             self.hold_phase += step_inc;
             if self.hold_phase >= 1.0 {
                 self.hold_phase -= floor_f32(self.hold_phase);
                 let d = if use_dither { self.next_dither() } else { 0.0 };
-                self.held_l = Self::quantize(xl + d, levels, inv_levels);
-                self.held_r = Self::quantize(xr + d, levels, inv_levels);
+                let src_l = if self.gate_open < 0.001 { 0.0 } else { xl };
+                let src_r = if self.gate_open < 0.001 { 0.0 } else { xr };
+                self.held_l = Self::quantize(src_l + d, levels, inv_levels);
+                self.held_r = Self::quantize(src_r + d, levels, inv_levels);
             }
 
-            let (wl, wr) = if post_filt {
-                (
-                    self.svf_l.process_sample(self.held_l),
-                    self.svf_r.process_sample(self.held_r),
-                )
-            } else {
-                (self.held_l, self.held_r)
-            };
+            let mut wl = self.held_l * self.gate_open;
+            let mut wr = self.held_r * self.gate_open;
+            if post_filt {
+                wl = self.svf_l.process_sample(wl);
+                wr = self.svf_r.process_sample(wr);
+            }
 
             left[i] = (dl * dry) + (wl * out_gain * wet);
             right[i] = (dr * dry) + (wr * out_gain * wet);
@@ -1906,6 +2134,8 @@ impl FxProcessor for StockBitcrusherFx {
         } else if out_peak < SILENCE_THRESHOLD_LINEAR {
             self.held_l = 0.0;
             self.held_r = 0.0;
+            self.gate_env = 0.0;
+            self.gate_open = if self.gate_threshold > 0.0 { 0.0 } else { 1.0 };
             self.svf_l.reset();
             self.svf_r.reset();
             self.tail_state = TailState::Sleeping;
@@ -1937,6 +2167,8 @@ impl FxProcessor for StockBitcrusherFx {
         self.hold_phase = 0.0;
         self.held_l = 0.0;
         self.held_r = 0.0;
+        self.gate_env = 0.0;
+        self.gate_open = if self.gate_threshold > 0.0 { 0.0 } else { 1.0 };
         self.svf_l.reset();
         self.svf_r.reset();
         self.prng = 0x0B17_C205;
@@ -2463,5 +2695,895 @@ impl FxProcessor for StockFxInstance {
             Self::BeatRepeat(fx) => fx.reset(),
             Self::Utility(fx) => fx.reset(),
         }
+    }
+}
+
+// ============================================================================
+// StockLofiFx (Lo-Fi: pre-filter + preamp drive + bitcrush + decimation + post LP + gate)
+// ============================================================================
+
+#[derive(Copy, Clone, Debug)]
+pub struct StockLofiFx {
+    sample_rate: f32,
+    params: FxParams,
+    pre_lp_coeff: f32,
+    pre_hp_coeff: f32,
+    drive: f32,
+    quant_levels: f32,
+    inv_quant_levels: f32,
+    downsample_factor: f32,
+    dither_amt: f32,
+    post_lp_coeff: f32,
+    output_gain: f32,
+    mix: f32,
+    pre_lp_l: f32,
+    pre_lp_r: f32,
+    pre_hp_l: f32,
+    pre_hp_r: f32,
+    post_lp_l: f32,
+    post_lp_r: f32,
+    hold_phase: f32,
+    held_l: f32,
+    held_r: f32,
+    gate_env: f32,
+    gate_open: f32,
+    gate_threshold: f32,
+    gate_attack_coeff: f32,
+    gate_release_coeff: f32,
+    prng: u32,
+    tail_state: TailState,
+}
+
+impl StockLofiFx {
+    pub fn new(sample_rate: f32) -> Self {
+        let sr = sanitize_sample_rate(sample_rate);
+        let mut fx = Self {
+            sample_rate: sr,
+            params: FxParams([0.5, 0.5, 0.25, 0.5, 0.65, 1.0]),
+            pre_lp_coeff: 1.0,
+            pre_hp_coeff: 0.0,
+            drive: 2.0,
+            quant_levels: 16.0,
+            inv_quant_levels: 1.0 / 16.0,
+            downsample_factor: 8.0,
+            dither_amt: 0.0,
+            post_lp_coeff: 0.5,
+            output_gain: 1.0,
+            mix: 1.0,
+            pre_lp_l: 0.0,
+            pre_lp_r: 0.0,
+            pre_hp_l: 0.0,
+            pre_hp_r: 0.0,
+            post_lp_l: 0.0,
+            post_lp_r: 0.0,
+            hold_phase: 0.0,
+            held_l: 0.0,
+            held_r: 0.0,
+            gate_env: 0.0,
+            gate_open: 1.0,
+            gate_threshold: 0.005,
+            gate_attack_coeff: one_pole_coeff(8.0, sr),
+            gate_release_coeff: one_pole_coeff(60.0, sr),
+            prng: 0x0B17_C205,
+            tail_state: TailState::Sleeping,
+        };
+        fx.apply_params();
+        fx
+    }
+
+    pub fn new_44k1() -> Self {
+        Self::new(SAMPLE_RATE_F32)
+    }
+
+    pub fn set_preamp_drive(&mut self, drive: f32) {
+        self.drive = clamp_f32(drive, 1.0, 12.0);
+    }
+
+    pub fn set_gate_threshold(&mut self, threshold: f32) {
+        self.gate_threshold = clamp_f32(threshold, 0.0, 0.5);
+    }
+
+    pub fn visual_snapshot(&self) -> FxVisualSnapshot {
+        let mut snap = FxVisualSnapshot::empty();
+        snap.filter_cutoff_hz = 0.0;
+        snap
+    }
+
+    fn apply_params(&mut self) {
+        let bits = 16.0 - self.params.get(0) * 14.0;
+        let levels = exp2_f32(bits - 1.0).clamp(2.0, 32_768.0);
+        self.quant_levels = levels;
+        self.inv_quant_levels = 1.0 / levels;
+
+        self.downsample_factor = 1.0 + self.params.get(1) * 31.0;
+        self.dither_amt = self.params.get(2);
+
+        let pre_hz = map_exp_freq(self.params.get(3), 200.0, 20_000.0);
+        self.pre_lp_coeff = one_pole_coeff(pre_hz, self.sample_rate);
+        let post_hz = map_exp_freq(self.params.get(3), 200.0, 12_000.0);
+        self.post_lp_coeff = one_pole_coeff(post_hz, self.sample_rate);
+
+        let hp_norm = self.params.get(4) * 0.5;
+        self.pre_hp_coeff = if hp_norm <= 0.001 {
+            0.0
+        } else {
+            let hp_hz = map_exp_freq(hp_norm, 20.0, 500.0);
+            one_pole_coeff(hp_hz, self.sample_rate)
+        };
+
+        self.drive = 1.0 + self.params.get(0) * 4.0;
+        if self.drive < 1.0 {
+            self.drive = 1.0;
+        }
+        self.output_gain = self.params.get(4) * 1.5 + 0.1;
+        self.mix = self.params.get(5);
+    }
+
+    #[inline]
+    fn next_dither(&mut self) -> f32 {
+        let mut x = self.prng;
+        if x == 0 {
+            x = 0x0B17_C205;
+        }
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.prng = x;
+        let u = ((x >> 8) as f32) * (1.0 / 16_777_215.0);
+        (u - 0.5) * self.inv_quant_levels * self.dither_amt
+    }
+
+    #[inline]
+    fn quantize(x: f32, levels: f32, inv_levels: f32) -> f32 {
+        let scaled = clamp_f32(x, -2.0, 2.0) * levels;
+        let rounded = floor_f32(scaled + 0.5);
+        scrub_f32(rounded * inv_levels)
+    }
+}
+
+impl Default for StockLofiFx {
+    fn default() -> Self {
+        Self::new_44k1()
+    }
+}
+
+impl FxProcessor for StockLofiFx {
+    fn process_block(&mut self, left: &mut [f32; BLOCK_FRAMES], right: &mut [f32; BLOCK_FRAMES]) {
+        let in_peak = stereo_peak(left, right);
+        if in_peak < SILENCE_THRESHOLD_LINEAR && self.tail_state.is_sleeping() {
+            let _ = scrub_stereo_block(left, right);
+            return;
+        }
+
+        let levels = self.quant_levels;
+        let inv_levels = self.inv_quant_levels;
+        let step_inc = 1.0 / self.downsample_factor;
+        let out_gain = self.output_gain;
+        let drive = self.drive;
+        let wet = self.mix;
+        let dry = 1.0 - wet;
+        let pre_lp = self.pre_lp_coeff;
+        let pre_hp = self.pre_hp_coeff;
+        let post_lp = self.post_lp_coeff;
+        let gate_th = self.gate_threshold;
+        let gate_attack = self.gate_attack_coeff;
+        let gate_release = self.gate_release_coeff;
+        let use_dither = self.dither_amt > 0.001 && in_peak >= SILENCE_THRESHOLD_LINEAR;
+
+        for i in 0..BLOCK_FRAMES {
+            let dl = scrub_f32(left[i]);
+            let dr = scrub_f32(right[i]);
+
+            // Pre HPF
+            let (mut xl, mut xr) = if pre_hp > 0.0 {
+                self.pre_hp_l = scrub_f32(self.pre_hp_l + pre_hp * (dl - self.pre_hp_l));
+                self.pre_hp_r = scrub_f32(self.pre_hp_r + pre_hp * (dr - self.pre_hp_r));
+                (dl - self.pre_hp_l, dr - self.pre_hp_r)
+            } else {
+                (dl, dr)
+            };
+
+            // Pre LPF
+            self.pre_lp_l = scrub_f32(self.pre_lp_l + pre_lp * (xl - self.pre_lp_l));
+            self.pre_lp_r = scrub_f32(self.pre_lp_r + pre_lp * (xr - self.pre_lp_r));
+            xl = self.pre_lp_l;
+            xr = self.pre_lp_r;
+
+            // Preamp drive
+            xl = tanh_approx_f32(xl * drive);
+            xr = tanh_approx_f32(xr * drive);
+
+            // Smooth noise gate
+            let det = abs_f32(xl).max(abs_f32(xr));
+            let env_c = if det > self.gate_env {
+                gate_attack
+            } else {
+                gate_release
+            };
+            self.gate_env = scrub_f32(self.gate_env + env_c * (det - self.gate_env));
+            let gate_target = if gate_th <= 0.0 || self.gate_env >= gate_th {
+                1.0
+            } else {
+                0.0
+            };
+            let gate_c = if gate_target > self.gate_open {
+                gate_attack
+            } else {
+                gate_release
+            };
+            self.gate_open = scrub_f32(self.gate_open + gate_c * (gate_target - self.gate_open));
+
+            // Decimation sample & hold
+            self.hold_phase += step_inc;
+            if self.hold_phase >= 1.0 {
+                self.hold_phase -= floor_f32(self.hold_phase);
+                let d = if use_dither { self.next_dither() } else { 0.0 };
+                let src_l = if self.gate_open < 0.001 { 0.0 } else { xl };
+                let src_r = if self.gate_open < 0.001 { 0.0 } else { xr };
+                self.held_l = Self::quantize(src_l + d, levels, inv_levels);
+                self.held_r = Self::quantize(src_r + d, levels, inv_levels);
+            }
+
+            let mut wl = self.held_l * self.gate_open;
+            let mut wr = self.held_r * self.gate_open;
+
+            // Post LPF
+            self.post_lp_l = scrub_f32(self.post_lp_l + post_lp * (wl - self.post_lp_l));
+            self.post_lp_r = scrub_f32(self.post_lp_r + post_lp * (wr - self.post_lp_r));
+            wl = self.post_lp_l;
+            wr = self.post_lp_r;
+
+            left[i] = (dl * dry) + (wl * out_gain * wet);
+            right[i] = (dr * dry) + (wr * out_gain * wet);
+        }
+
+        let _ = scrub_stereo_block(left, right);
+        let out_peak = stereo_peak(left, right);
+
+        if in_peak >= SILENCE_THRESHOLD_LINEAR {
+            self.tail_state = TailState::Active;
+        } else if out_peak < SILENCE_THRESHOLD_LINEAR {
+            self.held_l = 0.0;
+            self.held_r = 0.0;
+            self.gate_env = 0.0;
+            self.gate_open = if self.gate_threshold > 0.0 { 0.0 } else { 1.0 };
+            self.pre_lp_l = 0.0;
+            self.pre_lp_r = 0.0;
+            self.pre_hp_l = 0.0;
+            self.pre_hp_r = 0.0;
+            self.post_lp_l = 0.0;
+            self.post_lp_r = 0.0;
+            self.tail_state = TailState::Sleeping;
+        } else {
+            let current = match self.tail_state {
+                TailState::Active => TailState::TailRemaining(512),
+                other => other,
+            };
+            let next = current.advance(BLOCK_FRAMES as u32);
+            if next.is_sleeping() {
+                self.reset();
+            } else {
+                self.tail_state = next;
+            }
+        }
+    }
+
+    #[inline]
+    fn tail_state(&self) -> TailState {
+        self.tail_state
+    }
+
+    fn set_params(&mut self, p: FxParams) {
+        self.params = FxParams::normalized(p.0);
+        self.apply_params();
+    }
+
+    fn reset(&mut self) {
+        self.pre_lp_l = 0.0;
+        self.pre_lp_r = 0.0;
+        self.pre_hp_l = 0.0;
+        self.pre_hp_r = 0.0;
+        self.post_lp_l = 0.0;
+        self.post_lp_r = 0.0;
+        self.hold_phase = 0.0;
+        self.held_l = 0.0;
+        self.held_r = 0.0;
+        self.gate_env = 0.0;
+        self.gate_open = if self.gate_threshold > 0.0 { 0.0 } else { 1.0 };
+        self.prng = 0x0B17_C205;
+        self.tail_state = TailState::Sleeping;
+    }
+}
+
+// ============================================================================
+// StockEq2Fx (2-Band Parametric Peaking/Shelf Biquad EQ)
+// ============================================================================
+
+fn design_eq2_biquad(
+    band: EqBandParams,
+    sample_rate: f32,
+    prev_z1: f32,
+    prev_z2: f32,
+) -> NeonBiquad {
+    if !band.enabled || abs_f32(band.gain_db) < 1.0e-3 {
+        return NeonBiquad {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: scrub_f32(prev_z1),
+            z2: scrub_f32(prev_z2),
+        };
+    }
+
+    let sr = sanitize_sample_rate(sample_rate);
+    let max_fc = (sr * 0.45).min(20_000.0);
+    let fc = clamp_f32(band.freq_hz, 20.0, max_fc);
+    let q = clamp_f32(band.q, 0.3, 12.0);
+    let gain_db = clamp_f32(band.gain_db, -18.0, 18.0);
+
+    let a = db_to_linear(gain_db * 0.5).max(1.0e-3);
+    let w0 = TAU * fc / sr;
+    let cos_w0 = cos_f32(w0);
+    let sin_w0 = sin_f32(w0);
+    let alpha = sin_w0 / (2.0 * q);
+
+    let (b0, b1, b2, a0, a1, a2) = match band.kind {
+        EqBandKind::Peak => (
+            1.0 + alpha * a,
+            -2.0 * cos_w0,
+            1.0 - alpha * a,
+            1.0 + alpha / a,
+            -2.0 * cos_w0,
+            1.0 - alpha / a,
+        ),
+        EqBandKind::LowShelf => {
+            let beta = 2.0 * sqrt_f32(a) * alpha;
+            let ap1 = a + 1.0;
+            let am1 = a - 1.0;
+            (
+                a * (ap1 - am1 * cos_w0 + beta),
+                2.0 * a * (am1 - ap1 * cos_w0),
+                a * (ap1 - am1 * cos_w0 - beta),
+                ap1 + am1 * cos_w0 + beta,
+                -2.0 * (am1 + ap1 * cos_w0),
+                ap1 + am1 * cos_w0 - beta,
+            )
+        }
+        EqBandKind::HighShelf => {
+            let beta = 2.0 * sqrt_f32(a) * alpha;
+            let ap1 = a + 1.0;
+            let am1 = a - 1.0;
+            (
+                a * (ap1 + am1 * cos_w0 + beta),
+                -2.0 * a * (am1 + ap1 * cos_w0),
+                a * (ap1 + am1 * cos_w0 - beta),
+                ap1 - am1 * cos_w0 + beta,
+                2.0 * (am1 - ap1 * cos_w0),
+                ap1 - am1 * cos_w0 - beta,
+            )
+        }
+    };
+
+    if abs_f32(a0) < 1.0e-9 {
+        return NeonBiquad {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: 0.0,
+            z2: 0.0,
+        };
+    }
+
+    let inv_a0 = 1.0 / a0;
+    NeonBiquad {
+        b0: scrub_f32(b0 * inv_a0),
+        b1: scrub_f32(b1 * inv_a0),
+        b2: scrub_f32(b2 * inv_a0),
+        a1: scrub_f32(a1 * inv_a0),
+        a2: scrub_f32(a2 * inv_a0),
+        z1: scrub_f32(prev_z1),
+        z2: scrub_f32(prev_z2),
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct StockEq2Fx {
+    sample_rate: f32,
+    band_params: [EqBandParams; 2],
+    left_bq: [NeonBiquad; 2],
+    right_bq: [NeonBiquad; 2],
+    params: FxParams,
+    mix: f32,
+    tail_state: TailState,
+}
+
+impl StockEq2Fx {
+    pub fn new(sample_rate: f32) -> Self {
+        let sr = sanitize_sample_rate(sample_rate);
+        let bands = [
+            EqBandParams::new(EqBandKind::Peak, 500.0, 0.0, 1.0, true),
+            EqBandParams::new(EqBandKind::Peak, 2_500.0, 0.0, 1.0, true),
+        ];
+        let mut fx = Self {
+            sample_rate: sr,
+            band_params: bands,
+            left_bq: [NeonBiquad::default(); 2],
+            right_bq: [NeonBiquad::default(); 2],
+            params: FxParams([0.5, 0.5, 0.5, 0.5, 0.5, 1.0]),
+            mix: 1.0,
+            tail_state: TailState::Sleeping,
+        };
+        fx.rebuild_all_coeffs();
+        fx
+    }
+
+    pub fn new_44k1() -> Self {
+        Self::new(SAMPLE_RATE_F32)
+    }
+
+    pub fn set_band(&mut self, band_idx: usize, freq_hz: f32, gain_db: f32, q: f32) -> bool {
+        if band_idx >= 2 {
+            return false;
+        }
+        let kind = self.band_params[band_idx].kind;
+        let enabled = self.band_params[band_idx].enabled;
+        self.band_params[band_idx] = EqBandParams::new(kind, freq_hz, gain_db, q, enabled);
+        self.rebuild_band(band_idx);
+        true
+    }
+
+    pub fn set_band_kind(&mut self, band_idx: usize, kind: EqBandKind) -> bool {
+        if band_idx >= 2 {
+            return false;
+        }
+        let p = self.band_params[band_idx];
+        self.band_params[band_idx] = EqBandParams::new(kind, p.freq_hz, p.gain_db, p.q, p.enabled);
+        self.rebuild_band(band_idx);
+        true
+    }
+
+    pub fn set_band_enabled(&mut self, band_idx: usize, enabled: bool) -> bool {
+        if band_idx >= 2 {
+            return false;
+        }
+        self.band_params[band_idx].enabled = enabled;
+        self.rebuild_band(band_idx);
+        true
+    }
+
+    #[inline]
+    pub fn band_params(&self, band_idx: usize) -> Option<EqBandParams> {
+        self.band_params.get(band_idx).copied()
+    }
+
+    pub fn visual_snapshot(&self) -> FxVisualSnapshot {
+        let mut snap = FxVisualSnapshot::empty();
+        let mut arr = [NeonBiquad::default(); 4];
+        arr[..2].copy_from_slice(&self.left_bq);
+        arr[2].b0 = 1.0;
+        arr[3].b0 = 1.0;
+        snap.eq_curve = eval_eq_curve_64(&arr, self.sample_rate);
+        snap
+    }
+
+    fn rebuild_band(&mut self, idx: usize) {
+        let p = self.band_params[idx];
+        self.left_bq[idx] = design_eq2_biquad(
+            p,
+            self.sample_rate,
+            self.left_bq[idx].z1,
+            self.left_bq[idx].z2,
+        );
+        self.right_bq[idx] = design_eq2_biquad(
+            p,
+            self.sample_rate,
+            self.right_bq[idx].z1,
+            self.right_bq[idx].z2,
+        );
+    }
+
+    fn rebuild_all_coeffs(&mut self) {
+        for idx in 0..2 {
+            self.rebuild_band(idx);
+        }
+    }
+
+    fn apply_params(&mut self) {
+        // Band 0: K0 freq, K1 gain, K2 q
+        let freq0 = map_exp_freq(self.params.get(0), 40.0, 4_000.0);
+        let gain0 = (self.params.get(1) - 0.5) * 36.0;
+        let q0 = 0.3 + self.params.get(2) * 11.7;
+        // Band 1: K3 freq, K4 gain, K5? mix uses K5, q default from K? We'll set q1 fixed-ish from K2?
+        let freq1 = map_exp_freq(self.params.get(3), 400.0, 16_000.0);
+        let gain1 = (self.params.get(4) - 0.5) * 36.0;
+        let q1 = 0.3 + self.params.get(2) * 11.7;
+        self.mix = self.params.get(5);
+
+        let kind0 = self.band_params[0].kind;
+        let en0 = self.band_params[0].enabled;
+        let kind1 = self.band_params[1].kind;
+        let en1 = self.band_params[1].enabled;
+        self.band_params[0] = EqBandParams::new(kind0, freq0, gain0, q0, en0);
+        self.band_params[1] = EqBandParams::new(kind1, freq1, gain1, q1, en1);
+        self.rebuild_all_coeffs();
+    }
+}
+
+impl Default for StockEq2Fx {
+    fn default() -> Self {
+        Self::new_44k1()
+    }
+}
+
+impl FxProcessor for StockEq2Fx {
+    fn process_block(&mut self, left: &mut [f32; BLOCK_FRAMES], right: &mut [f32; BLOCK_FRAMES]) {
+        let in_peak = stereo_peak(left, right);
+        if in_peak < SILENCE_THRESHOLD_LINEAR && self.tail_state.is_sleeping() {
+            let _ = scrub_stereo_block(left, right);
+            return;
+        }
+
+        let mut wet_l = [0.0_f32; BLOCK_FRAMES];
+        let mut wet_r = [0.0_f32; BLOCK_FRAMES];
+        for i in 0..BLOCK_FRAMES {
+            wet_l[i] = scrub_f32(left[i]);
+            wet_r[i] = scrub_f32(right[i]);
+        }
+
+        for band in 0..2 {
+            if self.band_params[band].enabled && abs_f32(self.band_params[band].gain_db) >= 1.0e-3 {
+                biquad_process_stereo(
+                    &mut self.left_bq[band],
+                    &mut self.right_bq[band],
+                    &mut wet_l,
+                    &mut wet_r,
+                );
+            }
+        }
+
+        let wet = self.mix;
+        let dry = 1.0 - wet;
+        for i in 0..BLOCK_FRAMES {
+            let dl = scrub_f32(left[i]);
+            let dr = scrub_f32(right[i]);
+            left[i] = dl * dry + wet_l[i] * wet;
+            right[i] = dr * dry + wet_r[i] * wet;
+        }
+
+        let _ = scrub_stereo_block(left, right);
+        let out_peak = stereo_peak(left, right);
+
+        if in_peak >= SILENCE_THRESHOLD_LINEAR {
+            self.tail_state = TailState::Active;
+        } else if out_peak < SILENCE_THRESHOLD_LINEAR {
+            for b in 0..2 {
+                self.left_bq[b].z1 = 0.0;
+                self.left_bq[b].z2 = 0.0;
+                self.right_bq[b].z1 = 0.0;
+                self.right_bq[b].z2 = 0.0;
+            }
+            self.tail_state = TailState::Sleeping;
+        } else {
+            let current = match self.tail_state {
+                TailState::Active => TailState::TailRemaining(256),
+                other => other,
+            };
+            let next = current.advance(BLOCK_FRAMES as u32);
+            if next.is_sleeping() {
+                self.reset();
+            } else {
+                self.tail_state = next;
+            }
+        }
+    }
+
+    #[inline]
+    fn tail_state(&self) -> TailState {
+        self.tail_state
+    }
+
+    fn set_params(&mut self, p: FxParams) {
+        self.params = FxParams::normalized(p.0);
+        self.apply_params();
+    }
+
+    fn reset(&mut self) {
+        for b in 0..2 {
+            self.left_bq[b].z1 = 0.0;
+            self.left_bq[b].z2 = 0.0;
+            self.right_bq[b].z1 = 0.0;
+            self.right_bq[b].z2 = 0.0;
+        }
+        self.tail_state = TailState::Sleeping;
+    }
+}
+
+// ============================================================================
+// StockCompFx (Compressor: Peak/RMS detector, soft/hard knee, look-ahead)
+// ============================================================================
+
+/// Detector mode for [`StockCompFx`].
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum StockCompDetectorMode {
+    #[default]
+    Peak = 0,
+    Rms = 1,
+}
+
+/// Stereo feed-forward compressor with selectable Peak/RMS detection, soft/hard knee,
+/// and a bounded zero-alloc look-ahead delay line (max 128 samples ~= 2.9 ms @ 44.1 kHz).
+///
+/// `FxParams`: `K1` Threshold, `K2` Ratio, `K3` Attack, `K4` Release,
+/// `K5` Makeup Gain, `K6` Wet Mix.
+#[derive(Copy, Clone, Debug)]
+pub struct StockCompFx {
+    sample_rate: f32,
+    params: FxParams,
+    threshold_db: f32,
+    ratio: f32,
+    attack_coeff: f32,
+    release_coeff: f32,
+    makeup_gain: f32,
+    knee_db: f32,
+    detector_mode: StockCompDetectorMode,
+    lookahead_samples: usize,
+    // RMS window (power)
+    rms_acc: f32,
+    rms_ring: [f32; 64],
+    rms_idx: usize,
+    // lookahead delay (stereo), fixed 128 samples
+    la_l: [f32; 128],
+    la_r: [f32; 128],
+    la_idx: usize,
+    // gain smoothing
+    gain_db: f32,
+    mix: f32,
+    tail_state: TailState,
+}
+
+impl StockCompFx {
+    pub const LOOKAHEAD_MAX: usize = 128;
+    const RMS_WIN: usize = 64;
+
+    pub fn new(sample_rate: f32) -> Self {
+        let sr = sanitize_sample_rate(sample_rate);
+        let mut fx = Self {
+            sample_rate: sr,
+            params: FxParams([0.6, 0.35, 0.2, 0.35, 0.2, 1.0]),
+            threshold_db: -18.0,
+            ratio: 4.0,
+            attack_coeff: one_pole_coeff(10.0, sr),
+            release_coeff: one_pole_coeff(120.0, sr),
+            makeup_gain: 1.0,
+            knee_db: 6.0,
+            detector_mode: StockCompDetectorMode::Peak,
+            lookahead_samples: 64,
+            rms_acc: 0.0,
+            rms_ring: [0.0; 64],
+            rms_idx: 0,
+            la_l: [0.0; 128],
+            la_r: [0.0; 128],
+            la_idx: 0,
+            gain_db: 0.0,
+            mix: 1.0,
+            tail_state: TailState::Sleeping,
+        };
+        fx.apply_params();
+        fx
+    }
+
+    pub fn new_44k1() -> Self {
+        Self::new(SAMPLE_RATE_F32)
+    }
+
+    /// Select Peak or RMS detection mode.
+    pub fn set_detector_mode(&mut self, mode: StockCompDetectorMode) {
+        self.detector_mode = mode;
+    }
+
+    /// Set knee width in dB (`0.0` = hard knee, `>0` = soft knee). Clamped to `0..=24`.
+    pub fn set_knee_db(&mut self, knee_db: f32) {
+        self.knee_db = clamp_f32(knee_db, 0.0, 24.0);
+    }
+
+    /// Set look-ahead in samples (`0..=128`).
+    pub fn set_lookahead_samples(&mut self, samples: usize) {
+        self.lookahead_samples = if samples > Self::LOOKAHEAD_MAX {
+            Self::LOOKAHEAD_MAX
+        } else {
+            samples
+        };
+    }
+
+    #[inline]
+    pub const fn detector_mode(&self) -> StockCompDetectorMode {
+        self.detector_mode
+    }
+
+    #[inline]
+    pub fn knee_db(&self) -> f32 {
+        self.knee_db
+    }
+
+    #[inline]
+    pub fn lookahead_samples(&self) -> usize {
+        self.lookahead_samples
+    }
+
+    fn apply_params(&mut self) {
+        // Threshold: -60..0 dB
+        self.threshold_db = -60.0 + self.params.get(0) * 60.0;
+        // Ratio: 1..20
+        self.ratio = 1.0 + self.params.get(1) * 19.0;
+        // Attack 0.1..100 ms, Release 10..1000 ms
+        let atk_ms = 0.1 + self.params.get(2) * 99.9;
+        let rel_ms = 10.0 + self.params.get(3) * 990.0;
+        let atk_hz = 1000.0 / atk_ms;
+        let rel_hz = 1000.0 / rel_ms;
+        self.attack_coeff = one_pole_coeff(atk_hz, self.sample_rate);
+        self.release_coeff = one_pole_coeff(rel_hz, self.sample_rate);
+        // Makeup 0..24 dB
+        let makeup_db = self.params.get(4) * 24.0;
+        self.makeup_gain = db_to_linear(makeup_db);
+        self.mix = self.params.get(5);
+        // default soft-ish knee unless user overrides explicitly; keep stable mapping
+        if self.knee_db <= 0.0 {
+            // leave as-is (hard) only if explicitly set; default is 6dB from new()
+        }
+    }
+
+    #[inline]
+    fn compute_gain_reduction_db(&self, input_db: f32) -> f32 {
+        let th = self.threshold_db;
+        let ratio = self.ratio.max(1.0);
+        let knee = self.knee_db;
+        if knee <= 0.01 {
+            // hard knee
+            if input_db <= th {
+                0.0
+            } else {
+                let over = input_db - th;
+                let out_over = over / ratio;
+                out_over - over // negative
+            }
+        } else {
+            let half = knee * 0.5;
+            let lower = th - half;
+            let upper = th + half;
+            if input_db <= lower {
+                0.0
+            } else if input_db >= upper {
+                let over = input_db - th;
+                let out_over = over / ratio;
+                out_over - over
+            } else {
+                // soft knee quadratic region
+                let x = input_db - lower;
+                (1.0 / ratio - 1.0) * x * x / (2.0 * knee)
+            }
+        }
+    }
+
+    #[inline]
+    fn detect_level_db(&mut self, l: f32, r: f32) -> f32 {
+        let det = abs_f32(l).max(abs_f32(r));
+        match self.detector_mode {
+            StockCompDetectorMode::Peak => {
+                let lin = det.max(1.0e-12);
+                linear_to_db(lin)
+            }
+            StockCompDetectorMode::Rms => {
+                let sq = scrub_f32(det * det);
+                let old = self.rms_ring[self.rms_idx];
+                self.rms_ring[self.rms_idx] = sq;
+                self.rms_idx = (self.rms_idx + 1) % Self::RMS_WIN;
+                self.rms_acc = scrub_f32(self.rms_acc - old + sq);
+                let mean = (self.rms_acc / (Self::RMS_WIN as f32)).max(1.0e-12);
+                // 10*log10(mean) = 20*log10(sqrt(mean))
+                linear_to_db(sqrt_f32(mean))
+            }
+        }
+    }
+}
+
+impl Default for StockCompFx {
+    fn default() -> Self {
+        Self::new_44k1()
+    }
+}
+
+impl FxProcessor for StockCompFx {
+    fn process_block(&mut self, left: &mut [f32; BLOCK_FRAMES], right: &mut [f32; BLOCK_FRAMES]) {
+        let in_peak = stereo_peak(left, right);
+        if in_peak < SILENCE_THRESHOLD_LINEAR && self.tail_state.is_sleeping() {
+            let _ = scrub_stereo_block(left, right);
+            return;
+        }
+
+        let wet = self.mix;
+        let dry = 1.0 - wet;
+        let makeup = self.makeup_gain;
+        let atk = self.attack_coeff;
+        let rel = self.release_coeff;
+        let la = self.lookahead_samples.min(Self::LOOKAHEAD_MAX);
+        let la_mask = Self::LOOKAHEAD_MAX - 1;
+
+        for i in 0..BLOCK_FRAMES {
+            let in_l = scrub_f32(left[i]);
+            let in_r = scrub_f32(right[i]);
+
+            // write to lookahead buffer
+            self.la_l[self.la_idx] = in_l;
+            self.la_r[self.la_idx] = in_r;
+
+            // detector on current input (feed-forward)
+            let level_db = self.detect_level_db(in_l, in_r);
+            let gr_db = self.compute_gain_reduction_db(level_db); // <= 0
+
+            // smooth gain (attack when more reduction, release when less)
+            let coeff = if gr_db < self.gain_db { atk } else { rel };
+            self.gain_db = scrub_f32(self.gain_db + coeff * (gr_db - self.gain_db));
+
+            let gr_lin = db_to_linear(self.gain_db);
+
+            // read delayed signal for look-ahead
+            let read_idx = (self.la_idx + Self::LOOKAHEAD_MAX - la) & la_mask;
+            let dl = self.la_l[read_idx];
+            let dr = self.la_r[read_idx];
+
+            let out_l = scrub_f32(dl * gr_lin * makeup);
+            let out_r = scrub_f32(dr * gr_lin * makeup);
+
+            left[i] = (dl * dry) + (out_l * wet);
+            right[i] = (dr * dry) + (out_r * wet);
+
+            self.la_idx = (self.la_idx + 1) & la_mask;
+        }
+
+        let _ = scrub_stereo_block(left, right);
+        let out_peak = stereo_peak(left, right);
+
+        if in_peak >= SILENCE_THRESHOLD_LINEAR {
+            self.tail_state = TailState::Active;
+        } else if out_peak < SILENCE_THRESHOLD_LINEAR && abs_f32(self.gain_db) < 0.01 {
+            self.reset();
+        } else {
+            let current = match self.tail_state {
+                TailState::Active => TailState::TailRemaining(4_410),
+                other => other,
+            };
+            let next = current.advance(BLOCK_FRAMES as u32);
+            if next.is_sleeping() {
+                self.reset();
+            } else {
+                self.tail_state = next;
+            }
+        }
+    }
+
+    #[inline]
+    fn tail_state(&self) -> TailState {
+        self.tail_state
+    }
+
+    fn set_params(&mut self, p: FxParams) {
+        self.params = FxParams::normalized(p.0);
+        self.apply_params();
+    }
+
+    fn reset(&mut self) {
+        self.rms_acc = 0.0;
+        self.rms_ring = [0.0; 64];
+        self.rms_idx = 0;
+        self.la_l = [0.0; 128];
+        self.la_r = [0.0; 128];
+        self.la_idx = 0;
+        self.gain_db = 0.0;
+        self.tail_state = TailState::Sleeping;
     }
 }

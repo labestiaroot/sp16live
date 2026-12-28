@@ -36,9 +36,9 @@ pub use flagship_fx::{
 };
 pub use fx::{
     CrusherFilterPos, FxParams, FxProcessor, FxSlotBinding, StockBitcrusherFx, StockChorusFx,
-    StockDelayFx, StockDriveFx, StockFilterFx, StockFxInstance, StockFxKind, StockReverbFx,
-    StockStereoWidthFx, TailState, CHORUS_RING_LEN, DELAY_RING_LEN, SILENCE_THRESHOLD_LINEAR,
-    STOCK_REVERB_PREDELAY_LEN,
+    StockCompDetectorMode, StockCompFx, StockDelayFx, StockDriveFx, StockEq2Fx, StockFilterFx,
+    StockFxInstance, StockFxKind, StockLofiFx, StockReverbFx, StockStereoWidthFx, TailState,
+    CHORUS_RING_LEN, DELAY_RING_LEN, SILENCE_THRESHOLD_LINEAR, STOCK_REVERB_PREDELAY_LEN,
 };
 pub use fx_visual::{
     biquad_mag_db, eval_eq_curve_64, eval_reverb_decay_32, eval_svf_curve_64, walsh_hadamard_8,
