@@ -47,19 +47,27 @@ jobs:
           - label: sp16-model-3of3
             crate: sp16-model
             shard: "3/3"
-    if: ${{ inputs.crate_filter == '' || inputs.crate_filter == matrix.crate }}
     steps:
+      - name: Skip unselected crate shard
+        if: ${{ inputs.crate_filter != '' && inputs.crate_filter != matrix.crate }}
+        run: echo "Skipping ${{ matrix.label }} (crate_filter=${{ inputs.crate_filter }})"
+
       - uses: actions/checkout@v4
+        if: ${{ inputs.crate_filter == '' || inputs.crate_filter == matrix.crate }}
         with:
           fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
+        if: ${{ inputs.crate_filter == '' || inputs.crate_filter == matrix.crate }}
 
       - uses: taiki-e/install-action@cargo-mutants
+        if: ${{ inputs.crate_filter == '' || inputs.crate_filter == matrix.crate }}
 
       - uses: Swatinem/rust-cache@v2
+        if: ${{ inputs.crate_filter == '' || inputs.crate_filter == matrix.crate }}
 
       - name: Run cargo-mutants in isolated scratch workspace
+        if: ${{ inputs.crate_filter == '' || inputs.crate_filter == matrix.crate }}
         env:
           DIFF_BASE: ${{ inputs.diff_base }}
           TARGET_CRATE: ${{ matrix.crate }}
