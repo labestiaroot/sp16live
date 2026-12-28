@@ -120,6 +120,31 @@ pub fn gpio_line_is_forbidden(line_name: Option<&str>, pin_num: i32) -> bool {
     }
 }
 
+/// Resolve the global SoC GPIO pin (`chip_index * 32 + line`) for a `/dev/gpiochipN` path.
+fn gpiochip_global_pin(gpiochip_path: Option<&str>, line: i32) -> Option<i32> {
+    let path = gpiochip_path?;
+    let name = path.rsplit('/').next()?;
+    let suffix = name.strip_prefix("gpiochip")?;
+    if suffix.is_empty() {
+        return None;
+    }
+    let chip: i32 = suffix.parse().ok()?;
+    if chip < 0 || line < 0 {
+        return None;
+    }
+    chip.checked_mul(32)?.checked_add(line)
+}
+
+/// Return `true` if `line` on `gpiochip_path` maps to a forbidden global SoC GPIO pin
+/// (`H-05`: `/dev/gpiochip2` line `29` == global pin `93` / `GPIO3_IO29`).
+pub fn gpio_line_is_forbidden_for_chip(gpiochip_path: Option<&str>, line: i32) -> bool {
+    if gpio_line_is_forbidden(None, line) {
+        return true;
+    }
+    gpiochip_global_pin(gpiochip_path, line)
+        .is_some_and(|global_pin| gpio_line_is_forbidden(None, global_pin))
+}
+
 /// Return `true` iff `val` is allowed for `SEL_xDSF_THRU` (`ERR-11`: strictly `0`).
 #[inline]
 pub fn gpio_sel_dsf_thru_allowed_value(val: u8) -> bool {
@@ -466,7 +491,7 @@ impl HwPanel {
         let Ok(line_i32) = i32::try_from(xready2_line) else {
             return Err(HalStatus::InvalidArg);
         };
-        if gpio_line_is_forbidden(None, line_i32) {
+        if gpio_line_is_forbidden_for_chip(gpiochip_path, line_i32) {
             return Err(HalStatus::ForbiddenPath);
         }
 
@@ -585,7 +610,7 @@ impl HwDac {
         let Ok(line_i32) = i32::try_from(sel_dsf_thru_line) else {
             return Err(HalStatus::InvalidArg);
         };
-        if gpio_line_is_forbidden(None, line_i32) {
+        if gpio_line_is_forbidden_for_chip(gpiochip_path, line_i32) {
             return Err(HalStatus::ForbiddenPath);
         }
 
@@ -917,7 +942,7 @@ pub fn hw_read_usb_overcurrent(gpiochip_path: Option<&str>, line: u32) -> Result
     let Ok(line_i32) = i32::try_from(line) else {
         return Err(HalStatus::InvalidArg);
     };
-    if gpio_line_is_forbidden(None, line_i32) {
+    if gpio_line_is_forbidden_for_chip(gpiochip_path, line_i32) {
         return Err(HalStatus::ForbiddenPath);
     }
     let path_slice = path_len.map(|n| &path_buf[..n]);
@@ -1553,7 +1578,7 @@ mod tests {
                 Some("/dev/gpiochip2"),
                 29
             ),
-            Err(HalStatus::SysError)
+            Err(HalStatus::ForbiddenPath)
         ));
         assert!(matches!(
             HwPanel::open(
@@ -1581,6 +1606,10 @@ mod tests {
         ));
         assert!(matches!(
             HwDac::open(Some("/dev/spidev4.0"), Some("/dev/gpiochip4"), 93),
+            Err(HalStatus::ForbiddenPath)
+        ));
+        assert!(matches!(
+            HwDac::open(Some("/dev/spidev4.0"), Some("/dev/gpiochip2"), 29),
             Err(HalStatus::ForbiddenPath)
         ));
         assert!(matches!(

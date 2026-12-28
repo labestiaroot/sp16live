@@ -56,18 +56,24 @@ impl<T> RackCell<T> {
         }
     }
 
-    /// Acquire exclusive mutable access via brief lock-free spin if another thread is in
-    /// the final release store (never calls OS mutex/futex; guaranteed instant for disjoint racks).
+    /// Bounded lock-free spin acquire: retries at most `max_spins` times, then bails out
+    /// cleanly with `None` so a stalled worker/thread can never wedge Core 3 forever.
     #[inline]
-    pub fn borrow_mut_lockfree(&self) -> RackCellGuard<'_, T> {
-        while self
-            .borrowed
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+    pub fn try_borrow_mut_spin(&self, max_spins: u32) -> Option<RackCellGuard<'_, T>> {
+        for _ in 0..max_spins {
+            if let Some(guard) = self.try_borrow_mut() {
+                return Some(guard);
+            }
             core::hint::spin_loop();
         }
-        RackCellGuard { cell: self }
+        None
+    }
+
+    /// Acquire exclusive mutable access via a bounded lock-free spin (never calls OS
+    /// mutex/futex, never blocks unboundedly; returns `None` if a holder stalls).
+    #[inline]
+    pub fn borrow_mut_lockfree(&self) -> Option<RackCellGuard<'_, T>> {
+        self.try_borrow_mut_spin(4096)
     }
 
     /// Direct mutable reference when caller already has `&mut self`.

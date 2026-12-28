@@ -269,6 +269,18 @@ impl Prophet6Arbiter {
         }
     }
 
+    /// Step hardware ping calibration when no hardware return stream is attached (`hw_io == None`).
+    /// Feeds zero return buffers so calibration always completes deterministically instead of
+    /// leaving `ping_cal_active` stuck `true` forever.
+    pub fn process_ping_cal_block_silent(
+        &mut self,
+        send_out_l: &mut [f32; BLOCK_FRAMES],
+        send_out_r: &mut [f32; BLOCK_FRAMES],
+    ) -> Option<Prophet6PingReport> {
+        let zeros = [0.0f32; BLOCK_FRAMES];
+        self.process_ping_cal_block(&zeros, &zeros, send_out_l, send_out_r)
+    }
+
     /// Transfer exclusive Prophet-6 ownership (`maxActive = 1`), arming a `256`-sample
     /// equal-power [`Prophet6HandoffFade`] whenever ownership changes.
     pub fn claim(&mut self, new_owner: Prophet6Owner) {
