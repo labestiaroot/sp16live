@@ -1087,3 +1087,51 @@ fn encoder_accel_step_caps_and_direction_reset() {
     assert_eq!(EncoderAccel::max_multiplier_for_steps(256), 4);
     assert_eq!(EncoderAccel::max_multiplier_for_steps(512), 8);
 }
+
+#[test]
+fn mono_led_wire_location_and_strip_led_exhaustive() {
+    use sp16_core::panel::MonoLed;
+
+    let all = [
+        (MonoLed::BarPos1, 97usize, 0u8, Some(105usize)),
+        (MonoLed::BarPos2, 97, 1, Some(105)),
+        (MonoLed::BarPos3, 97, 2, Some(105)),
+        (MonoLed::BarPos4, 97, 3, Some(105)),
+        (MonoLed::Bar1, 97, 4, Some(105)),
+        (MonoLed::Bar2, 97, 5, Some(105)),
+        (MonoLed::Bar3, 97, 6, Some(105)),
+        (MonoLed::Bar4, 97, 7, Some(105)),
+        (MonoLed::StripLed1, 98, 0, None),
+        (MonoLed::StripLed2, 98, 1, None),
+        (MonoLed::StripLed3, 98, 2, None),
+        (MonoLed::StripLed4, 98, 3, None),
+        (MonoLed::StripLed5, 98, 4, None),
+        (MonoLed::StripLed6, 98, 5, None),
+        (MonoLed::StripLed7, 98, 6, None),
+        (MonoLed::StripLed8, 98, 7, None),
+        (MonoLed::StripHold, 99, 0, Some(106)),
+        (MonoLed::Mute, 99, 1, Some(106)),
+        (MonoLed::Slice, 99, 2, Some(106)),
+        (MonoLed::Scale, 99, 3, Some(106)),
+        (MonoLed::Track, 99, 4, Some(106)),
+        (MonoLed::Stop, 99, 5, Some(106)),
+        (MonoLed::Rec, 99, 6, Some(106)),
+        (MonoLed::StripModePitch, 100, 0, None),
+        (MonoLed::StripModeRepeat, 100, 1, None),
+        (MonoLed::StripModeUser1, 100, 2, None),
+        (MonoLed::StripModeUser2, 100, 3, None),
+        (MonoLed::Play, 100, 4, Some(107)),
+        (MonoLed::Pattern, 100, 5, Some(107)),
+        (MonoLed::Scene, 100, 6, Some(107)),
+        (MonoLed::AfsOver, 101, 1, None),
+        (MonoLed::AfsActive, 101, 3, None),
+    ];
+    for (led, byte_idx, bit, dim) in all {
+        assert_eq!(led.wire_location(), (byte_idx, bit, dim));
+    }
+    for i in 0..8u8 {
+        let led = MonoLed::strip_led(i).expect("valid strip led");
+        assert_eq!(led.wire_location(), (98, i, None));
+    }
+    assert_eq!(MonoLed::strip_led(8), None);
+}
