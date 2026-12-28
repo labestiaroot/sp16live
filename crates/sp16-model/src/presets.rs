@@ -785,6 +785,123 @@ pub fn apply_fx_preset(
     Ok(())
 }
 
+/// Where a bundled/user preset lives (`plugin`-native or on-disk `.preset` file).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum PresetLocationKind {
+    #[default]
+    Plugin,
+    File,
+}
+
+impl PresetLocationKind {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Plugin => "plugin",
+            Self::File => "file",
+        }
+    }
+
+    #[inline]
+    pub fn from_token(token: &str) -> Option<Self> {
+        match token {
+            "plugin" => Some(Self::Plugin),
+            "file" => Some(Self::File),
+            _ => None,
+        }
+    }
+}
+
+/// One indexed preset entry (plugin-native or file-backed) addressable by a stable ref.
+#[derive(Clone, Eq, PartialEq, Hash, Debug)]
+pub struct BundledPresetEntry {
+    pub plugin_id: String,
+    pub name: String,
+    pub category: String,
+    pub location: String,
+    pub kind: PresetLocationKind,
+}
+
+/// Formats a stable preset reference string: `<kind>:<plugin_id>:<location>`.
+pub fn format_preset_ref(kind: PresetLocationKind, plugin_id: &str, location: &str) -> String {
+    let mut out =
+        String::with_capacity(kind.as_str().len() + 1 + plugin_id.len() + 1 + location.len());
+    out.push_str(kind.as_str());
+    out.push(':');
+    out.push_str(plugin_id);
+    out.push(':');
+    out.push_str(location);
+    out
+}
+
+/// Parses a stable preset reference produced by [`format_preset_ref`].
+///
+/// Returns `None` for malformed refs or unknown kind tokens.
+pub fn parse_preset_ref(s: &str) -> Option<(PresetLocationKind, String, String)> {
+    let (kind_token, rest) = s.split_once(':')?;
+    let kind = PresetLocationKind::from_token(kind_token)?;
+    let (plugin_id, location) = rest.split_once(':')?;
+    if plugin_id.is_empty() || location.is_empty() {
+        return None;
+    }
+    Some((kind, plugin_id.to_owned(), location.to_owned()))
+}
+
+/// In-memory index of bundled/plugin presets, keyed by formatted preset ref.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BundledPresets {
+    entries: Vec<BundledPresetEntry>,
+}
+
+impl BundledPresets {
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Registers an entry if its computed ref is non-empty and not already present.
+    pub fn register(&mut self, entry: BundledPresetEntry) {
+        if entry.plugin_id.is_empty() || entry.location.is_empty() || entry.name.is_empty() {
+            return;
+        }
+        let new_ref = format_preset_ref(entry.kind, &entry.plugin_id, &entry.location);
+        let exists = self
+            .entries
+            .iter()
+            .any(|e| format_preset_ref(e.kind, &e.plugin_id, &e.location) == new_ref);
+        if !exists {
+            self.entries.push(entry);
+        }
+    }
+
+    /// Returns all entries for `plugin_id`, preserving registration order.
+    pub fn for_plugin(&self, plugin_id: &str) -> Vec<&BundledPresetEntry> {
+        self.entries
+            .iter()
+            .filter(|e| e.plugin_id == plugin_id)
+            .collect()
+    }
+
+    /// Finds the first entry whose formatted ref matches `preset_ref`.
+    pub fn find_by_ref(&self, preset_ref: &str) -> Option<&BundledPresetEntry> {
+        self.entries
+            .iter()
+            .find(|e| format_preset_ref(e.kind, &e.plugin_id, &e.location) == preset_ref)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -837,5 +954,119 @@ mod tests {
         assert_eq!(PresetStore::list_presets(&dir), Ok(Vec::new()));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preset_ref_roundtrip_plugin_and_file() {
+        let plugin_ref = format_preset_ref(PresetLocationKind::Plugin, "org.sp16.fx.tape", "init");
+        assert_eq!(plugin_ref, "plugin:org.sp16.fx.tape:init");
+        let parsed = parse_preset_ref(&plugin_ref);
+        assert_eq!(
+            parsed,
+            Some((
+                PresetLocationKind::Plugin,
+                "org.sp16.fx.tape".to_owned(),
+                "init".to_owned()
+            ))
+        );
+
+        let file_ref = format_preset_ref(
+            PresetLocationKind::File,
+            "studio.delay",
+            "/presets/a.preset",
+        );
+        let parsed_file = parse_preset_ref(&file_ref);
+        assert_eq!(
+            parsed_file,
+            Some((
+                PresetLocationKind::File,
+                "studio.delay".to_owned(),
+                "/presets/a.preset".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn preset_ref_rejects_malformed() {
+        assert!(parse_preset_ref("").is_none());
+        assert!(parse_preset_ref("plugin:only-two").is_none());
+        assert!(parse_preset_ref("unknown:plug:loc").is_none());
+        assert!(parse_preset_ref("plugin::loc").is_none());
+        assert!(parse_preset_ref("plugin:plug:").is_none());
+    }
+
+    #[test]
+    fn bundled_presets_register_find_and_filter() {
+        let mut bp = BundledPresets::new();
+        assert!(bp.is_empty());
+        bp.register(BundledPresetEntry {
+            plugin_id: "org.sp16.fx.a".to_owned(),
+            name: "Warm".to_owned(),
+            category: "FX".to_owned(),
+            location: "warm".to_owned(),
+            kind: PresetLocationKind::Plugin,
+        });
+        bp.register(BundledPresetEntry {
+            plugin_id: "org.sp16.fx.a".to_owned(),
+            name: "Cold".to_owned(),
+            category: "FX".to_owned(),
+            location: "cold".to_owned(),
+            kind: PresetLocationKind::Plugin,
+        });
+        bp.register(BundledPresetEntry {
+            plugin_id: "org.sp16.fx.b".to_owned(),
+            name: "Filey".to_owned(),
+            category: "User".to_owned(),
+            location: "user/file.preset".to_owned(),
+            kind: PresetLocationKind::File,
+        });
+        // duplicate ref ignored
+        bp.register(BundledPresetEntry {
+            plugin_id: "org.sp16.fx.a".to_owned(),
+            name: "Warm Dupe".to_owned(),
+            category: "FX".to_owned(),
+            location: "warm".to_owned(),
+            kind: PresetLocationKind::Plugin,
+        });
+
+        assert_eq!(bp.len(), 3);
+        assert_eq!(bp.for_plugin("org.sp16.fx.a").len(), 2);
+        assert_eq!(bp.for_plugin("org.sp16.fx.b").len(), 1);
+        assert!(bp.for_plugin("missing").is_empty());
+
+        let r = format_preset_ref(PresetLocationKind::Plugin, "org.sp16.fx.a", "cold");
+        let found = bp.find_by_ref(&r);
+        assert!(found.is_some());
+        if let Some(entry) = found {
+            assert_eq!(entry.name, "Cold");
+        }
+        assert!(bp.find_by_ref("plugin:org.sp16.fx.a:nope").is_none());
+    }
+
+    #[test]
+    fn bundled_presets_rejects_incomplete_entries() {
+        let mut bp = BundledPresets::new();
+        bp.register(BundledPresetEntry {
+            plugin_id: String::new(),
+            name: "X".to_owned(),
+            category: "C".to_owned(),
+            location: "loc".to_owned(),
+            kind: PresetLocationKind::Plugin,
+        });
+        bp.register(BundledPresetEntry {
+            plugin_id: "p".to_owned(),
+            name: String::new(),
+            category: "C".to_owned(),
+            location: "loc".to_owned(),
+            kind: PresetLocationKind::Plugin,
+        });
+        bp.register(BundledPresetEntry {
+            plugin_id: "p".to_owned(),
+            name: "N".to_owned(),
+            category: "C".to_owned(),
+            location: String::new(),
+            kind: PresetLocationKind::Plugin,
+        });
+        assert!(bp.is_empty());
     }
 }

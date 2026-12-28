@@ -32,13 +32,15 @@ pub use arranger::{
     MIN_SECTION_BARS,
 };
 pub use bundle::{
-    check_no_legacy_rack_files, check_not_readonly_mount, import_v1_bundle_readonly,
-    is_safe_rel_asset_path, register_statvfs_hook, scene_filename, validate_bundle_path, AtomicFs,
-    BundleError, BundleManifest, ChunkDigest, FaultHook, FixedFreeSpaceChecker, FreeSpaceChecker,
-    FreeSpaceGuard, HookFreeSpaceChecker, LoadedBundle, RecoveryOutcome, RecoveryReport,
-    ResumeDecision, ResumeGuard, ResumeState, StatvfsHook, SystemFreeSpaceChecker,
-    BUNDLE_FORMAT_VERSION, BUNDLE_MAGIC, EMMC_MIN_FREE_BYTES, MAX_CHUNK_BYTES,
-    MAX_COMMIT_MARKER_BYTES, MAX_CRASH_LOOP_COUNT, MAX_MANIFEST_BYTES,
+    check_no_legacy_rack_files, check_not_readonly_mount, delete_project_bundle,
+    duplicate_project_bundle, import_v1_bundle_readonly, is_safe_rel_asset_path,
+    list_project_bundles, register_statvfs_hook, rename_project_bundle, scene_filename,
+    validate_bundle_path, AtomicFs, BundleError, BundleManifest, ChunkDigest, FaultHook,
+    FixedFreeSpaceChecker, FreeSpaceChecker, FreeSpaceGuard, HookFreeSpaceChecker, LoadedBundle,
+    ProjectBundleSummary, RecoveryOutcome, RecoveryReport, ResumeDecision, ResumeGuard,
+    ResumeState, StatvfsHook, SystemFreeSpaceChecker, BUNDLE_FORMAT_VERSION, BUNDLE_MAGIC,
+    EMMC_MIN_FREE_BYTES, MAX_CHUNK_BYTES, MAX_COMMIT_MARKER_BYTES, MAX_CRASH_LOOP_COUNT,
+    MAX_MANIFEST_BYTES,
 };
 pub use cbor::{
     decode_cbor, decode_cbor_rfc8949, decode_cbor_with_limits, decode_f16_bits, encode_cbor,
@@ -47,9 +49,9 @@ pub use cbor::{
 };
 pub use change_set::{ChangeKind, DirtyChunks};
 pub use clap::{
-    clap_descriptor_id, ClapPluginDescriptor, ClapPluginKind, ClapSlotRecord, FxPickerCatalogEntry,
-    CLAP_REMOTE_CONTROL_COUNT, MAX_CLAP_CATALOG_ENTRIES, MAX_CLAP_INLINE_CBOR_STATE_BYTES,
-    MAX_CLAP_OPAQUE_STATE_BYTES,
+    clap_descriptor_id, remote_control_slot_for, ClapPluginDescriptor, ClapPluginKind,
+    ClapSlotRecord, FxPickerCatalogEntry, CLAP_REMOTE_CONTROLS_PER_PAGE, CLAP_REMOTE_CONTROL_COUNT,
+    MAX_CLAP_CATALOG_ENTRIES, MAX_CLAP_INLINE_CBOR_STATE_BYTES, MAX_CLAP_OPAQUE_STATE_BYTES,
 };
 pub use config::{
     validate_config_path, AlsaBufferFrames, ConfigError, HeaderTelemetryMode, PlatformConfig,
@@ -71,8 +73,9 @@ pub use pioneer_prj::{
 };
 pub use prefs::*;
 pub use presets::{
-    apply_fx_preset, factory_fx_presets, factory_fx_presets_for_family, FxFactoryPreset, FxPreset,
-    PresetEntry, PresetError, PresetStore, MAX_PRESET_FILE_BYTES, MAX_PRESET_LIST_ENTRIES,
+    apply_fx_preset, factory_fx_presets, factory_fx_presets_for_family, format_preset_ref,
+    parse_preset_ref, BundledPresetEntry, BundledPresets, FxFactoryPreset, FxPreset, PresetEntry,
+    PresetError, PresetLocationKind, PresetStore, MAX_PRESET_FILE_BYTES, MAX_PRESET_LIST_ENTRIES,
     MAX_PRESET_NAME_LEN, MAX_PRESET_OPAQUE_STATE_BYTES, MAX_PRESET_PLUGIN_ID_LEN, PRESET_MAGIC,
     PRESET_SCHEMA_VERSION,
 };

@@ -21,9 +21,9 @@ pub mod xy_fx;
 pub use xy_fx::XyFxProcessor;
 
 pub use analysis::{
-    compute_overview_peaks, compute_overview_peaks_range, snap_to_zero_crossing, BpmDetector,
-    BpmEstimate, OnsetEnvelope, WaveformPeak, BPM_DETECT_MAX, BPM_DETECT_MIN, BPM_MAX_ONSET_FRAMES,
-    ONSET_HOP_SAMPLES, ONSET_WIN_SAMPLES,
+    compute_overview_peaks, compute_overview_peaks_range, snap_to_zero_crossing, BeatTracker,
+    BeatTrackerGrid, BeatTrackerState, BpmDetector, BpmEstimate, OnsetEnvelope, WaveformPeak,
+    BPM_DETECT_MAX, BPM_DETECT_MIN, BPM_MAX_ONSET_FRAMES, ONSET_HOP_SAMPLES, ONSET_WIN_SAMPLES,
 };
 pub use crossfade::{
     EqualPowerCrossfade, SelectorFade, FX_REORDER_XFADE_SAMPLES, SELECTOR_FADE_SAMPLES,

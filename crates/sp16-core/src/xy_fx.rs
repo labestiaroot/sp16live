@@ -192,6 +192,12 @@ pub struct XyFxParams {
     pub limiter: bool,
     pub looper_speed: f32,
     pub track_mask: u16,
+    pub x_param: u8,
+    pub y_param: u8,
+    pub option: u8,
+    pub track_group: XyTrackGroup,
+    pub target_rack: u8,
+    pub looper_active: bool,
 }
 
 impl Default for XyFxParams {
@@ -212,6 +218,12 @@ impl Default for XyFxParams {
             limiter: true,
             looper_speed: 1.0,
             track_mask: 0xFFFF,
+            x_param: 0,
+            y_param: 1,
+            option: 0,
+            track_group: XyTrackGroup::All,
+            target_rack: 0,
+            looper_active: false,
         }
     }
 }
@@ -257,5 +269,54 @@ mod xy_fx_tests {
         assert_eq!(group, XyTrackGroup::All);
         let mask = group.resolve_track_mask(0x1111, 0x2222, 0x3333);
         assert_eq!(mask, 0xFFFF);
+    }
+
+    #[test]
+    fn xy_fx_params_extended_defaults_are_stable() {
+        let p = XyFxParams::default();
+        assert_eq!(p.x_param, 0);
+        assert_eq!(p.y_param, 1);
+        assert_eq!(p.option, 0);
+        assert!(!p.reverse);
+        assert!(p.limiter);
+        assert_eq!(p.track_group, XyTrackGroup::All);
+        assert_eq!(p.target_rack, 0);
+        assert!(!p.looper_active);
+        assert_eq!(p.looper_speed, 1.0);
+        // preserved existing defaults
+        assert_eq!(p.mode, XyFxMode::Filter);
+        assert_eq!(p.x, 0.5);
+        assert_eq!(p.y, 0.5);
+        assert!(!p.touch);
+        assert_eq!(p.track_mask, 0xFFFF);
+    }
+
+    #[test]
+    fn xy_fx_params_extended_fields_roundtrip_in_struct_update() {
+        let mut p = XyFxParams {
+            x_param: 3,
+            y_param: 4,
+            option: 2,
+            reverse: true,
+            limiter: false,
+            track_group: XyTrackGroup::GroupA,
+            target_rack: 5,
+            looper_active: true,
+            looper_speed: 0.5,
+            ..Default::default()
+        };
+        assert_eq!(p.x_param, 3);
+        assert_eq!(p.y_param, 4);
+        assert_eq!(p.option, 2);
+        assert!(p.reverse);
+        assert!(!p.limiter);
+        assert_eq!(p.track_group, XyTrackGroup::GroupA);
+        assert_eq!(p.target_rack, 5);
+        assert!(p.looper_active);
+        assert_eq!(p.looper_speed, 0.5);
+        // existing behavior unaffected
+        assert!(!p.active());
+        p.touch = true;
+        assert!(p.active());
     }
 }

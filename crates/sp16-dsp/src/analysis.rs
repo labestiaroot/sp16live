@@ -441,3 +441,425 @@ pub fn compute_overview_peaks_range(
 
     num_bins
 }
+
+/// Beat-tracking state machine (`no_std`, zero-allocation).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum BeatTrackerState {
+    #[default]
+    Searching,
+    Locked,
+    Holding,
+}
+
+/// Snapshot of the current beat grid.
+#[derive(Copy, Clone, PartialEq, Debug)]
+pub struct BeatTrackerGrid {
+    pub state: BeatTrackerState,
+    pub bpm: f32,
+    pub origin_frame: u64,
+    pub period_frames: f32,
+    pub confidence: f32,
+    pub beat_index: u32,
+    pub generation: u32,
+}
+
+impl Default for BeatTrackerGrid {
+    fn default() -> Self {
+        Self {
+            state: BeatTrackerState::Searching,
+            bpm: 120.0,
+            origin_frame: 0,
+            period_frames: 22_050.0,
+            confidence: 0.0,
+            beat_index: 0,
+            generation: 0,
+        }
+    }
+}
+
+const BEAT_TRACKER_MIN_BPM: f32 = 60.0;
+const BEAT_TRACKER_MAX_BPM: f32 = 200.0;
+const BEAT_TRACKER_DEFAULT_BPM: f32 = 120.0;
+const BEAT_TRACKER_MIN_CONFIDENCE: f32 = 0.0;
+const BEAT_TRACKER_MAX_CONFIDENCE: f32 = 1.0;
+
+/// Zero-allocation beat tracker driven by onset events.
+///
+/// Feed detected onsets via [`push_onset`](Self::push_onset) and advance time via
+/// [`advance_frame`](Self::advance_frame). The tracker locks when it observes a
+/// stable inter-onset interval and degrades to `Holding`/`Searching` when onsets
+/// stop arriving.
+#[derive(Copy, Clone, Debug)]
+pub struct BeatTracker {
+    sample_rate_hz: f32,
+    state: BeatTrackerState,
+    bpm: f32,
+    period_frames: f32,
+    origin_frame: u64,
+    last_onset_frame: Option<u64>,
+    last_interval_frames: f32,
+    confidence: f32,
+    beat_index: u32,
+    generation: u32,
+}
+
+impl BeatTracker {
+    pub fn new(sample_rate_hz: f32) -> Self {
+        let sr = sanitize_sample_rate(sample_rate_hz);
+        let bpm = BEAT_TRACKER_DEFAULT_BPM;
+        Self {
+            sample_rate_hz: sr,
+            state: BeatTrackerState::Searching,
+            bpm,
+            period_frames: bpm_to_period_frames(bpm, sr),
+            origin_frame: 0,
+            last_onset_frame: None,
+            last_interval_frames: 0.0,
+            confidence: 0.0,
+            beat_index: 0,
+            generation: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new(self.sample_rate_hz);
+    }
+
+    /// Push a detected onset. `strength` is clamped to `[0.0, 1.0]`; NaN/Inf are ignored.
+    pub fn push_onset(&mut self, frame: u64, strength: f32) {
+        if !strength.is_finite() {
+            return;
+        }
+        let strength = clamp_unit(strength);
+        if strength <= 0.0 {
+            return;
+        }
+
+        if let Some(last) = self.last_onset_frame {
+            if frame <= last {
+                // Non-monotonic onset: treat as a weak reinforcement only.
+                self.confidence = clamp_f32(
+                    self.confidence + 0.05 * strength,
+                    BEAT_TRACKER_MIN_CONFIDENCE,
+                    BEAT_TRACKER_MAX_CONFIDENCE,
+                );
+                return;
+            }
+            let interval = (frame - last) as f32;
+            if interval.is_finite() && interval > 0.0 {
+                let observed_bpm = bpm_from_period_frames(interval, self.sample_rate_hz);
+                let observed_bpm =
+                    clamp_f32(observed_bpm, BEAT_TRACKER_MIN_BPM, BEAT_TRACKER_MAX_BPM);
+                let observed_period = bpm_to_period_frames(observed_bpm, self.sample_rate_hz);
+                self.last_interval_frames = observed_period;
+
+                match self.state {
+                    BeatTrackerState::Searching => {
+                        // Blend toward observed tempo and lock when confidence is sufficient.
+                        let blend = 0.35;
+                        self.bpm = clamp_f32(
+                            scrub_f32(self.bpm * (1.0 - blend) + observed_bpm * blend),
+                            BEAT_TRACKER_MIN_BPM,
+                            BEAT_TRACKER_MAX_BPM,
+                        );
+                        self.period_frames = bpm_to_period_frames(self.bpm, self.sample_rate_hz);
+                        self.origin_frame = frame;
+                        self.confidence = clamp_f32(
+                            self.confidence + 0.35 * strength,
+                            BEAT_TRACKER_MIN_CONFIDENCE,
+                            BEAT_TRACKER_MAX_CONFIDENCE,
+                        );
+                        if self.confidence >= 0.5 {
+                            self.state = BeatTrackerState::Locked;
+                            self.generation = self.generation.wrapping_add(1);
+                            self.beat_index = 0;
+                        }
+                    }
+                    BeatTrackerState::Locked | BeatTrackerState::Holding => {
+                        // Gently adapt tempo while locked; stronger nudge when holding.
+                        let adapt = if self.state == BeatTrackerState::Holding {
+                            0.25
+                        } else {
+                            0.10
+                        };
+                        self.bpm = clamp_f32(
+                            scrub_f32(self.bpm * (1.0 - adapt) + observed_bpm * adapt),
+                            BEAT_TRACKER_MIN_BPM,
+                            BEAT_TRACKER_MAX_BPM,
+                        );
+                        self.period_frames = bpm_to_period_frames(self.bpm, self.sample_rate_hz);
+                        self.origin_frame = frame;
+                        self.confidence = clamp_f32(
+                            self.confidence + 0.15 * strength,
+                            BEAT_TRACKER_MIN_CONFIDENCE,
+                            BEAT_TRACKER_MAX_CONFIDENCE,
+                        );
+                        if self.state == BeatTrackerState::Holding {
+                            self.state = BeatTrackerState::Locked;
+                            self.generation = self.generation.wrapping_add(1);
+                            self.beat_index = 0;
+                        }
+                    }
+                }
+            }
+        } else {
+            // First onset anchors the grid.
+            self.origin_frame = frame;
+            self.confidence = clamp_f32(
+                self.confidence + 0.25 * strength,
+                BEAT_TRACKER_MIN_CONFIDENCE,
+                BEAT_TRACKER_MAX_CONFIDENCE,
+            );
+        }
+
+        self.last_onset_frame = Some(frame);
+    }
+
+    /// Advance the tracker to `current_frame`, updating beat index and state transitions.
+    pub fn advance_frame(&mut self, current_frame: u64) {
+        let period = if self.period_frames.is_finite() && self.period_frames > 1.0 {
+            self.period_frames
+        } else {
+            bpm_to_period_frames(BEAT_TRACKER_DEFAULT_BPM, self.sample_rate_hz)
+        };
+        self.period_frames = period;
+
+        if current_frame >= self.origin_frame && period > 0.0 {
+            let delta = (current_frame - self.origin_frame) as f32;
+            let idx = (delta / period) as u32;
+            self.beat_index = idx;
+        }
+
+        let Some(last_onset) = self.last_onset_frame else {
+            self.state = BeatTrackerState::Searching;
+            return;
+        };
+
+        let silence_frames = if current_frame >= last_onset {
+            (current_frame - last_onset) as f32
+        } else {
+            0.0
+        };
+
+        let hold_threshold = period * 2.5;
+        let search_threshold = period * 8.0;
+
+        match self.state {
+            BeatTrackerState::Locked => {
+                if silence_frames > hold_threshold {
+                    self.state = BeatTrackerState::Holding;
+                    self.confidence = clamp_f32(
+                        self.confidence * 0.85,
+                        BEAT_TRACKER_MIN_CONFIDENCE,
+                        BEAT_TRACKER_MAX_CONFIDENCE,
+                    );
+                }
+            }
+            BeatTrackerState::Holding => {
+                if silence_frames > search_threshold {
+                    self.state = BeatTrackerState::Searching;
+                    self.confidence = clamp_f32(
+                        self.confidence * 0.5,
+                        BEAT_TRACKER_MIN_CONFIDENCE,
+                        BEAT_TRACKER_MAX_CONFIDENCE,
+                    );
+                    self.generation = self.generation.wrapping_add(1);
+                }
+            }
+            BeatTrackerState::Searching => {
+                // Decay confidence slowly while searching with no fresh onsets.
+                if silence_frames > search_threshold {
+                    self.confidence = clamp_f32(
+                        self.confidence * 0.9,
+                        BEAT_TRACKER_MIN_CONFIDENCE,
+                        BEAT_TRACKER_MAX_CONFIDENCE,
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn grid(&self) -> BeatTrackerGrid {
+        BeatTrackerGrid {
+            state: self.state,
+            bpm: clamp_f32(
+                scrub_f32(self.bpm),
+                BEAT_TRACKER_MIN_BPM,
+                BEAT_TRACKER_MAX_BPM,
+            ),
+            origin_frame: self.origin_frame,
+            period_frames: if self.period_frames.is_finite() && self.period_frames > 0.0 {
+                self.period_frames
+            } else {
+                bpm_to_period_frames(
+                    BEAT_TRACKER_DEFAULT_BPM,
+                    sanitize_sample_rate(self.sample_rate_hz),
+                )
+            },
+            confidence: clamp_unit(scrub_f32(self.confidence)),
+            beat_index: self.beat_index,
+            generation: self.generation,
+        }
+    }
+}
+
+#[inline]
+fn sanitize_sample_rate(sample_rate_hz: f32) -> f32 {
+    if sample_rate_hz.is_finite() && sample_rate_hz >= 1_000.0 {
+        sample_rate_hz
+    } else {
+        SAMPLE_RATE_F32
+    }
+}
+
+#[inline]
+fn bpm_to_period_frames(bpm: f32, sample_rate_hz: f32) -> f32 {
+    let safe_bpm = clamp_f32(
+        if bpm.is_finite() {
+            bpm
+        } else {
+            BEAT_TRACKER_DEFAULT_BPM
+        },
+        BEAT_TRACKER_MIN_BPM,
+        BEAT_TRACKER_MAX_BPM,
+    );
+    let sr = sanitize_sample_rate(sample_rate_hz);
+    let period = (60.0 * sr) / safe_bpm;
+    if period.is_finite() && period > 1.0 {
+        period
+    } else {
+        (60.0 * sr) / BEAT_TRACKER_DEFAULT_BPM
+    }
+}
+
+#[inline]
+fn bpm_from_period_frames(period_frames: f32, sample_rate_hz: f32) -> f32 {
+    let sr = sanitize_sample_rate(sample_rate_hz);
+    if !period_frames.is_finite() || period_frames <= 0.0 {
+        return BEAT_TRACKER_DEFAULT_BPM;
+    }
+    let bpm = (60.0 * sr) / period_frames;
+    if bpm.is_finite() {
+        bpm
+    } else {
+        BEAT_TRACKER_DEFAULT_BPM
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn beat_tracker_starts_searching_and_default_grid() {
+        let bt = BeatTracker::new(44_100.0);
+        let g = bt.grid();
+        assert_eq!(g.state, BeatTrackerState::Searching);
+        assert_eq!(g.bpm, 120.0);
+        assert_eq!(g.origin_frame, 0);
+        assert_eq!(g.beat_index, 0);
+        assert_eq!(g.confidence, 0.0);
+        assert!(g.period_frames > 0.0);
+    }
+
+    #[test]
+    fn beat_tracker_locks_on_regular_onsets() {
+        let mut bt = BeatTracker::new(44_100.0);
+        // 120 BPM at 44.1kHz => 22050 frames per beat
+        let period: u64 = 22_050;
+        let mut frame: u64 = 0;
+        for _ in 0..8 {
+            bt.push_onset(frame, 1.0);
+            frame = frame.saturating_add(period);
+        }
+        bt.advance_frame(frame);
+        let g = bt.grid();
+        assert_eq!(g.state, BeatTrackerState::Locked);
+        assert!(g.bpm >= 118.0 && g.bpm <= 122.0, "bpm={}", g.bpm);
+        assert!(g.confidence >= 0.5);
+        assert!(g.generation >= 1);
+    }
+
+    #[test]
+    fn beat_tracker_holds_then_searches_when_silent() {
+        let mut bt = BeatTracker::new(44_100.0);
+        let period: u64 = 22_050;
+        let mut frame: u64 = 0;
+        for _ in 0..8 {
+            bt.push_onset(frame, 1.0);
+            frame = frame.saturating_add(period);
+        }
+        bt.advance_frame(frame);
+        assert_eq!(bt.grid().state, BeatTrackerState::Locked);
+
+        // Advance past 2.5 beats (hold threshold) but before 8 beats
+        let hold_frame = frame + (period * 3);
+        bt.advance_frame(hold_frame);
+        assert_eq!(bt.grid().state, BeatTrackerState::Holding);
+
+        // Advance past 8 beats -> searching
+        let search_frame = frame + (period * 9);
+        bt.advance_frame(search_frame);
+        assert_eq!(bt.grid().state, BeatTrackerState::Searching);
+    }
+
+    #[test]
+    fn beat_tracker_nan_strength_and_bad_sr_are_safe() {
+        let mut bt = BeatTracker::new(f32::NAN);
+        let g0 = bt.grid();
+        assert!(g0.bpm.is_finite());
+        assert!(g0.period_frames.is_finite());
+
+        bt.push_onset(100, f32::NAN);
+        bt.push_onset(200, f32::INFINITY);
+        bt.push_onset(300, -1.0);
+        bt.advance_frame(400);
+        let g = bt.grid();
+        assert!(g.bpm.is_finite());
+        assert!(g.confidence.is_finite());
+        assert!(g.confidence >= 0.0 && g.confidence <= 1.0);
+    }
+
+    #[test]
+    fn beat_tracker_bpm_clamped_to_range() {
+        let mut bt = BeatTracker::new(44_100.0);
+        // Very fast onsets -> would imply >200 BPM; should clamp
+        let mut frame: u64 = 0;
+        for _ in 0..10 {
+            bt.push_onset(frame, 1.0);
+            frame = frame.saturating_add(5_000); // ~529 BPM raw
+        }
+        bt.advance_frame(frame);
+        let g = bt.grid();
+        assert!(g.bpm >= 60.0 && g.bpm <= 200.0, "bpm={}", g.bpm);
+
+        // Very slow onsets -> clamp to min
+        let mut bt2 = BeatTracker::new(44_100.0);
+        let mut frame2: u64 = 0;
+        for _ in 0..10 {
+            bt2.push_onset(frame2, 1.0);
+            frame2 = frame2.saturating_add(60_000); // ~44 BPM raw
+        }
+        bt2.advance_frame(frame2);
+        let g2 = bt2.grid();
+        assert!(g2.bpm >= 60.0 && g2.bpm <= 200.0, "bpm={}", g2.bpm);
+    }
+
+    #[test]
+    fn beat_tracker_reset_clears_state() {
+        let mut bt = BeatTracker::new(44_100.0);
+        let period: u64 = 22_050;
+        let mut frame: u64 = 0;
+        for _ in 0..8 {
+            bt.push_onset(frame, 1.0);
+            frame = frame.saturating_add(period);
+        }
+        bt.advance_frame(frame);
+        assert_eq!(bt.grid().state, BeatTrackerState::Locked);
+        bt.reset();
+        let g = bt.grid();
+        assert_eq!(g.state, BeatTrackerState::Searching);
+        assert_eq!(g.confidence, 0.0);
+        assert_eq!(g.beat_index, 0);
+    }
+}
