@@ -1006,3 +1006,1994 @@ fn engine_comprehensive_rt_commands_routes_stretch_and_prophet6() {
     engine.apply_command(RtCommand::Stop);
     let _ = engine.process_block();
 }
+
+// ============================================================================
+// AIFF / AIFC synthetic coverage helpers and behavioral tests
+// ============================================================================
+
+fn aiff_chunk(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + payload.len() + (payload.len() & 1));
+    out.extend_from_slice(id);
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    if payload.len() & 1 == 1 {
+        out.push(0);
+    }
+    out
+}
+
+fn form_file(kind: &[u8; 4], chunks: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (id, payload) in chunks {
+        body.extend_from_slice(&aiff_chunk(id, payload));
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(b"FORM");
+    out.extend_from_slice(&((4 + body.len()) as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(&body);
+    out
+}
+
+fn aiff_comm(
+    channels: u16,
+    frames: u32,
+    bits: u16,
+    sample_rate: f64,
+    comp: Option<&[u8; 4]>,
+) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend_from_slice(&channels.to_be_bytes());
+    p.extend_from_slice(&frames.to_be_bytes());
+    p.extend_from_slice(&bits.to_be_bytes());
+    p.extend_from_slice(&sp16_audio::encode_extended_80(sample_rate));
+    if let Some(c) = comp {
+        p.extend_from_slice(c);
+    }
+    p
+}
+
+fn aiff_ssnd(offset: u32, pcm: &[u8]) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend_from_slice(&offset.to_be_bytes());
+    p.extend_from_slice(&0u32.to_be_bytes());
+    p.extend_from_slice(pcm);
+    p
+}
+
+#[test]
+fn sample_io_aiff_matrix_and_malformed_chunks() {
+    use sp16_audio::{decode_aiff_bytes, decode_audio_bytes, SampleFormat, SampleIoError};
+
+    let odd = form_file(
+        b"AIFF",
+        &[
+            (b"ANNO", vec![1, 2, 3]),
+            (b"COMM", aiff_comm(1, 4, 8, 44_100.0, None)),
+            (b"SSND", aiff_ssnd(0, &[0, 64, 128, 192])),
+        ],
+    );
+    let d8 = decode_audio_bytes(&odd).expect("8-bit AIFF");
+    assert_eq!(d8.format, SampleFormat::Aiff);
+    assert_eq!(d8.original_sample_rate, 44_100);
+    assert_eq!(d8.original_channels, 1);
+    assert_eq!(d8.original_bits_per_sample, 8);
+    assert!(!d8.resampled);
+    assert_eq!(d8.left.len(), 4);
+    assert!((d8.left[1] - 0.5).abs() < 1e-6);
+    assert!((d8.left[2] + 1.0).abs() < 1e-6);
+    assert!((d8.right[3] + 0.5).abs() < 1e-6);
+    assert!(!d8.overview_peaks.is_empty());
+
+    let mut pcm16 = Vec::new();
+    for v in [1000i16, 3000, -2000, -4000] {
+        pcm16.extend_from_slice(&v.to_be_bytes());
+    }
+    let data16 = form_file(
+        b"AIFF",
+        &[
+            (b"COMM", aiff_comm(2, 2, 16, 44_100.0, None)),
+            (b"SSND", aiff_ssnd(0, &pcm16)),
+        ],
+    );
+    let d16 = decode_aiff_bytes(&data16).expect("16-bit stereo AIFF");
+    assert_eq!(d16.original_channels, 2);
+    assert_eq!(d16.left.len(), 2);
+    assert!((d16.left[0] - 1000.0 / 32_768.0).abs() < 1e-6);
+    assert!((d16.right[0] - 3000.0 / 32_768.0).abs() < 1e-6);
+    assert!((d16.left[1] + 2000.0 / 32_768.0).abs() < 1e-6);
+    assert!((d16.right[1] + 4000.0 / 32_768.0).abs() < 1e-6);
+
+    let mut pcm24 = Vec::new();
+    for v in [0x10_0000i32, -0x10_0000, 0x7F_FFFF, -0x80_0000] {
+        let b = v.to_be_bytes();
+        pcm24.extend_from_slice(&b[1..4]);
+    }
+    let data24 = form_file(
+        b"AIFF",
+        &[
+            (b"COMM", aiff_comm(2, 2, 24, 44_100.0, None)),
+            (b"SSND", aiff_ssnd(0, &pcm24)),
+        ],
+    );
+    let d24 = decode_aiff_bytes(&data24).expect("24-bit stereo AIFF");
+    assert!((d24.left[0] - 0.125).abs() < 1e-6);
+    assert!((d24.right[0] + 0.125).abs() < 1e-6);
+    assert!((d24.left[1] - (0x7F_FFFF as f32 / 8_388_608.0)).abs() < 1e-6);
+    assert!((d24.right[1] + 1.0).abs() < 1e-6);
+
+    let mut pcm32 = Vec::new();
+    for v in [0x4000_0000i32, -0x4000_0000, i32::MAX, i32::MIN] {
+        pcm32.extend_from_slice(&v.to_be_bytes());
+    }
+    let data32 = form_file(
+        b"AIFF",
+        &[
+            (b"COMM", aiff_comm(2, 2, 32, 44_100.0, None)),
+            (b"SSND", aiff_ssnd(0, &pcm32)),
+        ],
+    );
+    let d32 = decode_aiff_bytes(&data32).expect("32-bit stereo AIFF");
+    assert!((d32.left[0] - 0.5).abs() < 1e-6);
+    assert!((d32.right[0] + 0.5).abs() < 1e-6);
+    assert!((d32.left[1] - 1.0).abs() < 1e-6);
+    assert!((d32.right[1] + 1.0).abs() < 1e-6);
+
+    // AIFC `sowt` little-endian PCM at 16/24/32 bits.
+    let mut le16 = Vec::new();
+    for v in [1000i16, 3000, -2000, -4000] {
+        le16.extend_from_slice(&v.to_le_bytes());
+    }
+    let data_le16 = form_file(
+        b"AIFC",
+        &[
+            (b"COMM", aiff_comm(2, 2, 16, 44_100.0, Some(b"sowt"))),
+            (b"SSND", aiff_ssnd(0, &le16)),
+        ],
+    );
+    let dl16 = decode_aiff_bytes(&data_le16).expect("sowt 16");
+    assert_eq!(dl16.format, SampleFormat::Aifc);
+    assert!((dl16.left[0] - 1000.0 / 32_768.0).abs() < 1e-6);
+    assert!((dl16.right[1] + 4000.0 / 32_768.0).abs() < 1e-6);
+
+    let mut le24 = Vec::new();
+    for v in [0x10_0000i32, -0x10_0000, 0x40_0000, -0x40_0000] {
+        let b = v.to_le_bytes();
+        le24.extend_from_slice(&b[0..3]);
+    }
+    let data_le24 = form_file(
+        b"AIFC",
+        &[
+            (b"COMM", aiff_comm(2, 2, 24, 44_100.0, Some(b"sowt"))),
+            (b"SSND", aiff_ssnd(0, &le24)),
+        ],
+    );
+    let dl24 = decode_aiff_bytes(&data_le24).expect("sowt 24");
+    assert!((dl24.left[0] - 0.125).abs() < 1e-6);
+    assert!((dl24.right[0] + 0.125).abs() < 1e-6);
+    assert!((dl24.left[1] - 0.5).abs() < 1e-6);
+    assert!((dl24.right[1] + 0.5).abs() < 1e-6);
+
+    let mut le32 = Vec::new();
+    for v in [0x4000_0000i32, -0x4000_0000, 0x2000_0000, -0x2000_0000] {
+        le32.extend_from_slice(&v.to_le_bytes());
+    }
+    let data_le32 = form_file(
+        b"AIFC",
+        &[
+            (b"COMM", aiff_comm(2, 2, 32, 44_100.0, Some(b"sowt"))),
+            (b"SSND", aiff_ssnd(0, &le32)),
+        ],
+    );
+    let dl32 = decode_aiff_bytes(&data_le32).expect("sowt 32");
+    assert!((dl32.left[0] - 0.5).abs() < 1e-6);
+    assert!((dl32.right[0] + 0.5).abs() < 1e-6);
+    assert!((dl32.left[1] - 0.25).abs() < 1e-6);
+    assert!((dl32.right[1] + 0.25).abs() < 1e-6);
+
+    // AIFC fl32/FL32 fl64/FL64 + NONE/twos compatibility.
+    let mut f32_bytes = Vec::new();
+    for v in [0.5f32, -0.25, 1.0, -1.0] {
+        f32_bytes.extend_from_slice(&v.to_be_bytes());
+    }
+    for tag in [b"fl32", b"FL32"] {
+        let data_f32 = form_file(
+            b"AIFC",
+            &[
+                (b"COMM", aiff_comm(2, 2, 32, 44_100.0, Some(tag))),
+                (b"SSND", aiff_ssnd(0, &f32_bytes)),
+            ],
+        );
+        let df = decode_aiff_bytes(&data_f32).expect("float32 AIFC");
+        assert_eq!(df.format, SampleFormat::Aifc);
+        assert!((df.left[0] - 0.5).abs() < 1e-6);
+        assert!((df.right[0] + 0.25).abs() < 1e-6);
+        assert!((df.left[1] - 1.0).abs() < 1e-6);
+        assert!((df.right[1] + 1.0).abs() < 1e-6);
+    }
+    let mut f64_bytes = Vec::new();
+    for v in [0.5f64, -0.125, 0.75, -0.75] {
+        f64_bytes.extend_from_slice(&v.to_be_bytes());
+    }
+    for tag in [b"fl64", b"FL64"] {
+        let data_f64 = form_file(
+            b"AIFC",
+            &[
+                (b"COMM", aiff_comm(2, 2, 64, 44_100.0, Some(tag))),
+                (b"SSND", aiff_ssnd(0, &f64_bytes)),
+            ],
+        );
+        let df64 = decode_aiff_bytes(&data_f64).expect("float64 AIFC");
+        assert!((df64.left[0] - 0.5).abs() < 1e-6);
+        assert!((df64.right[0] + 0.125).abs() < 1e-6);
+        assert!((df64.left[1] - 0.75).abs() < 1e-6);
+        assert!((df64.right[1] + 0.75).abs() < 1e-6);
+    }
+    for tag in [b"NONE", b"twos"] {
+        let data_cmp = form_file(
+            b"AIFC",
+            &[
+                (b"COMM", aiff_comm(2, 2, 16, 44_100.0, Some(tag))),
+                (b"SSND", aiff_ssnd(0, &pcm16)),
+            ],
+        );
+        let dcmp = decode_aiff_bytes(&data_cmp).expect("compatible AIFC");
+        assert!((dcmp.left[0] - 1000.0 / 32_768.0).abs() < 1e-6);
+    }
+
+    // num_frames larger than available data clamps; multichannel folds to stereo.
+    let clamped = form_file(
+        b"AIFF",
+        &[
+            (b"COMM", aiff_comm(2, 99, 16, 44_100.0, None)),
+            (b"SSND", aiff_ssnd(0, &pcm16)),
+        ],
+    );
+    assert_eq!(decode_aiff_bytes(&clamped).unwrap().left.len(), 2);
+
+    let mut quad = Vec::new();
+    for v in [4000i16, 2000, -2000, -4000] {
+        quad.extend_from_slice(&v.to_be_bytes());
+    }
+    let data4 = form_file(
+        b"AIFF",
+        &[
+            (b"COMM", aiff_comm(4, 1, 16, 44_100.0, None)),
+            (b"SSND", aiff_ssnd(0, &quad)),
+        ],
+    );
+    let d4 = decode_aiff_bytes(&data4).expect("4-channel AIFF");
+    assert_eq!(d4.left.len(), 1);
+    assert!(d4.left[0].is_finite() && d4.right[0].is_finite());
+
+    // 48 kHz AIFF triggers Kaiser-sinc resample to 44.1 kHz.
+    let resampled = form_file(
+        b"AIFF",
+        &[
+            (b"COMM", aiff_comm(2, 2, 16, 48_000.0, None)),
+            (b"SSND", aiff_ssnd(0, &pcm16)),
+        ],
+    );
+    let dr = decode_aiff_bytes(&resampled).expect("48k AIFF");
+    assert!(dr.resampled);
+    assert_eq!(dr.sample_rate, 44_100);
+    assert_eq!(dr.original_sample_rate, 48_000);
+
+    // Malformed AIFF/AIFC paths.
+    assert!(matches!(
+        decode_aiff_bytes(b"FORM"),
+        Err(SampleIoError::InvalidHeader(_))
+    ));
+    assert!(matches!(
+        decode_aiff_bytes(b"FORM\x00\x00\x00\x00WAVE"),
+        Err(SampleIoError::InvalidHeader(_))
+    ));
+    let comm_short = form_file(
+        b"AIFF",
+        &[(b"COMM", vec![0u8; 10]), (b"SSND", aiff_ssnd(0, &[0u8; 4]))],
+    );
+    assert!(matches!(
+        decode_aiff_bytes(&comm_short),
+        Err(SampleIoError::InvalidHeader(_))
+    ));
+    let missing_comm = form_file(b"AIFF", &[(b"SSND", aiff_ssnd(0, &[0u8; 4]))]);
+    assert!(matches!(
+        decode_aiff_bytes(&missing_comm),
+        Err(SampleIoError::InvalidHeader(_))
+    ));
+    let missing_ssnd = form_file(b"AIFF", &[(b"COMM", aiff_comm(1, 1, 16, 44_100.0, None))]);
+    assert!(matches!(
+        decode_aiff_bytes(&missing_ssnd),
+        Err(SampleIoError::InvalidHeader(_))
+    ));
+    let short_ssnd = form_file(
+        b"AIFF",
+        &[
+            (b"COMM", aiff_comm(1, 1, 16, 44_100.0, None)),
+            (b"SSND", vec![0u8; 7]),
+        ],
+    );
+    assert!(matches!(
+        decode_aiff_bytes(&short_ssnd),
+        Err(SampleIoError::InvalidHeader(_))
+    ));
+    let large_offset = form_file(
+        b"AIFF",
+        &[
+            (b"COMM", aiff_comm(1, 1, 16, 44_100.0, None)),
+            (b"SSND", aiff_ssnd(100, &pcm16)),
+        ],
+    );
+    assert!(matches!(
+        decode_aiff_bytes(&large_offset),
+        Err(SampleIoError::InvalidHeader(_))
+    ));
+    let zero_ch = form_file(
+        b"AIFF",
+        &[
+            (b"COMM", aiff_comm(0, 1, 16, 44_100.0, None)),
+            (b"SSND", aiff_ssnd(0, &pcm16)),
+        ],
+    );
+    assert!(matches!(
+        decode_aiff_bytes(&zero_ch),
+        Err(SampleIoError::InvalidChannelCount(0))
+    ));
+    let many_ch = form_file(
+        b"AIFF",
+        &[
+            (b"COMM", aiff_comm(9, 1, 16, 44_100.0, None)),
+            (b"SSND", aiff_ssnd(0, &pcm16)),
+        ],
+    );
+    assert!(matches!(
+        decode_aiff_bytes(&many_ch),
+        Err(SampleIoError::InvalidChannelCount(9))
+    ));
+    let bad_rate = form_file(
+        b"AIFF",
+        &[
+            (b"COMM", aiff_comm(1, 1, 16, 0.0, None)),
+            (b"SSND", aiff_ssnd(0, &pcm16)),
+        ],
+    );
+    assert!(matches!(
+        decode_aiff_bytes(&bad_rate),
+        Err(SampleIoError::InvalidSampleRate(0))
+    ));
+    let bad_comp = form_file(
+        b"AIFC",
+        &[
+            (b"COMM", aiff_comm(1, 1, 16, 44_100.0, Some(b"MP3!"))),
+            (b"SSND", aiff_ssnd(0, &pcm16)),
+        ],
+    );
+    assert!(matches!(
+        decode_aiff_bytes(&bad_comp),
+        Err(SampleIoError::UnsupportedEncoding(_))
+    ));
+    for bits in [0u16, 33] {
+        let bad_bits = form_file(
+            b"AIFF",
+            &[
+                (b"COMM", aiff_comm(1, 1, bits, 44_100.0, None)),
+                (b"SSND", aiff_ssnd(0, &pcm16)),
+            ],
+        );
+        assert!(matches!(
+            decode_aiff_bytes(&bad_bits),
+            Err(SampleIoError::UnsupportedEncoding(_))
+        ));
+    }
+}
+
+// ============================================================================
+// FLAC synthetic encoder helpers (RFC 9639) & behavioral tests
+// ============================================================================
+
+struct FlacBitWriter {
+    buf: Vec<u8>,
+    cur: u8,
+    nbits: u8,
+}
+
+impl FlacBitWriter {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            cur: 0,
+            nbits: 0,
+        }
+    }
+
+    fn write_u64(&mut self, val: u64, nbits: u32) {
+        for i in (0..nbits).rev() {
+            let bit = ((val >> i) & 1) as u8;
+            self.cur = (self.cur << 1) | bit;
+            self.nbits += 1;
+            if self.nbits == 8 {
+                self.buf.push(self.cur);
+                self.cur = 0;
+                self.nbits = 0;
+            }
+        }
+    }
+
+    fn write_signed(&mut self, val: i64, nbits: u32) {
+        let mask = if nbits >= 64 {
+            u64::MAX
+        } else if nbits == 0 {
+            0
+        } else {
+            (1u64 << nbits) - 1
+        };
+        self.write_u64((val as u64) & mask, nbits);
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.nbits > 0 {
+            self.cur <<= 8 - self.nbits;
+            self.buf.push(self.cur);
+        }
+        self.buf
+    }
+}
+
+fn flac_write_sf_header(w: &mut FlacBitWriter, sf_type: u32, wasted: u32) {
+    w.write_u64(0, 1);
+    w.write_u64(u64::from(sf_type), 6);
+    if wasted == 0 {
+        w.write_u64(0, 1);
+    } else {
+        w.write_u64(1, 1);
+        for _ in 0..(wasted - 1) {
+            w.write_u64(0, 1);
+        }
+        w.write_u64(1, 1);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flac_write_residual(
+    w: &mut FlacBitWriter,
+    block_size: usize,
+    order: usize,
+    values: &[i64],
+    method: u32,
+    partition_order: u32,
+    rice_param: u32,
+    raw_bps: Option<u32>,
+) {
+    w.write_u64(u64::from(method), 2);
+    w.write_u64(u64::from(partition_order), 4);
+    let param_bits = if method == 0 { 4 } else { 5 };
+    let escape = if method == 0 { 15u32 } else { 31u32 };
+    let num_parts = 1usize << partition_order;
+    let part_len = block_size / num_parts;
+    let mut idx = 0usize;
+    for part in 0..num_parts {
+        let count = if part == 0 {
+            part_len - order
+        } else {
+            part_len
+        };
+        if let Some(raw) = raw_bps {
+            w.write_u64(u64::from(escape), param_bits);
+            w.write_u64(u64::from(raw), 5);
+            for _ in 0..count {
+                let v = values[idx];
+                idx += 1;
+                if raw > 0 {
+                    w.write_signed(v, raw);
+                }
+            }
+        } else {
+            w.write_u64(u64::from(rice_param), param_bits);
+            for _ in 0..count {
+                let v = values[idx];
+                idx += 1;
+                let folded: u64 = if v >= 0 {
+                    (v as u64) << 1
+                } else {
+                    (((-v) as u64) << 1) - 1
+                };
+                let q = folded >> rice_param;
+                let r = if rice_param == 0 {
+                    0
+                } else {
+                    folded & ((1u64 << rice_param) - 1)
+                };
+                for _ in 0..q {
+                    w.write_u64(0, 1);
+                }
+                w.write_u64(1, 1);
+                if rice_param > 0 {
+                    w.write_u64(r, rice_param);
+                }
+            }
+        }
+    }
+}
+
+fn flac_write_constant(w: &mut FlacBitWriter, bps: u32, value: i64, wasted: u32) {
+    flac_write_sf_header(w, 0, wasted);
+    w.write_signed(value, bps - wasted);
+}
+
+fn flac_write_verbatim(w: &mut FlacBitWriter, bps: u32, values: &[i64]) {
+    flac_write_sf_header(w, 1, 0);
+    for &v in values {
+        w.write_signed(v, bps);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flac_write_fixed(
+    w: &mut FlacBitWriter,
+    block_size: usize,
+    bps: u32,
+    order: usize,
+    warmup: &[i64],
+    residual: &[i64],
+    method: u32,
+    partition_order: u32,
+    rice_param: u32,
+    raw_bps: Option<u32>,
+) {
+    flac_write_sf_header(w, 8 + order as u32, 0);
+    for &v in warmup {
+        w.write_signed(v, bps);
+    }
+    flac_write_residual(
+        w,
+        block_size,
+        order,
+        residual,
+        method,
+        partition_order,
+        rice_param,
+        raw_bps,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flac_write_lpc(
+    w: &mut FlacBitWriter,
+    block_size: usize,
+    bps: u32,
+    order: usize,
+    warmup: &[i64],
+    prec_raw: u32,
+    shift: i64,
+    coeffs: &[i64],
+    residual: &[i64],
+    method: u32,
+    partition_order: u32,
+    rice_param: u32,
+) {
+    flac_write_sf_header(w, 32 + (order as u32 - 1), 0);
+    for &v in warmup {
+        w.write_signed(v, bps);
+    }
+    w.write_u64(u64::from(prec_raw), 4);
+    w.write_signed(shift, 5);
+    for &c in coeffs {
+        w.write_signed(c, prec_raw + 1);
+    }
+    flac_write_residual(
+        w,
+        block_size,
+        order,
+        residual,
+        method,
+        partition_order,
+        rice_param,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flac_frame(
+    block_size: usize,
+    bs_code: u32,
+    sr_code: u32,
+    sample_rate: u32,
+    ch_assign: u32,
+    ss_code: u32,
+    write_subframes: impl FnOnce(&mut FlacBitWriter),
+) -> Vec<u8> {
+    let mut hw = FlacBitWriter::new();
+    hw.write_u64(0x3FFE, 14);
+    hw.write_u64(0, 1);
+    hw.write_u64(0, 1);
+    hw.write_u64(u64::from(bs_code), 4);
+    hw.write_u64(u64::from(sr_code), 4);
+    hw.write_u64(u64::from(ch_assign), 4);
+    hw.write_u64(u64::from(ss_code), 3);
+    hw.write_u64(0, 1);
+    hw.write_u64(0, 8);
+    match bs_code {
+        6 => hw.write_u64((block_size - 1) as u64, 8),
+        7 => hw.write_u64((block_size - 1) as u64, 16),
+        _ => {}
+    }
+    match sr_code {
+        12 => hw.write_u64(u64::from(sample_rate / 1000), 8),
+        13 => hw.write_u64(u64::from(sample_rate), 16),
+        14 => hw.write_u64(u64::from(sample_rate / 10), 16),
+        _ => {}
+    }
+    let header = hw.finish();
+    let crc8 = sp16_audio::flac_crc8(&header);
+    let mut sw = FlacBitWriter::new();
+    write_subframes(&mut sw);
+    let body = sw.finish();
+    let mut frame = header;
+    frame.push(crc8);
+    frame.extend_from_slice(&body);
+    let crc16 = sp16_audio::flac_crc16(&frame);
+    frame.extend_from_slice(&crc16.to_be_bytes());
+    frame
+}
+
+fn flac_streaminfo(sr: u32, ch: u16, bps: u16, total: u64) -> [u8; 34] {
+    let mut si = [0u8; 34];
+    let packed = ((u64::from(sr) & 0xF_FFFF) << 44)
+        | ((u64::from(ch.saturating_sub(1)) & 0x7) << 41)
+        | ((u64::from(bps.saturating_sub(1)) & 0x1F) << 36)
+        | (total & 0xF_FFFF_FFFF);
+    si[10..18].copy_from_slice(&packed.to_be_bytes());
+    si
+}
+
+fn flac_file_with_info(si: [u8; 34], is_last: bool, frames: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"fLaC");
+    out.push(if is_last { 0x80 } else { 0x00 });
+    out.extend_from_slice(&[0, 0, 34]);
+    out.extend_from_slice(&si);
+    for f in frames {
+        out.extend_from_slice(f);
+    }
+    out
+}
+
+fn flac_file(sr: u32, ch: u16, bps: u16, total: u64, frames: &[Vec<u8>]) -> Vec<u8> {
+    flac_file_with_info(flac_streaminfo(sr, ch, bps, total), true, frames)
+}
+
+const FLAC_EPS: f32 = 1.0e-6;
+
+fn assert_near(actual: f32, expected: f32, label: &str) {
+    assert!(
+        (actual - expected).abs() <= FLAC_EPS,
+        "{label}: got {actual} expected {expected}"
+    );
+}
+
+#[test]
+fn sample_io_flac_subframes_orders_and_stereo_assignments() {
+    use sp16_audio::{decode_audio_bytes, decode_flac_bytes, SampleFormat};
+
+    // CONSTANT mono frame.
+    let const_frame = flac_frame(8, 6, 0, 44_100, 0, 0, |w| {
+        flac_write_constant(w, 16, 1000, 0);
+    });
+    let data = flac_file(44_100, 1, 16, 8, &[const_frame]);
+    let dc = decode_flac_bytes(&data).expect("constant flac");
+    assert_eq!(dc.format, SampleFormat::Flac);
+    assert_eq!(dc.original_sample_rate, 44_100);
+    assert_eq!(dc.original_channels, 1);
+    assert_eq!(dc.original_bits_per_sample, 16);
+    assert_eq!(dc.left.len(), 8);
+    for (i, &s) in dc.left.iter().enumerate() {
+        assert_near(s, 1000.0 / 32_768.0, &format!("const {i}"));
+        assert_eq!(dc.right[i], s);
+    }
+    assert_eq!(
+        decode_audio_bytes(&data).unwrap().format,
+        SampleFormat::Flac
+    );
+
+    // VERBATIM mono frame.
+    let verbatim_vals = [-32_768i64, -100, 0, 100, 1000, 2000, -2000, 32_767];
+    let verbatim_frame = flac_frame(8, 6, 0, 44_100, 0, 0, |w| {
+        flac_write_verbatim(w, 16, &verbatim_vals);
+    });
+    let data_v = flac_file(44_100, 1, 16, 8, &[verbatim_frame]);
+    let dv = decode_flac_bytes(&data_v).expect("verbatim flac");
+    for (i, &v) in verbatim_vals.iter().enumerate() {
+        assert_near(dv.left[i], v as f32 / 32_768.0, &format!("verbatim {i}"));
+    }
+
+    // FIXED orders 0..=4.
+    let fixed_cases = vec![
+        (
+            0,
+            vec![],
+            vec![1, 2, 3, 4, 5, 6, 7, 8],
+            vec![1, 2, 3, 4, 5, 6, 7, 8],
+        ),
+        (
+            1,
+            vec![10],
+            vec![1, 1, 1, 1, 1, 1, 1],
+            vec![10, 11, 12, 13, 14, 15, 16, 17],
+        ),
+        (
+            2,
+            vec![1, 3],
+            vec![0, 0, 0, 0, 0, 0],
+            vec![1, 3, 5, 7, 9, 11, 13, 15],
+        ),
+        (
+            3,
+            vec![0, 1, 4],
+            vec![0; 5],
+            vec![0, 1, 4, 9, 16, 25, 36, 49],
+        ),
+        (4, vec![0, 0, 0, 0], vec![0; 4], vec![0; 8]),
+    ];
+    for (order, warmup, residual, expected) in fixed_cases {
+        let frame = flac_frame(8, 6, 0, 44_100, 0, 0, |w| {
+            flac_write_fixed(w, 8, 16, order, &warmup, &residual, 0, 0, 3, None);
+        });
+        let file = flac_file(44_100, 1, 16, 8, &[frame]);
+        let d = decode_flac_bytes(&file).expect("fixed flac");
+        for (i, &e) in expected.iter().enumerate() {
+            assert_near(
+                d.left[i],
+                e as f32 / 32_768.0,
+                &format!("fixed order {order} idx {i}"),
+            );
+        }
+    }
+
+    // LPC order 2 and order 1.
+    let lpc2 = flac_frame(8, 6, 0, 44_100, 0, 0, |w| {
+        flac_write_lpc(
+            w,
+            8,
+            16,
+            2,
+            &[100, 200],
+            1,
+            0,
+            &[1, 0],
+            &[1, 1, 1, 1, 1, 1],
+            0,
+            0,
+            2,
+        );
+    });
+    let dl2 = decode_flac_bytes(&flac_file(44_100, 1, 16, 8, &[lpc2])).expect("lpc order2");
+    for (i, &actual) in dl2.left.iter().enumerate() {
+        let expected = if i == 0 {
+            100.0
+        } else if i == 1 {
+            200.0
+        } else {
+            199.0 + i as f32
+        };
+        assert_near(actual, expected / 32_768.0, &format!("lpc2 {i}"));
+    }
+    let lpc1 = flac_frame(8, 6, 0, 44_100, 0, 0, |w| {
+        flac_write_lpc(w, 8, 16, 1, &[100], 2, 0, &[-1], &[0; 7], 0, 0, 2);
+    });
+    let dl1 = decode_flac_bytes(&flac_file(44_100, 1, 16, 8, &[lpc1])).expect("lpc order1");
+    for (i, &actual) in dl1.left.iter().enumerate() {
+        let expected = if i % 2 == 0 { 100.0 } else { -100.0 };
+        assert_near(actual, expected / 32_768.0, &format!("lpc1 {i}"));
+    }
+
+    // Wasted bits shift decoded value left by wasted_bps.
+    let wasted = flac_frame(8, 6, 0, 44_100, 0, 0, |w| {
+        flac_write_constant(w, 16, 500, 1);
+    });
+    let dw = decode_flac_bytes(&flac_file(44_100, 1, 16, 8, &[wasted])).expect("wasted");
+    for &s in &dw.left {
+        assert_near(s, 1000.0 / 32_768.0, "wasted constant");
+    }
+
+    // Stereo independent assignment.
+    let indep_l = [1000i64, -1000, 2000, -2000];
+    let indep_r = [500i64, -500, 1500, -1500];
+    let indep = flac_frame(4, 6, 0, 44_100, 1, 0, |w| {
+        flac_write_verbatim(w, 16, &indep_l);
+        flac_write_verbatim(w, 16, &indep_r);
+    });
+    let di = decode_flac_bytes(&flac_file(44_100, 2, 16, 4, &[indep])).expect("stereo indep");
+    for i in 0..4 {
+        assert_near(di.left[i], indep_l[i] as f32 / 32_768.0, "indep L");
+        assert_near(di.right[i], indep_r[i] as f32 / 32_768.0, "indep R");
+    }
+
+    // Left-Side assignment.
+    let ls_l = [100i64, 200, -100, -200];
+    let ls_r = [50i64, 100, -150, -100];
+    let ls_side: Vec<i64> = ls_l.iter().zip(ls_r.iter()).map(|(l, r)| l - r).collect();
+    let ls = flac_frame(4, 6, 0, 44_100, 8, 0, |w| {
+        flac_write_verbatim(w, 16, &ls_l);
+        flac_write_verbatim(w, 17, &ls_side);
+    });
+    let dls = decode_flac_bytes(&flac_file(44_100, 2, 16, 4, &[ls])).expect("left-side");
+    for i in 0..4 {
+        assert_near(dls.left[i], ls_l[i] as f32 / 32_768.0, "left-side L");
+        assert_near(dls.right[i], ls_r[i] as f32 / 32_768.0, "left-side R");
+    }
+
+    // Right-Side assignment.
+    let rs_r = [100i64, -100, 200, -200];
+    let rs_l = [300i64, -300, 600, -600];
+    let rs_side: Vec<i64> = rs_l.iter().zip(rs_r.iter()).map(|(l, r)| l - r).collect();
+    let rs = flac_frame(4, 6, 0, 44_100, 9, 0, |w| {
+        flac_write_verbatim(w, 17, &rs_side);
+        flac_write_verbatim(w, 16, &rs_r);
+    });
+    let drs = decode_flac_bytes(&flac_file(44_100, 2, 16, 4, &[rs])).expect("right-side");
+    for i in 0..4 {
+        assert_near(drs.left[i], rs_l[i] as f32 / 32_768.0, "right-side L");
+        assert_near(drs.right[i], rs_r[i] as f32 / 32_768.0, "right-side R");
+    }
+
+    // Mid-Side assignment.
+    let ms_l = [100i64, 200, -100, -200];
+    let ms_r = [50i64, 100, -150, -100];
+    let ms_mid: Vec<i64> = ms_l
+        .iter()
+        .zip(ms_r.iter())
+        .map(|(l, r)| (l + r) >> 1)
+        .collect();
+    let ms_side: Vec<i64> = ms_l.iter().zip(ms_r.iter()).map(|(l, r)| l - r).collect();
+    let ms = flac_frame(4, 6, 0, 44_100, 10, 0, |w| {
+        flac_write_verbatim(w, 16, &ms_mid);
+        flac_write_verbatim(w, 17, &ms_side);
+    });
+    let dms = decode_flac_bytes(&flac_file(44_100, 2, 16, 4, &[ms])).expect("mid-side");
+    for i in 0..4 {
+        assert_near(dms.left[i], ms_l[i] as f32 / 32_768.0, "mid-side L");
+        assert_near(dms.right[i], ms_r[i] as f32 / 32_768.0, "mid-side R");
+    }
+
+    // Multi-channel independent assignments (4ch and 8ch fold to stereo).
+    for ch_assign in [3u32, 7] {
+        let ch = (ch_assign + 1) as usize;
+        let frame = flac_frame(4, 6, 0, 44_100, ch_assign, 0, |w| {
+            for c in 0..ch {
+                flac_write_constant(w, 16, (c as i64 + 1) * 100, 0);
+            }
+        });
+        let dm = decode_flac_bytes(&flac_file(44_100, ch as u16, 16, 4, &[frame]))
+            .expect("multichannel flac");
+        assert_eq!(dm.left.len(), 4);
+        assert!(dm
+            .left
+            .iter()
+            .zip(dm.right.iter())
+            .all(|(l, r)| l.is_finite() && r.is_finite()));
+    }
+}
+
+#[test]
+fn sample_io_flac_block_rate_depth_and_residual_modes() {
+    use sp16_audio::decode_flac_bytes;
+
+    // Block size codes including custom 8-bit and 16-bit lengths.
+    let bs_cases: [(u32, usize); 10] = [
+        (1, 192),
+        (2, 576),
+        (3, 1_152),
+        (4, 2_304),
+        (5, 4_608),
+        (6, 12),
+        (7, 300),
+        (8, 256),
+        (9, 512),
+        (10, 1_024),
+    ];
+    for (code, bs) in bs_cases {
+        let frame = flac_frame(bs, code, 0, 44_100, 0, 0, |w| {
+            flac_write_constant(w, 16, 256, 0);
+        });
+        let d = decode_flac_bytes(&flac_file(44_100, 1, 16, bs as u64, &[frame]))
+            .unwrap_or_else(|e| panic!("bs code {code}: {e:?}"));
+        assert_eq!(d.left.len(), bs, "bs code {code}");
+        assert_near(d.left[0], 256.0 / 32_768.0, "bs value");
+    }
+
+    // Sample rate codes 1..=14 (0 already covered; 15 malformed covered separately).
+    for sr_code in 1..=14u32 {
+        let frame = flac_frame(8, 6, sr_code, 44_100, 0, 0, |w| {
+            flac_write_constant(w, 16, 512, 0);
+        });
+        let d = decode_flac_bytes(&flac_file(44_100, 1, 16, 8, &[frame]))
+            .unwrap_or_else(|e| panic!("sr code {sr_code}: {e:?}"));
+        assert_eq!(d.original_sample_rate, 44_100);
+        assert_eq!(d.left.len(), 8);
+    }
+
+    // Sample size codes.
+    for (ss_code, bps) in [
+        (0u32, 16u32),
+        (1, 8),
+        (2, 12),
+        (4, 16),
+        (5, 20),
+        (6, 24),
+        (7, 32),
+    ] {
+        let value = 20i64;
+        let frame = flac_frame(8, 6, 0, 44_100, 0, ss_code, |w| {
+            flac_write_constant(w, bps, value, 0);
+        });
+        let d = decode_flac_bytes(&flac_file(44_100, 1, 16, 8, &[frame]))
+            .unwrap_or_else(|e| panic!("ss code {ss_code}: {e:?}"));
+        let scale = 2f32.powi(bps as i32 - 1);
+        assert_near(d.left[0], value as f32 / scale, "ss value");
+    }
+
+    // Residual method 4-bit Rice (method 0) with signed ZigZag values.
+    let rice0_frame = flac_frame(8, 6, 0, 44_100, 0, 0, |w| {
+        flac_write_fixed(
+            w,
+            8,
+            16,
+            0,
+            &[],
+            &[-3, 5, -1, 0, 7, -2, 4, -8],
+            0,
+            0,
+            3,
+            None,
+        );
+    });
+    let dr0 = decode_flac_bytes(&flac_file(44_100, 1, 16, 8, &[rice0_frame])).expect("rice0");
+    let expected0 = [-3i64, 5, -1, 0, 7, -2, 4, -8];
+    for i in 0..8 {
+        assert_near(dr0.left[i], expected0[i] as f32 / 32_768.0, "rice0");
+    }
+
+    // Rice2 (method 1, 5-bit parameter).
+    let rice1_frame = flac_frame(8, 6, 0, 44_100, 0, 0, |w| {
+        flac_write_fixed(
+            w,
+            8,
+            16,
+            0,
+            &[],
+            &[-3, 5, -1, 0, 7, -2, 4, -8],
+            1,
+            0,
+            4,
+            None,
+        );
+    });
+    let dr1 = decode_flac_bytes(&flac_file(44_100, 1, 16, 8, &[rice1_frame])).expect("rice1");
+    for i in 0..8 {
+        assert_near(dr1.left[i], expected0[i] as f32 / 32_768.0, "rice1");
+    }
+
+    // Escaped partition raw_bps 6 (method 0).
+    let esc0_frame = flac_frame(8, 6, 0, 44_100, 0, 0, |w| {
+        flac_write_fixed(
+            w,
+            8,
+            16,
+            1,
+            &[5],
+            &[-3, 2, 0, 1, -1, 4, -2],
+            0,
+            0,
+            0,
+            Some(6),
+        );
+    });
+    let de0 = decode_flac_bytes(&flac_file(44_100, 1, 16, 8, &[esc0_frame])).expect("esc0");
+    let esc_expected = [5i64, 2, 4, 4, 5, 4, 8, 6];
+    for i in 0..8 {
+        assert_near(de0.left[i], esc_expected[i] as f32 / 32_768.0, "esc0");
+    }
+
+    // Escaped raw_bps 0 yields zero residuals.
+    let esc_zero = flac_frame(8, 6, 0, 44_100, 0, 0, |w| {
+        flac_write_fixed(w, 8, 16, 0, &[], &[99; 8], 0, 0, 0, Some(0));
+    });
+    let dez = decode_flac_bytes(&flac_file(44_100, 1, 16, 8, &[esc_zero])).expect("esc zero");
+    assert!(dez.left.iter().all(|&s| s == 0.0));
+
+    // Escaped method 1 (escape code 31).
+    let esc1_frame = flac_frame(8, 6, 0, 44_100, 0, 0, |w| {
+        flac_write_fixed(
+            w,
+            8,
+            16,
+            0,
+            &[],
+            &[-1, -2, 3, 4, -5, 6, -7, 8],
+            1,
+            0,
+            0,
+            Some(5),
+        );
+    });
+    let de1 = decode_flac_bytes(&flac_file(44_100, 1, 16, 8, &[esc1_frame])).expect("esc1");
+    let esc1_expected = [-1i64, -2, 3, 4, -5, 6, -7, 8];
+    for i in 0..8 {
+        assert_near(de1.left[i], esc1_expected[i] as f32 / 32_768.0, "esc1");
+    }
+
+    // Partition order 1 (two partitions, first excludes predictor warmup).
+    let part_frame = flac_frame(8, 6, 0, 44_100, 0, 0, |w| {
+        flac_write_fixed(w, 8, 16, 1, &[10], &[1, 2, 3, 1, 2, 3, 4], 0, 1, 2, None);
+    });
+    let dp = decode_flac_bytes(&flac_file(44_100, 1, 16, 8, &[part_frame])).expect("partition");
+    let part_expected = [10i64, 11, 13, 16, 17, 19, 22, 26];
+    for i in 0..8 {
+        assert_near(dp.left[i], part_expected[i] as f32 / 32_768.0, "partition");
+    }
+
+    // Extra non-STREAMINFO metadata block before STREAMINFO.
+    let mut extra_meta = Vec::new();
+    extra_meta.extend_from_slice(b"fLaC");
+    extra_meta.extend_from_slice(&[0x01, 0, 0, 3]); // padding, not last, len 3
+    extra_meta.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+    extra_meta.extend_from_slice(&[0x80, 0, 0, 34]);
+    extra_meta.extend_from_slice(&flac_streaminfo(44_100, 1, 16, 8));
+    let frame = flac_frame(8, 6, 0, 44_100, 0, 0, |w| {
+        flac_write_constant(w, 16, 100, 0);
+    });
+    extra_meta.extend_from_slice(&frame);
+    let d_extra = decode_flac_bytes(&extra_meta).expect("extra metadata");
+    assert_eq!(d_extra.left.len(), 8);
+
+    // STREAMINFO sample_rate 0 picks up frame sample rate code 9 (44.1 kHz).
+    let frame_sr = flac_frame(8, 6, 9, 44_100, 0, 0, |w| {
+        flac_write_constant(w, 16, 100, 0);
+    });
+    let d_sr = decode_flac_bytes(&flac_file(0, 1, 16, 8, &[frame_sr])).expect("frame sr");
+    assert_eq!(d_sr.original_sample_rate, 44_100);
+    assert_eq!(d_sr.left.len(), 8);
+}
+
+#[test]
+fn sample_io_flac_malformed_headers_and_frame_errors() {
+    use sp16_audio::{decode_flac_bytes, flac_crc16, flac_crc8, SampleIoError};
+
+    assert!(matches!(
+        decode_flac_bytes(b"fLaC"),
+        Err(SampleIoError::InvalidHeader(_))
+    ));
+    assert!(matches!(
+        decode_flac_bytes(&[0u8; 64]),
+        Err(SampleIoError::InvalidHeader(_))
+    ));
+
+    // Valid STREAMINFO marked not-last with no following block header -> TruncatedData.
+    let dangling = flac_file_with_info(flac_streaminfo(44_100, 1, 16, 0), false, &[]);
+    assert!(matches!(
+        decode_flac_bytes(&dangling),
+        Err(SampleIoError::TruncatedData)
+    ));
+
+    // Declared metadata block length past EOF -> TruncatedData.
+    let mut trunc_meta = vec![0u8; 44];
+    trunc_meta[0..4].copy_from_slice(b"fLaC");
+    trunc_meta[4] = 0x80;
+    trunc_meta[5..8].copy_from_slice(&[0, 0, 40]);
+    assert!(matches!(
+        decode_flac_bytes(&trunc_meta),
+        Err(SampleIoError::TruncatedData)
+    ));
+
+    // STREAMINFO length < 34 -> InvalidHeader.
+    let mut short_si = vec![0u8; 42];
+    short_si[0..4].copy_from_slice(b"fLaC");
+    short_si[4] = 0x80;
+    short_si[5..8].copy_from_slice(&[0, 0, 10]);
+    assert!(matches!(
+        decode_flac_bytes(&short_si),
+        Err(SampleIoError::InvalidHeader(_))
+    ));
+
+    // Missing STREAMINFO (only padding block) -> InvalidHeader.
+    let mut no_si = vec![0u8; 42];
+    no_si[0..4].copy_from_slice(b"fLaC");
+    no_si[4] = 0x81;
+    no_si[5..8].copy_from_slice(&[0, 0, 0]);
+    assert!(matches!(
+        decode_flac_bytes(&no_si),
+        Err(SampleIoError::InvalidHeader(_))
+    ));
+
+    // Invalid STREAMINFO bit depth < 4.
+    let bad_bps = flac_file(44_100, 1, 3, 0, &[]);
+    assert!(matches!(
+        decode_flac_bytes(&bad_bps),
+        Err(SampleIoError::UnsupportedEncoding(_))
+    ));
+
+    // Zero sample rate with no frames fails finalize_decoded validation.
+    let zero_sr = flac_file(0, 1, 16, 0, &[]);
+    assert!(matches!(
+        decode_flac_bytes(&zero_sr),
+        Err(SampleIoError::InvalidSampleRate(0))
+    ));
+
+    // Invalid frame sync.
+    let bad_sync = flac_file(44_100, 1, 16, 8, &[vec![0u8; 10]]);
+    assert!(matches!(
+        decode_flac_bytes(&bad_sync),
+        Err(SampleIoError::InvalidHeader(_))
+    ));
+
+    let valid_frame = flac_frame(8, 6, 0, 44_100, 0, 0, |w| {
+        flac_write_constant(w, 16, 100, 0);
+    });
+
+    // Reserved header bits nonzero.
+    for (idx, mask) in [(1usize, 0x02u8), (3usize, 0x01u8)] {
+        let mut mutated = valid_frame.clone();
+        mutated[idx] |= mask;
+        let file = flac_file(44_100, 1, 16, 8, &[mutated]);
+        assert!(matches!(
+            decode_flac_bytes(&file),
+            Err(SampleIoError::InvalidHeader(_))
+        ));
+    }
+
+    // Invalid UTF-8 frame number.
+    let mut bad_utf8 = valid_frame.clone();
+    bad_utf8[4] = 0xFF;
+    assert!(matches!(
+        decode_flac_bytes(&flac_file(44_100, 1, 16, 8, &[bad_utf8])),
+        Err(SampleIoError::InvalidHeader(_))
+    ));
+
+    // Reserved block-size, sample-rate, sample-size and channel-assignment codes.
+    for frame in [
+        flac_frame(8, 0, 0, 44_100, 0, 0, |w| flac_write_constant(w, 16, 1, 0)),
+        flac_frame(8, 6, 15, 44_100, 0, 0, |w| flac_write_constant(w, 16, 1, 0)),
+        flac_frame(8, 6, 0, 44_100, 0, 3, |w| flac_write_constant(w, 16, 1, 0)),
+        flac_frame(8, 6, 0, 44_100, 11, 0, |w| flac_write_constant(w, 16, 1, 0)),
+    ] {
+        assert!(matches!(
+            decode_flac_bytes(&flac_file(44_100, 1, 16, 8, &[frame])),
+            Err(SampleIoError::InvalidHeader(_))
+        ));
+    }
+
+    // CRC-8 and CRC-16 mismatches.
+    let mut bad_crc8 = valid_frame.clone();
+    bad_crc8[6] ^= 0xFF;
+    assert!(matches!(
+        decode_flac_bytes(&flac_file(44_100, 1, 16, 8, &[bad_crc8])),
+        Err(SampleIoError::CrcMismatch(_))
+    ));
+    let mut bad_crc16 = valid_frame.clone();
+    let last = bad_crc16.len() - 1;
+    bad_crc16[last] ^= 0xFF;
+    assert!(matches!(
+        decode_flac_bytes(&flac_file(44_100, 1, 16, 8, &[bad_crc16])),
+        Err(SampleIoError::CrcMismatch(_))
+    ));
+
+    // Truncated subframe body.
+    let trunc_frame = valid_frame[..7].to_vec();
+    assert!(matches!(
+        decode_flac_bytes(&flac_file(44_100, 1, 16, 8, &[trunc_frame])),
+        Err(SampleIoError::TruncatedData)
+    ));
+
+    // Non-zero subframe padding bit.
+    let bad_pad = flac_frame(8, 6, 0, 44_100, 0, 0, |w| w.write_u64(1, 1));
+    assert!(matches!(
+        decode_flac_bytes(&flac_file(44_100, 1, 16, 8, &[bad_pad])),
+        Err(SampleIoError::InvalidHeader(_))
+    ));
+
+    // Reserved subframe type.
+    let reserved_type = flac_frame(8, 6, 0, 44_100, 0, 0, |w| {
+        flac_write_sf_header(w, 2, 0);
+    });
+    assert!(matches!(
+        decode_flac_bytes(&flac_file(44_100, 1, 16, 8, &[reserved_type])),
+        Err(SampleIoError::UnsupportedEncoding(_))
+    ));
+
+    // Wasted bits >= bps.
+    let wasted_too_much = flac_frame(8, 6, 0, 44_100, 0, 0, |w| {
+        flac_write_sf_header(w, 0, 16);
+    });
+    assert!(matches!(
+        decode_flac_bytes(&flac_file(44_100, 1, 16, 8, &[wasted_too_much])),
+        Err(SampleIoError::InvalidHeader(_))
+    ));
+
+    // FIXED / LPC order greater than block size.
+    let fixed_order = flac_frame(3, 6, 0, 44_100, 0, 0, |w| {
+        flac_write_sf_header(w, 12, 0);
+    });
+    assert!(matches!(
+        decode_flac_bytes(&flac_file(44_100, 1, 16, 3, &[fixed_order])),
+        Err(SampleIoError::InvalidHeader(_))
+    ));
+    let lpc_order = flac_frame(3, 6, 0, 44_100, 0, 0, |w| {
+        flac_write_sf_header(w, 32 + 3, 0);
+    });
+    assert!(matches!(
+        decode_flac_bytes(&flac_file(44_100, 1, 16, 3, &[lpc_order])),
+        Err(SampleIoError::InvalidHeader(_))
+    ));
+
+    // LPC invalid precision and negative shift.
+    let lpc_bad_prec = flac_frame(8, 6, 0, 44_100, 0, 0, |w| {
+        flac_write_sf_header(w, 32, 0);
+        w.write_signed(100, 16);
+        w.write_u64(15, 4);
+    });
+    assert!(matches!(
+        decode_flac_bytes(&flac_file(44_100, 1, 16, 8, &[lpc_bad_prec])),
+        Err(SampleIoError::InvalidHeader(_))
+    ));
+    let lpc_neg_shift = flac_frame(8, 6, 0, 44_100, 0, 0, |w| {
+        flac_write_sf_header(w, 32, 0);
+        w.write_signed(100, 16);
+        w.write_u64(0, 4);
+        w.write_signed(-1, 5);
+    });
+    assert!(matches!(
+        decode_flac_bytes(&flac_file(44_100, 1, 16, 8, &[lpc_neg_shift])),
+        Err(SampleIoError::InvalidHeader(_))
+    ));
+
+    // Invalid residual method (> 1).
+    let bad_method = flac_frame(8, 6, 0, 44_100, 0, 0, |w| {
+        flac_write_sf_header(w, 8, 0);
+        w.write_u64(2, 2);
+    });
+    assert!(matches!(
+        decode_flac_bytes(&flac_file(44_100, 1, 16, 8, &[bad_method])),
+        Err(SampleIoError::UnsupportedEncoding(_))
+    ));
+
+    // Partition order mismatch and partition smaller than predictor.
+    let bad_partition = flac_frame(10, 6, 0, 44_100, 0, 0, |w| {
+        flac_write_sf_header(w, 8, 0);
+        w.write_u64(0, 2);
+        w.write_u64(2, 4);
+    });
+    assert!(matches!(
+        decode_flac_bytes(&flac_file(44_100, 1, 16, 10, &[bad_partition])),
+        Err(SampleIoError::InvalidHeader(_))
+    ));
+    let small_partition = flac_frame(8, 6, 0, 44_100, 0, 0, |w| {
+        flac_write_sf_header(w, 11, 0);
+        for _ in 0..3 {
+            w.write_signed(1, 16);
+        }
+        w.write_u64(0, 2);
+        w.write_u64(2, 4);
+    });
+    assert!(matches!(
+        decode_flac_bytes(&flac_file(44_100, 1, 16, 8, &[small_partition])),
+        Err(SampleIoError::InvalidHeader(_))
+    ));
+
+    // Helpers remain deterministic.
+    assert_eq!(flac_crc8(b"sp16"), flac_crc8(b"sp16"));
+    assert_eq!(flac_crc16(b"sp16"), flac_crc16(b"sp16"));
+}
+
+// ============================================================================
+// LiveSampler commit, AudioBeatSync / OffRtBpmAnalyzer coverage
+// ============================================================================
+
+#[test]
+fn live_sampler_commit_wav_bpm_sync_and_analyzer_paths() {
+    use sp16_audio::{AudioBeatSync, OffRtBpmAnalyzer, SampleIoError, BPM_ANALYSIS_SAMPLE_RATE_HZ};
+
+    let mut s = LiveSampler::with_capacities(2048, 512);
+    s.start_recording_now(Some(256));
+    let left = [0.25f32; BLOCK_FRAMES];
+    let right = [-0.5f32; BLOCK_FRAMES];
+    for _ in 0..4 {
+        s.process_block(&left, &right, &left, &right, false);
+    }
+    assert_eq!(s.state(), LiveSamplerState::Idle);
+    assert_eq!(s.captured_frames(), 256);
+
+    let dir = temp_dir("live_commit");
+    let path = dir.join("nested").join("take.wav");
+    let committed = s.commit_to_wav(&path).expect("commit wav");
+    assert_eq!(committed.len(), 256);
+    assert!(path.exists());
+    assert!(!path.with_extension("tmp").exists());
+    assert!(s.take_committed_sample().is_some());
+    assert!(s.take_committed_sample().is_none());
+
+    let decoded = sp16_audio::decode_audio_file(&path).expect("decode committed wav");
+    assert_eq!(decoded.original_sample_rate, 44_100);
+    assert_eq!(decoded.original_bits_per_sample, 24);
+    assert_eq!(decoded.left.len(), 256);
+    assert_eq!(decoded.right.len(), 256);
+    assert!((decoded.left[0] - 0.25).abs() < 1e-4);
+    assert!((decoded.right[0] + 0.5).abs() < 1e-4);
+
+    let mut empty = LiveSampler::with_capacities(1024, 512);
+    let err = empty
+        .commit_to_wav(&dir.join("empty.wav"))
+        .expect_err("empty commit must fail");
+    assert_eq!(err, SampleIoError::UnsupportedFormat);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // AudioBeatSync custom rates, invalid rate clamp, silence and click-lock analysis.
+    assert_eq!(
+        AudioBeatSync::with_sample_rate(48_000).sample_rate(),
+        48_000
+    );
+    assert_eq!(
+        AudioBeatSync::with_sample_rate(44_100).sample_rate(),
+        44_100
+    );
+    assert_eq!(AudioBeatSync::with_sample_rate(100).sample_rate(), 4_000);
+
+    let mut short = AudioBeatSync::new();
+    short.push_samples(&[0.0; 100]);
+    assert_eq!(short.buffered_samples(), 100);
+    assert!(short.analyze().is_none());
+
+    let sr = 44_100usize;
+    let mut sync = AudioBeatSync::with_sample_rate(sr as u32);
+    let mut clicks = vec![0.0f32; sr * 4];
+    for hit in 0..8 {
+        let idx = hit * (sr / 2);
+        for j in 0..200 {
+            if idx + j < clicks.len() {
+                clicks[idx + j] = 1.0;
+            }
+        }
+    }
+    sync.push_samples(&clicks);
+    assert_eq!(sync.buffered_samples(), sr * 4);
+    let est1 = sync.analyze().expect("click estimate 1");
+    assert!((est1.bpm - 120.0).abs() < 1.0, "bpm={}", est1.bpm);
+    let est2 = sync.estimate().expect("click estimate 2");
+    assert!((est2.bpm - 120.0).abs() < 1.0);
+    assert!(sync.confidence() > 0.0);
+    assert!(sync.phase_error().abs() <= 0.5);
+    assert!(sync.locked_bpm().is_some());
+    let _ = sync.process(&[0.0; 128]);
+    let _ = sync.update(&[0.0; 128]);
+    sync.record_tap_frame(10_000, 500);
+    sync.mark_downbeat(20_000);
+    let grid = sync.beat_grid();
+    assert!(grid.valid && grid.beat_frame > 0);
+
+    sync.reset();
+    assert_eq!(sync.buffered_samples(), 0);
+    assert_eq!(sync.sample_rate(), 44_100);
+    assert!(sync.last_estimate().is_none());
+    assert!(sync.locked_bpm().is_none());
+    assert!(!sync.is_locked());
+    assert_eq!(sync.confidence(), 0.0);
+    assert_eq!(sync.phase_error(), 0.0);
+    let reset_grid = sync.beat_grid();
+    assert!(!reset_grid.valid);
+    assert_eq!(reset_grid.beat_frame, 0);
+    assert_eq!(reset_grid.generation, 0);
+    assert_eq!(reset_grid.bpm, 120.0);
+
+    let mut silent = AudioBeatSync::with_sample_rate(4_000);
+    silent.push_samples(&vec![0.0f32; 8_000]);
+    assert!(silent.analyze().is_none());
+    silent.reset();
+    assert_eq!(silent.buffered_samples(), 0);
+
+    // Low-autocorrelation noise path still returns cleanly.
+    let mut noise = AudioBeatSync::with_sample_rate(4_000);
+    let mut state = 0x1234_5678u32;
+    let mut noise_buf = vec![0.0f32; 8_000];
+    for slot in &mut noise_buf {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *slot = ((state >> 8) as f32 / 16_777_216.0) - 0.5;
+    }
+    noise.push_samples(&noise_buf);
+    let _ = noise.analyze();
+
+    // OffRtBpmAnalyzer custom rates, fill/analyze/reset.
+    let mut off = OffRtBpmAnalyzer::with_sample_rate(100);
+    assert_eq!(off.sample_rate(), 4_000);
+    assert_eq!(off.buffered_samples(), 0);
+    off.push_samples(&[0.1; 100]);
+    assert_eq!(off.buffered_samples(), 100);
+    assert!(off.analyze().is_none());
+    off.push_samples(&vec![0.0; 8_000]);
+    let _ = off.analyze();
+    off.reset();
+    assert_eq!(off.buffered_samples(), 0);
+    assert!(off.last_estimate().is_none());
+
+    let off48 = OffRtBpmAnalyzer::with_sample_rate(48_000);
+    assert_eq!(off48.sample_rate(), 48_000);
+    assert_eq!(
+        OffRtBpmAnalyzer::new().sample_rate(),
+        BPM_ANALYSIS_SAMPLE_RATE_HZ
+    );
+}
+
+// ============================================================================
+// CLAP main-thread callback pumping/reset coverage
+// ============================================================================
+
+struct CallbackProbe {
+    id: String,
+    pending: Arc<AtomicU32>,
+    pump_hits: Arc<AtomicU32>,
+    reset_hits: Arc<AtomicU32>,
+}
+
+impl sp16_audio::ClapProcessor for CallbackProbe {
+    fn plugin_id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> sp16_audio::ClapPluginKind {
+        sp16_audio::ClapPluginKind::Effect
+    }
+
+    fn process(
+        &mut self,
+        _left: &mut [f32; BLOCK_FRAMES],
+        _right: &mut [f32; BLOCK_FRAMES],
+        _remote_controls: &[f32; 6],
+    ) {
+    }
+
+    fn pump_main_thread_callbacks(&mut self) -> bool {
+        let cur = self.pending.load(Ordering::Acquire);
+        if cur > 0 {
+            self.pending.store(cur - 1, Ordering::Release);
+            self.pump_hits.fetch_add(1, Ordering::AcqRel);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn reset(&mut self) {
+        self.reset_hits.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+#[test]
+fn clap_host_pool_pumps_callbacks_resets_and_dyn_plugin_callback_pump() {
+    use sp16_audio::{
+        ClapHostPool, ClapProcessor, ClapSlotBinding, ClapSlotRuntime, DynClapPlugin,
+    };
+    use sp16_core::{FxSlotId, FxSlotTarget, SendBusId};
+
+    let empty_pool = ClapHostPool::new();
+    assert_eq!(empty_pool.pump_all_main_thread_callbacks(), 0);
+    empty_pool.reset_all();
+
+    let pool = ClapHostPool::new();
+    let pending = Arc::new(AtomicU32::new(2));
+    let pump_hits = Arc::new(AtomicU32::new(0));
+    let reset_hits = Arc::new(AtomicU32::new(0));
+    let rack = RackId::ZERO;
+    let track = TrackId::ZERO;
+    let probe = |id: &str| {
+        ClapSlotRuntime::new(Box::new(CallbackProbe {
+            id: id.to_string(),
+            pending: Arc::clone(&pending),
+            pump_hits: Arc::clone(&pump_hits),
+            reset_hits: Arc::clone(&reset_hits),
+        }))
+    };
+    assert!(pool
+        .insert(
+            ClapSlotBinding::TrackInstrument { rack, track },
+            probe("inst")
+        )
+        .is_some());
+    assert!(pool
+        .insert(
+            ClapSlotBinding::Fx(FxSlotTarget::Track {
+                rack,
+                track,
+                slot: FxSlotId::ZERO,
+            }),
+            probe("track_fx")
+        )
+        .is_some());
+    assert!(pool
+        .insert(
+            ClapSlotBinding::Fx(FxSlotTarget::RackBus {
+                rack,
+                slot: FxSlotId::ZERO,
+            }),
+            probe("rack_fx")
+        )
+        .is_some());
+    assert!(pool
+        .insert(
+            ClapSlotBinding::Fx(FxSlotTarget::SendBus {
+                bus: SendBusId::new(0).expect("bus0"),
+                slot: FxSlotId::ZERO,
+            }),
+            probe("send_fx")
+        )
+        .is_some());
+    assert!(pool
+        .insert(
+            ClapSlotBinding::Fx(FxSlotTarget::Master {
+                slot: FxSlotId::ZERO,
+            }),
+            probe("master_fx")
+        )
+        .is_some());
+
+    assert_eq!(pool.pump_all_main_thread_callbacks(), 2);
+    assert_eq!(pool.pump_all_main_thread_callbacks(), 0);
+    assert_eq!(pump_hits.load(Ordering::Acquire), 2);
+    pool.reset_all();
+    assert_eq!(reset_hits.load(Ordering::Acquire), 5);
+
+    // DynClapPlugin::pump_main_thread_callbacks via a real compiled C CLAP DSO.
+    let dir = temp_dir("clap_cb");
+    let c_path = dir.join("cb_fx.c");
+    let clap_path = dir.join("cb_fx.clap");
+    let c_source = r#"
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+
+typedef struct { uint32_t major, minor, revision; } clap_version_t;
+typedef struct clap_plugin_descriptor {
+    clap_version_t clap_version;
+    const char *id, *name, *vendor, *url, *manual_url, *support_url, *version, *description;
+    const char *const *features;
+} clap_plugin_descriptor_t;
+typedef struct clap_host clap_host_t;
+struct clap_host {
+    clap_version_t clap_version;
+    void *host_data;
+    const char *name, *vendor, *url, *version;
+    const void *(*get_extension)(const clap_host_t *, const char *);
+    void (*request_restart)(const clap_host_t *);
+    void (*request_process)(const clap_host_t *);
+    void (*request_callback)(const clap_host_t *);
+};
+typedef struct { void (*changed)(const clap_host_t *); } clap_host_tail_t;
+typedef struct {
+    void (*rescan)(const clap_host_t *, uint32_t);
+    void (*clear)(const clap_host_t *, uint32_t, uint32_t);
+    void (*request_flush)(const clap_host_t *);
+} clap_host_params_t;
+typedef struct clap_plugin clap_plugin_t;
+struct clap_plugin {
+    const clap_plugin_descriptor_t *desc;
+    void *plugin_data;
+    bool (*init)(const clap_plugin_t *);
+    void (*destroy)(const clap_plugin_t *);
+    bool (*activate)(const clap_plugin_t *, double, uint32_t, uint32_t);
+    void (*deactivate)(const clap_plugin_t *);
+    bool (*start_processing)(const clap_plugin_t *);
+    void (*stop_processing)(const clap_plugin_t *);
+    void (*reset)(const clap_plugin_t *);
+    int32_t (*process)(const clap_plugin_t *, const void *);
+    const void *(*get_extension)(const clap_plugin_t *, const char *);
+    void (*on_main_thread)(const clap_plugin_t *);
+};
+typedef struct {
+    uint32_t (*count)(const clap_plugin_t *);
+    bool (*get_info)(const clap_plugin_t *, uint32_t, void *);
+    bool (*get_value)(const clap_plugin_t *, uint32_t, double *);
+    bool (*value_to_text)(const clap_plugin_t *, uint32_t, double, char *, uint32_t);
+    bool (*text_to_value)(const clap_plugin_t *, uint32_t, const char *, double *);
+    void (*flush)(const clap_plugin_t *, const void *, const void *);
+} clap_plugin_params_t;
+typedef struct { uint32_t (*get)(const clap_plugin_t *); } clap_plugin_tail_t;
+typedef struct {
+    uint32_t (*get_plugin_count)(const void *);
+    const clap_plugin_descriptor_t *(*get_plugin_descriptor)(const void *, uint32_t);
+    const clap_plugin_t *(*create_plugin)(const void *, const clap_host_t *, const char *);
+} clap_plugin_factory_t;
+typedef struct {
+    clap_version_t clap_version;
+    bool (*init)(const char *);
+    void (*deinit)(void);
+    const void *(*get_factory)(const char *);
+} clap_plugin_entry_t;
+
+static const char *k_features[] = { "audio-effect", "stereo", NULL };
+static const clap_plugin_descriptor_t k_desc = {
+    { 1, 2, 2 },
+    "org.sp16.test.callback",
+    "Callback Probe",
+    "SP16 QA",
+    "https://github.com/labestiaroot/sp16live",
+    "", "", "1.0.0",
+    "Callback pump probe",
+    k_features
+};
+static uint32_t params_count(const clap_plugin_t *p) { (void)p; return 0; }
+static void params_flush(const clap_plugin_t *p, const void *i, const void *o) {
+    (void)p; (void)i; (void)o;
+}
+static const clap_plugin_params_t k_params = {
+    params_count, NULL, NULL, NULL, NULL, params_flush
+};
+static uint32_t tail_get(const clap_plugin_t *p) { (void)p; return 64; }
+static const clap_plugin_tail_t k_tail = { tail_get };
+static const void *fx_get_ext(const clap_plugin_t *p, const char *id) {
+    (void)p;
+    if (!id) return NULL;
+    if (strcmp(id, "clap.params") == 0) return &k_params;
+    if (strcmp(id, "clap.tail") == 0) return &k_tail;
+    return NULL;
+}
+static bool fx_init(const clap_plugin_t *p) { (void)p; return true; }
+static void fx_destroy(const clap_plugin_t *p) { (void)p; }
+static bool fx_activate(const clap_plugin_t *p, double sr, uint32_t mn, uint32_t mx) {
+    (void)p; (void)sr; (void)mn; (void)mx; return true;
+}
+static void fx_deactivate(const clap_plugin_t *p) { (void)p; }
+static bool fx_start(const clap_plugin_t *p) { (void)p; return true; }
+static void fx_stop(const clap_plugin_t *p) { (void)p; }
+static void fx_reset(const clap_plugin_t *p) { (void)p; }
+static int32_t fx_process(const clap_plugin_t *p, const void *proc) {
+    (void)p; (void)proc; return 1;
+}
+static void fx_main_thread(const clap_plugin_t *p) { (void)p; }
+
+static struct { clap_plugin_t plugin; const clap_host_t *host; } g_inst;
+static const clap_host_t *g_host = NULL;
+
+static uint32_t factory_count(const void *f) { (void)f; return 1; }
+static const clap_plugin_descriptor_t *factory_desc(const void *f, uint32_t idx) {
+    (void)f; return idx == 0 ? &k_desc : NULL;
+}
+static const clap_plugin_t *factory_create(const void *f, const clap_host_t *h, const char *pid) {
+    (void)f;
+    if (!pid || strcmp(pid, k_desc.id) != 0) return NULL;
+    memset(&g_inst, 0, sizeof(g_inst));
+    g_inst.host = h;
+    g_host = h;
+    g_inst.plugin.desc = &k_desc;
+    g_inst.plugin.plugin_data = &g_inst;
+    g_inst.plugin.init = fx_init;
+    g_inst.plugin.destroy = fx_destroy;
+    g_inst.plugin.activate = fx_activate;
+    g_inst.plugin.deactivate = fx_deactivate;
+    g_inst.plugin.start_processing = fx_start;
+    g_inst.plugin.stop_processing = fx_stop;
+    g_inst.plugin.reset = fx_reset;
+    g_inst.plugin.process = fx_process;
+    g_inst.plugin.get_extension = fx_get_ext;
+    g_inst.plugin.on_main_thread = fx_main_thread;
+    if (h && h->request_callback) h->request_callback(h);
+    if (h && h->get_extension) {
+        const clap_host_tail_t *te = (const clap_host_tail_t *)h->get_extension(h, "clap.tail");
+        if (te && te->changed) te->changed(h);
+        const clap_host_params_t *pe =
+            (const clap_host_params_t *)h->get_extension(h, "clap.params");
+        if (pe && pe->request_flush) pe->request_flush(h);
+    }
+    return &g_inst.plugin;
+}
+static const clap_plugin_factory_t k_factory = { factory_count, factory_desc, factory_create };
+static bool entry_init(const char *path) { (void)path; return true; }
+static void entry_deinit(void) {}
+static const void *entry_get_factory(const char *id) {
+    if (id && strcmp(id, "clap.plugin-factory") == 0) return &k_factory;
+    return NULL;
+}
+__attribute__((visibility("default")))
+const clap_plugin_entry_t clap_entry = {
+    { 1, 2, 2 }, entry_init, entry_deinit, entry_get_factory
+};
+"#;
+    std::fs::write(&c_path, c_source).expect("write C callback plugin");
+    let status = std::process::Command::new("cc")
+        .args(["-shared", "-fPIC", "-O2", "-o"])
+        .arg(&clap_path)
+        .arg(&c_path)
+        .status()
+        .expect("run cc");
+    assert!(status.success(), "cc failed for callback probe");
+    let mut dyn_plugin = DynClapPlugin::open(&clap_path, 0).expect("open callback probe");
+    assert_eq!(dyn_plugin.tail_samples(), 64);
+    assert!(dyn_plugin.pump_main_thread_callbacks());
+    assert!(!dyn_plugin.pump_main_thread_callbacks());
+    // Trait dispatch runs the same pump path.
+    assert!(!ClapProcessor::pump_main_thread_callbacks(&mut dyn_plugin));
+    drop(dyn_plugin);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// FX pool Clone + apply_modulated_params coverage
+// ============================================================================
+
+#[test]
+fn fx_pool_clone_and_apply_modulated_params_stock_and_studio() {
+    use sp16_audio::ActiveTrackFxPool;
+    use sp16_dsp::{FxParams, StockFxKind, StudioFxKind};
+
+    let mut pool = ActiveTrackFxPool::with_delay_buffer_count(4);
+    pool.set_transport_tempo(123.0, 0.25);
+    let r0 = RackId::ZERO;
+    let r1 = RackId::from_const(1);
+    let t0 = TrackId::ZERO;
+    pool.assign_slot(r0, t0, 0, StockFxKind::Delay).unwrap();
+    pool.assign_studio_slot(r0, t0, 1, StudioFxKind::Eq)
+        .unwrap();
+    pool.assign_studio_slot(r0, t0, 2, StudioFxKind::Compressor)
+        .unwrap();
+    pool.assign_slot(r1, t0, 0, StockFxKind::Filter).unwrap();
+
+    let base_delay = FxParams([0.2, 0.4, 0.5, 0.5, 0.5, 0.5]);
+    let base_comp = FxParams([0.2, 0.4, 0.5, 0.5, 0.5, 0.5]);
+    assert!(pool.set_slot_params(r0, t0, 0, base_delay));
+    assert!(pool.set_slot_params(r0, t0, 2, base_comp));
+    assert!(pool.set_slot_bypass(r0, t0, 2, true));
+
+    let cloned = pool.clone();
+    assert_eq!(cloned.active_count(), pool.active_count());
+    assert_eq!(cloned.last_eq_spectrum(), pool.last_eq_spectrum());
+    assert_eq!(cloned.slot_kind(r0, t0, 0), Some(StockFxKind::Delay));
+    assert_eq!(cloned.slot_kind(r1, t0, 0), Some(StockFxKind::Filter));
+    assert_eq!(cloned.slot_studio_kind(r0, t0, 1), Some(StudioFxKind::Eq));
+    assert_eq!(
+        cloned.slot_studio_kind(r0, t0, 2),
+        Some(StudioFxKind::Compressor)
+    );
+    assert_eq!(cloned.slot_params(r0, t0, 0), Some(base_delay));
+    assert_eq!(cloned.slot_bypassed(r0, t0, 2), Some(true));
+    assert!(format!("{pool:?}").contains("ActiveTrackFxPool"));
+    assert!(format!("{cloned:?}").contains("ActiveTrackFxPool"));
+
+    let snap_before = pool.slot_visual_snapshot(r0, t0, 0).unwrap();
+    pool.apply_modulated_params(r0, t0, 0, &[0.3, 0.25, 0.0, 0.0, 0.0, 0.0]);
+    assert_eq!(pool.slot_params(r0, t0, 0), Some(base_delay));
+    let snap_after = pool.slot_visual_snapshot(r0, t0, 0).unwrap();
+    assert_ne!(snap_before.delay_tap_ms, snap_after.delay_tap_ms);
+    assert_ne!(snap_before.delay_feedback, snap_after.delay_feedback);
+
+    // Studio EQ modulation clamps out-of-range deltas.
+    pool.apply_modulated_params(r0, t0, 1, &[2.0, -2.0, 0.5, 0.5, 0.5, 0.5]);
+    // Studio Compressor modulation changes the visual transfer curve.
+    assert!(pool.set_slot_bypass(r0, t0, 2, false));
+    let comp_before = pool.slot_visual_snapshot(r0, t0, 2).unwrap();
+    pool.apply_modulated_params(r0, t0, 2, &[0.5, 0.5, 0.0, 0.0, 0.0, 0.0]);
+    let comp_after = pool.slot_visual_snapshot(r0, t0, 2).unwrap();
+    assert_ne!(comp_before.comp_transfer, comp_after.comp_transfer);
+
+    // Empty/invalid slots are safe no-ops.
+    pool.apply_modulated_params(r1, t0, 1, &[0.1; 6]);
+    pool.apply_modulated_params(r1, t0, 9, &[0.1; 6]);
+
+    let mut left = [0.2f32; BLOCK_FRAMES];
+    let mut right = [-0.2f32; BLOCK_FRAMES];
+    pool.process_track_block(r0, t0, &mut left, &mut right);
+    assert!(left.iter().chain(right.iter()).all(|s| s.is_finite()));
+}
+
+// ============================================================================
+// RtRing / RetiredObject Debug formatting coverage
+// ============================================================================
+
+#[test]
+fn rt_ring_debug_formatting_and_retired_objects() {
+    use sp16_audio::disk_streamer::{DiskStreamSource, DiskStreamer};
+    use sp16_audio::{
+        ClapPluginKind, ClapSlotRuntime, FxSlotProcessor, RetiredObject, SampleBuffer,
+    };
+    use sp16_dsp::StockFxKind;
+    use sp16_seq::PatternData;
+
+    let ring = Arc::new(RtRing::<u8, 4>::new());
+    let dbg_ring = format!("{ring:?}");
+    assert!(dbg_ring.contains("RtRing"));
+    assert!(dbg_ring.contains("capacity: 4"));
+    let (mut producer, mut consumer) = Arc::clone(&ring).split();
+    assert!(format!("{producer:?}").contains("RtRingProducer"));
+    assert!(format!("{consumer:?}").contains("RtRingConsumer"));
+    assert!(producer.try_push(7).is_ok());
+    assert_eq!(consumer.try_pop(), Some(7));
+
+    let retired = [
+        RetiredObject::Sample(SampleBuffer::from_stereo(&[0.1, 0.2], &[0.3, 0.4])),
+        RetiredObject::Pattern(Box::new(PatternData::new())),
+        RetiredObject::ArrangerSections(Vec::new()),
+        RetiredObject::ClapSlot(ClapSlotRuntime::missing_placeholder(
+            "org.sp16.missing",
+            ClapPluginKind::Effect,
+            [0.0; 6],
+            Vec::new(),
+        )),
+        RetiredObject::FxProcessor(Box::new(FxSlotProcessor::new_stock(StockFxKind::Utility))),
+    ];
+    for obj in &retired {
+        let text = format!("{obj:?}");
+        assert!(text.contains("RetiredObject"));
+    }
+
+    let left: Arc<[f32]> = Arc::from(vec![0.0f32; 64].into_boxed_slice());
+    let right: Arc<[f32]> = Arc::from(vec![0.0f32; 64].into_boxed_slice());
+    let streamer = DiskStreamer::spawn(DiskStreamSource::MemoryStereo { left, right }, 256)
+        .expect("spawn memory streamer");
+    let ds_obj = RetiredObject::DiskStreamer(Box::new(streamer));
+    let ds_text = format!("{ds_obj:?}");
+    assert!(ds_text.contains("DiskStreamer"));
+    assert!(ds_text.contains("64"));
+}
+
+// ============================================================================
+// Engine eviction note-off release + focused FX visual fallback coverage
+// ============================================================================
+
+#[test]
+fn engine_release_evicted_note_offs_and_focused_fx_fallbacks() {
+    use sp16_audio::{
+        send_fx_target, track_fx_target, ClapSlotRuntime, ClapSynthOsc, MidiOutEvent, RtCommand,
+    };
+    use sp16_core::{FxSlotId, FxSlotTarget, SendBusId, StepIdx};
+    use sp16_dsp::{FxVisualSnapshot, StockFxKind, StudioFxKind};
+    use sp16_seq::{PatternData, StepEvent};
+
+    // Fill the 256-slot NoteOffScheduler to force evictions with packed & raw voice tags.
+    let mut engine = AudioEngine::new();
+    let sample = vec![0.4f32; 256];
+    engine
+        .load_track_sample_mono(RackId::ZERO, TrackId::ZERO, &sample)
+        .expect("load sample");
+    engine
+        .load_clap_instrument(
+            RackId::ZERO,
+            TrackId::ZERO,
+            ClapSlotRuntime::new(Box::new(ClapSynthOsc::new("org.test.evict.inst"))),
+        )
+        .expect("load clap instrument");
+
+    let mut pat = PatternData::new();
+    pat.set_length_steps(2);
+    let mut note = StepEvent::trigger(100);
+    note.gate_ticks = 7_680;
+    pat.set_step(StepIdx::from_const(0), note);
+    pat.set_step(StepIdx::from_const(1), note);
+    for r in 0..16u8 {
+        for t in 0..16u8 {
+            engine.set_pattern_data(RackId::clamped(r), TrackId::clamped(t), pat);
+        }
+    }
+    engine.apply_command(RtCommand::SetBpmX100(12_000));
+    engine.apply_command(RtCommand::Play);
+
+    let mut note_offs = 0u32;
+    let mut note_ons = 0u32;
+    let mut max_pending = 0usize;
+    for _ in 0..260 {
+        let _ = engine.process_block();
+        max_pending = max_pending.max(engine.note_off_scheduler.len());
+        while let Some(ev) = engine.pop_midi_out() {
+            match ev {
+                MidiOutEvent::NoteOn { .. } => note_ons += 1,
+                MidiOutEvent::NoteOff { .. } => note_offs += 1,
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        note_ons >= 256,
+        "expected saturated triggers, got {note_ons}"
+    );
+    assert_eq!(max_pending, 256, "scheduler should saturate at 256");
+    assert!(note_offs >= 1, "scheduler eviction must emit MIDI NoteOff");
+
+    // Focused FX visual snapshot fallback across all target variants.
+    let mut engine = AudioEngine::new();
+    let r0 = RackId::ZERO;
+    let t0 = TrackId::ZERO;
+    let track_target = track_fx_target(r0, t0, 0).expect("track target");
+    let track_empty = track_fx_target(r0, t0, 1).expect("empty track target");
+    let rack_target = FxSlotTarget::RackBus {
+        rack: r0,
+        slot: FxSlotId::new(0).expect("rack slot0"),
+    };
+    let rack_invalid = FxSlotTarget::RackBus {
+        rack: r0,
+        slot: FxSlotId::new(3).expect("rack slot3"),
+    };
+    let send_a_target = send_fx_target(0, 0).expect("send A slot0");
+    let send_b_target = send_fx_target(1, 0).expect("send B slot0");
+    let send_a_empty = send_fx_target(0, 1).expect("send A slot1");
+    let send_b_empty = send_fx_target(1, 1).expect("send B slot1");
+    let send_slot3 = FxSlotTarget::SendBus {
+        bus: SendBusId::new(0).expect("bus0"),
+        slot: FxSlotId::new(3).expect("slot3"),
+    };
+    let send_bus2 = FxSlotTarget::SendBus {
+        bus: SendBusId::new(2).expect("bus2"),
+        slot: FxSlotId::new(0).expect("slot0"),
+    };
+    let master_target = FxSlotTarget::Master {
+        slot: FxSlotId::new(0).expect("master slot0"),
+    };
+    let master_empty = FxSlotTarget::Master {
+        slot: FxSlotId::new(1).expect("master slot1"),
+    };
+
+    engine.assign_fx(track_target, StockFxKind::Delay).unwrap();
+    engine
+        .assign_studio_fx(rack_target, StudioFxKind::Compressor)
+        .unwrap();
+    engine
+        .assign_studio_fx(send_a_target, StudioFxKind::Compressor)
+        .unwrap();
+    engine
+        .assign_studio_fx(send_b_target, StudioFxKind::Compressor)
+        .unwrap();
+    engine
+        .assign_studio_fx(master_target, StudioFxKind::Compressor)
+        .unwrap();
+
+    for target in [send_a_target, send_b_target, master_target, rack_target] {
+        engine.apply_command(RtCommand::SetFocusedFxTarget(target));
+        let _ = engine.process_block();
+        assert!(
+            engine.last_telemetry().focused_fx_visual != FxVisualSnapshot::empty(),
+            "focused {target:?} should include live visual snapshot"
+        );
+    }
+    engine.apply_command(RtCommand::SetFocusedFxTarget(send_a_target));
+    let send_snap = engine.last_telemetry().focused_fx_visual;
+    engine.apply_command(RtCommand::SetFocusedFxTarget(rack_target));
+    let _ = engine.process_block();
+    let rack_snap = engine.last_telemetry().focused_fx_visual;
+    assert_ne!(rack_snap, FxVisualSnapshot::empty());
+
+    // Put Rack 0 to sleep while focused on Master, then exercise fallback arms.
+    engine.apply_command(RtCommand::SetFocusedFxTarget(master_target));
+    engine.apply_command(RtCommand::SetRackMute {
+        rack: r0,
+        muted: true,
+    });
+    for _ in 0..12 {
+        let _ = engine.process_block();
+    }
+
+    engine.apply_command(RtCommand::SetFocusedFxTarget(track_target));
+    let _ = engine.process_block();
+    let expected_track = engine
+        .track_fx
+        .slot_visual_snapshot(r0, t0, 0)
+        .expect("track fx snapshot");
+    assert_eq!(engine.last_telemetry().focused_fx_visual, expected_track);
+
+    engine.apply_command(RtCommand::SetFocusedFxTarget(rack_target));
+    let _ = engine.process_block();
+    assert_eq!(engine.last_telemetry().focused_fx_visual, rack_snap);
+
+    let stable = engine.last_telemetry().focused_fx_visual;
+    for target in [
+        track_empty,
+        rack_invalid,
+        send_a_empty,
+        send_b_empty,
+        send_slot3,
+        send_bus2,
+        master_empty,
+    ] {
+        engine.apply_command(RtCommand::SetFocusedFxTarget(target));
+        let _ = engine.process_block();
+        assert_eq!(
+            engine.last_telemetry().focused_fx_visual,
+            stable,
+            "empty/invalid focused target {target:?} must not overwrite snapshot"
+        );
+    }
+    // Sanity: active send visual snapshot was observed and non-empty.
+    assert_ne!(send_snap, FxVisualSnapshot::empty());
+}
