@@ -764,3 +764,245 @@ fn fork_join_inline_vs_parallel_parity_and_threshold() {
     let stats = pool2.stats();
     assert!(stats.total_dispatches >= 1);
 }
+
+#[test]
+fn sample_io_wav_roundtrip_all_depths_resample_extended80_and_writer() {
+    use sp16_audio::{
+        decode_aiff_bytes, decode_audio_bytes, decode_audio_file, decode_extended_80,
+        decode_flac_bytes, decode_wav_bytes, encode_extended_80, encode_wav_stereo_bytes,
+        flac_crc16, flac_crc8, resample_kaiser_sinc, resample_kaiser_sinc_to_44k1, WavBitDepth,
+        WavFileWriter,
+    };
+
+    let frames = 256;
+    let left: Vec<f32> = (0..frames)
+        .map(|i| (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 44_100.0).sin() * 0.5)
+        .collect();
+    let right: Vec<f32> = (0..frames)
+        .map(|i| (2.0 * std::f32::consts::PI * 880.0 * (i as f32) / 44_100.0).cos() * 0.35)
+        .collect();
+
+    for depth in [WavBitDepth::Pcm16, WavBitDepth::Pcm24, WavBitDepth::Float32] {
+        let wav = encode_wav_stereo_bytes(&left, &right, 44_100, depth);
+        let dec = decode_audio_bytes(&wav).expect("decode encoded wav");
+        assert_eq!(dec.sample_rate, 44_100);
+        assert_eq!(dec.left.len(), frames);
+        assert_eq!(dec.right.len(), frames);
+        let dec2 = decode_wav_bytes(&wav).expect("decode_wav_bytes");
+        assert_eq!(dec2.left.len(), frames);
+        let max_err = left
+            .iter()
+            .zip(dec.left.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 0.01, "depth={depth:?} err={max_err}");
+    }
+
+    // WavFileWriter roundtrip to temp file + decode_audio_file
+    let tmp = std::env::temp_dir().join(format!("sp16_audio_cov_{}.wav", std::process::id()));
+    let mut writer = WavFileWriter::create(&tmp, 44_100, WavBitDepth::Pcm24).expect("create wav");
+    let written = writer
+        .write_stereo_block(&left, &right)
+        .expect("write stereo block");
+    assert_eq!(written, frames);
+    writer.finalize().expect("finalize wav");
+    let from_disk = decode_audio_file(&tmp).expect("decode_audio_file");
+    assert_eq!(from_disk.left.len(), frames);
+    let _ = std::fs::remove_file(&tmp);
+
+    // Resampler 48k -> 44.1k, 96k -> 44.1k, 22.05k -> 44.1k, identity 44.1k
+    let r48 = resample_kaiser_sinc(&left, 48_000, 44_100);
+    assert!(!r48.is_empty());
+    let r96 = resample_kaiser_sinc(&left, 96_000, 44_100);
+    assert!(!r96.is_empty());
+    let r22 = resample_kaiser_sinc(&left, 22_050, 44_100);
+    assert!(r22.len() > left.len());
+    let (sl, sr) = resample_kaiser_sinc_to_44k1(&left, &right, 48_000);
+    assert_eq!(sl.len(), sr.len());
+    assert!(!sl.is_empty());
+
+    // 80-bit extended float (AIFF sample rate) roundtrip
+    for sr_val in [0.0, 22_050.0, 44_100.0, 48_000.0, 96_000.0] {
+        let enc = encode_extended_80(sr_val);
+        let dec = decode_extended_80(&enc);
+        assert!((dec - sr_val).abs() < 1e-3, "sr={sr_val} dec={dec}");
+    }
+
+    // FLAC CRC helpers + error paths on malformed headers
+    assert_ne!(flac_crc8(b"fLaC\x00\x00\x00\x22"), 0);
+    assert_ne!(flac_crc16(b"SP16LIVE-FLAC-TEST"), 0);
+    assert!(decode_audio_bytes(b"").is_err());
+    assert!(decode_audio_bytes(b"NOT_AUDIO_MAGIC").is_err());
+    assert!(decode_wav_bytes(b"RIFF\x00\x00\x00\x00WAVE").is_err());
+    assert!(decode_aiff_bytes(b"FORM\x00\x00\x00\x00AIFF").is_err());
+    assert!(decode_flac_bytes(b"fLaC\x00").is_err());
+}
+
+#[test]
+fn fx_pool_delay_pool_and_studio_processors_cover_lifecycle() {
+    use sp16_audio::{ActiveTrackFxPool, BusFxSlot, DelayBufferPool, FxSlotProcessor};
+    use sp16_dsp::{DelayMode, FxParams, StockFxKind, StudioFxKind, TempoDivision};
+
+    let dpool = DelayBufferPool::new(4);
+    assert_eq!(dpool.capacity(), 4);
+    let idx0 = dpool.acquire().expect("acquire 0");
+    let idx1 = dpool.acquire().expect("acquire 1");
+    assert_ne!(idx0, idx1);
+    dpool.with_buffer_lockfree(idx0, |_buf| {});
+    dpool.reset_all();
+    dpool.release(idx0);
+    dpool.release(idx1);
+
+    // Exercise all StudioFxKind variants via FxSlotProcessor
+    let mut l = [0.25f32; BLOCK_FRAMES];
+    let mut r = [-0.25f32; BLOCK_FRAMES];
+    for kind in [
+        StudioFxKind::Eq,
+        StudioFxKind::Compressor,
+        StudioFxKind::Ducker,
+        StudioFxKind::MultiDelay,
+        StudioFxKind::MultiReverb,
+        StudioFxKind::Saturator,
+    ] {
+        let mut proc = FxSlotProcessor::new_studio(kind);
+        proc.set_eq_spectrum_enabled(true);
+        proc.set_comp_lookahead_ms(2.0);
+        proc.set_delay_mode(DelayMode::Tape);
+        proc.sync_tempo(125.0, 0.25, true, TempoDivision::Quarter);
+        proc.process_block_full(&mut l, &mut r, None, None);
+        let snap = proc.visual_snapshot();
+        let _ = snap;
+        assert!(l.iter().all(|s| s.is_finite()));
+        assert!(r.iter().all(|s| s.is_finite()));
+    }
+
+    // ActiveTrackFxPool & BusFxSlot
+    let mut tpool = ActiveTrackFxPool::with_delay_buffer_count(4);
+    tpool.set_transport_tempo(128.0, 0.5);
+    let rack = RackId::from_const(0);
+    let track = TrackId::from_const(0);
+    assert!(tpool.slot_kind(rack, track, 0).is_none());
+    assert!(tpool.slot_studio_kind(rack, track, 0).is_none());
+    assert!(!tpool.slot_has_4s_delay_buffer(rack, track, 0));
+
+    let mut bus_slot = BusFxSlot::new_preallocated();
+    bus_slot.assign(StockFxKind::Delay);
+    bus_slot.set_params(FxParams::default());
+    bus_slot.sync_tempo(120.0, 0.0);
+    bus_slot.process_block(&mut l, &mut r);
+    bus_slot.set_bypass(true);
+    bus_slot.process_block(&mut l, &mut r);
+    bus_slot.remove();
+}
+
+#[test]
+fn engine_comprehensive_rt_commands_routes_stretch_and_prophet6() {
+    use sp16_audio::{AudioEngine, OutputRoute, Prophet6Owner, RtCommand, StretchMode};
+    use sp16_dsp::SvfMode;
+
+    let mut engine = AudioEngine::new();
+    let rack = RackId::from_const(0);
+    let track = TrackId::from_const(0);
+    let sample: Vec<f32> = (0..1024)
+        .map(|i| (2.0 * std::f32::consts::PI * 330.0 * (i as f32) / 44_100.0).sin() * 0.4)
+        .collect();
+    engine
+        .load_track_sample_mono(rack, track, &sample)
+        .expect("load mono");
+
+    engine.apply_command(RtCommand::SetBpmX100(13_200));
+    engine.apply_command(RtCommand::Play);
+    engine.apply_command(RtCommand::SetMasterGain { gain: 0.95 });
+    engine.apply_command(RtCommand::SetRackGain { rack, gain: 0.9 });
+    engine.apply_command(RtCommand::SetRackSends {
+        rack,
+        send_a: 0.25,
+        send_b: 0.15,
+    });
+    engine.apply_command(RtCommand::SetTrackGain {
+        rack,
+        track,
+        gain: 0.85,
+    });
+    engine.apply_command(RtCommand::SetTrackPan {
+        rack,
+        track,
+        pan: -0.25,
+    });
+    engine.apply_command(RtCommand::SetTrackSends {
+        rack,
+        track,
+        send_a: 0.3,
+        send_b: 0.2,
+    });
+    engine.apply_command(RtCommand::SetTrackFilter {
+        rack,
+        track,
+        mode: SvfMode::LowPass,
+        cutoff_hz: 2_400.0,
+        resonance: 0.35,
+    });
+    engine.apply_command(RtCommand::SetTrackChokeGroup {
+        rack,
+        track,
+        group: 1,
+    });
+
+    for mode in [
+        StretchMode::Off,
+        StretchMode::Wsola,
+        StretchMode::Pvoc,
+        StretchMode::MasterTempo,
+    ] {
+        engine.apply_command(RtCommand::SetTrackStretch {
+            rack,
+            track,
+            mode,
+            ratio: 1.0,
+        });
+        engine.apply_command(RtCommand::TriggerTrack {
+            rack,
+            track,
+            velocity: 110,
+            pitch_semitones: 0,
+            sample_offset: 0,
+        });
+        let out = engine.process_block();
+        assert!(out.main_l.iter().all(|s| s.is_finite()));
+    }
+
+    for route in [
+        OutputRoute::Main,
+        OutputRoute::Out12,
+        OutputRoute::Out34,
+        OutputRoute::Out56,
+        OutputRoute::Out78,
+        OutputRoute::Cue,
+    ] {
+        engine.apply_command(RtCommand::SetTrackOutputRoute { rack, track, route });
+        let out = engine.process_block();
+        assert!(out.main_r.iter().all(|s| s.is_finite()));
+    }
+
+    // Prophet-6 owner & bypass
+    engine.apply_command(RtCommand::ClaimProphet6(Prophet6Owner::Master));
+    engine.apply_command(RtCommand::SetProphet6Bypass(false));
+    engine.apply_command(RtCommand::SetProphet6Drive(0.4));
+    let _ = engine.process_block();
+    engine.apply_command(RtCommand::ClaimProphet6(Prophet6Owner::Rack(rack)));
+    let _ = engine.process_block();
+    engine.apply_command(RtCommand::ClaimProphet6(Prophet6Owner::Track(rack, track)));
+    let _ = engine.process_block();
+    engine.apply_command(RtCommand::ReleaseProphet6);
+
+    // Rack solo/mute & track release
+    engine.apply_command(RtCommand::SetRackSolo { rack, solo: true });
+    let _ = engine.process_block();
+    engine.apply_command(RtCommand::SetRackSolo { rack, solo: false });
+    engine.apply_command(RtCommand::SetRackMute { rack, muted: true });
+    let _ = engine.process_block();
+    engine.apply_command(RtCommand::SetRackMute { rack, muted: false });
+    engine.apply_command(RtCommand::ReleaseTrack { rack, track });
+    engine.apply_command(RtCommand::Stop);
+    let _ = engine.process_block();
+}
