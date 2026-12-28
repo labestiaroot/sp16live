@@ -1165,3 +1165,629 @@ fn telemetry_and_net_helpers() {
     let ui2 = agg.build(&rt2, &model);
     assert_eq!(ui2.bar, 1);
 }
+
+fn write_ola_wav(path: &std::path::Path, frames: usize) {
+    let data_len = (frames * 2) as u32;
+    let mut bytes = Vec::with_capacity(44 + frames * 2);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36u32 + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&44_100u32.to_le_bytes());
+    bytes.extend_from_slice(&(44_100u32 * 2).to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    for i in 0..frames {
+        let sample = if i % 2 == 0 { 8_000i16 } else { -8_000i16 };
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    let _ = std::fs::write(path, bytes);
+}
+
+#[test]
+fn live_browser_selection_loads_starter_files_preview_and_missing_fallbacks() {
+    let base = tmp_dir("browser_audio");
+    let samples = base.join("samples");
+    assert!(std::fs::create_dir_all(&samples).is_ok());
+    write_ola_wav(&samples.join("hit.wav"), 128);
+    assert!(std::fs::write(samples.join("bad.wav"), b"not a wav").is_ok());
+
+    let rack = RackId::from_const(1);
+    let track = TrackId::from_const(2);
+    let budget = Arc::new(MemoryBudget::new());
+
+    // Empty selection and directory selection are ignored cleanly.
+    let mut model = AppModel::new();
+    let ctrl = AudioControlChannel::new();
+    let mut streamers = BTreeMap::new();
+    load_browser_selection_into_audio(&base, &mut model, &budget, &ctrl, &mut streamers, false);
+    model.dispatch(Command::SetBrowserEntries(vec![
+        sp16_model::BrowserEntry::dir("drums", "DRUMS"),
+    ]));
+    load_browser_selection_into_audio(&base, &mut model, &budget, &ctrl, &mut streamers, false);
+
+    // Embedded starter-kit sample load updates wave editor + assigns track slot.
+    let starter_id = STARTER_KIT_SPECS[0].sample_id.to_owned();
+    let starter_frames = synthesize_starter_pad(0).frame_count;
+    model.dispatch(Command::OpenSampleBrowser { rack, track });
+    model.dispatch(Command::SetBrowserEntries(vec![
+        sp16_model::BrowserEntry::sample(starter_id, "KICK", 400, 44_100, 2),
+    ]));
+    load_browser_selection_into_audio(&base, &mut model, &budget, &ctrl, &mut streamers, false);
+    let mut engine = AudioEngine::new();
+    ctrl.drain_into(&mut engine);
+    let expected_slot = (rack.index() * TRACK_COUNT + track.index()) as u16;
+    assert_eq!(
+        engine.track_config(rack, track).sample_slot,
+        Some(expected_slot)
+    );
+    assert_eq!(model.wave_edit().total_frames, starter_frames);
+    assert!(!model.wave_edit().waveform_peaks.is_empty());
+
+    // Starter preview triggers preview slot without permanently assigning target.
+    let preview_model = &mut AppModel::new();
+    let preview_rack = RackId::ZERO;
+    let preview_track = TrackId::from_const(1);
+    preview_model.dispatch(Command::OpenSampleBrowser {
+        rack: preview_rack,
+        track: preview_track,
+    });
+    preview_model.dispatch(Command::SetBrowserEntries(vec![
+        sp16_model::BrowserEntry::sample(STARTER_KIT_SPECS[1].sample_id, "SNARE", 400, 44_100, 2),
+    ]));
+    let preview_ctrl = AudioControlChannel::new();
+    load_browser_selection_into_audio(
+        &base,
+        preview_model,
+        &budget,
+        &preview_ctrl,
+        &mut streamers,
+        true,
+    );
+    let mut preview_engine = AudioEngine::new();
+    preview_engine.apply_command(RtCommand::SetTrackSampleSlot {
+        rack: preview_rack,
+        track: preview_track,
+        sample_slot: Some(42),
+    });
+    preview_ctrl.drain_into(&mut preview_engine);
+    assert_eq!(
+        preview_engine
+            .track_config(preview_rack, preview_track)
+            .sample_slot,
+        Some(42)
+    );
+
+    // Filesystem WAV load into audio engine.
+    let mut file_model = AppModel::new();
+    let file_rack = RackId::ZERO;
+    let file_track = TrackId::from_const(3);
+    file_model.dispatch(Command::OpenSampleBrowser {
+        rack: file_rack,
+        track: file_track,
+    });
+    file_model.dispatch(Command::SetBrowserEntries(vec![
+        sp16_model::BrowserEntry::sample("hit.wav", "HIT.WAV", 100, 44_100, 1),
+    ]));
+    let file_ctrl = AudioControlChannel::new();
+    load_browser_selection_into_audio(
+        &base,
+        &mut file_model,
+        &budget,
+        &file_ctrl,
+        &mut streamers,
+        false,
+    );
+    let mut file_engine = AudioEngine::new();
+    file_engine.apply_command(RtCommand::SetTrackSampleSlot {
+        rack: file_rack,
+        track: file_track,
+        sample_slot: Some(77),
+    });
+    file_ctrl.drain_into(&mut file_engine);
+    assert_eq!(
+        file_engine.track_config(file_rack, file_track).sample_slot,
+        Some(file_track.index() as u16)
+    );
+    assert!(file_model.wave_edit().total_frames > 0);
+    assert!(!file_model.wave_edit().waveform_peaks.is_empty());
+
+    // Preview-only filesystem WAV load leaves the track unassigned.
+    let preview_file_model = &mut AppModel::new();
+    preview_file_model.dispatch(Command::OpenSampleBrowser {
+        rack: preview_rack,
+        track: preview_track,
+    });
+    preview_file_model.dispatch(Command::SetBrowserEntries(vec![
+        sp16_model::BrowserEntry::sample("hit.wav", "HIT.WAV", 100, 44_100, 1),
+    ]));
+    let preview_file_ctrl = AudioControlChannel::new();
+    load_browser_selection_into_audio(
+        &base,
+        preview_file_model,
+        &budget,
+        &preview_file_ctrl,
+        &mut streamers,
+        true,
+    );
+    let mut preview_file_engine = AudioEngine::new();
+    preview_file_engine.apply_command(RtCommand::SetTrackSampleSlot {
+        rack: preview_rack,
+        track: preview_track,
+        sample_slot: Some(42),
+    });
+    preview_file_ctrl.drain_into(&mut preview_file_engine);
+    assert_eq!(
+        preview_file_engine
+            .track_config(preview_rack, preview_track)
+            .sample_slot,
+        Some(42)
+    );
+
+    // Missing, invalid, and traversal-unsafe files fail closed without audio insert.
+    for (bad_id, bad_name) in [
+        ("missing.wav", "MISSING.WAV"),
+        ("bad.wav", "BAD.WAV"),
+        ("../escape.wav", "ESCAPE.WAV"),
+    ] {
+        let mut bad_model = AppModel::new();
+        let bad_track = TrackId::ZERO;
+        bad_model.dispatch(Command::OpenSampleBrowser {
+            rack: RackId::ZERO,
+            track: bad_track,
+        });
+        bad_model.dispatch(Command::SetBrowserEntries(vec![
+            sp16_model::BrowserEntry::sample(bad_id, bad_name, 10, 44_100, 1),
+        ]));
+        let bad_ctrl = AudioControlChannel::new();
+        load_browser_selection_into_audio(
+            &base,
+            &mut bad_model,
+            &budget,
+            &bad_ctrl,
+            &mut streamers,
+            false,
+        );
+        let mut bad_engine = AudioEngine::new();
+        bad_engine.apply_command(RtCommand::SetTrackSampleSlot {
+            rack: RackId::ZERO,
+            track: bad_track,
+            sample_slot: Some(55),
+        });
+        bad_ctrl.drain_into(&mut bad_engine);
+        assert_eq!(
+            bad_engine.track_config(RackId::ZERO, bad_track).sample_slot,
+            Some(55)
+        );
+        assert_eq!(bad_model.wave_edit().total_frames, 0);
+    }
+
+    assert!(streamers.is_empty());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn live_preset_save_as_covers_empty_invalid_success_and_clap_state() {
+    let base = tmp_dir("preset_save_as");
+    let mut model = AppModel::new();
+    let mut ui_state = UiState::new();
+
+    // Out-of-range target returns silently.
+    let invalid_target = FxSlotTarget::Master { slot: 99 };
+    finish_live_preset_save_as(&base, &mut model, &mut ui_state, invalid_target, "Ignored");
+    assert!(ui_state.toast_message.is_none());
+
+    // Empty slot surfaces NO FX IN SLOT.
+    let target = FxSlotTarget::Track {
+        rack: RackId::ZERO,
+        track: TrackId::ZERO,
+        slot: 0,
+    };
+    finish_live_preset_save_as(&base, &mut model, &mut ui_state, target, "Empty");
+    assert_eq!(ui_state.toast_message.as_deref(), Some("NO FX IN SLOT"));
+    assert_eq!(ui_state.toast_kind, 2);
+
+    // Valid stock FX save refreshes preset list + toast.
+    model.dispatch(Command::AssignFxSlot {
+        target,
+        descriptor: FxDescriptorId::STOCK_FILTER,
+    });
+    model.dispatch(Command::SetFxSlotParam {
+        target,
+        param_idx: 0,
+        value: 0.75,
+    });
+    finish_live_preset_save_as(&base, &mut model, &mut ui_state, target, "Warm Pad");
+    assert_eq!(
+        ui_state.toast_message.as_deref(),
+        Some("PRESET SAVED: Warm Pad")
+    );
+    assert_eq!(ui_state.toast_kind, 1);
+    assert_eq!(model.fx_presets().len(), 1);
+    assert_eq!(model.fx_presets()[0].name, "Warm Pad");
+
+    // Empty and whitespace-only names fail preset encoding cleanly.
+    for bad_name in ["", "   "] {
+        finish_live_preset_save_as(&base, &mut model, &mut ui_state, target, bad_name);
+        assert_eq!(
+            ui_state.toast_message.as_deref(),
+            Some("PRESET SAVE FAILED")
+        );
+        assert_eq!(ui_state.toast_kind, 3);
+    }
+
+    // CLAP slot preset carries plugin_id + opaque state through save/load.
+    let clap_target = FxSlotTarget::Track {
+        rack: RackId::ZERO,
+        track: TrackId::from_const(1),
+        slot: 0,
+    };
+    let opaque = vec![0xDE, 0xAD, 0xBE, 0xEF];
+    model.dispatch(Command::SetClapSlotOpaqueState {
+        target: clap_target,
+        plugin_id: "org.sp16live.test.fx".to_owned(),
+        state: opaque.clone(),
+        missing: false,
+    });
+    finish_live_preset_save_as(&base, &mut model, &mut ui_state, clap_target, "Clap State");
+    assert_eq!(
+        ui_state.toast_message.as_deref(),
+        Some("PRESET SAVED: Clap State")
+    );
+    let clap_id = model
+        .clap_slot(clap_target)
+        .map(|c| c.plugin_id.clone())
+        .unwrap_or_default();
+    let expected_desc = sp16_model::clap_descriptor_id(&clap_id).raw().to_string();
+    let preset_path = base
+        .join("presets")
+        .join("fx")
+        .join(expected_desc)
+        .join("Clap_State.preset");
+    assert!(preset_path.is_file());
+    let loaded = sp16_model::PresetStore::load_preset(&preset_path);
+    assert!(loaded.is_ok());
+    if let Ok(preset) = loaded {
+        assert_eq!(preset.plugin_id.as_deref(), Some("org.sp16live.test.fx"));
+        assert_eq!(preset.opaque_state, opaque);
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn live_tempo_feedback_covers_tap_clamps_feedback_and_clearing() {
+    let mut model = AppModel::new();
+    let mut ui_state = UiState::new();
+    let mut last_tap_ms = None;
+
+    // First tap arms and asks for another tap.
+    apply_live_tempo_feedback(
+        Some(&UiMsg::TapTempo),
+        &mut model,
+        &mut ui_state,
+        1_000,
+        &mut last_tap_ms,
+    );
+    assert_eq!(last_tap_ms, Some(1_000));
+    assert_eq!(
+        ui_state.toast_message.as_deref(),
+        Some("TAP TEMPO · TAP AGAIN")
+    );
+    assert_eq!(ui_state.toast_kind, 0);
+
+    // 500 ms interval -> 120.00 BPM feedback into store + toast.
+    apply_live_tempo_feedback(
+        Some(&UiMsg::TapTempo),
+        &mut model,
+        &mut ui_state,
+        1_500,
+        &mut last_tap_ms,
+    );
+    assert_eq!(model.bpm_x100(), 12_000);
+    assert_eq!(
+        ui_state.toast_message.as_deref(),
+        Some("TAP TEMPO · 120.0 BPM")
+    );
+    assert_eq!(ui_state.toast_kind, 1);
+
+    // Too-short interval rejects update and keeps last tap timestamp.
+    apply_live_tempo_feedback(
+        Some(&UiMsg::TapTempo),
+        &mut model,
+        &mut ui_state,
+        1_600,
+        &mut last_tap_ms,
+    );
+    assert_eq!(model.bpm_x100(), 12_000);
+    assert_eq!(
+        ui_state.toast_message.as_deref(),
+        Some("TAP TEMPO · TAP AGAIN")
+    );
+    assert_eq!(last_tap_ms, Some(1_600));
+
+    // Fastest valid tap (200 ms -> 300.0 BPM) and slowest (2000 ms -> 30.0 BPM).
+    apply_live_tempo_feedback(
+        Some(&UiMsg::TapTempo),
+        &mut model,
+        &mut ui_state,
+        1_800,
+        &mut last_tap_ms,
+    );
+    assert_eq!(model.bpm_x100(), 30_000);
+    assert_eq!(
+        ui_state.toast_message.as_deref(),
+        Some("TAP TEMPO · 300.0 BPM")
+    );
+    apply_live_tempo_feedback(
+        Some(&UiMsg::TapTempo),
+        &mut model,
+        &mut ui_state,
+        3_800,
+        &mut last_tap_ms,
+    );
+    assert_eq!(model.bpm_x100(), 3_000);
+    assert_eq!(
+        ui_state.toast_message.as_deref(),
+        Some("TAP TEMPO · 30.0 BPM")
+    );
+
+    // Too-slow interval leaves BPM untouched.
+    apply_live_tempo_feedback(
+        Some(&UiMsg::TapTempo),
+        &mut model,
+        &mut ui_state,
+        6_000,
+        &mut last_tap_ms,
+    );
+    assert_eq!(model.bpm_x100(), 3_000);
+    assert_eq!(last_tap_ms, Some(6_000));
+
+    // Adjust/Set BPM messages clear tap tracking; unrelated messages do not.
+    apply_live_tempo_feedback(None, &mut model, &mut ui_state, 6_100, &mut last_tap_ms);
+    assert_eq!(last_tap_ms, Some(6_000));
+    apply_live_tempo_feedback(
+        Some(&UiMsg::AdjustBpm(100)),
+        &mut model,
+        &mut ui_state,
+        6_200,
+        &mut last_tap_ms,
+    );
+    assert_eq!(last_tap_ms, None);
+    last_tap_ms = Some(7_000);
+    apply_live_tempo_feedback(
+        Some(&UiMsg::SetBpmX100(12_500)),
+        &mut model,
+        &mut ui_state,
+        7_100,
+        &mut last_tap_ms,
+    );
+    assert_eq!(last_tap_ms, None);
+
+    // Store clamps direct extreme BPM dispatch to 20..300 BPM.
+    model.dispatch(Command::SetBpmX100(500));
+    assert_eq!(model.bpm_x100(), 2_000);
+    model.dispatch(Command::SetBpmX100(60_000));
+    assert_eq!(model.bpm_x100(), 30_000);
+}
+
+fn offline_cfg(
+    mode: RenderMode,
+    bit_depth: RenderBitDepth,
+    tail_mode: RenderTailMode,
+) -> sp16_model::OfflineRenderConfig {
+    sp16_model::OfflineRenderConfig {
+        bit_depth,
+        mode,
+        tail_mode,
+        normalize: true,
+        start_bar: 1,
+        end_bar: 1,
+        output_name: "ola_render".to_owned(),
+        active: false,
+        progress_pct: 0,
+    }
+}
+
+#[test]
+fn offline_render_inner_covers_error_short_bar_and_all_mode_branches() {
+    let base = tmp_dir("offline_inner");
+
+    // Error path: renders path is a regular file so create_dir_all fails.
+    let err_dir = base.join("err_data");
+    assert!(std::fs::create_dir_all(&err_dir).is_ok());
+    assert!(std::fs::write(err_dir.join("renders"), b"block").is_ok());
+    let budget = Arc::new(MemoryBudget::new());
+    let mut err_model = AppModel::new();
+    let err = execute_offline_render_inner(&err_dir, &mut err_model, &budget);
+    assert!(err.is_err());
+    assert!(err
+        .err()
+        .is_some_and(|msg| msg.contains("create renders dir failed")));
+
+    // MasterMix + Pcm16 + CutAtEnd, short 1-bar render into tempdir.
+    let mm_dir = base.join("master");
+    assert!(std::fs::create_dir_all(&mm_dir).is_ok());
+    let mut mm_model = AppModel::new();
+    mm_model.dispatch(Command::SetBpmX100(30_000));
+    mm_model.dispatch(Command::SetOfflineRenderConfig(offline_cfg(
+        RenderMode::MasterMix,
+        RenderBitDepth::Pcm16,
+        RenderTailMode::CutAtEnd,
+    )));
+    let mm_res = execute_offline_render_inner(&mm_dir, &mut mm_model, &budget);
+    assert!(mm_res.is_ok(), "master render failed: {mm_res:?}");
+    if let Ok(path) = mm_res {
+        assert!(path.is_file());
+        assert!(path.starts_with(mm_dir.join("renders")));
+        assert!(path.to_string_lossy().contains("master"));
+    }
+
+    // RackStems + Pcm24 + LeaveTail; mute all racks except rack 0 for speed.
+    let stems_dir = base.join("rack_stems");
+    assert!(std::fs::create_dir_all(&stems_dir).is_ok());
+    let mut stems_model = AppModel::new();
+    stems_model.dispatch(Command::SetBpmX100(30_000));
+    for r in 1..RACK_COUNT {
+        stems_model.dispatch(Command::RackMute {
+            rack: RackId::from_const(r as u8),
+            muted: true,
+        });
+    }
+    stems_model.dispatch(Command::SetOfflineRenderConfig(offline_cfg(
+        RenderMode::RackStems,
+        RenderBitDepth::Pcm24,
+        RenderTailMode::LeaveTail { max_tail_secs: 1 },
+    )));
+    let stems_res = execute_offline_render_inner(&stems_dir, &mut stems_model, &budget);
+    assert!(stems_res.is_ok(), "rack stems render failed: {stems_res:?}");
+    if let Ok(path) = stems_res {
+        assert!(path.is_file());
+        assert!(path.starts_with(stems_dir.join("renders")));
+    }
+
+    // TrackStems + Float32 + WrapAround covers remaining enum branches.
+    let track_dir = base.join("track_stems");
+    assert!(std::fs::create_dir_all(&track_dir).is_ok());
+    let mut track_model = AppModel::new();
+    track_model.dispatch(Command::SetBpmX100(30_000));
+    track_model.dispatch(Command::SetOfflineRenderConfig(offline_cfg(
+        RenderMode::TrackStems,
+        RenderBitDepth::Float32,
+        RenderTailMode::WrapAround,
+    )));
+    let track_res = execute_offline_render_inner(&track_dir, &mut track_model, &budget);
+    assert!(
+        track_res.is_ok(),
+        "track stems render failed: {track_res:?}"
+    );
+    if let Ok(path) = track_res {
+        assert!(path.is_file());
+        assert!(path.starts_with(track_dir.join("renders")));
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn discover_eth0_ipv4_returns_valid_non_loopback_address() {
+    let ip = discover_eth0_ipv4();
+    assert_ne!(ip, [0, 0, 0, 0]);
+    assert_ne!(ip, [127, 0, 0, 1]);
+    assert_eq!(ip.len(), 4);
+    assert!(ip[1] != 0 || ip[2] != 0 || ip[3] != 0);
+}
+
+#[test]
+fn handle_ui_effects_covers_offline_render_success_export_failure_and_exit() {
+    let base = tmp_dir("ui_effects_extra");
+    let data_dir = base.join("data");
+    let config_dir = data_dir.join("config");
+    let projects_dir = data_dir.join("projects");
+    let plugins_dir = data_dir.join("plugins");
+    let samples_dir = data_dir.join("samples");
+    assert!(std::fs::create_dir_all(&config_dir).is_ok());
+    assert!(std::fs::create_dir_all(&projects_dir).is_ok());
+    assert!(std::fs::create_dir_all(&plugins_dir).is_ok());
+    assert!(std::fs::create_dir_all(&samples_dir).is_ok());
+    let config_path = config_dir.join("sp16live.cbor");
+
+    let mut model = AppModel::new();
+    model.dispatch(Command::SetBpmX100(30_000));
+    model.dispatch(Command::SetOfflineRenderConfig(offline_cfg(
+        RenderMode::MasterMix,
+        RenderBitDepth::Pcm16,
+        RenderTailMode::CutAtEnd,
+    )));
+    let mut ui_state = UiState::new();
+    let atomic_fs = AtomicFs::new();
+    let budget = Arc::new(MemoryBudget::new());
+    let ui_audio_ring = RtRing::<RtCommand, 256>::new();
+    let shared_touch_cal = Mutex::new(TouchCalibration::factory_default());
+    let mut clap_registry: BTreeMap<FxDescriptorId, DiscoveredClapPlugin> = BTreeMap::new();
+    let mut clap_ledger = ClapQuarantineLedger::new();
+    let mut pending_exit: Option<&'static str> = None;
+
+    let fx = UiEffects {
+        write_next_target: Some("poweroff"),
+        save_config: true,
+        request_clap_rescan: true,
+        request_offline_render: true,
+        request_prj_export: true,
+        ..UiEffects::default()
+    };
+    handle_ui_effects(
+        fx,
+        &data_dir,
+        &config_path,
+        &projects_dir,
+        &plugins_dir,
+        &mut model,
+        &mut ui_state,
+        &atomic_fs,
+        &budget,
+        &ui_audio_ring,
+        &shared_touch_cal,
+        &mut clap_registry,
+        &mut clap_ledger,
+        &mut pending_exit,
+        true,
+    );
+    assert_eq!(pending_exit, Some("poweroff"));
+    assert!(config_path.is_file());
+    assert!(ui_state
+        .toast_message
+        .as_deref()
+        .is_some_and(|t| t.starts_with("RENDERED:")));
+    assert_eq!(ui_state.toast_kind, 1);
+    assert!(data_dir.join("renders").is_dir());
+
+    // Export failure branch: projects path is a regular file, so both exports fail.
+    let fail_base = tmp_dir("ui_effects_export_fail");
+    let fail_data = fail_base.join("data");
+    assert!(std::fs::create_dir_all(&fail_data).is_ok());
+    let fail_projects = fail_base.join("projects_as_file");
+    assert!(std::fs::write(&fail_projects, b"block").is_ok());
+    let mut fail_model = AppModel::new();
+    let mut fail_ui = UiState::new();
+    let fail_atomic = AtomicFs::new();
+    let fail_budget = Arc::new(MemoryBudget::new());
+    let fail_ring = RtRing::<RtCommand, 256>::new();
+    let fail_touch = Mutex::new(TouchCalibration::factory_default());
+    let mut fail_registry: BTreeMap<FxDescriptorId, DiscoveredClapPlugin> = BTreeMap::new();
+    let mut fail_ledger = ClapQuarantineLedger::new();
+    let mut fail_exit: Option<&'static str> = None;
+    handle_ui_effects(
+        UiEffects {
+            request_prj_export: true,
+            ..UiEffects::default()
+        },
+        &fail_data,
+        &fail_data.join("config").join("sp16live.cbor"),
+        &fail_projects,
+        &fail_data.join("plugins"),
+        &mut fail_model,
+        &mut fail_ui,
+        &fail_atomic,
+        &fail_budget,
+        &fail_ring,
+        &fail_touch,
+        &mut fail_registry,
+        &mut fail_ledger,
+        &mut fail_exit,
+        true,
+    );
+    assert!(fail_ui
+        .toast_message
+        .as_deref()
+        .is_some_and(|t| t.starts_with("EXPORT FAILED:")));
+    assert_eq!(fail_ui.toast_kind, 3);
+
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&fail_base);
+}

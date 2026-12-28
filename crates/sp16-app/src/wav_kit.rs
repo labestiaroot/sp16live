@@ -3363,4 +3363,139 @@ mod tests {
         assert_eq!(budget.used(BudgetPool::SamplePool), 0);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn clap_rescan_with_quarantine_skips_quarantined_and_records_failed_probes() {
+        let dir = unique_test_dir("clap_rescan");
+        assert!(fs::create_dir_all(&dir).is_ok());
+        let alpha = dir.join("alpha.clap");
+        let beta = dir.join("beta.clap");
+        let ignored = dir.join("notes.txt");
+        assert!(fs::write(&alpha, b"fake clap alpha").is_ok());
+        assert!(fs::write(&beta, b"fake clap beta").is_ok());
+        assert!(fs::write(&ignored, b"not a plugin").is_ok());
+
+        let budget = MemoryBudget::new();
+        let mut ledger = ClapQuarantineLedger::new();
+        let alpha_id = alpha.display().to_string();
+        let beta_id = beta.display().to_string();
+        assert!(ledger
+            .quarantine_plugin(
+                &budget,
+                alpha_id.clone(),
+                ClapQuarantineReason::ProbeCrash,
+                0
+            )
+            .is_ok());
+
+        let dirs = vec![dir.clone(), dir.join("missing_dir")];
+        let (plugins, quarantined) =
+            rescan_clap_plugins_with_quarantine(&dirs, &budget, &mut ledger);
+
+        // Pre-quarantined plugin is skipped and never surfaces as accepted.
+        assert!(ledger.is_quarantined(&alpha_id));
+        assert!(!plugins.iter().any(|p| p.binary_path == alpha));
+        // Non-.clap files are never scanned.
+        assert!(!plugins
+            .iter()
+            .any(|p| p.binary_path.file_name() == ignored.file_name()));
+        if let Some(accepted) = plugins.iter().find(|p| p.binary_path == beta) {
+            // If the probe helper accepts beta, only alpha was quarantined.
+            assert_eq!(quarantined, 1);
+            assert!(accepted.descriptor.abi_verified);
+            assert_eq!(accepted.plugin_index, 0);
+        } else {
+            // Default unit-test harness rejects --clap-probe, so beta is quarantined too.
+            assert_eq!(quarantined, 2);
+            assert!(ledger.is_quarantined(&beta_id));
+        }
+        assert_eq!(ledger.total_charged_bytes(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn index_dir_recursive_indexes_audio_filters_hidden_symlinks_and_depth() {
+        let dir = unique_test_dir("index_recursive");
+        let root = dir.join("root");
+        let sub = root.join("sub");
+        let hidden = root.join(".hidden");
+        assert!(fs::create_dir_all(&sub).is_ok());
+        assert!(fs::create_dir_all(&hidden).is_ok());
+
+        let mut pcm = Vec::new();
+        for i in 0..64i16 {
+            pcm.extend_from_slice(&(i * 100).to_le_bytes());
+        }
+        let wav_bytes = encode_test_wav(WAV_FORMAT_PCM, 1, 48_000, 16, &pcm);
+        let a_wav = root.join("a.wav");
+        assert!(fs::write(&a_wav, &wav_bytes).is_ok());
+        assert!(fs::write(sub.join("b.wav"), &wav_bytes).is_ok());
+        assert!(fs::write(root.join("broken.wav"), b"not a wav").is_ok());
+        assert!(fs::write(root.join("tone.flac"), b"fLaC fake payload").is_ok());
+        assert!(fs::write(root.join("notes.txt"), b"ignore me").is_ok());
+        assert!(fs::write(root.join(".hidden.wav"), &wav_bytes).is_ok());
+        assert!(fs::write(hidden.join("secret.wav"), &wav_bytes).is_ok());
+        let link = root.join("link.wav");
+        let _ = std::os::unix::fs::symlink(&a_wav, &link);
+
+        let mut deep = root.clone();
+        for i in 0..12 {
+            deep = deep.join(format!("level{i}"));
+        }
+        assert!(fs::create_dir_all(&deep).is_ok());
+        assert!(fs::write(deep.join("too_deep.wav"), &wav_bytes).is_ok());
+
+        let mut out = Vec::new();
+        index_dir_recursive(&root, &root, 0, &mut out);
+        let names: Vec<&str> = out.iter().map(|m| m.name.as_str()).collect();
+        assert!(names.contains(&"a.wav"));
+        assert!(names.contains(&"b.wav"));
+        assert!(names.contains(&"broken.wav"));
+        assert!(names.contains(&"tone.flac"));
+        assert!(!names.contains(&".hidden.wav"));
+        assert!(!names.contains(&"secret.wav"));
+        assert!(!names.contains(&"notes.txt"));
+        assert!(!names.contains(&"link.wav"));
+        assert!(!names.contains(&"too_deep.wav"));
+
+        let a_meta = out.iter().find(|m| m.name == "a.wav");
+        assert!(a_meta.is_some());
+        if let Some(m) = a_meta {
+            assert_eq!(m.path, a_wav);
+            assert_eq!(m.size_bytes, wav_bytes.len() as u64);
+            assert_eq!(m.sample_rate, 48_000);
+            assert_eq!(m.channels, 1);
+            assert_eq!(m.frames, 64);
+            assert!(m.duration_ms > 0);
+            assert_eq!(m.bpm_hint, None);
+            assert_eq!(m.sha256_prefix.len(), 8);
+            assert!(m.sha256_prefix.chars().all(|c| c.is_ascii_hexdigit()));
+        }
+        let flac_meta = out.iter().find(|m| m.name == "tone.flac");
+        assert!(flac_meta.is_some());
+        if let Some(m) = flac_meta {
+            assert_eq!(m.sample_rate, 0);
+            assert_eq!(m.channels, 0);
+            assert_eq!(m.frames, 0);
+            assert_eq!(m.duration_ms, 0);
+            assert_eq!(m.sha256_prefix.len(), 8);
+        }
+        let broken_meta = out.iter().find(|m| m.name == "broken.wav");
+        assert!(broken_meta.is_some());
+        if let Some(m) = broken_meta {
+            assert_eq!(m.sample_rate, 0);
+            assert_eq!(m.channels, 0);
+            assert_eq!(m.frames, 0);
+        }
+
+        // Explicit depth guard and unreadable/missing directory return empty.
+        let mut depth_out = Vec::new();
+        index_dir_recursive(&root, &root, MAX_SCAN_DEPTH + 1, &mut depth_out);
+        assert!(depth_out.is_empty());
+        let mut missing_out = Vec::new();
+        index_dir_recursive(&root, &root.join("missing_dir"), 0, &mut missing_out);
+        assert!(missing_out.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
