@@ -464,3 +464,51 @@ fn hw_gpio_usb_lun_next_target_and_crash_guard_contracts() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn hw_wrappers_reject_forbidden_and_missing_devices_safely() {
+    let raw_mtd = format!("/dev/{}", "mtd0");
+    let raw_wdg = format!("/dev/{}", "watchdog");
+    let missing = "/nonexistent_sp16_dev_node_xyz";
+
+    // HwDisplay::open rejects forbidden & nonexistent paths without touching real hardware
+    assert_eq!(
+        HwDisplay::open(Some(&raw_mtd), None).err(),
+        Some(HalStatus::ForbiddenPath)
+    );
+    assert_eq!(
+        HwDisplay::open(None, Some(&raw_wdg)).err(),
+        Some(HalStatus::ForbiddenPath)
+    );
+    assert!(HwDisplay::open(Some(missing), Some(missing)).is_err());
+
+    // HwPanel::open rejects forbidden & nonexistent paths
+    assert_eq!(
+        HwPanel::open(Some(&raw_mtd), None, 31).err(),
+        Some(HalStatus::ForbiddenPath)
+    );
+    assert!(HwPanel::open(Some(missing), Some(missing), 31).is_err());
+
+    // HwStrip::open rejects forbidden & nonexistent paths
+    assert_eq!(
+        HwStrip::open(Some(&raw_mtd)).err(),
+        Some(HalStatus::ForbiddenPath)
+    );
+    assert!(HwStrip::open(Some(missing)).is_err());
+
+    // HwDac::open rejects forbidden & nonexistent paths
+    assert_eq!(
+        HwDac::open(Some(&raw_mtd), None, 0).err(),
+        Some(HalStatus::ForbiddenPath)
+    );
+    assert!(HwDac::open(Some(missing), Some(missing), 0).is_err());
+
+    // HwAlsa card parsing & open_tdm16 validation on host without ak4458audio
+    assert_eq!(
+        HwAlsa::parse_cards_buf(" 0 [ak4458audio ]: ak4458\n", "ak4458audio"),
+        Some(0)
+    );
+    assert_eq!(HwAlsa::find_card_by_name("nonexistent_sp16_alsa_xyz"), None);
+    assert!(HwAlsa::open_tdm16(0, 64, 2).is_err());
+    assert!(HwAlsa::open_tdm16(44_100, 0, 2).is_err());
+}

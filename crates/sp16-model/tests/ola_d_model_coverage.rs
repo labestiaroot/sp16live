@@ -779,3 +779,137 @@ fn bundle_path_validation_legacy_rack_ban_and_corruption_errors() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn surgical_sync_project_zlib_and_rich_cbor_roundtrip_coverage() {
+    use sp16_core::FxSlotId;
+    use sp16_model::{As1Param, FxSlotTarget, ZlibZipError};
+
+    // ScaleType label, intervals, and from_token across all 16 scales
+    for scale in ScaleType::ALL {
+        assert!(!scale.label().is_empty());
+        assert!(!scale.intervals().is_empty());
+        assert_eq!(ScaleType::from_token(scale.as_str()), Some(scale));
+    }
+    assert_eq!(ScaleType::from_token("nonexistent_scale"), None);
+
+    // As1Param names
+    for p in As1Param::ALL {
+        assert!(!p.name().is_empty());
+    }
+
+    // FxSlotTarget <-> sp16_core::FxSlotTarget round-trip for all 5 variants
+    let r0 = RackId::from_const(2);
+    let t0 = TrackId::from_const(5);
+    let targets = [
+        FxSlotTarget::Track {
+            rack: r0,
+            track: t0,
+            slot: 1,
+        },
+        FxSlotTarget::Rack { rack: r0, slot: 2 },
+        FxSlotTarget::SendA { slot: 0 },
+        FxSlotTarget::SendB { slot: 1 },
+        FxSlotTarget::Master { slot: 2 },
+    ];
+    for tgt in targets {
+        let core = tgt.to_core_target();
+        let back = FxSlotTarget::from(core);
+        assert_eq!(back, tgt);
+    }
+    let _ = FxSlotId::clamped(0);
+
+    // ZlibZipError Display formatting across variants
+    let zerrs = [
+        ZlibZipError::UnexpectedEof,
+        ZlibZipError::TrailingBytes,
+        ZlibZipError::InflateCapExceeded {
+            limit: 100,
+            actual: 200,
+        },
+        ZlibZipError::InvalidZlibHeader,
+        ZlibZipError::UnsupportedZlibDict,
+        ZlibZipError::Adler32Mismatch {
+            expected: 1,
+            actual: 2,
+        },
+        ZlibZipError::InvalidBlockType,
+        ZlibZipError::InvalidStoredLength,
+        ZlibZipError::InvalidHuffmanTable,
+        ZlibZipError::InvalidHuffmanCode,
+        ZlibZipError::InvalidDistance,
+        ZlibZipError::InvalidZipSignature,
+        ZlibZipError::Zip64Unsupported,
+        ZlibZipError::EncryptedEntryUnsupported,
+        ZlibZipError::UnsupportedZipMethod(99),
+        ZlibZipError::TooManyZipEntries {
+            limit: 10,
+            actual: 11,
+        },
+        ZlibZipError::UnsafeEntryName("../x".to_owned()),
+        ZlibZipError::DuplicateEntryName("a.xml".to_owned()),
+        ZlibZipError::Crc32Mismatch {
+            expected: 1,
+            actual: 2,
+        },
+        ZlibZipError::InvalidUtf8,
+    ];
+    for err in zerrs {
+        assert!(!err.to_string().is_empty());
+    }
+
+    // Rich CBOR round-trip with midi_profile (cc_assignments), pro_dj_link, and non-default ADSR
+    let base = temp_dir("rich_cbor");
+    fs::create_dir_all(&base).unwrap();
+    let bundle_path = base.join("rich_cbor.sixteen");
+
+    let mut model = AppModel::new();
+    let mp = MidiControllerProfile {
+        name: "LaunchControlXL".to_owned(),
+        midi_channel: 4,
+        cc_assignments: vec![
+            (74, "track.cutoff".to_owned()),
+            (71, "track.resonance".to_owned()),
+        ],
+    };
+    model.dispatch(Command::SetMidiControllerProfile(mp));
+
+    let pdl = ProDjLinkConfig {
+        enabled: true,
+        sync_guard: true,
+        audio_beat_sync_enabled: true,
+        ..Default::default()
+    };
+    model.dispatch(Command::SetProDjLinkConfig(pdl));
+
+    let mut adsr = sp16_model::AdsrConfig::new();
+    adsr.attack_ms = 12.0;
+    adsr.hold_ms = 5.0;
+    adsr.decay_ms = 180.0;
+    adsr.sustain = 0.65;
+    adsr.release_ms = 240.0;
+    adsr.curve = 0.3;
+    adsr.velocity_sensitive = true;
+    adsr.retrigger = true;
+    adsr.attack_curve = 0.4;
+    adsr.release_curve = -0.2;
+    model.dispatch(Command::SetTrackAdsr {
+        rack: RackId::ZERO,
+        track: TrackId::ZERO,
+        adsr,
+    });
+
+    let store = AtomicFs::with_checker(
+        FreeSpaceGuard::new(EMMC_MIN_FREE_BYTES),
+        Box::new(FixedFreeSpaceChecker::new(EMMC_MIN_FREE_BYTES * 8)),
+    );
+    store.save_bundle(&model, &bundle_path).unwrap();
+    let loaded = AtomicFs::load_bundle(&bundle_path).unwrap().model;
+    assert_eq!(loaded.midi_profile().name, "LaunchControlXL");
+    assert_eq!(loaded.midi_profile().midi_channel, 4);
+    assert_eq!(loaded.midi_profile().cc_assignments.len(), 2);
+    assert!(loaded.pro_dj_link().enabled);
+    assert!((loaded.track(RackId::ZERO, TrackId::ZERO).adsr.attack_ms - 12.0).abs() < 1e-3);
+
+    let _ = fs::remove_dir_all(&base);
+}
