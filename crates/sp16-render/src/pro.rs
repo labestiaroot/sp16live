@@ -177,7 +177,7 @@ impl ProDrawCmd {
             | Self::PushClip { rect } => rect.clamp_to_screen(),
             Self::DropShadow { rect, blur_px, .. } => {
                 let pad = if blur_px.is_finite() {
-                    (blur_px.clamp(0.0, 64.0) * 1.35).ceil() as i32
+                    (blur_px.clamp(0.0, 64.0) * 1.25).ceil() as i32
                 } else {
                     0
                 };
@@ -818,13 +818,20 @@ impl ProRasterizer {
         &mut self,
         plan: &ProRenderPlan,
     ) -> Result<(usize, DamageTracker), RenderError> {
+        let snapshot = self.diff.clone();
         let tracker = self.diff.diff_pro_plan(plan);
-        if tracker.is_empty() {
-            validate_pro_plan_and_damage(plan, &[])?;
-            return Ok((0, tracker));
+        let result = if tracker.is_empty() {
+            validate_pro_plan_and_damage(plan, &[]).map(|()| 0usize)
+        } else {
+            self.rasterizer.submit_pro(plan, tracker.rects())
+        };
+        match result {
+            Ok(cmds) => Ok((cmds, tracker)),
+            Err(err) => {
+                self.diff = snapshot;
+                Err(err)
+            }
         }
-        let cmds = self.rasterizer.submit_pro(plan, tracker.rects())?;
-        Ok((cmds, tracker))
     }
 
     /// Computes minimal dirty rectangles for a legacy `RenderPlan` and rasterizes ONLY damaged regions.
@@ -832,13 +839,20 @@ impl ProRasterizer {
         &mut self,
         plan: &RenderPlan,
     ) -> Result<(usize, DamageTracker), RenderError> {
+        let snapshot = self.diff.clone();
         let tracker = self.diff.diff_render_plan(plan);
-        if tracker.is_empty() {
-            crate::validate_plan_and_damage(plan, &[])?;
-            return Ok((0, tracker));
+        let result = if tracker.is_empty() {
+            crate::validate_plan_and_damage(plan, &[]).map(|()| 0usize)
+        } else {
+            crate::RendererBackend::submit(&mut self.rasterizer, plan, tracker.rects())
+        };
+        match result {
+            Ok(cmds) => Ok((cmds, tracker)),
+            Err(err) => {
+                self.diff = snapshot;
+                Err(err)
+            }
         }
-        let cmds = crate::RendererBackend::submit(&mut self.rasterizer, plan, tracker.rects())?;
-        Ok((cmds, tracker))
     }
 }
 
