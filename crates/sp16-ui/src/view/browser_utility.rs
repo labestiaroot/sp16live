@@ -2185,23 +2185,30 @@ fn scale_popup_label(scale: ScaleType) -> &'static str {
 pub(crate) fn render_scale_picker_popup(b: &mut PlanBuilder, snap: &AppSnapshot) {
     b.fill(RectI16::FULL_SCREEN, KB_SCRIM);
 
-    // Centered vertical list modal (x=200..600, y=96..384, w=400, h=288)
-    let modal = RectI16::new(200, 96, 400, 288);
+    // Centered modal showing all 16 scales in a clean 4x4 grid.
+    let modal = RectI16::new(120, 84, 560, 312);
     b.shadow(modal, 5, 10, SHADOW_MODAL);
     b.fill_rounded(modal, 4, BG_MODAL);
-    b.fill(RectI16::new(201, 98, 398, 40), SURFACE_2);
-    b.fill(RectI16::new(201, 96, 398, 2), OVERLAY_PRIMARY_BLUE);
-    b.fill(RectI16::new(200, 138, 400, 1), KB_HEADER_DIVIDER);
+    b.fill(RectI16::new(121, 86, 558, 40), SURFACE_2);
+    b.fill(RectI16::new(121, 84, 558, 2), OVERLAY_PRIMARY_BLUE);
+    b.fill(RectI16::new(120, 126, 560, 1), KB_HEADER_DIVIDER);
     b.stroke_rounded(modal, 4, 1, BORDER_STRONG);
 
     b.styled_text(
-        RectI16::new(216, 108, 280, 20),
+        RectI16::new(136, 96, 280, 20),
         "SCALE",
         UiTextStyle::BodyStrong,
         UiTextAlign::Left,
         TEXT_PRIMARY,
     );
-    let close_rect = RectI16::new(552, 98, 44, 40);
+    b.styled_text(
+        RectI16::new(220, 99, 280, 14),
+        "16 SCALES · TAP TO APPLY",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+    let close_rect = RectI16::new(628, 86, 44, 40);
     b.styled_text(
         close_rect,
         "X",
@@ -2212,58 +2219,73 @@ pub(crate) fn render_scale_picker_popup(b: &mut PlanBuilder, snap: &AppSnapshot)
     b.add_target(close_rect, UiMsg::CloseScalePopup);
 
     let active_scale = snap.scale_chord.scale;
-    let active_pos = ScaleType::ALL
-        .iter()
-        .position(|&s| s == active_scale)
-        .unwrap_or(0);
-    let page_start = if active_pos >= 8 { 8 } else { 0 };
+    let cols: i16 = 4;
+    let rows: i16 = 4;
+    let grid = RectI16::new(136, 140, 528, 236);
+    let gap_x: i16 = 8;
+    let gap_y: i16 = 10;
+    let cell_w =
+        ((i32::from(grid.w) - i32::from(gap_x) * i32::from(cols - 1)) / i32::from(cols)) as u16;
+    let cell_h =
+        ((i32::from(grid.h) - i32::from(gap_y) * i32::from(rows - 1)) / i32::from(rows)) as u16;
 
-    for (row_idx, &scale) in ScaleType::ALL.iter().skip(page_start).take(8).enumerate() {
-        let y = 140 + (row_idx as i16) * 30;
-        let row_rect = RectI16::new(202, y, 390, 30);
+    for (idx, &scale) in ScaleType::ALL.iter().enumerate() {
+        let row = (idx as i16) / cols;
+        let col = (idx as i16) % cols;
+        let x = grid.x + col * (cell_w as i16 + gap_x);
+        let y = grid.y + row * (cell_h as i16 + gap_y);
+        let cell = RectI16::new(x, y, cell_w, cell_h);
         let is_active = scale == active_scale;
-        let bg = if is_active {
-            BG_CARD_SEL
-        } else if row_idx % 2 == 1 {
-            SURFACE_2
-        } else {
-            BG_MODAL
-        };
-        b.fill(row_rect, bg);
+        b.fill_rounded(cell, 4, if is_active { BG_CARD_SEL } else { SURFACE_2 });
+        b.stroke_rounded(
+            cell,
+            4,
+            1,
+            if is_active {
+                OVERLAY_PRIMARY_BLUE
+            } else {
+                BORDER_HAIRLINE
+            },
+        );
         if is_active {
             b.fill(
-                RectI16::new(row_rect.x, row_rect.y, 3, row_rect.h),
+                RectI16::new(cell.x + 1, cell.y + 1, cell.w - 2, 2),
+                OVERLAY_PRIMARY_BLUE,
+            );
+            b.icon(
+                UiIcon::Check,
+                RectI16::new(cell.right() as i16 - 18, cell.y + 6, 12, 12),
                 OVERLAY_PRIMARY_BLUE,
             );
         }
         b.styled_text(
-            RectI16::new(216, y + 6, 336, 18),
+            RectI16::new(x + 6, y + 8, cell_w.saturating_sub(24), 16),
             scale_popup_label(scale),
             if is_active {
-                UiTextStyle::BodyStrong
+                UiTextStyle::Badge
             } else {
-                UiTextStyle::Body
+                UiTextStyle::Caption
             },
+            UiTextAlign::Left,
+            if is_active {
+                TEXT_PRIMARY
+            } else {
+                TEXT_SECONDARY
+            },
+        );
+        b.styled_text(
+            RectI16::new(x + 6, y + 28, cell_w.saturating_sub(12), 14),
+            scale.label(),
+            UiTextStyle::Caption,
             UiTextAlign::Left,
             if is_active {
                 OVERLAY_PRIMARY_BLUE
             } else {
-                TEXT_PRIMARY
+                TEXT_MUTED
             },
         );
-        if is_active {
-            b.icon(
-                UiIcon::Check,
-                RectI16::new(568, y + 8, 14, 14),
-                OVERLAY_PRIMARY_BLUE,
-            );
-        }
-        b.add_compact_target(row_rect, UiMsg::SelectScaleType(scale));
+        b.add_target(cell, UiMsg::SelectScaleType(scale));
     }
-
-    // Subtle vertical scrollbar thumb on the right edge
-    let thumb_y = if page_start == 0 { 144 } else { 256 };
-    b.fill_rounded(RectI16::new(594, thumb_y, 3, 118), 1, BORDER_STRONG);
 }
 
 // ===========================================================================

@@ -1048,6 +1048,121 @@ fn render_mini_lfo(b: &mut PlanBuilder, rect: RectI16, trk: &TrackModel) {
     }
     b.polyline(rect, pts, 2, DSP_COPPER, Some(DSP_COPPER_FILL));
 }
+fn midi_cc_slot_label(bank: &str, index: usize, cc: u8) -> String {
+    let name = match (bank, index) {
+        ("CC1", 0) => "CUTOFF",
+        ("CC1", 1) => "RES",
+        ("CC1", 2) => "ENV",
+        ("CC1", 3) => "DECAY",
+        ("CC1", 4) => "SEND A",
+        ("CC1", 5) => "SEND B",
+        ("CC2", 0) => "ATTACK",
+        ("CC2", 1) => "HOLD",
+        ("CC2", 2) => "SUSTAIN",
+        ("CC2", 3) => "RELEASE",
+        ("CC2", 4) => "LFO RATE",
+        ("CC2", 5) => "LFO DEPTH",
+        _ => "CC",
+    };
+    let _ = cc;
+    name.to_owned()
+}
+
+fn render_midi_cc_bank_grid(
+    b: &mut PlanBuilder,
+    rect: RectI16,
+    bank: &str,
+    ccs: &[u8; 6],
+    active_cc: u8,
+) {
+    let cols = 3i16;
+    let rows = 2i16;
+    let gap: i16 = 6;
+    let card_w = ((i32::from(rect.w) - i32::from(gap) * i32::from(cols - 1)) / i32::from(cols))
+        .clamp(120, 260) as u16;
+    let card_h = ((i32::from(rect.h) - i32::from(gap) * i32::from(rows - 1)) / i32::from(rows))
+        .clamp(44, 60) as u16;
+    for row in 0..rows {
+        for col in 0..cols {
+            let idx = (row * cols + col) as usize;
+            let Some(&cc) = ccs.get(idx) else {
+                continue;
+            };
+            let x = rect.x + col * (card_w as i16 + gap);
+            let y = rect.y + row * (card_h as i16 + gap);
+            let card = RectI16::new(x, y, card_w, card_h);
+            let is_active = cc == active_cc;
+            b.fill_rounded(card, 4, if is_active { BG_CARD_SEL } else { SURFACE_2 });
+            b.stroke_rounded(
+                card,
+                4,
+                1,
+                if is_active {
+                    ACCENT_MOD
+                } else {
+                    BORDER_HAIRLINE
+                },
+            );
+            b.styled_text(
+                RectI16::new(x + 8, y + 6, 44, 14),
+                format!("CC{}", cc),
+                UiTextStyle::Caption,
+                UiTextAlign::Left,
+                if is_active { ACCENT_MOD } else { TEXT_MUTED },
+            );
+            let pill = RectI16::new(x + card_w as i16 - 36, y + 5, 28, 16);
+            b.fill_rounded(
+                pill,
+                8,
+                if is_active {
+                    with_alpha(ACCENT_GREEN, 36)
+                } else {
+                    SURFACE_3
+                },
+            );
+            b.stroke_rounded(
+                pill,
+                8,
+                1,
+                if is_active {
+                    ACCENT_GREEN
+                } else {
+                    BORDER_HAIRLINE
+                },
+            );
+            b.styled_text(
+                pill,
+                if is_active { "ON" } else { "RDY" },
+                UiTextStyle::Caption,
+                UiTextAlign::Center,
+                if is_active {
+                    ACCENT_GREEN
+                } else {
+                    TEXT_SECONDARY
+                },
+            );
+            b.styled_text(
+                RectI16::new(x + 8, y + 22, card_w.saturating_sub(16), 16),
+                midi_cc_slot_label(bank, idx, cc),
+                UiTextStyle::Badge,
+                UiTextAlign::Left,
+                TEXT_PRIMARY,
+            );
+            let bar_bg = RectI16::new(x + 8, y + card_h as i16 - 10, card_w.saturating_sub(16), 4);
+            b.fill_rounded(bar_bg, 2, BG_GRAPH);
+            let norm = (f32::from(cc.min(127)) / 127.0).clamp(0.0, 1.0);
+            let fill_w = ((f32::from(bar_bg.w) * norm).round() as u16)
+                .max(2)
+                .min(bar_bg.w);
+            b.fill_rounded(
+                RectI16::new(bar_bg.x, bar_bg.y, fill_w, 4),
+                2,
+                if is_active { ACCENT_MOD } else { DSP_COPPER },
+            );
+        }
+    }
+}
+
 fn render_midi_as1_pane(
     b: &mut PlanBuilder,
     snap: &AppSnapshot,
@@ -1066,24 +1181,45 @@ fn render_midi_as1_pane(
         b.add_compact_target(tab_rect, UiMsg::SetMidiAs1SubTab(*tab));
     }
     let m = &trk.midi_track;
+    let root = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ][usize::from(snap.scale_chord.root_note % 12)];
+    let status_y = BODY_Y + 140;
+    let status_rect = RectI16::new(16, status_y, 768, 22);
+    b.fill_rounded(status_rect, 3, SURFACE_2);
+    b.stroke_rounded(status_rect, 3, 1, BORDER_HAIRLINE);
+    b.styled_text(
+        RectI16::new(24, status_y + 3, 752, 16),
+        format!(
+            "NOTE {} · VEL {} · CHORD {} · CH {}",
+            m.program_change.unwrap_or(0),
+            100u8,
+            snap.scale_chord.chord_mode.label(),
+            m.midi_channel
+        ),
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+
     match ui.midi_as1_subtab {
         MidiAs1SubTab::MidiNote => {
             b.styled_text(
-                RectI16::new(20, BODY_Y + 150, 740, 22),
+                RectI16::new(20, BODY_Y + 170, 740, 22),
                 format!("MIDI CHANNEL: {}", m.midi_channel),
                 UiTextStyle::BodyStrong,
                 UiTextAlign::Left,
                 TEXT_PRIMARY,
             );
             b.styled_text(
-                RectI16::new(20, BODY_Y + 184, 740, 20),
+                RectI16::new(20, BODY_Y + 198, 740, 20),
                 format!("NOTE / PROGRAM: {}", m.program_change.unwrap_or(0)),
                 UiTextStyle::Body,
                 UiTextAlign::Left,
                 TEXT_SECONDARY,
             );
             b.styled_text(
-                RectI16::new(20, BODY_Y + 218, 740, 20),
+                RectI16::new(20, BODY_Y + 226, 740, 20),
                 format!("AS-1 MODE: {}", if m.as1_mode { "ON" } else { "OFF" }),
                 UiTextStyle::Body,
                 UiTextAlign::Left,
@@ -1092,56 +1228,67 @@ fn render_midi_as1_pane(
         }
         MidiAs1SubTab::Cc1 => {
             b.styled_text(
-                RectI16::new(20, BODY_Y + 150, 740, 22),
+                RectI16::new(20, BODY_Y + 166, 360, 18),
                 format!("CC1 (BANK MSB): {}", m.bank_msb.unwrap_or(0)),
                 UiTextStyle::BodyStrong,
                 UiTextAlign::Left,
                 TEXT_PRIMARY,
             );
             b.styled_text(
-                RectI16::new(20, BODY_Y + 184, 740, 20),
+                RectI16::new(392, BODY_Y + 166, 220, 18),
                 format!("CC1 CONTROL: {}", m.midi_channel),
                 UiTextStyle::Body,
                 UiTextAlign::Left,
                 TEXT_SECONDARY,
             );
+            render_midi_cc_bank_grid(
+                b,
+                RectI16::new(16, BODY_Y + 188, 768, 104),
+                "CC1",
+                &m.cc_map,
+                m.cc_bank2.first().copied().unwrap_or(0),
+            );
         }
         MidiAs1SubTab::Cc2 => {
             b.styled_text(
-                RectI16::new(20, BODY_Y + 150, 740, 22),
+                RectI16::new(20, BODY_Y + 166, 360, 18),
                 format!("CC2 (BANK LSB): {}", m.bank_lsb.unwrap_or(0)),
                 UiTextStyle::BodyStrong,
                 UiTextAlign::Left,
                 TEXT_PRIMARY,
             );
             b.styled_text(
-                RectI16::new(20, BODY_Y + 184, 740, 20),
+                RectI16::new(392, BODY_Y + 166, 220, 18),
                 format!("CC2 CONTROL: {}", m.midi_channel),
                 UiTextStyle::Body,
                 UiTextAlign::Left,
                 TEXT_SECONDARY,
             );
+            render_midi_cc_bank_grid(
+                b,
+                RectI16::new(16, BODY_Y + 188, 768, 104),
+                "CC2",
+                &m.cc_bank2,
+                m.cc_map.first().copied().unwrap_or(0),
+            );
         }
         MidiAs1SubTab::SetScale => {
-            let root = [
-                "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-            ][usize::from(snap.scale_chord.root_note % 12)];
             b.styled_text(
-                RectI16::new(20, BODY_Y + 150, 740, 22),
+                RectI16::new(20, BODY_Y + 170, 740, 22),
                 format!("SET SCALE: {} {}", root, snap.scale_chord.scale.label()),
                 UiTextStyle::BodyStrong,
                 UiTextAlign::Left,
                 TEXT_PRIMARY,
             );
             b.styled_text(
-                RectI16::new(20, BODY_Y + 184, 740, 20),
+                RectI16::new(20, BODY_Y + 198, 740, 20),
                 format!("CHORD: {}", snap.scale_chord.chord_mode.label()),
                 UiTextStyle::Body,
                 UiTextAlign::Left,
                 TEXT_SECONDARY,
             );
             b.styled_text(
-                RectI16::new(20, BODY_Y + 218, 740, 20),
+                RectI16::new(20, BODY_Y + 224, 740, 20),
                 format!(
                     "ENABLED: {}",
                     if snap.scale_chord.enabled {
@@ -1159,19 +1306,19 @@ fn render_midi_as1_pane(
                 },
             );
             b.matte_button(
-                RectI16::new(20, BODY_Y + 244, 160, 40),
+                RectI16::new(20, BODY_Y + 248, 160, 40),
                 "SCALE",
                 false,
                 UiMsg::OpenScalePopup,
             );
             b.matte_button(
-                RectI16::new(188, BODY_Y + 244, 130, 40),
+                RectI16::new(188, BODY_Y + 248, 130, 40),
                 "CHORD",
                 false,
                 UiMsg::CycleChordMode,
             );
             b.matte_button(
-                RectI16::new(326, BODY_Y + 244, 142, 40),
+                RectI16::new(326, BODY_Y + 248, 142, 40),
                 if snap.scale_chord.enabled {
                     "SCALE ON"
                 } else {
@@ -1181,13 +1328,13 @@ fn render_midi_as1_pane(
                 UiMsg::ToggleScaleChordEnabled,
             );
             b.matte_button(
-                RectI16::new(476, BODY_Y + 244, 130, 40),
+                RectI16::new(476, BODY_Y + 248, 130, 40),
                 "ROOT -",
                 false,
                 UiMsg::AdjustScaleRoot(-1),
             );
             b.matte_button(
-                RectI16::new(614, BODY_Y + 244, 142, 40),
+                RectI16::new(614, BODY_Y + 248, 142, 40),
                 "ROOT +",
                 false,
                 UiMsg::AdjustScaleRoot(1),
@@ -1195,13 +1342,13 @@ fn render_midi_as1_pane(
         }
     }
     b.matte_button(
-        RectI16::new(20, BODY_Y + 292, 170, 40),
+        RectI16::new(20, BODY_Y + 304, 170, 40),
         "OPEN UTILITY MIDI",
         false,
         UiMsg::OpenUtilityTab(sp16_model::UtilityTab::MidiSync),
     );
     b.matte_button(
-        RectI16::new(196, BODY_Y + 292, 170, 40),
+        RectI16::new(196, BODY_Y + 304, 170, 40),
         format!("R{:02} T{:02}", r_id.get() + 1, t_id.get() + 1),
         false,
         UiMsg::NavScreen(ScreenId::TrackView),
@@ -2986,55 +3133,144 @@ fn render_clap_visualizer(
     canvas: RectI16,
 ) {
     let name = fx_descriptor_display_name(snap, desc);
+    let header = RectI16::new(canvas.x + 8, canvas.y + 6, canvas.w - 16, 28);
+    b.fill_rounded(header, 4, SURFACE_2);
+    b.stroke_rounded(header, 4, 1, BORDER_HAIRLINE);
     b.styled_text(
-        RectI16::new(canvas.x + 12, canvas.y + 6, 520, 16),
+        RectI16::new(header.x + 8, header.y + 6, 274, 16),
         format!("PLUGIN · {name} · REMOTE CONTROLS"),
         UiTextStyle::Caption,
         UiTextAlign::Left,
         ACCENT_MOD,
     );
 
+    let chip_y = header.y + 4;
+    let chips: [(&str, bool, ColorRgba8, i16, u16); 4] = [
+        ("PG 1/1", true, ACCENT_BLUE, header.x + 286, 58),
+        (
+            "PRESETS",
+            ui.preset_popup_open,
+            ACCENT_AMBER,
+            header.x + 348,
+            70,
+        ),
+        ("SELECT", true, TEXT_SECONDARY, header.x + 422, 62),
+        ("BYPASS", slot.bypassed, ACCENT_RED, header.x + 488, 66),
+    ];
+    for (label, active, col, x, w) in chips {
+        let r = RectI16::new(x, chip_y, w, 20);
+        b.fill_rounded(
+            r,
+            10,
+            if active {
+                with_alpha(col, 38)
+            } else {
+                SURFACE_3
+            },
+        );
+        b.stroke_rounded(r, 10, 1, if active { col } else { BORDER_HAIRLINE });
+        b.styled_text(
+            r,
+            label,
+            UiTextStyle::Caption,
+            UiTextAlign::Center,
+            if active { col } else { TEXT_MUTED },
+        );
+    }
+    b.styled_text(
+        RectI16::new(header.x + 562, header.y + 6, 190, 16),
+        "SHIFT REMOTE: S7 S8",
+        UiTextStyle::Caption,
+        UiTextAlign::Right,
+        TEXT_SECONDARY,
+    );
+
     if let Some(frame) = &ui.clap_gui {
         if frame.target == target && !frame.pixels.is_empty() {
-            let gui_rect = RectI16::new(canvas.x + 12, canvas.y + 28, canvas.w - 24, canvas.h - 36);
+            let gui_rect = RectI16::new(canvas.x + 12, canvas.y + 40, canvas.w - 24, canvas.h - 48);
             b.blit_rgba(gui_rect, frame.width, frame.height, frame.pixels.clone());
             return;
         }
     }
 
     let labels = fx_param_labels(snap, Some(desc));
+    let slot_labels = ["K1", "K2", "K3", "K4", "K5", "K6", "S7", "S8"];
+    let knob_y = canvas.y + 46;
     for i in 0..6usize {
-        let kx = canvas.x + 20 + (i as i16) * 108;
-        let ky = canvas.y + 40;
-        let card = RectI16::new(kx, ky, 100, 196);
+        let kx = canvas.x + 16 + (i as i16) * 98;
+        let card = RectI16::new(kx, knob_y, 92, 192);
         b.studio_card(card, false, BORDER_HAIRLINE);
         b.styled_text(
-            RectI16::new(kx + 4, ky + 8, 92, 16),
+            RectI16::new(kx + 4, knob_y + 6, 24, 14),
+            slot_labels[i],
+            UiTextStyle::Caption,
+            UiTextAlign::Left,
+            TEXT_MUTED,
+        );
+        b.styled_text(
+            RectI16::new(kx + 4, knob_y + 22, 84, 16),
             labels[i].clone(),
             UiTextStyle::Caption,
             UiTextAlign::Center,
             TEXT_SECONDARY,
         );
         b.knob_arc(
-            kx + 50,
-            ky + 94,
-            26,
+            kx + 46,
+            knob_y + 92,
+            24,
             slot.params[i],
             false,
             DSP_COPPER,
             KNOB_TRACK_BG,
         );
         b.styled_text(
-            RectI16::new(kx + 4, ky + 150, 92, 22),
+            RectI16::new(kx + 4, knob_y + 146, 84, 22),
             format!("{}%", (slot.params[i] * 100.0).round() as u16),
             UiTextStyle::Value,
             UiTextAlign::Center,
             TEXT_PRIMARY,
         );
     }
+
+    let shift_x = canvas.x + 610;
+    for (idx, slot_name) in [(6usize, "S7"), (7usize, "S8")] {
+        let y = knob_y + ((idx - 6) as i16) * 98;
+        let card = RectI16::new(shift_x, y, 112, 92);
+        b.fill_rounded(card, 4, SURFACE_2);
+        b.stroke_rounded(card, 4, 1, BORDER_HAIRLINE);
+        b.styled_text(
+            RectI16::new(card.x + 8, card.y + 8, 28, 14),
+            slot_name,
+            UiTextStyle::Caption,
+            UiTextAlign::Left,
+            ACCENT_AMBER,
+        );
+        b.styled_text(
+            RectI16::new(card.x + 36, card.y + 8, 68, 14),
+            "SHIFT",
+            UiTextStyle::Caption,
+            UiTextAlign::Right,
+            TEXT_MUTED,
+        );
+        b.styled_text(
+            RectI16::new(card.x + 8, card.y + 34, 96, 18),
+            format!("SLOT {}", idx + 1),
+            UiTextStyle::Badge,
+            UiTextAlign::Left,
+            TEXT_PRIMARY,
+        );
+        b.styled_text(
+            RectI16::new(card.x + 8, card.y + 60, 96, 16),
+            "REMOTE CTRL",
+            UiTextStyle::Caption,
+            UiTextAlign::Left,
+            TEXT_SECONDARY,
+        );
+    }
+
     let out_lvl = telemetry.fx_visual.output_level.clamp(0.0, 1.0);
     b.led_meter(
-        RectI16::new(canvas.right() as i16 - 46, canvas.y + 40, 12, 196),
+        RectI16::new(canvas.right() as i16 - 46, knob_y + 4, 12, 188),
         if slot.bypassed { 0.0 } else { out_lvl },
         if slot.bypassed { 0.0 } else { out_lvl },
         ACCENT_GREEN,
@@ -3720,5 +3956,160 @@ mod tests {
             );
             assert!(!b.commands.is_empty());
         }
+    }
+
+    fn rects_overlap(a: RectI16, b: RectI16) -> bool {
+        let ax2 = i32::from(a.x) + i32::from(a.w);
+        let ay2 = i32::from(a.y) + i32::from(a.h);
+        let bx2 = i32::from(b.x) + i32::from(b.w);
+        let by2 = i32::from(b.y) + i32::from(b.h);
+        i32::from(a.x) < bx2 && i32::from(b.x) < ax2 && i32::from(a.y) < by2 && i32::from(b.y) < ay2
+    }
+
+    fn assert_text_rects_clean(commands: &[crate::DrawCmd]) {
+        let mut texts: Vec<(RectI16, String)> = Vec::new();
+        for cmd in commands {
+            match cmd {
+                crate::DrawCmd::TextLabel { rect, text, .. }
+                | crate::DrawCmd::StyledText { rect, text, .. } => {
+                    assert!(rect.x >= 0, "text x out of bounds: {text}");
+                    assert!(rect.y >= 0, "text y out of bounds: {text}");
+                    assert!(
+                        i32::from(rect.x) + i32::from(rect.w) <= 800,
+                        "text right overflow: {text}"
+                    );
+                    assert!(
+                        i32::from(rect.y) + i32::from(rect.h) <= 480,
+                        "text bottom overflow: {text}"
+                    );
+                    texts.push((*rect, text.clone()));
+                }
+                _ => {}
+            }
+        }
+        for i in 0..texts.len() {
+            for j in (i + 1)..texts.len() {
+                assert!(
+                    !rects_overlap(texts[i].0, texts[j].0),
+                    "text overlap: '{}' {:?} vs '{}' {:?}",
+                    texts[i].1,
+                    texts[i].0,
+                    texts[j].1,
+                    texts[j].0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn midi_cc_bank_cards_render_six_cards_without_overlap() {
+        let mut model = AppModel::new();
+        model.dispatch(Command::SetScreen(ScreenId::TrackView));
+        let Some(rack) = RackId::new(0) else {
+            return;
+        };
+        let Some(track) = TrackId::new(0) else {
+            return;
+        };
+        let mut mt = model.track(rack, track).midi_track;
+        mt.is_midi_track = true;
+        mt.midi_channel = 7;
+        mt.program_change = Some(12);
+        mt.bank_msb = Some(21);
+        mt.bank_lsb = Some(34);
+        mt.cc_map = [74, 71, 73, 72, 91, 93];
+        mt.cc_bank2 = [10, 11, 12, 13, 14, 15];
+        model.dispatch(Command::SetTrackMidiConfig {
+            rack,
+            track,
+            midi: mt,
+        });
+
+        model.dispatch(Command::SetRackLayer(sp16_core::RackLayer::Mod));
+        for tab in [
+            crate::msg::MidiAs1SubTab::Cc1,
+            crate::msg::MidiAs1SubTab::Cc2,
+        ] {
+            let snap = model.snapshot();
+            let tel = TelemetrySnapshot::default();
+            let mut ui = UiState::from_snapshot(&snap);
+            ui.mod_subtab = ModSubTab::MidiAs1;
+            ui.midi_as1_subtab = tab;
+            let mut b = PlanBuilder::new();
+            render_track_view_body(&mut b, &snap, &tel, &ui);
+
+            for needle in ["CH ", "NOTE 12", "CHORD "] {
+                assert!(
+                    b.commands.iter().any(|cmd| matches!(
+                        cmd,
+                        crate::DrawCmd::TextLabel { text, .. } | crate::DrawCmd::StyledText { text, .. }
+                            if text.contains(needle)
+                    )),
+                    "missing text '{needle}' for tab {:?}",
+                    tab
+                );
+            }
+            for cc in match tab {
+                crate::msg::MidiAs1SubTab::Cc1 => ["CC74", "CC71", "CC73", "CC72", "CC91", "CC93"],
+                crate::msg::MidiAs1SubTab::Cc2 => ["CC10", "CC11", "CC12", "CC13", "CC14", "CC15"],
+                _ => [""; 6],
+            } {
+                assert!(
+                    b.commands.iter().any(|cmd| matches!(
+                        cmd,
+                        crate::DrawCmd::TextLabel { text, .. } | crate::DrawCmd::StyledText { text, .. }
+                            if text.contains(cc)
+                    )),
+                    "missing CC card '{cc}' for tab {:?}",
+                    tab
+                );
+            }
+            assert_text_rects_clean(&b.commands);
+        }
+    }
+
+    #[test]
+    fn clap_visualizer_shows_header_and_shift_remote_slots_without_overlap() {
+        let mut model = AppModel::new();
+        model.dispatch(Command::SetScreen(ScreenId::TrackView));
+        let Some(rack) = RackId::new(0) else {
+            return;
+        };
+        let Some(track) = TrackId::new(0) else {
+            return;
+        };
+        model.dispatch(Command::AssignFxSlot {
+            target: FxSlotTarget::Track {
+                rack,
+                track,
+                slot: 0,
+            },
+            descriptor: FxDescriptorId::new(FxDescriptorId::PLUGIN_ID_BASE),
+        });
+        model.dispatch(Command::SetRackLayer(sp16_core::RackLayer::Fx));
+        model.dispatch(Command::SelectTrackFxSlot {
+            rack,
+            track,
+            slot: 0,
+        });
+        let snap = model.snapshot();
+        let tel = TelemetrySnapshot::default();
+        let ui = UiState::from_snapshot(&snap);
+        let mut b = PlanBuilder::new();
+        render_track_view_body(&mut b, &snap, &tel, &ui);
+
+        for needle in [
+            "PG 1/1", "PRESETS", "SELECT", "BYPASS", "S7", "S8", "SLOT 7", "SLOT 8",
+        ] {
+            assert!(
+                b.commands.iter().any(|cmd| matches!(
+                    cmd,
+                    crate::DrawCmd::TextLabel { text, .. } | crate::DrawCmd::StyledText { text, .. }
+                        if text.contains(needle)
+                )),
+                "missing CLAP header/slot text '{needle}'"
+            );
+        }
+        assert_text_rects_clean(&b.commands);
     }
 }
