@@ -1,0 +1,222 @@
+#![forbid(unsafe_code)]
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+use sp16_core::{PatternId, RackId, StepIdx, TrackId};
+use sp16_seq::{
+    rotate_step_mask, ArrangerRtSection, ArrangerRtState, LaunchQuantize, LockChange, NoteOffEvent,
+    NoteOffScheduler, PatternData, PatternLaunchScope, RetriggerSpeed, SeqRng, SequencerGrid,
+    StepClipboard, StepEvent,
+};
+
+fn ev(due: u64, rack: u8, track: u8, tag: u32, choke: u8) -> NoteOffEvent {
+    NoteOffEvent {
+        due_sample: due,
+        rack: RackId::new(rack).unwrap(),
+        track: TrackId::new(track).unwrap(),
+        voice_tag: tag,
+        note: 60,
+        choke_group: choke,
+    }
+}
+
+#[test]
+fn note_off_queue_replace_cancel_extend_tiebreak_and_inclusive_pop() {
+    let mut q = NoteOffScheduler::new();
+
+    // Insert events with identical due_sample to cover tie-breaking across rack, track, voice_tag.
+    assert!(q.schedule(ev(100, 2, 1, 10, 1)).is_none());
+    assert!(q.schedule(ev(100, 1, 2, 20, 1)).is_none());
+    assert!(q.schedule(ev(100, 1, 1, 30, 2)).is_none());
+    assert!(q.schedule(ev(100, 1, 1, 5, 2)).is_none());
+    assert!(q.schedule(ev(200, 0, 0, 1, 3)).is_none());
+    assert!(q.schedule(ev(300, 0, 1, 2, 3)).is_none());
+    assert!(q.schedule(ev(400, 0, 2, 3, 0)).is_none());
+
+    // schedule_or_replace_voice: earlier due (sift_up) and later due (sift_down) and brand-new insert.
+    assert!(q.schedule_or_replace_voice(ev(50, 1, 1, 30, 2)).is_none());
+    assert!(q.schedule_or_replace_voice(ev(350, 1, 1, 30, 2)).is_none());
+    assert!(q.schedule_or_replace_voice(ev(150, 3, 3, 99, 4)).is_none());
+
+    // extend_track_due on (0, 0) pushes due_sample 200 -> 250; second call with smaller min changes 0.
+    let changed = q.extend_track_due(RackId::ZERO, TrackId::ZERO, 250);
+    assert_eq!(changed, 1);
+    assert_eq!(q.extend_track_due(RackId::ZERO, TrackId::ZERO, 100), 0);
+
+    // cancel_voice: hit (triggers remove_at) and miss.
+    let cancelled = q.cancel_voice(RackId::new(3).unwrap(), TrackId::new(3).unwrap(), 99);
+    assert!(cancelled.is_some());
+    assert!(q
+        .cancel_voice(RackId::new(3).unwrap(), TrackId::new(3).unwrap(), 99)
+        .is_none());
+
+    // cancel_choke_group: group 0 -> 0, group 3 on rack 0 excluding track 0 cancels track 1.
+    let mut buf = [NoteOffEvent::empty(); 16];
+    assert_eq!(
+        q.cancel_choke_group(RackId::ZERO, TrackId::ZERO, 0, &mut buf),
+        0
+    );
+    let choke_n = q.cancel_choke_group(RackId::ZERO, TrackId::ZERO, 3, &mut buf);
+    assert_eq!(choke_n, 1);
+    assert_eq!(buf[0].track, TrackId::new(1).unwrap());
+
+    // cancel_track removes (0, 2).
+    let trk_n = q.cancel_track(RackId::ZERO, TrackId::new(2).unwrap(), &mut buf);
+    assert_eq!(trk_n, 1);
+
+    // pop_due_inclusive pops everything with due_sample <= 100 in deterministic rack/track/tag order.
+    let popped = q.pop_due_inclusive(100, &mut buf);
+    assert_eq!(popped, 3);
+    assert_eq!(buf[0].rack, RackId::new(1).unwrap());
+    assert_eq!(buf[0].track, TrackId::new(1).unwrap());
+    assert_eq!(buf[0].voice_tag, 5);
+    assert_eq!(buf[1].rack, RackId::new(1).unwrap());
+    assert_eq!(buf[1].track, TrackId::new(2).unwrap());
+    assert_eq!(buf[2].rack, RackId::new(2).unwrap());
+
+    // Drain remaining events cleanly.
+    let rem = q.drain_all(&mut buf);
+    assert_eq!(rem, 2);
+    assert_eq!(q.pop_earliest(), None);
+}
+
+#[test]
+fn pattern_helpers_lock_change_retrig_rotate_tie_plock_and_motion_clipboard() {
+    // LockChange::from_u8 exhaustive.
+    assert_eq!(LockChange::from_u8(0), LockChange::Revert);
+    assert_eq!(LockChange::from_u8(1), LockChange::Hold);
+    assert_eq!(LockChange::from_u8(2), LockChange::Glide);
+    assert_eq!(LockChange::from_u8(3), LockChange::Ring);
+    assert_eq!(LockChange::from_u8(99), LockChange::Revert);
+
+    // RetriggerSpeed::from_u8 and window_denominator exhaustive.
+    let speeds = [
+        (0u8, RetriggerSpeed::Step1, 1u8),
+        (1, RetriggerSpeed::Half, 2),
+        (2, RetriggerSpeed::Third, 3),
+        (3, RetriggerSpeed::Quarter, 4),
+        (4, RetriggerSpeed::Sixth, 6),
+        (5, RetriggerSpeed::Eighth, 8),
+        (99, RetriggerSpeed::Step1, 1),
+    ];
+    for (raw, expected, denom) in speeds {
+        let s = RetriggerSpeed::from_u8(raw);
+        assert_eq!(s, expected);
+        assert_eq!(s.window_denominator(), denom);
+    }
+
+    // rotate_step_mask: positive, negative, zero delta, full wrap, zero/clamped length.
+    assert_eq!(rotate_step_mask(0b0001, 4, 1), 0b0010);
+    assert_eq!(rotate_step_mask(0b0001, 4, -1), 0b1000);
+    assert_eq!(rotate_step_mask(0b0101, 4, 0), 0b0101);
+    assert_eq!(rotate_step_mask(0b0101, 4, 4), 0b0101);
+    assert_eq!(rotate_step_mask(0b1111, 0, 1), 0b1111);
+
+    // StepEvent::tie, set_plock, clear_plock, and StepClipboard copy/paste with motion.
+    let mut tie = StepEvent::tie();
+    assert!(tie.active);
+    assert!(tie.set_plock(0, 0.75));
+    assert!(tie.set_plock(5, -0.5));
+    tie.clear_plock(0);
+    tie.clear_plock(99); // OOB no-op
+
+    let mut pat = PatternData::new();
+    let s0 = StepIdx::new(0).unwrap();
+    let s3 = StepIdx::new(3).unwrap();
+    pat.paste_step(s0, tie);
+    assert!(pat.set_motion(0, s0, 64));
+    assert!(pat.set_motion(2, s0, 200));
+
+    let empty_clip = StepClipboard::empty();
+    assert!(!empty_clip.event.active);
+
+    let clip = pat.copy_step_with_motion(s0);
+    pat.paste_step_with_motion(s3, &clip);
+    assert!(pat.copy_step(s3).active);
+    assert_eq!(pat.motion_snapshot(s3)[0], 64);
+    assert_eq!(pat.motion_snapshot(s3)[2], 200);
+
+    // copy_bar & paste_bar including OOB bar index clamping.
+    let bar = pat.copy_bar(99);
+    pat.paste_bar(1, &bar);
+}
+
+#[test]
+fn arranger_rt_set_clear_remove_bpm_override_and_grid_helpers() {
+    let mut arr = ArrangerRtState::new();
+    assert!(arr.is_empty());
+    assert_eq!(arr.effective_bpm_x100(), 12000);
+
+    let mut s0 = ArrangerRtSection::new();
+    s0.bars = 2;
+    s0.repeat_count = 1;
+    s0.bpm_override = Some(13200);
+    s0.set_rack_active(RackId::ZERO, true);
+    s0.set_rack_active(RackId::new(1).unwrap(), true);
+    s0.set_rack_active(RackId::new(1).unwrap(), false);
+    assert_eq!(s0.active_racks_mask & 0b11, 0b01);
+
+    assert_eq!(arr.push_section(s0), Some(0));
+    let mut s1 = s0;
+    s1.bpm_override = None;
+    assert_eq!(arr.push_section(s1), Some(1));
+    assert!(arr.set_section(1, s1));
+    assert!(!arr.set_section(99, s1));
+
+    // Start song mode -> effective_bpm_x100 returns override while playing, restored BPM when stopped.
+    assert!(arr.start_from_section(0, 0xFFFF, 12000).is_some());
+    assert_eq!(arr.effective_bpm_x100(), 13200);
+    let restored = arr.stop().expect("saved pre-song state");
+    assert_eq!(restored.pre_song_racks_mask, 0xFFFF);
+    assert_eq!(restored.restore_bpm_x100, 12000);
+    assert_eq!(arr.effective_bpm_x100(), 12000);
+
+    // remove_section shifting and removing down to empty.
+    assert!(arr.start_from_section(0, 0x000F, 12500).is_some());
+    assert!(arr.remove_section(0));
+    assert!(arr.remove_section(0));
+    assert!(!arr.remove_section(0));
+    assert!(arr.is_empty());
+
+    // clear_sections resets everything cleanly.
+    assert_eq!(arr.push_section(s0), Some(0));
+    arr.clear_sections();
+    assert!(arr.is_empty());
+
+    // SequencerGrid helpers: apply_pattern_meta, apply_euclidean, toggle_track_solo, queue_pattern_launch, reapply_current_arranger_section.
+    let mut grid = SequencerGrid::new();
+    let pat = PatternData::new();
+    grid.track_mut(RackId::ZERO, TrackId::ZERO)
+        .apply_pattern_meta(&pat);
+    let euc = grid
+        .track_mut(RackId::ZERO, TrackId::ZERO)
+        .apply_euclidean(5, 1);
+    assert_eq!(euc.count_ones(), 5);
+
+    grid.toggle_track_solo(RackId::ZERO, TrackId::ZERO);
+    assert!(grid.track(RackId::ZERO, TrackId::ZERO).solo);
+    grid.toggle_track_solo(RackId::ZERO, TrackId::ZERO);
+    assert!(!grid.track(RackId::ZERO, TrackId::ZERO).solo);
+
+    grid.queue_pattern_launch(
+        PatternLaunchScope::Track(RackId::ZERO, TrackId::ZERO),
+        PatternId::new(2).unwrap(),
+        LaunchQuantize::Bar,
+    );
+    grid.arranger.push_section(s0);
+    assert!(grid.arranger.start_from_section(0, 0x0001, 12000).is_some());
+    grid.reapply_current_arranger_section(|_, _, _| None);
+}
+
+#[test]
+fn seq_rng_next_u64_and_roll_percent_boundaries() {
+    let mut rng = SeqRng::new(0);
+    let a = rng.next_u64();
+    let b = rng.next_u64();
+    assert_ne!(a, b);
+    for _ in 0..32 {
+        assert!(!rng.roll_percent(0));
+        assert!(rng.roll_percent(100));
+    }
+    let hits = (0..256).filter(|_| rng.roll_percent(50)).count();
+    assert!(hits > 64 && hits < 192, "unexpected 50% hits={hits}");
+}
