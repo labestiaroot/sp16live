@@ -209,10 +209,56 @@ fn arranger_rt_set_clear_remove_bpm_override_and_grid_helpers() {
 
 #[test]
 fn seq_rng_next_u64_and_roll_percent_boundaries() {
+    use sp16_seq::DEFAULT_RNG_SEED;
+
     let mut rng = SeqRng::new(0);
+    assert_eq!(rng.state(), DEFAULT_RNG_SEED);
     let a = rng.next_u64();
+    assert_eq!(a, 0xc445_0e56_ea2f_c66e);
+    assert_eq!(rng.state(), a);
     let b = rng.next_u64();
-    assert_ne!(a, b);
+    assert_eq!(b, 0xfc2e_a53a_b003_c262);
+    assert_eq!(rng.state(), b);
+
+    // Exact roll_percent boundary at next_u64() % 100 == 74 (kills < vs <=, % vs / or +).
+    let mut r_lo = SeqRng::new(DEFAULT_RNG_SEED);
+    assert!(!r_lo.roll_percent(74));
+    let mut r_hi = SeqRng::new(DEFAULT_RNG_SEED);
+    assert!(r_hi.roll_percent(75));
+
+    // Exact step_probability_pass golden thresholds across varying rack/track/pat/step/ppq.
+    let base = SeqRng::default();
+    let cases = [
+        (1u8, 2u8, 3u8, 7u64, 96i64, 58u8),
+        (3, 5, 7, 11, 192, 94),
+        (0, 1, 2, 0, 0, 61),
+        (2, 0, 1, 5, 48, 84),
+        (4, 9, 12, 31, 384, 46),
+    ];
+    for (r, t, pat, gstep, ppq, thresh) in cases {
+        let rack = RackId::new(r).unwrap();
+        let track = TrackId::new(t).unwrap();
+        assert!(!base.step_probability_pass(rack, track, pat, gstep, ppq, 0));
+        assert!(!base.step_probability_pass(rack, track, pat, gstep, ppq, 1));
+        assert!(base.step_probability_pass(rack, track, pat, gstep, ppq, 100));
+        assert!(!base.step_probability_pass(rack, track, pat, gstep, ppq, thresh));
+        assert!(base.step_probability_pass(rack, track, pat, gstep, ppq, thresh + 1));
+    }
+    // Distinct pattern_index with rack=0, track=0 kills `|` -> `&` on pattern_index.
+    let mut diff_found = false;
+    for p in 1..=99u8 {
+        if base.step_probability_pass(RackId::ZERO, TrackId::ZERO, 3, 7, 96, p)
+            != base.step_probability_pass(RackId::ZERO, TrackId::ZERO, 0, 7, 96, p)
+        {
+            diff_found = true;
+            break;
+        }
+    }
+    assert!(
+        diff_found,
+        "pattern_index must affect step_probability_pass"
+    );
+
     for _ in 0..32 {
         assert!(!rng.roll_percent(0));
         assert!(rng.roll_percent(100));
