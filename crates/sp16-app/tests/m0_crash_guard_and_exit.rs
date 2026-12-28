@@ -17,6 +17,18 @@ fn make_temp_dir(tag: &str) -> Result<PathBuf, std::io::Error> {
     Ok(dir)
 }
 
+fn assert_no_tmp_files(dir: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.ends_with(".tmp"),
+            "unexpected leftover temp artifact in {}: {name}",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn vg_crash_01_abort_fault_exits_134_and_writes_bounded_crash_log_and_stderr(
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -123,16 +135,22 @@ fn boot_contract_exit_next_writes_atomic_menu_and_poweroff_and_rejects_forbidden
         .collect();
     assert_eq!(names, vec!["sp16-next".to_owned()]);
 
-    // 3. Forbidden ZERO-FLASH target path (/dev/mtd0) is rejected with non-zero exit.
+    // 3. Forbidden ZERO-FLASH target path is rejected with non-zero exit and
+    //    must not modify the existing target or leave any `.tmp` artifact behind.
+    let forbidden_path = concat!("/dev/", "mtd0");
+    let before_forbidden = fs::read_to_string(&next_path)?;
     let out_forbidden = Command::new(BIN_PATH)
         .arg("--exit-next")
         .arg("menu")
         .arg("--next-path")
-        .arg("/dev/mtd0")
+        .arg(forbidden_path)
         .output()?;
     assert!(!out_forbidden.status.success());
+    assert_eq!(fs::read_to_string(&next_path)?, before_forbidden);
+    assert!(!dir.join("sp16-next.tmp").exists());
+    assert_no_tmp_files(&dir)?;
 
-    // 4. Invalid next target (path traversal) is rejected with non-zero exit.
+    // 4. Invalid next target (path traversal) is rejected with non-zero exit and unchanged target.
     let out_bad_target = Command::new(BIN_PATH)
         .arg("--exit-next")
         .arg("../escape")
@@ -140,6 +158,27 @@ fn boot_contract_exit_next_writes_atomic_menu_and_poweroff_and_rejects_forbidden
         .arg(&next_path)
         .output()?;
     assert!(!out_bad_target.status.success());
+    assert_eq!(fs::read_to_string(&next_path)?, before_forbidden);
+    assert_no_tmp_files(&dir)?;
+
+    // 4b. Invalid `--next-path` traversal is rejected before creating target/tmp artifacts.
+    let invalid_next = dir.join("nested").join("..").join("escape-next");
+    let out_bad_next = Command::new(BIN_PATH)
+        .arg("--exit-next")
+        .arg("menu")
+        .arg("--next-path")
+        .arg(&invalid_next)
+        .output()?;
+    assert!(!out_bad_next.status.success());
+    assert!(!dir.join("escape-next").exists());
+    assert!(!dir.join("escape-next.tmp").exists());
+    assert_eq!(fs::read_to_string(&next_path)?, before_forbidden);
+    assert_no_tmp_files(&dir)?;
+    let names_after_rejections: Vec<String> = fs::read_dir(&dir)?
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names_after_rejections, vec!["sp16-next".to_owned()]);
 
     // 5. --self-check passes cleanly with 12/12 invariants verified.
     let out_self_check = Command::new(BIN_PATH).arg("--self-check").output()?;
