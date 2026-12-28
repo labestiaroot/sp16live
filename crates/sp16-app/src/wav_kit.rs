@@ -25,7 +25,9 @@ use sp16_audio::{
     ClapQuarantineReason, DiskStreamSource, DiskStreamer, RtCommand, SampleBuffer,
     DEFAULT_STREAM_RING_FRAMES,
 };
-use sp16_core::{BudgetError, BudgetPool, MemoryBudget, RackId, StepIdx, TrackId, TRACK_COUNT};
+use sp16_core::{
+    BudgetError, BudgetPool, MemoryBudget, RackId, StepIdx, TrackId, RACK_COUNT, TRACK_COUNT,
+};
 use sp16_hal_sys::{
     sys_remount_readonly, sys_remount_readwrite, sys_sync_all, sys_umount_clean,
     sys_usb_gadget_set_lun, validate_device_path, HalStatus,
@@ -115,9 +117,13 @@ pub fn compute_waveform_peaks_i8(left: &[f32], right: &[f32], num_bins: usize) -
     }
     let out_bins = bins.min(frames);
     let mut peaks = Vec::with_capacity(out_bins);
+    let frames_u64 = frames as u64;
+    let out_bins_u64 = out_bins as u64;
     for b in 0..out_bins {
-        let start = (b * frames) / out_bins;
-        let end = (((b + 1) * frames) / out_bins).max(start + 1).min(frames);
+        let start = ((b as u64 * frames_u64) / out_bins_u64) as usize;
+        let end = ((((b as u64 + 1) * frames_u64) / out_bins_u64) as usize)
+            .max(start + 1)
+            .min(frames);
         let mut lo = 1.0f32;
         let mut hi = -1.0f32;
         for i in start..end {
@@ -146,7 +152,7 @@ pub struct LoadedAudioAsset {
     pub resampled: bool,
     pub waveform_peaks: Vec<(i8, i8)>,
     pub buffer: SampleBuffer,
-    pub disk_streamer: Option<DiskStreamer>,
+    pub disk_streamer: Option<Arc<DiskStreamer>>,
 }
 
 /// Header-only metadata extracted from a RIFF/WAVE file without loading full PCM.
@@ -326,10 +332,10 @@ pub fn parse_wav_header(bytes: &[u8]) -> Result<WavHeaderInfo, WavError> {
 
     let bytes_per_sample = usize::from(bits_per_sample / 8);
     let expected_frame_bytes = usize::from(channels).saturating_mul(bytes_per_sample);
-    let frame_stride = usize::from(block_align).max(expected_frame_bytes);
-    if frame_stride == 0 || frame_stride < expected_frame_bytes {
+    if block_align == 0 || usize::from(block_align) < expected_frame_bytes {
         return Err(WavError::InvalidHeader);
     }
+    let frame_stride = usize::from(block_align);
 
     let Some(data_off) = data_offset else {
         return Err(WavError::MissingDataChunk);
@@ -449,6 +455,27 @@ pub fn is_supported_audio_filename(name: &str) -> bool {
         || lower.ends_with(".flac")
 }
 
+fn estimate_decoded_pcm_bytes(path: &Path, file_len: usize) -> usize {
+    let out_frames = if let Some(info) = probe_wav_header_file(path) {
+        let sr = u64::from(info.sample_rate_hz.max(1));
+        (info.frame_count as u64)
+            .saturating_mul(44_100)
+            .saturating_div(sr)
+            .saturating_add(1)
+    } else if let Some(meta) = probe_audio_header_file(path) {
+        u64::from(meta.duration_ms)
+            .saturating_mul(44_100)
+            .saturating_div(1_000)
+            .saturating_add(1)
+    } else {
+        file_len as u64
+    };
+    let out_frames = out_frames.min(usize::MAX as u64) as usize;
+    out_frames
+        .saturating_mul(2)
+        .saturating_mul(core::mem::size_of::<f32>())
+}
+
 /// Decodes WAV, AIFF/AIFC, or FLAC via `sp16_audio::sample_io` (auto 32-tap Kaiser-sinc
 /// resampling to `44,100 Hz`), computes 256-bin `waveform_peaks`, retains a persistent
 /// `OwnedBudgetGuard` inside `SampleBuffer` via `try_with_arc_budget`, and spawns a Core 1
@@ -468,6 +495,12 @@ pub fn load_audio_file_budgeted(
         return Err(WavError::FileTooLarge);
     }
 
+    let file_len = meta.len() as usize;
+    let estimated_pcm_bytes = estimate_decoded_pcm_bytes(path, file_len);
+    let preflight_guard = budget
+        .try_reserve(BudgetPool::SamplePool, estimated_pcm_bytes)
+        .map_err(WavError::BudgetExceeded)?;
+
     let file = File::open(path).map_err(|_| WavError::Io)?;
     let cap = (meta.len() as usize).min(MAX_AUDIO_FILE_BYTES);
     let mut raw = Vec::with_capacity(cap);
@@ -479,6 +512,7 @@ pub fn load_audio_file_budgeted(
     }
 
     let decoded = decode_multi_audio_bytes(&raw).map_err(|_| WavError::InvalidHeader)?;
+    drop(raw);
     let frame_count = decoded.frame_count();
     let sample_rate_hz = decoded.sample_rate;
     let channels = decoded.original_channels.clamp(1, 2) as u8;
@@ -494,19 +528,22 @@ pub fn load_audio_file_budgeted(
     // and retain only a compact budgeted head preview buffer in RAM.
     if DiskStreamer::should_stream_from_disk(frame_count) {
         let head_frames = DEFAULT_STREAM_RING_FRAMES.min(frame_count);
-        let head_buf =
+        let head_raw =
             SampleBuffer::from_stereo(&decoded.left[..head_frames], &decoded.right[..head_frames])
-                .with_overview_peaks(WAVEFORM_OVERVIEW_BINS)
-                .try_with_arc_budget(budget)
-                .map_err(WavError::BudgetExceeded)?;
-        let streamer = DiskStreamer::spawn(
-            DiskStreamSource::MemoryStereo {
-                left: Arc::from(decoded.left.into_boxed_slice()),
-                right: Arc::from(decoded.right.into_boxed_slice()),
-            },
-            DEFAULT_STREAM_RING_FRAMES,
-        )
-        .ok();
+                .with_overview_peaks(WAVEFORM_OVERVIEW_BINS);
+        drop(decoded);
+        drop(preflight_guard);
+        let head_buf = head_raw
+            .try_with_arc_budget(budget)
+            .map_err(WavError::BudgetExceeded)?;
+        let streamer = Arc::new(
+            DiskStreamer::spawn(
+                DiskStreamSource::FilePath(path.to_path_buf()),
+                DEFAULT_STREAM_RING_FRAMES,
+            )
+            .map_err(|_| WavError::Io)?,
+        );
+        let buffer = head_buf.with_disk_streamer(Arc::clone(&streamer));
         return Ok(LoadedAudioAsset {
             sample_rate_hz,
             channels,
@@ -514,11 +551,12 @@ pub fn load_audio_file_budgeted(
             duration_ms,
             resampled,
             waveform_peaks,
-            buffer: head_buf,
-            disk_streamer: streamer,
+            buffer,
+            disk_streamer: Some(streamer),
         });
     }
 
+    drop(preflight_guard);
     let buffer = decoded
         .into_sample_buffer()
         .try_with_arc_budget(budget)
@@ -1437,11 +1475,12 @@ pub fn load_starter_kit_and_samples(
     engine: &mut AudioEngine,
     budget: &Arc<MemoryBudget>,
     populate_model_kit: bool,
-) -> (KitLoadReport, BTreeMap<u16, DiskStreamer>) {
+) -> (KitLoadReport, BTreeMap<u16, Arc<DiskStreamer>>) {
     let r0 = RackId::ZERO;
     let mut browser_entries: Vec<BrowserEntry> = Vec::new();
     let mut starter_pads_loaded = 0usize;
-    let mut streamers: BTreeMap<u16, DiskStreamer> = BTreeMap::new();
+    let mut streamers: BTreeMap<u16, Arc<DiskStreamer>> = BTreeMap::new();
+    let mut loaded_slots: BTreeMap<String, u16> = BTreeMap::new();
 
     // 1. Synthesize & load the 16-pad Starter Kit into Rack 1 slots 0..16 with retained BudgetGuard.
     for spec in &STARTER_KIT_SPECS {
@@ -1462,15 +1501,18 @@ pub fn load_starter_kit_and_samples(
         if let Ok(buf) = wav.into_sample_buffer_budgeted(Arc::clone(budget)) {
             if engine.samples.insert(slot, buf) {
                 starter_pads_loaded += 1;
+                loaded_slots.insert(spec.sample_id.to_owned(), slot);
             }
         }
 
         let track = TrackId::clamped(spec.track_idx);
-        engine.apply_command(RtCommand::SetTrackSampleSlot {
-            rack: r0,
-            track,
-            sample_slot: Some(slot),
-        });
+        if populate_model_kit {
+            engine.apply_command(RtCommand::SetTrackSampleSlot {
+                rack: r0,
+                track,
+                sample_slot: Some(slot),
+            });
+        }
         engine.apply_command(RtCommand::SetTrackGain {
             rack: r0,
             track,
@@ -1606,13 +1648,16 @@ pub fn load_starter_kit_and_samples(
                 let slot = (TRACK_COUNT + idx) as u16;
                 if engine.samples.insert(slot, asset.buffer) {
                     disk_wavs_preloaded += 1;
+                    loaded_slots.insert(item.rel_id.clone(), slot);
                     let r1 = RackId::from_const(1);
                     let t = TrackId::clamped(idx as u8);
-                    engine.apply_command(RtCommand::SetTrackSampleSlot {
-                        rack: r1,
-                        track: t,
-                        sample_slot: Some(slot),
-                    });
+                    if populate_model_kit {
+                        engine.apply_command(RtCommand::SetTrackSampleSlot {
+                            rack: r1,
+                            track: t,
+                            sample_slot: Some(slot),
+                        });
+                    }
                     if let Some(streamer) = asset.disk_streamer {
                         streamers.insert(slot, streamer);
                     }
@@ -1630,6 +1675,25 @@ pub fn load_starter_kit_and_samples(
                             sample_id: Some(item.rel_id.clone()),
                         });
                     }
+                }
+            }
+        }
+    }
+
+    if !populate_model_kit {
+        for r_idx in 0..RACK_COUNT {
+            for t_idx in 0..TRACK_COUNT {
+                let rack = RackId::clamped(r_idx as u8);
+                let track = TrackId::clamped(t_idx as u8);
+                let Some(sample_id) = model.track(rack, track).sample_id.as_deref() else {
+                    continue;
+                };
+                if let Some(&slot) = loaded_slots.get(sample_id) {
+                    engine.apply_command(RtCommand::SetTrackSampleSlot {
+                        rack,
+                        track,
+                        sample_slot: Some(slot),
+                    });
                 }
             }
         }
@@ -2771,6 +2835,10 @@ mod tests {
                 asset.disk_streamer.is_some(),
                 ">= 60 s WAV must spawn DiskStreamer"
             );
+            assert!(
+                asset.buffer.is_disk_streamed() && asset.buffer.disk_streamer().is_some(),
+                ">= 60 s WAV must attach DiskStreamer to SampleBuffer"
+            );
             assert_eq!(
                 asset.buffer.head_len(),
                 sp16_audio::DEFAULT_STREAM_RING_FRAMES.min(frames)
@@ -3038,5 +3106,115 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&kit_root);
+    }
+
+    #[test]
+    fn s01_14_parse_wav_header_rejects_zero_or_undersized_block_align() {
+        let budget = MemoryBudget::new();
+        let pcm = [0u8; 16];
+        let valid = encode_test_wav(WAV_FORMAT_PCM, 2, 44_100, 16, &pcm);
+        assert!(parse_wav_header(&valid).is_ok());
+        assert!(decode_wav_bytes(&valid, &budget).is_ok());
+
+        let mut zero_align = valid.clone();
+        zero_align[32..34].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(
+            parse_wav_header(&zero_align).err(),
+            Some(WavError::InvalidHeader)
+        );
+
+        let mut small_align = valid.clone();
+        small_align[32..34].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(
+            parse_wav_header(&small_align).err(),
+            Some(WavError::InvalidHeader)
+        );
+    }
+
+    #[test]
+    fn s01_02_03_long_wav_attaches_disk_streamer_and_budget_fails_closed() {
+        let dir = unique_test_dir("long_streamer_budget");
+        assert!(fs::create_dir_all(&dir).is_ok());
+        let frames = sp16_audio::DISK_STREAM_THRESHOLD_FRAMES;
+        let mut long_pcm = vec![0u8; frames * 2];
+        for (i, chunk) in long_pcm.chunks_exact_mut(2).enumerate() {
+            let v = if i % 2 == 0 { 6_000i16 } else { -6_000i16 };
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+        let long_wav = encode_test_wav(WAV_FORMAT_PCM, 1, 44_100, 16, &long_pcm);
+        let long_path = dir.join("long60_stream.wav");
+        assert!(fs::write(&long_path, &long_wav).is_ok());
+
+        // Budget exhaustion must fail closed before decoding or spawning DiskStreamer.
+        let tight_budget = Arc::new(MemoryBudget::new());
+        let reserve_bytes = BudgetPool::SamplePool.ceiling_bytes() - 1024;
+        let held = tight_budget.try_reserve(BudgetPool::SamplePool, reserve_bytes);
+        assert!(held.is_ok());
+        assert!(matches!(
+            load_audio_file_budgeted(&long_path, Arc::clone(&tight_budget)),
+            Err(WavError::BudgetExceeded(_))
+        ));
+        assert_eq!(
+            tight_budget.used(BudgetPool::SamplePool),
+            reserve_bytes,
+            "failed preflight must not leak or reserve SamplePool bytes"
+        );
+        drop(held);
+
+        let budget = Arc::new(MemoryBudget::new());
+        let loaded = load_audio_file_budgeted(&long_path, Arc::clone(&budget));
+        assert!(loaded.is_ok(), "long wav failed: {:?}", loaded.err());
+        if let Ok(asset) = loaded {
+            assert!(asset.buffer.is_disk_streamed());
+            assert!(asset.buffer.disk_streamer().is_some());
+            assert!(asset.disk_streamer.is_some());
+        }
+        drop(budget);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s01_05_reload_resolves_saved_sample_ids_without_scan_order_overwrite() {
+        let dir = unique_test_dir("reload_saved_wiring");
+        let samples = dir.join("samples");
+        assert!(fs::create_dir_all(&samples).is_ok());
+        let pcm = vec![0u8; 64 * 2];
+        let wav = encode_test_wav(WAV_FORMAT_PCM, 1, 44_100, 16, &pcm);
+        assert!(fs::write(samples.join("a.wav"), &wav).is_ok());
+        assert!(fs::write(samples.join("b.wav"), &wav).is_ok());
+
+        let r0 = RackId::ZERO;
+        let t0 = TrackId::ZERO;
+        let t2 = TrackId::from_const(2);
+        let r1 = RackId::from_const(1);
+        let t1 = TrackId::from_const(1);
+        let mut model = AppModel::new();
+        model.dispatch(Command::SetTrackSample {
+            rack: r0,
+            track: t0,
+            sample_id: Some("b.wav".to_owned()),
+        });
+        model.dispatch(Command::SetTrackSample {
+            rack: r1,
+            track: t1,
+            sample_id: Some("a.wav".to_owned()),
+        });
+
+        let mut engine = AudioEngine::new();
+        let budget = Arc::new(MemoryBudget::new());
+        let (report, _streamers) =
+            load_starter_kit_and_samples(&dir, &mut model, &mut engine, &budget, false);
+        assert_eq!(report.disk_wavs_discovered, 2);
+        assert_eq!(report.disk_wavs_preloaded, 2);
+        assert_eq!(engine.track_config(r0, t0).sample_slot, Some(17));
+        assert_eq!(engine.track_config(r1, t1).sample_slot, Some(16));
+        assert_ne!(
+            engine.track_config(r0, t2).sample_slot,
+            Some(16),
+            "scan order must not overwrite unsaved track wiring"
+        );
+        drop(engine);
+        assert_eq!(budget.used(BudgetPool::SamplePool), 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

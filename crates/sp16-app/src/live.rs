@@ -1182,6 +1182,7 @@ impl AudioControlChannel {
                     if trigger_preview {
                         let r = RackId::ZERO;
                         let t = TrackId::from_const(15);
+                        let prior_slot = engine.track_config(r, t).sample_slot;
                         engine.apply_command(RtCommand::SetTrackSampleSlot {
                             rack: r,
                             track: t,
@@ -1193,6 +1194,13 @@ impl AudioControlChannel {
                             velocity: 112,
                             pitch_semitones: 0,
                             sample_offset: 0,
+                        });
+                        // Preview is non-destructive: restore Track 15's prior assignment
+                        // after the voice has captured the preview sample buffer.
+                        engine.apply_command(RtCommand::SetTrackSampleSlot {
+                            rack: r,
+                            track: t,
+                            sample_slot: prior_slot,
                         });
                     }
                 }
@@ -1273,6 +1281,7 @@ struct ModelAudioBridge {
     selected_track: TrackId,
     focused_fx_target: CoreFxSlotTarget,
     knobs: [i32; 6],
+    knob_sends: Option<(RackId, TrackId, f32, f32)>,
     rack_mutes: [bool; RACK_COUNT],
     rack_solos: [bool; RACK_COUNT],
     rack_vols: [f32; RACK_COUNT],
@@ -1382,6 +1391,9 @@ fn hash_arranger(arr: &sp16_model::ArrangerState) -> u64 {
 /// Pushes a complete initial sync of `AppModel` mix/routing/DSP/FX/patterns into `AudioEngine`.
 fn sync_full_model_to_engine(model: &AppModel, engine: &mut AudioEngine) {
     engine.apply_command(RtCommand::SetBpmX100(u32::from(model.bpm_x100())));
+    if model.is_playing() {
+        engine.apply_command(RtCommand::Play);
+    }
     engine.apply_command(RtCommand::SetFocusedRack(model.focus().focused_rack));
     engine.apply_command(RtCommand::SetFocusedFxTarget(
         model.focus().selected_fx_slot,
@@ -1507,8 +1519,26 @@ fn sync_full_model_to_engine(model: &AppModel, engine: &mut AudioEngine) {
                 rack: r,
                 track: t,
                 mode: convert_stretch_mode(trk.stretch_mode),
-                ratio: 1.0,
+                ratio: trk.stretch_ratio,
             });
+            engine.apply_command(RtCommand::SetTrackSamplerQuality {
+                rack: r,
+                track: t,
+                quality: if trk.sampler_sinc16 {
+                    SamplerQuality::Sinc16
+                } else {
+                    SamplerQuality::Hermite4
+                },
+            });
+            if let Some((src_rack, src_track)) = trk.sidechain_source {
+                engine.apply_command(RtCommand::ConnectSidechain {
+                    src: SidechainNode::Track {
+                        rack: RackId::clamped(src_rack),
+                        track: TrackId::clamped(src_track),
+                    },
+                    dst: SidechainNode::Track { rack: r, track: t },
+                });
+            }
             engine.apply_command(RtCommand::SetTrackLfo {
                 rack: r,
                 track: t,
@@ -1638,11 +1668,34 @@ fn sync_full_model_to_engine(model: &AppModel, engine: &mut AudioEngine) {
         }
     }
 
+    let arr = model.arranger();
+    let rt_sections: Vec<ArrangerRtSection> = arr
+        .sections
+        .iter()
+        .map(|s| {
+            ArrangerRtSection::with_config(
+                s.bars,
+                1,
+                s.rack_mask,
+                s.rack_patterns,
+                s.tempo_override_x100.map(|v| v.min(30_000) as u16),
+            )
+        })
+        .collect();
+    engine.sync_arranger_sections(&rt_sections);
+    if arr.playing_song {
+        let start_idx = arr.active_section.min(u8::MAX as usize) as u8;
+        engine.apply_command(RtCommand::StartSongFromSection(start_idx));
+    } else {
+        engine.apply_command(RtCommand::StopSong);
+    }
+
     let p6 = model.prophet6();
     if p6.owner != ModelProphet6Owner::None {
         engine.apply_command(RtCommand::ClaimProphet6(convert_prophet6_owner(p6.owner)));
     }
     engine.apply_command(RtCommand::SetProphet6Bypass(p6.bypassed));
+    engine.apply_command(RtCommand::SetProphet6Drive(p6.drive));
 }
 
 fn apply_fx_slot_direct(
@@ -1674,8 +1727,21 @@ fn apply_fx_slot_direct(
                 bypassed: fx.bypassed,
             });
         }
-        Some(MappedFxKind::Plugin(_)) | None => {}
+        Some(MappedFxKind::Plugin(_)) | None => return,
     }
+    engine.apply_command(RtCommand::SetFxTempoSync {
+        target,
+        enabled: fx.tempo_sync,
+        division: TempoDivision::default(),
+    });
+    engine.apply_command(RtCommand::SetFxDelayMode {
+        target,
+        mode: if fx.tape_mode {
+            DelayMode::Tape
+        } else {
+            DelayMode::Digital
+        },
+    });
 }
 
 impl ModelAudioBridge {
@@ -1740,6 +1806,7 @@ impl ModelAudioBridge {
             selected_track: model.focus().selected_track,
             focused_fx_target: model.focus().selected_fx_slot,
             knobs,
+            knob_sends: None,
             rack_mutes,
             rack_solos,
             rack_vols,
@@ -1816,6 +1883,18 @@ impl ModelAudioBridge {
         let lp_mode = TrackAudioConfig::with_default_slot(0).filter_mode;
         let focused_rack_idx = self.focused_rack.index();
         let selected_track_idx = self.selected_track.index();
+        let mut knob_drove_rack_vol = false;
+        let mut knob_drove_pan = false;
+        let mut knob_drove_send_a = false;
+        let mut knob_drove_send_b = false;
+        let mut eff_send_a = self.tracks[focused_rack_idx][selected_track_idx].send_a;
+        let mut eff_send_b = self.tracks[focused_rack_idx][selected_track_idx].send_b;
+        if let Some((kr, kt, ka, kb)) = self.knob_sends {
+            if kr == self.focused_rack && kt == self.selected_track {
+                eff_send_a = ka;
+                eff_send_b = kb;
+            }
+        }
         for col in 0..6usize {
             let cur = model.knobs()[col].value;
             if cur != self.knobs[col] {
@@ -1823,7 +1902,7 @@ impl ModelAudioBridge {
                 match col {
                     0 => {
                         let gain = (cur.clamp(0, 127) as f32 / 100.0).clamp(0.0, 1.5);
-                        self.rack_vols[focused_rack_idx] = gain;
+                        knob_drove_rack_vol = true;
                         let _ = cmd_ring.try_push(RtCommand::SetRackGain {
                             rack: self.focused_rack,
                             gain,
@@ -1831,7 +1910,7 @@ impl ModelAudioBridge {
                     }
                     1 => {
                         let pan = (cur.clamp(-64, 64) as f32 / 64.0).clamp(-1.0, 1.0);
-                        self.tracks[focused_rack_idx][selected_track_idx].pan = pan;
+                        knob_drove_pan = true;
                         let _ = cmd_ring.try_push(RtCommand::SetTrackPan {
                             rack: self.focused_rack,
                             track: self.selected_track,
@@ -1840,24 +1919,36 @@ impl ModelAudioBridge {
                     }
                     2 => {
                         let send_a = (cur.clamp(0, 127) as f32 / 127.0).clamp(0.0, 1.0);
-                        let cur_send_b = self.tracks[focused_rack_idx][selected_track_idx].send_b;
-                        self.tracks[focused_rack_idx][selected_track_idx].send_a = send_a;
+                        eff_send_a = send_a;
+                        knob_drove_send_a = true;
+                        self.knob_sends = Some((
+                            self.focused_rack,
+                            self.selected_track,
+                            eff_send_a,
+                            eff_send_b,
+                        ));
                         let _ = cmd_ring.try_push(RtCommand::SetTrackSends {
                             rack: self.focused_rack,
                             track: self.selected_track,
-                            send_a,
-                            send_b: cur_send_b,
+                            send_a: eff_send_a,
+                            send_b: eff_send_b,
                         });
                     }
                     3 => {
                         let send_b = (cur.clamp(0, 127) as f32 / 127.0).clamp(0.0, 1.0);
-                        let cur_send_a = self.tracks[focused_rack_idx][selected_track_idx].send_a;
-                        self.tracks[focused_rack_idx][selected_track_idx].send_b = send_b;
+                        eff_send_b = send_b;
+                        knob_drove_send_b = true;
+                        self.knob_sends = Some((
+                            self.focused_rack,
+                            self.selected_track,
+                            eff_send_a,
+                            eff_send_b,
+                        ));
                         let _ = cmd_ring.try_push(RtCommand::SetTrackSends {
                             rack: self.focused_rack,
                             track: self.selected_track,
-                            send_a: cur_send_a,
-                            send_b,
+                            send_a: eff_send_a,
+                            send_b: eff_send_b,
                         });
                     }
                     4 => {
@@ -2033,7 +2124,9 @@ impl ModelAudioBridge {
                     solo: rack.solo,
                 });
             }
-            if (rack.volume - self.rack_vols[r_idx]).abs() > 1e-4 {
+            if !(knob_drove_rack_vol && r_idx == focused_rack_idx)
+                && (rack.volume - self.rack_vols[r_idx]).abs() > 1e-4
+            {
                 self.rack_vols[r_idx] = rack.volume;
                 let _ = cmd_ring.try_push(RtCommand::SetRackGain {
                     rack: r,
@@ -2097,7 +2190,8 @@ impl ModelAudioBridge {
                         gain: trk.volume,
                     });
                 }
-                if (trk.pan - cache.pan).abs() > 1e-4 {
+                let knob_focused_track = r_idx == focused_rack_idx && t_idx == selected_track_idx;
+                if !(knob_drove_pan && knob_focused_track) && (trk.pan - cache.pan).abs() > 1e-4 {
                     cache.pan = trk.pan;
                     let _ = cmd_ring.try_push(RtCommand::SetTrackPan {
                         rack: r,
@@ -2105,11 +2199,17 @@ impl ModelAudioBridge {
                         pan: trk.pan,
                     });
                 }
-                if (trk.send_a - cache.send_a).abs() > 1e-4
-                    || (trk.send_b - cache.send_b).abs() > 1e-4
+                if !((knob_drove_send_a || knob_drove_send_b) && knob_focused_track)
+                    && ((trk.send_a - cache.send_a).abs() > 1e-4
+                        || (trk.send_b - cache.send_b).abs() > 1e-4)
                 {
                     cache.send_a = trk.send_a;
                     cache.send_b = trk.send_b;
+                    if let Some((kr, kt, _, _)) = self.knob_sends {
+                        if kr == r && kt == t {
+                            self.knob_sends = None;
+                        }
+                    }
                     let _ = cmd_ring.try_push(RtCommand::SetTrackSends {
                         rack: r,
                         track: t,
@@ -3692,6 +3792,19 @@ fn execute_offline_render(
     model: &mut AppModel,
     budget: &Arc<MemoryBudget>,
 ) -> Result<PathBuf, String> {
+    let result = execute_offline_render_inner(data_dir, model, budget);
+    model.dispatch(Command::SetOfflineRenderProgress {
+        active: false,
+        progress_pct: if result.is_ok() { 100 } else { 0 },
+    });
+    result
+}
+
+fn execute_offline_render_inner(
+    data_dir: &Path,
+    model: &mut AppModel,
+    budget: &Arc<MemoryBudget>,
+) -> Result<PathBuf, String> {
     let cfg = model.offline_render().clone();
     let renders_dir = data_dir.join("renders");
     fs::create_dir_all(&renders_dir).map_err(|e| format!("create renders dir failed: {e}"))?;
@@ -3765,10 +3878,6 @@ fn execute_offline_render(
     })
     .map_err(|e| format!("offline render failed: {e}"))?;
 
-    model.dispatch(Command::SetOfflineRenderProgress {
-        active: false,
-        progress_pct: 100,
-    });
     let out = match report.files.into_iter().next() {
         Some(p) => p,
         None => renders_dir.join("render.wav"),
@@ -4087,7 +4196,7 @@ fn load_browser_selection_into_audio(
     model: &mut AppModel,
     budget: &Arc<MemoryBudget>,
     ctrl_chan: &AudioControlChannel,
-    streamers: &mut BTreeMap<u16, DiskStreamer>,
+    streamers: &mut BTreeMap<u16, Arc<DiskStreamer>>,
     preview_only: bool,
 ) {
     let browser = model.sample_browser().clone();
@@ -6238,7 +6347,16 @@ fn handle_ui_effects(
         ui_state.toast_kind = if prj_ok || zip_ok { 1 } else { 3 };
     }
     if fx.request_offline_render {
-        let _ = execute_offline_render(data_dir, model, budget);
+        match execute_offline_render(data_dir, model, budget) {
+            Ok(path) => {
+                ui_state.toast_message = Some(format!("RENDERED: {}", path.display()));
+                ui_state.toast_kind = 1;
+            }
+            Err(err) => {
+                ui_state.toast_message = Some(format!("RENDER FAILED: {err}"));
+                ui_state.toast_kind = 3;
+            }
+        }
     }
     if let Some(target) = fx.write_next_target {
         *pending_exit_target = Some(target);
@@ -11190,5 +11308,226 @@ mod p1_tests {
         assert!(dir.join(&rel).exists());
         assert!(model.track(rack, track).sample_id.as_deref() == Some(rel.as_str()));
         assert!(model.is_dirty());
+    }
+}
+
+#[cfg(test)]
+mod pr33_regression_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    static PR33_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn pr33_tmp(prefix: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "sp16live_pr33_{prefix}_{}_{}",
+            std::process::id(),
+            PR33_SEQ.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    #[test]
+    fn s01_01_home_knobs_are_authoritative_and_not_reverted_by_step6() {
+        let mut model = AppModel::new();
+        let mut bridge = ModelAudioBridge::from_model(&model);
+        let cmd_ring = RtRing::<RtCommand, 256>::new();
+        let ctrl_chan = AudioControlChannel::new();
+        let clap_reg = BTreeMap::new();
+        let dac_target = AtomicU32::new(512);
+
+        for (col, delta) in [(0, 20), (1, 32), (2, 64), (3, 32), (4, -20)] {
+            model.dispatch(Command::AdjustKnob {
+                col,
+                delta,
+                fine: false,
+            });
+        }
+        bridge.sync_diff(&model, &cmd_ring, &ctrl_chan, &clap_reg, &dac_target, true);
+
+        let mut last_rack_gain = 0.0f32;
+        let mut last_pan = 0.0f32;
+        let mut last_sends = (0.0f32, 0.0f32);
+        let mut saw_filter = false;
+        while let Some(cmd) = cmd_ring.try_pop() {
+            match cmd {
+                RtCommand::SetRackGain { gain, .. } => last_rack_gain = gain,
+                RtCommand::SetTrackPan { pan, .. } => last_pan = pan,
+                RtCommand::SetTrackSends { send_a, send_b, .. } => {
+                    last_sends = (send_a, send_b);
+                }
+                RtCommand::SetTrackFilter { .. } => saw_filter = true,
+                _ => {}
+            }
+        }
+        assert!((last_rack_gain - 1.2).abs() < 1e-3, "K1 rack gain lost");
+        assert!((last_pan - 0.5).abs() < 1e-3, "K2 pan lost");
+        assert!(
+            last_sends.0 > 0.49 && last_sends.1 > 0.24,
+            "K3/K4 sends lost: {:?}",
+            last_sends
+        );
+        assert!(saw_filter, "K5 cutoff filter missing");
+
+        // Second pass with unchanged model must NOT revert any knob-authored field.
+        bridge.sync_diff(&model, &cmd_ring, &ctrl_chan, &clap_reg, &dac_target, true);
+        let mut saw_revert = false;
+        while let Some(cmd) = cmd_ring.try_pop() {
+            match cmd {
+                RtCommand::SetRackGain { .. }
+                | RtCommand::SetTrackPan { .. }
+                | RtCommand::SetTrackSends { .. } => saw_revert = true,
+                _ => {}
+            }
+        }
+        assert!(!saw_revert, "step 6 reverted Home K1-K5 knob state");
+    }
+
+    #[test]
+    fn s01_04_sync_full_emits_transport_arranger_sidechain_quality_stretch_and_prophet_drive() {
+        let mut model = AppModel::new();
+        let r0 = RackId::ZERO;
+        let t0 = TrackId::ZERO;
+        let target = FxSlotTarget::Track {
+            rack: r0,
+            track: t0,
+            slot: 0,
+        };
+        model.dispatch(Command::TogglePlay);
+        model.dispatch(Command::SetTrackStretchRatio {
+            rack: r0,
+            track: t0,
+            ratio: 1.5,
+            source_bpm_x100: None,
+        });
+        model.dispatch(Command::SetTrackSidechainSource {
+            rack: r0,
+            track: t0,
+            source: Some((1, 2)),
+        });
+        model.dispatch(Command::SetTrackSamplerQuality {
+            rack: r0,
+            track: t0,
+            sinc16: true,
+        });
+        model.dispatch(Command::Prophet6SetParam {
+            index: PROPHET6_PARAM_DRIVE,
+            value: 0.6,
+        });
+        model.dispatch(Command::AssignFxSlot {
+            target,
+            descriptor: FxDescriptorId::STOCK_DELAY,
+        });
+        model.dispatch(Command::SetFxTempoSync {
+            target,
+            enabled: true,
+        });
+        model.dispatch(Command::SetFxDelayMode {
+            target,
+            tape_mode: true,
+        });
+        model.dispatch(Command::ArrangerAddSection);
+        model.dispatch(Command::ArrangerSetPlayingSong(true));
+
+        let mut engine = AudioEngine::new();
+        sync_full_model_to_engine(&model, &mut engine);
+
+        assert!(engine.seq.playing, "transport Play missing from full sync");
+        assert!(
+            engine.seq.arranger.playing && engine.seq.arranger.section_count >= 1,
+            "arranger sections/song playback missing from full sync"
+        );
+        let cfg = engine.track_config(r0, t0);
+        assert!(
+            (cfg.time_stretch_ratio - 1.5).abs() < 1e-5,
+            "stretch ratio not synced"
+        );
+        assert_eq!(cfg.sampler_quality, SamplerQuality::Sinc16);
+        assert!(
+            engine.sidechain_graph().edge_count() > 0,
+            "sidechain edge missing from full sync"
+        );
+        assert!(
+            (engine.prophet6.drive_norm() - 0.6).abs() < 1e-4,
+            "Prophet-6 drive missing from full sync"
+        );
+    }
+
+    #[test]
+    fn s01_06_browser_preview_restores_rack0_track15_sample_slot() {
+        let mut engine = AudioEngine::new();
+        let r0 = RackId::ZERO;
+        let t15 = TrackId::from_const(15);
+        engine.apply_command(RtCommand::SetTrackSampleSlot {
+            rack: r0,
+            track: t15,
+            sample_slot: Some(42),
+        });
+        let ctrl = AudioControlChannel::new();
+        let buf = SampleBuffer::from_mono(&[0.1f32; 256]);
+        ctrl.push(AudioControlMsg::InsertSample {
+            slot: PREVIEW_SAMPLE_SLOT,
+            buffer: buf,
+            assign_to: None,
+            trigger_preview: true,
+        });
+        ctrl.drain_into(&mut engine);
+        assert_eq!(engine.track_config(r0, t15).sample_slot, Some(42));
+    }
+
+    #[test]
+    fn s01_17_offline_render_clears_active_on_error_and_surfaces_toast() {
+        let base = pr33_tmp("offline_render_err");
+        let renders = base.join("renders");
+        let _ = fs::create_dir_all(renders.join("Mixdown-master.wav.tmp"));
+        let mut model = AppModel::new();
+        let budget = Arc::new(MemoryBudget::new());
+
+        let res = execute_offline_render(&base, &mut model, &budget);
+        assert!(
+            res.is_err(),
+            "offline render should fail on blocked tmp path"
+        );
+        assert!(
+            !model.offline_render().active,
+            "offline render active flag stayed true after Err"
+        );
+
+        let mut ui_state = UiState::new();
+        let atomic_fs = AtomicFs::new();
+        let ring = RtRing::<RtCommand, 256>::new();
+        let touch = Mutex::new(TouchCalibration::factory_default());
+        let mut clap_registry = BTreeMap::new();
+        let mut clap_ledger = ClapQuarantineLedger::new();
+        let mut pending_exit: Option<&'static str> = None;
+        handle_ui_effects(
+            UiEffects {
+                request_offline_render: true,
+                ..UiEffects::default()
+            },
+            &base,
+            &base.join("sp16live.cbor"),
+            &base.join("projects"),
+            &base.join("plugins"),
+            &mut model,
+            &mut ui_state,
+            &atomic_fs,
+            &budget,
+            &ring,
+            &touch,
+            &mut clap_registry,
+            &mut clap_ledger,
+            &mut pending_exit,
+            true,
+        );
+        assert!(
+            ui_state
+                .toast_message
+                .as_deref()
+                .is_some_and(|t| t.starts_with("RENDER FAILED")),
+            "offline render error toast missing: {:?}",
+            ui_state.toast_message
+        );
+        assert!(!model.offline_render().active);
+        let _ = fs::remove_dir_all(&base);
     }
 }
