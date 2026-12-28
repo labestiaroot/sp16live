@@ -9,7 +9,7 @@ use sp16_model::{
     TrackModel, BUILTIN_FX_CATALOG, TRACK_FX_SLOT_COUNT,
 };
 
-use crate::msg::{DragKind, ModSubTab, TrackChainNode, UiState};
+use crate::msg::{DragKind, MidiAs1SubTab, ModSubTab, TrackChainNode, UiState};
 use crate::theme::{
     format_ms, with_alpha, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_MOD, ACCENT_RED,
     BG_CANVAS, BG_CARD_SEL, BG_GRAPH, BG_METER_TRACK, BG_PANEL, BORDER_HAIRLINE, BORDER_STRONG,
@@ -661,9 +661,9 @@ fn render_src_pane(
     b.semantic_button(
         RectI16::new(motion.x + 10, motion.y + 28, 96, 40),
         "● REC",
-        snap.wave_edit.recording,
+        snap.motion_rec_armed,
         ACCENT_RED,
-        UiMsg::WaveEditToggleRecord,
+        UiMsg::ToggleMotionRecord,
     );
     b.matte_button(
         RectI16::new(motion.x + 114, motion.y + 28, 98, 40),
@@ -990,7 +990,7 @@ fn render_mod_pane(
     match ui.mod_subtab {
         ModSubTab::AmpEnvelope => render_adsr_mod_pane(b, trk),
         ModSubTab::Lfo => render_lfo_pane(b, trk, telemetry),
-        ModSubTab::MidiAs1 => render_midi_as1_pane(b, snap, trk, r_id, t_id),
+        ModSubTab::MidiAs1 => render_midi_as1_pane(b, snap, trk, ui, r_id, t_id),
         ModSubTab::Motion => render_motion_mod_pane(b, snap, telemetry, ui, trk),
         ModSubTab::Sequence => render_sequence_mod_pane(b, snap, telemetry, ui, trk),
         ModSubTab::Browse => render_browse_mod_pane(b, snap, trk, r_id, t_id),
@@ -1052,136 +1052,153 @@ fn render_midi_as1_pane(
     b: &mut PlanBuilder,
     snap: &AppSnapshot,
     trk: &TrackModel,
+    ui: &UiState,
     r_id: RackId,
     t_id: TrackId,
 ) {
     let box_rect = RectI16::new(6, BODY_Y + 90, 788, 268);
     b.fill_rounded(box_rect, 4, BG_PANEL);
     b.stroke_rounded(box_rect, 4, 1, BORDER_HAIRLINE);
-    let tabs = ["MIDI NOTE", "CC1", "CC2", "SET SCALE"];
-    for (i, lbl) in tabs.iter().enumerate() {
-        let active = (i == 0 && !trk.midi_track.as1_mode)
-            || (i == 3 && snap.scale_chord.enabled)
-            || (i == 1 && trk.midi_track.as1_mode);
+    for (i, tab) in MidiAs1SubTab::ALL.iter().enumerate() {
+        let active = ui.midi_as1_subtab == *tab;
         let tab_rect = RectI16::new(16 + (i as i16) * 150, BODY_Y + 100, 142, 34);
-        b.matte_button(
-            tab_rect,
-            *lbl,
-            active,
-            UiMsg::SetModSubTab(ModSubTab::MidiAs1),
-        );
-        b.add_compact_target(tab_rect, UiMsg::SetModSubTab(ModSubTab::MidiAs1));
+        b.matte_button(tab_rect, tab.label(), active, UiMsg::SetMidiAs1SubTab(*tab));
+        b.add_compact_target(tab_rect, UiMsg::SetMidiAs1SubTab(*tab));
     }
     let m = &trk.midi_track;
-    b.styled_text(
-        RectI16::new(20, BODY_Y + 150, 360, 22),
-        format!("MIDI CHANNEL: {}", m.midi_channel),
-        UiTextStyle::BodyStrong,
-        UiTextAlign::Left,
-        TEXT_PRIMARY,
-    );
-    b.styled_text(
-        RectI16::new(20, BODY_Y + 178, 360, 20),
-        format!("NOTE / PROGRAM: {}", m.program_change.unwrap_or(0)),
-        UiTextStyle::Body,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
-    );
-    b.styled_text(
-        RectI16::new(20, BODY_Y + 204, 360, 20),
-        format!("CC1 (BANK MSB): {}", m.bank_msb.unwrap_or(0)),
-        UiTextStyle::Body,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
-    );
-    b.styled_text(
-        RectI16::new(20, BODY_Y + 230, 360, 20),
-        format!("CC2 (BANK LSB): {}", m.bank_lsb.unwrap_or(0)),
-        UiTextStyle::Body,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
-    );
-    b.styled_text(
-        RectI16::new(20, BODY_Y + 258, 360, 20),
-        format!("AS-1 MODE: {}", if m.as1_mode { "ON" } else { "OFF" }),
-        UiTextStyle::Body,
-        UiTextAlign::Left,
-        if m.as1_mode { ACCENT_MOD } else { TEXT_MUTED },
-    );
-    let root = [
-        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-    ][usize::from(snap.scale_chord.root_note % 12)];
-    b.styled_text(
-        RectI16::new(420, BODY_Y + 150, 340, 22),
-        format!("SET SCALE: {} {}", root, snap.scale_chord.scale.label()),
-        UiTextStyle::BodyStrong,
-        UiTextAlign::Left,
-        TEXT_PRIMARY,
-    );
-    b.styled_text(
-        RectI16::new(420, BODY_Y + 178, 340, 20),
-        format!("CHORD: {}", snap.scale_chord.chord_mode.label()),
-        UiTextStyle::Body,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
-    );
-    b.styled_text(
-        RectI16::new(420, BODY_Y + 204, 340, 20),
-        format!(
-            "ENABLED: {}",
-            if snap.scale_chord.enabled {
-                "ON"
-            } else {
-                "OFF"
-            }
-        ),
-        UiTextStyle::Body,
-        UiTextAlign::Left,
-        if snap.scale_chord.enabled {
-            ACCENT_GREEN
-        } else {
-            TEXT_MUTED
-        },
-    );
-    b.matte_button(
-        RectI16::new(420, BODY_Y + 240, 110, 40),
-        "SCALE",
-        false,
-        UiMsg::OpenScalePopup,
-    );
-    b.matte_button(
-        RectI16::new(536, BODY_Y + 240, 110, 40),
-        "CHORD",
-        false,
-        UiMsg::CycleChordMode,
-    );
-    b.matte_button(
-        RectI16::new(652, BODY_Y + 240, 120, 40),
-        if snap.scale_chord.enabled {
-            "SCALE ON"
-        } else {
-            "SCALE OFF"
-        },
-        snap.scale_chord.enabled,
-        UiMsg::ToggleScaleChordEnabled,
-    );
-    b.matte_button(
-        RectI16::new(420, BODY_Y + 292, 170, 40),
-        "ROOT -",
-        false,
-        UiMsg::AdjustScaleRoot(-1),
-    );
-    b.matte_button(
-        RectI16::new(596, BODY_Y + 292, 176, 40),
-        "ROOT +",
-        false,
-        UiMsg::AdjustScaleRoot(1),
-    );
+    match ui.midi_as1_subtab {
+        MidiAs1SubTab::MidiNote => {
+            b.styled_text(
+                RectI16::new(20, BODY_Y + 150, 740, 22),
+                format!("MIDI CHANNEL: {}", m.midi_channel),
+                UiTextStyle::BodyStrong,
+                UiTextAlign::Left,
+                TEXT_PRIMARY,
+            );
+            b.styled_text(
+                RectI16::new(20, BODY_Y + 184, 740, 20),
+                format!("NOTE / PROGRAM: {}", m.program_change.unwrap_or(0)),
+                UiTextStyle::Body,
+                UiTextAlign::Left,
+                TEXT_SECONDARY,
+            );
+            b.styled_text(
+                RectI16::new(20, BODY_Y + 218, 740, 20),
+                format!("AS-1 MODE: {}", if m.as1_mode { "ON" } else { "OFF" }),
+                UiTextStyle::Body,
+                UiTextAlign::Left,
+                if m.as1_mode { ACCENT_MOD } else { TEXT_MUTED },
+            );
+        }
+        MidiAs1SubTab::Cc1 => {
+            b.styled_text(
+                RectI16::new(20, BODY_Y + 150, 740, 22),
+                format!("CC1 (BANK MSB): {}", m.bank_msb.unwrap_or(0)),
+                UiTextStyle::BodyStrong,
+                UiTextAlign::Left,
+                TEXT_PRIMARY,
+            );
+            b.styled_text(
+                RectI16::new(20, BODY_Y + 184, 740, 20),
+                format!("CC1 CONTROL: {}", m.midi_channel),
+                UiTextStyle::Body,
+                UiTextAlign::Left,
+                TEXT_SECONDARY,
+            );
+        }
+        MidiAs1SubTab::Cc2 => {
+            b.styled_text(
+                RectI16::new(20, BODY_Y + 150, 740, 22),
+                format!("CC2 (BANK LSB): {}", m.bank_lsb.unwrap_or(0)),
+                UiTextStyle::BodyStrong,
+                UiTextAlign::Left,
+                TEXT_PRIMARY,
+            );
+            b.styled_text(
+                RectI16::new(20, BODY_Y + 184, 740, 20),
+                format!("CC2 CONTROL: {}", m.midi_channel),
+                UiTextStyle::Body,
+                UiTextAlign::Left,
+                TEXT_SECONDARY,
+            );
+        }
+        MidiAs1SubTab::SetScale => {
+            let root = [
+                "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+            ][usize::from(snap.scale_chord.root_note % 12)];
+            b.styled_text(
+                RectI16::new(20, BODY_Y + 150, 740, 22),
+                format!("SET SCALE: {} {}", root, snap.scale_chord.scale.label()),
+                UiTextStyle::BodyStrong,
+                UiTextAlign::Left,
+                TEXT_PRIMARY,
+            );
+            b.styled_text(
+                RectI16::new(20, BODY_Y + 184, 740, 20),
+                format!("CHORD: {}", snap.scale_chord.chord_mode.label()),
+                UiTextStyle::Body,
+                UiTextAlign::Left,
+                TEXT_SECONDARY,
+            );
+            b.styled_text(
+                RectI16::new(20, BODY_Y + 218, 740, 20),
+                format!(
+                    "ENABLED: {}",
+                    if snap.scale_chord.enabled {
+                        "ON"
+                    } else {
+                        "OFF"
+                    }
+                ),
+                UiTextStyle::Body,
+                UiTextAlign::Left,
+                if snap.scale_chord.enabled {
+                    ACCENT_GREEN
+                } else {
+                    TEXT_MUTED
+                },
+            );
+            b.matte_button(
+                RectI16::new(20, BODY_Y + 244, 160, 40),
+                "SCALE",
+                false,
+                UiMsg::OpenScalePopup,
+            );
+            b.matte_button(
+                RectI16::new(188, BODY_Y + 244, 130, 40),
+                "CHORD",
+                false,
+                UiMsg::CycleChordMode,
+            );
+            b.matte_button(
+                RectI16::new(326, BODY_Y + 244, 142, 40),
+                if snap.scale_chord.enabled {
+                    "SCALE ON"
+                } else {
+                    "SCALE OFF"
+                },
+                snap.scale_chord.enabled,
+                UiMsg::ToggleScaleChordEnabled,
+            );
+            b.matte_button(
+                RectI16::new(476, BODY_Y + 244, 130, 40),
+                "ROOT -",
+                false,
+                UiMsg::AdjustScaleRoot(-1),
+            );
+            b.matte_button(
+                RectI16::new(614, BODY_Y + 244, 142, 40),
+                "ROOT +",
+                false,
+                UiMsg::AdjustScaleRoot(1),
+            );
+        }
+    }
     b.matte_button(
         RectI16::new(20, BODY_Y + 292, 170, 40),
         "OPEN UTILITY MIDI",
         false,
-        UiMsg::SelectUtilityTab(sp16_model::UtilityTab::MidiSync),
+        UiMsg::OpenUtilityTab(sp16_model::UtilityTab::MidiSync),
     );
     b.matte_button(
         RectI16::new(196, BODY_Y + 292, 170, 40),
@@ -1328,10 +1345,12 @@ fn render_browse_mod_pane(
         let col = i % 4;
         let x = 16 + (col as i16) * 190;
         let y = BODY_Y + 160 + (row as i16) * 56;
-        b.matte_button(
+        b.icon_button(
             RectI16::new(x, y, 182, 48),
-            format!("📁 {name}"),
+            UiIcon::Folder,
+            *name,
             false,
+            ACCENT_BLUE,
             UiMsg::OpenSampleBrowser,
         );
     }
@@ -1608,9 +1627,10 @@ fn render_lfo_pane(b: &mut PlanBuilder, trk: &TrackModel, telemetry: &TelemetryS
 
     for (slot, ms) in trk.mod_matrix.iter().enumerate() {
         let row_y = mat_rect.y + 30 + (slot as i16) * 60;
-        let src_rect = RectI16::new(mat_rect.x + 8, row_y, 92, 50);
-        let dst_rect = RectI16::new(mat_rect.x + 104, row_y, 122, 50);
-        let amt_rect = RectI16::new(mat_rect.x + 230, row_y, 78, 50);
+        let src_rect = RectI16::new(mat_rect.x + 8, row_y, 80, 50);
+        let dst_rect = RectI16::new(mat_rect.x + 92, row_y, 94, 50);
+        let en_rect = RectI16::new(mat_rect.x + 190, row_y, 44, 50);
+        let amt_rect = RectI16::new(mat_rect.x + 238, row_y, 70, 50);
 
         let src_lbl = match ms.source {
             sp16_model::ModSource::Lfo1 => "LFO 1",
@@ -1635,16 +1655,49 @@ fn render_lfo_pane(b: &mut PlanBuilder, trk: &TrackModel, telemetry: &TelemetryS
             UiMsg::CycleModSlotDest(slot as u8),
         );
         b.semantic_button(
-            amt_rect,
-            if ms.enabled {
-                format!("{:+.0}%", ms.amount * 100.0)
-            } else {
-                "OFF".to_owned()
-            },
+            en_rect,
+            if ms.enabled { "ON" } else { "OFF" },
             ms.enabled,
             ACCENT_GREEN,
             UiMsg::ToggleModSlot(slot as u8),
         );
+        let amt_lbl = if ms.enabled {
+            format!("{:+.0}%", ms.amount * 100.0)
+        } else {
+            "0%".to_owned()
+        };
+        b.fill_rounded(
+            amt_rect,
+            4,
+            if ms.enabled { BG_CARD_SEL } else { SURFACE_2 },
+        );
+        b.stroke_rounded(amt_rect, 4, 1, BORDER_HAIRLINE);
+        b.styled_text(
+            RectI16::new(amt_rect.x + 2, amt_rect.y + 4, amt_rect.w - 4, 14),
+            amt_lbl,
+            UiTextStyle::Badge,
+            UiTextAlign::Center,
+            TEXT_PRIMARY,
+        );
+        let minus_rect = RectI16::new(amt_rect.x + 2, amt_rect.y + 20, 32, 28);
+        let plus_rect = RectI16::new(amt_rect.x + 35, amt_rect.y + 20, 33, 28);
+        for (r, lbl, delta) in [(minus_rect, "-", -0.1f32), (plus_rect, "+", 0.1f32)] {
+            b.fill_rounded(r, 3, SURFACE_3);
+            b.styled_text(
+                RectI16::new(r.x, r.y + 5, r.w, 16),
+                lbl,
+                UiTextStyle::BodyStrong,
+                UiTextAlign::Center,
+                ACCENT_GREEN,
+            );
+            b.add_compact_target(
+                r,
+                UiMsg::AdjustModSlotAmount {
+                    slot: slot as u8,
+                    delta,
+                },
+            );
+        }
     }
 }
 
@@ -1974,7 +2027,7 @@ fn render_eq_bode_and_fft(
     let title = crate::view::fx_descriptor_name(desc);
     b.styled_text(
         RectI16::new(canvas.x + 12, canvas.y + 5, 420, 16),
-        format!("{title} · 32-BIN FFT · 64-PT BODE"),
+        format!("{title} · RESPONSE"),
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
@@ -2935,7 +2988,7 @@ fn render_clap_visualizer(
     let name = fx_descriptor_display_name(snap, desc);
     b.styled_text(
         RectI16::new(canvas.x + 12, canvas.y + 6, 520, 16),
-        format!("CLAP 1.2 · {name} · REMOTE CONTROLS"),
+        format!("PLUGIN · {name} · REMOTE CONTROLS"),
         UiTextStyle::Caption,
         UiTextAlign::Left,
         ACCENT_MOD,
@@ -2993,10 +3046,7 @@ fn render_clap_visualizer(
 fn render_fx_presets_drawer(b: &mut PlanBuilder, snap: &AppSnapshot, canvas: RectI16) {
     b.styled_text(
         RectI16::new(canvas.x + 14, canvas.y + 10, 420, 20),
-        format!(
-            "FX PRESET STORE (.preset) · {} SAVED",
-            snap.fx_presets.len()
-        ),
+        format!("FX PRESETS · {} SAVED", snap.fx_presets.len()),
         UiTextStyle::BodyStrong,
         UiTextAlign::Left,
         TEXT_PRIMARY,
@@ -3004,7 +3054,7 @@ fn render_fx_presets_drawer(b: &mut PlanBuilder, snap: &AppSnapshot, canvas: Rec
     if snap.fx_presets.is_empty() {
         b.styled_text(
             RectI16::new(canvas.x + 14, canvas.y + 96, canvas.w - 28, 24),
-            "NO USER .PRESET FILES LOADED · SAVE VIA HOST PRESET STORE",
+            "NO USER PRESETS SAVED · TAP SAVE IN PRESET BROWSER",
             UiTextStyle::Body,
             UiTextAlign::Center,
             TEXT_MUTED,

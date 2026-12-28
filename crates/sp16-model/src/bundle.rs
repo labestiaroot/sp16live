@@ -2492,6 +2492,8 @@ pub(crate) struct DecodedProjectData {
     pub send_a_vol: u8,
     pub send_b_vol: u8,
     pub master_vol: u8,
+    pub send_a_post: bool,
+    pub send_b_post: bool,
     pub arranger: ArrangerState,
     pub prophet6: Prophet6State,
     pub xy_fx: XyFxParams,
@@ -2530,6 +2532,10 @@ fn encode_arranger_cbor(arranger: &ArrangerState) -> CborValue {
                     (
                         CborValue::Text("bars".to_owned()),
                         CborValue::Unsigned(ArrangerSection::clamp_bars(sec.bars) as u64),
+                    ),
+                    (
+                        CborValue::Text("repeat_count".to_owned()),
+                        CborValue::Unsigned(u64::from(sec.repeat_count.max(1))),
                     ),
                     (
                         CborValue::Text("rack_mask".to_owned()),
@@ -2581,6 +2587,7 @@ fn decode_arranger_cbor(val: &CborValue) -> Result<ArrangerState, BundleError> {
                     };
                     let mut name = String::new();
                     let mut bars = MIN_SECTION_BARS;
+                    let mut repeat_count: u8 = 1;
                     let mut rack_mask: u16 = 0;
                     let mut rack_patterns = [0u8; RACK_COUNT];
                     let mut tempo_override_x100: Option<u32> = None;
@@ -2609,6 +2616,24 @@ fn decode_arranger_cbor(val: &CborValue) -> Result<ArrangerState, BundleError> {
                                     return Err(BundleError::InvalidFieldValue("arranger.bars"));
                                 }
                                 bars = b;
+                            }
+                            "repeat_count" => {
+                                let Some(raw) = sv.as_u64() else {
+                                    return Err(BundleError::InvalidFieldType(
+                                        "arranger.repeat_count",
+                                    ));
+                                };
+                                let Ok(r) = u8::try_from(raw) else {
+                                    return Err(BundleError::InvalidFieldValue(
+                                        "arranger.repeat_count",
+                                    ));
+                                };
+                                if !(1..=99).contains(&r) {
+                                    return Err(BundleError::InvalidFieldValue(
+                                        "arranger.repeat_count",
+                                    ));
+                                }
+                                repeat_count = r;
                             }
                             "rack_mask" => {
                                 let Some(raw) = sv.as_u64() else {
@@ -2676,6 +2701,7 @@ fn decode_arranger_cbor(val: &CborValue) -> Result<ArrangerState, BundleError> {
                     sections.push(ArrangerSection {
                         name,
                         bars,
+                        repeat_count,
                         rack_mask,
                         rack_patterns,
                         tempo_override_x100,
@@ -3351,6 +3377,14 @@ fn encode_project_cbor(model: &AppModel) -> Result<Vec<u8>, BundleError> {
             CborValue::Text("master_vol".to_owned()),
             CborValue::Unsigned(u64::from(model.master_vol().min(MAX_BUS_VOL))),
         ),
+        (
+            CborValue::Text("send_a_post".to_owned()),
+            CborValue::Bool(model.send_a_post()),
+        ),
+        (
+            CborValue::Text("send_b_post".to_owned()),
+            CborValue::Bool(model.send_b_post()),
+        ),
     ];
 
     if !model.arranger().sections.is_empty() || model.arranger().playing_song {
@@ -4016,6 +4050,8 @@ fn decode_project_cbor_with_dir(
     let mut send_a_vol: Option<u8> = None;
     let mut send_b_vol: Option<u8> = None;
     let mut master_vol: Option<u8> = None;
+    let mut send_a_post = true;
+    let mut send_b_post = true;
     let mut arranger = ArrangerState::new();
     let mut prophet6 = Prophet6State::new();
     let mut xy_fx: Option<XyFxParams> = None;
@@ -4168,6 +4204,16 @@ fn decode_project_cbor_with_dir(
                 };
                 master_vol = Some(raw.min(u64::from(MAX_BUS_VOL)) as u8);
             }
+            "send_a_post" => {
+                send_a_post = v
+                    .as_bool()
+                    .ok_or(BundleError::InvalidFieldType("send_a_post"))?;
+            }
+            "send_b_post" => {
+                send_b_post = v
+                    .as_bool()
+                    .ok_or(BundleError::InvalidFieldType("send_b_post"))?;
+            }
             "arranger" => {
                 arranger = decode_arranger_cbor(v)?;
             }
@@ -4255,6 +4301,8 @@ fn decode_project_cbor_with_dir(
         send_a_vol: resolved_send_a_vol,
         send_b_vol: resolved_send_b_vol,
         master_vol: resolved_master_vol,
+        send_a_post,
+        send_b_post,
         arranger,
         prophet6,
         xy_fx: xy_fx.unwrap_or_default(),
@@ -5733,6 +5781,8 @@ fn decode_v1_project_cbor(bytes: &[u8]) -> Result<DecodedProjectData, BundleErro
         send_a_vol,
         send_b_vol,
         master_vol,
+        send_a_post: true,
+        send_b_post: true,
         arranger: ArrangerState::new(),
         prophet6: Prophet6State::new(),
         xy_fx: XyFxParams::default(),

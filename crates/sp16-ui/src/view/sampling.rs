@@ -748,14 +748,18 @@ pub(crate) fn render_arranger_body(
             );
             b.styled_text(
                 RectI16::new(204, y + 7, 64, 16),
-                format!("P01-{:02}", sec.rack_pattern(RackId::from_const(0)) + 1),
+                format!(
+                    "P{:02}-{:02}",
+                    snap.focus.focused_rack.get() + 1,
+                    sec.rack_pattern(snap.focus.focused_rack) + 1
+                ),
                 UiTextStyle::Body,
                 UiTextAlign::Left,
                 TEXT_SECONDARY,
             );
             b.styled_text(
                 RectI16::new(274, y + 7, 48, 16),
-                "x1",
+                format!("x{}", sec.repeat_count.max(1)),
                 UiTextStyle::Body,
                 UiTextAlign::Left,
                 TEXT_SECONDARY,
@@ -1612,7 +1616,7 @@ pub(crate) fn render_touch_strip_body(b: &mut PlanBuilder, snap: &AppSnapshot, u
     b.styled_text(
         RectI16::new(ribbon.x + 12, ribbon.y + 5, 752, 16),
         format!(
-            "AD7147 TOUCH STRIP · {} · POS {}% · {} · DRAG RIBBON LIVE",
+            "TOUCH STRIP · {} · POS {}% · {} · DRAG RIBBON LIVE",
             ts.mode.label(),
             (pos * 100.0).round() as u16,
             if ts.hold { "HOLD LOCKED" } else { "MOMENTARY" }

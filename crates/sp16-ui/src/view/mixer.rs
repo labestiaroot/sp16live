@@ -148,14 +148,14 @@ pub(crate) fn render_mixer_body(
         );
         pill(
             b,
-            format!("SND A: {}", if ui.send_a_post { "POST" } else { "PRE" }),
-            ui.send_a_post,
+            format!("SND A: {}", if snap.send_a_post { "POST" } else { "PRE" }),
+            snap.send_a_post,
             UiMsg::ToggleSendAPost,
         );
         pill(
             b,
-            format!("SND B: {}", if ui.send_b_post { "POST" } else { "PRE" }),
-            ui.send_b_post,
+            format!("SND B: {}", if snap.send_b_post { "POST" } else { "PRE" }),
+            snap.send_b_post,
             UiMsg::ToggleSendBPost,
         );
         pill(
@@ -494,11 +494,11 @@ fn render_track_strip_compact(
         SURFACE_1,
     );
     b.add_compact_target(
-        RectI16::new(x + 5, y + 20, 14, 14),
+        RectI16::new(x + 1, y + 19, 19, 18),
         UiMsg::ToggleTrackSolo(t_id),
     );
     b.add_compact_target(
-        RectI16::new(x + 21, y + 20, 14, 14),
+        RectI16::new(x + 20, y + 19, 19, 18),
         UiMsg::CycleTrackOutputRoute(t_id),
     );
 

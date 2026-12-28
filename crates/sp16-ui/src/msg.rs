@@ -190,6 +190,30 @@ pub enum ModSubTab {
     Browse,
 }
 
+/// Track View `MIDI / AS-1` internal sub-tabs.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum MidiAs1SubTab {
+    #[default]
+    MidiNote,
+    Cc1,
+    Cc2,
+    SetScale,
+}
+
+impl MidiAs1SubTab {
+    pub const ALL: [Self; 4] = [Self::MidiNote, Self::Cc1, Self::Cc2, Self::SetScale];
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::MidiNote => "MIDI NOTE",
+            Self::Cc1 => "CC1",
+            Self::Cc2 => "CC2",
+            Self::SetScale => "SET SCALE",
+        }
+    }
+}
+
 /// Utility -> Storage & Projects subview selector.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
 pub enum UtilityStorageSubView {
@@ -324,6 +348,7 @@ pub enum KeyboardTarget {
     RenameTrack,
     RenameRack,
     PresetRename,
+    PresetSaveAs,
 }
 
 /// Quick-tag preset pills displayed inside the floating Rename / Keyboard dialog.
@@ -340,6 +365,7 @@ impl KeyboardTarget {
             Self::RenameTrack => "RENAME TRACK",
             Self::RenameRack => "RENAME RACK",
             Self::PresetRename => "RENAME PRESET",
+            Self::PresetSaveAs => "SAVE PRESET AS",
         }
     }
 
@@ -352,6 +378,7 @@ impl KeyboardTarget {
             Self::RenameTrack => "Enter track name",
             Self::RenameRack => "Enter rack name",
             Self::PresetRename => "Enter preset name",
+            Self::PresetSaveAs => "Enter new preset name",
         }
     }
 }
@@ -502,6 +529,7 @@ pub struct UiState {
     pub home_mode: HomeViewMode,
     pub seq_submode: SeqSubmode,
     pub mod_subtab: ModSubTab,
+    pub midi_as1_subtab: MidiAs1SubTab,
     pub seq_selected_step: u8,
     pub seq_motion_lane: u8,
     pub euclid_pulses: u8,
@@ -570,6 +598,7 @@ impl UiState {
             home_mode: HomeViewMode::DualSplit,
             seq_submode: SeqSubmode::Steps,
             mod_subtab: ModSubTab::AmpEnvelope,
+            midi_as1_subtab: MidiAs1SubTab::default(),
             seq_selected_step: 0,
             seq_motion_lane: 0,
             euclid_pulses: 5,
@@ -621,6 +650,8 @@ impl UiState {
             HomeViewMode::DualSplit
         };
         s.utility_page = UtilityPage::from_utility_tab(snap.utility_tab);
+        s.send_a_post = snap.send_a_post;
+        s.send_b_post = snap.send_b_post;
         s
     }
 
@@ -670,6 +701,7 @@ pub enum UiMsg {
     SelectTrack(TrackId),
     ToggleTrackMute(TrackId),
     SelectUtilityTab(UtilityTab),
+    OpenUtilityTab(UtilityTab),
     SetBacklight(u8),
     SetDimmer(u8),
     SetHeaderTelemetry(HeaderTelemetryMode),
@@ -786,6 +818,7 @@ pub enum UiMsg {
     SetMixerViewMode(MixerViewMode),
     ToggleSendAPost,
     ToggleSendBPost,
+    ToggleMotionRecord,
     ClearMixerSoloMute,
     // BUSES (19) sub-tabs
     SetBusesTab(BusesTab),
@@ -873,6 +906,7 @@ pub enum UiMsg {
     CycleSeqStepKind(u8),
     SetSeqSubmode(SeqSubmode),
     SetModSubTab(ModSubTab),
+    SetMidiAs1SubTab(MidiAs1SubTab),
     AdjustStepVelocity {
         step: u8,
         delta: i8,
@@ -1671,6 +1705,11 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             model.dispatch(Command::SetUtilityTab(tab));
             ui.utility_page = UtilityPage::from_utility_tab(tab);
         }
+        UiMsg::OpenUtilityTab(tab) => {
+            model.dispatch(Command::SetScreen(ScreenId::Utility));
+            model.dispatch(Command::SetUtilityTab(tab));
+            ui.utility_page = UtilityPage::from_utility_tab(tab);
+        }
         UiMsg::OpenUtilityPage(page) => {
             ui.keyboard.open = false;
             ui.utility_page = page;
@@ -2420,10 +2459,17 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             }
         }
         UiMsg::ToggleSendAPost => {
-            ui.send_a_post = !ui.send_a_post;
+            let post = !model.send_a_post();
+            ui.send_a_post = post;
+            model.dispatch(Command::SetSendAPost(post));
         }
         UiMsg::ToggleSendBPost => {
-            ui.send_b_post = !ui.send_b_post;
+            let post = !model.send_b_post();
+            ui.send_b_post = post;
+            model.dispatch(Command::SetSendBPost(post));
+        }
+        UiMsg::ToggleMotionRecord => {
+            model.dispatch(Command::ToggleMotionRecord);
         }
         UiMsg::ClearMixerSoloMute => {
             let mut cmds: Vec<Command> = Vec::new();
@@ -2764,6 +2810,10 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
         }
         UiMsg::SetModSubTab(tab) => {
             ui.mod_subtab = tab;
+        }
+        UiMsg::SetMidiAs1SubTab(tab) => {
+            ui.mod_subtab = ModSubTab::MidiAs1;
+            ui.midi_as1_subtab = tab;
         }
         UiMsg::AdjustStepVelocity { step, delta } => {
             let rack = model.focus().focused_rack;
@@ -3977,6 +4027,14 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                         String::new()
                     }
                 }
+                KeyboardTarget::PresetSaveAs => {
+                    let selected = ui.preset_selected_idx;
+                    model
+                        .fx_presets()
+                        .get(selected.saturating_sub(1))
+                        .map(|e| e.name.clone())
+                        .unwrap_or_else(|| "USER PRESET".to_owned())
+                }
             };
         }
         UiMsg::KeyboardChar(ch) => {
@@ -4057,6 +4115,29 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                         KeyboardTarget::PresetRename => {
                             if !text.is_empty() {
                                 effects.request_preset_rename = true;
+                            }
+                        }
+                        KeyboardTarget::PresetSaveAs => {
+                            if !text.is_empty() {
+                                let rack = model.focus().focused_rack;
+                                let track = model.focus().selected_track;
+                                let slot = model
+                                    .track(rack, track)
+                                    .selected_fx_slot
+                                    .min(TRACK_FX_SLOT_COUNT as u8 - 1);
+                                let target = FxSlotTarget::Track { rack, track, slot };
+                                let current = &model.track(rack, track).fx_slots[usize::from(slot)];
+                                if let Some(desc) = current.descriptor {
+                                    let preset =
+                                        FxPreset::new(text.clone(), "USER", desc, current.params);
+                                    model.dispatch(Command::ApplyFxPreset { target, preset });
+                                    ui.toast_message = Some(format!("PRESET SAVED: {text}"));
+                                    ui.toast_kind = 1;
+                                } else {
+                                    ui.toast_message = Some("NO FX IN SLOT".to_owned());
+                                    ui.toast_kind = 2;
+                                }
+                                ui.preset_popup_open = false;
                             }
                         }
                     }

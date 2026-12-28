@@ -2442,7 +2442,10 @@ pub(crate) fn render_preset_browser_popup(b: &mut PlanBuilder, snap: &AppSnapsho
 
     let action_buttons: [(&str, UiMsg); 4] = [
         ("SAVE", UiMsg::SaveSelectedPreset),
-        ("SAVE AS...", UiMsg::SaveSelectedPreset),
+        (
+            "SAVE AS...",
+            UiMsg::OpenKeyboard(KeyboardTarget::PresetSaveAs),
+        ),
         ("RENAME...", UiMsg::RenameSelectedPreset),
         ("DELETE...", UiMsg::DeleteSelectedPreset),
     ];

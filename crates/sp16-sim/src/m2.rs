@@ -140,8 +140,8 @@ fn run_wf13(
     let _ = update(&mut model, UiMsg::SelectTrackFxSlot(0));
     let live_tel = telemetry_from_rt(engine.last_telemetry());
     let eq_plan = view_with_telemetry(&model.snapshot(), &live_tel);
-    if !plan_contains_text(&eq_plan, "32-BIN FFT") {
-        return Err("WF-13: TrackView missing '32-BIN FFT' StudioEq spectrum header".to_owned());
+    if !plan_contains_text(&eq_plan, "RESPONSE") {
+        return Err("WF-13: TrackView missing 'RESPONSE' StudioEq spectrum header".to_owned());
     }
     let eq_colors = render_and_capture_png_checked(
         &eq_plan,

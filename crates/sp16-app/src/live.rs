@@ -4148,6 +4148,39 @@ fn finish_live_preset_save(
     }
 }
 
+fn finish_live_preset_save_as(
+    data_dir: &Path,
+    model: &mut AppModel,
+    ui_state: &mut UiState,
+    target: FxSlotTarget,
+    name: &str,
+) {
+    let Some(slot) = model.fx_slot(target).copied() else {
+        return;
+    };
+    let Some(descriptor) = slot.descriptor else {
+        ui_state.toast_message = Some("NO FX IN SLOT".to_owned());
+        ui_state.toast_kind = 2;
+        return;
+    };
+    let mut preset = FxPreset::new(name, "USER", descriptor, slot.params);
+    if let Some(clap) = model.clap_slot(target).cloned() {
+        preset = preset.with_clap_state(clap.plugin_id, clap.opaque_state);
+    }
+    match save_fx_preset_to_disk(data_dir, &preset) {
+        Ok(_) => {
+            let fx_id = descriptor.raw().to_string();
+            refresh_fx_presets(model, data_dir, &fx_id);
+            ui_state.toast_message = Some(format!("PRESET SAVED: {name}"));
+            ui_state.toast_kind = 1;
+        }
+        Err(_) => {
+            ui_state.toast_message = Some("PRESET SAVE FAILED".to_owned());
+            ui_state.toast_kind = 3;
+        }
+    }
+}
+
 const TAP_TEMPO_MIN_INTERVAL_MS: u64 = 200;
 const TAP_TEMPO_MAX_INTERVAL_MS: u64 = 2_000;
 
@@ -5917,6 +5950,17 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                 });
             let preset_save_target = matches!(ui_msg.as_ref(), Some(UiMsg::SaveSelectedPreset))
                 .then(|| focused_track_fx_target(&model));
+            let preset_save_as_intent = if matches!(ui_msg.as_ref(), Some(UiMsg::KeyboardSubmit))
+                && ui_state.keyboard.open
+                && ui_state.keyboard.target == Some(KeyboardTarget::PresetSaveAs)
+            {
+                Some((
+                    focused_track_fx_target(&model),
+                    ui_state.keyboard.buffer.trim().to_owned(),
+                ))
+            } else {
+                None
+            };
             let preset_delete_entry = matches!(ui_msg.as_ref(), Some(UiMsg::DeleteSelectedPreset))
                 .then(|| {
                     let selected = ui_state.preset_selected_idx;
@@ -5949,6 +5993,17 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
             }
             if let Some(target) = preset_save_target {
                 finish_live_preset_save(&opts.data_dir, &mut model, &mut ui_state, target);
+            }
+            if let Some((target, name)) = preset_save_as_intent {
+                if !name.is_empty() {
+                    finish_live_preset_save_as(
+                        &opts.data_dir,
+                        &mut model,
+                        &mut ui_state,
+                        target,
+                        &name,
+                    );
+                }
             }
             if fx.request_preset_delete {
                 finish_live_preset_delete(
