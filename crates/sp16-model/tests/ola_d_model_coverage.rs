@@ -14,6 +14,9 @@ use sp16_model::{
     CLAP_REMOTE_CONTROL_COUNT,
 };
 use sp16_model::{
+    crc32c, decode_cbor, encode_cbor, sha256_hex, CborValue, ChordMode, EMMC_MIN_FREE_BYTES,
+};
+use sp16_model::{
     decode_pioneer_binary_prj, encode_value_tree, is_safe_partition_device_path, AppModel,
     AtomicFs, BundleError, CborError, ClapPluginDescriptor, ClapPluginKind, Command,
     ExternalControllerProfile, FaultHook, FixedFreeSpaceChecker, FreeSpaceGuard, FxCategoryChip,
@@ -26,7 +29,6 @@ use sp16_model::{
     DEFAULT_PROPHET6_RESONANCE, MAX_PROPHET6_LAG_SAMPLES, PRJ_MAX_INFLATE_BYTES,
     PROPHET6_PARAM_CUTOFF, PROPHET6_PARAM_DRIVE, PROPHET6_PARAM_HPF, PROPHET6_PARAM_RESONANCE,
 };
-use sp16_model::{ChordMode, EMMC_MIN_FREE_BYTES};
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1420,4 +1422,6839 @@ fn surgical_sync_project_zlib_and_rich_cbor_roundtrip_coverage() {
     assert!((loaded.track(RackId::ZERO, TrackId::ZERO).adsr.attack_ms - 12.0).abs() < 1e-3);
 
     let _ = fs::remove_dir_all(&base);
+}
+
+fn map_set(entries: &mut Vec<(CborValue, CborValue)>, key: &str, value: CborValue) {
+    if let Some((_, v)) = entries.iter_mut().find(|(k, _)| k.as_text() == Some(key)) {
+        *v = value;
+    } else {
+        entries.push((CborValue::Text(key.to_owned()), value));
+    }
+}
+
+fn map_remove(entries: &mut Vec<(CborValue, CborValue)>, key: &str) {
+    entries.retain(|(k, _)| k.as_text() != Some(key));
+}
+
+fn map_get_mut<'a>(entries: &'a mut [(CborValue, CborValue)], key: &str) -> &'a mut CborValue {
+    entries
+        .iter_mut()
+        .find(|(k, _)| k.as_text() == Some(key))
+        .map(|(_, v)| v)
+        .unwrap_or_else(|| panic!("missing CBOR key {key}"))
+}
+
+fn rewrite_cbor_file(path: &Path, edit: impl FnOnce(&mut CborValue)) {
+    let raw = fs::read(path).unwrap();
+    let mut val = decode_cbor(&raw).unwrap();
+    edit(&mut val);
+    fs::write(path, encode_cbor(&val).unwrap()).unwrap();
+}
+
+fn crc32c_of(bytes: &[u8]) -> u32 {
+    crc32c(bytes)
+}
+
+fn refresh_manifest_chunk(bundle: &Path, rel: &str) {
+    let bytes = fs::read(bundle.join(rel)).unwrap();
+    let len = bytes.len() as u64;
+    let crc = crc32c_of(&bytes) as u64;
+    let sha = sha256_hex(&bytes);
+    let manifest_path = bundle.join("manifest.cbor");
+    let mut manifest = decode_cbor(&fs::read(&manifest_path).unwrap()).unwrap();
+    let CborValue::Map(ref mut entries) = manifest else {
+        panic!("manifest must be map");
+    };
+    let chunks_val = entries
+        .iter_mut()
+        .find(|(k, _)| k.as_text() == Some("chunks"))
+        .map(|(_, v)| v)
+        .unwrap();
+    let CborValue::Array(ref mut chunks) = chunks_val else {
+        panic!("chunks must be array");
+    };
+    for item in chunks.iter_mut() {
+        let CborValue::Map(ref mut cent) = item else {
+            panic!("chunk entry must be map");
+        };
+        let is_target = cent
+            .iter()
+            .any(|(k, v)| k.as_text() == Some("path") && v.as_text() == Some(rel));
+        if is_target {
+            map_set(cent, "bytes", CborValue::Unsigned(len));
+            map_set(cent, "crc32c", CborValue::Unsigned(crc));
+            map_set(cent, "sha256", CborValue::Text(sha.clone()));
+        }
+    }
+    let mut parsed: Vec<(String, u64, u32, String)> = Vec::new();
+    for item in chunks.iter() {
+        let CborValue::Map(cent) = item else {
+            continue;
+        };
+        let get_text = |key: &str| -> String {
+            cent.iter()
+                .find(|(k, _)| k.as_text() == Some(key))
+                .and_then(|(_, v)| v.as_text())
+                .unwrap()
+                .to_owned()
+        };
+        let get_u = |key: &str| -> u64 {
+            cent.iter()
+                .find(|(k, _)| k.as_text() == Some(key))
+                .and_then(|(_, v)| v.as_u64())
+                .unwrap()
+        };
+        parsed.push((
+            get_text("path"),
+            get_u("bytes"),
+            get_u("crc32c") as u32,
+            get_text("sha256"),
+        ));
+    }
+    parsed.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut tree_buf = Vec::new();
+    for (p, b, c, s) in parsed {
+        tree_buf.extend_from_slice(p.as_bytes());
+        tree_buf.push(b':');
+        tree_buf.extend_from_slice(&b.to_be_bytes());
+        tree_buf.extend_from_slice(&c.to_be_bytes());
+        tree_buf.extend_from_slice(s.as_bytes());
+        tree_buf.push(b'\n');
+    }
+    let tree = sha256_hex(&tree_buf);
+    map_set(entries, "sha256_tree", CborValue::Text(tree));
+    fs::write(&manifest_path, encode_cbor(&manifest).unwrap()).unwrap();
+}
+
+fn rewrite_project_cbor(bundle: &Path, edit: impl FnOnce(&mut Vec<(CborValue, CborValue)>)) {
+    let path = bundle.join("project.cbor");
+    rewrite_cbor_file(&path, |val| {
+        let CborValue::Map(entries) = val else {
+            panic!("project must be map");
+        };
+        edit(entries);
+    });
+    refresh_manifest_chunk(bundle, "project.cbor");
+}
+
+fn rewrite_scene_cbor(
+    bundle: &Path,
+    rack_idx: usize,
+    edit: impl FnOnce(&mut Vec<(CborValue, CborValue)>),
+) {
+    let rel = scene_filename(rack_idx);
+    let path = bundle.join(&rel);
+    rewrite_cbor_file(&path, |val| {
+        let CborValue::Map(entries) = val else {
+            panic!("scene must be map");
+        };
+        edit(entries);
+    });
+    refresh_manifest_chunk(bundle, &rel);
+}
+
+fn rewrite_track_cbor(
+    bundle: &Path,
+    track_idx: usize,
+    edit: impl FnOnce(&mut Vec<(CborValue, CborValue)>),
+) {
+    rewrite_scene_cbor(bundle, 0, |entries| {
+        let tracks = map_get_mut(entries, "tracks");
+        let CborValue::Array(arr) = tracks else {
+            panic!("tracks must be array");
+        };
+        let CborValue::Map(track_map) = &mut arr[track_idx] else {
+            panic!("track must be map");
+        };
+        edit(track_map);
+    });
+}
+
+fn copy_tree_dir(src: &Path, dst: &Path) {
+    let _ = fs::remove_dir_all(dst);
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree_dir(&path, &target);
+        } else {
+            fs::copy(&path, &target).unwrap();
+        }
+    }
+}
+
+fn fresh_bundle_copy(template: &Path, work: &Path) {
+    copy_tree_dir(template, work);
+}
+
+fn load_track_edit(
+    work: &Path,
+    edit: impl FnOnce(&mut Vec<(CborValue, CborValue)>),
+) -> Result<AppModel, BundleError> {
+    rewrite_track_cbor(work, 0, edit);
+    AtomicFs::load_bundle(work).map(|l| l.model)
+}
+
+fn assert_track_err(work: &Path, edit: impl FnOnce(&mut Vec<(CborValue, CborValue)>)) {
+    rewrite_track_cbor(work, 0, edit);
+    let err = AtomicFs::load_bundle(work).unwrap_err();
+    assert!(!err.to_string().is_empty());
+}
+
+fn load_project_edit(
+    work: &Path,
+    edit: impl FnOnce(&mut Vec<(CborValue, CborValue)>),
+) -> Result<AppModel, BundleError> {
+    rewrite_project_cbor(work, edit);
+    AtomicFs::load_bundle(work).map(|l| l.model)
+}
+
+fn assert_project_err(work: &Path, edit: impl FnOnce(&mut Vec<(CborValue, CborValue)>)) {
+    rewrite_project_cbor(work, edit);
+    let err = AtomicFs::load_bundle(work).unwrap_err();
+    assert!(!err.to_string().is_empty());
+}
+
+fn load_scene_edit(
+    work: &Path,
+    rack_idx: usize,
+    edit: impl FnOnce(&mut Vec<(CborValue, CborValue)>),
+) -> Result<AppModel, BundleError> {
+    rewrite_scene_cbor(work, rack_idx, edit);
+    AtomicFs::load_bundle(work).map(|l| l.model)
+}
+
+fn assert_scene_err(
+    work: &Path,
+    rack_idx: usize,
+    edit: impl FnOnce(&mut Vec<(CborValue, CborValue)>),
+) {
+    rewrite_scene_cbor(work, rack_idx, edit);
+    let err = AtomicFs::load_bundle(work).unwrap_err();
+    assert!(!err.to_string().is_empty());
+}
+
+#[test]
+fn display_impls_context_sheet_helpers_and_prefs_fallbacks() {
+    use sp16_model::{
+        decode_relative_cc, CborError, ContextAction, ContextSheetState, MachinePrefsStore,
+        PadResponse, PadResponseCurve, RelativeEncoderMode, StorageLeaseError, StorageLeasePhase,
+    };
+
+    let bundle_errors = vec![
+        BundleError::InvalidPath,
+        BundleError::ForbiddenPath,
+        BundleError::SymlinkNotAllowed,
+        BundleError::NotADirectory,
+        BundleError::NotARegularFile,
+        BundleError::SchemaConflict("rack-01.cbor".to_owned()),
+        BundleError::UnsupportedFormatVersion(9),
+        BundleError::InvalidMagic,
+        BundleError::MissingFile("scene-01.cbor".to_owned()),
+        BundleError::MissingField("track.name"),
+        BundleError::InvalidFieldType("track.volume"),
+        BundleError::InvalidFieldValue("track.pan"),
+        BundleError::TooManyUnknownFields,
+        BundleError::ChecksumMismatch {
+            path: "project.cbor".to_owned(),
+        },
+        BundleError::FileTooLarge("scene-01.cbor".to_owned()),
+        BundleError::InsufficientSpace {
+            available: 1,
+            required: 2,
+        },
+        BundleError::ReadOnlyFilesystem,
+        BundleError::StageLockActive,
+        BundleError::InvalidCommitMarker,
+        BundleError::InjectedFault(FaultHook::FailAfterPhase2Sync),
+        BundleError::Cbor(CborError::UnexpectedEof),
+        BundleError::Io(std::io::ErrorKind::NotFound),
+    ];
+    for err in bundle_errors {
+        let text = format!("{err}");
+        assert!(!text.is_empty());
+        assert!(text.len() > 5);
+    }
+
+    let lease_errors = vec![
+        StorageLeaseError::ForbiddenMntDetach,
+        StorageLeaseError::ForbiddenRawDevice,
+        StorageLeaseError::WalInFlight,
+        StorageLeaseError::StageLockActive,
+        StorageLeaseError::HostStillConfigured,
+        StorageLeaseError::FaultedState,
+        StorageLeaseError::InvalidTransition {
+            from: StorageLeasePhase::LiveMounted,
+            to: StorageLeasePhase::Faulted,
+        },
+        StorageLeaseError::BackendIo("boom".to_owned()),
+    ];
+    for err in lease_errors {
+        let text = format!("{err}");
+        assert!(!text.is_empty());
+        assert!(text.len() > 5);
+    }
+
+    assert_eq!(ContextAction::ALL.len(), 6);
+    for action in ContextAction::ALL {
+        assert!(!action.label().is_empty());
+    }
+    assert!(!ContextAction::CopyTrack.is_destructive());
+    assert!(!ContextAction::PasteTrack.is_destructive());
+    assert!(ContextAction::ClearTrack.is_destructive());
+    assert!(ContextAction::DuplicateRack.is_destructive());
+    assert!(ContextAction::ClearPattern.is_destructive());
+    assert!(!ContextAction::AssignProphet6.is_destructive());
+
+    let mut sheet = ContextSheetState::new();
+    assert_eq!(sheet.selected_action(), ContextAction::CopyTrack);
+    sheet.selected = 99;
+    assert_eq!(sheet.selected_action(), ContextAction::CopyTrack);
+    sheet.selected = 4;
+    assert_eq!(sheet.selected_action(), ContextAction::ClearPattern);
+    assert!(sheet.clipboard_track.is_none());
+
+    let dir = temp_dir("prefs_extra");
+    let mut prefs = MachinePrefsStore::new();
+    assert!(!prefs.should_flush(100, 50));
+    prefs.set("k", "v");
+    prefs.set("k", "v");
+    assert_eq!(prefs.revision(), 1);
+    assert!(prefs.should_flush(100, 0));
+    assert!(prefs.should_flush(1000, 1000));
+    assert!(!prefs.should_flush(999, 1000));
+    assert_eq!(prefs.get_list("k"), None);
+    assert_eq!(prefs.text("missing"), "");
+    assert_eq!(prefs.list("missing"), Vec::<String>::new());
+
+    prefs.set_list("l", vec!["a", "b"]);
+    prefs.set_list("l", vec!["a", "b"]);
+    assert_eq!(prefs.revision(), 2);
+    assert_eq!(prefs.get("l"), None);
+    assert_eq!(
+        prefs.get_list("l"),
+        Some(vec!["a".to_owned(), "b".to_owned()])
+    );
+    assert_eq!(prefs.text("k"), "v");
+    assert_eq!(prefs.list("l"), vec!["a".to_owned(), "b".to_owned()]);
+
+    let path = dir.join("nested").join("prefs.cbor");
+    prefs.save_atomic(&path).unwrap();
+    let loaded = MachinePrefsStore::load_from_file(&path).unwrap();
+    assert_eq!(loaded.get("k"), Some("v"));
+    assert_eq!(loaded.get_list("l").unwrap().len(), 2);
+    assert_eq!(loaded.revision(), prefs.revision());
+    assert!(!loaded.is_dirty());
+
+    // symlink and directory rejection
+    let symlink_path = dir.join("prefs_link.cbor");
+    std::os::unix::fs::symlink(&path, &symlink_path).unwrap();
+    assert!(MachinePrefsStore::load_from_file(&symlink_path).is_err());
+    assert!(MachinePrefsStore::load_from_file(&dir).is_err());
+    assert!(MachinePrefsStore::load_from_file(Path::new("")).is_err());
+    assert!(prefs.save_atomic(Path::new("")).is_err());
+    assert!(prefs
+        .save_atomic(&dir.join("..").join("evil.cbor"))
+        .is_err());
+
+    // corrupt CBOR and non-map root are gracefully decoded to defaults or error
+    fs::write(dir.join("corrupt.cbor"), b"\xff\xff").unwrap();
+    assert!(MachinePrefsStore::load_from_file(&dir.join("corrupt.cbor")).is_err());
+    let list_root = encode_cbor(&CborValue::Array(vec![])).unwrap();
+    fs::write(dir.join("array.cbor"), list_root).unwrap();
+    let loaded_empty = MachinePrefsStore::load_from_file(&dir.join("array.cbor")).unwrap();
+    assert_eq!(loaded_empty.revision(), 0);
+    assert_eq!(loaded_empty.text("k"), "");
+    // map with unknown value types + revision retained
+    let odd = CborValue::Map(vec![
+        (CborValue::Text("num".to_owned()), CborValue::Unsigned(5)),
+        (
+            CborValue::Text("__revision__".to_owned()),
+            CborValue::Unsigned(42),
+        ),
+        (
+            CborValue::Text("list".to_owned()),
+            CborValue::Array(vec![
+                CborValue::Text("x".to_owned()),
+                CborValue::Unsigned(9),
+            ]),
+        ),
+        (
+            CborValue::Text("txt".to_owned()),
+            CborValue::Text("yes".to_owned()),
+        ),
+    ]);
+    fs::write(dir.join("odd.cbor"), encode_cbor(&odd).unwrap()).unwrap();
+    let loaded_odd = MachinePrefsStore::load_from_file(&dir.join("odd.cbor")).unwrap();
+    assert_eq!(loaded_odd.revision(), 42);
+    assert_eq!(loaded_odd.get("txt"), Some("yes"));
+    assert_eq!(loaded_odd.get("num"), None);
+    assert_eq!(loaded_odd.get_list("list"), Some(vec!["x".to_owned()]));
+
+    // PadResponse curve coverage
+    let base = PadResponse::default();
+    for curve in [
+        PadResponseCurve::Linear,
+        PadResponseCurve::Log,
+        PadResponseCurve::Exp,
+        PadResponseCurve::Fixed,
+    ] {
+        let pr = PadResponse {
+            curve,
+            sensitivity: f32::INFINITY,
+            pad_trim: {
+                let mut t = [0i8; 16];
+                t[0] = 4;
+                t
+            },
+            ..base
+        };
+        assert_eq!(
+            pr.map_velocity(20, 127),
+            if curve == PadResponseCurve::Fixed {
+                100
+            } else {
+                127
+            }
+        );
+        let _ = pr.map_velocity(0, 100);
+        assert_eq!(
+            pr.map_velocity(0, 0),
+            if curve == PadResponseCurve::Fixed {
+                104
+            } else {
+                0
+            }
+        );
+    }
+    assert_eq!(
+        decode_relative_cc(RelativeEncoderMode::TwosComplement, 64),
+        -64
+    );
+    assert_eq!(
+        decode_relative_cc(RelativeEncoderMode::TwosComplement, 65),
+        -63
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn delete_project_bundle_edge_cases_and_trash_collision() {
+    let root = temp_dir("del_edges");
+    // missing bundle
+    let missing = delete_project_bundle(&root, "Missing");
+    assert!(matches!(
+        missing,
+        Err(BundleError::Io(std::io::ErrorKind::NotFound))
+    ));
+    // non-directory bundle path
+    fs::write(root.join("File.sixteen"), b"x").unwrap();
+    assert!(matches!(
+        delete_project_bundle(&root, "File"),
+        Err(BundleError::NotADirectory)
+    ));
+    // invalid names / traversal
+    for bad in [
+        "",
+        ".",
+        "..",
+        "../evil",
+        "a/b",
+        "bad\\name",
+        ".hidden",
+        "x..y",
+    ] {
+        assert!(matches!(
+            delete_project_bundle(&root, bad),
+            Err(BundleError::InvalidFieldValue(_)) | Err(BundleError::InvalidPath)
+        ));
+    }
+    // .trash as regular file -> NotADirectory
+    fs::write(root.join(".trash"), b"x").unwrap();
+    fs::create_dir_all(root.join("Real.sixteen")).unwrap();
+    assert!(matches!(
+        delete_project_bundle(&root, "Real"),
+        Err(BundleError::NotADirectory)
+    ));
+    fs::remove_file(root.join(".trash")).unwrap();
+    // .trash symlink -> SymlinkNotAllowed
+    let trash_target = temp_dir("del_trash_target");
+    std::os::unix::fs::symlink(&trash_target, root.join(".trash")).unwrap();
+    assert!(matches!(
+        delete_project_bundle(&root, "Real"),
+        Err(BundleError::SymlinkNotAllowed)
+    ));
+    fs::remove_file(root.join(".trash")).unwrap();
+
+    // bundle symlink -> SymlinkNotAllowed
+    let target_dir = temp_dir("del_symlink_target");
+    fs::create_dir_all(target_dir.join("Target.sixteen")).unwrap();
+    std::os::unix::fs::symlink(
+        target_dir.join("Target.sixteen"),
+        root.join("Linked.sixteen"),
+    )
+    .unwrap();
+    assert!(matches!(
+        delete_project_bundle(&root, "Linked"),
+        Err(BundleError::SymlinkNotAllowed)
+    ));
+
+    // two rapid deletes of same base name exercise collision suffix branch
+    fs::create_dir_all(root.join("Collide.sixteen")).unwrap();
+    let dst1 = delete_project_bundle(&root, "Collide.sixteen").unwrap();
+    assert!(dst1.starts_with(root.join(".trash")));
+    fs::create_dir_all(root.join("Collide.sixteen")).unwrap();
+    let dst2 = delete_project_bundle(&root, "Collide").unwrap();
+    assert!(dst2.starts_with(root.join(".trash")));
+    assert_ne!(dst1, dst2);
+
+    // root must be a safe directory
+    assert!(matches!(
+        delete_project_bundle(&root.join("nope"), "X"),
+        Err(BundleError::Io(std::io::ErrorKind::NotFound))
+    ));
+    let not_dir = root.join("plain.txt");
+    fs::write(&not_dir, b"x").unwrap();
+    assert!(matches!(
+        delete_project_bundle(&not_dir, "X"),
+        Err(BundleError::NotADirectory)
+    ));
+    let root_link = temp_dir("del_root_link");
+    std::os::unix::fs::symlink(&root, root_link.join("link")).unwrap();
+    assert!(matches!(
+        delete_project_bundle(&root_link.join("link"), "X"),
+        Err(BundleError::SymlinkNotAllowed)
+    ));
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&trash_target);
+    let _ = fs::remove_dir_all(&target_dir);
+    let _ = fs::remove_dir_all(&root_link);
+}
+
+#[test]
+fn rich_bundle_roundtrip_track_offline_render_arranger_and_clap_slots() {
+    use sp16_core::LockSlot;
+    use sp16_model::{
+        AdsrConfig, AfsSettings, ChordMode, ClapPluginDescriptor, ClapPluginKind, FxDescriptorId,
+        FxSlotTarget, LfoConfig, LfoDest, LfoMode, LfoShape, MidiControllerProfile,
+        MidiTrackConfig, ModMatrixSlot, ModSource, ModelStepLock, MuteMode, OfflineRenderConfig,
+        OutputRoute, PluginInstrumentConfig, ProDjLinkConfig, RenderBitDepth, RenderMode,
+        RenderTailMode, SampleRef, ScaleAssignConfig, ScaleChordConfig, ScaleType, SliceSettings,
+        StepData, StepKind, StretchMode, TouchStripMode, TouchStripTarget, TrackSeqSettings,
+        TrigCondition, XyFxMode, XyFxTarget,
+    };
+
+    let root = temp_dir("rich_bundle_all");
+    let bundle = root.join("Rich.sixteen");
+    let r0 = RackId::ZERO;
+    let t0 = TrackId::ZERO;
+    let t2 = TrackId::from_const(2);
+    let mut model = AppModel::new();
+
+    model.dispatch(Command::SetProjectName("Rich Session".to_owned()));
+    model.dispatch(Command::SetBpmX100(13_337));
+    model.dispatch(Command::SetMixerLevel(sp16_model::MixerLevel::RackTracks(
+        RackId::from_const(2),
+    )));
+    model.dispatch(Command::SetSendAPost(false));
+    model.dispatch(Command::SetSendBPost(false));
+    model.dispatch(Command::ToggleMotionRecord);
+    model.dispatch(Command::SetPatternLaunchScope(
+        sp16_model::PatternLaunchScope::Track,
+    ));
+    model.dispatch(Command::SetLaunchMode(sp16_model::LaunchMode::Exclusive));
+    model.dispatch(Command::SetGlobalBusVolume {
+        bus_idx: 0,
+        volume: 90,
+    });
+    model.dispatch(Command::SetGlobalBusVolume {
+        bus_idx: 1,
+        volume: 80,
+    });
+    model.dispatch(Command::SetGlobalBusVolume {
+        bus_idx: 2,
+        volume: 110,
+    });
+    model.dispatch(Command::SetTouchStripMode(TouchStripMode::User2));
+    model.dispatch(Command::SetTouchStripHold(true));
+    model.dispatch(Command::SetTouchStripPosition(0.75));
+    model.dispatch(Command::SetTouchStripUserTarget {
+        slot: 0,
+        target: TouchStripTarget {
+            enabled: true,
+            rack: r0,
+            track: t2,
+            dest: LfoDest::Cutoff,
+            min: 0.1,
+            max: 0.9,
+            label: "MACRO 1".to_owned(),
+        },
+    });
+    model.dispatch(Command::SetScaleChordConfig(ScaleChordConfig {
+        enabled: true,
+        root_note: 3,
+        scale: ScaleType::Dorian,
+        chord_mode: ChordMode::Seventh,
+        octave: 4,
+    }));
+    model.dispatch(Command::SetMidiControllerProfile(MidiControllerProfile {
+        name: "LCXL".to_owned(),
+        midi_channel: 6,
+        cc_assignments: vec![
+            (74, "track.cutoff".to_owned()),
+            (71, "track.res".to_owned()),
+        ],
+    }));
+    model.dispatch(Command::SetProDjLinkConfig(ProDjLinkConfig {
+        enabled: true,
+        sync_guard: true,
+        stage_lock: false,
+        audio_beat_sync_enabled: true,
+        peer_count: 2,
+        master_bpm_x100: 12_500,
+        beat_phase: 40,
+    }));
+    model.dispatch(Command::SetXyFxMode(XyFxMode::Delay));
+    model.dispatch(Command::SetXyFxPosition {
+        x: 0.25,
+        y: 0.65,
+        touch: true,
+    });
+    model.dispatch(Command::SetXyFxToggle {
+        hold: Some(true),
+        latch: Some(true),
+        strip_enabled: Some(true),
+        bypass: Some(false),
+        reverse: Some(true),
+        limiter: Some(true),
+    });
+    model.dispatch(Command::SetXyFxMix(0.42));
+    model.dispatch(Command::SetXyFxTarget(XyFxTarget::Track {
+        rack: 1,
+        track: 2,
+    }));
+    model.dispatch(Command::SetXyFxReleaseMs(220.0));
+    model.dispatch(Command::SetXyFxTrackMask(0x00F0));
+
+    model.set_afs(AfsSettings {
+        enabled: true,
+        route_mode: 2,
+        send_mode: 1,
+        send_track: 3,
+        target_kind: 2,
+        target_rack: 4,
+    });
+    model.set_soft_limiter(true);
+    model.set_play_arrangement(true);
+    model.set_pattern_quantize(2);
+    model.set_pad_quantize(3);
+    model.set_rec_quantize(4);
+    model.set_pad_starts_sequence(true);
+    model.set_headphone_volume(0.7);
+    model.set_monitor_volume(0.8);
+    model.set_sample_pool(vec![SampleRef {
+        id: "s-1".to_owned(),
+        path: "samples/kick.wav".to_owned(),
+        name: "Kick".to_owned(),
+    }]);
+
+    // Rich track 0 via commands
+    model.dispatch(Command::SetTrackName {
+        rack: r0,
+        track: t0,
+        name: "Lead Vox".to_owned(),
+    });
+    model.dispatch(Command::SetTrackSample {
+        rack: r0,
+        track: t0,
+        sample_id: Some("samples/lead.wav".to_owned()),
+    });
+    model.dispatch(Command::TrackVolume {
+        rack: r0,
+        track: t0,
+        volume: 0.73,
+    });
+    model.dispatch(Command::TrackPan {
+        rack: r0,
+        track: t0,
+        pan: -0.35,
+    });
+    model.dispatch(Command::TrackSendA {
+        rack: r0,
+        track: t0,
+        send_a: 0.4,
+    });
+    model.dispatch(Command::TrackSendB {
+        rack: r0,
+        track: t0,
+        send_b: 0.6,
+    });
+    model.dispatch(Command::TrackOutputRoute {
+        rack: r0,
+        track: t0,
+        route: OutputRoute::Out34,
+    });
+    model.dispatch(Command::TrackMute {
+        rack: r0,
+        track: t0,
+        muted: true,
+    });
+    model.dispatch(Command::TrackSolo {
+        rack: r0,
+        track: t0,
+        solo: true,
+    });
+    model.dispatch(Command::SetTrackChokeGroup {
+        rack: r0,
+        track: t0,
+        choke_group: 4,
+    });
+    model.dispatch(Command::SetTrackPatternLength {
+        rack: r0,
+        track: t0,
+        len: 48,
+    });
+    model.dispatch(Command::SetTrackSlices {
+        rack: r0,
+        track: t0,
+        markers: (0..18).map(|i| i * 100).collect(),
+    });
+    model.dispatch(Command::SetTrackWaveformPeaks {
+        rack: r0,
+        track: t0,
+        peaks: vec![(-10, 20), (-30, 5), (0, 40)],
+    });
+    model.dispatch(Command::SetTrackLoop {
+        rack: r0,
+        track: t0,
+        loop_start: 128,
+        loop_end: 2048,
+    });
+    model.dispatch(Command::SetTrackReverse {
+        rack: r0,
+        track: t0,
+        reverse: true,
+    });
+    model.dispatch(Command::SetTrackStretchMode {
+        rack: r0,
+        track: t0,
+        mode: StretchMode::Wsola,
+    });
+    model.dispatch(Command::SetTrackStretchRatio {
+        rack: r0,
+        track: t0,
+        ratio: 1.25,
+        source_bpm_x100: Some(13_500),
+    });
+    model.dispatch(Command::SetTrackSidechainSource {
+        rack: r0,
+        track: t0,
+        source: Some((2, 3)),
+    });
+    model.dispatch(Command::SetTrackSamplerQuality {
+        rack: r0,
+        track: t0,
+        sinc16: true,
+    });
+    model.dispatch(Command::SetTrackAdsr {
+        rack: r0,
+        track: t0,
+        adsr: AdsrConfig {
+            attack_ms: 12.0,
+            hold_ms: 5.0,
+            decay_ms: 180.0,
+            sustain: 0.65,
+            release_ms: 240.0,
+            curve: 0.3,
+            velocity_sensitive: false,
+            retrigger: true,
+            attack_curve: 0.4,
+            release_curve: -0.2,
+            tempo_sync: true,
+            bypass: true,
+        },
+    });
+    model.dispatch(Command::SetTrackLfo {
+        rack: r0,
+        track: t0,
+        lfo: LfoConfig {
+            shape: LfoShape::Exponential,
+            mode: LfoMode::Sync,
+            sync: true,
+            rate_hz: 3.5,
+            sync_div: 6,
+            depth: 0.55,
+            dest: LfoDest::Cutoff,
+            phase_deg: 270,
+            extra_targets: [1, 2, 3],
+            trigger_on: true,
+            random_seed_count: 7,
+            bypass: true,
+            sync_table: 2,
+        },
+    });
+    model.dispatch(Command::SetTrackModSlot {
+        rack: r0,
+        track: t0,
+        slot: 0,
+        mod_slot: ModMatrixSlot {
+            source: ModSource::Env1,
+            dest: LfoDest::Cutoff,
+            amount: 0.75,
+            enabled: true,
+        },
+    });
+    model.dispatch(Command::SetTrackModSlot {
+        rack: r0,
+        track: t0,
+        slot: 1,
+        mod_slot: ModMatrixSlot {
+            source: ModSource::Velocity,
+            dest: LfoDest::Volume,
+            amount: -0.45,
+            enabled: true,
+        },
+    });
+    model.dispatch(Command::SetTrackMidiConfig {
+        rack: r0,
+        track: t0,
+        midi: MidiTrackConfig {
+            is_midi_track: true,
+            as1_mode: true,
+            midi_channel: 5,
+            program_change: Some(12),
+            bank_msb: Some(1),
+            bank_lsb: Some(2),
+            cc_map: [1, 2, 3, 4, 5, 6],
+            notes: [60, 62, 64, 65],
+            velocity: 115,
+            note_length: 32,
+            note_bypass: true,
+            pitch_bend: -1024,
+            aftertouch: 45,
+            cc_bank2: [10, 11, 12, 13, 14, 15],
+        },
+    });
+    let fx0 = FxSlotTarget::Track {
+        rack: r0,
+        track: t0,
+        slot: 0,
+    };
+    let fx1 = FxSlotTarget::Track {
+        rack: r0,
+        track: t0,
+        slot: 1,
+    };
+    model.dispatch(Command::AssignFxSlot {
+        target: fx0,
+        descriptor: FxDescriptorId::STOCK_FILTER,
+    });
+    model.dispatch(Command::SetFxSlotParam {
+        target: fx0,
+        param_idx: 0,
+        value: 0.33,
+    });
+    model.dispatch(Command::SetFxSlotBypass {
+        target: fx0,
+        bypassed: true,
+    });
+    model.dispatch(Command::SetFxTempoSync {
+        target: fx0,
+        enabled: true,
+    });
+    model.dispatch(Command::AssignFxSlot {
+        target: fx1,
+        descriptor: FxDescriptorId::STOCK_TAPE_DELAY,
+    });
+    model.dispatch(Command::SetFxDelayMode {
+        target: fx1,
+        tape_mode: true,
+    });
+    model.dispatch(Command::AssignFxSlot {
+        target: FxSlotTarget::Master { slot: 2 },
+        descriptor: FxDescriptorId::STUDIO_EQ,
+    });
+    model.dispatch(Command::AssignFxSlot {
+        target: FxSlotTarget::SendA { slot: 1 },
+        descriptor: FxDescriptorId::STOCK_DELAY,
+    });
+
+    // Pattern / step / motion data
+    model.dispatch(Command::ToggleStep {
+        rack: r0,
+        track: t0,
+        pattern: 0,
+        step: 0,
+    });
+    model.dispatch(Command::SetStepData {
+        rack: r0,
+        track: t0,
+        pattern: 0,
+        step: 1,
+        data: StepData {
+            active: true,
+            kind: StepKind::Accent,
+            velocity: 111,
+            probability: 75,
+            micro_offset: -5,
+            ratchet: 2,
+            pitch: 3,
+            gate_ticks: 321,
+            p_locks: [None; sp16_model::PLOCK_COUNT],
+            condition: TrigCondition::Ratio { num: 2, den: 3 },
+        },
+    });
+    model.dispatch(Command::SetStepPLock {
+        rack: r0,
+        track: t0,
+        pattern: 0,
+        step: 0,
+        param_idx: 0,
+        value: Some(0.4),
+    });
+    model.dispatch(Command::SetStepCondition {
+        rack: r0,
+        track: t0,
+        pattern: 0,
+        step: 0,
+        condition: TrigCondition::Fill,
+    });
+    model.dispatch(Command::SetMotionLaneStep {
+        rack: r0,
+        track: t0,
+        pattern: 0,
+        lane: 1,
+        step: 0,
+        value: 120,
+    });
+    model.dispatch(Command::SetMotionLaneEnabled {
+        rack: r0,
+        track: t0,
+        pattern: 0,
+        lane: 2,
+        enabled: true,
+    });
+    model.dispatch(Command::SetPatternSwing {
+        rack: r0,
+        track: t0,
+        pattern: 0,
+        swing_pct: Some(60),
+    });
+
+    // Direct non-command fields + step-lock
+    {
+        let trk = model.track_mut(r0, t0);
+        trk.seq_settings = TrackSeqSettings {
+            retrigger_count: 3,
+            retrigger_speed_idx: 4,
+            offset: -2,
+            step_shift_area: 2,
+            transpose: 5,
+            step_prob: 80,
+            step_mute: true,
+        };
+        trk.slice_settings = SliceSettings {
+            grid_count: 8,
+            window_offset: -4,
+            colour_scheme: 2,
+        };
+        trk.pad_scale = ScaleAssignConfig {
+            scale_type: 3,
+            key_shift: -2,
+            window_offset: 1,
+            position: 4,
+            root_note: 62,
+        };
+        trk.midi_scale = ScaleAssignConfig {
+            scale_type: 5,
+            key_shift: 2,
+            window_offset: -1,
+            position: 6,
+            root_note: 67,
+        };
+        trk.send_a_pre_fader = true;
+        trk.send_b_pre_fader = true;
+        trk.send_channel = 9;
+        trk.plugin_instrument = Some(PluginInstrumentConfig {
+            id: "org.demo.inst".to_owned(),
+            name: "Demo Inst".to_owned(),
+            state: "state-blob".to_owned(),
+            bypass: true,
+            preset: "Init".to_owned(),
+        });
+        trk.motion_rec = true;
+        trk.mute_mode = MuteMode::Steps;
+        trk.colour = 5;
+        trk.category = 3;
+        trk.input_source = 2;
+        trk.thru_bypass = true;
+        trk.unknown_cbor_fields
+            .push(("future_flag".to_owned(), CborValue::Unsigned(7)));
+        let slot = LockSlot::from_index(0).unwrap();
+        trk.pattern_mut(0).set_step_lock(ModelStepLock {
+            step: 0,
+            slot,
+            value: 0.4,
+            change: sp16_seq::LockChange::from_u8(1),
+        });
+    }
+    model.mark_scene_dirty(r0);
+
+    // Arranger multi-section
+    model.dispatch(Command::ArrangerAddSection);
+    model.dispatch(Command::ArrangerAddSection);
+    model.dispatch(Command::ArrangerToggleRackMask {
+        section: 0,
+        rack: RackId::from_const(0),
+    });
+    model.dispatch(Command::ArrangerToggleRackMask {
+        section: 0,
+        rack: RackId::from_const(3),
+    });
+    model.dispatch(Command::ArrangerSetSectionBars {
+        section: 0,
+        bars: 8,
+    });
+    model.dispatch(Command::ArrangerSetRackPattern {
+        section: 0,
+        rack: RackId::from_const(3),
+        pattern: 4,
+    });
+    model.dispatch(Command::ArrangerSetTempoOverride {
+        section: 0,
+        tempo_override_x100: Some(14_000),
+    });
+    model.dispatch(Command::ArrangerSetSectionBars {
+        section: 1,
+        bars: 16,
+    });
+    model.dispatch(Command::ArrangerSelectSection(1));
+    model.dispatch(Command::ArrangerSetPlayingSong(true));
+
+    // CLAP catalog + slots
+    let desc = ClapPluginDescriptor {
+        id: "org.demo.synth".to_owned(),
+        name: "Demo Synth".to_owned(),
+        vendor: "Demo".to_owned(),
+        kind: ClapPluginKind::Instrument,
+        abi_verified: true,
+        remote_controls: [
+            "Cutoff".to_owned(),
+            "Res".to_owned(),
+            "Env".to_owned(),
+            "LFO".to_owned(),
+            "Mix".to_owned(),
+            "Drive".to_owned(),
+        ],
+    };
+    model.dispatch(Command::RegisterClapPlugin(desc));
+    model.dispatch(Command::SetClapSlotOpaqueState {
+        target: FxSlotTarget::Track {
+            rack: r0,
+            track: t0,
+            slot: 2,
+        },
+        plugin_id: "org.demo.synth".to_owned(),
+        state: vec![1, 2, 3, 4],
+        missing: false,
+    });
+    model.dispatch(Command::SetClapSlotOpaqueState {
+        target: FxSlotTarget::Master { slot: 2 },
+        plugin_id: "org.demo.missing".to_owned(),
+        state: vec![9, 8, 7],
+        missing: true,
+    });
+    model.dispatch(Command::SetClapSlotQuarantined {
+        target: FxSlotTarget::SendB { slot: 1 },
+        reason: "crash\u{0}loop".to_owned(),
+    });
+
+    // Offline render non-default (LeaveTail, Float32, RackStems)
+    let mut rc = OfflineRenderConfig::new();
+    rc.bit_depth = RenderBitDepth::Float32;
+    rc.mode = RenderMode::RackStems;
+    rc.tail_mode = RenderTailMode::LeaveTail { max_tail_secs: 7 };
+    rc.normalize = true;
+    rc.start_bar = 2;
+    rc.end_bar = 8;
+    rc.output_name = "StemsMix".to_owned();
+    model.dispatch(Command::SetOfflineRenderConfig(rc.clone()));
+
+    let afs = fs_1g();
+    afs.save_bundle(&model, &bundle).unwrap();
+    let loaded = AtomicFs::load_bundle(&bundle).unwrap().model;
+
+    // Project-level assertions
+    assert_eq!(loaded.project_name(), "Rich Session");
+    assert_eq!(loaded.bpm_x100(), 13_337);
+    assert_eq!(
+        loaded.mixer_level(),
+        sp16_model::MixerLevel::RackTracks(RackId::from_const(2))
+    );
+    assert!(!loaded.send_a_post());
+    assert!(!loaded.send_b_post());
+    assert_eq!(loaded.send_a_vol(), 90);
+    assert_eq!(loaded.send_b_vol(), 80);
+    assert_eq!(loaded.master_vol(), 110);
+    assert_eq!(loaded.touch_strip().mode, TouchStripMode::User2);
+    assert!(loaded.touch_strip().hold);
+    assert!((loaded.touch_strip().position - 0.75).abs() < 1e-6);
+    assert!(loaded.touch_strip().user_targets[0].enabled);
+    assert_eq!(loaded.touch_strip().user_targets[0].label, "MACRO 1");
+    assert_eq!(loaded.scale_chord().scale, ScaleType::Dorian);
+    assert_eq!(loaded.scale_chord().chord_mode, ChordMode::Seventh);
+    assert_eq!(loaded.midi_profile().name, "LCXL");
+    assert_eq!(loaded.midi_profile().midi_channel, 6);
+    assert!(loaded.pro_dj_link().enabled);
+    assert!(loaded.pro_dj_link().sync_guard);
+    assert!(loaded.pro_dj_link().audio_beat_sync_enabled);
+    assert_eq!(loaded.pro_dj_link().peer_count, 0);
+    assert_eq!(loaded.launch_mode(), sp16_model::LaunchMode::Exclusive);
+    assert_eq!(loaded.xy_fx().mode, XyFxMode::Delay);
+    assert!((loaded.xy_fx().x - 0.25).abs() < 1e-6);
+    assert!((loaded.xy_fx().y - 0.65).abs() < 1e-6);
+    assert!(loaded.xy_fx().touch);
+    assert!(loaded.xy_fx().hold);
+    assert!(loaded.xy_fx().latch);
+    assert!(loaded.xy_fx().strip_enabled);
+    assert!(loaded.xy_fx().reverse);
+    assert!(loaded.xy_fx().limiter);
+    assert!((loaded.xy_fx().mix - 0.42).abs() < 1e-6);
+    assert_eq!(
+        loaded.xy_fx().target,
+        XyFxTarget::Track { rack: 1, track: 2 }
+    );
+    assert!((loaded.xy_fx().release_ms - 220.0).abs() < 1e-6);
+    assert_eq!(loaded.xy_fx().track_mask, 0x00F0);
+    assert!(loaded.afs().enabled);
+    assert_eq!(loaded.afs().route_mode, 2);
+    assert_eq!(loaded.afs().send_track, 3);
+    assert!(loaded.soft_limiter());
+    assert!(loaded.play_arrangement());
+    assert_eq!(loaded.pattern_quantize(), 2);
+    assert_eq!(loaded.pad_quantize(), 3);
+    assert_eq!(loaded.rec_quantize(), 4);
+    assert!(loaded.pad_starts_sequence());
+    assert!((loaded.headphone_volume() - 0.7).abs() < 1e-5);
+    assert!((loaded.monitor_volume() - 0.8).abs() < 1e-5);
+    assert_eq!(loaded.sample_pool().len(), 1);
+    assert_eq!(loaded.sample_pool()[0].name, "Kick");
+
+    // rich track assertions
+    let trk = loaded.track(r0, t0);
+    assert_eq!(trk.name, "Lead Vox");
+    assert_eq!(trk.sample_id.as_deref(), Some("samples/lead.wav"));
+    assert!((trk.volume - 0.73).abs() < 1e-4);
+    assert!((trk.pan - -0.35).abs() < 1e-4);
+    assert!((trk.send_a - 0.4).abs() < 1e-4);
+    assert!((trk.send_b - 0.6).abs() < 1e-4);
+    assert_eq!(trk.output_route, OutputRoute::Out34);
+    assert!(trk.mute);
+    assert!(trk.solo);
+    assert_eq!(trk.choke_group, 4);
+    assert_eq!(trk.pattern_length, 48);
+    assert_eq!(trk.slice_markers.len(), 18);
+    assert_eq!(trk.waveform_peaks, vec![(-10, 20), (-30, 5), (0, 40)]);
+    assert_eq!(trk.loop_start, 128);
+    assert_eq!(trk.loop_end, 2048);
+    assert!(trk.reverse);
+    assert_eq!(trk.stretch_mode, StretchMode::Wsola);
+    assert!((trk.stretch_ratio - 1.25).abs() < 1e-4);
+    assert_eq!(trk.source_bpm_x100, 13_500);
+    assert_eq!(trk.sidechain_source, Some((2, 3)));
+    assert!(trk.sampler_sinc16);
+    assert!((trk.adsr.attack_ms - 12.0).abs() < 1e-3);
+    assert!(trk.adsr.tempo_sync);
+    assert!(trk.adsr.bypass);
+    assert_eq!(trk.lfo.shape, LfoShape::Exponential);
+    assert_eq!(trk.lfo.mode, LfoMode::Sync);
+    assert_eq!(trk.lfo.dest, LfoDest::Cutoff);
+    assert_eq!(trk.lfo.phase_deg, 270);
+    assert_eq!(trk.lfo.extra_targets, [1, 2, 3]);
+    assert!(trk.lfo.trigger_on);
+    assert_eq!(trk.lfo.random_seed_count, 7);
+    assert!(trk.lfo.bypass);
+    assert_eq!(trk.lfo.sync_table, 2);
+    assert_eq!(trk.mod_matrix[0].source, ModSource::Env1);
+    assert!((trk.mod_matrix[0].amount - 0.75).abs() < 1e-4);
+    assert!(trk.mod_matrix[1].enabled);
+    assert!((trk.mod_matrix[1].amount - -0.45).abs() < 1e-4);
+    assert!(trk.midi_track.is_midi_track);
+    assert_eq!(trk.midi_track.midi_channel, 5);
+    assert_eq!(trk.midi_track.program_change, Some(12));
+    assert_eq!(trk.midi_track.bank_msb, Some(1));
+    assert_eq!(trk.midi_track.bank_lsb, Some(2));
+    assert_eq!(trk.midi_track.notes, [60, 62, 64, 65]);
+    assert_eq!(trk.midi_track.velocity, 115);
+    assert_eq!(trk.midi_track.note_length, 32);
+    assert!(trk.midi_track.note_bypass);
+    assert_eq!(trk.midi_track.pitch_bend, -1024);
+    assert_eq!(trk.midi_track.aftertouch, 45);
+    assert_eq!(trk.midi_track.cc_bank2, [10, 11, 12, 13, 14, 15]);
+    assert_eq!(
+        trk.fx_slots[0].descriptor,
+        Some(FxDescriptorId::STOCK_FILTER)
+    );
+    assert!((trk.fx_slots[0].params[0] - 0.33).abs() < 1e-4);
+    assert!(trk.fx_slots[0].bypassed);
+    assert!(trk.fx_slots[0].tempo_sync);
+    assert_eq!(
+        trk.fx_slots[1].descriptor,
+        Some(FxDescriptorId::STOCK_TAPE_DELAY)
+    );
+    assert!(trk.fx_slots[1].tape_mode);
+    assert_eq!(trk.seq_settings.retrigger_count, 3);
+    assert_eq!(trk.seq_settings.retrigger_speed_idx, 4);
+    assert_eq!(trk.seq_settings.offset, -2);
+    assert_eq!(trk.seq_settings.transpose, 5);
+    assert!(trk.seq_settings.step_mute);
+    assert_eq!(trk.slice_settings.grid_count, 8);
+    assert_eq!(trk.slice_settings.window_offset, -4);
+    assert_eq!(trk.slice_settings.colour_scheme, 2);
+    assert_eq!(trk.pad_scale.scale_type, 3);
+    assert_eq!(trk.pad_scale.key_shift, -2);
+    assert_eq!(trk.pad_scale.root_note, 62);
+    assert_eq!(trk.midi_scale.scale_type, 5);
+    assert_eq!(trk.midi_scale.root_note, 67);
+    assert!(trk.send_a_pre_fader);
+    assert!(trk.send_b_pre_fader);
+    assert_eq!(trk.send_channel, 9);
+    assert_eq!(trk.plugin_instrument.as_ref().unwrap().id, "org.demo.inst");
+    assert!(trk.plugin_instrument.as_ref().unwrap().bypass);
+    assert!(trk.motion_rec);
+    assert_eq!(trk.mute_mode, MuteMode::Steps);
+    assert_eq!(trk.colour, 5);
+    assert_eq!(trk.category, 3);
+    assert_eq!(trk.input_source, 2);
+    assert!(trk.thru_bypass);
+    assert!(trk
+        .unknown_cbor_fields
+        .iter()
+        .any(|(k, v)| k == "future_flag" && v == &CborValue::Unsigned(7)));
+    let pat = trk.pattern(0).unwrap();
+    assert_eq!(pat.length, 48);
+    assert_eq!(pat.swing_pct, Some(60));
+    assert!(pat.steps[0].active);
+    assert_eq!(pat.steps[0].p_locks[0], Some(0.4));
+    assert_eq!(pat.steps[0].condition, TrigCondition::Fill);
+    assert!(pat.steps[1].active);
+    assert_eq!(pat.steps[1].kind, StepKind::Accent);
+    assert_eq!(pat.steps[1].velocity, 111);
+    assert_eq!(
+        pat.steps[1].condition,
+        TrigCondition::Ratio { num: 2, den: 3 }
+    );
+    assert_eq!(pat.motion_lanes[1][0], 120);
+    assert!(pat.motion_enabled[1]);
+    assert!(pat.motion_enabled[2]);
+    assert_eq!(pat.step_locks.len(), 1);
+    assert_eq!(pat.step_locks[0].step, 0);
+
+    // arranger assertions
+    assert_eq!(loaded.arranger().sections.len(), 2);
+    assert_eq!(loaded.arranger().active_section, 1);
+    assert!(loaded.arranger().playing_song);
+    let sec0 = &loaded.arranger().sections[0];
+    assert_eq!(sec0.bars, 8);
+    assert!(sec0.is_rack_enabled(RackId::from_const(0)));
+    assert!(sec0.is_rack_enabled(RackId::from_const(3)));
+    assert_eq!(sec0.rack_pattern(RackId::from_const(3)), 4);
+    assert_eq!(sec0.tempo_override_x100, Some(14_000));
+    assert_eq!(loaded.arranger().sections[1].bars, 16);
+
+    // clap assertions
+    let track_clap = loaded
+        .clap_slot(FxSlotTarget::Track {
+            rack: r0,
+            track: t0,
+            slot: 2,
+        })
+        .unwrap();
+    assert_eq!(track_clap.plugin_id, "org.demo.synth");
+    assert_eq!(track_clap.opaque_state, vec![1, 2, 3, 4]);
+    assert!(!track_clap.missing);
+    assert!(!track_clap.auto_bypassed);
+    let master_clap = loaded.clap_slot(FxSlotTarget::Master { slot: 2 }).unwrap();
+    assert!(master_clap.missing);
+    assert!(master_clap.auto_bypassed);
+    let q = loaded.clap_slot(FxSlotTarget::SendB { slot: 1 }).unwrap();
+    assert!(q.quarantined);
+    assert!(q.auto_bypassed);
+
+    // offline render exact roundtrip
+    assert_eq!(loaded.offline_render(), &rc);
+
+    // Edit arranger repeat_count + custom name in bundle then reload/save/reload
+    rewrite_project_cbor(&bundle, |entries| {
+        let arranger = map_get_mut(entries, "arranger");
+        let CborValue::Map(a_entries) = arranger else {
+            panic!("arranger must be map");
+        };
+        let sections = map_get_mut(a_entries, "sections");
+        let CborValue::Array(arr) = sections else {
+            panic!("sections must be array");
+        };
+        let CborValue::Map(sec) = &mut arr[0] else {
+            panic!("section must be map");
+        };
+        map_set(sec, "repeat_count", CborValue::Unsigned(3));
+        map_set(sec, "name", CborValue::Text("Intro Custom".to_owned()));
+    });
+    let loaded_custom = AtomicFs::load_bundle(&bundle).unwrap().model;
+    assert_eq!(loaded_custom.arranger().sections[0].repeat_count, 3);
+    assert_eq!(loaded_custom.arranger().sections[0].name, "Intro Custom");
+    let bundle2 = root.join("RichCustom.sixteen");
+    afs.save_bundle(&loaded_custom, &bundle2).unwrap();
+    let reloaded_custom = AtomicFs::load_bundle(&bundle2).unwrap().model;
+    assert_eq!(reloaded_custom.arranger().sections[0].repeat_count, 3);
+    assert_eq!(reloaded_custom.arranger().sections[0].name, "Intro Custom");
+
+    // additional tail modes / bit depths roundtrip
+    let variants = [
+        OfflineRenderConfig {
+            bit_depth: RenderBitDepth::Pcm16,
+            mode: RenderMode::TrackStems,
+            tail_mode: RenderTailMode::CutAtEnd,
+            normalize: false,
+            start_bar: 1,
+            end_bar: 4,
+            output_name: "CutMix".to_owned(),
+            active: false,
+            progress_pct: 0,
+        },
+        OfflineRenderConfig {
+            bit_depth: RenderBitDepth::Pcm24,
+            mode: RenderMode::MasterMix,
+            tail_mode: RenderTailMode::WrapAround,
+            normalize: true,
+            start_bar: 3,
+            end_bar: 6,
+            output_name: "WrapMix".to_owned(),
+            active: false,
+            progress_pct: 0,
+        },
+    ];
+    for (i, variant) in variants.into_iter().enumerate() {
+        let mut m = AppModel::new();
+        m.dispatch(Command::SetOfflineRenderConfig(variant.clone()));
+        let p = root.join(format!("Tail{i}.sixteen"));
+        afs.save_bundle(&m, &p).unwrap();
+        let back = AtomicFs::load_bundle(&p).unwrap().model;
+        assert_eq!(back.offline_render(), &variant);
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn malformed_v2_cbor_offline_render_arranger_clap_and_track_paths() {
+    use sp16_model::{
+        OfflineRenderConfig, RenderBitDepth, RenderMode, RenderTailMode, StretchMode,
+    };
+
+    let root = temp_dir("v2_malformed");
+    let template = root.join("template.sixteen");
+    let work = root.join("work.sixteen");
+    let afs = fs_1g();
+    let mut base = populated_model();
+    base.dispatch(Command::SetOfflineRenderConfig(OfflineRenderConfig {
+        bit_depth: RenderBitDepth::Float32,
+        mode: RenderMode::RackStems,
+        tail_mode: RenderTailMode::LeaveTail { max_tail_secs: 5 },
+        normalize: true,
+        start_bar: 2,
+        end_bar: 6,
+        output_name: "BaseMix".to_owned(),
+        active: false,
+        progress_pct: 0,
+    }));
+    base.dispatch(Command::ArrangerAddSection);
+    base.dispatch(Command::ArrangerAddSection);
+    afs.save_bundle(&base, &template).unwrap();
+
+    // ---- offline_render malformed / fallback ----
+    fresh_bundle_copy(&template, &work);
+    assert_project_err(&work, |entries| {
+        map_set(entries, "offline_render", CborValue::Unsigned(5));
+    });
+
+    fresh_bundle_copy(&template, &work);
+    let loaded = load_project_edit(&work, |entries| {
+        map_set(
+            entries,
+            "offline_render",
+            CborValue::Map(vec![
+                (
+                    CborValue::Text("bit_depth".to_owned()),
+                    CborValue::Unsigned(99),
+                ),
+                (CborValue::Text("mode".to_owned()), CborValue::Unsigned(99)),
+                (
+                    CborValue::Text("tail_kind".to_owned()),
+                    CborValue::Unsigned(1),
+                ),
+                (
+                    CborValue::Text("tail_secs".to_owned()),
+                    CborValue::Unsigned(99),
+                ),
+                (
+                    CborValue::Text("normalize".to_owned()),
+                    CborValue::Unsigned(1),
+                ),
+                (
+                    CborValue::Text("start_bar".to_owned()),
+                    CborValue::Unsigned(0),
+                ),
+                (
+                    CborValue::Text("end_bar".to_owned()),
+                    CborValue::Unsigned(500),
+                ),
+                (
+                    CborValue::Text("output_name".to_owned()),
+                    CborValue::Unsigned(3),
+                ),
+            ]),
+        );
+    })
+    .unwrap();
+    assert_eq!(loaded.offline_render().bit_depth, RenderBitDepth::Pcm24);
+    assert_eq!(loaded.offline_render().mode, RenderMode::MasterMix);
+    assert_eq!(
+        loaded.offline_render().tail_mode,
+        RenderTailMode::LeaveTail { max_tail_secs: 30 }
+    );
+    assert!(!loaded.offline_render().normalize);
+    assert_eq!(loaded.offline_render().start_bar, 1);
+    assert_eq!(loaded.offline_render().end_bar, 500);
+    assert_eq!(loaded.offline_render().output_name, "Mixdown");
+    // empty map falls back completely
+    fresh_bundle_copy(&template, &work);
+    let loaded = load_project_edit(&work, |entries| {
+        map_set(entries, "offline_render", CborValue::Map(vec![]));
+    })
+    .unwrap();
+    assert_eq!(
+        loaded.offline_render().tail_mode,
+        RenderTailMode::LeaveTail { max_tail_secs: 4 }
+    );
+    assert_eq!(loaded.offline_render().output_name, "Mixdown");
+    fresh_bundle_copy(&template, &work);
+    assert_project_err(&work, |entries| {
+        map_set(entries, "offline_render", CborValue::Text("bad".to_owned()));
+    });
+    fresh_bundle_copy(&template, &work);
+    // explicit tail_kind values
+    for (kind, expected) in [
+        (0u64, RenderTailMode::CutAtEnd),
+        (2u64, RenderTailMode::WrapAround),
+    ] {
+        fresh_bundle_copy(&template, &work);
+        let loaded = load_project_edit(&work, |entries| {
+            map_set(
+                entries,
+                "offline_render",
+                CborValue::Map(vec![(
+                    CborValue::Text("tail_kind".to_owned()),
+                    CborValue::Unsigned(kind),
+                )]),
+            );
+        })
+        .unwrap();
+        assert_eq!(loaded.offline_render().tail_mode, expected);
+    }
+
+    // ---- arranger malformed ----
+    let arranger_err_cases: Vec<CborValue> = vec![
+        CborValue::Null,
+        CborValue::Map(vec![(CborValue::Unsigned(1), CborValue::Null)]),
+        CborValue::Map(vec![(
+            CborValue::Text("sections".to_owned()),
+            CborValue::Unsigned(1),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("sections".to_owned()),
+            CborValue::Array(vec![CborValue::Unsigned(1)]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("sections".to_owned()),
+            CborValue::Array(vec![CborValue::Map(vec![(
+                CborValue::Unsigned(1),
+                CborValue::Null,
+            )])]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("sections".to_owned()),
+            CborValue::Array(vec![CborValue::Map(vec![(
+                CborValue::Text("name".to_owned()),
+                CborValue::Unsigned(1),
+            )])]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("sections".to_owned()),
+            CborValue::Array(vec![CborValue::Map(vec![(
+                CborValue::Text("name".to_owned()),
+                CborValue::Text("x".repeat(70)),
+            )])]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("sections".to_owned()),
+            CborValue::Array(vec![CborValue::Map(vec![(
+                CborValue::Text("bars".to_owned()),
+                CborValue::Text("4".to_owned()),
+            )])]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("sections".to_owned()),
+            CborValue::Array(vec![CborValue::Map(vec![(
+                CborValue::Text("bars".to_owned()),
+                CborValue::Unsigned(0),
+            )])]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("sections".to_owned()),
+            CborValue::Array(vec![CborValue::Map(vec![(
+                CborValue::Text("bars".to_owned()),
+                CborValue::Unsigned(200),
+            )])]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("sections".to_owned()),
+            CborValue::Array(vec![CborValue::Map(vec![(
+                CborValue::Text("repeat_count".to_owned()),
+                CborValue::Text("x".to_owned()),
+            )])]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("sections".to_owned()),
+            CborValue::Array(vec![CborValue::Map(vec![(
+                CborValue::Text("repeat_count".to_owned()),
+                CborValue::Unsigned(0),
+            )])]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("sections".to_owned()),
+            CborValue::Array(vec![CborValue::Map(vec![(
+                CborValue::Text("repeat_count".to_owned()),
+                CborValue::Unsigned(300),
+            )])]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("sections".to_owned()),
+            CborValue::Array(vec![CborValue::Map(vec![(
+                CborValue::Text("rack_mask".to_owned()),
+                CborValue::Text("x".to_owned()),
+            )])]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("sections".to_owned()),
+            CborValue::Array(vec![CborValue::Map(vec![(
+                CborValue::Text("rack_mask".to_owned()),
+                CborValue::Unsigned(70000),
+            )])]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("sections".to_owned()),
+            CborValue::Array(vec![CborValue::Map(vec![(
+                CborValue::Text("rack_patterns".to_owned()),
+                CborValue::Unsigned(1),
+            )])]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("sections".to_owned()),
+            CborValue::Array(vec![CborValue::Map(vec![(
+                CborValue::Text("rack_patterns".to_owned()),
+                CborValue::Array(vec![CborValue::Unsigned(0)]),
+            )])]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("sections".to_owned()),
+            CborValue::Array(vec![CborValue::Map(vec![(
+                CborValue::Text("rack_patterns".to_owned()),
+                CborValue::Array(vec![CborValue::Text("x".to_owned()); RACK_COUNT]),
+            )])]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("sections".to_owned()),
+            CborValue::Array(vec![CborValue::Map(vec![(
+                CborValue::Text("rack_patterns".to_owned()),
+                CborValue::Array(vec![CborValue::Unsigned(99); RACK_COUNT]),
+            )])]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("sections".to_owned()),
+            CborValue::Array(vec![CborValue::Map(vec![(
+                CborValue::Text("tempo_override_x100".to_owned()),
+                CborValue::Text("x".to_owned()),
+            )])]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("sections".to_owned()),
+            CborValue::Array(vec![CborValue::Map(vec![(
+                CborValue::Text("tempo_override_x100".to_owned()),
+                CborValue::Unsigned(u64::MAX),
+            )])]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("active_section".to_owned()),
+            CborValue::Text("x".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("playing_song".to_owned()),
+            CborValue::Unsigned(1),
+        )]),
+    ];
+    fresh_bundle_copy(&template, &work);
+    for case in arranger_err_cases {
+        fresh_bundle_copy(&template, &work);
+        assert_project_err(&work, |entries| {
+            map_set(entries, "arranger", case.clone());
+        });
+    }
+    // arranger unknown cap
+    fresh_bundle_copy(&template, &work);
+    assert_project_err(&work, |entries| {
+        let mut extra = vec![];
+        for i in 0..70 {
+            extra.push((CborValue::Text(format!("u{i}")), CborValue::Null));
+        }
+        map_set(entries, "arranger", CborValue::Map(extra));
+    });
+    // arranger valid clamp active_section + unknown ignored
+    fresh_bundle_copy(&template, &work);
+    let loaded = load_project_edit(&work, |entries| {
+        map_set(
+            entries,
+            "arranger",
+            CborValue::Map(vec![
+                (
+                    CborValue::Text("sections".to_owned()),
+                    CborValue::Array(vec![CborValue::Map(vec![
+                        (
+                            CborValue::Text("name".to_owned()),
+                            CborValue::Text("Only".to_owned()),
+                        ),
+                        (CborValue::Text("bars".to_owned()), CborValue::Unsigned(12)),
+                        (
+                            CborValue::Text("repeat_count".to_owned()),
+                            CborValue::Unsigned(2),
+                        ),
+                        (
+                            CborValue::Text("rack_mask".to_owned()),
+                            CborValue::Unsigned(5),
+                        ),
+                        (
+                            CborValue::Text("tempo_override_x100".to_owned()),
+                            CborValue::Null,
+                        ),
+                        (CborValue::Text("unknown_sec".to_owned()), CborValue::Null),
+                    ])]),
+                ),
+                (
+                    CborValue::Text("active_section".to_owned()),
+                    CborValue::Unsigned(99),
+                ),
+                (
+                    CborValue::Text("playing_song".to_owned()),
+                    CborValue::Bool(true),
+                ),
+            ]),
+        );
+    })
+    .unwrap();
+    assert_eq!(loaded.arranger().sections.len(), 1);
+    assert_eq!(loaded.arranger().sections[0].bars, 12);
+    assert_eq!(loaded.arranger().sections[0].repeat_count, 2);
+    assert_eq!(loaded.arranger().sections[0].rack_mask, 5);
+    assert_eq!(loaded.arranger().active_section, 0);
+    assert!(loaded.arranger().playing_song);
+
+    // ---- clap_slots malformed ----
+    let clap_cases: Vec<CborValue> = vec![
+        CborValue::Null,
+        CborValue::Array(vec![CborValue::Unsigned(1)]),
+        CborValue::Array(vec![CborValue::Map(vec![(
+            CborValue::Unsigned(1),
+            CborValue::Null,
+        )])]),
+        CborValue::Array(vec![CborValue::Map(vec![(
+            CborValue::Text("scope".to_owned()),
+            CborValue::Unsigned(1),
+        )])]),
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("scope".to_owned()),
+                CborValue::Text("bogus".to_owned()),
+            ),
+            (
+                CborValue::Text("plugin_id".to_owned()),
+                CborValue::Text("a".to_owned()),
+            ),
+        ])]),
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("scope".to_owned()),
+                CborValue::Text("track".to_owned()),
+            ),
+            (
+                CborValue::Text("rack".to_owned()),
+                CborValue::Text("x".to_owned()),
+            ),
+            (
+                CborValue::Text("plugin_id".to_owned()),
+                CborValue::Text("a".to_owned()),
+            ),
+        ])]),
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("scope".to_owned()),
+                CborValue::Text("track".to_owned()),
+            ),
+            (CborValue::Text("rack".to_owned()), CborValue::Unsigned(99)),
+            (
+                CborValue::Text("plugin_id".to_owned()),
+                CborValue::Text("a".to_owned()),
+            ),
+        ])]),
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("scope".to_owned()),
+                CborValue::Text("track".to_owned()),
+            ),
+            (
+                CborValue::Text("track".to_owned()),
+                CborValue::Text("x".to_owned()),
+            ),
+            (
+                CborValue::Text("plugin_id".to_owned()),
+                CborValue::Text("a".to_owned()),
+            ),
+        ])]),
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("scope".to_owned()),
+                CborValue::Text("track".to_owned()),
+            ),
+            (CborValue::Text("track".to_owned()), CborValue::Unsigned(99)),
+            (
+                CborValue::Text("plugin_id".to_owned()),
+                CborValue::Text("a".to_owned()),
+            ),
+        ])]),
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("scope".to_owned()),
+                CborValue::Text("master".to_owned()),
+            ),
+            (
+                CborValue::Text("slot".to_owned()),
+                CborValue::Text("x".to_owned()),
+            ),
+            (
+                CborValue::Text("plugin_id".to_owned()),
+                CborValue::Text("a".to_owned()),
+            ),
+        ])]),
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("scope".to_owned()),
+                CborValue::Text("master".to_owned()),
+            ),
+            (CborValue::Text("slot".to_owned()), CborValue::Unsigned(300)),
+            (
+                CborValue::Text("plugin_id".to_owned()),
+                CborValue::Text("a".to_owned()),
+            ),
+        ])]),
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("scope".to_owned()),
+                CborValue::Text("master".to_owned()),
+            ),
+            (CborValue::Text("slot".to_owned()), CborValue::Unsigned(9)),
+            (
+                CborValue::Text("plugin_id".to_owned()),
+                CborValue::Text("a".to_owned()),
+            ),
+        ])]),
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("scope".to_owned()),
+                CborValue::Text("master".to_owned()),
+            ),
+            (
+                CborValue::Text("plugin_id".to_owned()),
+                CborValue::Unsigned(1),
+            ),
+        ])]),
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("scope".to_owned()),
+                CborValue::Text("master".to_owned()),
+            ),
+            (
+                CborValue::Text("plugin_id".to_owned()),
+                CborValue::Text(String::new()),
+            ),
+        ])]),
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("scope".to_owned()),
+                CborValue::Text("master".to_owned()),
+            ),
+            (
+                CborValue::Text("plugin_id".to_owned()),
+                CborValue::Text("x".repeat(140)),
+            ),
+        ])]),
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("scope".to_owned()),
+                CborValue::Text("master".to_owned()),
+            ),
+            (
+                CborValue::Text("plugin_id".to_owned()),
+                CborValue::Text("a\u{0}b".to_owned()),
+            ),
+        ])]),
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("scope".to_owned()),
+                CborValue::Text("master".to_owned()),
+            ),
+            (
+                CborValue::Text("plugin_id".to_owned()),
+                CborValue::Text("a".to_owned()),
+            ),
+            (
+                CborValue::Text("opaque_state".to_owned()),
+                CborValue::Text("no".to_owned()),
+            ),
+        ])]),
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("scope".to_owned()),
+                CborValue::Text("master".to_owned()),
+            ),
+            (
+                CborValue::Text("plugin_id".to_owned()),
+                CborValue::Text("a".to_owned()),
+            ),
+            (
+                CborValue::Text("opaque_state".to_owned()),
+                CborValue::Bytes(vec![0; 70_000]),
+            ),
+        ])]),
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("scope".to_owned()),
+                CborValue::Text("master".to_owned()),
+            ),
+            (
+                CborValue::Text("plugin_id".to_owned()),
+                CborValue::Text("a".to_owned()),
+            ),
+            (
+                CborValue::Text("opaque_state_file".to_owned()),
+                CborValue::Unsigned(1),
+            ),
+        ])]),
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("scope".to_owned()),
+                CborValue::Text("master".to_owned()),
+            ),
+            (
+                CborValue::Text("plugin_id".to_owned()),
+                CborValue::Text("a".to_owned()),
+            ),
+            (
+                CborValue::Text("opaque_state_file".to_owned()),
+                CborValue::Text("../evil".to_owned()),
+            ),
+        ])]),
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("scope".to_owned()),
+                CborValue::Text("master".to_owned()),
+            ),
+            (
+                CborValue::Text("plugin_id".to_owned()),
+                CborValue::Text("a".to_owned()),
+            ),
+            (
+                CborValue::Text("missing".to_owned()),
+                CborValue::Unsigned(1),
+            ),
+        ])]),
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("scope".to_owned()),
+                CborValue::Text("master".to_owned()),
+            ),
+            (
+                CborValue::Text("plugin_id".to_owned()),
+                CborValue::Text("a".to_owned()),
+            ),
+            (
+                CborValue::Text("quarantined".to_owned()),
+                CborValue::Unsigned(1),
+            ),
+        ])]),
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("scope".to_owned()),
+                CborValue::Text("master".to_owned()),
+            ),
+            (
+                CborValue::Text("plugin_id".to_owned()),
+                CborValue::Text("a".to_owned()),
+            ),
+            (
+                CborValue::Text("auto_bypassed".to_owned()),
+                CborValue::Unsigned(1),
+            ),
+        ])]),
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("scope".to_owned()),
+                CborValue::Text("master".to_owned()),
+            ),
+            (
+                CborValue::Text("plugin_id".to_owned()),
+                CborValue::Text("a".to_owned()),
+            ),
+            (
+                CborValue::Text("remote_values".to_owned()),
+                CborValue::Unsigned(1),
+            ),
+        ])]),
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("scope".to_owned()),
+                CborValue::Text("master".to_owned()),
+            ),
+            (
+                CborValue::Text("plugin_id".to_owned()),
+                CborValue::Text("a".to_owned()),
+            ),
+            (
+                CborValue::Text("remote_values".to_owned()),
+                CborValue::Array(vec![CborValue::Float64(0.5); 2]),
+            ),
+        ])]),
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("scope".to_owned()),
+                CborValue::Text("master".to_owned()),
+            ),
+            (
+                CborValue::Text("plugin_id".to_owned()),
+                CborValue::Text("a".to_owned()),
+            ),
+            (
+                CborValue::Text("remote_values".to_owned()),
+                CborValue::Array(vec![
+                    CborValue::Text("bad".to_owned());
+                    CLAP_REMOTE_CONTROL_COUNT
+                ]),
+            ),
+        ])]),
+        CborValue::Array(vec![CborValue::Map(vec![(
+            CborValue::Text("plugin_id".to_owned()),
+            CborValue::Text("a".to_owned()),
+        )])]),
+        CborValue::Array(vec![CborValue::Map(vec![(
+            CborValue::Text("scope".to_owned()),
+            CborValue::Text("master".to_owned()),
+        )])]),
+    ];
+    for case in clap_cases {
+        fresh_bundle_copy(&template, &work);
+        assert_project_err(&work, |entries| {
+            map_set(entries, "clap_slots", case.clone());
+        });
+    }
+    // clap slots valid scope variants + external state file success/mismatch/missing
+    let state_bytes = b"external-state-bytes".to_vec();
+    let state_sha = sha256_hex(&state_bytes);
+    let state_ref = format!("plugins/{state_sha}.clapstate");
+    fresh_bundle_copy(&template, &work);
+    fs::write(
+        work.join("plugins").join(format!("{state_sha}.clapstate")),
+        &state_bytes,
+    )
+    .unwrap();
+    let loaded = load_project_edit(&work, |entries| {
+        map_set(
+            entries,
+            "clap_slots",
+            CborValue::Array(vec![CborValue::Map(vec![
+                (
+                    CborValue::Text("scope".to_owned()),
+                    CborValue::Text("send_a".to_owned()),
+                ),
+                (CborValue::Text("slot".to_owned()), CborValue::Unsigned(1)),
+                (
+                    CborValue::Text("plugin_id".to_owned()),
+                    CborValue::Text("org.demo.ext".to_owned()),
+                ),
+                (
+                    CborValue::Text("opaque_state_file".to_owned()),
+                    CborValue::Text(state_ref.clone()),
+                ),
+                (CborValue::Text("missing".to_owned()), CborValue::Bool(true)),
+                (
+                    CborValue::Text("quarantined".to_owned()),
+                    CborValue::Bool(true),
+                ),
+                (
+                    CborValue::Text("auto_bypassed".to_owned()),
+                    CborValue::Bool(false),
+                ),
+                (
+                    CborValue::Text("remote_values".to_owned()),
+                    CborValue::Array(vec![CborValue::Float64(0.25); CLAP_REMOTE_CONTROL_COUNT]),
+                ),
+                (CborValue::Text("unknown_key".to_owned()), CborValue::Null),
+            ])]),
+        );
+    })
+    .unwrap();
+    let rec = loaded
+        .clap_slot(sp16_model::FxSlotTarget::SendA { slot: 1 })
+        .unwrap();
+    assert_eq!(rec.opaque_state, state_bytes);
+    assert!(rec.missing && rec.quarantined && rec.auto_bypassed);
+    assert_eq!(rec.remote_values[0], 0.25);
+    // both inline + external rejected
+    fresh_bundle_copy(&template, &work);
+    fs::write(
+        work.join("plugins").join(format!("{state_sha}.clapstate")),
+        &state_bytes,
+    )
+    .unwrap();
+    assert_project_err(&work, |entries| {
+        map_set(
+            entries,
+            "clap_slots",
+            CborValue::Array(vec![CborValue::Map(vec![
+                (
+                    CborValue::Text("scope".to_owned()),
+                    CborValue::Text("master".to_owned()),
+                ),
+                (
+                    CborValue::Text("plugin_id".to_owned()),
+                    CborValue::Text("a".to_owned()),
+                ),
+                (
+                    CborValue::Text("opaque_state".to_owned()),
+                    CborValue::Bytes(vec![1]),
+                ),
+                (
+                    CborValue::Text("opaque_state_file".to_owned()),
+                    CborValue::Text(state_ref),
+                ),
+            ])]),
+        );
+    });
+    // external checksum mismatch
+    fresh_bundle_copy(&template, &work);
+    fs::write(
+        work.join("plugins").join(format!("{state_sha}.clapstate")),
+        b"wrong",
+    )
+    .unwrap();
+    assert_project_err(&work, |entries| {
+        map_set(
+            entries,
+            "clap_slots",
+            CborValue::Array(vec![CborValue::Map(vec![
+                (
+                    CborValue::Text("scope".to_owned()),
+                    CborValue::Text("rack".to_owned()),
+                ),
+                (
+                    CborValue::Text("plugin_id".to_owned()),
+                    CborValue::Text("a".to_owned()),
+                ),
+                (
+                    CborValue::Text("opaque_state_file".to_owned()),
+                    CborValue::Text(format!("plugins/{state_sha}.clapstate")),
+                ),
+            ])]),
+        );
+    });
+    // plugins folder missing
+    fresh_bundle_copy(&template, &work);
+    fs::remove_dir_all(work.join("plugins")).unwrap();
+    assert_project_err(&work, |entries| {
+        map_set(
+            entries,
+            "clap_slots",
+            CborValue::Array(vec![CborValue::Map(vec![
+                (
+                    CborValue::Text("scope".to_owned()),
+                    CborValue::Text("rack".to_owned()),
+                ),
+                (
+                    CborValue::Text("plugin_id".to_owned()),
+                    CborValue::Text("a".to_owned()),
+                ),
+                (
+                    CborValue::Text("opaque_state_file".to_owned()),
+                    CborValue::Text(format!("plugins/{state_sha}.clapstate")),
+                ),
+            ])]),
+        );
+    });
+    // plugins folder is file / symlink
+    fresh_bundle_copy(&template, &work);
+    fs::remove_dir_all(work.join("plugins")).unwrap();
+    fs::write(work.join("plugins"), b"x").unwrap();
+    assert_project_err(&work, |entries| {
+        map_set(
+            entries,
+            "clap_slots",
+            CborValue::Array(vec![CborValue::Map(vec![
+                (
+                    CborValue::Text("scope".to_owned()),
+                    CborValue::Text("rack".to_owned()),
+                ),
+                (
+                    CborValue::Text("plugin_id".to_owned()),
+                    CborValue::Text("a".to_owned()),
+                ),
+                (
+                    CborValue::Text("opaque_state_file".to_owned()),
+                    CborValue::Text(format!("plugins/{state_sha}.clapstate")),
+                ),
+            ])]),
+        );
+    });
+
+    // ---- track CBOR error paths ----
+    fresh_bundle_copy(&template, &work);
+    assert_track_err(&work, |m| {
+        map_remove(m, "track_index");
+    });
+    type CborMapMutator = Box<dyn FnOnce(&mut Vec<(CborValue, CborValue)>)>;
+    let track_err_cases: Vec<CborMapMutator> = vec![
+        Box::new(|m| map_set(m, "track_index", CborValue::Text("0".to_owned()))),
+        Box::new(|m| map_set(m, "track_index", CborValue::Unsigned(5))),
+        Box::new(|m| map_remove(m, "name")),
+        Box::new(|m| map_set(m, "name", CborValue::Unsigned(1))),
+        Box::new(|m| map_set(m, "name", CborValue::Text("x".repeat(70)))),
+        Box::new(|m| map_set(m, "sample_id", CborValue::Unsigned(1))),
+        Box::new(|m| map_set(m, "sample_id", CborValue::Text("../escape.wav".to_owned()))),
+        Box::new(|m| map_set(m, "volume", CborValue::Text("x".to_owned()))),
+        Box::new(|m| map_set(m, "volume", CborValue::Float64(f64::NAN))),
+        Box::new(|m| map_set(m, "pan", CborValue::Float64(99.0))),
+        Box::new(|m| map_set(m, "send_a", CborValue::Float64(-9.0))),
+        Box::new(|m| map_set(m, "send_b", CborValue::Text("x".to_owned()))),
+        Box::new(|m| map_set(m, "output_route", CborValue::Unsigned(1))),
+        Box::new(|m| map_set(m, "output_route", CborValue::Text("nope".to_owned()))),
+        Box::new(|m| map_set(m, "mute", CborValue::Unsigned(1))),
+        Box::new(|m| map_set(m, "solo", CborValue::Unsigned(1))),
+        Box::new(|m| map_set(m, "choke_group", CborValue::Text("x".to_owned()))),
+        Box::new(|m| map_set(m, "choke_group", CborValue::Unsigned(300))),
+        Box::new(|m| map_set(m, "choke_group", CborValue::Unsigned(200))),
+        Box::new(|m| map_set(m, "pattern_length", CborValue::Text("x".to_owned()))),
+        Box::new(|m| map_set(m, "pattern_length", CborValue::Unsigned(300))),
+        Box::new(|m| map_set(m, "pattern_length", CborValue::Unsigned(0))),
+        Box::new(|m| map_set(m, "selected_fx_slot", CborValue::Text("x".to_owned()))),
+        Box::new(|m| map_set(m, "selected_fx_slot", CborValue::Unsigned(300))),
+        Box::new(|m| map_set(m, "selected_fx_slot", CborValue::Unsigned(9))),
+        Box::new(|m| map_set(m, "fx_slots", CborValue::Unsigned(1))),
+        Box::new(|m| map_set(m, "fx_slots", CborValue::Array(vec![CborValue::Null]))),
+        Box::new(|m| map_set(m, "stretch_ratio", CborValue::Float64(99.0))),
+        Box::new(|m| map_set(m, "source_bpm_x100", CborValue::Text("x".to_owned()))),
+        Box::new(|m| map_set(m, "source_bpm_x100", CborValue::Unsigned(100))),
+        Box::new(|m| map_set(m, "source_bpm_x100", CborValue::Unsigned(99_999))),
+        Box::new(|m| map_set(m, "sidechain_source", CborValue::Text("x".to_owned()))),
+        Box::new(|m| {
+            map_set(
+                m,
+                "sidechain_source",
+                CborValue::Array(vec![CborValue::Unsigned(0)]),
+            )
+        }),
+        Box::new(|m| {
+            map_set(
+                m,
+                "sidechain_source",
+                CborValue::Array(vec![
+                    CborValue::Unsigned(0),
+                    CborValue::Unsigned(1),
+                    CborValue::Unsigned(2),
+                ]),
+            )
+        }),
+        Box::new(|m| {
+            map_set(
+                m,
+                "sidechain_source",
+                CborValue::Array(vec![
+                    CborValue::Text("0".to_owned()),
+                    CborValue::Unsigned(1),
+                ]),
+            )
+        }),
+        Box::new(|m| {
+            map_set(
+                m,
+                "sidechain_source",
+                CborValue::Array(vec![
+                    CborValue::Unsigned(0),
+                    CborValue::Text("1".to_owned()),
+                ]),
+            )
+        }),
+        Box::new(|m| {
+            map_set(
+                m,
+                "sidechain_source",
+                CborValue::Array(vec![CborValue::Unsigned(99), CborValue::Unsigned(0)]),
+            )
+        }),
+        Box::new(|m| map_set(m, "sampler_sinc16", CborValue::Unsigned(1))),
+        Box::new(|m| map_remove(m, "volume")),
+        Box::new(|m| {
+            for i in 0..70 {
+                map_set(m, &format!("unk{i}"), CborValue::Null);
+            }
+        }),
+    ];
+    for mutate in track_err_cases {
+        fresh_bundle_copy(&template, &work);
+        assert_track_err(&work, mutate);
+    }
+
+    // ---- track CBOR fallbacks / permissive decode ----
+    fresh_bundle_copy(&template, &work);
+    let loaded = load_track_edit(&work, |m| {
+        map_set(m, "patterns", CborValue::Unsigned(1));
+        map_set(m, "slice_markers", CborValue::Unsigned(1));
+        map_set(m, "waveform_peaks", CborValue::Text("x".to_owned()));
+        map_set(m, "loop_start", CborValue::Text("x".to_owned()));
+        map_set(m, "loop_end", CborValue::Text("x".to_owned()));
+        map_set(m, "reverse", CborValue::Text("x".to_owned()));
+        map_set(m, "stretch_mode", CborValue::Text("bogus".to_owned()));
+        map_set(m, "adsr", CborValue::Array(vec![CborValue::Float64(1.0)]));
+        map_set(
+            m,
+            "lfo",
+            CborValue::Map(vec![
+                (
+                    CborValue::Text("shape".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("mode".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("sync".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("rate_hz".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("sync_div".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("depth".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("dest".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("phase_deg".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("extra_targets".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("trigger_on".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("random_seed_count".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("bypass".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("sync_table".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+            ]),
+        );
+        map_set(
+            m,
+            "mod_matrix",
+            CborValue::Array(vec![
+                CborValue::Null,
+                CborValue::Array(vec![CborValue::Unsigned(1)]),
+                CborValue::Array(vec![
+                    CborValue::Text("x".to_owned()),
+                    CborValue::Text("y".to_owned()),
+                    CborValue::Text("z".to_owned()),
+                    CborValue::Bool(true),
+                ]),
+            ]),
+        );
+        map_set(
+            m,
+            "seq_settings",
+            CborValue::Map(vec![
+                (
+                    CborValue::Text("retrigger_count".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("offset".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("step_prob".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("step_mute".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+            ]),
+        );
+        map_set(
+            m,
+            "slice_settings",
+            CborValue::Map(vec![
+                (
+                    CborValue::Text("grid_count".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("window_offset".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("colour_scheme".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+            ]),
+        );
+        map_set(m, "pad_scale", CborValue::Unsigned(1));
+        map_set(m, "midi_scale", CborValue::Unsigned(1));
+        map_set(m, "send_a_pre_fader", CborValue::Text("x".to_owned()));
+        map_set(m, "send_b_pre_fader", CborValue::Text("x".to_owned()));
+        map_set(m, "send_channel", CborValue::Text("x".to_owned()));
+        map_set(
+            m,
+            "plugin_instrument",
+            CborValue::Map(vec![
+                (
+                    CborValue::Text("id".to_owned()),
+                    CborValue::Text("org.x".to_owned()),
+                ),
+                (CborValue::Text("bypass".to_owned()), CborValue::Bool(true)),
+            ]),
+        );
+        map_set(m, "motion_rec", CborValue::Text("x".to_owned()));
+        map_set(m, "mute_mode", CborValue::Unsigned(2));
+        map_set(m, "colour", CborValue::Text("x".to_owned()));
+        map_set(m, "category", CborValue::Text("x".to_owned()));
+        map_set(m, "input_source", CborValue::Text("x".to_owned()));
+        map_set(m, "thru_bypass", CborValue::Text("x".to_owned()));
+        map_set(
+            m,
+            "midi_track",
+            CborValue::Map(vec![
+                (
+                    CborValue::Text("is_midi".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("channel".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("program".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("cc_map".to_owned()),
+                    CborValue::Array(vec![CborValue::Unsigned(99)]),
+                ),
+                (
+                    CborValue::Text("notes".to_owned()),
+                    CborValue::Array(vec![CborValue::Text("x".to_owned())]),
+                ),
+                (
+                    CborValue::Text("velocity".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("pitch_bend".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+            ]),
+        );
+        map_set(
+            m,
+            "slice_markers",
+            CborValue::Array(vec![
+                CborValue::Unsigned(10),
+                CborValue::Text("bad".to_owned()),
+                CborValue::Unsigned(20),
+            ]),
+        );
+        map_set(m, "waveform_peaks", CborValue::Bytes(vec![20, 10, 30, 5]));
+        map_set(m, "loop_start", CborValue::Unsigned(30));
+        map_set(m, "loop_end", CborValue::Unsigned(90));
+        map_set(m, "reverse", CborValue::Bool(true));
+        map_set(m, "stretch_mode", CborValue::Text("pvoc".to_owned()));
+        map_set(
+            m,
+            "adsr",
+            CborValue::Map(vec![
+                (
+                    CborValue::Text("attack_ms".to_owned()),
+                    CborValue::Float64(4.0),
+                ),
+                (
+                    CborValue::Text("hold_ms".to_owned()),
+                    CborValue::Float64(2.0),
+                ),
+                (
+                    CborValue::Text("decay_ms".to_owned()),
+                    CborValue::Float64(50.0),
+                ),
+                (
+                    CborValue::Text("sustain".to_owned()),
+                    CborValue::Float64(0.5),
+                ),
+                (
+                    CborValue::Text("release_ms".to_owned()),
+                    CborValue::Float64(70.0),
+                ),
+                (CborValue::Text("curve".to_owned()), CborValue::Float64(0.1)),
+                (
+                    CborValue::Text("velocity_sensitive".to_owned()),
+                    CborValue::Bool(false),
+                ),
+                (
+                    CborValue::Text("retrigger".to_owned()),
+                    CborValue::Bool(true),
+                ),
+                (
+                    CborValue::Text("attack_curve".to_owned()),
+                    CborValue::Float64(-0.1),
+                ),
+                (
+                    CborValue::Text("release_curve".to_owned()),
+                    CborValue::Float64(0.2),
+                ),
+                (
+                    CborValue::Text("tempo_sync".to_owned()),
+                    CborValue::Bool(true),
+                ),
+                (CborValue::Text("bypass".to_owned()), CborValue::Bool(false)),
+            ]),
+        );
+        map_set(
+            m,
+            "midi_track",
+            CborValue::Map(vec![
+                (CborValue::Text("is_midi".to_owned()), CborValue::Bool(true)),
+                (
+                    CborValue::Text("channel".to_owned()),
+                    CborValue::Unsigned(99),
+                ),
+                (
+                    CborValue::Text("program".to_owned()),
+                    CborValue::Unsigned(200),
+                ),
+                (
+                    CborValue::Text("bank_msb".to_owned()),
+                    CborValue::Unsigned(200),
+                ),
+                (
+                    CborValue::Text("bank_lsb".to_owned()),
+                    CborValue::Unsigned(1),
+                ),
+                (
+                    CborValue::Text("cc_map".to_owned()),
+                    CborValue::Array(vec![CborValue::Unsigned(200); 6]),
+                ),
+                (
+                    CborValue::Text("notes".to_owned()),
+                    CborValue::Array(vec![CborValue::Unsigned(61), CborValue::Unsigned(63)]),
+                ),
+                (
+                    CborValue::Text("velocity".to_owned()),
+                    CborValue::Unsigned(120),
+                ),
+                (
+                    CborValue::Text("note_length".to_owned()),
+                    CborValue::Unsigned(16),
+                ),
+                (
+                    CborValue::Text("note_bypass".to_owned()),
+                    CborValue::Bool(true),
+                ),
+                (
+                    CborValue::Text("pitch_bend".to_owned()),
+                    CborValue::from_i64(-500),
+                ),
+                (
+                    CborValue::Text("aftertouch".to_owned()),
+                    CborValue::Unsigned(30),
+                ),
+                (
+                    CborValue::Text("cc_bank2".to_owned()),
+                    CborValue::Array(vec![CborValue::Unsigned(1); 6]),
+                ),
+            ]),
+        );
+        map_set(
+            m,
+            "adsr",
+            CborValue::Array(vec![
+                CborValue::Float64(6.0),
+                CborValue::Float64(3.0),
+                CborValue::Float64(60.0),
+                CborValue::Float64(0.6),
+                CborValue::Float64(80.0),
+                CborValue::Float64(0.2),
+                CborValue::Bool(false),
+                CborValue::Bool(true),
+                CborValue::Float64(0.3),
+                CborValue::Float64(-0.4),
+                CborValue::Bool(true),
+                CborValue::Bool(true),
+            ]),
+        );
+    })
+    .unwrap();
+    let trk = loaded.track(RackId::ZERO, TrackId::ZERO);
+    assert_eq!(trk.slice_markers, vec![10, 20]);
+    assert_eq!(trk.waveform_peaks, vec![(10, 20), (5, 30)]);
+    assert_eq!(trk.loop_start, 30);
+    assert_eq!(trk.loop_end, 90);
+    assert!(trk.reverse);
+    assert_eq!(trk.stretch_mode, StretchMode::Pvoc);
+    assert_eq!(trk.adsr.attack_ms, 6.0);
+    assert!(trk.adsr.tempo_sync);
+    assert!(trk.adsr.bypass);
+    assert_eq!(trk.midi_track.midi_channel, 16);
+    assert_eq!(trk.midi_track.program_change, Some(127));
+    assert_eq!(trk.midi_track.bank_msb, Some(127));
+    assert_eq!(trk.midi_track.notes, [61, 63, 0, 0]);
+    assert_eq!(trk.midi_track.pitch_bend, -500);
+    assert_eq!(trk.plugin_instrument.as_ref().unwrap().id, "org.x");
+    assert!(trk.plugin_instrument.as_ref().unwrap().bypass);
+    assert_eq!(trk.pad_scale, sp16_model::ScaleAssignConfig::new());
+    assert_eq!(trk.midi_scale, sp16_model::ScaleAssignConfig::new());
+    assert_eq!(trk.colour, 0);
+    assert!(!trk.motion_rec);
+    assert_eq!(trk.mute_mode, sp16_model::MuteMode::Sound);
+    assert!(!trk.thru_bypass);
+
+    // malformed map-style ADSR/LFO/mod-matrix/midi_track fallbacks
+    fresh_bundle_copy(&template, &work);
+    let loaded = load_track_edit(&work, |m| {
+        map_set(
+            m,
+            "adsr",
+            CborValue::Map(vec![
+                (
+                    CborValue::Text("attack_ms".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("hold_ms".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("decay_ms".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("sustain".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("release_ms".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("curve".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("velocity_sensitive".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("retrigger".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("attack_curve".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("release_curve".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("tempo_sync".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("bypass".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+            ]),
+        );
+        map_set(
+            m,
+            "mod_matrix",
+            CborValue::Array(vec![
+                CborValue::Null,
+                CborValue::Array(vec![CborValue::Unsigned(1)]),
+                CborValue::Array(vec![
+                    CborValue::Unsigned(2),
+                    CborValue::Unsigned(2),
+                    CborValue::Float64(0.3),
+                    CborValue::Bool(true),
+                ]),
+            ]),
+        );
+        map_set(
+            m,
+            "midi_track",
+            CborValue::Map(vec![
+                (
+                    CborValue::Text("is_midi".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("channel".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("program".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("bank_msb".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("bank_lsb".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("cc_map".to_owned()),
+                    CborValue::Array(vec![
+                        CborValue::Unsigned(99),
+                        CborValue::Text("x".to_owned()),
+                    ]),
+                ),
+                (
+                    CborValue::Text("notes".to_owned()),
+                    CborValue::Array(vec![
+                        CborValue::Unsigned(61),
+                        CborValue::Text("x".to_owned()),
+                    ]),
+                ),
+                (
+                    CborValue::Text("velocity".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("note_length".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("note_bypass".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("pitch_bend".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("aftertouch".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (
+                    CborValue::Text("cc_bank2".to_owned()),
+                    CborValue::Array(vec![CborValue::Unsigned(77)]),
+                ),
+            ]),
+        );
+    })
+    .unwrap();
+    let trk = loaded.track(RackId::ZERO, TrackId::ZERO);
+    assert_eq!(trk.mod_matrix[0].source, sp16_model::ModSource::Lfo1);
+    assert_eq!(trk.mod_matrix[1], sp16_model::ModMatrixSlot::empty());
+    assert_eq!(trk.mod_matrix[2].source, sp16_model::ModSource::Velocity);
+    assert_eq!(trk.midi_track.midi_channel, 1);
+    assert_eq!(trk.midi_track.notes[0], 61);
+    assert_eq!(trk.midi_track.cc_bank2[0], 77);
+    assert!(!trk.adsr.bypass);
+
+    // malformed patterns array entries silently skipped
+    fresh_bundle_copy(&template, &work);
+    let loaded = load_track_edit(&work, |m| {
+        map_set(
+            m,
+            "patterns",
+            CborValue::Array(vec![
+                CborValue::Null,
+                CborValue::Map(vec![(
+                    CborValue::Text("index".to_owned()),
+                    CborValue::Unsigned(99),
+                )]),
+                CborValue::Map(vec![]),
+                CborValue::Map(vec![
+                    (CborValue::Text("index".to_owned()), CborValue::Unsigned(0)),
+                    (
+                        CborValue::Text("length".to_owned()),
+                        CborValue::Unsigned(16),
+                    ),
+                    (
+                        CborValue::Text("steps".to_owned()),
+                        CborValue::Array(vec![
+                            CborValue::Null,
+                            CborValue::Map(vec![(
+                                CborValue::Text("i".to_owned()),
+                                CborValue::Unsigned(99),
+                            )]),
+                            CborValue::Map(vec![]),
+                            CborValue::Map(vec![
+                                (CborValue::Text("i".to_owned()), CborValue::Unsigned(0)),
+                                (CborValue::Text("a".to_owned()), CborValue::Bool(true)),
+                                (CborValue::Text("k".to_owned()), CborValue::Unsigned(1)),
+                                (CborValue::Text("v".to_owned()), CborValue::Unsigned(90)),
+                                (CborValue::Text("pr".to_owned()), CborValue::Unsigned(50)),
+                                (CborValue::Text("m".to_owned()), CborValue::from_i64(-4)),
+                                (CborValue::Text("r".to_owned()), CborValue::Unsigned(99)),
+                                (CborValue::Text("pt".to_owned()), CborValue::from_i64(99)),
+                                (CborValue::Text("g".to_owned()), CborValue::Unsigned(99_999)),
+                                (CborValue::Text("ck".to_owned()), CborValue::Unsigned(8)),
+                                (CborValue::Text("cn".to_owned()), CborValue::Unsigned(3)),
+                                (CborValue::Text("cd".to_owned()), CborValue::Unsigned(4)),
+                                (
+                                    CborValue::Text("pl".to_owned()),
+                                    CborValue::Array(vec![
+                                        CborValue::Float64(0.5),
+                                        CborValue::Null,
+                                        CborValue::Text("x".to_owned()),
+                                    ]),
+                                ),
+                            ]),
+                        ]),
+                    ),
+                    (
+                        CborValue::Text("motion".to_owned()),
+                        CborValue::Array(vec![
+                            CborValue::Null,
+                            CborValue::Array(vec![CborValue::Unsigned(0)]),
+                            CborValue::Array(vec![
+                                CborValue::Unsigned(99),
+                                CborValue::Bytes(vec![1, 2]),
+                            ]),
+                            CborValue::Array(vec![
+                                CborValue::Unsigned(0),
+                                CborValue::Bytes(vec![7; 4]),
+                            ]),
+                        ]),
+                    ),
+                    (
+                        CborValue::Text("step_locks".to_owned()),
+                        CborValue::Array(vec![
+                            CborValue::Null,
+                            CborValue::Map(vec![(
+                                CborValue::Text("step".to_owned()),
+                                CborValue::Unsigned(0),
+                            )]),
+                            CborValue::Map(vec![
+                                (CborValue::Text("step".to_owned()), CborValue::Unsigned(0)),
+                                (CborValue::Text("slot".to_owned()), CborValue::Unsigned(999)),
+                            ]),
+                            CborValue::Map(vec![
+                                (CborValue::Text("step".to_owned()), CborValue::Unsigned(1)),
+                                (CborValue::Text("slot".to_owned()), CborValue::Unsigned(0)),
+                                (CborValue::Text("value".to_owned()), CborValue::Float64(0.5)),
+                                (CborValue::Text("change".to_owned()), CborValue::Unsigned(1)),
+                            ]),
+                        ]),
+                    ),
+                ]),
+            ]),
+        );
+        map_set(m, "source_bpm_x100", CborValue::Unsigned(12_345));
+        map_set(m, "sidechain_source", CborValue::Null);
+        map_set(
+            m,
+            "adsr",
+            CborValue::Array(vec![CborValue::Float64(1.0); 6]),
+        );
+        map_set(
+            m,
+            "mod_matrix",
+            CborValue::Array(vec![CborValue::Array(vec![
+                CborValue::Unsigned(1),
+                CborValue::Unsigned(2),
+                CborValue::Float64(0.3),
+                CborValue::Bool(true),
+            ])]),
+        );
+    })
+    .unwrap();
+    let trk = loaded.track(RackId::ZERO, TrackId::ZERO);
+    let pat = trk.pattern(0).unwrap();
+    assert_eq!(pat.length, 16);
+    assert_eq!(pat.steps[0].velocity, 90);
+    assert_eq!(pat.steps[0].probability, 50);
+    assert_eq!(pat.steps[0].ratchet, 8);
+    assert_eq!(pat.steps[0].pitch, 24);
+    assert!(pat.motion_enabled[0]);
+    assert_eq!(pat.motion_lanes[0][0], 7);
+    assert_eq!(pat.step_locks.len(), 1);
+    assert_eq!(pat.step_locks[0].step, 1);
+    assert_eq!(trk.source_bpm_x100, 12_345);
+    assert_eq!(trk.sidechain_source, None);
+
+    // ---- scene & project malformed fallbacks ----
+    fresh_bundle_copy(&template, &work);
+    assert_scene_err(&work, 0, |s| {
+        map_set(s, "tracks", CborValue::Unsigned(1));
+    });
+    // scene unknown field cap
+    fresh_bundle_copy(&template, &work);
+    assert_scene_err(&work, 0, |s| {
+        for i in 0..70 {
+            map_set(s, &format!("u{i}"), CborValue::Null);
+        }
+    });
+    // scene optional field defaults when omitted
+    fresh_bundle_copy(&template, &work);
+    let loaded = load_scene_edit(&work, 0, |s| {
+        for key in [
+            "pan",
+            "send_a",
+            "send_b",
+            "output_assign",
+            "launch_quantize",
+            "launch_mode",
+            "colour",
+        ] {
+            map_remove(s, key);
+        }
+    })
+    .unwrap();
+    assert_eq!(loaded.rack(RackId::ZERO).tracks.len(), 16);
+    assert_eq!(loaded.rack(RackId::ZERO).output_assign, 0);
+    assert_eq!(loaded.rack(RackId::ZERO).launch_mode, 0);
+
+    for key in [
+        "pan",
+        "send_a",
+        "send_b",
+        "output_assign",
+        "launch_quantize",
+        "launch_mode",
+        "colour",
+    ] {
+        fresh_bundle_copy(&template, &work);
+        assert_scene_err(&work, 0, |s| {
+            map_set(s, key, CborValue::Text("x".to_owned()));
+        });
+    }
+    fresh_bundle_copy(&template, &work);
+    assert_scene_err(&work, 0, |s| {
+        map_set(s, "send_a_pre_fader", CborValue::Text("x".to_owned()));
+    });
+    fresh_bundle_copy(&template, &work);
+    assert_scene_err(&work, 0, |s| {
+        map_set(s, "send_b_pre_fader", CborValue::Text("x".to_owned()));
+    });
+
+    // project unknown cap and malformed base fields
+    fresh_bundle_copy(&template, &work);
+    assert_project_err(&work, |p| {
+        for i in 0..70 {
+            map_set(p, &format!("p{i}"), CborValue::Null);
+        }
+    });
+    fresh_bundle_copy(&template, &work);
+    assert_project_err(&work, |p| {
+        map_set(p, "bpm_x100", CborValue::Text("x".to_owned()));
+    });
+    fresh_bundle_copy(&template, &work);
+    assert_project_err(&work, |p| {
+        map_set(p, "bpm_x100", CborValue::Unsigned(99_999));
+    });
+    fresh_bundle_copy(&template, &work);
+    assert_project_err(&work, |p| {
+        map_set(p, "swing_pct", CborValue::Text("x".to_owned()));
+    });
+    fresh_bundle_copy(&template, &work);
+    assert_project_err(&work, |p| {
+        map_set(p, "swing_pct", CborValue::Unsigned(200));
+    });
+    fresh_bundle_copy(&template, &work);
+    assert_project_err(&work, |p| {
+        map_set(p, "focused_rack", CborValue::Text("x".to_owned()));
+    });
+    fresh_bundle_copy(&template, &work);
+    assert_project_err(&work, |p| {
+        map_set(p, "focused_rack", CborValue::Unsigned(99));
+    });
+    fresh_bundle_copy(&template, &work);
+    assert_project_err(&work, |p| {
+        map_set(p, "selected_track", CborValue::Unsigned(99));
+    });
+    fresh_bundle_copy(&template, &work);
+    assert_project_err(&work, |p| {
+        map_set(
+            p,
+            "pattern_launch_scope",
+            CborValue::Text("bogus".to_owned()),
+        );
+    });
+    fresh_bundle_copy(&template, &work);
+    assert_project_err(&work, |p| {
+        map_set(p, "mixer_mode", CborValue::Text("bogus".to_owned()));
+    });
+    fresh_bundle_copy(&template, &work);
+    assert_project_err(&work, |p| {
+        map_set(p, "mixer_rack", CborValue::Unsigned(99));
+    });
+    fresh_bundle_copy(&template, &work);
+    assert_project_err(&work, |p| {
+        map_set(p, "send_a_return", CborValue::Float64(99.0));
+    });
+    fresh_bundle_copy(&template, &work);
+    assert_project_err(&work, |p| {
+        map_set(p, "send_a_fx", CborValue::Unsigned(1));
+    });
+    fresh_bundle_copy(&template, &work);
+    assert_project_err(&work, |p| {
+        map_set(p, "send_b_fx", CborValue::Array(vec![CborValue::Null]));
+    });
+    fresh_bundle_copy(&template, &work);
+    assert_project_err(&work, |p| {
+        map_set(p, "master_fx", CborValue::Unsigned(1));
+    });
+    fresh_bundle_copy(&template, &work);
+    assert_project_err(&work, |p| {
+        map_set(p, "send_a_post", CborValue::Unsigned(1));
+    });
+    fresh_bundle_copy(&template, &work);
+    assert_project_err(&work, |p| {
+        map_set(p, "send_b_post", CborValue::Unsigned(1));
+    });
+    fresh_bundle_copy(&template, &work);
+    assert_project_err(&work, |p| {
+        map_set(p, "schema_version", CborValue::Unsigned(99));
+    });
+    fresh_bundle_copy(&template, &work);
+    assert_project_err(&work, |p| {
+        map_set(p, "schema_version", CborValue::Text("2".to_owned()));
+    });
+    fresh_bundle_copy(&template, &work);
+    assert_project_err(&work, |p| {
+        map_remove(p, "schema_version");
+    });
+    fresh_bundle_copy(&template, &work);
+    assert_project_err(&work, |p| {
+        map_set(p, "launch_mode", CborValue::Text("bogus".to_owned()));
+    });
+    fresh_bundle_copy(&template, &work);
+    assert_project_err(&work, |p| {
+        p.push((CborValue::Unsigned(1), CborValue::Null));
+    });
+    // project permissive fallbacks
+    fresh_bundle_copy(&template, &work);
+    let loaded = load_project_edit(&work, |p| {
+        map_set(p, "send_a_vol", CborValue::Unsigned(999));
+        map_set(p, "send_b_vol", CborValue::Unsigned(999));
+        map_set(p, "master_vol", CborValue::Unsigned(999));
+        map_set(p, "soft_limiter", CborValue::Bool(true));
+        map_set(p, "play_arrangement", CborValue::Bool(true));
+        map_set(p, "pad_starts_sequence", CborValue::Bool(true));
+        map_set(p, "pad_quantize", CborValue::Unsigned(3));
+        map_set(p, "headphone_volume", CborValue::Float64(0.4));
+        map_set(p, "monitor_volume", CborValue::Float64(0.6));
+        map_set(
+            p,
+            "afs",
+            CborValue::Map(vec![
+                (CborValue::Text("enabled".to_owned()), CborValue::Bool(true)),
+                (
+                    CborValue::Text("route_mode".to_owned()),
+                    CborValue::Unsigned(1),
+                ),
+                (
+                    CborValue::Text("send_mode".to_owned()),
+                    CborValue::Unsigned(2),
+                ),
+                (
+                    CborValue::Text("send_track".to_owned()),
+                    CborValue::from_i64(-2),
+                ),
+                (
+                    CborValue::Text("target_kind".to_owned()),
+                    CborValue::Unsigned(1),
+                ),
+                (
+                    CborValue::Text("target_rack".to_owned()),
+                    CborValue::Unsigned(3),
+                ),
+            ]),
+        );
+        map_set(
+            p,
+            "sample_pool",
+            CborValue::Array(vec![
+                CborValue::Unsigned(1),
+                CborValue::Map(vec![
+                    (
+                        CborValue::Text("id".to_owned()),
+                        CborValue::Text("a".to_owned()),
+                    ),
+                    (
+                        CborValue::Text("path".to_owned()),
+                        CborValue::Text("samples/a.wav".to_owned()),
+                    ),
+                    (
+                        CborValue::Text("name".to_owned()),
+                        CborValue::Text("A".to_owned()),
+                    ),
+                ]),
+                CborValue::Map(vec![]),
+            ]),
+        );
+        map_set(p, "mixer_mode", CborValue::Text("rack_tracks".to_owned()));
+        map_set(p, "mixer_rack", CborValue::Unsigned(3));
+        map_set(p, "send_a_return", CborValue::Float64(0.5));
+        map_set(p, "send_b_return", CborValue::Float64(0.5));
+        map_set(p, "master_volume", CborValue::Float64(0.5));
+        map_set(p, "launch_mode", CborValue::Text("exclusive".to_owned()));
+    })
+    .unwrap();
+    assert_eq!(loaded.send_a_vol(), sp16_model::MAX_BUS_VOL);
+    assert_eq!(loaded.send_b_vol(), sp16_model::MAX_BUS_VOL);
+    assert_eq!(loaded.master_vol(), sp16_model::MAX_BUS_VOL);
+    assert!(loaded.soft_limiter());
+    assert!(loaded.play_arrangement());
+    assert!(loaded.pad_starts_sequence());
+    assert_eq!(loaded.pad_quantize(), 3);
+    assert!((loaded.headphone_volume() - 0.4).abs() < 1e-5);
+    assert!((loaded.monitor_volume() - 0.6).abs() < 1e-5);
+    assert!(loaded.afs().enabled);
+    assert_eq!(loaded.afs().route_mode, 1);
+    assert_eq!(loaded.afs().send_track, -2);
+    assert_eq!(loaded.sample_pool().len(), 2);
+    assert_eq!(
+        loaded.mixer_level(),
+        sp16_model::MixerLevel::RackTracks(RackId::from_const(3))
+    );
+    assert_eq!(loaded.launch_mode(), sp16_model::LaunchMode::Exclusive);
+    assert_eq!(
+        loaded.mixer_level(),
+        sp16_model::MixerLevel::RackTracks(RackId::from_const(3))
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn v1_bundle_readonly_rich_import_and_malformed_paths() {
+    use sp16_model::{FxDescriptorId, MixerLevel, OutputRoute, PatternLaunchScope};
+
+    let root = temp_dir("v1_import");
+    let template = root.join("v1_template.sixteen");
+    let work = root.join("v1_work.sixteen");
+    fs::create_dir_all(&template).unwrap();
+
+    let manifest = CborValue::Map(vec![
+        (
+            CborValue::Text("magic".to_owned()),
+            CborValue::Text("SP16V1".to_owned()),
+        ),
+        (
+            CborValue::Text("format_version".to_owned()),
+            CborValue::Unsigned(1),
+        ),
+        (
+            CborValue::Text("project_name".to_owned()),
+            CborValue::Text("V1 Rich".to_owned()),
+        ),
+        (
+            CborValue::Text("created_unix_ms".to_owned()),
+            CborValue::Unsigned(1000),
+        ),
+        (
+            CborValue::Text("saved_unix_ms".to_owned()),
+            CborValue::Unsigned(2000),
+        ),
+        (
+            CborValue::Text("chunks".to_owned()),
+            CborValue::Array(vec![]),
+        ),
+    ]);
+    fs::write(
+        template.join("manifest.cbor"),
+        encode_cbor(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let v1_fx = |desc: u32, bypassed: bool, p0: f64| {
+        CborValue::Map(vec![
+            (
+                CborValue::Text("descriptor".to_owned()),
+                CborValue::Unsigned(u64::from(desc)),
+            ),
+            (
+                CborValue::Text("bypassed".to_owned()),
+                CborValue::Bool(bypassed),
+            ),
+            (
+                CborValue::Text("params".to_owned()),
+                CborValue::Array(vec![CborValue::Float64(p0), CborValue::Float64(0.4)]),
+            ),
+            (CborValue::Text("unknown_key".to_owned()), CborValue::Null),
+        ])
+    };
+
+    let project = CborValue::Map(vec![
+        (
+            CborValue::Text("schema_version".to_owned()),
+            CborValue::Unsigned(1),
+        ),
+        (
+            CborValue::Text("bpm_x100".to_owned()),
+            CborValue::Unsigned(12_500),
+        ),
+        (
+            CborValue::Text("swing_pct".to_owned()),
+            CborValue::Unsigned(60),
+        ),
+        (
+            CborValue::Text("focused_rack".to_owned()),
+            CborValue::Unsigned(2),
+        ),
+        (
+            CborValue::Text("selected_track".to_owned()),
+            CborValue::Unsigned(3),
+        ),
+        (
+            CborValue::Text("pattern_launch_scope".to_owned()),
+            CborValue::Text("rack".to_owned()),
+        ),
+        (
+            CborValue::Text("mixer_mode".to_owned()),
+            CborValue::Text("rack_tracks".to_owned()),
+        ),
+        (
+            CborValue::Text("send_a_return".to_owned()),
+            CborValue::Float64(0.5),
+        ),
+        (
+            CborValue::Text("send_a_fx".to_owned()),
+            CborValue::Array(vec![
+                v1_fx(FxDescriptorId::STOCK_FILTER.raw(), true, 0.25),
+                CborValue::Null,
+            ]),
+        ),
+        (
+            CborValue::Text("send_b_return".to_owned()),
+            CborValue::Float64(0.4),
+        ),
+        (
+            CborValue::Text("send_b_fx".to_owned()),
+            CborValue::Array(vec![
+                v1_fx(FxDescriptorId::STOCK_DELAY.raw(), false, 0.5),
+                CborValue::Null,
+                CborValue::Null,
+            ]),
+        ),
+        (
+            CborValue::Text("master_volume".to_owned()),
+            CborValue::Float64(0.8),
+        ),
+        (
+            CborValue::Text("master_fx".to_owned()),
+            CborValue::Array(vec![
+                CborValue::Null,
+                v1_fx(FxDescriptorId::STOCK_REVERB.raw(), true, 0.75),
+                CborValue::Null,
+                CborValue::Null,
+            ]),
+        ),
+        (
+            CborValue::Text("unknown_project".to_owned()),
+            CborValue::Unsigned(7),
+        ),
+    ]);
+    fs::write(
+        template.join("project.cbor"),
+        encode_cbor(&project).unwrap(),
+    )
+    .unwrap();
+
+    let rich_track = CborValue::Map(vec![
+        (
+            CborValue::Text("track_index".to_owned()),
+            CborValue::Unsigned(0),
+        ),
+        (
+            CborValue::Text("name".to_owned()),
+            CborValue::Text("V1 Track".to_owned()),
+        ),
+        (
+            CborValue::Text("sample_id".to_owned()),
+            CborValue::Text("samples/v1.wav".to_owned()),
+        ),
+        (
+            CborValue::Text("volume".to_owned()),
+            CborValue::Float64(0.7),
+        ),
+        (CborValue::Text("pan".to_owned()), CborValue::Float64(-0.25)),
+        (
+            CborValue::Text("send_a".to_owned()),
+            CborValue::Float64(0.3),
+        ),
+        (
+            CborValue::Text("send_b".to_owned()),
+            CborValue::Float64(0.6),
+        ),
+        (
+            CborValue::Text("output_route".to_owned()),
+            CborValue::Text("out12".to_owned()),
+        ),
+        (CborValue::Text("mute".to_owned()), CborValue::Bool(true)),
+        (CborValue::Text("solo".to_owned()), CborValue::Bool(true)),
+        (
+            CborValue::Text("choke_group".to_owned()),
+            CborValue::Unsigned(3),
+        ),
+        (
+            CborValue::Text("pattern_length".to_owned()),
+            CborValue::Unsigned(32),
+        ),
+        (
+            CborValue::Text("selected_fx_slot".to_owned()),
+            CborValue::Unsigned(1),
+        ),
+        (
+            CborValue::Text("fx_slots".to_owned()),
+            CborValue::Array(vec![
+                v1_fx(FxDescriptorId::STOCK_FILTER.raw(), true, 0.25),
+                v1_fx(FxDescriptorId::STOCK_TAPE_DELAY.raw(), false, 0.6),
+            ]),
+        ),
+        (CborValue::Text("unknown_track".to_owned()), CborValue::Null),
+    ]);
+
+    let scene = CborValue::Map(vec![
+        (
+            CborValue::Text("schema_version".to_owned()),
+            CborValue::Unsigned(1),
+        ),
+        (
+            CborValue::Text("rack_index".to_owned()),
+            CborValue::Unsigned(0),
+        ),
+        (
+            CborValue::Text("name".to_owned()),
+            CborValue::Text("V1 Rack".to_owned()),
+        ),
+        (
+            CborValue::Text("volume".to_owned()),
+            CborValue::Float64(0.8),
+        ),
+        (CborValue::Text("mute".to_owned()), CborValue::Bool(true)),
+        (CborValue::Text("solo".to_owned()), CborValue::Bool(true)),
+        (
+            CborValue::Text("active_pattern".to_owned()),
+            CborValue::Unsigned(2),
+        ),
+        (
+            CborValue::Text("queued_pattern".to_owned()),
+            CborValue::Unsigned(3),
+        ),
+        (
+            CborValue::Text("fx_slots".to_owned()),
+            CborValue::Array(vec![
+                v1_fx(FxDescriptorId::STUDIO_EQ.raw(), true, 0.2),
+                CborValue::Null,
+            ]),
+        ),
+        (
+            CborValue::Text("tracks".to_owned()),
+            CborValue::Array(vec![rich_track]),
+        ),
+        (CborValue::Text("unknown_scene".to_owned()), CborValue::Null),
+    ]);
+    fs::write(template.join("scene-01.cbor"), encode_cbor(&scene).unwrap()).unwrap();
+
+    fresh_bundle_copy(&template, &work);
+    let loaded = import_v1_bundle_readonly(&work).unwrap();
+    assert_eq!(loaded.project_name(), "V1 Rich");
+    assert_eq!(loaded.bpm_x100(), 12_500);
+    assert_eq!(loaded.swing_pct(), 60);
+    assert_eq!(loaded.focus().focused_rack, RackId::from_const(2));
+    assert_eq!(loaded.focus().selected_track, TrackId::from_const(3));
+    assert_eq!(loaded.pattern_launch_scope(), PatternLaunchScope::Rack);
+    assert!(matches!(loaded.mixer_level(), MixerLevel::RackTracks(_)));
+    let expected_send_a_vol = sp16_model::linear_to_bus_vol_u8(0.5);
+    assert_eq!(loaded.send_a_vol(), expected_send_a_vol);
+    assert_eq!(
+        loaded.global_buses().send_a_fx[0].descriptor,
+        Some(FxDescriptorId::STOCK_FILTER)
+    );
+    assert!(loaded.global_buses().send_a_fx[0].bypassed);
+    assert_eq!(
+        loaded.global_buses().send_b_fx[0].descriptor,
+        Some(FxDescriptorId::STOCK_DELAY)
+    );
+    assert_eq!(
+        loaded.global_buses().master_fx[1].descriptor,
+        Some(FxDescriptorId::STOCK_REVERB)
+    );
+    let rack = loaded.rack(RackId::ZERO);
+    assert_eq!(rack.name, "V1 Rack");
+    assert!(rack.mute);
+    assert!(rack.solo);
+    assert_eq!(rack.active_pattern, 2);
+    assert_eq!(rack.queued_pattern, Some(3));
+    assert_eq!(rack.fx_slots[0].descriptor, Some(FxDescriptorId::STUDIO_EQ));
+    let trk = loaded.track(RackId::ZERO, TrackId::ZERO);
+    assert_eq!(trk.name, "V1 Track");
+    assert_eq!(trk.sample_id.as_deref(), Some("samples/v1.wav"));
+    assert!((trk.volume - 0.7).abs() < 1e-4);
+    assert!((trk.pan - -0.25).abs() < 1e-4);
+    assert!((trk.send_a - 0.3).abs() < 1e-4);
+    assert!((trk.send_b - 0.6).abs() < 1e-4);
+    assert_eq!(trk.output_route, OutputRoute::Out12);
+    assert!(trk.mute);
+    assert!(trk.solo);
+    assert_eq!(trk.choke_group, 3);
+    assert_eq!(trk.pattern_length, 32);
+    assert_eq!(trk.selected_fx_slot, 1);
+    assert_eq!(
+        trk.fx_slots[0].descriptor,
+        Some(FxDescriptorId::STOCK_FILTER)
+    );
+    assert!((trk.fx_slots[0].params[0] - 0.25).abs() < 1e-4);
+    assert_eq!(
+        trk.fx_slots[1].descriptor,
+        Some(FxDescriptorId::STOCK_TAPE_DELAY)
+    );
+    assert!(trk.fx_slots[1].tape_mode);
+    assert!(trk.fx_slots[2].is_empty());
+
+    // alternate v1 project key aliases and bpm float path
+    fresh_bundle_copy(&template, &work);
+    let alt_project = CborValue::Map(vec![
+        (
+            CborValue::Text("projectSchema".to_owned()),
+            CborValue::Unsigned(1),
+        ),
+        (CborValue::Text("bpm".to_owned()), CborValue::Float64(128.5)),
+        (CborValue::Text("swing".to_owned()), CborValue::Unsigned(65)),
+        (
+            CborValue::Text("active_rack".to_owned()),
+            CborValue::Unsigned(5),
+        ),
+        (
+            CborValue::Text("active_track".to_owned()),
+            CborValue::Unsigned(6),
+        ),
+        (
+            CborValue::Text("pattern_launch_scope".to_owned()),
+            CborValue::Text("track".to_owned()),
+        ),
+        (
+            CborValue::Text("mixer_mode".to_owned()),
+            CborValue::Text("racks".to_owned()),
+        ),
+    ]);
+    fs::write(
+        work.join("project.cbor"),
+        encode_cbor(&alt_project).unwrap(),
+    )
+    .unwrap();
+    let loaded = import_v1_bundle_readonly(&work).unwrap();
+    assert_eq!(loaded.bpm_x100(), 12_850);
+    assert_eq!(loaded.swing_pct(), 65);
+    assert_eq!(loaded.focus().focused_rack, RackId::from_const(5));
+    assert_eq!(loaded.focus().selected_track, TrackId::from_const(6));
+    assert_eq!(loaded.pattern_launch_scope(), PatternLaunchScope::Track);
+    assert_eq!(loaded.mixer_level(), MixerLevel::Racks1To16);
+
+    // minimal project defaults
+    fresh_bundle_copy(&template, &work);
+    let minimal_project = CborValue::Map(vec![(
+        CborValue::Text("schema_version".to_owned()),
+        CborValue::Unsigned(1),
+    )]);
+    fs::write(
+        work.join("project.cbor"),
+        encode_cbor(&minimal_project).unwrap(),
+    )
+    .unwrap();
+    let loaded = import_v1_bundle_readonly(&work).unwrap();
+    assert_eq!(loaded.bpm_x100(), sp16_model::DEFAULT_BPM_X100);
+    assert_eq!(loaded.swing_pct(), sp16_model::DEFAULT_SWING_PCT);
+
+    // v1 project error paths
+    let project_err_cases: Vec<CborValue> = vec![
+        CborValue::Array(vec![]),
+        CborValue::Map(vec![(CborValue::Unsigned(1), CborValue::Null)]),
+        CborValue::Map(vec![(
+            CborValue::Text("schema_version".to_owned()),
+            CborValue::Text("1".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("schema_version".to_owned()),
+            CborValue::Unsigned(9),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("bpm_x100".to_owned()),
+            CborValue::Text("x".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("bpm_x100".to_owned()),
+            CborValue::Unsigned(70_000),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("bpm".to_owned()),
+            CborValue::Text("x".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("bpm".to_owned()),
+            CborValue::Float64(999.0),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("swing_pct".to_owned()),
+            CborValue::Text("x".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("swing_pct".to_owned()),
+            CborValue::Unsigned(300),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("focused_rack".to_owned()),
+            CborValue::Text("x".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("focused_rack".to_owned()),
+            CborValue::Unsigned(99),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("selected_track".to_owned()),
+            CborValue::Text("x".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("selected_track".to_owned()),
+            CborValue::Unsigned(99),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("send_a_return".to_owned()),
+            CborValue::Float64(99.0),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("send_a_fx".to_owned()),
+            CborValue::Text("x".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("send_a_fx".to_owned()),
+            CborValue::Array(vec![CborValue::Null; 4]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("send_a_fx".to_owned()),
+            CborValue::Array(vec![CborValue::Text("x".to_owned())]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("send_b_return".to_owned()),
+            CborValue::Text("x".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("send_b_fx".to_owned()),
+            CborValue::Unsigned(1),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("master_volume".to_owned()),
+            CborValue::Float64(-5.0),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("master_fx".to_owned()),
+            CborValue::Array(vec![CborValue::Null; 5]),
+        )]),
+        CborValue::Map(
+            (0..70)
+                .map(|i| (CborValue::Text(format!("u{i}")), CborValue::Null))
+                .collect(),
+        ),
+        CborValue::Map(vec![
+            (
+                CborValue::Text("schema_version".to_owned()),
+                CborValue::Unsigned(1),
+            ),
+            (
+                CborValue::Text("send_a_fx".to_owned()),
+                CborValue::Array(vec![CborValue::Map(vec![(
+                    CborValue::Text("descriptor".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                )])]),
+            ),
+        ]),
+        CborValue::Map(vec![
+            (
+                CborValue::Text("schema_version".to_owned()),
+                CborValue::Unsigned(1),
+            ),
+            (
+                CborValue::Text("send_a_fx".to_owned()),
+                CborValue::Array(vec![CborValue::Map(vec![(
+                    CborValue::Text("descriptor".to_owned()),
+                    CborValue::Unsigned(u64::MAX),
+                )])]),
+            ),
+        ]),
+        CborValue::Map(vec![
+            (
+                CborValue::Text("schema_version".to_owned()),
+                CborValue::Unsigned(1),
+            ),
+            (
+                CborValue::Text("send_a_fx".to_owned()),
+                CborValue::Array(vec![CborValue::Map(vec![
+                    (
+                        CborValue::Text("descriptor".to_owned()),
+                        CborValue::Unsigned(1),
+                    ),
+                    (
+                        CborValue::Text("bypassed".to_owned()),
+                        CborValue::Text("x".to_owned()),
+                    ),
+                ])]),
+            ),
+        ]),
+        CborValue::Map(vec![
+            (
+                CborValue::Text("schema_version".to_owned()),
+                CborValue::Unsigned(1),
+            ),
+            (
+                CborValue::Text("send_a_fx".to_owned()),
+                CborValue::Array(vec![CborValue::Map(vec![
+                    (
+                        CborValue::Text("descriptor".to_owned()),
+                        CborValue::Unsigned(1),
+                    ),
+                    (
+                        CborValue::Text("params".to_owned()),
+                        CborValue::Text("x".to_owned()),
+                    ),
+                ])]),
+            ),
+        ]),
+        CborValue::Map(vec![
+            (
+                CborValue::Text("schema_version".to_owned()),
+                CborValue::Unsigned(1),
+            ),
+            (
+                CborValue::Text("send_a_fx".to_owned()),
+                CborValue::Array(vec![CborValue::Map(vec![
+                    (
+                        CborValue::Text("descriptor".to_owned()),
+                        CborValue::Unsigned(1),
+                    ),
+                    (
+                        CborValue::Text("params".to_owned()),
+                        CborValue::Array(vec![CborValue::Float64(0.1); 7]),
+                    ),
+                ])]),
+            ),
+        ]),
+        CborValue::Map(vec![
+            (
+                CborValue::Text("schema_version".to_owned()),
+                CborValue::Unsigned(1),
+            ),
+            (
+                CborValue::Text("send_a_fx".to_owned()),
+                CborValue::Array(vec![CborValue::Map(vec![
+                    (
+                        CborValue::Text("descriptor".to_owned()),
+                        CborValue::Unsigned(1),
+                    ),
+                    (
+                        CborValue::Text("params".to_owned()),
+                        CborValue::Array(vec![CborValue::Text("x".to_owned())]),
+                    ),
+                ])]),
+            ),
+        ]),
+        CborValue::Map(vec![
+            (
+                CborValue::Text("schema_version".to_owned()),
+                CborValue::Unsigned(1),
+            ),
+            (
+                CborValue::Text("send_a_fx".to_owned()),
+                CborValue::Array(vec![CborValue::Map(vec![
+                    (
+                        CborValue::Text("descriptor".to_owned()),
+                        CborValue::Unsigned(1),
+                    ),
+                    (
+                        CborValue::Text("params".to_owned()),
+                        CborValue::Array(vec![CborValue::Float64(9.0)]),
+                    ),
+                ])]),
+            ),
+        ]),
+    ];
+    for case in project_err_cases {
+        fresh_bundle_copy(&template, &work);
+        fs::write(work.join("project.cbor"), encode_cbor(&case).unwrap()).unwrap();
+        assert!(import_v1_bundle_readonly(&work).is_err());
+    }
+
+    // v1 track permissive fallbacks: fx1/fx2, clamping, pattern_length zero -> default
+    fresh_bundle_copy(&template, &work);
+    let fallback_track = CborValue::Map(vec![
+        (
+            CborValue::Text("track_index".to_owned()),
+            CborValue::Unsigned(0),
+        ),
+        (
+            CborValue::Text("name".to_owned()),
+            CborValue::Text("Clamp".to_owned()),
+        ),
+        (CborValue::Text("sample_id".to_owned()), CborValue::Null),
+        (
+            CborValue::Text("volume".to_owned()),
+            CborValue::Float64(0.5),
+        ),
+        (CborValue::Text("pan".to_owned()), CborValue::Float64(0.0)),
+        (
+            CborValue::Text("send_a".to_owned()),
+            CborValue::Float64(0.0),
+        ),
+        (
+            CborValue::Text("send_b".to_owned()),
+            CborValue::Float64(0.0),
+        ),
+        (
+            CborValue::Text("output_route".to_owned()),
+            CborValue::Text("cue".to_owned()),
+        ),
+        (CborValue::Text("mute".to_owned()), CborValue::Bool(false)),
+        (CborValue::Text("solo".to_owned()), CborValue::Bool(false)),
+        (
+            CborValue::Text("choke_group".to_owned()),
+            CborValue::Unsigned(99),
+        ),
+        (
+            CborValue::Text("pattern_length".to_owned()),
+            CborValue::Unsigned(0),
+        ),
+        (
+            CborValue::Text("selected_fx_slot".to_owned()),
+            CborValue::Unsigned(99),
+        ),
+        (
+            CborValue::Text("fx1".to_owned()),
+            v1_fx(FxDescriptorId::STOCK_FILTER.raw(), true, 0.25),
+        ),
+        (
+            CborValue::Text("fx2".to_owned()),
+            v1_fx(FxDescriptorId::STOCK_DELAY.raw(), false, 0.5),
+        ),
+        (CborValue::Text("unknown_track".to_owned()), CborValue::Null),
+    ]);
+    let fallback_scene = CborValue::Map(vec![(
+        CborValue::Text("tracks".to_owned()),
+        CborValue::Array(vec![fallback_track]),
+    )]);
+    fs::write(
+        work.join("scene-01.cbor"),
+        encode_cbor(&fallback_scene).unwrap(),
+    )
+    .unwrap();
+    let loaded = import_v1_bundle_readonly(&work).unwrap();
+    let trk = loaded.track(RackId::ZERO, TrackId::ZERO);
+    assert_eq!(trk.sample_id, None);
+    assert_eq!(trk.choke_group, sp16_model::MAX_CHOKE_GROUP);
+    assert_eq!(trk.pattern_length, sp16_model::MIN_PATTERN_LENGTH);
+    assert_eq!(
+        trk.selected_fx_slot as usize,
+        sp16_model::TRACK_FX_SLOT_COUNT - 1
+    );
+    assert_eq!(
+        trk.fx_slots[0].descriptor,
+        Some(FxDescriptorId::STOCK_FILTER)
+    );
+    assert_eq!(
+        trk.fx_slots[1].descriptor,
+        Some(FxDescriptorId::STOCK_DELAY)
+    );
+
+    // v1 track error cases
+    let track_err_cases: Vec<CborValue> = vec![
+        CborValue::Array(vec![]),
+        CborValue::Map(vec![(CborValue::Unsigned(1), CborValue::Null)]),
+        CborValue::Map(vec![(
+            CborValue::Text("track_index".to_owned()),
+            CborValue::Text("0".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("track_index".to_owned()),
+            CborValue::Unsigned(5),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("name".to_owned()),
+            CborValue::Unsigned(1),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("name".to_owned()),
+            CborValue::Text("x".repeat(70)),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("sample_id".to_owned()),
+            CborValue::Unsigned(1),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("sample_id".to_owned()),
+            CborValue::Text("../evil.wav".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("volume".to_owned()),
+            CborValue::Text("x".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("pan".to_owned()),
+            CborValue::Float64(9.0),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("send_a".to_owned()),
+            CborValue::Float64(9.0),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("send_b".to_owned()),
+            CborValue::Text("x".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("output_route".to_owned()),
+            CborValue::Unsigned(1),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("output_route".to_owned()),
+            CborValue::Text("bogus".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("mute".to_owned()),
+            CborValue::Unsigned(1),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("solo".to_owned()),
+            CborValue::Unsigned(1),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("choke_group".to_owned()),
+            CborValue::Text("x".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("choke_group".to_owned()),
+            CborValue::Unsigned(300),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("pattern_length".to_owned()),
+            CborValue::Text("x".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("pattern_length".to_owned()),
+            CborValue::Unsigned(300),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("selected_fx_slot".to_owned()),
+            CborValue::Text("x".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("selected_fx_slot".to_owned()),
+            CborValue::Unsigned(300),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("fx_slots".to_owned()),
+            CborValue::Text("x".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("fx_slots".to_owned()),
+            CborValue::Array(vec![CborValue::Null; 4]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("fx1".to_owned()),
+            CborValue::Text("x".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("fx2".to_owned()),
+            CborValue::Text("x".to_owned()),
+        )]),
+        CborValue::Map(
+            (0..70)
+                .map(|i| (CborValue::Text(format!("u{i}")), CborValue::Null))
+                .collect(),
+        ),
+    ];
+    for case in track_err_cases {
+        fresh_bundle_copy(&template, &work);
+        let scene = CborValue::Map(vec![(
+            CborValue::Text("tracks".to_owned()),
+            CborValue::Array(vec![case]),
+        )]);
+        fs::write(work.join("scene-01.cbor"), encode_cbor(&scene).unwrap()).unwrap();
+        assert!(import_v1_bundle_readonly(&work).is_err());
+    }
+
+    // v1 scene error paths
+    let scene_err_cases: Vec<CborValue> = vec![
+        CborValue::Array(vec![]),
+        CborValue::Map(vec![(CborValue::Unsigned(1), CborValue::Null)]),
+        CborValue::Map(vec![(
+            CborValue::Text("schema_version".to_owned()),
+            CborValue::Text("1".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("schema_version".to_owned()),
+            CborValue::Unsigned(9),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("rack_index".to_owned()),
+            CborValue::Text("0".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("rack_index".to_owned()),
+            CborValue::Unsigned(5),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("name".to_owned()),
+            CborValue::Unsigned(1),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("name".to_owned()),
+            CborValue::Text("x".repeat(70)),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("volume".to_owned()),
+            CborValue::Float64(9.0),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("mute".to_owned()),
+            CborValue::Unsigned(1),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("solo".to_owned()),
+            CborValue::Unsigned(1),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("active_pattern".to_owned()),
+            CborValue::Text("x".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("active_pattern".to_owned()),
+            CborValue::Unsigned(300),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("queued_pattern".to_owned()),
+            CborValue::Text("x".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("queued_pattern".to_owned()),
+            CborValue::Unsigned(300),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("fx_slots".to_owned()),
+            CborValue::Unsigned(1),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("tracks".to_owned()),
+            CborValue::Unsigned(1),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("tracks".to_owned()),
+            CborValue::Array(vec![CborValue::Null; 17]),
+        )]),
+        CborValue::Map(
+            (0..70)
+                .map(|i| (CborValue::Text(format!("u{i}")), CborValue::Null))
+                .collect(),
+        ),
+    ];
+    for case in scene_err_cases {
+        fresh_bundle_copy(&template, &work);
+        fs::write(work.join("scene-01.cbor"), encode_cbor(&case).unwrap()).unwrap();
+        assert!(import_v1_bundle_readonly(&work).is_err());
+    }
+
+    // v1 scene defaults + missing/mixed files errors
+    fresh_bundle_copy(&template, &work);
+    let mut rack_defaults = CborValue::Map(vec![(
+        CborValue::Text("tracks".to_owned()),
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("track_index".to_owned()),
+                CborValue::Unsigned(0),
+            ),
+            (
+                CborValue::Text("name".to_owned()),
+                CborValue::Text("Alt".to_owned()),
+            ),
+            (CborValue::Text("sample_id".to_owned()), CborValue::Null),
+            (
+                CborValue::Text("volume".to_owned()),
+                CborValue::Float64(0.5),
+            ),
+            (CborValue::Text("pan".to_owned()), CborValue::Float64(0.0)),
+            (
+                CborValue::Text("send_a".to_owned()),
+                CborValue::Float64(0.0),
+            ),
+            (
+                CborValue::Text("send_b".to_owned()),
+                CborValue::Float64(0.0),
+            ),
+            (
+                CborValue::Text("output_route".to_owned()),
+                CborValue::Text("main".to_owned()),
+            ),
+            (CborValue::Text("mute".to_owned()), CborValue::Bool(false)),
+            (CborValue::Text("solo".to_owned()), CborValue::Bool(false)),
+            (
+                CborValue::Text("choke_group".to_owned()),
+                CborValue::Unsigned(0),
+            ),
+            (
+                CborValue::Text("pattern_length".to_owned()),
+                CborValue::Unsigned(12),
+            ),
+            (
+                CborValue::Text("selected_fx_slot".to_owned()),
+                CborValue::Unsigned(0),
+            ),
+        ])]),
+    )]);
+    // queued_pattern null branch
+    if let CborValue::Map(ref mut map) = rack_defaults {
+        map_set(map, "queued_pattern", CborValue::Null);
+        map_set(map, "rack_index", CborValue::Unsigned(0));
+        map_set(map, "schema_version", CborValue::Unsigned(1));
+    }
+    fs::write(
+        work.join("scene-01.cbor"),
+        encode_cbor(&rack_defaults).unwrap(),
+    )
+    .unwrap();
+    let loaded = import_v1_bundle_readonly(&work).unwrap();
+    assert_eq!(loaded.track(RackId::ZERO, TrackId::ZERO).name, "Alt");
+    assert_eq!(loaded.rack(RackId::ZERO).queued_pattern, None);
+
+    // no scene files -> MissingFile
+    let no_scene = temp_dir("v1_no_scene");
+    copy_tree_dir(&template, &no_scene);
+    fs::remove_file(no_scene.join("scene-01.cbor")).unwrap();
+    assert!(matches!(
+        import_v1_bundle_readonly(&no_scene),
+        Err(BundleError::MissingFile(_))
+    ));
+    // mixed rack-*.cbor and scene-*.cbor -> SchemaConflict
+    let mixed = temp_dir("v1_mixed");
+    copy_tree_dir(&template, &mixed);
+    fs::write(mixed.join("rack-01.cbor"), b"{}").unwrap();
+    assert!(matches!(
+        import_v1_bundle_readonly(&mixed),
+        Err(BundleError::SchemaConflict(_))
+    ));
+    // rack-only legacy files are accepted
+    let rack_only = temp_dir("v1_rack_only");
+    copy_tree_dir(&template, &rack_only);
+    fs::rename(
+        rack_only.join("scene-01.cbor"),
+        rack_only.join("rack-01.cbor"),
+    )
+    .unwrap();
+    let loaded = import_v1_bundle_readonly(&rack_only).unwrap();
+    assert_eq!(loaded.project_name(), "V1 Rich");
+    // missing manifest / unsupported manifest version
+    let no_manifest = temp_dir("v1_no_manifest");
+    copy_tree_dir(&template, &no_manifest);
+    fs::remove_file(no_manifest.join("manifest.cbor")).unwrap();
+    assert!(import_v1_bundle_readonly(&no_manifest).is_err());
+    let bad_manifest = temp_dir("v1_bad_manifest");
+    copy_tree_dir(&template, &bad_manifest);
+    fs::write(
+        bad_manifest.join("manifest.cbor"),
+        encode_cbor(&CborValue::Map(vec![(
+            CborValue::Text("format_version".to_owned()),
+            CborValue::Unsigned(2),
+        )]))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(import_v1_bundle_readonly(&bad_manifest).is_err());
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&no_scene);
+    let _ = fs::remove_dir_all(&mixed);
+    let _ = fs::remove_dir_all(&rack_only);
+    let _ = fs::remove_dir_all(&no_manifest);
+    let _ = fs::remove_dir_all(&bad_manifest);
+}
+
+#[test]
+fn coalescing_merges_continuous_edits_into_single_undo_step() {
+    use sp16_model::{FxDescriptorId, FxSlotTarget};
+
+    let r0 = RackId::ZERO;
+    let t0 = TrackId::ZERO;
+    let r1 = RackId::from_const(1);
+    let t1 = TrackId::from_const(1);
+
+    // Global bus volume
+    let mut m = AppModel::new();
+    let orig_a = m.send_a_vol();
+    m.dispatch_coalesced(
+        Command::SetGlobalBusVolume {
+            bus_idx: 0,
+            volume: 40,
+        },
+        1,
+        100,
+    );
+    m.dispatch_coalesced(
+        Command::SetGlobalBusVolume {
+            bus_idx: 0,
+            volume: 70,
+        },
+        1,
+        500,
+    );
+    assert_eq!(m.undo_log().undo_len(), 1);
+    assert_eq!(m.send_a_vol(), 70);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.send_a_vol(), orig_a);
+    m.dispatch(Command::Redo);
+    assert_eq!(m.send_a_vol(), 70);
+    // different bus target does not coalesce
+    m.dispatch_coalesced(
+        Command::SetGlobalBusVolume {
+            bus_idx: 1,
+            volume: 60,
+        },
+        1,
+        600,
+    );
+    assert_eq!(m.undo_log().undo_len(), 2);
+    // out-of-range bus index falls through to no-op dispatch
+    m.dispatch_coalesced(
+        Command::SetGlobalBusVolume {
+            bus_idx: 9,
+            volume: 50,
+        },
+        1,
+        700,
+    );
+
+    // TrackGainMilli / TrackVolume / TrackPan / TrackSendA / TrackSendB
+    let mut m = AppModel::new();
+    let orig_gain = m.track(r0, t0).gain_milli();
+    m.dispatch_coalesced(
+        Command::SetTrackGainMilli {
+            rack: r0,
+            track: t0,
+            gain_milli: 1200,
+        },
+        2,
+        10,
+    );
+    m.dispatch_coalesced(
+        Command::SetTrackGainMilli {
+            rack: r0,
+            track: t0,
+            gain_milli: 1500,
+        },
+        2,
+        20,
+    );
+    assert_eq!(m.undo_log().undo_len(), 1);
+    assert_eq!(m.track(r0, t0).gain_milli(), 1500);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.track(r0, t0).gain_milli(), orig_gain);
+    m.dispatch(Command::Redo);
+    assert_eq!(m.track(r0, t0).gain_milli(), 1500);
+    m.dispatch_coalesced(
+        Command::SetTrackGainMilli {
+            rack: r0,
+            track: t1,
+            gain_milli: 900,
+        },
+        2,
+        30,
+    );
+    assert_eq!(m.undo_log().undo_len(), 2);
+
+    let mut m = AppModel::new();
+    let orig_vol = m.track(r0, t0).volume;
+    m.dispatch_coalesced(
+        Command::TrackVolume {
+            rack: r0,
+            track: t0,
+            volume: 0.4,
+        },
+        3,
+        10,
+    );
+    m.dispatch_coalesced(
+        Command::TrackVolume {
+            rack: r0,
+            track: t0,
+            volume: 0.9,
+        },
+        3,
+        20,
+    );
+    assert_eq!(m.undo_log().undo_len(), 1);
+    m.dispatch(Command::Undo);
+    assert!((m.track(r0, t0).volume - orig_vol).abs() < 1e-6);
+    m.dispatch(Command::Redo);
+    assert!((m.track(r0, t0).volume - 0.9).abs() < 1e-6);
+    m.dispatch_coalesced(
+        Command::TrackVolume {
+            rack: r1,
+            track: t0,
+            volume: 0.5,
+        },
+        3,
+        30,
+    );
+    assert_eq!(m.undo_log().undo_len(), 2);
+
+    let mut m = AppModel::new();
+    let orig_pan = m.track(r0, t0).pan;
+    m.dispatch_coalesced(
+        Command::TrackPan {
+            rack: r0,
+            track: t0,
+            pan: -0.2,
+        },
+        4,
+        10,
+    );
+    m.dispatch_coalesced(
+        Command::TrackPan {
+            rack: r0,
+            track: t0,
+            pan: 0.6,
+        },
+        4,
+        20,
+    );
+    assert_eq!(m.undo_log().undo_len(), 1);
+    m.dispatch(Command::Undo);
+    assert!((m.track(r0, t0).pan - orig_pan).abs() < 1e-6);
+    m.dispatch(Command::Redo);
+    assert!((m.track(r0, t0).pan - 0.6).abs() < 1e-6);
+    m.dispatch_coalesced(
+        Command::TrackPan {
+            rack: r0,
+            track: t1,
+            pan: 0.1,
+        },
+        4,
+        30,
+    );
+    assert_eq!(m.undo_log().undo_len(), 2);
+
+    let mut m = AppModel::new();
+    let orig_sa = m.track(r0, t0).send_a;
+    m.dispatch_coalesced(
+        Command::TrackSendA {
+            rack: r0,
+            track: t0,
+            send_a: 0.2,
+        },
+        5,
+        10,
+    );
+    m.dispatch_coalesced(
+        Command::TrackSendA {
+            rack: r0,
+            track: t0,
+            send_a: 0.7,
+        },
+        5,
+        20,
+    );
+    assert_eq!(m.undo_log().undo_len(), 1);
+    m.dispatch(Command::Undo);
+    assert!((m.track(r0, t0).send_a - orig_sa).abs() < 1e-6);
+    m.dispatch(Command::Redo);
+    assert!((m.track(r0, t0).send_a - 0.7).abs() < 1e-6);
+    m.dispatch_coalesced(
+        Command::TrackSendA {
+            rack: r0,
+            track: t1,
+            send_a: 0.2,
+        },
+        5,
+        30,
+    );
+    assert_eq!(m.undo_log().undo_len(), 2);
+
+    let mut m = AppModel::new();
+    let orig_sb = m.track(r0, t0).send_b;
+    m.dispatch_coalesced(
+        Command::TrackSendB {
+            rack: r0,
+            track: t0,
+            send_b: 0.1,
+        },
+        6,
+        10,
+    );
+    m.dispatch_coalesced(
+        Command::TrackSendB {
+            rack: r0,
+            track: t0,
+            send_b: 0.8,
+        },
+        6,
+        20,
+    );
+    assert_eq!(m.undo_log().undo_len(), 1);
+    m.dispatch(Command::Undo);
+    assert!((m.track(r0, t0).send_b - orig_sb).abs() < 1e-6);
+    m.dispatch(Command::Redo);
+    assert!((m.track(r0, t0).send_b - 0.8).abs() < 1e-6);
+    m.dispatch_coalesced(
+        Command::TrackSendB {
+            rack: r0,
+            track: t1,
+            send_b: 0.3,
+        },
+        6,
+        30,
+    );
+    assert_eq!(m.undo_log().undo_len(), 2);
+
+    // TrackStretchRatio
+    let mut m = AppModel::new();
+    let orig_ratio = m.track(r0, t0).stretch_ratio;
+    let orig_src_bpm = m.track(r0, t0).source_bpm_x100;
+    m.dispatch_coalesced(
+        Command::SetTrackStretchRatio {
+            rack: r0,
+            track: t0,
+            ratio: 1.2,
+            source_bpm_x100: Some(12_345),
+        },
+        7,
+        10,
+    );
+    m.dispatch_coalesced(
+        Command::SetTrackStretchRatio {
+            rack: r0,
+            track: t0,
+            ratio: 1.7,
+            source_bpm_x100: None,
+        },
+        7,
+        20,
+    );
+    assert_eq!(m.undo_log().undo_len(), 1);
+    assert!((m.track(r0, t0).stretch_ratio - 1.7).abs() < 1e-4);
+    assert_eq!(m.track(r0, t0).source_bpm_x100, 12_345);
+    m.dispatch(Command::Undo);
+    assert!((m.track(r0, t0).stretch_ratio - orig_ratio).abs() < 1e-4);
+    assert_eq!(m.track(r0, t0).source_bpm_x100, orig_src_bpm);
+    m.dispatch(Command::Redo);
+    assert!((m.track(r0, t0).stretch_ratio - 1.7).abs() < 1e-4);
+
+    // RackVolume
+    let mut m = AppModel::new();
+    let orig_rvol = m.rack(r0).volume;
+    m.dispatch_coalesced(
+        Command::RackVolume {
+            rack: r0,
+            volume: 0.3,
+        },
+        8,
+        10,
+    );
+    m.dispatch_coalesced(
+        Command::RackVolume {
+            rack: r0,
+            volume: 0.85,
+        },
+        8,
+        20,
+    );
+    assert_eq!(m.undo_log().undo_len(), 1);
+    m.dispatch(Command::Undo);
+    assert!((m.rack(r0).volume - orig_rvol).abs() < 1e-6);
+    m.dispatch(Command::Redo);
+    assert!((m.rack(r0).volume - 0.85).abs() < 1e-6);
+    m.dispatch_coalesced(
+        Command::RackVolume {
+            rack: r1,
+            volume: 0.4,
+        },
+        8,
+        30,
+    );
+    assert_eq!(m.undo_log().undo_len(), 2);
+
+    // FxSlot param continuous + bypass incompatibility prevents coalesce
+    let mut m = AppModel::new();
+    let target = FxSlotTarget::Track {
+        rack: r0,
+        track: t0,
+        slot: 0,
+    };
+    m.dispatch(Command::AssignFxSlot {
+        target,
+        descriptor: FxDescriptorId::STOCK_FILTER,
+    });
+    let base_undo = m.undo_log().undo_len();
+    let orig_param = m.fx_slot(target).unwrap().params[0];
+    m.dispatch_coalesced(
+        Command::SetFxSlotParam {
+            target,
+            param_idx: 0,
+            value: 0.2,
+        },
+        9,
+        10,
+    );
+    m.dispatch_coalesced(
+        Command::SetFxSlotParam {
+            target,
+            param_idx: 0,
+            value: 0.7,
+        },
+        9,
+        20,
+    );
+    assert_eq!(m.undo_log().undo_len(), base_undo + 1);
+    assert!((m.fx_slot(target).unwrap().params[0] - 0.7).abs() < 1e-5);
+    m.dispatch(Command::Undo);
+    assert!((m.fx_slot(target).unwrap().params[0] - orig_param).abs() < 1e-5);
+    m.dispatch(Command::Redo);
+    assert!((m.fx_slot(target).unwrap().params[0] - 0.7).abs() < 1e-5);
+    let target2 = FxSlotTarget::Rack { rack: r0, slot: 0 };
+    m.dispatch(Command::AssignFxSlot {
+        target: target2,
+        descriptor: FxDescriptorId::STOCK_DELAY,
+    });
+    let base2 = m.undo_log().undo_len();
+    m.dispatch_coalesced(
+        Command::SetFxSlotParam {
+            target: target2,
+            param_idx: 0,
+            value: 0.3,
+        },
+        9,
+        30,
+    );
+    assert_eq!(m.undo_log().undo_len(), base2 + 1);
+    // toggling bypass creates different after.bypassed so next param edit starts new step
+    m.dispatch(Command::SetFxTempoSync {
+        target: target2,
+        enabled: true,
+    });
+    let base3 = m.undo_log().undo_len();
+    m.dispatch_coalesced(
+        Command::SetFxSlotParam {
+            target: target2,
+            param_idx: 0,
+            value: 0.4,
+        },
+        9,
+        40,
+    );
+    assert_eq!(m.undo_log().undo_len(), base3 + 1);
+
+    // BpmX100 + window expiry + label isolation
+    let mut m = AppModel::new();
+    let orig_bpm = m.bpm_x100();
+    m.dispatch_coalesced(Command::SetBpmX100(13_000), 10, 100);
+    m.dispatch_coalesced(Command::SetBpmX100(14_000), 10, 1_100);
+    assert_eq!(m.undo_log().undo_len(), 1);
+    assert_eq!(m.bpm_x100(), 14_000);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.bpm_x100(), orig_bpm);
+    m.dispatch(Command::Redo);
+    assert_eq!(m.bpm_x100(), 14_000);
+    m.dispatch_coalesced(Command::SetBpmX100(15_000), 10, 2_101);
+    assert_eq!(m.undo_log().undo_len(), 2);
+    let mut m2 = AppModel::new();
+    m2.dispatch_coalesced(Command::SetBpmX100(13_000), 11, 100);
+    m2.dispatch_coalesced(Command::SetBpmX100(13_500), 12, 200);
+    assert_eq!(m2.undo_log().undo_len(), 2);
+
+    // KnobValue + ResetKnobToDefault
+    let mut m = AppModel::new();
+    let orig_knob = m.knobs()[0].value;
+    m.dispatch_coalesced(
+        Command::AdjustKnob {
+            col: 0,
+            delta: 10,
+            fine: false,
+        },
+        13,
+        100,
+    );
+    m.dispatch_coalesced(
+        Command::AdjustKnob {
+            col: 0,
+            delta: 10,
+            fine: false,
+        },
+        13,
+        200,
+    );
+    assert_eq!(m.undo_log().undo_len(), 1);
+    let after_knob = m.knobs()[0].value;
+    assert_ne!(after_knob, orig_knob);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.knobs()[0].value, orig_knob);
+    m.dispatch(Command::Redo);
+    assert_eq!(m.knobs()[0].value, after_knob);
+    m.dispatch_coalesced(
+        Command::AdjustKnob {
+            col: 1,
+            delta: 5,
+            fine: true,
+        },
+        13,
+        300,
+    );
+    assert_eq!(m.undo_log().undo_len(), 2);
+    m.dispatch(Command::ResetKnobToDefault(0));
+    assert_eq!(m.knobs()[0].value, m.knobs()[0].default_value);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.knobs()[0].value, after_knob);
+    m.dispatch(Command::Redo);
+    assert_eq!(m.knobs()[0].value, m.knobs()[0].default_value);
+
+    // Prophet6ParamBits
+    let mut m = AppModel::new();
+    let orig_cutoff = m.prophet6().cutoff;
+    m.dispatch_coalesced(
+        Command::Prophet6SetParam {
+            index: PROPHET6_PARAM_CUTOFF,
+            value: 0.2,
+        },
+        14,
+        100,
+    );
+    m.dispatch_coalesced(
+        Command::Prophet6SetParam {
+            index: PROPHET6_PARAM_CUTOFF,
+            value: 0.8,
+        },
+        14,
+        200,
+    );
+    assert_eq!(m.undo_log().undo_len(), 1);
+    assert!((m.prophet6().cutoff - 0.8).abs() < 1e-5);
+    m.dispatch(Command::Undo);
+    assert!((m.prophet6().cutoff - orig_cutoff).abs() < 1e-5);
+    m.dispatch(Command::Redo);
+    assert!((m.prophet6().cutoff - 0.8).abs() < 1e-5);
+    m.dispatch_coalesced(
+        Command::Prophet6SetParam {
+            index: PROPHET6_PARAM_RESONANCE,
+            value: 0.3,
+        },
+        14,
+        300,
+    );
+    assert_eq!(m.undo_log().undo_len(), 2);
+
+    // Non-Op entries do not coalesce
+    let mut m = AppModel::new();
+    m.dispatch_coalesced(
+        Command::SetTrackName {
+            rack: r0,
+            track: t0,
+            name: "One".to_owned(),
+        },
+        15,
+        100,
+    );
+    m.dispatch_coalesced(
+        Command::SetTrackName {
+            rack: r0,
+            track: t0,
+            name: "Two".to_owned(),
+        },
+        15,
+        200,
+    );
+    assert_eq!(m.undo_log().undo_len(), 2);
+    assert_eq!(m.track(r0, t0).name, "Two");
+    m.dispatch(Command::Undo);
+    assert_eq!(m.track(r0, t0).name, "One");
+}
+
+#[test]
+fn dispatch_ui_fx_mixer_browser_commands_state_and_undo_redo() {
+    use sp16_core::{FocusContext, PadMode, RackLayer, ScreenId};
+    use sp16_model::{
+        AlsaBufferFrames, BrowserEntry, BrowserSortOrder, BrowserStorageRoot, FxCategoryChip,
+        FxDescriptorId, FxPickerTab, FxPreset, FxSlotTarget, HeaderTelemetryMode, MixerLevel,
+        PatternLaunchScope, PresetEntry, ProjectBrowserAction, ProjectBrowserEntry, ProjectFormat,
+        UtilityTab, XyFxMode, XyFxTarget,
+    };
+
+    let r0 = RackId::ZERO;
+    let t0 = TrackId::ZERO;
+    let t1 = TrackId::from_const(1);
+
+    let mut m = AppModel::new();
+    m.dispatch(Command::SetUtilityTab(UtilityTab::Display));
+    assert_eq!(m.utility_tab(), UtilityTab::Display);
+    m.dispatch(Command::SetBacklightLevel(0));
+    assert_eq!(m.config().backlight_level, sp16_model::MIN_BACKLIGHT_LEVEL);
+    m.dispatch(Command::SetBacklightLevel(255));
+    assert_eq!(m.config().backlight_level, sp16_model::MAX_BACKLIGHT_LEVEL);
+    m.dispatch(Command::SetLedDimmer(255));
+    assert_eq!(m.config().led_dimmer, sp16_model::MAX_LED_DIMMER);
+    m.dispatch(Command::SetHeaderTelemetry(HeaderTelemetryMode::Cpu));
+    assert_eq!(m.config().header_telemetry, HeaderTelemetryMode::Cpu);
+    m.dispatch(Command::SetBufferFrames(AlsaBufferFrames::F256));
+    assert_eq!(m.config().buffer_frames, AlsaBufferFrames::F256);
+    m.dispatch(Command::SetAnalogLimiter(true));
+    assert!(m.config().analog_limiter);
+    m.dispatch(Command::SetMidiPass(false));
+    assert!(!m.config().midi_pass);
+    m.dispatch(Command::SetShiftHeld(true));
+    assert!(m.shift_held());
+    m.dispatch(Command::ToggleRackLayerView);
+    assert!(m.rack_layer_view());
+    m.dispatch(Command::ToggleRackLayerView);
+    assert!(!m.rack_layer_view());
+    m.dispatch(Command::TogglePlay);
+    assert!(m.is_playing());
+    m.dispatch(Command::Stop);
+    assert!(!m.is_playing());
+    m.dispatch(Command::ClearToast);
+    m.dispatch(Command::OpenPowerSheet);
+    assert!(m.power_sheet().visible);
+    m.dispatch(Command::ClosePowerSheet);
+    assert!(!m.power_sheet().visible);
+    m.dispatch(Command::RequestReturnToBootmenu);
+    assert_eq!(
+        m.power_sheet().pending_exit,
+        Some(sp16_model::ExitRequest::ReturnToBootmenu)
+    );
+    m.dispatch(Command::RequestSafePowerOff);
+    assert_eq!(
+        m.power_sheet().pending_exit,
+        Some(sp16_model::ExitRequest::SafePowerOff)
+    );
+
+    // Focus / navigation reversible
+    let mut focus = FocusContext::new_default();
+    focus.focused_rack = RackId::from_const(2);
+    focus.selected_track = TrackId::from_const(3);
+    m.dispatch(Command::SetFocus(focus));
+    assert_eq!(m.focus().focused_rack, RackId::from_const(2));
+    m.dispatch(Command::Undo);
+    assert_eq!(m.focus().focused_rack, r0);
+    m.dispatch(Command::Redo);
+    assert_eq!(m.focus().focused_rack, RackId::from_const(2));
+    m.dispatch(Command::SelectRack(r0));
+    assert_eq!(m.focus().focused_rack, r0);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.focus().focused_rack, RackId::from_const(2));
+    m.dispatch(Command::SelectTrack(t1));
+    assert_eq!(m.focus().selected_track, t1);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.focus().selected_track, TrackId::from_const(3));
+    m.dispatch(Command::SetPadMode(PadMode::Chromatic));
+    assert_eq!(m.focus().pad_mode, PadMode::Chromatic);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.focus().pad_mode, PadMode::TrackTrigger);
+    m.dispatch(Command::SetRackLayer(RackLayer::Fx));
+    assert_eq!(m.focus().rack_layer, RackLayer::Fx);
+    m.dispatch(Command::SetScreen(ScreenId::Mixer));
+    assert_eq!(m.active_screen(), ScreenId::Mixer);
+    m.dispatch(Command::NavigateBack);
+    assert_eq!(m.active_screen(), ScreenId::Home);
+    m.dispatch(Command::SetScreen(ScreenId::Mixer));
+    m.dispatch(Command::Undo);
+    assert_eq!(m.active_screen(), ScreenId::Home);
+    m.dispatch(Command::Redo);
+    assert_eq!(m.active_screen(), ScreenId::Mixer);
+
+    // Knobs
+    let before_knob = m.knobs()[0].value;
+    m.dispatch(Command::AdjustKnob {
+        col: 0,
+        delta: 20,
+        fine: false,
+    });
+    assert_ne!(m.knobs()[0].value, before_knob);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.knobs()[0].value, before_knob);
+    m.dispatch(Command::ResetKnobToDefault(0));
+
+    // FX picker & slots
+    let fx_target = FxSlotTarget::Track {
+        rack: r0,
+        track: t0,
+        slot: 1,
+    };
+    m.dispatch(Command::OpenFxPicker(fx_target));
+    assert!(m.fx_picker().open);
+    m.dispatch(Command::SetFxPickerTab(FxPickerTab::Stock));
+    assert_eq!(m.fx_picker().tab, FxPickerTab::Stock);
+    m.dispatch(Command::SetFxPickerCategory(FxCategoryChip::Filter));
+    assert_eq!(m.fx_picker().category, FxCategoryChip::Filter);
+    m.dispatch(Command::SetFxPickerSelectedIndex(2));
+    assert_eq!(m.fx_picker().selected_index, 2);
+    assert!(!m.active_fx_picker_entries().is_empty());
+    m.dispatch(Command::AssignFxFromPicker(FxDescriptorId::STOCK_FILTER));
+    assert!(!m.fx_picker().open);
+    assert_eq!(
+        m.fx_slot(fx_target).unwrap().descriptor,
+        Some(FxDescriptorId::STOCK_FILTER)
+    );
+    m.dispatch(Command::OpenFxPicker(FxSlotTarget::Master { slot: 9 }));
+    assert!(!m.fx_picker().open);
+    m.dispatch(Command::OpenFxPicker(fx_target));
+    m.dispatch(Command::CloseFxPicker);
+    assert!(!m.fx_picker().open);
+    m.dispatch(Command::BypassFxSlot(fx_target));
+    assert!(m.fx_slot(fx_target).unwrap().bypassed);
+    m.dispatch(Command::Undo);
+    assert!(!m.fx_slot(fx_target).unwrap().bypassed);
+    m.dispatch(Command::SetFxSlotBypass {
+        target: fx_target,
+        bypassed: true,
+    });
+    assert!(m.fx_slot(fx_target).unwrap().bypassed);
+    m.dispatch(Command::SetFxSlotParam {
+        target: fx_target,
+        param_idx: 0,
+        value: 0.4,
+    });
+    assert!((m.fx_slot(fx_target).unwrap().params[0] - 0.4).abs() < 1e-5);
+    m.dispatch(Command::SetFxSlotParam {
+        target: fx_target,
+        param_idx: 99,
+        value: 0.4,
+    });
+    m.dispatch(Command::SetFxTempoSync {
+        target: fx_target,
+        enabled: true,
+    });
+    assert!(m.fx_slot(fx_target).unwrap().tempo_sync);
+    m.dispatch(Command::SetFxDelayMode {
+        target: fx_target,
+        tape_mode: true,
+    });
+    assert!(m.fx_slot(fx_target).unwrap().tape_mode);
+    m.dispatch(Command::SelectTrackFxSlot {
+        rack: r0,
+        track: t0,
+        slot: 2,
+    });
+    assert_eq!(m.track(r0, t0).selected_fx_slot, 2);
+    let fx_target0 = FxSlotTarget::Track {
+        rack: r0,
+        track: t0,
+        slot: 0,
+    };
+    m.dispatch(Command::AssignFxSlot {
+        target: fx_target0,
+        descriptor: FxDescriptorId::STOCK_DELAY,
+    });
+    m.dispatch(Command::SwapTrackFxSlots {
+        rack: r0,
+        track: t0,
+        slot_a: 0,
+        slot_b: 1,
+    });
+    assert_eq!(
+        m.fx_slot(fx_target0).unwrap().descriptor,
+        Some(FxDescriptorId::STOCK_FILTER)
+    );
+    m.dispatch(Command::Undo);
+    assert_eq!(
+        m.fx_slot(fx_target0).unwrap().descriptor,
+        Some(FxDescriptorId::STOCK_DELAY)
+    );
+    m.dispatch(Command::RemoveFxSlot(fx_target0));
+    assert!(m.fx_slot(fx_target0).unwrap().descriptor.is_none());
+    m.dispatch(Command::AssignFxSlot {
+        target: FxSlotTarget::Master { slot: 9 },
+        descriptor: FxDescriptorId::STOCK_DELAY,
+    });
+    // preset apply / loaded preset / list
+    let preset = FxPreset::new(
+        "LeadFilter",
+        "Filter",
+        FxDescriptorId::STOCK_FILTER,
+        [0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+    )
+    .with_clap_state("org.demo.fx", vec![5, 6]);
+    m.dispatch(Command::ApplyFxPreset {
+        target: fx_target,
+        preset: preset.clone(),
+    });
+    assert_eq!(
+        m.fx_slot(fx_target).unwrap().descriptor,
+        Some(FxDescriptorId::STOCK_FILTER)
+    );
+    assert_eq!(m.clap_slot(fx_target).unwrap().plugin_id, "org.demo.fx");
+    m.dispatch(Command::Undo);
+    assert!(m.clap_slot(fx_target).is_none());
+    m.dispatch(Command::Redo);
+    assert_eq!(m.clap_slot(fx_target).unwrap().opaque_state, vec![5, 6]);
+    m.dispatch(Command::ApplyLoadedFxPreset {
+        target: fx_target,
+        preset: FxPreset::new(
+            "NoClap",
+            "Delay",
+            FxDescriptorId::STOCK_DELAY,
+            [0.5; sp16_model::FX_PARAM_COUNT],
+        ),
+    });
+    assert!(m.clap_slot(fx_target).is_none());
+    m.dispatch(Command::SetFxPresetsList(vec![PresetEntry {
+        filename: "LeadFilter.preset".to_owned(),
+        name: "LeadFilter".to_owned(),
+        category: "Filter".to_owned(),
+        descriptor: FxDescriptorId::STOCK_FILTER,
+        plugin_id: None,
+    }]));
+    assert_eq!(m.fx_presets().len(), 1);
+
+    // Sample browser live kit build
+    m.dispatch(Command::OpenSampleBrowser {
+        rack: r0,
+        track: t1,
+    });
+    assert_eq!(m.active_screen(), ScreenId::SampleBrowser);
+    assert_eq!(m.sample_browser().target.track, t1);
+    m.dispatch(Command::SelectBrowserSoundTarget {
+        rack: r0,
+        track: t0,
+    });
+    assert_eq!(m.sample_browser().target.track, t0);
+    m.dispatch(Command::SetBrowserStorageRoot(BrowserStorageRoot::Usb));
+    assert_eq!(m.sample_browser().root, BrowserStorageRoot::Usb);
+    m.dispatch(Command::BrowserEnterDir("drums".to_owned()));
+    assert_eq!(m.sample_browser().current_path, "drums");
+    m.dispatch(Command::BrowserEnterDir("kits".to_owned()));
+    assert_eq!(m.sample_browser().current_path, "drums/kits");
+    m.dispatch(Command::BrowserNavigateUp);
+    assert_eq!(m.sample_browser().current_path, "drums");
+    m.dispatch(Command::SetBrowserEntries(vec![
+        BrowserEntry {
+            id: "dir".to_owned(),
+            name: "Kits".to_owned(),
+            is_dir: true,
+            duration_ms: 0,
+            sample_rate_hz: 0,
+            channels: 0,
+        },
+        BrowserEntry::sample("snares/s1.wav", "Snare1", 1200, 48_000, 2),
+    ]));
+    m.dispatch(Command::SetBrowserCursor(99));
+    assert_eq!(m.sample_browser().cursor, 1);
+    m.dispatch(Command::SetBrowserPreviewActive(true));
+    assert!(m.sample_browser().preview_active);
+    m.dispatch(Command::BrowserLoadSelected);
+    assert_eq!(m.track(r0, t0).sample_id.as_deref(), Some("snares/s1.wav"));
+    m.dispatch(Command::Undo);
+    assert_eq!(m.track(r0, t0).sample_id, None);
+    m.dispatch(Command::SetBrowserSearchQuery("x".repeat(100)));
+    assert!(m.sample_browser().search_query.len() <= 64);
+    m.dispatch(Command::SetBrowserSortOrder(BrowserSortOrder::NameDesc));
+    assert_eq!(m.sample_browser().sort_order, BrowserSortOrder::NameDesc);
+    m.dispatch(Command::SetBrowserPreviewVolume(f32::NAN));
+    assert!((m.sample_browser().preview_volume - 0.8).abs() < 1e-6);
+    m.dispatch(Command::SetBrowserPreviewVolume(0.3));
+    assert!((m.sample_browser().preview_volume - 0.3).abs() < 1e-6);
+
+    // Project browser commands
+    m.dispatch(Command::SetProjectBrowserEntries {
+        root_dir: "/music".to_owned(),
+        entries: vec![ProjectBrowserEntry {
+            name: "Set.sixteen".to_owned(),
+            path: "/music/Set.sixteen".to_owned(),
+            format: ProjectFormat::SixteenV2,
+            modified_unix_ms: 123,
+            size_bytes: 456,
+        }],
+    });
+    assert_eq!(m.project_browser().entries.len(), 1);
+    m.dispatch(Command::SetProjectBrowserCursor(5));
+    assert_eq!(m.project_browser().cursor, 0);
+    m.dispatch(Command::RequestProjectAction(ProjectBrowserAction::SaveAs(
+        "New".to_owned(),
+    )));
+    assert!(m.project_browser().pending_action.is_some());
+    m.dispatch(Command::ClearProjectAction);
+    assert!(m.project_browser().pending_action.is_none());
+
+    // Mixer / patterns / arm-mute latch
+    m.dispatch(Command::SetMixerLevel(MixerLevel::RackTracks(r0)));
+    assert_eq!(m.mixer_level(), MixerLevel::RackTracks(r0));
+    m.dispatch(Command::SetSendAPost(false));
+    assert!(!m.send_a_post());
+    m.dispatch(Command::SetSendBPost(false));
+    assert!(!m.send_b_post());
+    m.dispatch(Command::ToggleMotionRecord);
+    assert!(m.motion_rec_armed());
+    m.dispatch(Command::RackMute {
+        rack: r0,
+        muted: true,
+    });
+    assert!(m.rack(r0).mute);
+    m.dispatch(Command::Undo);
+    assert!(!m.rack(r0).mute);
+    m.dispatch(Command::RackSolo {
+        rack: r0,
+        solo: true,
+    });
+    assert!(m.rack(r0).solo);
+    m.dispatch(Command::RackVolume {
+        rack: r0,
+        volume: 0.55,
+    });
+    assert!((m.rack(r0).volume - 0.55).abs() < 1e-5);
+    m.dispatch(Command::TrackOutputRoute {
+        rack: r0,
+        track: t0,
+        route: sp16_model::OutputRoute::Cue,
+    });
+    assert_eq!(m.track(r0, t0).output_route, sp16_model::OutputRoute::Cue);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.track(r0, t0).output_route, sp16_model::OutputRoute::Main);
+    m.dispatch(Command::SetTrackChokeGroup {
+        rack: r0,
+        track: t0,
+        choke_group: 99,
+    });
+    assert_eq!(m.track(r0, t0).choke_group, sp16_model::MAX_CHOKE_GROUP);
+    m.dispatch(Command::SetTrackName {
+        rack: r0,
+        track: t0,
+        name: "Kick".to_owned(),
+    });
+    assert_eq!(m.track(r0, t0).name, "Kick");
+    m.dispatch(Command::SetRackName {
+        rack: r0,
+        name: "Drums".to_owned(),
+    });
+    assert_eq!(m.rack(r0).name, "Drums");
+    m.dispatch(Command::SetTrackPatternLength {
+        rack: r0,
+        track: t0,
+        len: 32,
+    });
+    assert_eq!(m.track(r0, t0).pattern_length, 32);
+    assert_eq!(m.track(r0, t0).pattern(0).unwrap().length, 32);
+    m.dispatch(Command::Undo);
+    assert_eq!(
+        m.track(r0, t0).pattern_length,
+        sp16_model::DEFAULT_PATTERN_LENGTH
+    );
+    m.dispatch(Command::SetPatternLaunchScope(PatternLaunchScope::Rack));
+    assert_eq!(m.pattern_launch_scope(), PatternLaunchScope::Rack);
+    m.dispatch(Command::QueuePattern {
+        rack: r0,
+        pattern: 5,
+    });
+    m.dispatch(Command::CommitQueuedPatterns);
+    assert_eq!(m.rack(r0).active_pattern, 5);
+    assert_eq!(m.rack(r0).queued_pattern, None);
+    m.dispatch(Command::SetRackActivePattern {
+        rack: r0,
+        pattern: 2,
+    });
+    assert_eq!(m.rack(r0).active_pattern, 2);
+    m.dispatch(Command::SetPatternLaunchScope(PatternLaunchScope::All));
+    m.dispatch(Command::QueuePattern {
+        rack: r0,
+        pattern: 3,
+    });
+    m.dispatch(Command::ArmMuteCancel);
+    m.dispatch(Command::ArmMuteEnter);
+    assert!(m.arm_mute_latch().armed);
+    m.dispatch(Command::ArmMuteToggleRack(r0));
+    m.dispatch(Command::ArmMuteToggleTrack(r0, t0));
+    assert!(m.arm_mute_latch().is_rack_staged(r0));
+    assert!(m.arm_mute_latch().is_track_staged(r0, t0));
+    m.dispatch(Command::ArmMuteCommit);
+    assert!(!m.arm_mute_latch().armed);
+    assert!(m.rack(r0).mute);
+    assert!(m.track(r0, t0).mute);
+    m.dispatch(Command::Undo);
+    assert!(!m.track(r0, t0).mute);
+    m.dispatch(Command::ArmMuteEnter);
+    m.dispatch(Command::ArmMuteToggleRack(r0));
+    m.dispatch(Command::ArmMuteCancel);
+    assert!(!m.arm_mute_latch().armed);
+    m.dispatch(Command::ArmMuteCommit);
+
+    // Arranger commands
+    m.dispatch(Command::ArrangerAddSection);
+    assert_eq!(m.arranger().sections.len(), 1);
+    m.dispatch(Command::Undo);
+    assert!(m.arranger().sections.is_empty());
+    m.dispatch(Command::Redo);
+    assert_eq!(m.arranger().sections.len(), 1);
+    m.dispatch(Command::ArrangerSetSectionBars {
+        section: 0,
+        bars: 0,
+    });
+    assert_eq!(m.arranger().sections[0].bars, sp16_model::MIN_SECTION_BARS);
+    m.dispatch(Command::ArrangerRemoveSection(0));
+    assert!(m.arranger().sections.is_empty());
+    m.dispatch(Command::Undo);
+    assert_eq!(m.arranger().sections.len(), 1);
+    m.dispatch(Command::Undo);
+    assert_eq!(
+        m.arranger().sections[0].bars,
+        sp16_model::DEFAULT_SECTION_BARS
+    );
+    m.dispatch(Command::ArrangerAddSection);
+    m.dispatch(Command::ArrangerSelectSection(1));
+    assert_eq!(m.arranger().active_section, 1);
+    m.dispatch(Command::ArrangerSetRackPattern {
+        section: 1,
+        rack: r0,
+        pattern: 4,
+    });
+    m.dispatch(Command::ArrangerSetTempoOverride {
+        section: 1,
+        tempo_override_x100: Some(99_999),
+    });
+    assert_eq!(
+        m.arranger().sections[1].tempo_override_x100,
+        Some(sp16_model::MAX_BPM_X100 as u32)
+    );
+    m.dispatch(Command::ArrangerToggleRackMask {
+        section: 1,
+        rack: r0,
+    });
+    assert!(m.arranger().sections[1].is_rack_enabled(r0));
+    m.dispatch(Command::ArrangerSetPlayingSong(true));
+    assert!(m.arranger().playing_song);
+
+    // Context sheet & clipboard
+    m.dispatch(Command::OpenContextSheet);
+    assert!(m.context_sheet().open);
+    m.dispatch(Command::SelectContextAction(5));
+    assert_eq!(m.context_sheet().selected, 5);
+    m.dispatch(Command::ExecuteContextAction(
+        sp16_model::ContextAction::CopyTrack,
+    ));
+    assert!(!m.context_sheet().open);
+    assert!(m.context_sheet().clipboard_track.is_some());
+    m.dispatch(Command::CloseContextSheet);
+    m.dispatch(Command::SelectTrack(t1));
+    m.dispatch(Command::ExecuteContextAction(
+        sp16_model::ContextAction::PasteTrack,
+    ));
+    assert_eq!(m.track(r0, t1).name, "Kick");
+    m.dispatch(Command::Undo);
+    assert_eq!(m.track(r0, t1).name, "T02");
+    m.dispatch(Command::CopyTrackTo {
+        source_rack: r0,
+        source_track: t0,
+        destination_rack: r0,
+        destination_track: t1,
+    });
+    assert_eq!(m.track(r0, t1).name, m.track(r0, t0).name);
+    m.dispatch(Command::CopyTrackTo {
+        source_rack: r0,
+        source_track: t0,
+        destination_rack: r0,
+        destination_track: t0,
+    });
+    m.dispatch(Command::CopyRackTo {
+        source_rack: r0,
+        destination_rack: RackId::from_const(1),
+    });
+    assert_eq!(m.rack(RackId::from_const(1)).name, m.rack(r0).name);
+    m.dispatch(Command::CopyRackTo {
+        source_rack: r0,
+        destination_rack: r0,
+    });
+    m.dispatch(Command::ExecuteContextAction(
+        sp16_model::ContextAction::DuplicateRack,
+    ));
+    m.dispatch(Command::Undo);
+    m.dispatch(Command::ExecuteContextAction(
+        sp16_model::ContextAction::ClearTrack,
+    ));
+    m.dispatch(Command::Undo);
+    m.dispatch(Command::ExecuteContextAction(
+        sp16_model::ContextAction::ClearPattern,
+    ));
+    m.dispatch(Command::Undo);
+    m.dispatch(Command::ExecuteContextAction(
+        sp16_model::ContextAction::AssignProphet6,
+    ));
+    assert_eq!(
+        m.prophet6().owner,
+        sp16_model::Prophet6Owner::Track(m.focus().focused_rack, m.focus().selected_track)
+    );
+    m.dispatch(Command::TogglePlay);
+    m.dispatch(Command::ArrangerSetPlayingSong(true));
+    m.dispatch(Command::GlobalPanic);
+    assert!(!m.is_playing());
+    assert!(!m.arranger().playing_song);
+    assert!(m.panic_epoch() >= 1);
+
+    // XY FX
+    m.dispatch(Command::SetXyFxMode(XyFxMode::Reverb));
+    assert_eq!(m.xy_fx().mode, XyFxMode::Reverb);
+    m.dispatch(Command::SetXyFxPosition {
+        x: 0.1,
+        y: 0.9,
+        touch: true,
+    });
+    assert!((m.xy_fx().x - 0.1).abs() < 1e-6);
+    assert!((m.xy_fx().y - 0.9).abs() < 1e-6);
+    assert!(m.xy_fx().touch);
+    m.dispatch(Command::SetXyFxToggle {
+        hold: Some(true),
+        latch: Some(true),
+        strip_enabled: Some(true),
+        bypass: Some(true),
+        reverse: Some(true),
+        limiter: Some(true),
+    });
+    assert!(m.xy_fx().hold && m.xy_fx().latch && m.xy_fx().bypass);
+    m.dispatch(Command::SetXyFxMix(0.5));
+    assert!((m.xy_fx().mix - 0.5).abs() < 1e-6);
+    m.dispatch(Command::SetXyFxTarget(XyFxTarget::Track {
+        rack: 2,
+        track: 3,
+    }));
+    assert_eq!(m.xy_fx().target, XyFxTarget::Track { rack: 2, track: 3 });
+    m.dispatch(Command::SetXyFxTarget(XyFxTarget::Track {
+        rack: 99,
+        track: 0,
+    }));
+    m.dispatch(Command::SetXyFxReleaseMs(250.0));
+    assert!((m.xy_fx().release_ms - 250.0).abs() < 1e-6);
+    m.dispatch(Command::SetXyFxTrackMask(0x0F0F));
+    assert_eq!(m.xy_fx().track_mask, 0x0F0F);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.xy_fx().track_mask, 0xFFFF);
+}
+
+#[test]
+fn dispatch_wave_prophet_clap_sync_lease_and_step_commands() {
+    use sp16_model::{
+        AdsrConfig, ChordMode, ClapPluginDescriptor, ClapPluginKind, FxSlotTarget, LfoConfig,
+        LfoDest, LfoMode, LfoShape, MidiConfig, MidiControllerProfile, MidiTrackConfig,
+        ModMatrixSlot, ModSource, OfflineRenderConfig, PrjCompatReport, Prophet6Owner,
+        ScaleChordConfig, ScaleType, StepData, StepKind, StretchMode, TouchStripMode,
+        TouchStripTarget, TrigCondition, MAX_CLAP_CATALOG_ENTRIES,
+    };
+
+    let r0 = RackId::ZERO;
+    let t0 = TrackId::ZERO;
+    let t1 = TrackId::from_const(1);
+
+    // ---- Wave Edit ----
+    let mut m = AppModel::new();
+    m.dispatch(Command::WaveEditLoadBuffer {
+        rack: r0,
+        track: t0,
+        total_frames: 1000,
+    });
+    assert_eq!(m.wave_edit().total_frames, 1000);
+    m.dispatch(Command::WaveEditStartRecord);
+    assert!(m.wave_edit().recording);
+    m.dispatch(Command::WaveEditSetResampleArmed(true));
+    assert!(m.wave_edit().resample_armed);
+    m.dispatch(Command::WaveEditStopRecord);
+    assert!(!m.wave_edit().recording && !m.wave_edit().resample_armed);
+    m.dispatch(Command::WaveEditSetLoop {
+        start: 900,
+        end: 100,
+    });
+    assert_eq!(m.wave_edit().loop_start, 100);
+    assert_eq!(m.wave_edit().loop_end, 900);
+    m.dispatch(Command::WaveEditSetStretchMode(StretchMode::Pvoc));
+    assert_eq!(m.wave_edit().stretch_mode, StretchMode::Pvoc);
+    m.dispatch(Command::WaveEditSetWaveformPeaks(vec![(-10, 10), (20, 5)]));
+    assert_eq!(m.wave_edit().waveform_peaks, vec![(-10, 10), (5, 20)]);
+    m.dispatch(Command::WaveEditTrim {
+        start: 100,
+        end: 800,
+    });
+    assert_eq!(m.wave_edit().trim_start, 100);
+    assert_eq!(m.wave_edit().trim_end, 800);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.wave_edit().trim_start, 0);
+    assert_eq!(m.wave_edit().trim_end, 1000);
+    m.dispatch(Command::Redo);
+    assert_eq!(m.wave_edit().trim_start, 100);
+    assert_eq!(m.wave_edit().trim_end, 800);
+    m.dispatch(Command::WaveEditNormalize);
+    assert!(m.wave_edit().normalized);
+    m.dispatch(Command::WaveEditNormalize);
+    m.dispatch(Command::Undo);
+    assert!(!m.wave_edit().normalized);
+    m.dispatch(Command::Redo);
+    assert!(m.wave_edit().normalized);
+    m.dispatch(Command::WaveEditFade {
+        fade_in_frames: 50,
+        fade_out_frames: 100,
+    });
+    assert_eq!(m.wave_edit().fade_in_frames, 50);
+    assert_eq!(m.wave_edit().fade_out_frames, 100);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.wave_edit().fade_in_frames, 0);
+    m.dispatch(Command::Redo);
+    assert_eq!(m.wave_edit().fade_in_frames, 50);
+    m.dispatch(Command::WaveEditReverse);
+    assert!(m.wave_edit().reversed);
+    m.dispatch(Command::Undo);
+    assert!(!m.wave_edit().reversed);
+    m.dispatch(Command::Redo);
+    assert!(m.wave_edit().reversed);
+    m.dispatch(Command::WaveEditAutoSlice(vec![300, 100, 200, 100]));
+    assert_eq!(m.wave_edit().slice_markers, vec![100, 200, 300]);
+    m.dispatch(Command::Undo);
+    assert!(m.wave_edit().slice_markers.is_empty());
+    m.dispatch(Command::Redo);
+    assert_eq!(m.wave_edit().slice_markers, vec![100, 200, 300]);
+    m.dispatch(Command::WaveEditAutoSlice(vec![100, 200, 300]));
+    m.dispatch(Command::WaveEditScale(500));
+    assert_eq!(m.wave_edit().scale_pct, sp16_model::MAX_WAVE_SCALE_PCT);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.wave_edit().scale_pct, sp16_model::DEFAULT_WAVE_SCALE_PCT);
+    m.dispatch(Command::Redo);
+    assert_eq!(m.wave_edit().scale_pct, sp16_model::MAX_WAVE_SCALE_PCT);
+    // zero-frame trim/fade branch
+    m.dispatch(Command::WaveEditLoadBuffer {
+        rack: r0,
+        track: t0,
+        total_frames: 0,
+    });
+    m.dispatch(Command::WaveEditTrim {
+        start: 100,
+        end: 50,
+    });
+    assert_eq!(m.wave_edit().total_frames, 50);
+    assert_eq!(m.wave_edit().trim_start, 50);
+    assert_eq!(m.wave_edit().trim_end, 50);
+    m.dispatch(Command::WaveEditFade {
+        fade_in_frames: 100,
+        fade_out_frames: 100,
+    });
+    assert_eq!(m.wave_edit().fade_in_frames, 50);
+    assert_eq!(m.wave_edit().fade_out_frames, 50);
+    m.dispatch(Command::WaveEditSetLoop { start: 10, end: 20 });
+    assert_eq!(m.wave_edit().loop_start, 10);
+    assert_eq!(m.wave_edit().loop_end, 20);
+
+    // ---- Prophet-6 ----
+    let mut m = AppModel::new();
+    m.dispatch(Command::Prophet6Claim(Prophet6Owner::Master));
+    assert_eq!(m.prophet6().owner, Prophet6Owner::Master);
+    let undo_len = m.undo_log().undo_len();
+    m.dispatch(Command::Prophet6Claim(Prophet6Owner::Master));
+    assert_eq!(m.undo_log().undo_len(), undo_len);
+    m.dispatch(Command::Prophet6Claim(Prophet6Owner::Rack(r0)));
+    assert_eq!(m.prophet6().owner, Prophet6Owner::Rack(r0));
+    m.dispatch(Command::Undo);
+    assert_eq!(m.prophet6().owner, Prophet6Owner::Master);
+    m.dispatch(Command::Redo);
+    assert_eq!(m.prophet6().owner, Prophet6Owner::Rack(r0));
+    m.dispatch(Command::Prophet6SetParam {
+        index: PROPHET6_PARAM_DRIVE,
+        value: 0.7,
+    });
+    assert!((m.prophet6().drive - 0.7).abs() < 1e-5);
+    m.dispatch(Command::Prophet6SetParam {
+        index: 99,
+        value: 0.2,
+    });
+    m.dispatch(Command::Undo);
+    assert!((m.prophet6().drive - sp16_model::DEFAULT_PROPHET6_DRIVE).abs() < 1e-5);
+    m.dispatch(Command::Redo);
+    assert!((m.prophet6().drive - 0.7).abs() < 1e-5);
+    m.dispatch(Command::Prophet6SetBypass(true));
+    assert!(m.prophet6().bypassed);
+    let undo_len = m.undo_log().undo_len();
+    m.dispatch(Command::Prophet6SetBypass(true));
+    assert_eq!(m.undo_log().undo_len(), undo_len);
+    m.dispatch(Command::Undo);
+    assert!(!m.prophet6().bypassed);
+    m.dispatch(Command::Redo);
+    assert!(m.prophet6().bypassed);
+    m.dispatch(Command::Prophet6Release);
+    assert_eq!(m.prophet6().owner, Prophet6Owner::None);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.prophet6().owner, Prophet6Owner::Rack(r0));
+    m.dispatch(Command::Redo);
+    assert_eq!(m.prophet6().owner, Prophet6Owner::None);
+    m.dispatch(Command::RecordProphet6Calibration {
+        lag_samples: 36,
+        signed_corr: -0.7,
+        polarity_ok: true,
+    });
+    assert!(m.prophet6().calibration.calibrated);
+    assert_eq!(m.prophet6().calibration.measured_lag_samples, 36);
+    assert!(m.toast().unwrap().contains("PROPHET-6 CAL OK"));
+    assert!(m.prophet6().pin133_locked_zero);
+    m.dispatch(Command::RecordProphet6Calibration {
+        lag_samples: 65_535,
+        signed_corr: 0.2,
+        polarity_ok: true,
+    });
+    assert!(!m.prophet6().calibration.calibrated);
+    assert_eq!(
+        m.prophet6().calibration.measured_lag_samples,
+        sp16_model::MAX_PROPHET6_LAG_SAMPLES
+    );
+    assert!(m.toast().unwrap().contains("POLARITY FAULT"));
+
+    // ---- CLAP catalog / slots / quarantine ----
+    let mut m = AppModel::new();
+    let clap_target = FxSlotTarget::Track {
+        rack: r0,
+        track: t0,
+        slot: 1,
+    };
+    let bad_desc = ClapPluginDescriptor {
+        id: String::new(),
+        name: "Bad".to_owned(),
+        vendor: "V".to_owned(),
+        kind: ClapPluginKind::Effect,
+        abi_verified: true,
+        remote_controls: std::array::from_fn(|i| format!("R{i}")),
+    };
+    m.dispatch(Command::RegisterClapPlugin(bad_desc));
+    assert!(m.clap_catalog().is_empty());
+    let desc = ClapPluginDescriptor {
+        id: "org.demo.inst".to_owned(),
+        name: "Demo".to_owned(),
+        vendor: "Demo".to_owned(),
+        kind: ClapPluginKind::Instrument,
+        abi_verified: true,
+        remote_controls: std::array::from_fn(|i| format!("R{i}")),
+    };
+    m.dispatch(Command::RegisterClapPlugin(desc.clone()));
+    assert_eq!(m.clap_catalog().len(), 1);
+    let mut desc_updated = desc.clone();
+    desc_updated.name = "Demo 2".to_owned();
+    m.dispatch(Command::RegisterClapPlugin(desc_updated));
+    assert_eq!(m.clap_catalog().len(), 1);
+    assert_eq!(m.clap_catalog()[0].name, "Demo 2");
+    m.dispatch(Command::SetClapSlotOpaqueState {
+        target: clap_target,
+        plugin_id: "org.demo.inst".to_owned(),
+        state: vec![1, 2],
+        missing: true,
+    });
+    let rec = m.clap_slot(clap_target).unwrap();
+    assert!(rec.missing && rec.auto_bypassed);
+    assert!(m.fx_slot(clap_target).unwrap().bypassed);
+    assert_eq!(
+        m.fx_slot(clap_target).unwrap().descriptor,
+        Some(sp16_model::clap_descriptor_id("org.demo.inst"))
+    );
+    m.dispatch(Command::RegisterClapPlugin(desc));
+    let rec = m.clap_slot(clap_target).unwrap();
+    assert!(!rec.missing && !rec.auto_bypassed);
+    assert!(!m.fx_slot(clap_target).unwrap().bypassed);
+    let rev = m.snapshot().revision;
+    m.dispatch(Command::SetClapSlotOpaqueState {
+        target: FxSlotTarget::Master { slot: 9 },
+        plugin_id: "org.demo.inst".to_owned(),
+        state: vec![1],
+        missing: false,
+    });
+    m.dispatch(Command::SetClapSlotOpaqueState {
+        target: clap_target,
+        plugin_id: String::new(),
+        state: vec![1],
+        missing: false,
+    });
+    m.dispatch(Command::SetClapSlotOpaqueState {
+        target: clap_target,
+        plugin_id: "x".repeat(140),
+        state: vec![1],
+        missing: false,
+    });
+    m.dispatch(Command::SetClapSlotOpaqueState {
+        target: clap_target,
+        plugin_id: "bad\u{0}id".to_owned(),
+        state: vec![1],
+        missing: false,
+    });
+    assert_eq!(m.snapshot().revision, rev);
+    m.dispatch(Command::SetClapSlotQuarantined {
+        target: FxSlotTarget::Master { slot: 9 },
+        reason: "x".to_owned(),
+    });
+    m.dispatch(Command::SetClapSlotQuarantined {
+        target: clap_target,
+        reason: String::new(),
+    });
+    assert_eq!(m.toast(), Some("CLAP PLUGIN QUARANTINED"));
+    assert!(m.clap_slot(clap_target).unwrap().quarantined);
+    m.dispatch(Command::SetClapSlotQuarantined {
+        target: clap_target,
+        reason: "bad\u{0}reason".to_owned(),
+    });
+    assert_eq!(m.toast(), Some("CLAP QUARANTINED: badreason"));
+    for i in 0..(MAX_CLAP_CATALOG_ENTRIES + 2) {
+        m.dispatch(Command::RegisterClapPlugin(ClapPluginDescriptor {
+            id: format!("org.fill.{i}"),
+            name: format!("Fill {i}"),
+            vendor: "V".to_owned(),
+            kind: ClapPluginKind::Effect,
+            abi_verified: true,
+            remote_controls: std::array::from_fn(|j| format!("R{j}")),
+        }));
+    }
+    assert_eq!(m.clap_catalog().len(), MAX_CLAP_CATALOG_ENTRIES);
+
+    // ---- Pro DJ Link, MIDI, Prj report, Stage Lock, Reset/Load ----
+    let mut m = AppModel::new();
+    m.dispatch(Command::SetProDjLinkEnabled(true));
+    assert!(m.pro_dj_link().enabled);
+    m.dispatch(Command::SetSyncGuard(false));
+    assert!(!m.pro_dj_link().sync_guard);
+    m.dispatch(Command::SetAudioBeatSyncEnabled(false));
+    assert!(!m.pro_dj_link().audio_beat_sync_enabled);
+    m.dispatch(Command::UpdateProDjLinkTelemetry {
+        peer_count: 200,
+        master_bpm_x100: 999_999,
+        beat_phase: 200,
+    });
+    assert_eq!(m.pro_dj_link().peer_count, 200);
+    assert_eq!(
+        m.pro_dj_link().master_bpm_x100,
+        sp16_model::MAX_BPM_X100 as u32
+    );
+    assert_eq!(m.pro_dj_link().beat_phase, sp16_model::MAX_BEAT_PHASE);
+    let cfg = MidiConfig {
+        din_in: false,
+        din_out: false,
+        usb_b_in: false,
+        usb_b_out: false,
+        clock_tx: false,
+        clock_rx: false,
+        transport_tx: false,
+        transport_rx: false,
+    };
+    m.dispatch(Command::SetMidiConfig(cfg));
+    assert_eq!(*m.midi(), cfg);
+    m.dispatch(Command::SetMidiDinIn(true));
+    m.dispatch(Command::SetMidiDinOut(true));
+    m.dispatch(Command::SetMidiUsbBIn(true));
+    m.dispatch(Command::SetMidiUsbBOut(true));
+    m.dispatch(Command::SetMidiClockTx(true));
+    m.dispatch(Command::SetMidiClockRx(true));
+    m.dispatch(Command::SetMidiTransportTx(true));
+    m.dispatch(Command::SetMidiTransportRx(true));
+    assert!(m.midi().din_in && m.midi().din_out && m.midi().usb_b_in && m.midi().usb_b_out);
+    assert!(m.midi().clock_tx && m.midi().clock_rx);
+    assert!(m.midi().transport_tx && m.midi().transport_rx);
+    m.dispatch(Command::RecordPrjReport(PrjCompatReport {
+        exported_scenes: 16,
+        exported_tracks: 256,
+        exported_patterns: 100,
+        warnings: vec!["w1".to_owned()],
+    }));
+    assert_eq!(m.last_prj_report().unwrap().exported_scenes, 16);
+    assert!(m.toast().unwrap().contains("PRJ EXPORT: 16 SCENES"));
+
+    m.dispatch(Command::SetProjectName("Locked".to_owned()));
+    m.dispatch(Command::SetStageLock(true));
+    assert!(m.pro_dj_link().stage_lock);
+    let rev = m.snapshot().revision;
+    m.dispatch(Command::ResetProject);
+    assert_eq!(
+        m.last_error(),
+        Some(sp16_model::ModelError::StageLockActive)
+    );
+    assert_eq!(m.project_name(), "Locked");
+    assert_eq!(m.snapshot().revision, rev + 1);
+    m.dispatch(Command::LoadProject {
+        project_name: "Blocked".to_owned(),
+    });
+    assert_eq!(
+        m.last_error(),
+        Some(sp16_model::ModelError::StageLockActive)
+    );
+    assert_eq!(m.project_name(), "Locked");
+    m.dispatch(Command::StorageLeaseBegin);
+    assert_eq!(
+        m.last_error(),
+        Some(sp16_model::ModelError::StageLockActive)
+    );
+    assert_eq!(
+        m.storage_lease().phase(),
+        sp16_model::StorageLeasePhase::LiveMounted
+    );
+    assert!(matches!(
+        m.try_dispatch(Command::ResetProject),
+        Err(sp16_model::ModelError::StageLockActive)
+    ));
+    assert!(matches!(
+        m.try_dispatch(Command::StorageLeaseAdvance),
+        Err(sp16_model::ModelError::StageLockActive)
+    ));
+    assert!(matches!(
+        m.try_replace_project(AppModel::new()),
+        Err(sp16_model::ModelError::StageLockActive)
+    ));
+    m.dispatch(Command::SetStageLock(false));
+    assert!(m.try_dispatch(Command::SetBpmX100(13_000)).is_ok());
+    assert_eq!(m.bpm_x100(), 13_000);
+    m.dispatch(Command::LoadProject {
+        project_name: String::new(),
+    });
+    assert_eq!(m.project_name(), "Locked");
+    m.dispatch(Command::LoadProject {
+        project_name: "x".repeat(200),
+    });
+    assert_eq!(m.project_name(), "Locked");
+    m.dispatch(Command::LoadProject {
+        project_name: "bad\u{0}name".to_owned(),
+    });
+    assert_eq!(m.project_name(), "Locked");
+    m.dispatch(Command::LoadProject {
+        project_name: "Loaded".to_owned(),
+    });
+    assert_eq!(m.project_name(), "Loaded");
+    m.dispatch(Command::ResetProject);
+    assert_eq!(m.project_name(), sp16_model::DEFAULT_PROJECT_NAME);
+    assert!(m.try_replace_project(AppModel::new()).is_ok());
+
+    // ---- StorageLease phase machine commands ----
+    let mut m = AppModel::new();
+    m.dispatch(Command::StorageLeaseReturnLive);
+    assert_eq!(
+        m.storage_lease().phase(),
+        sp16_model::StorageLeasePhase::LiveMounted
+    );
+    m.dispatch(Command::StorageLeaseBegin);
+    assert_eq!(
+        m.storage_lease().phase(),
+        sp16_model::StorageLeasePhase::Quiescing
+    );
+    m.dispatch(Command::StorageLeaseReturnLive);
+    assert_eq!(
+        m.storage_lease().phase(),
+        sp16_model::StorageLeasePhase::LiveMounted
+    );
+    m.dispatch(Command::StorageLeaseBegin);
+    m.dispatch(Command::StorageLeaseAdvance);
+    assert_eq!(
+        m.storage_lease().phase(),
+        sp16_model::StorageLeasePhase::Synced
+    );
+    m.dispatch(Command::StorageLeaseReturnLive);
+    assert_eq!(
+        m.storage_lease().phase(),
+        sp16_model::StorageLeasePhase::LiveMounted
+    );
+    m.dispatch(Command::StorageLeaseBegin);
+    m.dispatch(Command::StorageLeaseAdvance);
+    m.dispatch(Command::StorageLeaseAdvance);
+    assert_eq!(
+        m.storage_lease().phase(),
+        sp16_model::StorageLeasePhase::Unmounted
+    );
+    m.dispatch(Command::StorageLeaseReturnLive);
+    assert_eq!(
+        m.storage_lease().phase(),
+        sp16_model::StorageLeasePhase::LiveMounted
+    );
+    for expected in [
+        sp16_model::StorageLeasePhase::Quiescing,
+        sp16_model::StorageLeasePhase::Synced,
+        sp16_model::StorageLeasePhase::Unmounted,
+        sp16_model::StorageLeasePhase::UsbExported,
+        sp16_model::StorageLeasePhase::Reclaiming,
+        sp16_model::StorageLeasePhase::LiveMounted,
+    ] {
+        m.dispatch(Command::StorageLeaseAdvance);
+        assert_eq!(m.storage_lease().phase(), expected);
+    }
+
+    // ---- Steps / patterns / track music fields / R1A / touch / browser ----
+    let mut m = AppModel::new();
+    m.dispatch(Command::SetTrackSample {
+        rack: r0,
+        track: t0,
+        sample_id: Some("samples/a.wav".to_owned()),
+    });
+    assert_eq!(m.track(r0, t0).sample_id.as_deref(), Some("samples/a.wav"));
+    m.dispatch(Command::Undo);
+    assert_eq!(m.track(r0, t0).sample_id, None);
+    m.dispatch(Command::Redo);
+    assert_eq!(m.track(r0, t0).sample_id.as_deref(), Some("samples/a.wav"));
+    m.dispatch(Command::ToggleStep {
+        rack: r0,
+        track: t0,
+        pattern: 0,
+        step: 0,
+    });
+    assert!(m.track(r0, t0).pattern(0).unwrap().steps[0].active);
+    m.dispatch(Command::Undo);
+    assert!(m.track(r0, t0).pattern(0).is_none());
+    m.dispatch(Command::Redo);
+    assert!(m.track(r0, t0).pattern(0).unwrap().steps[0].active);
+    m.dispatch(Command::SetStepData {
+        rack: r0,
+        track: t0,
+        pattern: 0,
+        step: 0,
+        data: StepData {
+            active: true,
+            kind: StepKind::Accent,
+            velocity: 90,
+            probability: 80,
+            micro_offset: 4,
+            ratchet: 3,
+            pitch: -2,
+            gate_ticks: 480,
+            p_locks: [None; sp16_model::PLOCK_COUNT],
+            condition: TrigCondition::First,
+        },
+    });
+    assert_eq!(m.track(r0, t0).pattern(0).unwrap().steps[0].velocity, 90);
+    assert_eq!(
+        m.track(r0, t0).pattern(0).unwrap().steps[0].kind,
+        StepKind::Accent
+    );
+    m.dispatch(Command::Undo);
+    assert_eq!(m.track(r0, t0).pattern(0).unwrap().steps[0].velocity, 100);
+    m.dispatch(Command::Redo);
+    assert_eq!(m.track(r0, t0).pattern(0).unwrap().steps[0].velocity, 90);
+    m.dispatch(Command::SetStepPLock {
+        rack: r0,
+        track: t0,
+        pattern: 0,
+        step: 0,
+        param_idx: 0,
+        value: Some(0.3),
+    });
+    assert_eq!(
+        m.track(r0, t0).pattern(0).unwrap().steps[0].p_locks[0],
+        Some(0.3)
+    );
+    m.dispatch(Command::SetStepPLock {
+        rack: r0,
+        track: t0,
+        pattern: 0,
+        step: 0,
+        param_idx: 99,
+        value: Some(0.4),
+    });
+    m.dispatch(Command::Undo);
+    assert_eq!(
+        m.track(r0, t0).pattern(0).unwrap().steps[0].p_locks[0],
+        None
+    );
+    m.dispatch(Command::Redo);
+    assert_eq!(
+        m.track(r0, t0).pattern(0).unwrap().steps[0].p_locks[0],
+        Some(0.3)
+    );
+    m.dispatch(Command::ClearStepPLocks {
+        rack: r0,
+        track: t0,
+        pattern: 0,
+        step: 0,
+    });
+    assert_eq!(
+        m.track(r0, t0).pattern(0).unwrap().steps[0].p_locks[0],
+        None
+    );
+    m.dispatch(Command::Undo);
+    assert_eq!(
+        m.track(r0, t0).pattern(0).unwrap().steps[0].p_locks[0],
+        Some(0.3)
+    );
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::SetStepCondition {
+        rack: r0,
+        track: t0,
+        pattern: 0,
+        step: 1,
+        condition: TrigCondition::Ratio { num: 2, den: 3 },
+    });
+    assert_eq!(
+        m.track(r0, t0).pattern(0).unwrap().steps[1].condition,
+        TrigCondition::Ratio { num: 2, den: 3 }
+    );
+    m.dispatch(Command::Undo);
+    assert_eq!(
+        m.track(r0, t0).pattern(0).unwrap().steps[1].condition,
+        TrigCondition::Always
+    );
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::SetMotionLaneStep {
+        rack: r0,
+        track: t0,
+        pattern: 0,
+        lane: 0,
+        step: 2,
+        value: 80,
+    });
+    assert_eq!(m.track(r0, t0).pattern(0).unwrap().motion_lanes[0][2], 80);
+    assert!(m.track(r0, t0).pattern(0).unwrap().motion_enabled[0]);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.track(r0, t0).pattern(0).unwrap().motion_lanes[0][2], 0);
+    m.dispatch(Command::Redo);
+    assert_eq!(m.track(r0, t0).pattern(0).unwrap().motion_lanes[0][2], 80);
+    m.dispatch(Command::SetMotionLaneEnabled {
+        rack: r0,
+        track: t0,
+        pattern: 0,
+        lane: 0,
+        enabled: false,
+    });
+    assert!(!m.track(r0, t0).pattern(0).unwrap().motion_enabled[0]);
+    m.dispatch(Command::Undo);
+    assert!(m.track(r0, t0).pattern(0).unwrap().motion_enabled[0]);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::SetMotionLaneStep {
+        rack: r0,
+        track: t0,
+        pattern: 0,
+        lane: 99,
+        step: 0,
+        value: 1,
+    });
+    m.dispatch(Command::SetMotionLaneEnabled {
+        rack: r0,
+        track: t0,
+        pattern: 0,
+        lane: 99,
+        enabled: true,
+    });
+    m.dispatch(Command::ApplyEuclideanPattern {
+        rack: r0,
+        track: t0,
+        pattern: 2,
+        pulses: 5,
+        steps: 16,
+        rotation: 1,
+        velocity: 110,
+    });
+    assert_eq!(m.track(r0, t0).pattern(2).unwrap().length, 16);
+    assert_eq!(m.track(r0, t0).pattern(2).unwrap().active_step_count(), 5);
+    m.dispatch(Command::Undo);
+    assert!(m.track(r0, t0).pattern(2).is_none());
+    m.dispatch(Command::Redo);
+    assert_eq!(m.track(r0, t0).pattern(2).unwrap().active_step_count(), 5);
+    m.dispatch(Command::SetPatternSwing {
+        rack: r0,
+        track: t0,
+        pattern: 0,
+        swing_pct: Some(55),
+    });
+    assert_eq!(m.track(r0, t0).pattern(0).unwrap().swing_pct, Some(55));
+    m.dispatch(Command::Undo);
+    assert_eq!(m.track(r0, t0).pattern(0).unwrap().swing_pct, None);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::SetPatternSwing {
+        rack: r0,
+        track: t0,
+        pattern: 0,
+        swing_pct: None,
+    });
+    assert_eq!(m.track(r0, t0).pattern(0).unwrap().swing_pct, None);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.track(r0, t0).pattern(0).unwrap().swing_pct, Some(55));
+    m.dispatch(Command::ClearTrackPattern {
+        rack: r0,
+        track: t0,
+        pattern: 0,
+    });
+    assert!(m.track(r0, t0).pattern(0).is_none());
+    m.dispatch(Command::Undo);
+    assert!(m.track(r0, t0).pattern(0).is_some());
+    m.dispatch(Command::Redo);
+    assert!(m.track(r0, t0).pattern(0).is_none());
+    m.dispatch(Command::SetTrackSlices {
+        rack: r0,
+        track: t0,
+        markers: vec![100, 0, 50, 50],
+    });
+    assert_eq!(m.track(r0, t0).slice_markers, vec![0, 50, 100]);
+    m.dispatch(Command::SetTrackWaveformPeaks {
+        rack: r0,
+        track: t0,
+        peaks: vec![(10, -10), (5, 20)],
+    });
+    assert_eq!(m.track(r0, t0).waveform_peaks, vec![(-10, 10), (5, 20)]);
+    m.dispatch(Command::SetTrackLoop {
+        rack: r0,
+        track: t0,
+        loop_start: 500,
+        loop_end: 100,
+    });
+    assert_eq!(m.track(r0, t0).loop_start, 100);
+    assert_eq!(m.track(r0, t0).loop_end, 500);
+    m.dispatch(Command::SetTrackReverse {
+        rack: r0,
+        track: t0,
+        reverse: true,
+    });
+    assert!(m.track(r0, t0).reverse);
+    m.dispatch(Command::SetTrackStretchMode {
+        rack: r0,
+        track: t0,
+        mode: StretchMode::MasterTempo,
+    });
+    assert_eq!(m.track(r0, t0).stretch_mode, StretchMode::MasterTempo);
+    m.dispatch(Command::SetTrackAdsr {
+        rack: r0,
+        track: t0,
+        adsr: AdsrConfig {
+            attack_ms: 5.0,
+            ..AdsrConfig::new()
+        },
+    });
+    assert_eq!(m.track(r0, t0).adsr.attack_ms, 5.0);
+    m.dispatch(Command::SetTrackLfo {
+        rack: r0,
+        track: t0,
+        lfo: LfoConfig {
+            shape: LfoShape::Square,
+            mode: LfoMode::OneShot,
+            dest: LfoDest::Pan,
+            depth: 0.4,
+            ..LfoConfig::new()
+        },
+    });
+    assert_eq!(m.track(r0, t0).lfo.shape, LfoShape::Square);
+    assert_eq!(m.track(r0, t0).lfo.dest, LfoDest::Pan);
+    m.dispatch(Command::SetTrackModSlot {
+        rack: r0,
+        track: t0,
+        slot: 99,
+        mod_slot: ModMatrixSlot::empty(),
+    });
+    m.dispatch(Command::SetTrackModSlot {
+        rack: r0,
+        track: t0,
+        slot: 2,
+        mod_slot: ModMatrixSlot {
+            source: ModSource::Aftertouch,
+            dest: LfoDest::Resonance,
+            amount: 0.6,
+            enabled: true,
+        },
+    });
+    assert_eq!(m.track(r0, t0).mod_matrix[2].source, ModSource::Aftertouch);
+    m.dispatch(Command::SetTrackMidiConfig {
+        rack: r0,
+        track: t0,
+        midi: MidiTrackConfig {
+            is_midi_track: true,
+            midi_channel: 7,
+            ..MidiTrackConfig::new(0)
+        },
+    });
+    assert!(m.track(r0, t0).midi_track.is_midi_track);
+    assert_eq!(m.track(r0, t0).midi_track.midi_channel, 7);
+    m.dispatch(Command::SetTrackStretchRatio {
+        rack: r0,
+        track: t0,
+        ratio: 2.0,
+        source_bpm_x100: Some(14_000),
+    });
+    assert!((m.track(r0, t0).stretch_ratio - 2.0).abs() < 1e-5);
+    assert_eq!(m.track(r0, t0).source_bpm_x100, 14_000);
+    m.dispatch(Command::Undo);
+    assert!((m.track(r0, t0).stretch_ratio - sp16_model::DEFAULT_STRETCH_RATIO).abs() < 1e-5);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::SetTrackSidechainSource {
+        rack: r0,
+        track: t0,
+        source: Some((1, 2)),
+    });
+    assert_eq!(m.track(r0, t0).sidechain_source, Some((1, 2)));
+    m.dispatch(Command::Undo);
+    assert_eq!(m.track(r0, t0).sidechain_source, None);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::SetTrackSamplerQuality {
+        rack: r0,
+        track: t0,
+        sinc16: true,
+    });
+    assert!(m.track(r0, t0).sampler_sinc16);
+    m.dispatch(Command::Undo);
+    assert!(!m.track(r0, t0).sampler_sinc16);
+    m.dispatch(Command::Redo);
+
+    // touch strip / scale chord / midi profile / offline render progress / browser
+    m.dispatch(Command::SetTouchStripMode(TouchStripMode::Scratch));
+    assert_eq!(m.touch_strip().mode, TouchStripMode::Scratch);
+    m.dispatch(Command::SetTouchStripHold(true));
+    assert!(m.touch_strip().hold);
+    m.dispatch(Command::SetTouchStripPosition(f32::NAN));
+    assert!((m.touch_strip().position - 0.5).abs() < 1e-6);
+    m.dispatch(Command::SetTouchStripPosition(1.5));
+    assert!((m.touch_strip().position - 1.0).abs() < 1e-6);
+    m.dispatch(Command::SetTouchStripUserTarget {
+        slot: 0,
+        target: TouchStripTarget {
+            enabled: true,
+            rack: r0,
+            track: t1,
+            dest: LfoDest::Volume,
+            min: 0.2,
+            max: 2.0,
+            label: "x".repeat(64),
+        },
+    });
+    assert!(m.touch_strip().user_targets[0].enabled);
+    assert!(m.touch_strip().user_targets[0].label.len() <= 32);
+    assert!((m.touch_strip().user_targets[0].max - 1.0).abs() < 1e-6);
+    m.dispatch(Command::SetTouchStripUserTarget {
+        slot: 99,
+        target: TouchStripTarget::default(),
+    });
+    m.dispatch(Command::SetScaleChordConfig(ScaleChordConfig {
+        enabled: true,
+        root_note: 25,
+        scale: ScaleType::Major,
+        chord_mode: ChordMode::Triad,
+        octave: 99,
+    }));
+    assert_eq!(m.scale_chord().root_note, 1);
+    assert_eq!(m.scale_chord().octave, 6);
+    m.dispatch(Command::SetMidiControllerProfile(MidiControllerProfile {
+        name: "P".to_owned(),
+        midi_channel: 99,
+        cc_assignments: vec![(255, "t".to_owned())],
+    }));
+    assert_eq!(m.midi_profile().midi_channel, 16);
+    assert_eq!(m.midi_profile().cc_assignments[0].0, 127);
+    m.dispatch(Command::SetOfflineRenderProgress {
+        active: true,
+        progress_pct: 250,
+    });
+    assert!(m.offline_render().active);
+    assert_eq!(m.offline_render().progress_pct, 100);
+    let mut rc = OfflineRenderConfig::new();
+    rc.start_bar = 5;
+    rc.end_bar = 2;
+    rc.output_name = "x".repeat(70);
+    m.dispatch(Command::SetOfflineRenderConfig(rc));
+    assert_eq!(m.offline_render().start_bar, 5);
+    assert_eq!(m.offline_render().end_bar, 5);
+    assert_eq!(m.offline_render().output_name, "Mixdown");
+    m.dispatch(Command::BrowserNavigateUp);
+    m.dispatch(Command::BrowserEnterDir("../evil".to_owned()));
+    assert_eq!(m.sample_browser().current_path, "");
+}
+
+#[test]
+fn malformed_v2_project_subsystems_manifest_fx_and_external_clap_state() {
+    use sp16_model::{
+        clap_descriptor_id, FxDescriptorId, FxSlotTarget, LfoDest, MidiConfig, ProDjLinkConfig,
+        Prophet6Owner, MAX_CLAP_INLINE_CBOR_STATE_BYTES, MAX_CLAP_OPAQUE_STATE_BYTES,
+        MAX_PROPHET6_LAG_SAMPLES,
+    };
+
+    let root = temp_dir("v2_subsystems");
+    let template = root.join("template.sixteen");
+    let work = root.join("work.sixteen");
+    let afs = fs_1g();
+    let base = populated_model();
+    afs.save_bundle(&base, &template).unwrap();
+
+    // helper closures for project field error/fallback probes
+    let project_field_err = |field: &str, val: CborValue| {
+        fresh_bundle_copy(&template, &work);
+        assert_project_err(&work, |entries| map_set(entries, field, val));
+    };
+
+    // ---- prophet6 decode errors + valid decode ----
+    let prophet6_cases: Vec<CborValue> = vec![
+        CborValue::Null,
+        CborValue::Map(vec![(CborValue::Unsigned(1), CborValue::Null)]),
+        CborValue::Map(vec![(
+            CborValue::Text("owner_kind".to_owned()),
+            CborValue::Unsigned(1),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("owner_kind".to_owned()),
+            CborValue::Text("bogus".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("owner_rack".to_owned()),
+            CborValue::Text("0".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("owner_rack".to_owned()),
+            CborValue::Unsigned(99),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("owner_track".to_owned()),
+            CborValue::Text("0".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("owner_track".to_owned()),
+            CborValue::Unsigned(99),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("cutoff".to_owned()),
+            CborValue::Float64(9.0),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("resonance".to_owned()),
+            CborValue::Text("x".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("drive".to_owned()),
+            CborValue::Float64(-1.0),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("hpf".to_owned()),
+            CborValue::Text("x".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("bypassed".to_owned()),
+            CborValue::Unsigned(1),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("pin133_locked_zero".to_owned()),
+            CborValue::Unsigned(0),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("calibration".to_owned()),
+            CborValue::Null,
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("calibration".to_owned()),
+            CborValue::Map(vec![(CborValue::Unsigned(1), CborValue::Null)]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("calibration".to_owned()),
+            CborValue::Map(vec![(
+                CborValue::Text("calibrated".to_owned()),
+                CborValue::Unsigned(1),
+            )]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("calibration".to_owned()),
+            CborValue::Map(vec![(
+                CborValue::Text("measured_lag_samples".to_owned()),
+                CborValue::Text("x".to_owned()),
+            )]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("calibration".to_owned()),
+            CborValue::Map(vec![(
+                CborValue::Text("measured_lag_samples".to_owned()),
+                CborValue::Unsigned(70_000),
+            )]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("calibration".to_owned()),
+            CborValue::Map(vec![(
+                CborValue::Text("measured_lag_samples".to_owned()),
+                CborValue::Unsigned(u64::from(MAX_PROPHET6_LAG_SAMPLES) + 1),
+            )]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("calibration".to_owned()),
+            CborValue::Map(vec![(
+                CborValue::Text("signed_correlation".to_owned()),
+                CborValue::Float64(9.0),
+            )]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("calibration".to_owned()),
+            CborValue::Map(vec![(
+                CborValue::Text("inverted_polarity_ok".to_owned()),
+                CborValue::Unsigned(1),
+            )]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("calibration".to_owned()),
+            CborValue::Map(vec![(
+                CborValue::Text("last_run_epoch".to_owned()),
+                CborValue::Text("x".to_owned()),
+            )]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("calibration".to_owned()),
+            CborValue::Map(
+                (0..70)
+                    .map(|i| (CborValue::Text(format!("u{i}")), CborValue::Null))
+                    .collect(),
+            ),
+        )]),
+        CborValue::Map(
+            (0..70)
+                .map(|i| (CborValue::Text(format!("u{i}")), CborValue::Null))
+                .collect(),
+        ),
+    ];
+    for case in prophet6_cases {
+        project_field_err("prophet6", case);
+    }
+    // valid prophet6 decode variants
+    let valid_p6 = CborValue::Map(vec![
+        (
+            CborValue::Text("owner_kind".to_owned()),
+            CborValue::Text("track".to_owned()),
+        ),
+        (
+            CborValue::Text("owner_rack".to_owned()),
+            CborValue::Unsigned(1),
+        ),
+        (
+            CborValue::Text("owner_track".to_owned()),
+            CborValue::Unsigned(2),
+        ),
+        (
+            CborValue::Text("cutoff".to_owned()),
+            CborValue::Float64(0.4),
+        ),
+        (
+            CborValue::Text("resonance".to_owned()),
+            CborValue::Float64(0.5),
+        ),
+        (CborValue::Text("drive".to_owned()), CborValue::Float64(0.6)),
+        (CborValue::Text("hpf".to_owned()), CborValue::Float64(0.2)),
+        (
+            CborValue::Text("bypassed".to_owned()),
+            CborValue::Bool(true),
+        ),
+        (
+            CborValue::Text("pin133_locked_zero".to_owned()),
+            CborValue::Bool(false),
+        ),
+        (
+            CborValue::Text("calibration".to_owned()),
+            CborValue::Map(vec![
+                (
+                    CborValue::Text("calibrated".to_owned()),
+                    CborValue::Bool(true),
+                ),
+                (
+                    CborValue::Text("measured_lag_samples".to_owned()),
+                    CborValue::Unsigned(36),
+                ),
+                (
+                    CborValue::Text("signed_correlation".to_owned()),
+                    CborValue::Float64(-0.5),
+                ),
+                (
+                    CborValue::Text("inverted_polarity_ok".to_owned()),
+                    CborValue::Bool(true),
+                ),
+                (
+                    CborValue::Text("last_run_epoch".to_owned()),
+                    CborValue::Unsigned(5),
+                ),
+            ]),
+        ),
+    ]);
+    fresh_bundle_copy(&template, &work);
+    let loaded = load_project_edit(&work, |entries| {
+        map_set(entries, "prophet6", valid_p6);
+    })
+    .unwrap();
+    assert_eq!(
+        loaded.prophet6().owner,
+        Prophet6Owner::Track(RackId::from_const(1), TrackId::from_const(2))
+    );
+    assert!((loaded.prophet6().cutoff - 0.4).abs() < 1e-6);
+    assert!(loaded.prophet6().calibration.calibrated);
+    assert_eq!(loaded.prophet6().calibration.last_run_epoch, 5);
+    // ERR-11 pin133 always forced true even when CBOR sends false
+    assert!(loaded.prophet6().pin133_locked_zero);
+
+    // encode/decode prophet6 calibration + track owner through real save/load
+    let mut p6_model = AppModel::new();
+    p6_model.dispatch(Command::Prophet6Claim(Prophet6Owner::Track(
+        RackId::ZERO,
+        TrackId::ZERO,
+    )));
+    p6_model.dispatch(Command::Prophet6SetParam {
+        index: PROPHET6_PARAM_CUTOFF,
+        value: 0.55,
+    });
+    p6_model.dispatch(Command::Prophet6SetBypass(true));
+    p6_model.dispatch(Command::RecordProphet6Calibration {
+        lag_samples: 36,
+        signed_corr: -0.6,
+        polarity_ok: true,
+    });
+    let p6_bundle = root.join("p6.sixteen");
+    afs.save_bundle(&p6_model, &p6_bundle).unwrap();
+    let p6_loaded = AtomicFs::load_bundle(&p6_bundle).unwrap().model;
+    assert_eq!(
+        p6_loaded.prophet6().owner,
+        Prophet6Owner::Track(RackId::ZERO, TrackId::ZERO)
+    );
+    assert!((p6_loaded.prophet6().cutoff - 0.55).abs() < 1e-5);
+    assert!(p6_loaded.prophet6().bypassed);
+    assert!(p6_loaded.prophet6().calibration.calibrated);
+    assert_eq!(p6_loaded.prophet6().calibration.measured_lag_samples, 36);
+
+    // ---- touch_strip / scale_chord / xy_fx / midi_profile / pro_dj_link ----
+    project_field_err("touch_strip", CborValue::Null);
+    project_field_err("scale_chord", CborValue::Null);
+    project_field_err("xy_fx", CborValue::Null);
+    project_field_err("midi_profile", CborValue::Null);
+    project_field_err("pro_dj_link", CborValue::Null);
+
+    fresh_bundle_copy(&template, &work);
+    let loaded = load_project_edit(&work, |entries| {
+        map_set(
+            entries,
+            "touch_strip",
+            CborValue::Map(vec![
+                (CborValue::Text("mode".to_owned()), CborValue::Unsigned(99)),
+                (CborValue::Text("hold".to_owned()), CborValue::Unsigned(1)),
+                (
+                    CborValue::Text("position".to_owned()),
+                    CborValue::Float64(9.0),
+                ),
+                (
+                    CborValue::Text("user_targets".to_owned()),
+                    CborValue::Array(vec![
+                        CborValue::Map(vec![
+                            (CborValue::Text("enabled".to_owned()), CborValue::Bool(true)),
+                            (CborValue::Text("rack".to_owned()), CborValue::Unsigned(99)),
+                            (CborValue::Text("track".to_owned()), CborValue::Unsigned(99)),
+                            (CborValue::Text("dest".to_owned()), CborValue::Unsigned(99)),
+                            (CborValue::Text("min".to_owned()), CborValue::Float64(9.0)),
+                            (CborValue::Text("max".to_owned()), CborValue::Float64(-9.0)),
+                            (
+                                CborValue::Text("label".to_owned()),
+                                CborValue::Text("x".to_owned()),
+                            ),
+                        ]),
+                        CborValue::Map(vec![
+                            (
+                                CborValue::Text("enabled".to_owned()),
+                                CborValue::Unsigned(9),
+                            ),
+                            (
+                                CborValue::Text("rack".to_owned()),
+                                CborValue::Text("x".to_owned()),
+                            ),
+                            (
+                                CborValue::Text("track".to_owned()),
+                                CborValue::Text("x".to_owned()),
+                            ),
+                            (
+                                CborValue::Text("dest".to_owned()),
+                                CborValue::Text("x".to_owned()),
+                            ),
+                            (
+                                CborValue::Text("min".to_owned()),
+                                CborValue::Text("x".to_owned()),
+                            ),
+                            (
+                                CborValue::Text("max".to_owned()),
+                                CborValue::Text("x".to_owned()),
+                            ),
+                            (CborValue::Text("label".to_owned()), CborValue::Unsigned(1)),
+                        ]),
+                        CborValue::Unsigned(5),
+                    ]),
+                ),
+            ]),
+        );
+        map_set(
+            entries,
+            "scale_chord",
+            CborValue::Map(vec![
+                (CborValue::Text("enabled".to_owned()), CborValue::Bool(true)),
+                (
+                    CborValue::Text("root_note".to_owned()),
+                    CborValue::Unsigned(25),
+                ),
+                (
+                    CborValue::Text("scale".to_owned()),
+                    CborValue::Text("bogus".to_owned()),
+                ),
+                (
+                    CborValue::Text("chord_mode".to_owned()),
+                    CborValue::Text("bogus".to_owned()),
+                ),
+                (
+                    CborValue::Text("octave".to_owned()),
+                    CborValue::from_i64(99),
+                ),
+            ]),
+        );
+        map_set(
+            entries,
+            "xy_fx",
+            CborValue::Map(vec![
+                (CborValue::Text("mode".to_owned()), CborValue::Unsigned(99)),
+                (CborValue::Text("x".to_owned()), CborValue::Float64(0.3)),
+                (CborValue::Text("y".to_owned()), CborValue::Float64(0.7)),
+                (CborValue::Text("touch".to_owned()), CborValue::Unsigned(1)),
+                (CborValue::Text("mix".to_owned()), CborValue::Float64(0.5)),
+                (
+                    CborValue::Text("target".to_owned()),
+                    CborValue::Text("send_b".to_owned()),
+                ),
+                (
+                    CborValue::Text("release_ms".to_owned()),
+                    CborValue::Float64(200.0),
+                ),
+                (
+                    CborValue::Text("looper_speed".to_owned()),
+                    CborValue::Float64(1.5),
+                ),
+                (
+                    CborValue::Text("track_mask".to_owned()),
+                    CborValue::Unsigned(0x1234),
+                ),
+                (CborValue::Unsigned(1), CborValue::Null),
+                (CborValue::Text("unknown".to_owned()), CborValue::Null),
+            ]),
+        );
+        map_set(
+            entries,
+            "midi_profile",
+            CborValue::Map(vec![
+                (
+                    CborValue::Text("name".to_owned()),
+                    CborValue::Text("P".to_owned()),
+                ),
+                (
+                    CborValue::Text("midi_channel".to_owned()),
+                    CborValue::Unsigned(99),
+                ),
+                (
+                    CborValue::Text("cc_assignments".to_owned()),
+                    CborValue::Array(vec![
+                        CborValue::Array(vec![
+                            CborValue::Unsigned(200),
+                            CborValue::Text("t".to_owned()),
+                        ]),
+                        CborValue::Array(vec![CborValue::Unsigned(1)]),
+                        CborValue::Array(vec![
+                            CborValue::Text("x".to_owned()),
+                            CborValue::Text("t".to_owned()),
+                        ]),
+                        CborValue::Unsigned(1),
+                    ]),
+                ),
+            ]),
+        );
+        map_set(
+            entries,
+            "pro_dj_link",
+            CborValue::Map(vec![
+                (CborValue::Text("enabled".to_owned()), CborValue::Bool(true)),
+                (
+                    CborValue::Text("sync_guard".to_owned()),
+                    CborValue::Bool(false),
+                ),
+                (
+                    CborValue::Text("audio_beat_sync_enabled".to_owned()),
+                    CborValue::Bool(false),
+                ),
+                (CborValue::Text("unknown".to_owned()), CborValue::Null),
+            ]),
+        );
+    })
+    .unwrap();
+    assert_eq!(loaded.touch_strip().mode, TouchStripMode::User2);
+    assert!((loaded.touch_strip().position - 1.0).abs() < 1e-6);
+    assert!(loaded.touch_strip().user_targets[0].enabled);
+    assert_eq!(
+        loaded.touch_strip().user_targets[0].dest,
+        LfoDest::Fx1Param1
+    );
+    assert_eq!(loaded.scale_chord().root_note, 1);
+    assert_eq!(loaded.scale_chord().octave, 6);
+    assert_eq!(loaded.xy_fx().y, 0.7);
+    assert_eq!(loaded.xy_fx().target, sp16_model::XyFxTarget::SendB);
+    assert_eq!(loaded.xy_fx().track_mask, 0x1234);
+    assert_eq!(loaded.xy_fx().mix, 0.5);
+    assert_eq!(loaded.midi_profile().midi_channel, 16);
+    assert_eq!(
+        loaded.midi_profile().cc_assignments[0],
+        (127, "t".to_owned())
+    );
+    assert!(loaded.pro_dj_link().enabled);
+    assert!(!loaded.pro_dj_link().sync_guard);
+    assert!(!loaded.pro_dj_link().audio_beat_sync_enabled);
+
+    // xy_fx target error cases
+    let xy_target_errors = [
+        CborValue::Text("bogus".to_owned()),
+        CborValue::Unsigned(1),
+        CborValue::Map(vec![(CborValue::Unsigned(1), CborValue::Null)]),
+        CborValue::Map(vec![(
+            CborValue::Text("kind".to_owned()),
+            CborValue::Unsigned(1),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("kind".to_owned()),
+            CborValue::Text("rack".to_owned()),
+        )]),
+        CborValue::Map(vec![
+            (
+                CborValue::Text("kind".to_owned()),
+                CborValue::Text("rack".to_owned()),
+            ),
+            (
+                CborValue::Text("rack".to_owned()),
+                CborValue::Text("x".to_owned()),
+            ),
+        ]),
+        CborValue::Map(vec![
+            (
+                CborValue::Text("kind".to_owned()),
+                CborValue::Text("rack".to_owned()),
+            ),
+            (CborValue::Text("rack".to_owned()), CborValue::Unsigned(99)),
+        ]),
+        CborValue::Map(vec![
+            (
+                CborValue::Text("kind".to_owned()),
+                CborValue::Text("track".to_owned()),
+            ),
+            (CborValue::Text("rack".to_owned()), CborValue::Unsigned(0)),
+            (
+                CborValue::Text("track".to_owned()),
+                CborValue::Text("x".to_owned()),
+            ),
+        ]),
+        CborValue::Map(vec![
+            (
+                CborValue::Text("kind".to_owned()),
+                CborValue::Text("track".to_owned()),
+            ),
+            (CborValue::Text("rack".to_owned()), CborValue::Unsigned(0)),
+            (CborValue::Text("track".to_owned()), CborValue::Unsigned(99)),
+        ]),
+        CborValue::Map(vec![
+            (
+                CborValue::Text("kind".to_owned()),
+                CborValue::Text("track".to_owned()),
+            ),
+            (CborValue::Text("track".to_owned()), CborValue::Unsigned(1)),
+        ]),
+        CborValue::Map(vec![(
+            CborValue::Text("kind".to_owned()),
+            CborValue::Text("master".to_owned()),
+        )]),
+    ];
+    for target in xy_target_errors {
+        fresh_bundle_copy(&template, &work);
+        assert_project_err(&work, |entries| {
+            map_set(
+                entries,
+                "xy_fx",
+                CborValue::Map(vec![(CborValue::Text("target".to_owned()), target.clone())]),
+            );
+        });
+    }
+    // xy_fx numeric range errors + valid rack target
+    for (field, val) in [
+        ("x", CborValue::Float64(9.0)),
+        ("y", CborValue::Float64(9.0)),
+        ("mix", CborValue::Float64(9.0)),
+        ("release_ms", CborValue::Float64(3000.0)),
+        ("looper_speed", CborValue::Float64(0.1)),
+    ] {
+        fresh_bundle_copy(&template, &work);
+        assert_project_err(&work, |entries| {
+            map_set(
+                entries,
+                "xy_fx",
+                CborValue::Map(vec![(CborValue::Text(field.to_owned()), val.clone())]),
+            );
+        });
+    }
+    fresh_bundle_copy(&template, &work);
+    let loaded = load_project_edit(&work, |entries| {
+        map_set(
+            entries,
+            "xy_fx",
+            CborValue::Map(vec![
+                (
+                    CborValue::Text("mode".to_owned()),
+                    CborValue::Text("x".to_owned()),
+                ),
+                (CborValue::Text("y".to_owned()), CborValue::Float64(0.2)),
+                (
+                    CborValue::Text("target".to_owned()),
+                    CborValue::Text("master".to_owned()),
+                ),
+            ]),
+        );
+    })
+    .unwrap();
+    assert_eq!(loaded.xy_fx().target, sp16_model::XyFxTarget::Master);
+    assert_eq!(loaded.xy_fx().y, 0.2);
+
+    // ---- scene fx_slot malformed ----
+    let fx_slot_cases: Vec<CborValue> = vec![
+        CborValue::Null,
+        CborValue::Map(vec![(CborValue::Unsigned(1), CborValue::Null)]),
+        CborValue::Map(vec![(
+            CborValue::Text("descriptor".to_owned()),
+            CborValue::Text("x".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("descriptor".to_owned()),
+            CborValue::Unsigned(u64::MAX),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("bypassed".to_owned()),
+            CborValue::Unsigned(1),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("params".to_owned()),
+            CborValue::Text("x".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("params".to_owned()),
+            CborValue::Array(vec![CborValue::Null]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("params".to_owned()),
+            CborValue::Array(vec![
+                CborValue::Text("x".to_owned());
+                sp16_model::FX_PARAM_COUNT
+            ]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("params".to_owned()),
+            CborValue::Array(vec![CborValue::Float64(9.0); sp16_model::FX_PARAM_COUNT]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("tempo_sync".to_owned()),
+            CborValue::Unsigned(1),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("tape_mode".to_owned()),
+            CborValue::Unsigned(1),
+        )]),
+        CborValue::Map(
+            (0..70)
+                .map(|i| (CborValue::Text(format!("u{i}")), CborValue::Null))
+                .collect(),
+        ),
+        CborValue::Map(vec![
+            (CborValue::Text("descriptor".to_owned()), CborValue::Null),
+            (
+                CborValue::Text("params".to_owned()),
+                CborValue::Array(vec![CborValue::Float64(0.5); sp16_model::FX_PARAM_COUNT]),
+            ),
+        ]),
+        CborValue::Map(vec![
+            (CborValue::Text("descriptor".to_owned()), CborValue::Null),
+            (
+                CborValue::Text("bypassed".to_owned()),
+                CborValue::Bool(false),
+            ),
+        ]),
+    ];
+    for case in fx_slot_cases {
+        fresh_bundle_copy(&template, &work);
+        assert_scene_err(&work, 0, |scene| {
+            let fx = map_get_mut(scene, "fx_slots");
+            let CborValue::Array(arr) = fx else {
+                panic!("fx_slots must be array");
+            };
+            arr[0] = case.clone();
+        });
+    }
+    // valid fx slot missing tape_mode defaults based on descriptor
+    fresh_bundle_copy(&template, &work);
+    let loaded = load_scene_edit(&work, 0, |scene| {
+        let fx = map_get_mut(scene, "fx_slots");
+        let CborValue::Array(arr) = fx else {
+            panic!("fx_slots must be array");
+        };
+        arr[0] = CborValue::Map(vec![
+            (
+                CborValue::Text("descriptor".to_owned()),
+                CborValue::Unsigned(u64::from(FxDescriptorId::STOCK_TAPE_DELAY.raw())),
+            ),
+            (
+                CborValue::Text("bypassed".to_owned()),
+                CborValue::Bool(true),
+            ),
+            (
+                CborValue::Text("params".to_owned()),
+                CborValue::Array(vec![CborValue::Float64(0.5); sp16_model::FX_PARAM_COUNT]),
+            ),
+            (
+                CborValue::Text("tempo_sync".to_owned()),
+                CborValue::Bool(true),
+            ),
+        ]);
+    })
+    .unwrap();
+    assert!(loaded.rack(RackId::ZERO).fx_slots[0].tape_mode);
+    assert!(loaded.rack(RackId::ZERO).fx_slots[0].bypassed);
+
+    // ---- external CLAP state roundtrip + size error ----
+    let mut clap_model = AppModel::new();
+    let big_state = vec![0xA5u8; MAX_CLAP_INLINE_CBOR_STATE_BYTES + 32];
+    let clap_target = FxSlotTarget::Track {
+        rack: RackId::ZERO,
+        track: TrackId::ZERO,
+        slot: 0,
+    };
+    clap_model.dispatch(Command::SetClapSlotOpaqueState {
+        target: clap_target,
+        plugin_id: "org.big.state".to_owned(),
+        state: big_state.clone(),
+        missing: false,
+    });
+    let clap_bundle = root.join("clap_big.sixteen");
+    afs.save_bundle(&clap_model, &clap_bundle).unwrap();
+    let state_sha = sha256_hex(&big_state);
+    assert!(clap_bundle
+        .join("plugins")
+        .join(format!("{state_sha}.clapstate"))
+        .is_file());
+    let loaded = AtomicFs::load_bundle(&clap_bundle).unwrap().model;
+    let rec = loaded.clap_slot(clap_target).unwrap();
+    assert_eq!(rec.plugin_id, "org.big.state");
+    assert_eq!(rec.opaque_state, big_state);
+    assert_eq!(
+        loaded.fx_slot(clap_target).unwrap().descriptor,
+        Some(clap_descriptor_id("org.big.state"))
+    );
+    let mut too_big = AppModel::new();
+    too_big.dispatch(Command::SetClapSlotOpaqueState {
+        target: clap_target,
+        plugin_id: "org.huge".to_owned(),
+        state: vec![0u8; MAX_CLAP_OPAQUE_STATE_BYTES + 1],
+        missing: false,
+    });
+    assert!(too_big.clap_slots().is_empty());
+
+    // ---- manifest decode malformed cases ----
+    let mut manifest_cases: Vec<CborValue> = vec![
+        CborValue::Null,
+        CborValue::Map(vec![(CborValue::Unsigned(1), CborValue::Null)]),
+        CborValue::Map(vec![(
+            CborValue::Text("magic".to_owned()),
+            CborValue::Unsigned(1),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("magic".to_owned()),
+            CborValue::Text("BAD".to_owned()),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("magic".to_owned()),
+            CborValue::Text("SP16V3".to_owned()),
+        )]),
+        CborValue::Map(vec![
+            (
+                CborValue::Text("magic".to_owned()),
+                CborValue::Text("SP16V3".to_owned()),
+            ),
+            (
+                CborValue::Text("format_version".to_owned()),
+                CborValue::Text("2".to_owned()),
+            ),
+        ]),
+        CborValue::Map(vec![
+            (
+                CborValue::Text("magic".to_owned()),
+                CborValue::Text("SP16V3".to_owned()),
+            ),
+            (
+                CborValue::Text("format_version".to_owned()),
+                CborValue::Unsigned(9),
+            ),
+        ]),
+    ];
+    // build more manifest error cases from a valid manifest structure
+    let suffix_manifest = |overrides: Vec<(&str, CborValue)>| -> CborValue {
+        let mut entries = vec![
+            (
+                CborValue::Text("magic".to_owned()),
+                CborValue::Text("SP16V3".to_owned()),
+            ),
+            (
+                CborValue::Text("format_version".to_owned()),
+                CborValue::Unsigned(BUNDLE_FORMAT_VERSION),
+            ),
+            (
+                CborValue::Text("project_name".to_owned()),
+                CborValue::Text("P".to_owned()),
+            ),
+            (
+                CborValue::Text("created_unix_ms".to_owned()),
+                CborValue::Unsigned(1),
+            ),
+            (
+                CborValue::Text("saved_unix_ms".to_owned()),
+                CborValue::Unsigned(2),
+            ),
+            (
+                CborValue::Text("chunks".to_owned()),
+                CborValue::Array(vec![]),
+            ),
+            (
+                CborValue::Text("sha256_tree".to_owned()),
+                CborValue::Text("0".repeat(64)),
+            ),
+        ];
+        for (k, v) in overrides {
+            map_set(&mut entries, k, v);
+        }
+        CborValue::Map(entries)
+    };
+    manifest_cases.push(suffix_manifest(vec![(
+        "project_name",
+        CborValue::Unsigned(1),
+    )]));
+    manifest_cases.push(suffix_manifest(vec![(
+        "project_name",
+        CborValue::Text("x".repeat(200)),
+    )]));
+    manifest_cases.push(suffix_manifest(vec![(
+        "project_name",
+        CborValue::Text("a\u{0}b".to_owned()),
+    )]));
+    manifest_cases.push(suffix_manifest(vec![(
+        "created_unix_ms",
+        CborValue::Text("x".to_owned()),
+    )]));
+    manifest_cases.push(suffix_manifest(vec![(
+        "saved_unix_ms",
+        CborValue::Text("x".to_owned()),
+    )]));
+    manifest_cases.push(suffix_manifest(vec![(
+        "chunks",
+        CborValue::Text("x".to_owned()),
+    )]));
+    manifest_cases.push(suffix_manifest(vec![(
+        "chunks",
+        CborValue::Array(vec![CborValue::Null]),
+    )]));
+    manifest_cases.push(suffix_manifest(vec![(
+        "chunks",
+        CborValue::Array(vec![CborValue::Map(vec![(
+            CborValue::Unsigned(1),
+            CborValue::Null,
+        )])]),
+    )]));
+    manifest_cases.push(suffix_manifest(vec![(
+        "chunks",
+        CborValue::Array(vec![CborValue::Map(vec![(
+            CborValue::Text("path".to_owned()),
+            CborValue::Unsigned(1),
+        )])]),
+    )]));
+    manifest_cases.push(suffix_manifest(vec![(
+        "chunks",
+        CborValue::Array(vec![CborValue::Map(vec![(
+            CborValue::Text("path".to_owned()),
+            CborValue::Text("../evil".to_owned()),
+        )])]),
+    )]));
+    manifest_cases.push(suffix_manifest(vec![(
+        "chunks",
+        CborValue::Array(vec![CborValue::Map(vec![(
+            CborValue::Text("path".to_owned()),
+            CborValue::Text("rack-01.cbor".to_owned()),
+        )])]),
+    )]));
+    manifest_cases.push(suffix_manifest(vec![(
+        "chunks",
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("path".to_owned()),
+                CborValue::Text("project.cbor".to_owned()),
+            ),
+            (
+                CborValue::Text("bytes".to_owned()),
+                CborValue::Text("x".to_owned()),
+            ),
+        ])]),
+    )]));
+    manifest_cases.push(suffix_manifest(vec![(
+        "chunks",
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("path".to_owned()),
+                CborValue::Text("project.cbor".to_owned()),
+            ),
+            (CborValue::Text("bytes".to_owned()), CborValue::Unsigned(1)),
+            (
+                CborValue::Text("crc32c".to_owned()),
+                CborValue::Text("x".to_owned()),
+            ),
+        ])]),
+    )]));
+    manifest_cases.push(suffix_manifest(vec![(
+        "chunks",
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("path".to_owned()),
+                CborValue::Text("project.cbor".to_owned()),
+            ),
+            (CborValue::Text("bytes".to_owned()), CborValue::Unsigned(1)),
+            (
+                CborValue::Text("crc32c".to_owned()),
+                CborValue::Unsigned(u64::MAX),
+            ),
+        ])]),
+    )]));
+    manifest_cases.push(suffix_manifest(vec![(
+        "chunks",
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("path".to_owned()),
+                CborValue::Text("project.cbor".to_owned()),
+            ),
+            (CborValue::Text("bytes".to_owned()), CborValue::Unsigned(1)),
+            (CborValue::Text("crc32c".to_owned()), CborValue::Unsigned(0)),
+            (
+                CborValue::Text("sha256".to_owned()),
+                CborValue::Text("short".to_owned()),
+            ),
+        ])]),
+    )]));
+    manifest_cases.push(suffix_manifest(vec![(
+        "chunks",
+        CborValue::Array(vec![CborValue::Map(vec![
+            (
+                CborValue::Text("path".to_owned()),
+                CborValue::Text("project.cbor".to_owned()),
+            ),
+            (CborValue::Text("bytes".to_owned()), CborValue::Unsigned(1)),
+            (CborValue::Text("crc32c".to_owned()), CborValue::Unsigned(0)),
+            (
+                CborValue::Text("sha256".to_owned()),
+                CborValue::Text("0".repeat(64)),
+            ),
+            (CborValue::Unsigned(1), CborValue::Null),
+        ])]),
+    )]));
+    manifest_cases.push(suffix_manifest(vec![(
+        "chunks",
+        CborValue::Array(vec![CborValue::Map(
+            (0..70)
+                .map(|i| (CborValue::Text(format!("u{i}")), CborValue::Null))
+                .collect(),
+        )]),
+    )]));
+    manifest_cases.push(suffix_manifest(vec![(
+        "sha256_tree",
+        CborValue::Unsigned(1),
+    )]));
+    manifest_cases.push(suffix_manifest(vec![(
+        "sha256_tree",
+        CborValue::Text("short".to_owned()),
+    )]));
+    manifest_cases.push(suffix_manifest(vec![(
+        "sha256_tree",
+        CborValue::Text("z".repeat(64)),
+    )]));
+    let mut unknown_manifest = suffix_manifest(vec![]);
+    if let CborValue::Map(ref mut entries) = unknown_manifest {
+        for i in 0..70 {
+            map_set(entries, &format!("u{i}"), CborValue::Null);
+        }
+    }
+    manifest_cases.push(unknown_manifest);
+    // remove required fields one at a time
+    for field in [
+        "magic",
+        "format_version",
+        "project_name",
+        "created_unix_ms",
+        "saved_unix_ms",
+        "chunks",
+        "sha256_tree",
+    ] {
+        let mut value = suffix_manifest(vec![]);
+        if let CborValue::Map(ref mut entries) = value {
+            map_remove(entries, field);
+        }
+        manifest_cases.push(value);
+    }
+    for case in manifest_cases {
+        fresh_bundle_copy(&template, &work);
+        fs::write(work.join("manifest.cbor"), encode_cbor(&case).unwrap()).unwrap();
+        assert!(AtomicFs::load_bundle(&work).is_err());
+    }
+
+    // ---- project MidiConfig/ProDjLink roundtrip via commands ----
+    let mut sync_model = AppModel::new();
+    sync_model.dispatch(Command::SetMidiConfig(MidiConfig::new()));
+    sync_model.dispatch(Command::SetProDjLinkConfig(ProDjLinkConfig {
+        enabled: true,
+        sync_guard: true,
+        stage_lock: false,
+        audio_beat_sync_enabled: true,
+        peer_count: 0,
+        master_bpm_x100: 12_000,
+        beat_phase: 0,
+    }));
+    let sync_bundle = root.join("sync.sixteen");
+    afs.save_bundle(&sync_model, &sync_bundle).unwrap();
+    let loaded = AtomicFs::load_bundle(&sync_bundle).unwrap().model;
+    assert!(loaded.pro_dj_link().enabled);
+    assert!(loaded.pro_dj_link().sync_guard);
+    assert!(loaded.pro_dj_link().audio_beat_sync_enabled);
+    assert_eq!(*loaded.midi(), MidiConfig::new());
+
+    let _ = fs::remove_dir_all(&root);
 }
