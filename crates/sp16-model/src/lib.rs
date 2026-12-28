@@ -9,6 +9,7 @@ pub mod config;
 pub mod context_sheet;
 pub mod hash;
 pub mod pioneer_prj;
+pub mod prefs;
 pub mod presets;
 pub mod project;
 pub mod prophet6;
@@ -68,6 +69,7 @@ pub use pioneer_prj::{
     PRJ_MAX_INFLATE_BYTES, SCN_HEADER_MAGIC, VT_MAX_BINARY_BYTES, VT_MAX_CHILDREN, VT_MAX_DEPTH,
     VT_MAX_PROPS_PER_NODE, VT_MAX_STRING_BYTES, VT_MAX_TOTAL_NODES, VT_MAX_TOTAL_VARS,
 };
+pub use prefs::*;
 pub use presets::{
     apply_fx_preset, factory_fx_presets, factory_fx_presets_for_family, FxFactoryPreset, FxPreset,
     PresetEntry, PresetError, PresetStore, MAX_PRESET_FILE_BYTES, MAX_PRESET_LIST_ENTRIES,

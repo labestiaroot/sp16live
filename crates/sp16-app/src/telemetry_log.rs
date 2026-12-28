@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 #![forbid(unsafe_code)]
 
 //! Non-blocking USB/SSH live telemetry logger for SP16:LIVE v3.
@@ -580,6 +581,180 @@ impl TelemetryWriter {
     }
 }
 
+#[allow(dead_code)]
+#[derive(Copy, Clone, PartialEq, Debug, Default)]
+pub struct TelemetrySnapshot {
+    pub cpu_core_pct: [u8; 4],
+    pub cpu_pct: u8,
+    pub dsp_load_pct: u8,
+    pub xruns: u64,
+    pub periods: u64,
+    pub period_frames: u32,
+    pub rss_kb: u64,
+    pub temp_c: f32,
+    pub scene: u8,
+    pub pattern: u8,
+    pub audio_dropped: u64,
+    pub midi_dropped: u64,
+    pub panel_dropped: u64,
+    pub sample_pool_bytes: u64,
+    pub voice_dropped_events: u64,
+}
+
+#[allow(dead_code)]
+impl TelemetrySnapshot {
+    pub fn to_json(self) -> String {
+        let temp = if self.temp_c.is_finite() {
+            format!("{:.1}", self.temp_c)
+        } else {
+            "null".to_string()
+        };
+        format!(
+            "{{\"cpu_core_pct\":[{},{},{},{}],\"cpu_pct\":{},\"dsp_load_pct\":{},\"xruns\":{},\"periods\":{},\"period_frames\":{},\"rss_kb\":{},\"temp_c\":{},\"scene\":{},\"pattern\":{},\"audio_dropped\":{},\"midi_dropped\":{},\"panel_dropped\":{},\"sample_pool_bytes\":{},\"voice_dropped_events\":{}}}",
+            self.cpu_core_pct[0],
+            self.cpu_core_pct[1],
+            self.cpu_core_pct[2],
+            self.cpu_core_pct[3],
+            self.cpu_pct,
+            self.dsp_load_pct,
+            self.xruns,
+            self.periods,
+            self.period_frames,
+            self.rss_kb,
+            temp,
+            self.scene,
+            self.pattern,
+            self.audio_dropped,
+            self.midi_dropped,
+            self.panel_dropped,
+            self.sample_pool_bytes,
+            self.voice_dropped_events,
+        )
+    }
+
+    pub fn write_snapshot_atomic(&self, path: &Path) -> io::Result<()> {
+        validate_snapshot_path(path)?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let tmp = path.with_extension("tmp");
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp)?;
+            f.write_all(self.to_json().as_bytes())?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, path).inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Ok(dir) = File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn copy_snapshot_to_stick(src: &Path, stick_dir: &Path) -> io::Result<PathBuf> {
+        copy_snapshot_to_stick_impl(src, stick_dir)
+    }
+}
+
+pub fn copy_snapshot_to_stick(src: &Path, stick_dir: &Path) -> io::Result<PathBuf> {
+    copy_snapshot_to_stick_impl(src, stick_dir)
+}
+
+#[allow(dead_code)]
+fn copy_snapshot_to_stick_impl(src: &Path, stick_dir: &Path) -> io::Result<PathBuf> {
+    validate_telemetry_dir(stick_dir)
+        .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
+    fs::create_dir_all(stick_dir)?;
+    let dst = stick_dir.join("telemetry.json");
+    let bytes = fs::read(src)?;
+    let tmp = dst.with_extension("tmp");
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, &dst).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })?;
+    if let Ok(dir) = File::open(stick_dir) {
+        let _ = dir.sync_all();
+    }
+    Ok(dst)
+}
+
+#[allow(dead_code)]
+pub fn read_proc_rss_kb() -> u64 {
+    read_proc_rss_kb_impl()
+}
+
+#[allow(dead_code)]
+impl TelemetrySnapshot {
+    pub fn read_proc_rss_kb() -> u64 {
+        read_proc_rss_kb_impl()
+    }
+}
+
+#[allow(dead_code)]
+fn read_proc_rss_kb_impl() -> u64 {
+    let Ok(content) = fs::read_to_string("/proc/self/statm") else {
+        return 0;
+    };
+    let mut parts = content.split_whitespace();
+    let _size = parts.next();
+    let rss_pages: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    rss_pages.saturating_mul(4096) / 1024
+}
+
+#[allow(dead_code)]
+fn validate_snapshot_path(path: &Path) -> io::Result<()> {
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path"));
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path traversal",
+            ));
+        }
+    }
+    let raw = path.to_string_lossy();
+    if sp16_hal_sys::is_forbidden_device_path(&raw) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "forbidden path",
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let praw = parent.to_string_lossy();
+            if sp16_hal_sys::is_forbidden_device_path(&praw) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "forbidden path",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn current_unix_us() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -909,5 +1084,69 @@ mod tests {
         rec.temp_mc = 86_500;
         assert!(rec.to_json_line().contains("\"temp_mc\":86500"));
         assert!(rec.temp_mc > u32::from(u16::MAX));
+    }
+
+    #[test]
+    fn telemetry_snapshot_json_and_atomic_write() {
+        let snap = TelemetrySnapshot {
+            cpu_core_pct: [1, 2, 3, 4],
+            cpu_pct: 5,
+            dsp_load_pct: 6,
+            xruns: 7,
+            periods: 8,
+            period_frames: 9,
+            rss_kb: 10,
+            temp_c: 36.5,
+            scene: 2,
+            pattern: 3,
+            audio_dropped: 11,
+            midi_dropped: 12,
+            panel_dropped: 13,
+            sample_pool_bytes: 14,
+            voice_dropped_events: 15,
+        };
+        let json = snap.to_json();
+        assert!(json.contains("\"cpu_core_pct\":[1,2,3,4]"));
+        assert!(json.contains("\"voice_dropped_events\":15"));
+
+        let dir = unique_temp_dir("snap");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("telemetry.json");
+        assert!(snap.write_snapshot_atomic(&path).is_ok());
+        assert!(path.exists());
+        let content = fs::read_to_string(&path).unwrap_or_default();
+        assert_eq!(content, json);
+
+        // ZERO-FLASH rejection
+        let bad = Path::new(concat!("/dev/", "mtd0"));
+        assert!(snap.write_snapshot_atomic(bad).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn telemetry_snapshot_copy_to_stick_and_rss() {
+        let dir = unique_temp_dir("stick");
+        let _ = fs::create_dir_all(&dir);
+        let src = dir.join("src.json");
+        let _ = fs::write(&src, "{\"ok\":true}");
+        let stick = dir.join("stick");
+        let _ = fs::create_dir_all(&stick);
+        let dst_res = TelemetrySnapshot::copy_snapshot_to_stick(&src, &stick);
+        assert!(dst_res.is_ok());
+        if let Ok(dst) = dst_res {
+            assert!(dst.exists());
+            assert_eq!(
+                dst.file_name().and_then(|n| n.to_str()),
+                Some("telemetry.json")
+            );
+        }
+
+        // forbidden stick dir rejected
+        let bad_stick = Path::new(concat!("/dev/", "mtd0"));
+        assert!(TelemetrySnapshot::copy_snapshot_to_stick(&src, bad_stick).is_err());
+
+        let _ = read_proc_rss_kb();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

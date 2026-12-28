@@ -1404,6 +1404,26 @@ impl PowerKeyDebouncer {
     }
 }
 
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub struct StripLive {
+    pub touched: bool,
+    pub position: u16,
+    pub delta: i16,
+    pub last_touch_ms: u64,
+}
+
+impl StripLive {
+    #[inline]
+    pub fn update(&mut self, touched: bool, pos: u16, now_ms: u64) {
+        self.delta = pos as i16 - self.position as i16;
+        self.position = pos;
+        self.touched = touched;
+        if touched {
+            self.last_touch_ms = now_ms;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1823,5 +1843,20 @@ mod tests {
             assert!(!db.power_sheet_triggered());
             assert_eq!(db.held_ms(), 0);
         }
+    }
+
+    #[test]
+    fn strip_live_update_tracks_state() {
+        let mut s = StripLive::default();
+        s.update(true, 10, 5);
+        assert!(s.touched);
+        assert_eq!(s.position, 10);
+        assert_eq!(s.last_touch_ms, 5);
+        s.update(true, 15, 6);
+        assert_eq!(s.position, 15);
+        assert_eq!(s.delta, 5);
+        s.update(false, 15, 7);
+        assert!(!s.touched);
+        assert_eq!(s.last_touch_ms, 6);
     }
 }
