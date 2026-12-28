@@ -10,8 +10,10 @@
 //!   `sp16_model::PlatformConfig::load_from_file` and `projects/autosave.sixteen`
 //!   via `sp16_model::AtomicFs::load_bundle`.
 //! - Four real `800x480` PNG captures (`live-boot-home.png`, `live-mixer.png`,
-//!   `live-track-fx.png`, `live-arranger.png`) with valid PNG signature, IHDR
-//!   dimensions, IEND trailer, and pairwise-distinct rendered framebuffers.
+//!   `live-track-fx.png`, `live-arranger.png`) from the headless software
+//!   (`SoftwareAa` + `FrameDiff`) path with valid chunk CRCs, decoded pixel
+//!   variance, IEND trailer, and pairwise-distinct rendered framebuffers.
+//!   Physical DRM/etna presentation is outside this headless scope.
 //! - Seamless second-boot reload (`--headless-live-frames 6`) of both persisted
 //!   `config/sp16live.cbor` and `projects/autosave.sixteen`.
 
@@ -22,7 +24,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sp16_model::{AlsaBufferFrames, AtomicFs, PlatformConfig};
-use sp16_render::PNG_SIGNATURE;
+use sp16_render::{adler32, crc32_chunk, PNG_SIGNATURE};
 
 const BIN_PATH: &str = env!("CARGO_BIN_EXE_sp16live");
 const EXPECTED_PNG_WIDTH: u32 = 800;
@@ -119,10 +121,15 @@ fn parse_kv_u64(text: &str, key: &str) -> Option<u64> {
     rest[..digits_len].parse::<u64>().ok()
 }
 
-/// Validates PNG magic, IHDR chunk (`800x480`), and IEND trailer.
+/// Validates the complete PNG chunk stream for headless software captures
+/// (signature, IHDR `800x480` RGBA8, CRC-32 for every chunk, zlib stored-block adler32,
+/// non-uniform decoded pixels, and canonical IEND trailer).
+///
+/// Scope note: this certifies the headless `SoftwareAa` + `FrameDiff` capture path only;
+/// physical DRM/etna hardware presentation is covered by separate QEMU/device diagnostics.
 fn validate_png_800x480(bytes: &[u8], name: &str) {
     assert!(
-        bytes.len() >= 45,
+        bytes.len() >= 8 + 25 + 12 + 12,
         "{name}: PNG file unexpectedly small ({} bytes)",
         bytes.len()
     );
@@ -131,23 +138,158 @@ fn validate_png_800x480(bytes: &[u8], name: &str) {
         &PNG_SIGNATURE,
         "{name}: invalid PNG magic signature"
     );
-    let ihdr_len = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    assert_eq!(ihdr_len, 13, "{name}: IHDR chunk length must be 13");
-    assert_eq!(&bytes[12..16], b"IHDR", "{name}: first chunk must be IHDR");
-    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    let mut offset = 8usize;
+    let mut saw_ihdr = false;
+    let mut saw_iend = false;
+    let mut idat = Vec::new();
+    let mut chunk_count = 0usize;
+    while offset < bytes.len() {
+        assert!(
+            offset + 12 <= bytes.len(),
+            "{name}: truncated PNG chunk header at offset {offset}"
+        );
+        let len = u32::from_be_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]) as usize;
+        let ctype: [u8; 4] = [
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ];
+        let data_start = offset + 8;
+        assert!(
+            data_start.checked_add(len).is_some(),
+            "{name}: chunk length overflow in test PNG"
+        );
+        let data_end = data_start + len;
+        assert!(
+            data_end + 4 <= bytes.len(),
+            "{name}: PNG chunk {:?} exceeds file bounds",
+            String::from_utf8_lossy(&ctype)
+        );
+        let data = &bytes[data_start..data_end];
+        let stored_crc = u32::from_be_bytes([
+            bytes[data_end],
+            bytes[data_end + 1],
+            bytes[data_end + 2],
+            bytes[data_end + 3],
+        ]);
+        assert_eq!(
+            crc32_chunk(&ctype, data),
+            stored_crc,
+            "{name}: CRC-32 mismatch in chunk {:?}",
+            String::from_utf8_lossy(&ctype)
+        );
+        assert!(!saw_iend, "{name}: chunk found after IEND");
+        if chunk_count == 0 {
+            assert_eq!(&ctype, b"IHDR", "{name}: first chunk must be IHDR");
+            assert_eq!(len, 13, "{name}: IHDR chunk length must be 13");
+            let width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+            let height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+            assert_eq!(
+                width, EXPECTED_PNG_WIDTH,
+                "{name}: expected PNG width {EXPECTED_PNG_WIDTH}, got {width}"
+            );
+            assert_eq!(
+                height, EXPECTED_PNG_HEIGHT,
+                "{name}: expected PNG height {EXPECTED_PNG_HEIGHT}, got {height}"
+            );
+            assert_eq!(data[8], 8, "{name}: expected 8-bit PNG");
+            assert_eq!(data[9], 6, "{name}: expected RGBA PNG color type 6");
+            saw_ihdr = true;
+        } else if &ctype == b"IDAT" {
+            idat.extend_from_slice(data);
+        } else if &ctype == b"IEND" {
+            assert_eq!(len, 0, "{name}: IEND chunk must be empty");
+            assert_eq!(
+                &bytes[data_end..data_end + 4],
+                &PNG_IEND_CHUNK[8..12],
+                "{name}: IEND CRC must be canonical"
+            );
+            saw_iend = true;
+        }
+        chunk_count += 1;
+        offset = data_end + 4;
+    }
+    assert!(saw_ihdr && saw_iend, "{name}: missing IHDR or IEND");
     assert_eq!(
-        width, EXPECTED_PNG_WIDTH,
-        "{name}: expected PNG width {EXPECTED_PNG_WIDTH}, got {width}"
-    );
-    assert_eq!(
-        height, EXPECTED_PNG_HEIGHT,
-        "{name}: expected PNG height {EXPECTED_PNG_HEIGHT}, got {height}"
+        offset,
+        bytes.len(),
+        "{name}: trailing bytes after IEND chunk"
     );
     assert_eq!(
         &bytes[bytes.len() - PNG_IEND_CHUNK.len()..],
         &PNG_IEND_CHUNK,
         "{name}: missing canonical PNG IEND trailer"
+    );
+
+    // Decode the zlib stored-block stream and verify adler32 + pixel color variance.
+    let expected_raw_len =
+        (usize::from(EXPECTED_PNG_WIDTH as u16) * 4 + 1) * usize::from(EXPECTED_PNG_HEIGHT as u16);
+    assert!(
+        idat.len() >= 6 && idat[0] == 0x78,
+        "{name}: IDAT missing zlib header"
+    );
+    let mut pos = 2usize;
+    let mut raw = Vec::with_capacity(expected_raw_len);
+    loop {
+        assert!(
+            pos + 5 <= idat.len(),
+            "{name}: truncated deflate stored block header"
+        );
+        let header = idat[pos];
+        assert_eq!(
+            header & 0x06,
+            0,
+            "{name}: expected stored deflate block (BTYPE=00)"
+        );
+        let final_block = (header & 1) != 0;
+        let block_len = usize::from(u16::from_le_bytes([idat[pos + 1], idat[pos + 2]]));
+        let nlen = u16::from_le_bytes([idat[pos + 3], idat[pos + 4]]);
+        assert_eq!(
+            nlen,
+            !(block_len as u16),
+            "{name}: stored deflate NLEN mismatch"
+        );
+        pos += 5;
+        assert!(
+            pos + block_len <= idat.len(),
+            "{name}: stored deflate block overruns IDAT"
+        );
+        raw.extend_from_slice(&idat[pos..pos + block_len]);
+        pos += block_len;
+        if final_block {
+            break;
+        }
+    }
+    assert_eq!(
+        raw.len(),
+        expected_raw_len,
+        "{name}: decoded scanline size mismatch"
+    );
+    assert_eq!(
+        pos + 4,
+        idat.len(),
+        "{name}: unexpected trailing zlib bytes"
+    );
+    let stored_adler = u32::from_be_bytes([idat[pos], idat[pos + 1], idat[pos + 2], idat[pos + 3]]);
+    assert_eq!(adler32(&raw), stored_adler, "{name}: zlib adler32 mismatch");
+    let row_bytes = usize::from(EXPECTED_PNG_WIDTH as u16) * 4;
+    let mut seen_colors = [false; 256];
+    for row in raw.chunks_exact(row_bytes + 1) {
+        assert_eq!(row[0], 0, "{name}: expected PNG filter type 0");
+        for &byte in &row[1..] {
+            seen_colors[usize::from(byte)] = true;
+        }
+    }
+    let distinct = seen_colors.iter().filter(|seen| **seen).count();
+    assert!(
+        distinct > 4,
+        "{name}: decoded framebuffer lacks pixel variance (distinct byte values={distinct})"
     );
 }
 

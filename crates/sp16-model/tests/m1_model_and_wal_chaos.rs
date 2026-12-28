@@ -605,7 +605,10 @@ fn m1_chaos_domain_8_memory_budget_16_thread_saturation_never_exceeds_832_mib() 
 #[test]
 fn m1_chaos_domain_9_rt_focus_word_16_thread_atomic_concurrency_zero_torn_states(
 ) -> Result<(), String> {
-    let word = Arc::new(RtFocusWord::new(RtFocusSnapshot::default()));
+    let word = Arc::new(RtFocusWord::new(RtFocusSnapshot {
+        pads_silent: true,
+        ..RtFocusSnapshot::default()
+    }));
     let torn_detected = Arc::new(AtomicBool::new(false));
     let loads_completed = Arc::new(AtomicUsize::new(0));
 

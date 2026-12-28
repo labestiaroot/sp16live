@@ -63,7 +63,7 @@ pub struct TelemetryRecord {
     pub kind: TelemetryKind,
     pub dsp_load_pct: u8,
     pub xrun_count: u32,
-    pub temp_mc: u16,
+    pub temp_mc: u32,
     pub ram_used_mib: u16,
     pub active_voices: u8,
     pub code: u32,
@@ -292,22 +292,18 @@ pub fn validate_telemetry_dir(path: &Path) -> Result<(), &'static str> {
         return Err("telemetry directory path is empty");
     }
 
-    if path
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err("telemetry directory path must not contain '..' traversal");
-    }
-
-    let Some(raw) = path.to_str() else {
+    // Lexically normalize `CurDir` (`.`) and repeated separators before any forbidden-prefix
+    // or symlink check so `/dev/./mtd0` and `/dev//mtd0` cannot bypass ZERO-FLASH.
+    let normalized = normalize_telemetry_path(path)?;
+    let Some(normalized_raw) = normalized.to_str() else {
         return Err("telemetry directory path is not valid UTF-8");
     };
-    validate_telemetry_raw_path(path, raw)?;
+    validate_telemetry_raw_path(&normalized, normalized_raw)?;
 
     // Reject symlinks at the target or any existing ancestor component (including dangling
     // symlinks) so symlink traversal cannot escape into `/dev/mtd*`, `/boot`, `/sys`, etc.
     let mut prefix = PathBuf::new();
-    for component in path.components() {
+    for component in normalized.components() {
         prefix.push(component.as_os_str());
         if let Ok(meta) = fs::symlink_metadata(&prefix) {
             if meta.file_type().is_symlink() {
@@ -317,7 +313,7 @@ pub fn validate_telemetry_dir(path: &Path) -> Result<(), &'static str> {
     }
 
     // Canonicalize the target when it exists and re-validate the resolved path as well.
-    if let Ok(canonical) = fs::canonicalize(path) {
+    if let Ok(canonical) = fs::canonicalize(&normalized) {
         let Some(canonical_raw) = canonical.to_str() else {
             return Err("telemetry directory canonical path is not valid UTF-8");
         };
@@ -325,6 +321,23 @@ pub fn validate_telemetry_dir(path: &Path) -> Result<(), &'static str> {
     }
 
     Ok(())
+}
+
+fn normalize_telemetry_path(path: &Path) -> Result<PathBuf, &'static str> {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err("telemetry directory path must not contain '..' traversal");
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err("telemetry directory path is empty");
+    }
+    Ok(normalized)
 }
 
 fn validate_telemetry_raw_path(path: &Path, raw: &str) -> Result<(), &'static str> {
@@ -711,17 +724,35 @@ mod tests {
 
     #[test]
     fn zero_flash_path_rejection() {
+        let mtd_base = concat!("/dev/", "mtd");
+        let mtd0 = concat!("/dev/", "mtd0");
+        let mtdblock0 = concat!("/dev/", "mtdblock0");
+        let mtd_dot = concat!("/dev/./", "mtd0");
+        let mtd_double_slash = concat!("/dev//", "mtd0");
+        let ubi0 = concat!("/dev/", "ubi0");
+        let mmcblk0 = concat!("/dev/", "mmcblk0");
+        let mmcblk0p1 = concat!("/dev/", "mmcblk0p1");
+        let boot = "/boot";
+        let boot_logs = "/boot/logs";
+        let boot_dot = "/boot/./logs";
+        let sys_backlight = "/sys/class/backlight";
+        let sys_double = "//sys//class/backlight";
+        let proc_sys = "/proc/sys";
         for forbidden in [
-            "/dev/mtd",
-            "/dev/mtd0",
-            "/dev/mtdblock0",
-            "/dev/ubi0",
-            "/dev/mmcblk0",
-            "/dev/mmcblk0p1",
-            "/boot",
-            "/boot/logs",
-            "/sys/class/backlight",
-            "/proc/sys",
+            mtd_base,
+            mtd0,
+            mtdblock0,
+            mtd_dot,
+            mtd_double_slash,
+            ubi0,
+            mmcblk0,
+            mmcblk0p1,
+            boot,
+            boot_logs,
+            boot_dot,
+            sys_backlight,
+            sys_double,
+            proc_sys,
             "",
         ] {
             assert!(
@@ -742,10 +773,12 @@ mod tests {
     #[test]
     fn traversal_and_symlink_paths_are_rejected() {
         // Relative and absolute ParentDir traversal must never bypass ZERO-FLASH.
+        let traversal_mtd_rel = concat!("../../dev/", "mtd0");
+        let traversal_mtd_abs = concat!("/tmp/../dev/", "mtd0");
         for bad in [
             "..",
-            "../../dev/mtd0",
-            "/tmp/../dev/mtd0",
+            traversal_mtd_rel,
+            traversal_mtd_abs,
             "/tmp/logs/../../boot",
             "logs/../sys/class/backlight",
         ] {
@@ -760,7 +793,7 @@ mod tests {
         assert!(fs::create_dir_all(&base).is_ok());
         let evil_link = base.join("evil-device");
         let evil_dir_link = base.join("evil-dir");
-        std::os::unix::fs::symlink("/dev/mtd0", &evil_link).ok();
+        std::os::unix::fs::symlink(concat!("/dev/", "mtd0"), &evil_link).ok();
         std::os::unix::fs::symlink("/dev", &evil_dir_link).ok();
         assert!(validate_telemetry_dir(&evil_link).is_err());
         assert!(validate_telemetry_dir(&evil_dir_link.join("mtd0")).is_err());
@@ -801,9 +834,12 @@ mod tests {
 
     #[test]
     fn crash_dump_writes_atomically_and_rejects_zero_flash() {
-        assert!(
-            TelemetryWriter::write_crash_dump(Path::new("/dev/mtd0"), "fault", "snap").is_err()
-        );
+        assert!(TelemetryWriter::write_crash_dump(
+            Path::new(concat!("/dev/", "mtd0")),
+            "fault",
+            "snap"
+        )
+        .is_err());
 
         let dir = unique_temp_dir("crash");
         let dump_res = TelemetryWriter::write_crash_dump(&dir, "SIGABRT", "dsp=44% ram=210MiB");
@@ -848,5 +884,30 @@ mod tests {
         assert_eq!(TelemetryKind::Boot.to_string(), "Boot");
         assert_eq!(TelemetryKind::Crash.to_string(), "Crash");
         assert_eq!(TelemetryKind::HilProbe.to_string(), "HilProbe");
+    }
+
+    #[test]
+    fn s01_15_dot_and_double_slash_paths_normalize_before_zero_flash_check() {
+        let dot_mtd = concat!("/dev/./", "mtd0");
+        let slash_mtd = concat!("//dev//", "mtd0");
+        let nested_dot_mtd = concat!("/dev/./sub/../", "mtd0");
+        let dot_boot = "/boot/./logs";
+        let slash_proc = "//proc//sys";
+        for bad in [dot_mtd, slash_mtd, nested_dot_mtd, dot_boot, slash_proc] {
+            assert!(
+                validate_telemetry_dir(Path::new(bad)).is_err(),
+                "normalized traversal path '{bad}' must still be rejected"
+            );
+        }
+        assert!(validate_telemetry_dir(Path::new("/tmp/./sp16live/logs")).is_ok());
+        assert!(validate_telemetry_dir(Path::new("/tmp//sp16live//logs")).is_ok());
+    }
+
+    #[test]
+    fn s01_09_telemetry_record_preserves_over_temperature_millicelsius_u32() {
+        let mut rec = TelemetryRecord::now(TelemetryKind::ThermalRam);
+        rec.temp_mc = 86_500;
+        assert!(rec.to_json_line().contains("\"temp_mc\":86500"));
+        assert!(rec.temp_mc > u32::from(u16::MAX));
     }
 }

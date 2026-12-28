@@ -1066,6 +1066,7 @@ pub struct AudioEngine {
     silent_blocks: [u8; RACK_COUNT],
     blocks_processed: u64,
     sample_clock: u64,
+    pattern_launches_committed: u32,
     racks_processed_blocks: u64,
     mod_eval_count: u64,
     global_panic_count: u64,
@@ -1226,6 +1227,7 @@ impl AudioEngine {
             silent_blocks: [0; RACK_COUNT],
             blocks_processed: 0,
             sample_clock: 0,
+            pattern_launches_committed: 0,
             racks_processed_blocks: 0,
             mod_eval_count: 0,
             global_panic_count: 0,
@@ -3388,6 +3390,11 @@ impl AudioEngine {
         );
         let audible_after = self.rack_audibility_mask();
         self.sync_rack_audibility_transitions(audible_before, audible_after);
+        if advance_report.patterns_switched > 0 {
+            self.pattern_launches_committed = self
+                .pattern_launches_committed
+                .saturating_add(u32::from(advance_report.patterns_switched));
+        }
 
         // If LiveRec hold-ERASE is active while playing, erase steps passing under focused rack playhead.
         if self.seq.playing && self.seq.live_rec.erase_held {
@@ -4306,6 +4313,7 @@ impl AudioEngine {
             budget_state: self.governor.state(),
             blocks_processed: self.blocks_processed,
             global_tick: self.seq.global_tick,
+            pattern_launches_committed: self.pattern_launches_committed,
             racks_processed_blocks: self.racks_processed_blocks,
             last_eq_spectrum: self.last_eq_spectrum,
             focused_fx_visual: self.last_fx_visual,

@@ -147,6 +147,8 @@ pub struct RtTelemetry {
     pub blocks_processed: u64,
     /// RT sequencer transport position in `960`-PPQ ticks (`0` on Stop/Start).
     pub global_tick: u64,
+    /// Cumulative quantized pattern launches committed by the RT sequencer (`Bar`/`Beat`/`Immediate`).
+    pub pattern_launches_committed: u32,
     /// Cumulative rack-blocks actually processed (excludes zero-cost gated muted racks).
     pub racks_processed_blocks: u64,
     /// Most recent 32-bin Hann-windowed FFT spectrum snapshot from `StudioEqFx`.
@@ -180,6 +182,7 @@ impl Default for RtTelemetry {
             budget_state: BudgetGovernorState::Nominal,
             blocks_processed: 0,
             global_tick: 0,
+            pattern_launches_committed: 0,
             racks_processed_blocks: 0,
             last_eq_spectrum: [0.0; 32],
             focused_fx_visual: FxVisualSnapshot::empty(),

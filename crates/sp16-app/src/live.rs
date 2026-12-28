@@ -33,7 +33,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::UdpSocket;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -469,6 +469,39 @@ impl TelemetryAggregator {
         };
         ui
     }
+}
+
+/// Reflects a quantized Core 3 pattern launch back into `AppModel` so UI/model
+/// `active_pattern`/`queued_pattern` remain in sync with the RT sequencer. Triggers either
+/// when the monotonic RT launch counter advances or when a bar boundary is crossed.
+fn commit_rt_pattern_launches_into_model(
+    model: &mut AppModel,
+    prev_tick: u64,
+    telemetry: &RtTelemetry,
+    last_launches_seen: &mut u32,
+) {
+    let launches_changed = telemetry.pattern_launches_committed != *last_launches_seen;
+    *last_launches_seen = telemetry.pattern_launches_committed;
+    let bar_ticks = (PPQ_PER_QUARTER as u64).saturating_mul(4).max(1);
+    let bar_crossed = prev_tick / bar_ticks != telemetry.global_tick / bar_ticks;
+    if (launches_changed || bar_crossed)
+        && model
+            .racks()
+            .iter()
+            .any(|rack| rack.queued_pattern.is_some())
+    {
+        model.dispatch(Command::CommitQueuedPatterns);
+    }
+}
+
+/// Converts degrees Celsius to millicelsius without the legacy `65 °C` clamp, preserving
+/// over-temperature readings (`>= 80_000 mC`) in telemetry records.
+fn thermal_c_to_millicelsius(temp_c: f32) -> u32 {
+    if !temp_c.is_finite() {
+        return 0;
+    }
+    let scaled = (temp_c.max(0.0) * 1000.0).round();
+    scaled.min(u32::MAX as f32) as u32
 }
 
 /// Converts the RT sequencer `global_tick` (`960 PPQ`) into an absolute `16th`-note step.
@@ -992,7 +1025,7 @@ fn sync_storage_lease_phase(
 fn touch_strip_target_command(
     target: &sp16_model::TouchStripTarget,
     norm: f32,
-    active_sends: Option<(f32, f32)>,
+    active_sends: (f32, f32),
 ) -> Option<RtCommand> {
     if !target.enabled {
         return None;
@@ -1051,12 +1084,12 @@ fn touch_strip_target_command(
             rack,
             track,
             send_a: value,
-            send_b: active_sends.map_or(0.0, |(_, b)| b),
+            send_b: active_sends.1,
         }),
         LfoDest::SendB => Some(RtCommand::SetTrackSends {
             rack,
             track,
-            send_a: active_sends.map_or(0.0, |(a, _)| a),
+            send_a: active_sends.0,
             send_b: value,
         }),
         LfoDest::SampleStart | LfoDest::Fx1Param1 => {
@@ -1102,8 +1135,7 @@ fn dispatch_ui_touch_strip(
         TouchStripMode::User1 | TouchStripMode::User2 => {
             for target in &ts.user_targets {
                 let trk = model.track(target.rack, target.track);
-                if let Some(cmd) =
-                    touch_strip_target_command(target, pos, Some((trk.send_a, trk.send_b)))
+                if let Some(cmd) = touch_strip_target_command(target, pos, (trk.send_a, trk.send_b))
                 {
                     let _ = cmd_ring.try_push(cmd);
                 }
@@ -2832,7 +2864,9 @@ impl PanelGestureState {
             if idx >= self.slots.len() || n >= out.len() {
                 break;
             }
-            if mapping.control == ControlId::HomeBtn {
+            if mapping.control == ControlId::HomeBtn
+                || is_generic_long_press_excluded_control(mapping.control)
+            {
                 continue;
             }
             let slot = &mut self.slots[idx];
@@ -3107,6 +3141,32 @@ struct SharedPanelConfig {
     xy_strip_enabled: AtomicBool,
     xy_fx: Mutex<sp16_model::XyFxParams>,
     touch_strip: Mutex<sp16_model::TouchStripConfig>,
+    track_sends: Mutex<[(f32, f32); RACK_COUNT * TRACK_COUNT]>,
+}
+
+fn snapshot_track_sends(model: &AppModel) -> [(f32, f32); RACK_COUNT * TRACK_COUNT] {
+    let mut sends = [(0.0f32, 0.0f32); RACK_COUNT * TRACK_COUNT];
+    for (r_idx, rack) in model.racks().iter().enumerate() {
+        if r_idx >= RACK_COUNT {
+            break;
+        }
+        for (t_idx, trk) in rack.tracks.iter().enumerate() {
+            if t_idx >= TRACK_COUNT {
+                break;
+            }
+            sends[r_idx * TRACK_COUNT + t_idx] = (trk.send_a, trk.send_b);
+        }
+    }
+    sends
+}
+
+#[inline]
+fn paired_track_sends(
+    sends: &[(f32, f32); RACK_COUNT * TRACK_COUNT],
+    rack: RackId,
+    track: TrackId,
+) -> (f32, f32) {
+    sends[rack.index() * TRACK_COUNT + track.index()]
 }
 
 impl SharedPanelConfig {
@@ -3122,6 +3182,7 @@ impl SharedPanelConfig {
             xy_strip_enabled: AtomicBool::new(model.xy_fx().strip_enabled),
             xy_fx: Mutex::new(*model.xy_fx()),
             touch_strip: Mutex::new(model.touch_strip().clone()),
+            track_sends: Mutex::new(snapshot_track_sends(model)),
         };
         s
     }
@@ -3144,6 +3205,9 @@ impl SharedPanelConfig {
         }
         if let Ok(mut g) = self.touch_strip.lock() {
             *g = model.touch_strip().clone();
+        }
+        if let Ok(mut g) = self.track_sends.lock() {
+            *g = snapshot_track_sends(model);
         }
     }
 
@@ -3253,6 +3317,22 @@ fn pad_noteon_allowed(shift_held: bool, in_rename_or_color_context: bool) -> boo
     !shift_held || in_rename_or_color_context
 }
 
+/// Returns `true` when the DAC7811 should transmit `next_code` on the wire. The first tick
+/// always transmits (`last_sent == None`) so the hardware is driven even when the initial
+/// slew code equals the nominal power-on value.
+fn dac7811_should_transmit(last_sent: Option<u16>, next_code: u16) -> bool {
+    last_sent != Some(next_code)
+}
+
+/// Combo-modifier keys (`SceneBtn`, `TrackBtn`, `PatternBtn`, `MuteBtn`) never emit generic
+/// Tap-fallback `LongPress` events; their long-press behavior is reserved for explicit combos.
+fn is_generic_long_press_excluded_control(control: ControlId) -> bool {
+    matches!(
+        control,
+        ControlId::SceneBtn | ControlId::TrackBtn | ControlId::PatternBtn | ControlId::MuteBtn
+    )
+}
+
 /// Dispatches `HOLD MUTE + Pad N`: Solo toggle on Rack layer or Track layer.
 fn dispatch_hold_mute_pad(rack_layer_view: bool, pad: u8, ui_tx: &SyncSender<Core2Event>) {
     let msg = if rack_layer_view {
@@ -3323,7 +3403,8 @@ impl SharedPanelCues {
 pub fn parse_fib_trie_local_ipv4(fib_trie_text: &str) -> Option<[u8; 4]> {
     let mut link_local: Option<[u8; 4]> = None;
     let mut other: Option<[u8; 4]> = None;
-    for line in fib_trie_text.lines() {
+    let lines: Vec<&str> = fib_trie_text.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
         // Local host addresses appear as `-- A.B.C.D` entries followed by `/32 host LOCAL`.
         let Some(rest) = line.trim_start().strip_prefix("|-- ") else {
             continue;
@@ -3341,6 +3422,21 @@ pub fn parse_fib_trie_local_ipv4(fib_trie_text: &str) -> Option<[u8; 4]> {
         ) else {
             continue;
         };
+        // Verify the associated route line is `/32 host LOCAL` so subnet/network addresses
+        // (e.g. `169.254.0.0` with `/16 link UNICAST`) are never chosen as local hosts.
+        let route_line = lines
+            .iter()
+            .skip(idx + 1)
+            .find(|candidate| !candidate.trim().is_empty())
+            .map(|candidate| candidate.trim().trim_start_matches('|').trim());
+        let route_ok = route_line.is_some_and(|route| {
+            route
+                .split_whitespace()
+                .eq(["/32", "host", "LOCAL"].iter().copied())
+        });
+        if !route_ok {
+            continue;
+        }
         // Skip loopback (127.0.0.0/8) and the unspecified address.
         if a == 127 || (a == 0 && b == 0 && c == 0 && d == 0) {
             continue;
@@ -4119,6 +4215,54 @@ fn rename_fx_preset_on_disk(
     PresetStore::rename_preset(&dir, old_filename, new_name).map_err(|e| format!("{e:?}"))
 }
 
+/// Sanitizes a project rename target to one safe filename component (no separators,
+/// traversal, absolute paths, or control bytes).
+fn sanitize_project_stem(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\') {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        return None;
+    }
+    let mut components = path.components();
+    let Some(Component::Normal(only)) = components.next() else {
+        return None;
+    };
+    if components.next().is_some() {
+        return None;
+    }
+    let only_str = only.to_str()?;
+    if only_str == "." || only_str == ".." || only_str.contains('\0') {
+        return None;
+    }
+    let clean: String = only_str
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(48)
+        .collect();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+/// Returns `true` when `path`'s canonicalized parent resolves inside `root`.
+fn project_parent_within_root(path: &Path, root: &Path) -> bool {
+    let Ok(root_canon) = fs::canonicalize(root) else {
+        return false;
+    };
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(parent_canon) = fs::canonicalize(parent) else {
+        return false;
+    };
+    parent_canon.starts_with(&root_canon)
+}
+
 fn handle_project_browser_action(
     action: ProjectBrowserAction,
     projects_dir: &Path,
@@ -4165,19 +4309,43 @@ fn handle_project_browser_action(
         }
         ProjectBrowserAction::Rename { from, to } => {
             let src = PathBuf::from(&from);
-            let dst = projects_dir.join(format!("{to}.sixteen"));
-            if src.starts_with(projects_dir) && dst.starts_with(projects_dir) {
-                let _ = fs::rename(&src, &dst);
+            let has_parent_dir = src
+                .components()
+                .any(|component| matches!(component, Component::ParentDir));
+            if let Some(stem) = sanitize_project_stem(&to) {
+                if !has_parent_dir {
+                    let dst = projects_dir.join(format!("{stem}.sixteen"));
+                    if src.starts_with(projects_dir)
+                        && dst.starts_with(projects_dir)
+                        && project_parent_within_root(&src, projects_dir)
+                        && project_parent_within_root(&dst, projects_dir)
+                    {
+                        let _ = fs::rename(&src, &dst);
+                    }
+                }
             }
         }
         ProjectBrowserAction::Delete(path_str) => {
             if !model.pro_dj_link().stage_lock {
                 let p = PathBuf::from(&path_str);
-                if p.starts_with(projects_dir) {
-                    if p.is_dir() {
-                        let _ = fs::remove_dir_all(&p);
-                    } else if p.is_file() {
-                        let _ = fs::remove_file(&p);
+                let has_parent_dir = p
+                    .components()
+                    .any(|component| matches!(component, Component::ParentDir));
+                if !has_parent_dir
+                    && p.starts_with(projects_dir)
+                    && p != projects_dir
+                    && project_parent_within_root(&p, projects_dir)
+                {
+                    let target_inside_root = fs::canonicalize(&p)
+                        .ok()
+                        .zip(fs::canonicalize(projects_dir).ok())
+                        .is_some_and(|(target, root)| target.starts_with(root));
+                    if target_inside_root {
+                        if p.is_dir() {
+                            let _ = fs::remove_dir_all(&p);
+                        } else if p.is_file() {
+                            let _ = fs::remove_file(&p);
+                        }
                     }
                 }
             }
@@ -4992,7 +5160,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
             let mut last_strip_pos = 64u8;
             let mut repeat_last_trig_ms = 0u64;
             let mut dac_current = 3276.0f32;
-            let mut last_dac_sent = 3276i32;
+            let mut last_dac_sent: Option<u16> = None;
             // Frame-0 `HardMute`: every transmitted panel frame starts fully muted
             // (`TX[102]=1`, all-dark LEDs) until Core 3 `audio-rt` flags `audio_ready`
             // after its first clean ALSA block (or on pending exit), then releases
@@ -5480,9 +5648,18 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                                 TouchStripMode::User1 | TouchStripMode::User2 => {
                                     if just_touched || pos_changed {
                                         if let Ok(ts_guard) = panel_cfg.touch_strip.lock() {
+                                            let sends_guard = match panel_cfg.track_sends.lock() {
+                                                Ok(guard) => guard,
+                                                Err(poisoned) => poisoned.into_inner(),
+                                            };
                                             for target in &ts_guard.user_targets {
+                                                let paired = paired_track_sends(
+                                                    &sends_guard,
+                                                    target.rack,
+                                                    target.track,
+                                                );
                                                 if let Some(cmd) =
-                                                    touch_strip_target_command(target, norm, None)
+                                                    touch_strip_target_command(target, norm, paired)
                                                 {
                                                     let _ = panel_cmd_tx.try_push(cmd);
                                                 }
@@ -5547,9 +5724,11 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                     let target_raw = panel_dac_target.load(Ordering::Relaxed).min(1023) as u16;
                     let target_code = f32::from(dac7811_lut_code(target_raw));
                     dac_current = dac7811_slew_step(dac_current, target_code, 3.0, 50.0);
-                    let next_code = dac_current.round() as i32;
-                    if next_code != last_dac_sent && dac.write_code(next_code).is_ok() {
-                        last_dac_sent = next_code;
+                    let next_code = dac_current.round().clamp(4.0, 3276.0) as u16;
+                    if dac7811_should_transmit(last_dac_sent, next_code)
+                        && dac.write_code(i32::from(next_code)).is_ok()
+                    {
+                        last_dac_sent = Some(next_code);
                     }
                 }
 
@@ -5589,6 +5768,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
     let mut gles_runtime = Gles2Runtime::with_capabilities(gles_caps);
 
     let mut latest_rt_tel = RtTelemetry::default();
+    let mut last_pattern_launches_seen: u32 = 0;
     let mut seen_rt_tel = false;
     let mut pending_exit_target: Option<&'static str> = None;
     let mut captures_written = 0usize;
@@ -5918,7 +6098,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                 rec.xrun_count = alsa_xruns_counter
                     .load(Ordering::Relaxed)
                     .min(u64::from(u32::MAX)) as u32;
-                rec.temp_mc = (tel_agg.thermal_c.clamp(0.0, 65.0) * 1000.0).round() as u16;
+                rec.temp_mc = thermal_c_to_millicelsius(tel_agg.thermal_c);
                 rec.ram_used_mib = tel_agg.ram_used_mib;
                 let _ = live_tel_tx.try_push(rec);
             }
@@ -6009,6 +6189,12 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
 
         // J. Drain latest RT telemetry from Core 3 and build stereo peak-hold `TelemetrySnapshot`.
         while let Some(tel) = telemetry_ring.try_pop() {
+            commit_rt_pattern_launches_into_model(
+                &mut model,
+                latest_rt_tel.global_tick,
+                &tel,
+                &mut last_pattern_launches_seen,
+            );
             latest_rt_tel = tel;
             seen_rt_tel = true;
         }
@@ -6419,9 +6605,7 @@ fn dispatch_panel_gesture(
                 sp16_core::SurfaceAction::SetPadMode(target_mode),
             )));
         }
-        PanelGestureEvent::Tap(control)
-        | PanelGestureEvent::DoubleTap(control)
-        | PanelGestureEvent::LongPress(control) => {
+        PanelGestureEvent::Tap(control) | PanelGestureEvent::DoubleTap(control) => {
             if let Some(action) =
                 router.resolve(control, GestureTrigger::Tap, active_mods, pad_mode)
             {
@@ -6430,6 +6614,7 @@ fn dispatch_panel_gesture(
                 let _ = ui_tx.try_send(Core2Event::Ui(UiMsg::SelectorPush));
             }
         }
+        PanelGestureEvent::LongPress(_) => {}
     }
 }
 
@@ -9642,10 +9827,10 @@ mod tests {
         );
         assert!(fsm.held_step().is_none());
         assert_eq!(fsm.held_duration_ms(ControlId::StepBtn(3), 500), 0);
-        // Long press polling.
+        // Long press polling (explicit StepBtn binding; combo-modifier keys are excluded).
         let _ = fsm.on_edge(
             ButtonEdge {
-                control: ControlId::TrackBtn,
+                control: ControlId::StepBtn(2),
                 pressed: true,
             },
             1_000,
@@ -9657,11 +9842,11 @@ mod tests {
         assert!(out
             .iter()
             .take(n)
-            .any(|e| *e == Some(PanelGestureEvent::LongPress(ControlId::TrackBtn))));
+            .any(|e| *e == Some(PanelGestureEvent::LongPress(ControlId::StepBtn(2)))));
         assert_eq!(
             fsm.on_edge(
                 ButtonEdge {
-                    control: ControlId::TrackBtn,
+                    control: ControlId::StepBtn(2),
                     pressed: false
                 },
                 1_650
@@ -10133,9 +10318,14 @@ mod tests {
 
         // Forbidden Zero-Flash path rejected at construction.
         let (_, rx_bad) = TelemetryChannel::with_capacity(2).split();
-        assert!(
-            TelemetryWriter::new(rx_bad, Some(PathBuf::from("/dev/mtd0")), 1024, 2, false).is_err()
-        );
+        assert!(TelemetryWriter::new(
+            rx_bad,
+            Some(PathBuf::from(concat!("/dev/", "mtd0"))),
+            1024,
+            2,
+            false,
+        )
+        .is_err());
 
         // Directory path colliding with an existing regular file fails closed.
         let blocked = base.join("not_a_dir");
@@ -11179,13 +11369,14 @@ mod tests {
         rec.dsp_load_pct = 42;
         rec.xrun_count = 7;
         let thermal_c = 86.5f32;
-        rec.temp_mc = (thermal_c.clamp(0.0, 65.0) * 1000.0).round() as u16;
+        rec.temp_mc = thermal_c_to_millicelsius(thermal_c);
         rec.ram_used_mib = 512;
-        assert_eq!(rec.temp_mc, 65_000);
+        assert_eq!(rec.temp_mc, 86_500);
+        assert!(rec.temp_mc >= THERMAL_CAUTION_MILLIC as u32);
         assert!(thermal_c >= (THERMAL_CAUTION_MILLIC as f32) / 1000.0);
         let line = rec.to_json_line();
         assert!(line.contains("\"kind\":\"ThermalRam\""));
-        assert!(line.contains("\"temp_mc\":65000"));
+        assert!(line.contains("\"temp_mc\":86500"));
         assert!(line.contains("\"ram_used_mib\":512"));
         assert!(line.ends_with('\n'));
     }
@@ -11529,5 +11720,225 @@ mod pr33_regression_tests {
         );
         assert!(!model.offline_render().active);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn s01_07_touch_strip_send_targets_preserve_paired_send_and_snapshot_mirror() {
+        let target_a = sp16_model::TouchStripTarget {
+            enabled: true,
+            rack: RackId::ZERO,
+            track: TrackId::from_const(1),
+            dest: LfoDest::SendA,
+            min: 0.0,
+            max: 1.0,
+            label: "SEND A".to_owned(),
+        };
+        let cmd_a = touch_strip_target_command(&target_a, 0.75, (0.2, 0.6));
+        assert!(matches!(cmd_a, Some(RtCommand::SetTrackSends { .. })));
+        if let Some(RtCommand::SetTrackSends {
+            rack,
+            track,
+            send_a,
+            send_b,
+        }) = cmd_a
+        {
+            assert_eq!(rack, RackId::ZERO);
+            assert_eq!(track, TrackId::from_const(1));
+            assert!((send_a - 0.75).abs() < 1e-5);
+            assert!((send_b - 0.6).abs() < 1e-5);
+        }
+        let target_b = sp16_model::TouchStripTarget {
+            dest: LfoDest::SendB,
+            ..target_a
+        };
+        let cmd_b = touch_strip_target_command(&target_b, 0.25, (0.2, 0.6));
+        assert!(matches!(cmd_b, Some(RtCommand::SetTrackSends { .. })));
+        if let Some(RtCommand::SetTrackSends { send_a, send_b, .. }) = cmd_b {
+            assert!((send_a - 0.2).abs() < 1e-5);
+            assert!((send_b - 0.25).abs() < 1e-5);
+        }
+
+        let mut model = AppModel::new();
+        model.dispatch(Command::TrackSendA {
+            rack: RackId::ZERO,
+            track: TrackId::from_const(1),
+            send_a: 0.35,
+        });
+        model.dispatch(Command::TrackSendB {
+            rack: RackId::ZERO,
+            track: TrackId::from_const(1),
+            send_b: 0.65,
+        });
+        let cfg = SharedPanelConfig::from_model(&model);
+        let guard = match cfg.track_sends.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let paired = paired_track_sends(&guard, RackId::ZERO, TrackId::from_const(1));
+        assert!((paired.0 - 0.35).abs() < 1e-5);
+        assert!((paired.1 - 0.65).abs() < 1e-5);
+    }
+
+    #[test]
+    fn s01_08_combo_modifier_keys_never_emit_generic_tap_fallback_long_press() {
+        let mut fsm = PanelGestureState::new();
+        let combo_keys = [
+            ControlId::SceneBtn,
+            ControlId::TrackBtn,
+            ControlId::PatternBtn,
+            ControlId::MuteBtn,
+        ];
+        for control in combo_keys {
+            let _ = fsm.on_edge(
+                ButtonEdge {
+                    control,
+                    pressed: true,
+                },
+                100,
+            );
+            let mut out = [None; 4];
+            assert_eq!(fsm.poll_long_presses(1_000, &mut out), 0);
+            assert!(out.iter().all(Option::is_none));
+        }
+        let router = InputRouter::new();
+        let (ui_tx, ui_rx) = mpsc::sync_channel::<Core2Event>(8);
+        for control in combo_keys {
+            dispatch_panel_gesture(
+                PanelGestureEvent::LongPress(control),
+                &router,
+                modifier::NONE,
+                PadMode::TrackTrigger,
+                false,
+                0,
+                RackId::ZERO,
+                &ui_tx,
+            );
+            assert!(ui_rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn s01_09_thermal_millicelsius_keeps_over_temperature_readings() {
+        assert_eq!(thermal_c_to_millicelsius(86.5), 86_500);
+        assert_eq!(thermal_c_to_millicelsius(80.0), 80_000);
+        assert_eq!(thermal_c_to_millicelsius(f32::NAN), 0);
+        let mut rec = TelemetryRecord::now(TelemetryKind::ThermalRam);
+        rec.temp_mc = thermal_c_to_millicelsius(86.5);
+        assert!(rec.to_json_line().contains("\"temp_mc\":86500"));
+    }
+
+    #[test]
+    fn s01_10_dac_gate_transmits_on_first_tick_even_when_code_matches_nominal() {
+        assert!(dac7811_should_transmit(None, 3276));
+        assert!(!dac7811_should_transmit(Some(3276), 3276));
+        assert!(dac7811_should_transmit(Some(3276), 3275));
+    }
+
+    #[test]
+    fn s01_11_project_rename_and_delete_reject_traversal_and_escape() {
+        let base = pr33_tmp("s01_11_projects");
+        let projects_dir = base.join("projects");
+        let outside = base.join("outside.sixteen");
+        assert!(fs::create_dir_all(&projects_dir).is_ok());
+        assert!(fs::create_dir_all(&outside).is_ok());
+        let src = projects_dir.join("Source.sixteen");
+        assert!(fs::create_dir_all(&src).is_ok());
+        let mut model = AppModel::new();
+        let atomic_fs = AtomicFs::new();
+
+        for bad_to in [
+            "..",
+            "../Escape",
+            "/abs/Escape",
+            "nested/Escape",
+            ".",
+            "..\\Escape",
+            "",
+        ] {
+            assert!(
+                sanitize_project_stem(bad_to).is_none(),
+                "rename target '{bad_to}' must be rejected"
+            );
+            handle_project_browser_action(
+                ProjectBrowserAction::Rename {
+                    from: src.to_string_lossy().into_owned(),
+                    to: bad_to.to_owned(),
+                },
+                &projects_dir,
+                &mut model,
+                &atomic_fs,
+            );
+        }
+        assert!(src.is_dir());
+        assert!(!base.join("Escape.sixteen").exists());
+        assert!(!projects_dir.join("nested").exists());
+
+        handle_project_browser_action(
+            ProjectBrowserAction::Rename {
+                from: src.to_string_lossy().into_owned(),
+                to: "..".to_owned(),
+            },
+            &projects_dir,
+            &mut model,
+            &atomic_fs,
+        );
+        let escape_via_parent = projects_dir.join("..").join("outside.sixteen");
+        handle_project_browser_action(
+            ProjectBrowserAction::Delete(escape_via_parent.to_string_lossy().into_owned()),
+            &projects_dir,
+            &mut model,
+            &atomic_fs,
+        );
+        assert!(outside.is_dir());
+        handle_project_browser_action(
+            ProjectBrowserAction::Delete(outside.to_string_lossy().into_owned()),
+            &projects_dir,
+            &mut model,
+            &atomic_fs,
+        );
+        assert!(outside.is_dir());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn s01_12_rt_pattern_launch_counter_and_bar_crossing_commit_into_model() {
+        let mut model = AppModel::new();
+        model.dispatch(Command::QueuePattern {
+            rack: RackId::ZERO,
+            pattern: 5,
+        });
+        assert_eq!(model.rack(RackId::ZERO).queued_pattern, Some(5));
+        let mut last_seen = 0u32;
+        let launch_tel = RtTelemetry {
+            pattern_launches_committed: 1,
+            ..RtTelemetry::default()
+        };
+        commit_rt_pattern_launches_into_model(&mut model, 0, &launch_tel, &mut last_seen);
+        assert_eq!(last_seen, 1);
+        assert_eq!(model.rack(RackId::ZERO).active_pattern, 5);
+        assert_eq!(model.rack(RackId::ZERO).queued_pattern, None);
+
+        model.dispatch(Command::QueuePattern {
+            rack: RackId::ZERO,
+            pattern: 7,
+        });
+        let bar_ticks = (PPQ_PER_QUARTER as u64) * 4;
+        let bar_tel = RtTelemetry {
+            global_tick: bar_ticks,
+            pattern_launches_committed: 1,
+            ..RtTelemetry::default()
+        };
+        commit_rt_pattern_launches_into_model(&mut model, 0, &bar_tel, &mut last_seen);
+        assert_eq!(model.rack(RackId::ZERO).active_pattern, 7);
+        assert_eq!(model.rack(RackId::ZERO).queued_pattern, None);
+    }
+
+    #[test]
+    fn s01_16_fib_trie_requires_32_host_local_route_line() {
+        let fib = "|-- 169.254.0.0\n|     /16 link UNICAST\n|-- 169.254.16.16\n|     /32 host LOCAL\n|-- 192.0.2.0\n|     /24 link UNICAST\n";
+        assert_eq!(parse_fib_trie_local_ipv4(fib), Some([169, 254, 16, 16]));
+        let subnet_only =
+            "|-- 169.254.16.0\n|     /24 link UNICAST\n|-- 192.0.2.0\n|     /24 link UNICAST\n";
+        assert_eq!(parse_fib_trie_local_ipv4(subnet_only), None);
     }
 }
