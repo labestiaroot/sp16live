@@ -57,6 +57,9 @@ impl TimedHoldGuard {
             self.watchdog_tripped = false;
             return false;
         }
+        if self.watchdog_tripped {
+            return false;
+        }
         self.pressed = true;
         self.held_ms = self.held_ms.saturating_add(dt_ms as u32);
         if !self.watchdog_tripped && self.held_ms >= self.watchdog_ms {
