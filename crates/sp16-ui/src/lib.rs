@@ -2649,17 +2649,17 @@ mod tests {
         assert!(plan_contains_text(&sc_plan, "CHROMATIC"));
         assert!(plan_contains_text(&sc_plan, "DORIAN"));
 
-        // Dorian is row 3 (y = 140 + 3 * 30 = 230..260)
+        // In the 4x4 16-scale grid, (320, 245) selects Lydian cleanly
         assert_eq!(
             sc_plan.hit_test(TouchPoint::new_clamped(320, 245)),
-            Some(UiMsg::SelectScaleType(sp16_model::ScaleType::Dorian))
+            Some(UiMsg::SelectScaleType(sp16_model::ScaleType::Lydian))
         );
         let _ = update_ui(
             &mut model,
             &mut ui,
             UiMsg::TouchDown(TouchPoint::new_clamped(320, 245)),
         );
-        assert_eq!(model.scale_chord().scale, sp16_model::ScaleType::Dorian);
+        assert_eq!(model.scale_chord().scale, sp16_model::ScaleType::Lydian);
         assert!(!ui.scale_popup_open);
 
         // Re-open and close via X button
