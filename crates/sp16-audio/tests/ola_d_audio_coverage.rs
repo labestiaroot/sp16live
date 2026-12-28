@@ -2997,3 +2997,235 @@ fn engine_release_evicted_note_offs_and_focused_fx_fallbacks() {
     // Sanity: active send visual snapshot was observed and non-empty.
     assert_ne!(send_snap, FxVisualSnapshot::empty());
 }
+
+#[test]
+fn voice_fx_pool_clap_and_engine_remaining_api_coverage() {
+    use sp16_audio::{
+        encode_wav_stereo_bytes, ActiveTrackFxPool, BusFxSlot, ClapFaultMode, ClapFaultyPlugin,
+        ClapGainFx, ClapHostPool, ClapPluginKind, ClapProcessor, ClapQuarantineLedger,
+        ClapSlotBinding, ClapSlotRuntime, ClapSynthOsc, DelayBufferPool, DiskStreamer,
+        GlobalVoicePool, RtCommand, SampleBuffer, WavBitDepth,
+    };
+    use sp16_core::{BudgetPool, FxSlotId, FxSlotTarget, MemoryBudget, SendBusId};
+    use sp16_dsp::{DelayMode, FxParams, StockFxKind, StudioFxKind, TailState, TempoDivision};
+
+    // 1. SampleBuffer static MemoryBudget guard + pool query + GlobalVoicePool Clone/Debug
+    static STATIC_SAMPLE_BUDGET: MemoryBudget = MemoryBudget::new();
+    let base_used = STATIC_SAMPLE_BUDGET.used(BudgetPool::SamplePool);
+    {
+        let budgeted = SampleBuffer::from_mono(&[0.25f32; 128])
+            .try_with_budget(&STATIC_SAMPLE_BUDGET)
+            .expect("static sample budget reserve");
+        assert_eq!(budgeted.budget_pool(), Some(BudgetPool::SamplePool));
+        assert!(budgeted.budgeted_bytes() >= 128 * 2 * core::mem::size_of::<f32>());
+        assert!(STATIC_SAMPLE_BUDGET.used(BudgetPool::SamplePool) > base_used);
+    }
+    assert_eq!(STATIC_SAMPLE_BUDGET.used(BudgetPool::SamplePool), base_used);
+
+    let pool_a = GlobalVoicePool::default();
+    let pool_b = pool_a.clone();
+    assert!(format!("{pool_b:?}").contains("GlobalVoicePool"));
+
+    // 2. ActiveTrackFxPool + BusFxSlot + DelayBufferPool remaining APIs
+    let delay_pool = DelayBufferPool::new(4);
+    assert!(format!("{delay_pool:?}").contains("DelayBufferPool"));
+
+    let mut fx_pool = ActiveTrackFxPool::default();
+    let r0 = RackId::from_const(0);
+    let t0 = TrackId::from_const(0);
+    assert_eq!(fx_pool.slot_tail_state(r0, t0, 0), TailState::Sleeping);
+    assert_eq!(fx_pool.slot_comp_lookahead_samples(r0, t0, 0), None);
+    assert_eq!(fx_pool.slot_eq_spectrum(r0, t0, 0), None);
+
+    fx_pool
+        .assign_studio_slot(r0, t0, 0, StudioFxKind::Compressor)
+        .expect("assign comp");
+    assert!(fx_pool.set_slot_comp_lookahead_ms(r0, t0, 0, 1.5));
+    assert!(fx_pool.slot_comp_lookahead_samples(r0, t0, 0).unwrap_or(0) > 0);
+    assert!(!fx_pool.set_slot_comp_lookahead_ms(r0, t0, 9, 1.0));
+
+    fx_pool
+        .assign_studio_slot(r0, t0, 1, StudioFxKind::Eq)
+        .expect("assign eq");
+    assert!(fx_pool.slot_eq_spectrum(r0, t0, 1).is_some());
+    assert_eq!(fx_pool.slot_tail_state(r0, t0, 1), TailState::Sleeping);
+    assert!(fx_pool.all_rack_tails_sleeping(r0));
+
+    let mut bus_slot = BusFxSlot::default();
+    assert_eq!(bus_slot.comp_lookahead_samples(), None);
+    bus_slot.assign_studio(StudioFxKind::Compressor);
+    assert!(bus_slot.set_comp_lookahead_ms(1.0));
+    assert!(bus_slot.comp_lookahead_samples().unwrap_or(0) > 0);
+    let mut bl = [0.25f32; BLOCK_FRAMES];
+    let mut br = [-0.25f32; BLOCK_FRAMES];
+    let sc = [0.9f32; BLOCK_FRAMES];
+    bus_slot.process_block_sidechain(&mut bl, &mut br, &sc, &sc);
+    assert!(bl.iter().all(|s| s.is_finite()));
+
+    bus_slot.assign(StockFxKind::Delay);
+    bus_slot.set_tempo_sync(true, TempoDivision::EighthDotted, 128.0, 0.25);
+    bus_slot.set_delay_mode(DelayMode::Tape);
+    bus_slot.set_params(FxParams([0.5, 0.4, 0.3, 0.5, 0.5, 0.6]));
+    bus_slot.process_block(&mut bl, &mut br);
+    assert!(br.iter().all(|s| s.is_finite()));
+
+    // 3. Built-in CLAP processors + ClapSlotRuntime::restore_state + ClapHostPool global bus
+    let mut synth = ClapSynthOsc::default();
+    assert_eq!(synth.kind(), ClapPluginKind::Instrument);
+    synth.note_on(60, 0.8);
+    let mut synth_state = Vec::new();
+    synth.save_state(&mut synth_state);
+    synth.reset();
+    assert!(!synth.load_state(&[0u8; 4]));
+    assert!(synth.load_state(&synth_state));
+
+    let mut gain_fx = ClapGainFx::default();
+    gain_fx.set_trim_gain(1.75);
+    assert!((gain_fx.trim_gain() - 1.75).abs() < 1e-6);
+    let mut fx_state = Vec::new();
+    gain_fx.save_state(&mut fx_state);
+    gain_fx.set_trim_gain(0.5);
+    assert!(!gain_fx.load_state(&[1, 2, 3]));
+    assert!(gain_fx.load_state(&fx_state));
+    assert!((gain_fx.trim_gain() - 1.75).abs() < 1e-6);
+
+    let mut faulty = ClapFaultyPlugin::new("org.sp16live.test.faulty", ClapFaultMode::Clean);
+    assert_eq!(faulty.mode(), ClapFaultMode::Clean);
+    faulty.set_mode(ClapFaultMode::EmitNanEveryBlock);
+    assert_eq!(faulty.mode(), ClapFaultMode::EmitNanEveryBlock);
+    assert_eq!(faulty.call_count(), 0);
+
+    let mut rt_slot = ClapSlotRuntime::new(Box::new(ClapGainFx::default()));
+    assert!(rt_slot.restore_state(&fx_state));
+    assert!(!rt_slot.restore_state(&[0u8; 2]));
+
+    let clap_pool = ClapHostPool::new();
+    let master_binding = ClapSlotBinding::Fx(FxSlotTarget::Master {
+        slot: FxSlotId::new(0).expect("slot0"),
+    });
+    assert!(clap_pool
+        .insert_replacing(
+            master_binding,
+            ClapSlotRuntime::new(Box::new(ClapFaultyPlugin::new(
+                "org.sp16live.test.nan",
+                ClapFaultMode::EmitNanEveryBlock,
+            ))),
+        )
+        .is_ok());
+    let _ = clap_pool.pump_all_main_thread_callbacks();
+    clap_pool.reset_all();
+    assert!(clap_pool.remove(master_binding).is_some());
+    assert!(clap_pool.remove(master_binding).is_none());
+
+    // 4. Engine remaining public APIs: Default, load_sample_stereo, set_fx_tempo_sync,
+    // set_fx_delay_mode, fx_slot_kind, remove_clap_instrument, quarantine_faulted_clap_slots,
+    // last_rack_block, pop_bpm_analysis_samples, drain_retired, DiskStreamer Debug
+    let mut engine = AudioEngine::default();
+    let left = [0.2f32; 256];
+    let right = [-0.2f32; 256];
+    engine
+        .load_sample_stereo(0, &left, &right)
+        .expect("load stereo sample");
+    assert_eq!(engine.bpm_analysis_sample_rate_hz(), 11_025);
+    assert_eq!(engine.last_eq_spectrum().len(), 32);
+    assert_eq!(engine.silent_blocks().len(), 16);
+    assert_eq!(engine.racks_processed_blocks(), 0);
+    assert_eq!(engine.mod_eval_count(), 0);
+    assert_eq!(engine.detected_input_bpm(), None);
+
+    let send_a = FxSlotTarget::SendBus {
+        bus: SendBusId::new(0).expect("send a"),
+        slot: FxSlotId::new(0).expect("slot 0"),
+    };
+    let send_b = FxSlotTarget::SendBus {
+        bus: SendBusId::new(1).expect("send b"),
+        slot: FxSlotId::new(0).expect("slot 0"),
+    };
+    let master0 = FxSlotTarget::Master {
+        slot: FxSlotId::new(0).expect("slot 0"),
+    };
+    let rack0_slot0 = FxSlotTarget::RackBus {
+        rack: r0,
+        slot: FxSlotId::new(0).expect("slot 0"),
+    };
+
+    engine
+        .assign_fx(send_a, StockFxKind::Delay)
+        .expect("send_a");
+    engine
+        .assign_fx(send_b, StockFxKind::Delay)
+        .expect("send_b");
+    engine
+        .assign_fx(master0, StockFxKind::Delay)
+        .expect("master0");
+    engine
+        .assign_studio_fx(rack0_slot0, StudioFxKind::Compressor)
+        .expect("rack0");
+
+    assert!(engine.set_fx_tempo_sync(send_a, true, TempoDivision::Quarter));
+    assert!(engine.set_fx_delay_mode(send_a, DelayMode::Tape));
+    assert!(engine.set_fx_tempo_sync(master0, true, TempoDivision::Eighth));
+    assert!(engine.set_fx_delay_mode(master0, DelayMode::Digital));
+    assert!(engine.set_fx_comp_lookahead_ms(rack0_slot0, 1.2));
+    assert_eq!(engine.bus_fx_kind(send_a), Some(StockFxKind::Delay));
+    assert_eq!(engine.bus_fx_kind(send_b), Some(StockFxKind::Delay));
+    assert_eq!(engine.bus_fx_kind(master0), Some(StockFxKind::Delay));
+    assert_eq!(
+        engine.bus_studio_fx_kind(rack0_slot0),
+        Some(StudioFxKind::Compressor)
+    );
+
+    engine
+        .load_clap_instrument(
+            r0,
+            t0,
+            ClapSlotRuntime::new(Box::new(ClapSynthOsc::default())),
+        )
+        .expect("load clap instrument");
+    assert!(engine.remove_clap_instrument(r0, t0).is_some());
+
+    engine
+        .load_clap_fx(
+            master0,
+            ClapSlotRuntime::new(Box::new(ClapFaultyPlugin::new(
+                "org.sp16live.test.master_nan",
+                ClapFaultMode::EmitNanEveryBlock,
+            ))),
+        )
+        .expect("load faulty master clap");
+    engine.apply_command(RtCommand::TriggerTrack {
+        rack: r0,
+        track: t0,
+        velocity: 100,
+        pitch_semitones: 0,
+        sample_offset: 0,
+    });
+    for _ in 0..8 {
+        let _ = engine.process_block();
+    }
+    let (rl, rr) = engine.last_rack_block(r0);
+    assert_eq!(rl.len(), BLOCK_FRAMES);
+    assert_eq!(rr.len(), BLOCK_FRAMES);
+
+    let mut ledger = ClapQuarantineLedger::default();
+    let budget = MemoryBudget::new();
+    let quarantined = engine.quarantine_faulted_clap_slots(&mut ledger, &budget, 4096);
+    assert!(quarantined <= 1);
+
+    let mut bpm_samples = Vec::new();
+    let _ = engine.pop_bpm_analysis_samples(&mut bpm_samples, 16);
+    let _ = engine.drain_retired();
+
+    let dir = temp_dir("disk_streamer_dbg");
+    let wav_path = dir.join("stream.wav");
+    let wav_bytes = encode_wav_stereo_bytes(&left, &right, 44_100, WavBitDepth::Pcm16);
+    std::fs::write(&wav_path, wav_bytes).expect("write wav");
+    let head_buf =
+        DiskStreamer::open_wav_with_head(wav_path.clone(), 64, 512).expect("open wav with head");
+    assert_eq!(head_buf.total_frames(), 256);
+    if let Some(streamer) = head_buf.disk_streamer() {
+        assert!(format!("{streamer:?}").contains("DiskStreamer"));
+    }
+    drop(head_buf);
+    let _ = std::fs::remove_dir_all(&dir);
+}
