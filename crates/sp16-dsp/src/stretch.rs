@@ -192,18 +192,31 @@ impl WsolaStretcher {
         let end = self.end_frame;
         let pitch = self.pitch_ratio as f64;
         let loop_mode = self.loop_mode;
+        let unity_pitch = abs_f32(self.pitch_ratio - 1.0) < 1.0e-5;
+        let analysis_hop = (WSOLA_SYNTH_HOP as f64) / (self.time_stretch as f64);
+        let overlap_offset = (WSOLA_SYNTH_HOP as f64) * pitch - analysis_hop;
+        let center_pos = nominal_pos + overlap_offset;
 
         let score_delta = |delta: isize, stride: usize| -> f32 {
-            let base_pos = nominal_pos + (delta as f64);
+            let base_pos = center_pos + (delta as f64);
             let mut dot = 0.0_f32;
             let mut e_ref = 0.0_f32;
             let mut e_cand = 0.0_f32;
             let mut k = 0usize;
             while k < WSOLA_SYNTH_HOP {
                 let p = base_pos + (k as f64) * pitch;
-                let idx = floor_f64(p) as isize;
-                let cl = sample_at_region(src_l, start, end, idx, loop_mode);
-                let cr = sample_at_region(src_r, start, end, idx, loop_mode);
+                let (cl, cr) = if unity_pitch {
+                    let idx = floor_f64(p + 0.5) as isize;
+                    (
+                        sample_at_region(src_l, start, end, idx, loop_mode),
+                        sample_at_region(src_r, start, end, idx, loop_mode),
+                    )
+                } else {
+                    (
+                        hermite_at_region(src_l, start, end, p, loop_mode),
+                        hermite_at_region(src_r, start, end, p, loop_mode),
+                    )
+                };
                 let cand = 0.5 * (cl + cr);
                 let r = 0.5 * (self.ref_l[k] + self.ref_r[k]);
                 dot += r * cand;
@@ -269,10 +282,17 @@ impl WsolaStretcher {
         self.ola_l[WSOLA_SYNTH_HOP..WSOLA_WIN_SIZE].fill(0.0);
         self.ola_r[WSOLA_SYNTH_HOP..WSOLA_WIN_SIZE].fill(0.0);
 
-        let delta = self.find_best_delta(src_l, src_r, self.analysis_pos);
-        let grain_start = self.analysis_pos + (delta as f64);
         let pitch = self.pitch_ratio as f64;
         let unity_pitch = abs_f32(self.pitch_ratio - 1.0) < 1.0e-5;
+        let analysis_hop = (WSOLA_SYNTH_HOP as f64) / (self.time_stretch as f64);
+        let overlap_offset = (WSOLA_SYNTH_HOP as f64) * pitch - analysis_hop;
+        let have_ref = self.have_ref;
+        let delta = self.find_best_delta(src_l, src_r, self.analysis_pos);
+        let grain_start = if have_ref {
+            self.analysis_pos + overlap_offset + (delta as f64)
+        } else {
+            self.analysis_pos
+        };
 
         for n in 0..WSOLA_WIN_SIZE {
             let w = hann_weight(n, WSOLA_WIN_SIZE);
@@ -298,9 +318,14 @@ impl WsolaStretcher {
         let cont_start = grain_start + (WSOLA_SYNTH_HOP as f64) * pitch;
         for k in 0..WSOLA_SYNTH_HOP {
             let p = cont_start + (k as f64) * pitch;
-            let idx = floor_f64(p) as isize;
-            self.ref_l[k] = sample_at_region(src_l, start, end, idx, self.loop_mode);
-            self.ref_r[k] = sample_at_region(src_r, start, end, idx, self.loop_mode);
+            if unity_pitch {
+                let idx = floor_f64(p + 0.5) as isize;
+                self.ref_l[k] = sample_at_region(src_l, start, end, idx, self.loop_mode);
+                self.ref_r[k] = sample_at_region(src_r, start, end, idx, self.loop_mode);
+            } else {
+                self.ref_l[k] = hermite_at_region(src_l, start, end, p, self.loop_mode);
+                self.ref_r[k] = hermite_at_region(src_r, start, end, p, self.loop_mode);
+            }
         }
         self.have_ref = true;
 
@@ -550,6 +575,7 @@ impl PvocStretcher {
         self.mag_buf.fill(0.0);
         self.ana_phase_buf.fill(0.0);
         self.syn_phase_buf.fill(0.0);
+        self.peak_indices.fill(0);
         self.first_frame = true;
         self.out_read_idx = 0;
         self.out_avail = 0;
@@ -901,7 +927,7 @@ impl ScratchScrubber {
     /// Bind scrubber to sample region `[start, end)` and place playhead at `start`.
     pub fn set_region(&mut self, start: usize, end: usize, loop_mode: bool) {
         self.start_frame = start;
-        self.end_frame = end.max(start);
+        self.end_frame = end;
         self.loop_mode = loop_mode;
         self.pos = start as f64;
     }
@@ -983,6 +1009,7 @@ impl ScratchScrubber {
         self.velocity = self.platter_speed;
         self.target_velocity = self.platter_speed;
         self.touch_active = false;
+        self.last_touch_norm = 0.0;
         self.prev_sign = if self.platter_speed >= 0.0 { 1 } else { -1 };
         self.dir_xfade_rem = 0;
         self.xfade_hold_l = 0.0;
@@ -1013,12 +1040,18 @@ impl ScratchScrubber {
             out_r.fill(0.0);
             return;
         }
+        if self.end_frame <= self.start_frame {
+            out_l.fill(0.0);
+            out_r.fill(0.0);
+            return;
+        }
         let start = self.start_frame.min(len - 1);
-        let end = if self.end_frame > start {
-            self.end_frame.min(len)
-        } else {
-            len
-        };
+        let end = self.end_frame.min(len);
+        if end <= start {
+            out_l.fill(0.0);
+            out_r.fill(0.0);
+            return;
+        }
         let start_f = start as f64;
         let end_f = end as f64;
         let region_len_f = (end - start).max(1) as f64;

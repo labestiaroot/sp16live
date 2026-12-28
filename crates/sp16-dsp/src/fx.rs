@@ -13,8 +13,8 @@ use sp16_core::{FxSlotId, FxSlotTarget, RackId, TrackId};
 
 pub use crate::flagship_fx::{
     AutoFilterFx, BeatRepeatFx, FlangerFx, MasterLimiterFx, PhaserFx, UtilityFx, VintagePitchFx,
-    BEAT_REPEAT_RING_LEN, FLANGER_RING_LEN, LIMITER_LOOKAHEAD_SAMPLES, LIMITER_RING_LEN,
-    PHASER_STAGES, VINTAGE_PITCH_RING_LEN,
+    BEAT_REPEAT_INLINE_MAX_SLICE, BEAT_REPEAT_RING_LEN, FLANGER_RING_LEN,
+    LIMITER_LOOKAHEAD_SAMPLES, LIMITER_RING_LEN, PHASER_STAGES, VINTAGE_PITCH_RING_LEN,
 };
 pub use crate::fx_visual::{
     DelayBuffer, DelayMode, FilterSlope, FxVisualSnapshot, TempoDivision, DELAY_4S_LEN,
@@ -271,6 +271,9 @@ pub struct StockFilterFx {
     // Secondary SVFs used during 64-sample clickless mode/slope crossfade
     xfade_l: SvfFilter,
     xfade_r: SvfFilter,
+    xfade_l2: SvfFilter,
+    xfade_r2: SvfFilter,
+    xfade_is_cascade: bool,
     xfade_rem: u8,
     mode: SvfMode,
     slope: FilterSlope,
@@ -298,6 +301,9 @@ impl StockFilterFx {
             right_svf2: SvfFilter::new(sr),
             xfade_l: SvfFilter::new(sr),
             xfade_r: SvfFilter::new(sr),
+            xfade_l2: SvfFilter::new(sr),
+            xfade_r2: SvfFilter::new(sr),
+            xfade_is_cascade: false,
             xfade_rem: 0,
             mode: SvfMode::LowPass,
             slope: FilterSlope::Slope12Db,
@@ -328,6 +334,9 @@ impl StockFilterFx {
             if !self.tail_state.is_sleeping() {
                 self.xfade_l = self.left_svf;
                 self.xfade_r = self.right_svf;
+                self.xfade_l2 = self.left_svf2;
+                self.xfade_r2 = self.right_svf2;
+                self.xfade_is_cascade = self.slope == FilterSlope::Slope24Db;
                 self.xfade_rem = BLOCK_FRAMES as u8;
             }
             self.slope = slope;
@@ -405,6 +414,9 @@ impl StockFilterFx {
             if !self.tail_state.is_sleeping() {
                 self.xfade_l = self.left_svf;
                 self.xfade_r = self.right_svf;
+                self.xfade_l2 = self.left_svf2;
+                self.xfade_r2 = self.right_svf2;
+                self.xfade_is_cascade = self.slope == FilterSlope::Slope24Db;
                 self.xfade_rem = BLOCK_FRAMES as u8;
             }
             self.mode = new_mode;
@@ -479,8 +491,12 @@ impl FxProcessor for StockFilterFx {
             }
 
             if self.xfade_rem > 0 {
-                let old_l = self.xfade_l.process_sample(in_l);
-                let old_r = self.xfade_r.process_sample(in_r);
+                let mut old_l = self.xfade_l.process_sample(in_l);
+                let mut old_r = self.xfade_r.process_sample(in_r);
+                if self.xfade_is_cascade {
+                    old_l = self.xfade_l2.process_sample(old_l);
+                    old_r = self.xfade_r2.process_sample(old_r);
+                }
                 let done = (BLOCK_FRAMES as u8).saturating_sub(self.xfade_rem);
                 let t = ((done as f32) + 1.0) / (BLOCK_FRAMES as f32);
                 let (g_old, g_new) = equal_power_gains(t);
@@ -511,6 +527,9 @@ impl FxProcessor for StockFilterFx {
                 self.right_svf2.reset();
                 self.xfade_l.reset();
                 self.xfade_r.reset();
+                self.xfade_l2.reset();
+                self.xfade_r2.reset();
+                self.xfade_is_cascade = false;
                 self.xfade_rem = 0;
                 self.tail_state = TailState::Sleeping;
             } else {
@@ -536,6 +555,9 @@ impl FxProcessor for StockFilterFx {
         self.right_svf2.reset();
         self.xfade_l.reset();
         self.xfade_r.reset();
+        self.xfade_l2.reset();
+        self.xfade_r2.reset();
+        self.xfade_is_cascade = false;
         self.xfade_rem = 0;
         self.tail_state = TailState::Sleeping;
         self.snap_smoothing();
@@ -628,6 +650,26 @@ impl StockDelayFx {
 
     /// Select `DelayMode::Digital` (16 ms clickless crossfade) or `DelayMode::Tape` (moving-head glide).
     pub fn set_delay_mode(&mut self, mode: DelayMode) {
+        if mode == self.mode {
+            return;
+        }
+        if mode == DelayMode::Digital && self.mode == DelayMode::Tape {
+            let mid_l = abs_f32(self.cur_delay_l - self.target_delay_l) > 0.5;
+            let mid_r = abs_f32(self.cur_delay_r - self.target_delay_r) > 0.5;
+            if mid_l || mid_r {
+                if self.tail_state.is_sleeping() {
+                    self.cur_delay_l = self.target_delay_l;
+                    self.cur_delay_r = self.target_delay_r;
+                    self.xfade_rem = 0;
+                } else {
+                    self.xfade_from_l = self.cur_delay_l;
+                    self.xfade_from_r = self.cur_delay_r;
+                    self.cur_delay_l = self.target_delay_l;
+                    self.cur_delay_r = self.target_delay_r;
+                    self.xfade_rem = DELAY_DIGITAL_XFADE_SAMPLES;
+                }
+            }
+        }
         self.mode = mode;
     }
 
@@ -1034,8 +1076,11 @@ impl FxProcessor for StockDelayFx {
     }
 
     fn set_params(&mut self, p: FxParams) {
-        self.explicit_delay_ms = None;
-        self.params = FxParams::normalized(p.0);
+        let new_params = FxParams::normalized(p.0);
+        if abs_f32(new_params.get(0) - self.params.get(0)) > 1.0e-6 {
+            self.explicit_delay_ms = None;
+        }
+        self.params = new_params;
         self.apply_params();
     }
 
@@ -1046,8 +1091,11 @@ impl FxProcessor for StockDelayFx {
         self.lp_l = 0.0;
         self.lp_r = 0.0;
         self.xfade_rem = 0;
+        self.tape_wow_phase = 0.0;
         self.cur_delay_l = self.target_delay_l;
         self.cur_delay_r = self.target_delay_r;
+        self.xfade_from_l = self.target_delay_l;
+        self.xfade_from_r = self.target_delay_r;
         self.tail_state = TailState::Sleeping;
     }
 }
@@ -1277,25 +1325,23 @@ impl FxProcessor for StockReverbFx {
             let in_l = scrub_f32(left[i]);
             let in_r = scrub_f32(right[i]);
 
-            // Optional pre-delay stage
+            // Optional pre-delay stage (ring always advances so enabling later never replays stale audio).
+            let r_idx = if self.pre_idx >= pre_d {
+                self.pre_idx - pre_d
+            } else {
+                self.pre_idx + STOCK_REVERB_PREDELAY_LEN - pre_d
+            };
             let (p_l, p_r) = if pre_d == 0 {
                 (in_l, in_r)
             } else {
-                let r_idx = if self.pre_idx >= pre_d {
-                    self.pre_idx - pre_d
-                } else {
-                    self.pre_idx + STOCK_REVERB_PREDELAY_LEN - pre_d
-                };
-                let ol = scrub_f32(self.pre_l[r_idx]);
-                let or = scrub_f32(self.pre_r[r_idx]);
-                self.pre_l[self.pre_idx] = in_l;
-                self.pre_r[self.pre_idx] = in_r;
-                self.pre_idx += 1;
-                if self.pre_idx >= STOCK_REVERB_PREDELAY_LEN {
-                    self.pre_idx = 0;
-                }
-                (ol, or)
+                (scrub_f32(self.pre_l[r_idx]), scrub_f32(self.pre_r[r_idx]))
             };
+            self.pre_l[self.pre_idx] = in_l;
+            self.pre_r[self.pre_idx] = in_r;
+            self.pre_idx += 1;
+            if self.pre_idx >= STOCK_REVERB_PREDELAY_LEN {
+                self.pre_idx = 0;
+            }
 
             // 4-stage cascaded stereo Schroeder allpass diffusers
             let d1_l = Self::process_allpass(&mut self.ap1_l, self.ap_idx[0], p_l, diff);
@@ -1459,6 +1505,9 @@ impl FxProcessor for StockReverbFx {
         self.fdn7.fill(0.0);
         self.fdn_idx = [0; 8];
         self.lp_state = [0.0; 8];
+        self.lfo_phase = [0.0, 0.25, 0.5, 0.75];
+        self.cur_size_scale = self.target_size_scale;
+        self.update_jot_coeffs(self.cur_size_scale);
         self.tail_state = TailState::Sleeping;
     }
 }

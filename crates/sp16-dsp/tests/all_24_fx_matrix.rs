@@ -825,3 +825,327 @@ fn modulation_matrix_bounds_clamping_saturation_and_2d_isolation() {
         ModEvalOutput::ZERO
     );
 }
+
+// ---------------------------------------------------------------------------
+// PR #37 S-04 Cartographer regressions
+// ---------------------------------------------------------------------------
+mod s04_regressions {
+    use super::*;
+    use sp16_dsp::{
+        peak_abs, BeatRepeatFx, DelayMode, HermiteSamplerVoice, MasterLimiterFx, PlaybackMode,
+        PvocStretcher, SamplerQuality, ScratchScrubber, StockDelayFx, StockReverbFx,
+        StudioMultiDelayFx, StudioMultiReverbFx, TempoDivision, VintagePitchFx, WsolaStretcher,
+    };
+
+    #[test]
+    fn xy_fx_dezipper_tape_stop_reverse_reset_and_looper_rerecord() {
+        let mut params = XyFxParams {
+            mode: XyFxMode::TapeStop,
+            touch: true,
+            mix: 1.0,
+            y: 0.0,
+            release_ms: 5.0,
+            ..XyFxParams::default()
+        };
+        let mut fwd = XyFxProcessor::new();
+        fwd.set_params(params);
+        let mut l = [0.0f32; BLOCK_FRAMES];
+        let mut r = [0.0f32; BLOCK_FRAMES];
+        for (i, (a, b)) in l.iter_mut().zip(r.iter_mut()).enumerate() {
+            let s = sin_f32(TAU * 440.0 * (i as f32) / SAMPLE_RATE_F32);
+            *a = s;
+            *b = s;
+        }
+        for _ in 0..3 {
+            fwd.process_block(&mut l, &mut r, 120.0, SAMPLE_RATE_F32);
+        }
+        assert_strictly_clean(&l, "TapeStop fwd");
+        params.reverse = true;
+        let mut rev = XyFxProcessor::new();
+        rev.set_params(params);
+        let mut rl = l;
+        let mut rr = r;
+        for _ in 0..8 {
+            rev.process_block(&mut rl, &mut rr, 120.0, SAMPLE_RATE_F32);
+        }
+        assert!(l
+            .iter()
+            .zip(rl.iter())
+            .any(|(a, b)| a.to_bits() != b.to_bits()));
+
+        // Looper reset and re-record after disengage/re-engage.
+        let mut loop_params = XyFxParams {
+            mode: XyFxMode::Looper,
+            touch: true,
+            mix: 1.0,
+            release_ms: 1.0,
+            ..XyFxParams::default()
+        };
+        let mut looper = XyFxProcessor::new();
+        looper.set_params(loop_params);
+        for _ in 0..96 {
+            let mut bl = [0.25f32; BLOCK_FRAMES];
+            let mut br = [0.25f32; BLOCK_FRAMES];
+            looper.process_block(&mut bl, &mut br, 120.0, SAMPLE_RATE_F32);
+            assert_strictly_clean(&bl, "looper record");
+        }
+        loop_params.touch = false;
+        looper.set_params(loop_params);
+        for _ in 0..8 {
+            let mut bl = [0.0f32; BLOCK_FRAMES];
+            let mut br = [0.0f32; BLOCK_FRAMES];
+            looper.process_block(&mut bl, &mut br, 120.0, SAMPLE_RATE_F32);
+        }
+        loop_params.touch = true;
+        looper.set_params(loop_params);
+        let mut bl = [0.5f32; BLOCK_FRAMES];
+        let mut br = [0.5f32; BLOCK_FRAMES];
+        looper.process_block(&mut bl, &mut br, 120.0, SAMPLE_RATE_F32);
+        assert_strictly_clean(&bl, "looper rerecord");
+        looper.reset();
+        let mut zl = [0.0f32; BLOCK_FRAMES];
+        let mut zr = [0.0f32; BLOCK_FRAMES];
+        looper.process_block(&mut zl, &mut zr, 120.0, SAMPLE_RATE_F32);
+        assert!(zl.iter().all(|&v| v == 0.0));
+        assert!(zr.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn vintage_age_limiter_knee_and_stereo_link_are_audible() {
+        let mut src_l = [0.0f32; BLOCK_FRAMES];
+        let mut src_r = [0.0f32; BLOCK_FRAMES];
+        for i in 0..BLOCK_FRAMES {
+            let hi = 0.8 * sin_f32(TAU * 9_000.0 * (i as f32) / SAMPLE_RATE_F32);
+            src_l[i] = hi;
+            src_r[i] = hi;
+        }
+        let mut age0 = VintagePitchFx::new_44k1();
+        age0.set_params(FxParams([0.5, 0.5, 0.0, 0.0, 0.0, 1.0]));
+        let mut age1 = VintagePitchFx::new_44k1();
+        age1.set_params(FxParams([0.5, 0.5, 0.0, 0.0, 1.0, 1.0]));
+        age1.set_age(1.0);
+        let mut peak_age0 = 0.0f32;
+        let mut peak_age1 = 0.0f32;
+        for blk in 0..24 {
+            let mut l0 = [0.0f32; BLOCK_FRAMES];
+            let mut r0 = [0.0f32; BLOCK_FRAMES];
+            for i in 0..BLOCK_FRAMES {
+                let n = (blk * BLOCK_FRAMES + i) as f32;
+                let s = 0.8 * sin_f32(TAU * 9_000.0 * n / SAMPLE_RATE_F32);
+                l0[i] = s;
+                r0[i] = s;
+            }
+            let mut l1 = l0;
+            let mut r1 = r0;
+            age0.process_block(&mut l0, &mut r0);
+            age1.process_block(&mut l1, &mut r1);
+            peak_age0 = peak_age0.max(peak_abs(&l0));
+            peak_age1 = peak_age1.max(peak_abs(&l1));
+        }
+        assert!(peak_age1 < peak_age0, "age0={peak_age0} age1={peak_age1}");
+
+        // K4 soft knee alters gain reduction near ceiling.
+        let mut hard = MasterLimiterFx::new_44k1();
+        hard.set_params(FxParams([0.5, 0.9, 0.1, 0.0, 1.0, 1.0]));
+        let mut soft = MasterLimiterFx::new_44k1();
+        soft.set_params(FxParams([0.5, 0.9, 0.1, 1.0, 1.0, 1.0]));
+        let mut diffs = 0.0f32;
+        for blk in 0..8 {
+            let (mut lh, mut rh) = stereo_440_block(blk * BLOCK_FRAMES);
+            let (mut ls, mut rs) = (lh, rh);
+            hard.process_block(&mut lh, &mut rh);
+            soft.process_block(&mut ls, &mut rs);
+            for i in 0..BLOCK_FRAMES {
+                diffs += abs_f32(lh[i] - ls[i]);
+            }
+        }
+        assert!(diffs > 1.0e-5, "soft_knee K4 had no effect");
+
+        // K5 stereo link attenuates quiet channel when partner channel is loud.
+        let mut linked = MasterLimiterFx::new_44k1();
+        linked.set_params(FxParams([0.5, 0.2, 0.1, 0.0, 1.0, 1.0]));
+        let mut unlinked = MasterLimiterFx::new_44k1();
+        unlinked.set_params(FxParams([0.5, 0.2, 0.1, 0.0, 0.0, 1.0]));
+        let mut linked_r_peak = 0.0f32;
+        let mut unlinked_r_peak = 0.0f32;
+        for blk in 0..10 {
+            let (mut ll, mut lr) = stereo_440_block(blk * BLOCK_FRAMES);
+            for v in ll.iter_mut() {
+                *v *= 1.4;
+            }
+            for v in lr.iter_mut() {
+                *v *= 0.02;
+            }
+            let (mut ul, mut ur) = (ll, lr);
+            linked.process_block(&mut ll, &mut lr);
+            unlinked.process_block(&mut ul, &mut ur);
+            linked_r_peak = linked_r_peak.max(peak_abs(&lr));
+            unlinked_r_peak = unlinked_r_peak.max(peak_abs(&ur));
+        }
+        assert!(
+            linked_r_peak < unlinked_r_peak * 0.98,
+            "stereo link K5 did not affect quiet channel: linked={linked_r_peak} unlinked={unlinked_r_peak}"
+        );
+    }
+
+    #[test]
+    fn delay_mode_explicit_time_reverb_predelay_and_beat_repeat_metadata() {
+        // Explicit delay ms survives non-K1 parameter edits.
+        let mut d = StockDelayFx::new_44k1();
+        d.set_delay_ms(100.0);
+        d.set_params(FxParams([0.35, 0.8, 0.5, 0.2, 0.1, 0.5]));
+        assert!(abs_f32(d.target_delay_ms() - 100.0) < 0.5);
+        d.set_params(FxParams([0.6, 0.8, 0.5, 0.2, 0.1, 0.5]));
+        assert!(abs_f32(d.target_delay_ms() - 100.0) > 1.0);
+
+        // Tape -> Digital with stale mid-glide cur snaps/arms xfade to target.
+        let mut d2 = StockDelayFx::new_44k1();
+        d2.set_delay_ms(50.0);
+        let mut l = [0.2f32; BLOCK_FRAMES];
+        let mut r = [0.2f32; BLOCK_FRAMES];
+        d2.process_block(&mut l, &mut r);
+        d2.set_delay_mode(DelayMode::Tape);
+        d2.set_delay_ms(250.0);
+        let mut l = [0.2f32; BLOCK_FRAMES];
+        let mut r = [0.2f32; BLOCK_FRAMES];
+        d2.process_block(&mut l, &mut r);
+        d2.set_delay_mode(DelayMode::Digital);
+        let snap = d2.visual_snapshot();
+        assert!(abs_f32(snap.delay_tap_ms[0] - d2.target_delay_ms()) < 0.5);
+
+        let mut sd = StudioMultiDelayFx::new_44k1();
+        sd.set_delay_ms(60.0);
+        sd.set_params(FxParams([0.35, 0.8, 0.5, 0.2, 0.1, 0.5]));
+        assert!(abs_f32(sd.target_delay_ms() - 60.0) < 0.5);
+
+        // Reverb always writes/advances predelay ring: enabling later uses fresh audio.
+        let mut rev = StockReverbFx::new_44k1();
+        rev.set_predelay_ms(0.0);
+        let mut l = [0.0f32; BLOCK_FRAMES];
+        let mut r = [0.0f32; BLOCK_FRAMES];
+        l[0] = 1.0;
+        r[0] = 1.0;
+        rev.process_block(&mut l, &mut r);
+        rev.set_predelay_ms(5.0);
+        let mut zl = [0.0f32; BLOCK_FRAMES];
+        let mut zr = [0.0f32; BLOCK_FRAMES];
+        for _ in 0..4 {
+            rev.process_block(&mut zl, &mut zr);
+            assert_strictly_clean(&zl, "reverb predelay");
+        }
+
+        // BeatRepeat metadata clamps long divisions to inline ring bound.
+        let mut br = BeatRepeatFx::new_44k1();
+        br.set_bpm(20.0);
+        br.set_division(TempoDivision::Half);
+        let bsnap = br.visual_snapshot();
+        let max_ms = (sp16_dsp::BEAT_REPEAT_INLINE_MAX_SLICE as f32 * 1_000.0) / SAMPLE_RATE_F32;
+        assert!(bsnap.delay_tap_ms[0] <= max_ms + 0.01);
+        assert_eq!(br.max_inline_slice_samples(), 16_368);
+    }
+
+    #[test]
+    fn stretch_scrubber_region_and_sampler_sinc16_loop_wrap() {
+        let mut src = [0.0f32; 1_024];
+        for (i, s) in src.iter_mut().enumerate() {
+            *s = 0.7 * sin_f32(TAU * 440.0 * (i as f32) / SAMPLE_RATE_F32);
+        }
+        // ScratchScrubber end <= start is silent, not full buffer.
+        let mut scratch = ScratchScrubber::new_44k1();
+        scratch.set_region(100, 100, true);
+        let mut ol = [0.5f32; BLOCK_FRAMES];
+        let mut or = [0.5f32; BLOCK_FRAMES];
+        scratch.process_block(&src, &src, &mut ol, &mut or);
+        assert!(ol.iter().all(|&v| v == 0.0));
+        assert!(or.iter().all(|&v| v == 0.0));
+        scratch.set_region(100, 50, true);
+        scratch.process_block(&src, &src, &mut ol, &mut or);
+        assert!(ol.iter().all(|&v| v == 0.0));
+
+        // WSOLA stretch >= 2.0 with pitch != 1.0 remains phase-coherent/non-silent.
+        let mut wsola = WsolaStretcher::new();
+        wsola.set_time_stretch(2.0);
+        wsola.set_pitch_ratio(1.5);
+        wsola.trigger(0, src.len(), true);
+        let mut peak = 0.0f32;
+        for _ in 0..24 {
+            let mut wl = [0.0f32; BLOCK_FRAMES];
+            let mut wr = [0.0f32; BLOCK_FRAMES];
+            assert_eq!(
+                wsola.process_block(&src, &src, &mut wl, &mut wr),
+                BLOCK_FRAMES
+            );
+            assert_strictly_clean(&wl, "wsola");
+            peak = peak.max(peak_abs(&wl));
+        }
+        assert!(peak > 0.15, "wsola phase cancellation: peak={peak}");
+
+        // Sinc16 loop wrap at seam and independent loop_start region.
+        let mut voice = HermiteSamplerVoice::new();
+        voice.set_quality(SamplerQuality::Sinc16);
+        voice.trigger_region(16, 256, 64, PlaybackMode::Loop, 0.0, 1.0);
+        let mut out = [0.0f32; BLOCK_FRAMES];
+        for _ in 0..8 {
+            assert_eq!(voice.render_block(&src, &mut out), BLOCK_FRAMES);
+            assert_strictly_clean(&out, "sinc16 loop wrap");
+        }
+        assert!(peak_abs(&out) > 0.05);
+    }
+
+    #[test]
+    fn reset_reproduces_fresh_instances_for_phase_and_glide_state() {
+        let mut d = StockDelayFx::new_44k1();
+        d.set_delay_ms(120.0);
+        let mut l = [0.3f32; BLOCK_FRAMES];
+        let mut r = [-0.2f32; BLOCK_FRAMES];
+        d.process_block(&mut l, &mut r);
+        d.reset();
+        let mut fresh = StockDelayFx::new_44k1();
+        fresh.set_delay_ms(120.0);
+        let mut dl = [0.3f32; BLOCK_FRAMES];
+        let mut dr = [-0.2f32; BLOCK_FRAMES];
+        fresh.process_block(&mut dl, &mut dr);
+        let mut l2 = [0.3f32; BLOCK_FRAMES];
+        let mut r2 = [-0.2f32; BLOCK_FRAMES];
+        d.process_block(&mut l2, &mut r2);
+        assert_eq!(dl.map(f32::to_bits), l2.map(f32::to_bits));
+        assert_eq!(dr.map(f32::to_bits), r2.map(f32::to_bits));
+
+        let mut rev = StockReverbFx::new_44k1();
+        let mut l = [0.4f32; BLOCK_FRAMES];
+        let mut r = [0.2f32; BLOCK_FRAMES];
+        rev.process_block(&mut l, &mut r);
+        rev.reset();
+        let mut fresh_rev = StockReverbFx::new_44k1();
+        let mut a = [0.4f32; BLOCK_FRAMES];
+        let mut b = [0.2f32; BLOCK_FRAMES];
+        let mut c = [0.4f32; BLOCK_FRAMES];
+        let mut e = [0.2f32; BLOCK_FRAMES];
+        rev.process_block(&mut a, &mut b);
+        fresh_rev.process_block(&mut c, &mut e);
+        assert_eq!(a.map(f32::to_bits), c.map(f32::to_bits));
+
+        let mut mrev = StudioMultiReverbFx::new_44k1();
+        let mut l = [0.4f32; BLOCK_FRAMES];
+        let mut r = [0.2f32; BLOCK_FRAMES];
+        mrev.process_block(&mut l, &mut r);
+        mrev.reset();
+        let mut fm = StudioMultiReverbFx::new_44k1();
+        let mut a = [0.4f32; BLOCK_FRAMES];
+        let mut b = [0.2f32; BLOCK_FRAMES];
+        let mut c = [0.4f32; BLOCK_FRAMES];
+        let mut e = [0.2f32; BLOCK_FRAMES];
+        mrev.process_block(&mut a, &mut b);
+        fm.process_block(&mut c, &mut e);
+        assert_eq!(a.map(f32::to_bits), c.map(f32::to_bits));
+
+        let mut pv = PvocStretcher::new();
+        pv.set_time_stretch(2.0);
+        pv.trigger(0, 1_024, true);
+        let mut ol = [0.0f32; BLOCK_FRAMES];
+        let mut or = [0.0f32; BLOCK_FRAMES];
+        pv.process_block(&[0.2f32; 1_024], &[0.2f32; 1_024], &mut ol, &mut or);
+        pv.reset();
+        assert!(!pv.is_active());
+    }
+}

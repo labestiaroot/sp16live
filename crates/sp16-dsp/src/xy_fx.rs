@@ -1,9 +1,10 @@
 //! XY FX 22-mode RT DSP engine (`#![no_std]`, zero heap allocations in `process_block`).
 
-use sp16_core::XyFxParams;
+use sp16_core::{XyFxMode, XyFxParams};
 
 use crate::math::{
-    clamp_f32, clamp_unit, map_exp_freq, scrub_f32, sin_f32, tanh_approx_f32, time_const_coeff, TAU,
+    clamp_f32, clamp_unit, floor_f32, map_exp_freq, scrub_f32, sin_f32, tanh_approx_f32,
+    time_const_coeff, TAU,
 };
 use crate::svf::{SvfFilter, SvfMode};
 use crate::{BLOCK_FRAMES, SAMPLE_RATE_F32};
@@ -47,6 +48,8 @@ pub struct XyFxProcessor {
     beat_len: usize,
     beat_pos: usize,
     spiral_phase: f32,
+    last_mode: Option<XyFxMode>,
+    was_active: bool,
 }
 
 impl XyFxProcessor {
@@ -84,10 +87,120 @@ impl XyFxProcessor {
             beat_len: 0,
             beat_pos: 0,
             spiral_phase: 0.0,
+            last_mode: None,
+            was_active: false,
         }
     }
 
+    /// Reset all DSP buffers, phases, and loop state to a fresh instance.
+    pub fn reset(&mut self) {
+        self.x_s = 0.5;
+        self.y_s = 0.5;
+        self.wet_s = 0.0;
+        self.svf_l.reset();
+        self.svf_r.reset();
+        self.delay_l.fill(0.0);
+        self.delay_r.fill(0.0);
+        self.dly_w = 0;
+        self.loop_l.fill(0.0);
+        self.loop_r.fill(0.0);
+        self.loop_w = 0;
+        self.loop_len = 0;
+        self.loop_rec = false;
+        self.loop_play = 0.0;
+        self.comb_l.fill(0.0);
+        self.comb_r.fill(0.0);
+        self.comb_w = 0;
+        self.lfo_phase = 0.0;
+        self.noise_phase = 0.0;
+        self.synth_phase = 0.0;
+        self.tape_phase = 0.0;
+        self.tape_buf_l.fill(0.0);
+        self.tape_buf_r.fill(0.0);
+        self.tape_w = 0;
+        self.fs_phase = 0.0;
+        self.beat_l.fill(0.0);
+        self.beat_r.fill(0.0);
+        self.beat_w = 0;
+        self.beat_len = 0;
+        self.beat_pos = 0;
+        self.spiral_phase = 0.0;
+        self.last_mode = Some(self.params.mode);
+        self.was_active = false;
+    }
+
+    fn clear_looper_state(&mut self) {
+        self.loop_l.fill(0.0);
+        self.loop_r.fill(0.0);
+        self.loop_w = 0;
+        self.loop_len = 0;
+        self.loop_rec = false;
+        self.loop_play = 0.0;
+    }
+
+    fn clear_mode_state(&mut self, mode: XyFxMode) {
+        match mode {
+            XyFxMode::Filter
+            | XyFxMode::Phaser
+            | XyFxMode::Distortion
+            | XyFxMode::NoiseSweep
+            | XyFxMode::FilterReverb
+            | XyFxMode::FilterDelay => {
+                self.svf_l.reset();
+                self.svf_r.reset();
+            }
+            XyFxMode::Looper => self.clear_looper_state(),
+            XyFxMode::BeatRepeat => {
+                self.beat_l.fill(0.0);
+                self.beat_r.fill(0.0);
+                self.beat_w = 0;
+                self.beat_len = 0;
+                self.beat_pos = 0;
+            }
+            XyFxMode::TapeStop => {
+                self.tape_buf_l.fill(0.0);
+                self.tape_buf_r.fill(0.0);
+                self.tape_w = 0;
+                self.tape_phase = 0.0;
+            }
+            XyFxMode::Resonator => {
+                self.comb_l.fill(0.0);
+                self.comb_r.fill(0.0);
+                self.comb_w = 0;
+            }
+            _ => {}
+        }
+        if matches!(
+            mode,
+            XyFxMode::Delay
+                | XyFxMode::Reverb
+                | XyFxMode::Flanger
+                | XyFxMode::Chorus
+                | XyFxMode::VintagePitch
+                | XyFxMode::FilterReverb
+                | XyFxMode::FilterDelay
+                | XyFxMode::EchoOut
+                | XyFxMode::Spiral
+                | XyFxMode::PingPong
+        ) {
+            self.delay_l.fill(0.0);
+            self.delay_r.fill(0.0);
+            self.dly_w = 0;
+        }
+        self.lfo_phase = 0.0;
+        self.noise_phase = 0.0;
+        self.synth_phase = 0.0;
+        self.fs_phase = 0.0;
+        self.spiral_phase = 0.0;
+    }
+
     pub fn set_params(&mut self, params: XyFxParams) {
+        if let Some(prev_mode) = self.last_mode {
+            if prev_mode != params.mode {
+                self.clear_mode_state(params.mode);
+            }
+        }
+        self.last_mode = Some(params.mode);
         self.params = params;
     }
 
@@ -127,25 +240,32 @@ impl XyFxProcessor {
         } else {
             release
         };
-        self.x_s += (clamp_unit(p.x) - self.x_s) * cx;
-        self.y_s += (clamp_unit(p.y) - self.y_s) * cy;
-        self.wet_s += (wet_target - self.wet_s) * wc;
+        if self.last_mode != Some(p.mode) {
+            self.clear_mode_state(p.mode);
+            self.last_mode = Some(p.mode);
+        }
+        let reengaged = target_active && !self.was_active;
+        self.was_active = target_active;
+        if reengaged && p.mode == XyFxMode::Looper {
+            self.clear_looper_state();
+        }
 
-        let wet_env = self.wet_s;
         // O(1) zero-cost idle early-return: bypassed/disengaged with no wet tail.
-        if !target_active && wet_env <= 1e-5 {
+        if !target_active && self.wet_s <= 1e-5 {
             return;
         }
-        let x = self.x_s;
-        let y = self.y_s;
 
-        let mut off = 0usize;
-        while off < n {
-            let m = (n - off).min(BLOCK_FRAMES);
-            let ls = &mut left[off..off + m];
-            let rs = &mut right[off..off + m];
-            self.process_chunk(ls, rs, bpm, sr, x, y, wet_env, m);
-            off += m;
+        // Advance de-zipper envelopes per sample (no block-rate staircase zipper).
+        for i in 0..n {
+            self.x_s += (clamp_unit(p.x) - self.x_s) * cx;
+            self.y_s += (clamp_unit(p.y) - self.y_s) * cy;
+            self.wet_s += (wet_target - self.wet_s) * wc;
+            let x = self.x_s;
+            let y = self.y_s;
+            let wet_env = self.wet_s;
+            let ls = &mut left[i..i + 1];
+            let rs = &mut right[i..i + 1];
+            self.process_chunk(ls, rs, bpm, sr, x, y, wet_env, 1);
         }
     }
 
@@ -542,18 +662,23 @@ impl XyFxProcessor {
                     self.tape_buf_r[self.tape_w & DLY_MASK] = dry_r[i];
                     self.tape_w = (self.tape_w + 1) & DLY_MASK;
                 }
-                let speed_target = if reverse { 0.0 } else { 1.0 - y }; // y controls stop
-                                                                        // readhead
+                let _ = x;
+                let speed_target = if reverse { -1.0 } else { 1.0 - clamp_unit(y) };
+                // Compensate for the write pointer advancing by the whole block during
+                // capture; read head then advances chronologically by `speed_target`
+                // per sample (y=0 tracks input, y=1 freezes, reverse runs backwards).
+                self.tape_phase -= m as f32;
                 for i in 0..m {
-                    let idx = (self.tape_w as i32 + (self.tape_phase as i32)) & (DLY_MASK as i32);
+                    let idx = (self.tape_w as i32 + floor_f32(self.tape_phase) as i32)
+                        & (DLY_MASK as i32);
                     let idx = idx as usize;
                     wl[i] = self.tape_buf_l[idx];
                     wr[i] = self.tape_buf_r[idx];
-                    self.tape_phase -= 1.0 + speed_target * 0.0; // slow
-                                                                 // ramp
-                    self.tape_phase -= 0.5 * (1.0 - x);
+                    self.tape_phase += speed_target;
                     if self.tape_phase < -(DLY as f32) {
                         self.tape_phase += DLY as f32;
+                    } else if self.tape_phase > 1.0 {
+                        self.tape_phase -= DLY as f32;
                     }
                 }
             }

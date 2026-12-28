@@ -41,6 +41,9 @@ const LIMITER_RING_MASK: usize = LIMITER_RING_LEN - 1;
 
 /// Inline capture ring size for [`BeatRepeatFx`] (`16,384` samples ~= `371.5 ms`; also supports 4s [`DelayBuffer`]).
 pub const BEAT_REPEAT_RING_LEN: usize = 16_384;
+/// Effective maximum inline slice length (`ring - 16` guard samples = `16,368`).
+/// Longer divisions are clamped to this bound in inline mode and reported clamped in metadata.
+pub const BEAT_REPEAT_INLINE_MAX_SLICE: usize = BEAT_REPEAT_RING_LEN - 16;
 const BEAT_REPEAT_RING_MASK: usize = BEAT_REPEAT_RING_LEN - 1;
 
 #[inline]
@@ -639,7 +642,7 @@ impl VintagePitchFx {
     /// Set the `AGE` macro (`0.0` = clean modern, `1.0` = 10-bit μ-law companded + warm LP + jitter).
     pub fn set_age(&mut self, age: f32) {
         self.age = clamp_unit(age);
-        let lp_hz = map_exp_freq(1.0 - self.age * 0.65, 3_500.0, 20_000.0);
+        let lp_hz = map_exp_freq(1.0 - self.age, 3_500.0, 20_000.0);
         self.lp_coeff = one_pole_coeff(lp_hz, self.sample_rate);
     }
 
@@ -1100,6 +1103,69 @@ impl FxProcessor for AutoFilterFx {
     }
 }
 
+#[inline]
+fn limiter_soft_knee_gain(peak: f32, ceil: f32, knee: f32) -> f32 {
+    if peak <= 0.0 || ceil <= 0.0 {
+        return 1.0;
+    }
+    let k = clamp_f32(knee, 0.0, 1.0);
+    if k <= 1.0e-6 {
+        return if peak > ceil {
+            clamp_f32(ceil / peak, 0.0, 1.0)
+        } else {
+            1.0
+        };
+    }
+    let width_db = k * 6.0;
+    let x_db = linear_to_db(peak);
+    let thr_db = linear_to_db(ceil);
+    let half = width_db * 0.5;
+    let gr_db = if x_db <= thr_db - half {
+        0.0
+    } else if x_db < thr_db + half {
+        let t = x_db - (thr_db - half);
+        (t * t) / (2.0 * width_db)
+    } else {
+        x_db - thr_db
+    };
+    clamp_f32(db_to_linear(-gr_db), 0.0, 1.0)
+}
+
+#[inline]
+fn deque_push_max_ring(
+    seq_arr: &mut [u32; LIMITER_RING_LEN],
+    val_arr: &mut [f32; LIMITER_RING_LEN],
+    head: &mut usize,
+    tail: &mut usize,
+    seq: u32,
+    val: f32,
+) -> f32 {
+    while *head != *tail {
+        let age = seq.wrapping_sub(seq_arr[*head]);
+        if age >= LIMITER_LOOKAHEAD_SAMPLES as u32 {
+            *head = (*head + 1) & LIMITER_RING_MASK;
+        } else {
+            break;
+        }
+    }
+    while *head != *tail {
+        let back = tail.wrapping_sub(1) & LIMITER_RING_MASK;
+        if val_arr[back] <= val {
+            *tail = back;
+        } else {
+            break;
+        }
+    }
+    let next_tail = (*tail + 1) & LIMITER_RING_MASK;
+    if next_tail == *head {
+        *head = (*head + 1) & LIMITER_RING_MASK;
+    }
+    seq_arr[*tail] = seq;
+    val_arr[*tail] = val;
+    *tail = next_tail;
+    val_arr[*head]
+}
+
 // ============================================================================
 // 5. MasterLimiterFx (2 ms Look-Ahead 4x True-Peak Bounded Ring-Buffer Limiter)
 // ============================================================================
@@ -1122,6 +1188,10 @@ pub struct MasterLimiterFx {
     deque_val: [f32; LIMITER_RING_LEN],
     deque_head: usize,
     deque_tail: usize,
+    deque_seq_r: [u32; LIMITER_RING_LEN],
+    deque_val_r: [f32; LIMITER_RING_LEN],
+    deque_head_r: usize,
+    deque_tail_r: usize,
     sample_seq: u32,
     // 4-sample history per channel for 4x Hermite inter-sample true-peak detection.
     hist_l: [f32; 4],
@@ -1137,6 +1207,7 @@ pub struct MasterLimiterFx {
     soft_knee: f32,
     mix: f32,
     gain_smooth: f32,
+    gain_smooth_r: f32,
     input_level_db: f32,
     output_level_db: f32,
     gain_reduction_db: f32,
@@ -1156,6 +1227,10 @@ impl MasterLimiterFx {
             deque_val: [0.0; LIMITER_RING_LEN],
             deque_head: 0,
             deque_tail: 0,
+            deque_seq_r: [0; LIMITER_RING_LEN],
+            deque_val_r: [0.0; LIMITER_RING_LEN],
+            deque_head_r: 0,
+            deque_tail_r: 0,
             sample_seq: 0,
             hist_l: [0.0; 4],
             hist_r: [0.0; 4],
@@ -1170,6 +1245,7 @@ impl MasterLimiterFx {
             soft_knee: 0.25,
             mix: 1.0,
             gain_smooth: 1.0,
+            gain_smooth_r: 1.0,
             input_level_db: -120.0,
             output_level_db: -120.0,
             gain_reduction_db: 0.0,
@@ -1277,41 +1353,6 @@ impl MasterLimiterFx {
         }
         pk
     }
-
-    /// Push `(seq, peak)` into the strictly bounded circular monotonic max-deque and return
-    /// the current maximum over the last `LIMITER_LOOKAHEAD_SAMPLES` samples.
-    #[inline]
-    fn deque_push_max(&mut self, seq: u32, val: f32) -> f32 {
-        // Evict expired entries from front (wrapping_sub safe across u32 rollover!).
-        while self.deque_head != self.deque_tail {
-            let age = seq.wrapping_sub(self.deque_seq[self.deque_head]);
-            if age >= LIMITER_LOOKAHEAD_SAMPLES as u32 {
-                self.deque_head = (self.deque_head + 1) & LIMITER_RING_MASK;
-            } else {
-                break;
-            }
-        }
-        // Maintain strictly decreasing values from head to tail.
-        while self.deque_head != self.deque_tail {
-            let back = self.deque_tail.wrapping_sub(1) & LIMITER_RING_MASK;
-            if self.deque_val[back] <= val {
-                self.deque_tail = back;
-            } else {
-                break;
-            }
-        }
-        // Strictly bounded: guard against full ring (impossible for window 88 < cap 127,
-        // but explicitly enforced so head/tail can never collide).
-        let next_tail = (self.deque_tail + 1) & LIMITER_RING_MASK;
-        if next_tail == self.deque_head {
-            self.deque_head = (self.deque_head + 1) & LIMITER_RING_MASK;
-        }
-        self.deque_seq[self.deque_tail] = seq;
-        self.deque_val[self.deque_tail] = val;
-        self.deque_tail = next_tail;
-
-        self.deque_val[self.deque_head]
-    }
 }
 
 impl Default for MasterLimiterFx {
@@ -1338,6 +1379,8 @@ impl FxProcessor for MasterLimiterFx {
         let rel = self.release_coeff;
         let wet = self.mix;
         let dry = 1.0 - wet;
+        let knee = clamp_unit(self.soft_knee);
+        let link = clamp_unit(self.params.get(4));
 
         let mut blk_in_pk = 0.0_f32;
         let mut blk_out_pk = 0.0_f32;
@@ -1350,7 +1393,9 @@ impl FxProcessor for MasterLimiterFx {
             let dl = scrub_f32(raw_l * in_g);
             let dr = scrub_f32(raw_r * in_g);
 
-            let cur_in = abs_f32(dl).max(abs_f32(dr));
+            let cur_l = abs_f32(dl);
+            let cur_r = abs_f32(dr);
+            let cur_in = cur_l.max(cur_r);
             if cur_in > blk_in_pk {
                 blk_in_pk = cur_in;
             }
@@ -1366,49 +1411,84 @@ impl FxProcessor for MasterLimiterFx {
             self.hist_r[2] = self.hist_r[3];
             self.hist_r[3] = dr;
 
-            let tp = Self::true_peak_4x(&self.hist_l).max(Self::true_peak_4x(&self.hist_r));
+            let tp_l = Self::true_peak_4x(&self.hist_l);
+            let tp_r = Self::true_peak_4x(&self.hist_r);
+            let tp = tp_l.max(tp_r);
             if tp > blk_tp {
                 blk_tp = tp;
             }
 
-            // Push into 2 ms (88-sample) look-ahead delay & bounded max-deque.
+            // Push into 2 ms (88-sample) look-ahead delay & bounded max-deques.
             self.delay_l[self.write_idx] = dl;
             self.delay_r[self.write_idx] = dr;
             let read_idx =
                 self.write_idx.wrapping_sub(LIMITER_LOOKAHEAD_SAMPLES) & LIMITER_RING_MASK;
             self.write_idx = (self.write_idx + 1) & LIMITER_RING_MASK;
 
+            let det_l = tp_l.max(cur_l);
+            let det_r = tp_r.max(cur_r);
+            let shared = det_l.max(det_r);
+            let eff_l = shared * link + det_l * (1.0 - link);
+            let eff_r = shared * link + det_r * (1.0 - link);
+
             self.sample_seq = self.sample_seq.wrapping_add(1);
-            let win_max = self.deque_push_max(self.sample_seq, tp.max(cur_in));
+            let win_l = deque_push_max_ring(
+                &mut self.deque_seq,
+                &mut self.deque_val,
+                &mut self.deque_head,
+                &mut self.deque_tail,
+                self.sample_seq,
+                eff_l,
+            );
+            let win_r = deque_push_max_ring(
+                &mut self.deque_seq_r,
+                &mut self.deque_val_r,
+                &mut self.deque_head_r,
+                &mut self.deque_tail_r,
+                self.sample_seq,
+                eff_r,
+            );
 
-            let target_gain = if win_max > ceil {
-                clamp_f32(ceil / win_max, 0.0, 1.0)
-            } else {
-                1.0
-            };
+            let target_gain_l = limiter_soft_knee_gain(win_l, ceil, knee);
+            let target_gain_r = limiter_soft_knee_gain(win_r, ceil, knee);
 
-            let coeff = if target_gain < self.gain_smooth {
+            let coeff_l = if target_gain_l < self.gain_smooth {
                 atk
             } else {
                 rel
             };
             self.gain_smooth =
-                scrub_f32(self.gain_smooth + coeff * (target_gain - self.gain_smooth));
-            // Immediate brickwall guarantee against look-ahead sample itself.
+                scrub_f32(self.gain_smooth + coeff_l * (target_gain_l - self.gain_smooth));
+            let coeff_r = if target_gain_r < self.gain_smooth_r {
+                atk
+            } else {
+                rel
+            };
+            self.gain_smooth_r =
+                scrub_f32(self.gain_smooth_r + coeff_r * (target_gain_r - self.gain_smooth_r));
+
+            // Immediate brickwall guarantee against look-ahead samples.
             let del_l = scrub_f32(self.delay_l[read_idx]);
             let del_r = scrub_f32(self.delay_r[read_idx]);
-            let del_pk = abs_f32(del_l).max(abs_f32(del_r));
-            let hard_g = if del_pk * self.gain_smooth > ceil && del_pk > 1.0e-9 {
-                ceil / del_pk
+            let del_pk_l = abs_f32(del_l);
+            let del_pk_r = abs_f32(del_r);
+            let hard_g_l = if del_pk_l * self.gain_smooth > ceil && del_pk_l > 1.0e-9 {
+                ceil / del_pk_l
             } else {
                 self.gain_smooth
             };
+            let hard_g_r = if del_pk_r * self.gain_smooth_r > ceil && del_pk_r > 1.0e-9 {
+                ceil / del_pk_r
+            } else {
+                self.gain_smooth_r
+            };
+            let hard_g = hard_g_l.min(hard_g_r);
             if hard_g < min_gain {
                 min_gain = hard_g;
             }
 
-            let lim_l = clamp_f32(del_l * hard_g, -ceil, ceil);
-            let lim_r = clamp_f32(del_r * hard_g, -ceil, ceil);
+            let lim_l = clamp_f32(del_l * hard_g_l, -ceil, ceil);
+            let lim_r = clamp_f32(del_r * hard_g_r, -ceil, ceil);
             let out_l = raw_l * dry + lim_l * wet;
             let out_r = raw_r * dry + lim_r * wet;
 
@@ -1465,10 +1545,15 @@ impl FxProcessor for MasterLimiterFx {
         self.deque_val.fill(0.0);
         self.deque_head = 0;
         self.deque_tail = 0;
+        self.deque_seq_r.fill(0);
+        self.deque_val_r.fill(0.0);
+        self.deque_head_r = 0;
+        self.deque_tail_r = 0;
         self.sample_seq = 0;
         self.hist_l = [0.0; 4];
         self.hist_r = [0.0; 4];
         self.gain_smooth = 1.0;
+        self.gain_smooth_r = 1.0;
         self.input_level_db = -120.0;
         self.output_level_db = -120.0;
         self.gain_reduction_db = 0.0;
@@ -1569,10 +1654,16 @@ impl BeatRepeatFx {
         self.repeat_count
     }
 
+    #[inline]
+    pub const fn max_inline_slice_samples(&self) -> usize {
+        BEAT_REPEAT_INLINE_MAX_SLICE
+    }
+
     pub fn visual_snapshot(&self) -> FxVisualSnapshot {
         let mut snap = FxVisualSnapshot::empty();
         let grid_samps = self.division.to_samples(self.bpm, self.sample_rate);
-        snap.delay_tap_ms[0] = (grid_samps * 1_000.0) / self.sample_rate;
+        let effective_slice = (grid_samps as usize).clamp(64, BEAT_REPEAT_INLINE_MAX_SLICE) as f32;
+        snap.delay_tap_ms[0] = (effective_slice * 1_000.0) / self.sample_rate;
         snap.delay_tap_gain[0] = if self.repeat_active { 1.0 } else { 0.0 };
         snap.pitch_semitones = -(self.pitch_drop_st * (self.repeat_count.min(8) as f32)).max(-24.0);
         snap.pitch_ratio = semitones_to_ratio(snap.pitch_semitones, 0.0) as f32;
@@ -1620,8 +1711,9 @@ impl BeatRepeatFx {
             return;
         }
 
-        let desired_len = (self.division.to_samples(self.bpm, self.sample_rate) as usize)
-            .clamp(64, cap.saturating_sub(16));
+        let max_slice = cap.saturating_sub(16).max(64);
+        let desired_len =
+            (self.division.to_samples(self.bpm, self.sample_rate) as usize).clamp(64, max_slice);
         let wet = self.mix;
         let dry = 1.0 - wet;
 
@@ -1760,8 +1852,9 @@ impl FxProcessor for BeatRepeatFx {
             return;
         }
 
-        let desired_len = (self.division.to_samples(self.bpm, self.sample_rate) as usize)
-            .clamp(64, cap.saturating_sub(16));
+        let max_slice = cap.saturating_sub(16).max(64);
+        let desired_len =
+            (self.division.to_samples(self.bpm, self.sample_rate) as usize).clamp(64, max_slice);
         let wet = self.mix;
         let dry = 1.0 - wet;
 
@@ -1884,7 +1977,10 @@ impl FxProcessor for BeatRepeatFx {
         self.buf_l.fill(0.0);
         self.buf_r.fill(0.0);
         self.write_idx = 0;
+        self.repeat_active = self.params.get(0) > 0.05;
         self.was_repeating = false;
+        self.slice_start = 0;
+        self.slice_len = 5_512;
         self.read_phase = 0.0;
         self.repeat_count = 0;
         self.tail_state = TailState::Sleeping;
