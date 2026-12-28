@@ -1019,6 +1019,221 @@ impl InputRouter {
     }
 }
 
+/// Run-based velocity-sensitive encoder accelerator (per-encoder instance).
+#[derive(Copy, Clone, Debug)]
+pub struct EncoderAccel {
+    last_turn_ms: u64,
+    last_direction: i8,
+    run_count: u16,
+    ema_interval_ms: f32,
+    have_ema: bool,
+    current_multiplier: i32,
+}
+
+impl Default for EncoderAccel {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EncoderAccel {
+    pub const IDLE_RESET_MS: u64 = 350;
+    pub const ALPHA: f32 = 0.35;
+
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            last_turn_ms: 0,
+            last_direction: 0,
+            run_count: 0,
+            ema_interval_ms: 0.0,
+            have_ema: false,
+            current_multiplier: 1,
+        }
+    }
+
+    #[inline]
+    pub const fn max_multiplier_for_steps(knob_steps: u16) -> i32 {
+        if knob_steps <= 16 {
+            1
+        } else if knob_steps <= 64 {
+            2
+        } else if knob_steps <= 256 {
+            4
+        } else {
+            8
+        }
+    }
+
+    pub fn accelerate(&mut self, delta: i8, now_ms: u64, knob_steps: u16) -> i32 {
+        if delta == 0 {
+            return 0;
+        }
+        let dir = if delta > 0 { 1i8 } else { -1i8 };
+
+        // Idle timeout / direction change resets run.
+        let idle_reset = self.last_turn_ms == 0
+            || now_ms.saturating_sub(self.last_turn_ms) > Self::IDLE_RESET_MS
+            || (self.last_direction != 0 && dir != self.last_direction);
+
+        if idle_reset {
+            self.run_count = 0;
+            self.have_ema = false;
+            self.ema_interval_ms = 0.0;
+            self.current_multiplier = 1;
+        }
+
+        if self.last_turn_ms != 0 && !idle_reset {
+            let dt = now_ms.saturating_sub(self.last_turn_ms) as f32;
+            if self.have_ema {
+                self.ema_interval_ms =
+                    Self::ALPHA * dt + (1.0 - Self::ALPHA) * self.ema_interval_ms;
+            } else {
+                self.ema_interval_ms = dt;
+                self.have_ema = true;
+            }
+        }
+
+        self.last_turn_ms = now_ms;
+        self.last_direction = dir;
+        self.run_count = self.run_count.saturating_add(1);
+
+        // Warm-up: first 2 detents return 1x.
+        if self.run_count <= 2 {
+            self.current_multiplier = 1;
+        } else if self.have_ema {
+            let ema = self.ema_interval_ms;
+            // Hysteresis: only change tier on clear crossing.
+            let target = if ema < 10.0 {
+                8
+            } else if ema < 25.0 {
+                4
+            } else if ema < 70.0 {
+                2
+            } else {
+                1
+            };
+            // Hysteresis: avoid rapid toggling by requiring a gap.
+            let new_mult = if target > self.current_multiplier {
+                // speed up only if clearly faster
+                if (self.current_multiplier == 1 && ema < 60.0)
+                    || (self.current_multiplier == 2 && ema < 20.0)
+                    || (self.current_multiplier == 4 && ema < 8.0)
+                {
+                    target
+                } else {
+                    self.current_multiplier
+                }
+            } else if target < self.current_multiplier {
+                if (self.current_multiplier == 2 && ema > 80.0)
+                    || (self.current_multiplier == 4 && ema > 30.0)
+                    || (self.current_multiplier == 8 && ema > 12.0)
+                {
+                    target
+                } else {
+                    self.current_multiplier
+                }
+            } else {
+                target
+            };
+            self.current_multiplier = new_mult;
+        }
+
+        let cap = Self::max_multiplier_for_steps(knob_steps);
+        let mult = self.current_multiplier.min(cap);
+        let result = (delta as i32) * mult;
+        result.clamp(-64, 64)
+    }
+}
+
+/// Thermal state machine with hysteresis.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum ThermalState {
+    Normal,
+    Caution,
+    Critical,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct ThermalMonitor {
+    state: ThermalState,
+}
+
+impl Default for ThermalMonitor {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ThermalMonitor {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            state: ThermalState::Normal,
+        }
+    }
+
+    #[inline]
+    pub const fn state(&self) -> ThermalState {
+        self.state
+    }
+
+    pub fn update(&mut self, millic: i32) -> ThermalState {
+        let next = match self.state {
+            ThermalState::Normal => {
+                if millic >= 90_000 {
+                    ThermalState::Critical
+                } else if millic >= 80_000 {
+                    ThermalState::Caution
+                } else {
+                    ThermalState::Normal
+                }
+            }
+            ThermalState::Caution => {
+                if millic >= 90_000 {
+                    ThermalState::Critical
+                } else if millic <= 75_000 {
+                    ThermalState::Normal
+                } else {
+                    ThermalState::Caution
+                }
+            }
+            ThermalState::Critical => {
+                if millic <= 85_000 {
+                    ThermalState::Caution
+                } else {
+                    ThermalState::Critical
+                }
+            }
+        };
+        self.state = next;
+        next
+    }
+
+    #[inline]
+    pub fn feed(&mut self, millic: i32) -> ThermalState {
+        self.update(millic)
+    }
+
+    #[inline]
+    pub fn observe(&mut self, millic: i32) -> ThermalState {
+        self.update(millic)
+    }
+
+    #[inline]
+    pub fn on_reading(&mut self, millic: i32) -> Option<ThermalState> {
+        let prev = self.state;
+        let next = self.update(millic);
+        if next != prev {
+            Some(next)
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1425,5 +1640,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn encoder_accel_warmup_and_reset() {
+        let mut a = EncoderAccel::new();
+        assert_eq!(a.accelerate(1, 100, 256), 1);
+        assert_eq!(a.accelerate(1, 105, 256), 1); // warmup second
+                                                  // direction change resets
+        assert_eq!(a.accelerate(-1, 110, 256), -1);
+        // idle timeout reset
+        let mut b = EncoderAccel::new();
+        let _ = b.accelerate(1, 100, 256);
+        let _ = b.accelerate(1, 105, 256);
+        let _ = b.accelerate(1, 110, 256);
+        assert_eq!(b.accelerate(1, 500, 256), 1); // idle >350 resets run -> warmup
+    }
+
+    #[test]
+    fn encoder_accel_max_multiplier_for_steps() {
+        assert_eq!(EncoderAccel::max_multiplier_for_steps(8), 1);
+        assert_eq!(EncoderAccel::max_multiplier_for_steps(16), 1);
+        assert_eq!(EncoderAccel::max_multiplier_for_steps(32), 2);
+        assert_eq!(EncoderAccel::max_multiplier_for_steps(64), 2);
+        assert_eq!(EncoderAccel::max_multiplier_for_steps(128), 4);
+        assert_eq!(EncoderAccel::max_multiplier_for_steps(256), 4);
+        assert_eq!(EncoderAccel::max_multiplier_for_steps(512), 8);
+    }
+
+    #[test]
+    fn thermal_monitor_hysteresis() {
+        let mut t = ThermalMonitor::new();
+        assert_eq!(t.state(), ThermalState::Normal);
+        assert_eq!(t.update(79_999), ThermalState::Normal);
+        assert_eq!(t.update(80_000), ThermalState::Caution);
+        // clear only at <=75k
+        assert_eq!(t.update(76_000), ThermalState::Caution);
+        assert_eq!(t.update(75_000), ThermalState::Normal);
+        // critical
+        let mut t2 = ThermalMonitor::new();
+        assert_eq!(t2.update(90_000), ThermalState::Critical);
+        assert_eq!(t2.update(86_000), ThermalState::Critical);
+        assert_eq!(t2.update(85_000), ThermalState::Caution);
     }
 }

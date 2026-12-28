@@ -5,6 +5,7 @@ pub mod budget;
 pub mod focus;
 pub mod hardware;
 pub mod ids;
+pub mod lamp_rules;
 pub mod midi;
 pub mod panel;
 pub mod params;
@@ -29,6 +30,7 @@ pub use ids::{
     FxSlotId, PatternId, RackId, SendBusId, StepIdx, TrackId, FX_SLOT_COUNT, PATTERN_COUNT,
     PPQ_PER_QUARTER, RACK_COUNT, SEND_BUS_COUNT, STEP_COUNT, TRACK_COUNT,
 };
+pub use lamp_rules::LampSchedule;
 pub use midi::{
     elapsed_us_wrap_safe, DinBudget, MidiMessage, MidiSynthProfile, MidiTrackTxGen, NrpnAssembler,
     NrpnMessage, RawMidiParser, StaleMidiFilter, DIN_MIDI_BAUD, DIN_MIDI_US_PER_BYTE,
@@ -57,10 +59,10 @@ pub use prodjlink::{
     SYNC_GUARD_MAX_BPM_X100, SYNC_GUARD_MAX_STEP_PERCENT, SYNC_GUARD_MIN_BPM_X100,
 };
 pub use surface::{
-    modifier, validate_gesture_rules, validate_no_home_timers, ControlId, FxSlotTarget,
-    GestureRule, GestureTrigger, InputRouter, PadModeHoldState, ScreenId, SoundTarget,
-    StepDebounce, SurfaceAction, TimedHoldGuard, TrackLengthAnchor, GESTURE_RULES,
-    POWER_SHEET_HOLD_MS,
+    modifier, validate_gesture_rules, validate_no_home_timers, ControlId, EncoderAccel,
+    FxSlotTarget, GestureRule, GestureTrigger, InputRouter, PadModeHoldState, ScreenId,
+    SoundTarget, StepDebounce, SurfaceAction, ThermalMonitor, ThermalState, TimedHoldGuard,
+    TrackLengthAnchor, GESTURE_RULES, POWER_SHEET_HOLD_MS,
 };
 pub use touch::{
     Dsx1128Debouncer, RawTouchSample, TouchCalError, TouchCalibration, TouchEvent, TouchPoint,

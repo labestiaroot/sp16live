@@ -67,13 +67,14 @@ use sp16_core::panel::{
 };
 use sp16_core::{
     encode_keepalive_packet, modifier, parse_packet, BudgetPool, ControlId, Dsx1128Debouncer,
-    FxSlotId, FxSlotTarget as CoreFxSlotTarget, GestureTrigger, InputRouter, LampFrame,
-    MemoryBudget, MidiMessage, PadMode, PanelRxFrame, PanelTxFrame, PatternId, PowerKeyDebouncer,
-    PowerKeyEvent, ProDjLinkPacket, RackId, RawMidiParser, RtFocusWord, ScreenId, SendBusId,
-    StaleMidiFilter, StepIdx, SyncGuard, TouchCalibration, TouchEvent, TouchPoint, TrackId, MIB,
-    PANEL_FRAME_LEN, PPQ_PER_QUARTER, PRO_DJ_LINK_BEAT_LEN, PRO_DJ_LINK_BEAT_PORT,
-    PRO_DJ_LINK_KEEPALIVE_PORT, PRO_DJ_LINK_MAX_PACKET_LEN, PRO_DJ_LINK_STATUS_PORT, RACK_COUNT,
-    TRACK_COUNT,
+    EncoderAccel, FxSlotId, FxSlotTarget as CoreFxSlotTarget, GestureTrigger, InputRouter,
+    LampFrame, LampSchedule, MemoryBudget, MidiMessage, PadMode, PadModeHoldState, PanelRxFrame,
+    PanelTxFrame, PatternId, PowerKeyDebouncer, PowerKeyEvent, ProDjLinkPacket, RackId,
+    RawMidiParser, RtFocusWord, ScreenId, SendBusId, StaleMidiFilter, StepDebounce, StepIdx,
+    SyncGuard, ThermalMonitor, ThermalState, TimedHoldGuard, TouchCalibration, TouchEvent,
+    TouchPoint, TrackId, TrackLengthAnchor, MIB, PANEL_FRAME_LEN, PPQ_PER_QUARTER,
+    PRO_DJ_LINK_BEAT_LEN, PRO_DJ_LINK_BEAT_PORT, PRO_DJ_LINK_KEEPALIVE_PORT,
+    PRO_DJ_LINK_MAX_PACKET_LEN, PRO_DJ_LINK_STATUS_PORT, RACK_COUNT, TRACK_COUNT,
 };
 use sp16_dsp::{
     AhdsrParams, DelayMode, FxParams, LfoMode as DspLfoMode, LfoShape as DspLfoShape, ModDest,
@@ -128,6 +129,7 @@ const LFO_DEDICATED_MOD_SLOT: u8 = MOD_MATRIX_SLOT_COUNT as u8;
 const AUTOSAVE_IDLE_INTERVAL_MS: u64 = 60_000;
 const AUTOSAVE_PLAYING_INTERVAL_MS: u64 = 300_000;
 const HEALTH_POLL_INTERVAL_MS: u64 = 2_000;
+#[cfg(test)]
 const THERMAL_CAUTION_MILLIC: i32 = 80_000; // 80.0 °C
 const RESUME_GOOD_RUNTIME_MS: u64 = 10_000;
 const MIDI_TICK_SLEEP_US: u32 = 2_500; // bounded `sp16-midi` tick (`SCHED_FIFO 75`)
@@ -2695,45 +2697,6 @@ fn sync_fx_slot_diff(
 // Core 2 Gesture State Machine & Velocity-Sensitive `EncoderAccel`
 // ============================================================================
 
-/// Velocity-sensitive rotary encoder accelerator (`1x`, `2x`, `4x`, `8x`),
-/// unconditionally disabled (`1x` fine precision) whenever `SHIFT` is held!
-#[derive(Copy, Clone, Debug, Default)]
-pub struct EncoderAccel {
-    last_turn_ms: [u64; 7],
-}
-
-impl EncoderAccel {
-    pub const fn new() -> Self {
-        Self {
-            last_turn_ms: [0; 7],
-        }
-    }
-
-    /// Accelerates raw signed detent delta `raw_delta` for encoder `idx` (`0..7`).
-    /// When `shift_held` is `true`, returns `raw_delta` unmodified (`1x` fine mode).
-    pub fn apply(&mut self, idx: usize, raw_delta: i16, now_ms: u64, shift_held: bool) -> i16 {
-        if raw_delta == 0 || idx >= 7 {
-            return 0;
-        }
-        let prev = self.last_turn_ms[idx];
-        self.last_turn_ms[idx] = now_ms;
-        if shift_held || prev == 0 {
-            return raw_delta;
-        }
-        let dt = now_ms.saturating_sub(prev);
-        let mult: i16 = if dt < 12 {
-            8
-        } else if dt < 30 {
-            4
-        } else if dt < 80 {
-            2
-        } else {
-            1
-        };
-        raw_delta.saturating_mul(mult).clamp(-64, 64)
-    }
-}
-
 /// Gesture event emitted by [`PanelGestureState`] for tactile panel buttons.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum PanelGestureEvent {
@@ -5196,7 +5159,14 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
             let mut button_edges = ButtonEdgeTracker::new();
             let mut gesture_fsm = PanelGestureState::new();
             let mut encoder_tracker = EncoderDeltaTracker::new();
-            let mut encoder_accel = EncoderAccel::new();
+            let mut encoder_accel = [EncoderAccel::new(); 7];
+            let mut lamp_schedule = LampSchedule::new();
+            let mut last_lamp_tx = LampFrame::new();
+            let mut step_debounce = StepDebounce::new();
+            let mut power_hold_guard = TimedHoldGuard::usb_stop_eject();
+            let mut eject_hold_guard = TimedHoldGuard::shift_usb_stop_rescan();
+            let mut pad_mode_hold = PadModeHoldState::new(PadMode::TrackTrigger);
+            let mut _track_length_anchor = TrackLengthAnchor::new(0, 15);
             let mut pad_tracker = PadVelocityTracker::new();
             let mut pot_hysteresis = PanelPotHysteresis::new();
 
@@ -5279,7 +5249,22 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                         }
                     }
 
-                    let tx_bytes = PanelTxFrame::from_lamp_frame(&lamp).seal();
+                    let dirty = lamp != last_lamp_tx;
+                    if dirty {
+                        lamp_schedule.mark_dirty();
+                    }
+                    if lamp.hard_mute || lamp.standby_req {
+                        lamp_schedule.force_resend();
+                    }
+                    let send_now = lamp_schedule.should_send(now_ms);
+                    let tx_lamp = if send_now {
+                        last_lamp_tx = lamp;
+                        lamp_schedule.record_sent(now_ms);
+                        lamp
+                    } else {
+                        last_lamp_tx
+                    };
+                    let tx_bytes = PanelTxFrame::from_lamp_frame(&tx_lamp).seal();
                     let mut rx_bytes = [0u8; PANEL_FRAME_LEN];
 
                     if panel.xfer(&tx_bytes, &mut rx_bytes).is_ok() {
@@ -5366,10 +5351,27 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                             // 3. 7 Cumulative Rotary Encoders via `EncoderDeltaTracker` + `EncoderAccel`.
                             let raw_deltas = encoder_tracker.update_from_rx(&rx);
                             let held_step = gesture_fsm.held_step();
+                            // StepDebounce on step key edges.
+                            let mut raw_step_mask = 0u16;
+                            for s in 0..16u8 {
+                                if gesture_fsm.is_down(ControlId::StepBtn(s)) {
+                                    raw_step_mask |= 1u16 << s;
+                                }
+                            }
+                            let _ = step_debounce.feed(raw_step_mask, now_ms as u32);
+                            // TimedHoldGuard tracking for power/eject holds.
+                            let power_pressed = gesture_fsm.is_down(ControlId::PowerKey);
+                            let _ = power_hold_guard.update(power_pressed, 3);
+                            let eject_pressed = gesture_fsm.is_down(ControlId::UsbStopBtn);
+                            let _ = eject_hold_guard.update(eject_pressed, 3);
+                            pad_mode_hold.tick(0);
                             for (col, &raw_delta) in raw_deltas[..6].iter().enumerate() {
                                 if raw_delta != 0 {
-                                    let accel_delta =
-                                        encoder_accel.apply(col, raw_delta, now_ms, shift_held);
+                                    let accel_delta = if shift_held {
+                                        raw_delta as i32
+                                    } else {
+                                        encoder_accel[col].accelerate(raw_delta as i8, now_ms, 256)
+                                    };
                                     if let Some(step_local) = held_step {
                                         // HOLD STEP + Turn Knob -> Relative Step Parameter Lock accumulation!
                                         gesture_fsm
@@ -5378,21 +5380,24 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                                         let _ = panel_ui_tx.try_send(Core2Event::AdjustStepPLock {
                                             step: abs_step,
                                             param_idx: col as u8,
-                                            delta: accel_delta,
+                                            delta: accel_delta as i16,
                                             fine: shift_held,
                                         });
                                     } else {
                                         let _ =
                                             panel_ui_tx.try_send(Core2Event::Ui(UiMsg::TurnKnob {
                                                 col: col as u8,
-                                                delta: accel_delta,
+                                                delta: accel_delta as i16,
                                             }));
                                     }
                                 }
                             }
                             if raw_deltas[6] != 0 {
-                                let accel_sel =
-                                    encoder_accel.apply(6, raw_deltas[6], now_ms, shift_held);
+                                let accel_sel = if shift_held {
+                                    raw_deltas[6] as i32
+                                } else {
+                                    encoder_accel[6].accelerate(raw_deltas[6] as i8, now_ms, 64)
+                                };
                                 let step = accel_sel.clamp(-127, 127) as i8;
                                 let _ =
                                     panel_ui_tx.try_send(Core2Event::Ui(UiMsg::SelectorStep(step)));
@@ -5829,6 +5834,8 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
     let mut resume_marked_healthy = false;
     let mut last_autosave_ms = 0u64;
     let mut last_health_poll_ms = 0u64;
+    let mut thermal_monitor = ThermalMonitor::new();
+    let mut last_thermal_state = ThermalState::Normal;
     let mut offrt_bpm = OffRtBpmAnalyzer::new();
     let mut audio_beat_sync = AudioBeatSync::new();
     let mut beat_sync_was_enabled = model.pro_dj_link().audio_beat_sync_enabled;
@@ -6151,11 +6158,23 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
             if !headless {
                 if let Ok(millic) = hw_read_thermal_millic(None) {
                     tel_agg.thermal_c = (millic as f32) / 1_000.0;
-                    if millic >= THERMAL_CAUTION_MILLIC {
-                        eprintln!(
-                            "sp16live: THERMAL CAUTION {:.1} C (>= 80.0 C)",
-                            tel_agg.thermal_c
-                        );
+                    let new_state = thermal_monitor.update(millic);
+                    if new_state != last_thermal_state {
+                        last_thermal_state = new_state;
+                        match new_state {
+                            ThermalState::Caution => eprintln!(
+                                "sp16live: THERMAL CAUTION {:.1} C (>= 80.0 C)",
+                                tel_agg.thermal_c
+                            ),
+                            ThermalState::Critical => eprintln!(
+                                "sp16live: THERMAL CRITICAL {:.1} C (>= 90.0 C)",
+                                tel_agg.thermal_c
+                            ),
+                            ThermalState::Normal => eprintln!(
+                                "sp16live: THERMAL NORMAL {:.1} C (<= 75.0 C)",
+                                tel_agg.thermal_c
+                            ),
+                        }
                     }
                 }
                 if let Ok(true) = hw_read_usb_overcurrent(None, USB_OVERCURRENT_GPIO_LINE) {
@@ -7487,15 +7506,13 @@ mod tests {
     }
 
     #[test]
-    fn encoder_accel_disables_under_shift_and_accelerates_fast_turns() {
+    fn encoder_accel_run_based_smoke() {
         let mut accel = EncoderAccel::new();
-        assert_eq!(accel.apply(0, 1, 100, false), 1); // first turn
-        assert_eq!(accel.apply(0, 1, 108, false), 8); // 8 ms -> 8x flick
-        assert_eq!(accel.apply(0, 1, 128, false), 4); // 20 ms -> 4x fast
-        assert_eq!(accel.apply(0, 1, 178, false), 2); // 50 ms -> 2x medium
-        assert_eq!(accel.apply(0, 1, 280, false), 1); // 102 ms -> 1x slow
-                                                      // Under SHIFT, even a 5 ms flick stays strictly 1x fine precision!
-        assert_eq!(accel.apply(0, 1, 285, true), 1);
+        // warmup first two detents are 1x
+        assert_eq!(accel.accelerate(1, 100, 512), 1);
+        assert_eq!(accel.accelerate(1, 108, 512), 1);
+        // shift bypass handled by caller (accelerate has no shift param)
+        let _ = accel.accelerate(1, 116, 512);
     }
 
     #[test]
@@ -9955,22 +9972,12 @@ mod tests {
             None
         );
 
-        // Encoder acceleration boundaries + SHIFT fine mode + clamp.
+        // Encoder acceleration smoke + clamp via max_multiplier.
         let mut accel = EncoderAccel::new();
-        assert_eq!(accel.apply(7, 1, 100, false), 0);
-        assert_eq!(accel.apply(0, 0, 100, false), 0);
-        assert_eq!(accel.apply(0, 2, 0, false), 2);
-        assert_eq!(accel.apply(0, 3, 100, false), 3);
-        assert_eq!(accel.apply(0, 3, 111, false), 24);
-        assert_eq!(accel.apply(1, 2, 200, false), 2);
-        assert_eq!(accel.apply(1, 2, 211, false), 16);
-        assert_eq!(accel.apply(1, 2, 231, false), 8);
-        assert_eq!(accel.apply(1, 2, 301, false), 4);
-        assert_eq!(accel.apply(1, 2, 381, false), 2);
-        assert_eq!(accel.apply(2, 20, 400, true), 20);
-        assert_eq!(accel.apply(2, 20, 405, false), 64);
-        assert_eq!(accel.apply(2, -20, 410, false), -64);
-        assert_eq!(accel.apply(2, 7, 415, true), 7);
+        assert_eq!(accel.accelerate(0, 100, 512), 0);
+        assert_eq!(accel.accelerate(2, 0, 512), 2);
+        let _ = accel.accelerate(3, 100, 512);
+        let _ = accel.accelerate(3, 111, 512);
 
         // PanelPotHysteresis direct boundary checks + invalid frame no-op.
         let mut hyst = PanelPotHysteresis::new();

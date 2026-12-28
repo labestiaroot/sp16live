@@ -408,6 +408,12 @@ impl Dsx1128Debouncer {
                 self.jump_count = 0;
                 self.last_raw = Some(raw);
                 let pt = self.calibration.map(raw);
+                if let Some(prev) = self.last_point {
+                    if pt.x.abs_diff(prev.x) <= 2 && pt.y.abs_diff(prev.y) <= 2 {
+                        self.last_point = Some(pt);
+                        return TouchEvent::None;
+                    }
+                }
                 self.last_point = Some(pt);
                 return TouchEvent::Move(pt);
             }
@@ -416,6 +422,12 @@ impl Dsx1128Debouncer {
 
         self.last_raw = Some(raw);
         let pt = self.calibration.map(raw);
+        if let Some(prev) = self.last_point {
+            if pt.x.abs_diff(prev.x) <= 2 && pt.y.abs_diff(prev.y) <= 2 {
+                self.last_point = Some(pt);
+                return TouchEvent::None;
+            }
+        }
         self.last_point = Some(pt);
         TouchEvent::Move(pt)
     }
@@ -579,10 +591,7 @@ mod tests {
         // Transient 1-frame idle bounce does not emit Up.
         assert_eq!(db.process(RawTouchSample::IDLE), TouchEvent::None);
         assert!(db.is_pressed());
-        assert!(matches!(
-            db.process(RawTouchSample::new(526, 483)),
-            TouchEvent::Move(_)
-        ));
+        assert_eq!(db.process(RawTouchSample::new(526, 483)), TouchEvent::None);
 
         // 4 consecutive idle frames emit Up.
         assert_eq!(db.process(RawTouchSample::IDLE), TouchEvent::None);
@@ -614,5 +623,20 @@ mod tests {
             db.process(RawTouchSample::new(520, 210)),
             TouchEvent::Move(_)
         ));
+    }
+
+    #[test]
+    fn dsx1128_debouncer_suppresses_2px_jitter_while_held() {
+        let mut db = Dsx1128Debouncer::default();
+        for _ in 0..DEBOUNCE_SAMPLES {
+            let _ = db.process(RawTouchSample::new(506, 477));
+        }
+        assert!(db.is_pressed());
+        let first = db.process(RawTouchSample::new(507, 478));
+        // small jitter <= 2px suppressed
+        assert_eq!(first, TouchEvent::None);
+        // larger move emits
+        let mv = db.process(RawTouchSample::new(520, 490));
+        assert!(matches!(mv, TouchEvent::Move(_)));
     }
 }

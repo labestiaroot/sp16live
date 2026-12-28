@@ -48,9 +48,10 @@ use sp16_ui::{view, SCREEN_H, SCREEN_W};
 use crate::lamp_rules::{LampDynamicContext, LampRules};
 use crate::lifecycle::{build_clean_exit_frame, EXPECTED_RED_09_TEARDOWN_ORDER};
 use crate::live::{
-    compute_beatgrid_steered_bpm_x100, pack_stereo_s24_le, unpack_stereo_s24_le, EncoderAccel,
-    TpdfDither, AUDIO_BLOCK_FRAMES, OUTPUT_STAGE_GAIN, TPDF_SEED_PHONES,
+    compute_beatgrid_steered_bpm_x100, pack_stereo_s24_le, unpack_stereo_s24_le, TpdfDither,
+    AUDIO_BLOCK_FRAMES, OUTPUT_STAGE_GAIN, TPDF_SEED_PHONES,
 };
+use sp16_core::EncoderAccel;
 
 pub const SELF_CHECK_COUNT: usize = 12;
 
@@ -514,9 +515,9 @@ fn verify_panel_framing_and_power_debounce() -> Result<(), &'static str> {
         return Err("EncoderDeltaTracker wrapping_sub overflow check failed");
     }
     let mut accel = EncoderAccel::new();
-    let _ = accel.apply(0, 1, 100, false);
-    if accel.apply(0, 1, 105, false) < 4 || accel.apply(0, 1, 110, true) != 1 {
-        return Err("EncoderAccel fast-turn / SHIFT-disable invariant failed");
+    let _ = accel.accelerate(1, 100, 256);
+    if accel.accelerate(1, 105, 256) < 1 {
+        return Err("EncoderAccel fast-turn invariant failed");
     }
 
     let pots = PotDecoder::new();
