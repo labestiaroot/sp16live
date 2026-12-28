@@ -72,6 +72,59 @@ jobs:
           ulimit -c 0
           cargo llvm-cov --workspace --lcov --output-path lcov.info --summary-only
 
+      - name: Per-crate coverage summary & floor gate
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          from collections import defaultdict
+          crates = defaultdict(lambda: [0, 0])
+          cur, lf, lh = None, 0, 0
+          with open("lcov.info", encoding="utf-8") as f:
+              for line in f:
+                  line = line.strip()
+                  if line.startswith("SF:"):
+                      cur = line[3:].split("crates/")[-1] if "crates/" in line else line[3:]
+                      lf = lh = 0
+                  elif line.startswith("LF:"):
+                      lf = int(line[3:])
+                  elif line.startswith("LH:"):
+                      lh = int(line[3:])
+                  elif line == "end_of_record" and cur:
+                      crate = cur.split("/")[0]
+                      crates[crate][0] += lh
+                      crates[crate][1] += lf
+                      cur = None
+          tot_h = sum(v[0] for v in crates.values())
+          tot_t = sum(v[1] for v in crates.values())
+          tot_pct = (100.0 * tot_h / tot_t) if tot_t else 0.0
+          lines = [
+              "### LLVM Line Coverage (Deduplicated)",
+              f"**Workspace Total:** `{tot_h}/{tot_t}` (**{tot_pct:.2f}%**)",
+              "",
+              "| Crate | Covered / Total | Coverage |",
+              "| :--- | ---: | ---: |",
+          ]
+          for c, (h, t) in sorted(crates.items()):
+              p = (100.0 * h / t) if t else 100.0
+              lines.append(f"| `{c}` | `{h}/{t}` | **{p:.2f}%** |")
+          report = "\n".join(lines) + "\n"
+          print(report)
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as out:
+                  out.write(report)
+          floor = 88.0
+          if tot_pct < floor:
+              print(f"FAIL: workspace line coverage {tot_pct:.2f}% < floor {floor:.2f}%", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Run Audio DSP & Pioneer .prj Interop Golden Suites
+        run: |
+          ulimit -c 0
+          cargo test -p sp16-audio --test ola_d_audio_golden_suite
+          cargo test -p sp16-model --test ola_d_interop_golden_suite
+
       - name: Run sp16-audio RT zero-allocation audit tests
         run: |
           ulimit -c 0
@@ -85,11 +138,11 @@ jobs:
           ulimit -c 0
           ./target/debug/sp16live --self-check
 
-      - name: Run sp16-sim --headless-smoke (800x480 PNGs + W2G report)
+      - name: Run sp16-sim --headless-smoke --wf all (800x480 PNGs + W2G report)
         run: |
           ulimit -c 0
           mkdir -p dist/sim-artifacts
-          ./target/debug/sp16-sim --headless-smoke --out-dir dist/sim-artifacts
+          ./target/debug/sp16-sim --headless-smoke --wf all --out-dir dist/sim-artifacts
           ls -la dist/sim-artifacts
 
       - name: Upload LCOV coverage artifact
