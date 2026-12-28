@@ -338,16 +338,22 @@ struct RackDspUnit {
     // Track & Rack scratch buffers.
     track_l: [f32; BLOCK_FRAMES],
     track_r: [f32; BLOCK_FRAMES],
+    track_pre_l: [f32; BLOCK_FRAMES],
+    track_pre_r: [f32; BLOCK_FRAMES],
     sc_l: [f32; BLOCK_FRAMES],
     sc_r: [f32; BLOCK_FRAMES],
     sc_sources_scratch: [SidechainNode; MAX_SIDECHAIN_SOURCES_PER_NODE],
     track_taps: [Block64Stereo; TRACK_COUNT],
+    track_taps_pre: [Block64Stereo; TRACK_COUNT],
+    track_taps_postinsert: [Block64Stereo; TRACK_COUNT],
     track_vus: [VuMeter; TRACK_COUNT],
     local_send_a_l: [f32; BLOCK_FRAMES],
     local_send_a_r: [f32; BLOCK_FRAMES],
     local_send_b_l: [f32; BLOCK_FRAMES],
     local_send_b_r: [f32; BLOCK_FRAMES],
     local_direct: LocalDirectOutputs,
+    send_a_post: bool,
+    send_b_post: bool,
     // Track-owned Prophet-6 staging slot (non-None only for the 1 track owning Prophet-6).
     p6_track_idx: Option<u8>,
     p6_track_l: [f32; BLOCK_FRAMES],
@@ -388,16 +394,22 @@ impl RackDspUnit {
             fx: alloc_bus_fx_slots(RACK_FX_SLOTS),
             track_l: [0.0; BLOCK_FRAMES],
             track_r: [0.0; BLOCK_FRAMES],
+            track_pre_l: [0.0; BLOCK_FRAMES],
+            track_pre_r: [0.0; BLOCK_FRAMES],
             sc_l: [0.0; BLOCK_FRAMES],
             sc_r: [0.0; BLOCK_FRAMES],
             sc_sources_scratch: [SidechainNode::Master; MAX_SIDECHAIN_SOURCES_PER_NODE],
             track_taps: [Block64Stereo::silent(); TRACK_COUNT],
+            track_taps_pre: [Block64Stereo::silent(); TRACK_COUNT],
+            track_taps_postinsert: [Block64Stereo::silent(); TRACK_COUNT],
             track_vus: [VuMeter::SILENT; TRACK_COUNT],
             local_send_a_l: [0.0; BLOCK_FRAMES],
             local_send_a_r: [0.0; BLOCK_FRAMES],
             local_send_b_l: [0.0; BLOCK_FRAMES],
             local_send_b_r: [0.0; BLOCK_FRAMES],
             local_direct: LocalDirectOutputs::silent(),
+            send_a_post: true,
+            send_b_post: true,
             p6_track_idx: None,
             p6_track_l: [0.0; BLOCK_FRAMES],
             p6_track_r: [0.0; BLOCK_FRAMES],
@@ -419,7 +431,9 @@ impl RackDspUnit {
         &mut self,
         has_sidechain: bool,
         sc_graph: Option<&SidechainGraph>,
-        global_sc_taps: Option<&[Block64Stereo]>,
+        global_sc_taps_post: Option<&[Block64Stereo]>,
+        global_sc_taps_pre: Option<&[Block64Stereo]>,
+        global_sc_taps_postinsert: Option<&[Block64Stereo]>,
         bus_delay_pool: &DelayBufferPool,
         clap_pool: &ClapHostPool,
         bpm: f32,
@@ -429,8 +443,20 @@ impl RackDspUnit {
         focused_rack_fx_slot: Option<u8>,
     ) {
         let rack_has_sc =
-            if let (true, Some(graph), Some(taps)) = (has_sidechain, sc_graph, global_sc_taps) {
-                self.fill_sidechain_key(SidechainNode::Rack(self.rack_id), graph, taps)
+            if let (true, Some(graph), Some(taps_post), Some(taps_pre), Some(taps_postinsert)) = (
+                has_sidechain,
+                sc_graph,
+                global_sc_taps_post,
+                global_sc_taps_pre,
+                global_sc_taps_postinsert,
+            ) {
+                self.fill_sidechain_key(
+                    SidechainNode::Rack(self.rack_id),
+                    graph,
+                    taps_post,
+                    taps_pre,
+                    taps_postinsert,
+                )
             } else {
                 false
             };
@@ -485,7 +511,9 @@ impl RackDspUnit {
         &mut self,
         dst: SidechainNode,
         graph: &SidechainGraph,
-        global_taps: &[Block64Stereo],
+        global_taps_post: &[Block64Stereo],
+        global_taps_pre: &[Block64Stereo],
+        global_taps_postinsert: &[Block64Stereo],
     ) -> bool {
         if graph.edge_count() == 0 {
             return false;
@@ -498,9 +526,13 @@ impl RackDspUnit {
         self.sc_r.fill(0.0);
         for i in 0..n {
             let src = self.sc_sources_scratch[i];
-            // ALWAYS read the previous-block snapshot for cross-track sidechain sources so
-            // track-1 -> track-2 and track-2 -> track-1 have identical (order-independent) latency.
-            let tap = &global_taps[src.index()];
+            let tap_point = graph.tap_for(src, dst);
+            let taps = match tap_point {
+                sp16_dsp::SidechainTapPoint::PreFader => global_taps_pre,
+                sp16_dsp::SidechainTapPoint::PostInsert => global_taps_postinsert,
+                sp16_dsp::SidechainTapPoint::PostFader => global_taps_post,
+            };
+            let tap = &taps[src.index()];
             mix_add_gain(&mut self.sc_l, &tap.left, 1.0);
             mix_add_gain(&mut self.sc_r, &tap.right, 1.0);
         }
@@ -521,6 +553,8 @@ struct RackParallelTask {
     mod_matrix_ref: ScopedReadPtr<ModMatrixGrid>,
     sidechain_ref: ScopedReadPtr<SidechainGraph>,
     sidechain_taps_ref: ScopedReadPtr<[Block64Stereo]>,
+    sidechain_taps_pre_ref: ScopedReadPtr<[Block64Stereo]>,
+    sidechain_taps_postinsert_ref: ScopedReadPtr<[Block64Stereo]>,
     // Block-scoped atomic scalar parameters (zero locks).
     bpm_bits: AtomicU32,
     beat_phase_bits: AtomicU32,
@@ -536,6 +570,8 @@ struct RackParallelTask {
     focused_fx_slot: AtomicU8,
     total_mod_evals: AtomicU64,
     active_p6_track_rack: AtomicU16, // 0xFFFF = none, else (r << 8) | t
+    send_a_post: AtomicBool,
+    send_b_post: AtomicBool,
 }
 
 impl RackParallelTask {
@@ -559,6 +595,8 @@ impl RackParallelTask {
             mod_matrix_ref: ScopedReadPtr::null(),
             sidechain_ref: ScopedReadPtr::null(),
             sidechain_taps_ref: ScopedReadPtr::null_slice(),
+            sidechain_taps_pre_ref: ScopedReadPtr::null_slice(),
+            sidechain_taps_postinsert_ref: ScopedReadPtr::null_slice(),
             bpm_bits: AtomicU32::new(120.0f32.to_bits()),
             beat_phase_bits: AtomicU32::new(0.0f32.to_bits()),
             transport_playing: AtomicBool::new(false),
@@ -571,6 +609,8 @@ impl RackParallelTask {
             focused_fx_slot: AtomicU8::new(0),
             total_mod_evals: AtomicU64::new(0),
             active_p6_track_rack: AtomicU16::new(0xFFFF),
+            send_a_post: AtomicBool::new(true),
+            send_b_post: AtomicBool::new(true),
         }
     }
 }
@@ -592,6 +632,8 @@ impl ForkJoinTask for RackParallelTask {
         let transport_beats = f64::from_bits(self.transport_beats_bits.load(Ordering::Acquire));
         let is_focused_rack = usize::from(self.focused_rack_idx.load(Ordering::Acquire)) == r;
         let has_sc = self.has_sidechain_edges.load(Ordering::Acquire);
+        let send_a_post = self.send_a_post.load(Ordering::Acquire);
+        let send_b_post = self.send_b_post.load(Ordering::Acquire);
 
         let f_tag = self.focused_fx_tag.load(Ordering::Acquire);
         let f_rack = self.focused_fx_rack.load(Ordering::Acquire);
@@ -617,384 +659,597 @@ impl ForkJoinTask for RackParallelTask {
         unit.last_eq_spectrum = None;
         unit.focused_visual = None;
         unit.p6_track_idx = p6_track_in_this_rack;
+        unit.send_a_post = send_a_post;
+        unit.send_b_post = send_b_post;
 
         let _ = self.samples_ref.with_ref(|samples| {
             let _ = self.mod_matrix_ref.with_ref(|mod_matrix| {
                 let _ = self.sidechain_ref.with_ref(|sc_graph| {
-                    let _ = self.sidechain_taps_ref.with_slice(|global_sc_taps| {
-                        for t in 0..TRACK_COUNT {
-                            let track_id = TrackId::clamped(t as u8);
-                            let tcfg = unit.tracks_cfg[t];
+                    let _ = self.sidechain_taps_ref.with_slice(|global_sc_taps_post| {
+                        let _ = self
+                            .sidechain_taps_pre_ref
+                            .with_slice(|global_sc_taps_pre| {
+                                let _ = self.sidechain_taps_postinsert_ref.with_slice(
+                                    |global_sc_taps_postinsert| {
+                                        for t in 0..TRACK_COUNT {
+                                            let track_id = TrackId::clamped(t as u8);
+                                            let tcfg = unit.tracks_cfg[t];
 
-                            // Advance live per-track 8-shape tempo-synced LFOs cleanly.
-                            let (
-                                lfo1_val,
-                                lfo2_val,
-                                manual_override,
-                                manual_inputs,
-                                last_velocity,
-                                touch_strip,
-                            ) = {
-                                let lm = &mut unit.live_mods[t];
-                                lm.lfo1.set_bpm(bpm);
-                                lm.lfo2.set_bpm(bpm);
-                                let mut v1 = 0.0f32;
-                                let mut v2 = 0.0f32;
-                                for _ in 0..BLOCK_FRAMES {
-                                    v1 = lm.lfo1.next_sample();
-                                    v2 = lm.lfo2.next_sample();
-                                }
-                                (
-                                    v1,
-                                    v2,
-                                    lm.manual_override,
-                                    lm.manual_inputs,
-                                    lm.last_velocity,
-                                    lm.touch_strip,
-                                )
-                            };
+                                            // Advance live per-track 8-shape tempo-synced LFOs cleanly.
+                                            let (
+                                                lfo1_val,
+                                                lfo2_val,
+                                                manual_override,
+                                                manual_inputs,
+                                                last_velocity,
+                                                touch_strip,
+                                            ) = {
+                                                let lm = &mut unit.live_mods[t];
+                                                lm.lfo1.set_bpm(bpm);
+                                                lm.lfo2.set_bpm(bpm);
+                                                let mut v1 = 0.0f32;
+                                                let mut v2 = 0.0f32;
+                                                for _ in 0..BLOCK_FRAMES {
+                                                    v1 = lm.lfo1.next_sample();
+                                                    v2 = lm.lfo2.next_sample();
+                                                }
+                                                (
+                                                    v1,
+                                                    v2,
+                                                    lm.manual_override,
+                                                    lm.manual_inputs,
+                                                    lm.last_velocity,
+                                                    lm.touch_strip,
+                                                )
+                                            };
 
-                            // Sparse 2D ModMatrix evaluation (O(1) skip when active_mask == 0!).
-                            let mod_mask = mod_matrix.active_mask(rack_id, track_id);
-                            let mut fx_mod_deltas = [[0.0f32; 6]; TRACK_FX_SLOTS];
-                            let mut has_fx_mod = false;
+                                            // Sparse 2D ModMatrix evaluation (O(1) skip when active_mask == 0!).
+                                            let mod_mask =
+                                                mod_matrix.active_mask(rack_id, track_id);
+                                            let mut fx_mod_deltas = [[0.0f32; 6]; TRACK_FX_SLOTS];
+                                            let mut has_fx_mod = false;
 
-                            let (eff_gain, eff_pan, eff_send_a, eff_send_b) = if mod_mask != 0 {
-                                let inputs = if manual_override {
-                                    manual_inputs
-                                } else {
-                                    // Compute live max AHDSR envelope across active voices on this track.
-                                    let mut env_lvl = 0.0f32;
-                                    for v in unit.staged_voices.iter().take(unit.staged_voice_count)
-                                    {
-                                        if v.active && v.track == track_id {
-                                            let el = scrub_f32(v.env.current_level());
-                                            if el > env_lvl {
-                                                env_lvl = el;
+                                            let (eff_gain, eff_pan, eff_send_a, eff_send_b) =
+                                                if mod_mask != 0 {
+                                                    let inputs = if manual_override {
+                                                        manual_inputs
+                                                    } else {
+                                                        // Compute live max AHDSR envelope across active voices on this track.
+                                                        let mut env_lvl = 0.0f32;
+                                                        for v in unit
+                                                            .staged_voices
+                                                            .iter()
+                                                            .take(unit.staged_voice_count)
+                                                        {
+                                                            if v.active && v.track == track_id {
+                                                                let el = scrub_f32(
+                                                                    v.env.current_level(),
+                                                                );
+                                                                if el > env_lvl {
+                                                                    env_lvl = el;
+                                                                }
+                                                            }
+                                                        }
+                                                        ModSourcesInput {
+                                                            lfo1: lfo1_val,
+                                                            lfo2: lfo2_val,
+                                                            ahdsr: env_lvl,
+                                                            velocity: last_velocity,
+                                                            touch_strip,
+                                                            macro1: manual_inputs.macro1,
+                                                            macro2: manual_inputs.macro2,
+                                                            macro3: manual_inputs.macro3,
+                                                            pitch_bend: 0.0,
+                                                            motion: 0.0,
+                                                            ribbon: 0.0,
+                                                        }
+                                                    };
+
+                                                    let mods = mod_matrix
+                                                        .evaluate_track(rack_id, track_id, &inputs);
+                                                    unit.last_mod_eval[t] = mods;
+                                                    unit.mod_evals_this_block =
+                                                        unit.mod_evals_this_block.saturating_add(1);
+
+                                                    // Apply cutoff/resonance/pitch modulation to staged voices (varispeed + stretched).
+                                                    if mods.cutoff != 0.0
+                                                        || mods.resonance != 0.0
+                                                        || mods.pitch != 0.0
+                                                    {
+                                                        let mod_cutoff =
+                                                            (scrub_f32(tcfg.filter_cutoff_hz)
+                                                                * 2.0_f32.powf(
+                                                                    scrub_f32(mods.cutoff)
+                                                                        .clamp(-1.0, 1.0)
+                                                                        * 4.0,
+                                                                ))
+                                                            .clamp(20.0, 20_000.0);
+                                                        let mod_res =
+                                                            (scrub_f32(tcfg.filter_resonance)
+                                                                + scrub_f32(mods.resonance) * 0.5)
+                                                                .clamp(0.0, 0.98);
+                                                        let mod_pitch =
+                                                            (scrub_f32(tcfg.pitch_semitones)
+                                                                + scrub_f32(mods.pitch) * 12.0)
+                                                                .clamp(-48.0, 48.0);
+                                                        let mod_pitch_total = scrub_f32(
+                                                            mod_pitch + tcfg.fine_cents * 0.01,
+                                                        );
+                                                        for v in unit
+                                                            .staged_voices
+                                                            .iter_mut()
+                                                            .take(unit.staged_voice_count)
+                                                        {
+                                                            if v.active && v.track == track_id {
+                                                                if mods.cutoff != 0.0
+                                                                    || mods.resonance != 0.0
+                                                                {
+                                                                    v.filter_l.set_params(
+                                                                        tcfg.filter_mode,
+                                                                        mod_cutoff,
+                                                                        mod_res,
+                                                                    );
+                                                                    v.filter_r.set_params(
+                                                                        tcfg.filter_mode,
+                                                                        mod_cutoff,
+                                                                        mod_res,
+                                                                    );
+                                                                }
+                                                                if mods.pitch != 0.0 {
+                                                                    v.sampler.set_pitch(
+                                                                        mod_pitch,
+                                                                        tcfg.fine_cents,
+                                                                    );
+                                                                    if v.stretch_mode
+                                                                        != StretchMode::Off
+                                                                    {
+                                                                        if let Some(st_slot) =
+                                                                            v.stretch_slot
+                                                                        {
+                                                                            self.stretchers
+                                                                                .set_slot_pitch(
+                                                                                    v.stretch_mode,
+                                                                                    st_slot,
+                                                                                    mod_pitch_total,
+                                                                                );
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+
+                                                    for (slot, slot_deltas) in fx_mod_deltas
+                                                        .iter_mut()
+                                                        .enumerate()
+                                                        .take(TRACK_FX_SLOTS)
+                                                    {
+                                                        let base = slot * 6;
+                                                        for (k, dst_d) in
+                                                            slot_deltas.iter_mut().enumerate()
+                                                        {
+                                                            let d = mods.fx_params[base + k];
+                                                            if d != 0.0 {
+                                                                *dst_d = d;
+                                                                has_fx_mod = true;
+                                                            }
+                                                        }
+                                                    }
+
+                                                    (
+                                                        clean_gain(tcfg.gain + mods.level, 2.0),
+                                                        clean_pan(tcfg.pan + mods.pan),
+                                                        clean_gain(tcfg.send_a + mods.send_a, 1.0),
+                                                        clean_gain(tcfg.send_b + mods.send_b, 1.0),
+                                                    )
+                                                } else {
+                                                    unit.last_mod_eval[t] = ModEvalOutput::ZERO;
+                                                    (tcfg.gain, tcfg.pan, tcfg.send_a, tcfg.send_b)
+                                                };
+
+                                            let (tgl, tgr) = stereo_pan_gains(eff_gain, eff_pan);
+                                            let (pgl, pgr) = stereo_pan_gains(1.0, eff_pan);
+
+                                            unit.track_l.fill(0.0);
+                                            unit.track_r.fill(0.0);
+                                            unit.track_pre_l.fill(0.0);
+                                            unit.track_pre_r.fill(0.0);
+
+                                            // Render staged active voices & dying tails for (rack_id, track_id) into pre-fader buffer.
+                                            let v_count = unit.staged_voice_count;
+                                            for vi in 0..v_count {
+                                                if unit.staged_voices[vi].active
+                                                    && unit.staged_voices[vi].track == track_id
+                                                {
+                                                    let orig_idx =
+                                                        usize::from(unit.staged_voice_orig_idx[vi]);
+                                                    let _ = render_voice_slot_into(
+                                                        &mut unit.staged_voices[vi],
+                                                        orig_idx,
+                                                        samples,
+                                                        &self.stretchers,
+                                                        &mut unit.track_pre_l,
+                                                        &mut unit.track_pre_r,
+                                                        pgl,
+                                                        pgr,
+                                                    );
+                                                }
                                             }
-                                        }
-                                    }
-                                    ModSourcesInput {
-                                        lfo1: lfo1_val,
-                                        lfo2: lfo2_val,
-                                        ahdsr: env_lvl,
-                                        velocity: last_velocity,
-                                        touch_strip,
-                                        macro1: manual_inputs.macro1,
-                                        macro2: manual_inputs.macro2,
-                                        macro3: manual_inputs.macro3,
-                                    }
-                                };
-
-                                let mods = mod_matrix.evaluate_track(rack_id, track_id, &inputs);
-                                unit.last_mod_eval[t] = mods;
-                                unit.mod_evals_this_block =
-                                    unit.mod_evals_this_block.saturating_add(1);
-
-                                // Apply cutoff/resonance/pitch modulation to staged voices (varispeed + stretched).
-                                if mods.cutoff != 0.0 || mods.resonance != 0.0 || mods.pitch != 0.0
-                                {
-                                    let mod_cutoff = (scrub_f32(tcfg.filter_cutoff_hz)
-                                        * 2.0_f32
-                                            .powf(scrub_f32(mods.cutoff).clamp(-1.0, 1.0) * 4.0))
-                                    .clamp(20.0, 20_000.0);
-                                    let mod_res = (scrub_f32(tcfg.filter_resonance)
-                                        + scrub_f32(mods.resonance) * 0.5)
-                                        .clamp(0.0, 0.98);
-                                    let mod_pitch = (scrub_f32(tcfg.pitch_semitones)
-                                        + scrub_f32(mods.pitch) * 12.0)
-                                        .clamp(-48.0, 48.0);
-                                    let mod_pitch_total =
-                                        scrub_f32(mod_pitch + tcfg.fine_cents * 0.01);
-                                    for v in
-                                        unit.staged_voices.iter_mut().take(unit.staged_voice_count)
-                                    {
-                                        if v.active && v.track == track_id {
-                                            if mods.cutoff != 0.0 || mods.resonance != 0.0 {
-                                                v.filter_l.set_params(
-                                                    tcfg.filter_mode,
-                                                    mod_cutoff,
-                                                    mod_res,
-                                                );
-                                                v.filter_r.set_params(
-                                                    tcfg.filter_mode,
-                                                    mod_cutoff,
-                                                    mod_res,
-                                                );
+                                            let t_count = unit.staged_tail_count;
+                                            for ti in 0..t_count {
+                                                if unit.staged_tails[ti].active
+                                                    && unit.staged_tails[ti].track == track_id
+                                                {
+                                                    let _ = render_dying_tail_into(
+                                                        &mut unit.staged_tails[ti],
+                                                        samples,
+                                                        &mut unit.track_pre_l,
+                                                        &mut unit.track_pre_r,
+                                                        pgl,
+                                                        pgr,
+                                                    );
+                                                }
                                             }
-                                            if mods.pitch != 0.0 {
-                                                v.sampler.set_pitch(mod_pitch, tcfg.fine_cents);
-                                                if v.stretch_mode != StretchMode::Off {
-                                                    if let Some(st_slot) = v.stretch_slot {
-                                                        self.stretchers.set_slot_pitch(
-                                                            v.stretch_mode,
-                                                            st_slot,
-                                                            mod_pitch_total,
+                                            // Apply fader gain to produce post-fader track signal.
+                                            for i in 0..BLOCK_FRAMES {
+                                                unit.track_l[i] =
+                                                    scrub_f32(unit.track_pre_l[i] * eff_gain);
+                                                unit.track_r[i] =
+                                                    scrub_f32(unit.track_pre_r[i] * eff_gain);
+                                            }
+
+                                            // Touch-strip vinyl ScratchScrubber overlay when active on this track.
+                                            if unit.scratch_active
+                                                && unit.scratch_track == Some(t as u8)
+                                            {
+                                                if let Some(slot) = tcfg.sample_slot {
+                                                    if let Some(buf) = samples.get(slot) {
+                                                        let mut scr_l = [0.0f32; BLOCK_FRAMES];
+                                                        let mut scr_r = [0.0f32; BLOCK_FRAMES];
+                                                        unit.scratch.process_block(
+                                                            buf.left(),
+                                                            buf.right(),
+                                                            &mut scr_l,
+                                                            &mut scr_r,
+                                                        );
+                                                        mix_add_gain(
+                                                            &mut unit.track_l,
+                                                            &scr_l,
+                                                            tgl,
+                                                        );
+                                                        mix_add_gain(
+                                                            &mut unit.track_r,
+                                                            &scr_r,
+                                                            tgr,
                                                         );
                                                     }
                                                 }
                                             }
-                                        }
-                                    }
-                                }
 
-                                for (slot, slot_deltas) in
-                                    fx_mod_deltas.iter_mut().enumerate().take(TRACK_FX_SLOTS)
-                                {
-                                    let base = slot * 6;
-                                    for (k, dst_d) in slot_deltas.iter_mut().enumerate() {
-                                        let d = mods.fx_params[base + k];
-                                        if d != 0.0 {
-                                            *dst_d = d;
-                                            has_fx_mod = true;
-                                        }
-                                    }
-                                }
-
-                                (
-                                    clean_gain(tcfg.gain + mods.level, 2.0),
-                                    clean_pan(tcfg.pan + mods.pan),
-                                    clean_gain(tcfg.send_a + mods.send_a, 1.0),
-                                    clean_gain(tcfg.send_b + mods.send_b, 1.0),
-                                )
-                            } else {
-                                unit.last_mod_eval[t] = ModEvalOutput::ZERO;
-                                (tcfg.gain, tcfg.pan, tcfg.send_a, tcfg.send_b)
-                            };
-
-                            let (tgl, tgr) = stereo_pan_gains(eff_gain, eff_pan);
-
-                            unit.track_l.fill(0.0);
-                            unit.track_r.fill(0.0);
-
-                            // Render staged active voices & dying tails for (rack_id, track_id).
-                            let v_count = unit.staged_voice_count;
-                            for vi in 0..v_count {
-                                if unit.staged_voices[vi].active
-                                    && unit.staged_voices[vi].track == track_id
-                                {
-                                    let orig_idx = usize::from(unit.staged_voice_orig_idx[vi]);
-                                    let _ = render_voice_slot_into(
-                                        &mut unit.staged_voices[vi],
-                                        orig_idx,
-                                        samples,
-                                        &self.stretchers,
-                                        &mut unit.track_l,
-                                        &mut unit.track_r,
-                                        tgl,
-                                        tgr,
-                                    );
-                                }
-                            }
-                            let t_count = unit.staged_tail_count;
-                            for ti in 0..t_count {
-                                if unit.staged_tails[ti].active
-                                    && unit.staged_tails[ti].track == track_id
-                                {
-                                    let _ = render_dying_tail_into(
-                                        &mut unit.staged_tails[ti],
-                                        samples,
-                                        &mut unit.track_l,
-                                        &mut unit.track_r,
-                                        tgl,
-                                        tgr,
-                                    );
-                                }
-                            }
-
-                            // Touch-strip vinyl ScratchScrubber overlay when active on this track.
-                            if unit.scratch_active && unit.scratch_track == Some(t as u8) {
-                                if let Some(slot) = tcfg.sample_slot {
-                                    if let Some(buf) = samples.get(slot) {
-                                        let mut scr_l = [0.0f32; BLOCK_FRAMES];
-                                        let mut scr_r = [0.0f32; BLOCK_FRAMES];
-                                        unit.scratch.process_block(
-                                            buf.left(),
-                                            buf.right(),
-                                            &mut scr_l,
-                                            &mut scr_r,
-                                        );
-                                        mix_add_gain(&mut unit.track_l, &scr_l, tgl);
-                                        mix_add_gain(&mut unit.track_r, &scr_r, tgr);
-                                    }
-                                }
-                            }
-
-                            // Live Track CLAP Instrument rendering (if bound on this track).
-                            let inst_binding = ClapSlotBinding::TrackInstrument {
-                                rack: rack_id,
-                                track: track_id,
-                            };
-                            let _ = self.clap_pool.with_slot_lockfree(inst_binding, |rt| {
-                                rt.set_transport(
-                                    f64::from(bpm),
-                                    transport_playing,
-                                    transport_beats,
-                                );
-                                let mut cl = [0.0f32; BLOCK_FRAMES];
-                                let mut cr = [0.0f32; BLOCK_FRAMES];
-                                let _ = rt.process_block(&mut cl, &mut cr);
-                                mix_add_gain(&mut unit.track_l, &cl, tgl);
-                                mix_add_gain(&mut unit.track_r, &cr, tgr);
-                            });
-
-                            // Resolve external sidechain key (same-rack or global).
-                            let track_node = SidechainNode::Track {
-                                rack: rack_id,
-                                track: track_id,
-                            };
-                            let track_has_sc = has_sc
-                                && unit.fill_sidechain_key(track_node, sc_graph, global_sc_taps);
-
-                            let capture_slot = if f_tag == 1
-                                && usize::from(f_rack) == r
-                                && usize::from(f_track) == t
-                            {
-                                Some(f_slot)
-                            } else {
-                                None
-                            };
-
-                            // Track Insert FX1 -> FX2 -> FX3 (lock-free, 4s DelayBuffer, tempo-synced).
-                            let (eq_spec, vis_opt) = {
-                                let RackDspUnit {
-                                    track_l,
-                                    track_r,
-                                    sc_l,
-                                    sc_r,
-                                    ..
-                                } = &mut *unit;
-                                let sc = if track_has_sc {
-                                    Some((&*sc_l, &*sc_r))
-                                } else {
-                                    None
-                                };
-                                self.track_fx.process_track_lockfree(
-                                    rack_id,
-                                    track_id,
-                                    track_l,
-                                    track_r,
-                                    sc,
-                                    bpm,
-                                    beat_phase,
-                                    if has_fx_mod {
-                                        Some(&fx_mod_deltas)
-                                    } else {
-                                        None
-                                    },
-                                    capture_slot,
-                                )
-                            };
-                            if let Some(spec) = eq_spec {
-                                unit.last_eq_spectrum = Some(spec);
-                            }
-                            if let Some(vis) = vis_opt {
-                                unit.focused_visual = Some(vis);
-                            }
-
-                            // Track CLAP FX slots (`FX1..FX3`) if any bound on this track.
-                            for s in 0..TRACK_FX_SLOTS as u8 {
-                                if let Some(slot_id) = FxSlotId::new(s) {
-                                    let fx_target = FxSlotTarget::Track {
-                                        rack: rack_id,
-                                        track: track_id,
-                                        slot: slot_id,
-                                    };
-                                    let _ = self.clap_pool.with_slot_lockfree(
-                                        ClapSlotBinding::Fx(fx_target),
-                                        |rt| {
-                                            rt.set_transport(
-                                                f64::from(bpm),
-                                                transport_playing,
-                                                transport_beats,
+                                            // Live Track CLAP Instrument rendering (if bound on this track).
+                                            let inst_binding = ClapSlotBinding::TrackInstrument {
+                                                rack: rack_id,
+                                                track: track_id,
+                                            };
+                                            let _ = self.clap_pool.with_slot_lockfree(
+                                                inst_binding,
+                                                |rt| {
+                                                    rt.set_transport(
+                                                        f64::from(bpm),
+                                                        transport_playing,
+                                                        transport_beats,
+                                                    );
+                                                    let mut cl = [0.0f32; BLOCK_FRAMES];
+                                                    let mut cr = [0.0f32; BLOCK_FRAMES];
+                                                    let _ = rt.process_block(&mut cl, &mut cr);
+                                                    mix_add_gain(&mut unit.track_l, &cl, tgl);
+                                                    mix_add_gain(&mut unit.track_r, &cr, tgr);
+                                                },
                                             );
-                                            let _ = rt.process_block(
+
+                                            // Resolve external sidechain key (same-rack or global).
+                                            let track_node = SidechainNode::Track {
+                                                rack: rack_id,
+                                                track: track_id,
+                                            };
+                                            let track_has_sc = has_sc
+                                                && unit.fill_sidechain_key(
+                                                    track_node,
+                                                    sc_graph,
+                                                    global_sc_taps_post,
+                                                    global_sc_taps_pre,
+                                                    global_sc_taps_postinsert,
+                                                );
+
+                                            let capture_slot = if f_tag == 1
+                                                && usize::from(f_rack) == r
+                                                && usize::from(f_track) == t
+                                            {
+                                                Some(f_slot)
+                                            } else {
+                                                None
+                                            };
+
+                                            // Track Insert FX1 -> FX2 -> FX3 (lock-free, 4s DelayBuffer, tempo-synced).
+                                            let (eq_spec, vis_opt) = {
+                                                let RackDspUnit {
+                                                    track_l,
+                                                    track_r,
+                                                    sc_l,
+                                                    sc_r,
+                                                    ..
+                                                } = &mut *unit;
+                                                let sc = if track_has_sc {
+                                                    Some((&*sc_l, &*sc_r))
+                                                } else {
+                                                    None
+                                                };
+                                                self.track_fx.process_track_lockfree(
+                                                    rack_id,
+                                                    track_id,
+                                                    track_l,
+                                                    track_r,
+                                                    sc,
+                                                    bpm,
+                                                    beat_phase,
+                                                    if has_fx_mod {
+                                                        Some(&fx_mod_deltas)
+                                                    } else {
+                                                        None
+                                                    },
+                                                    capture_slot,
+                                                )
+                                            };
+                                            if let Some(spec) = eq_spec {
+                                                unit.last_eq_spectrum = Some(spec);
+                                            }
+                                            if let Some(vis) = vis_opt {
+                                                unit.focused_visual = Some(vis);
+                                            }
+
+                                            // Track CLAP FX slots (`FX1..FX3`) if any bound on this track.
+                                            for s in 0..TRACK_FX_SLOTS as u8 {
+                                                if let Some(slot_id) = FxSlotId::new(s) {
+                                                    let fx_target = FxSlotTarget::Track {
+                                                        rack: rack_id,
+                                                        track: track_id,
+                                                        slot: slot_id,
+                                                    };
+                                                    let _ = self.clap_pool.with_slot_lockfree(
+                                                        ClapSlotBinding::Fx(fx_target),
+                                                        |rt| {
+                                                            rt.set_transport(
+                                                                f64::from(bpm),
+                                                                transport_playing,
+                                                                transport_beats,
+                                                            );
+                                                            let _ = rt.process_block(
+                                                                &mut unit.track_l,
+                                                                &mut unit.track_r,
+                                                            );
+                                                        },
+                                                    );
+                                                }
+                                            }
+
+                                            let _ = scrub_stereo_block(
                                                 &mut unit.track_l,
                                                 &mut unit.track_r,
                                             );
-                                        },
-                                    );
-                                }
-                            }
+                                            // Post-insert tap (before fader application in routing stage).
+                                            unit.track_taps_postinsert[t] = Block64Stereo {
+                                                left: unit.track_l,
+                                                right: unit.track_r,
+                                            };
 
-                            let _ = scrub_stereo_block(&mut unit.track_l, &mut unit.track_r);
+                                            unit.track_taps_pre[t] = Block64Stereo {
+                                                left: unit.track_pre_l,
+                                                right: unit.track_pre_r,
+                                            };
 
-                            // If this single track owns Prophet-6 AFS, defer its routing + Rack Bus FX
-                            // to Step 5C on Core 3 so Prophet-6 runs with exclusive hardware I/O!
-                            if p6_track_in_this_rack == Some(t as u8) {
-                                unit.p6_track_l = unit.track_l;
-                                unit.p6_track_r = unit.track_r;
-                                unit.p6_track_send_a = eff_send_a;
-                                unit.p6_track_send_b = eff_send_b;
-                                continue;
-                            }
+                                            // If this single track owns Prophet-6 AFS, defer its routing + Rack Bus FX
+                                            // to Step 5C on Core 3 so Prophet-6 runs with exclusive hardware I/O!
+                                            if p6_track_in_this_rack == Some(t as u8) {
+                                                // Apply sends now (pre/post) then stash post-fader dry for P6 routing.
+                                                if eff_send_a > 0.0 {
+                                                    if unit.send_a_post {
+                                                        mix_add_gain(
+                                                            &mut unit.local_send_a_l,
+                                                            &unit.track_l,
+                                                            eff_send_a,
+                                                        );
+                                                        mix_add_gain(
+                                                            &mut unit.local_send_a_r,
+                                                            &unit.track_r,
+                                                            eff_send_a,
+                                                        );
+                                                    } else {
+                                                        for i in 0..BLOCK_FRAMES {
+                                                            unit.local_send_a_l[i] = scrub_f32(
+                                                                unit.local_send_a_l[i]
+                                                                    + unit.track_pre_l[i]
+                                                                        * eff_send_a,
+                                                            );
+                                                            unit.local_send_a_r[i] = scrub_f32(
+                                                                unit.local_send_a_r[i]
+                                                                    + unit.track_pre_r[i]
+                                                                        * eff_send_a,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                if eff_send_b > 0.0 {
+                                                    if unit.send_b_post {
+                                                        mix_add_gain(
+                                                            &mut unit.local_send_b_l,
+                                                            &unit.track_l,
+                                                            eff_send_b,
+                                                        );
+                                                        mix_add_gain(
+                                                            &mut unit.local_send_b_r,
+                                                            &unit.track_r,
+                                                            eff_send_b,
+                                                        );
+                                                    } else {
+                                                        for i in 0..BLOCK_FRAMES {
+                                                            unit.local_send_b_l[i] = scrub_f32(
+                                                                unit.local_send_b_l[i]
+                                                                    + unit.track_pre_l[i]
+                                                                        * eff_send_b,
+                                                            );
+                                                            unit.local_send_b_r[i] = scrub_f32(
+                                                                unit.local_send_b_r[i]
+                                                                    + unit.track_pre_r[i]
+                                                                        * eff_send_b,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                unit.p6_track_l = unit.track_l;
+                                                unit.p6_track_r = unit.track_r;
+                                                unit.p6_track_send_a = 0.0;
+                                                unit.p6_track_send_b = 0.0;
+                                                continue;
+                                            }
 
-                            if has_sc {
-                                unit.track_taps[t] = Block64Stereo {
-                                    left: unit.track_l,
-                                    right: unit.track_r,
-                                };
-                            }
+                                            if has_sc {
+                                                unit.track_taps_pre[t] = Block64Stereo {
+                                                    left: unit.track_pre_l,
+                                                    right: unit.track_pre_r,
+                                                };
+                                                unit.track_taps_postinsert[t] = Block64Stereo {
+                                                    left: unit.track_l,
+                                                    right: unit.track_r,
+                                                };
+                                                unit.track_taps[t] = Block64Stereo {
+                                                    left: unit.track_l,
+                                                    right: unit.track_r,
+                                                };
+                                            }
 
-                            let t_peak = stereo_peak(&unit.track_l, &unit.track_r);
-                            if t_peak > unit.max_track_peak {
-                                unit.max_track_peak = t_peak;
-                            }
+                                            let t_peak = stereo_peak(&unit.track_l, &unit.track_r);
+                                            if t_peak > unit.max_track_peak {
+                                                unit.max_track_peak = t_peak;
+                                            }
 
-                            if is_focused_rack {
-                                unit.track_vus[t] =
-                                    VuMeter::from_stereo_block(&unit.track_l, &unit.track_r);
-                            }
+                                            if is_focused_rack {
+                                                unit.track_vus[t] = VuMeter::from_stereo_block(
+                                                    &unit.track_l,
+                                                    &unit.track_r,
+                                                );
+                                            }
 
-                            if eff_send_a > 0.0 && t_peak > 0.0 {
-                                mix_add_gain(&mut unit.local_send_a_l, &unit.track_l, eff_send_a);
-                                mix_add_gain(&mut unit.local_send_a_r, &unit.track_r, eff_send_a);
-                            }
-                            if eff_send_b > 0.0 && t_peak > 0.0 {
-                                mix_add_gain(&mut unit.local_send_b_l, &unit.track_l, eff_send_b);
-                                mix_add_gain(&mut unit.local_send_b_r, &unit.track_r, eff_send_b);
-                            }
+                                            let pre_peak =
+                                                stereo_peak(&unit.track_pre_l, &unit.track_pre_r);
+                                            if eff_send_a > 0.0
+                                                && (if unit.send_a_post {
+                                                    t_peak
+                                                } else {
+                                                    pre_peak
+                                                }) > 0.0
+                                            {
+                                                if unit.send_a_post {
+                                                    mix_add_gain(
+                                                        &mut unit.local_send_a_l,
+                                                        &unit.track_l,
+                                                        eff_send_a,
+                                                    );
+                                                    mix_add_gain(
+                                                        &mut unit.local_send_a_r,
+                                                        &unit.track_r,
+                                                        eff_send_a,
+                                                    );
+                                                } else {
+                                                    for i in 0..BLOCK_FRAMES {
+                                                        unit.local_send_a_l[i] = scrub_f32(
+                                                            unit.local_send_a_l[i]
+                                                                + unit.track_pre_l[i] * eff_send_a,
+                                                        );
+                                                        unit.local_send_a_r[i] = scrub_f32(
+                                                            unit.local_send_a_r[i]
+                                                                + unit.track_pre_r[i] * eff_send_a,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            if eff_send_b > 0.0
+                                                && (if unit.send_b_post {
+                                                    t_peak
+                                                } else {
+                                                    pre_peak
+                                                }) > 0.0
+                                            {
+                                                if unit.send_b_post {
+                                                    mix_add_gain(
+                                                        &mut unit.local_send_b_l,
+                                                        &unit.track_l,
+                                                        eff_send_b,
+                                                    );
+                                                    mix_add_gain(
+                                                        &mut unit.local_send_b_r,
+                                                        &unit.track_r,
+                                                        eff_send_b,
+                                                    );
+                                                } else {
+                                                    for i in 0..BLOCK_FRAMES {
+                                                        unit.local_send_b_l[i] = scrub_f32(
+                                                            unit.local_send_b_l[i]
+                                                                + unit.track_pre_l[i] * eff_send_b,
+                                                        );
+                                                        unit.local_send_b_r[i] = scrub_f32(
+                                                            unit.local_send_b_r[i]
+                                                                + unit.track_pre_r[i] * eff_send_b,
+                                                        );
+                                                    }
+                                                }
+                                            }
 
-                            // Lock-free per-rack OutputRouter (SelectorFade -> rack bus or local direct out).
-                            let RackDspUnit {
-                                route_fades,
-                                track_l,
-                                track_r,
-                                buf_l,
-                                buf_r,
-                                local_direct,
-                                ..
-                            } = &mut *unit;
-                            local_direct.route_track_with_fade(
-                                &mut route_fades[t],
-                                track_l,
-                                track_r,
-                                buf_l,
-                                buf_r,
-                            );
-                        }
+                                            // Lock-free per-rack OutputRouter (SelectorFade -> rack bus or local direct out).
+                                            let RackDspUnit {
+                                                route_fades,
+                                                track_l,
+                                                track_r,
+                                                buf_l,
+                                                buf_r,
+                                                local_direct,
+                                                ..
+                                            } = &mut *unit;
+                                            local_direct.route_track_with_fade(
+                                                &mut route_fades[t],
+                                                track_l,
+                                                track_r,
+                                                buf_l,
+                                                buf_r,
+                                            );
+                                        }
 
-                        // If no track inside this rack owns Prophet-6, finish Rack Bus FX + Gain/Pan + VU
-                        // RIGHT HERE in parallel on Core 3 / Core 1!
-                        if p6_track_in_this_rack.is_none() {
-                            let focused_rack_slot = if f_tag == 2 && usize::from(f_rack) == r {
-                                Some(f_slot)
-                            } else {
-                                None
-                            };
-                            unit.finish_rack_bus_fx(
-                                has_sc,
-                                Some(sc_graph),
-                                Some(global_sc_taps),
-                                &self.bus_delay_pool,
-                                &self.clap_pool,
-                                bpm,
-                                beat_phase,
-                                transport_playing,
-                                transport_beats,
-                                focused_rack_slot,
-                            );
-                        }
+                                        // If no track inside this rack owns Prophet-6, finish Rack Bus FX + Gain/Pan + VU
+                                        // RIGHT HERE in parallel on Core 3 / Core 1!
+                                        if p6_track_in_this_rack.is_none() {
+                                            let focused_rack_slot =
+                                                if f_tag == 2 && usize::from(f_rack) == r {
+                                                    Some(f_slot)
+                                                } else {
+                                                    None
+                                                };
+                                            unit.finish_rack_bus_fx(
+                                                has_sc,
+                                                Some(sc_graph),
+                                                Some(global_sc_taps_post),
+                                                Some(global_sc_taps_pre),
+                                                Some(global_sc_taps_postinsert),
+                                                &self.bus_delay_pool,
+                                                &self.clap_pool,
+                                                bpm,
+                                                beat_phase,
+                                                transport_playing,
+                                                transport_beats,
+                                                focused_rack_slot,
+                                            );
+                                        }
+                                    },
+                                );
+                            });
                     });
                 });
             });
@@ -1055,9 +1310,15 @@ pub struct AudioEngine {
     racks: [RackAudioConfig; RACK_COUNT],
     prev_sidechain_taps: Box<[Block64Stereo]>,
     next_sidechain_taps: Box<[Block64Stereo]>,
+    prev_sidechain_taps_pre: Box<[Block64Stereo]>,
+    next_sidechain_taps_pre: Box<[Block64Stereo]>,
+    prev_sidechain_taps_postinsert: Box<[Block64Stereo]>,
+    next_sidechain_taps_postinsert: Box<[Block64Stereo]>,
     last_rack_blocks: Box<[Block64Stereo]>,
     send_a_return_gain: f32,
     send_b_return_gain: f32,
+    send_a_post: bool,
+    send_b_post: bool,
     master_gain: f32,
     cue_gain: f32,
     cue_mix_gain: f32,
@@ -1166,6 +1427,10 @@ impl AudioEngine {
 
         let prev_sidechain_taps = alloc_sidechain_taps();
         let next_sidechain_taps = alloc_sidechain_taps();
+        let prev_sidechain_taps_pre = alloc_sidechain_taps();
+        let next_sidechain_taps_pre = alloc_sidechain_taps();
+        let prev_sidechain_taps_postinsert = alloc_sidechain_taps();
+        let next_sidechain_taps_postinsert = alloc_sidechain_taps();
 
         let mut last_racks = Vec::with_capacity(RACK_COUNT);
         for _ in 0..RACK_COUNT {
@@ -1212,9 +1477,15 @@ impl AudioEngine {
             racks: [RackAudioConfig::default(); RACK_COUNT],
             prev_sidechain_taps,
             next_sidechain_taps,
+            prev_sidechain_taps_pre,
+            next_sidechain_taps_pre,
+            prev_sidechain_taps_postinsert,
+            next_sidechain_taps_postinsert,
             last_rack_blocks: last_racks.into_boxed_slice(),
             send_a_return_gain: 1.0,
             send_b_return_gain: 1.0,
+            send_a_post: true,
+            send_b_post: true,
             master_gain: 1.0,
             cue_gain: 1.0,
             cue_mix_gain: 1.0,
@@ -2282,6 +2553,18 @@ impl AudioEngine {
         for tap in self.next_sidechain_taps.iter_mut() {
             *tap = Block64Stereo::silent();
         }
+        for tap in self.prev_sidechain_taps_pre.iter_mut() {
+            *tap = Block64Stereo::silent();
+        }
+        for tap in self.next_sidechain_taps_pre.iter_mut() {
+            *tap = Block64Stereo::silent();
+        }
+        for tap in self.prev_sidechain_taps_postinsert.iter_mut() {
+            *tap = Block64Stereo::silent();
+        }
+        for tap in self.next_sidechain_taps_postinsert.iter_mut() {
+            *tap = Block64Stereo::silent();
+        }
         for block in self.last_rack_blocks.iter_mut() {
             *block = Block64Stereo::silent();
         }
@@ -2345,7 +2628,13 @@ impl AudioEngine {
         self.sc_r.fill(0.0);
         for i in 0..n {
             let src = self.sc_sources_scratch[i];
-            let tap = &self.prev_sidechain_taps[src.index()];
+            let tap_point = self.sidechain.tap_for(src, dst);
+            let taps = match tap_point {
+                sp16_dsp::SidechainTapPoint::PreFader => &self.prev_sidechain_taps_pre,
+                sp16_dsp::SidechainTapPoint::PostInsert => &self.prev_sidechain_taps_postinsert,
+                sp16_dsp::SidechainTapPoint::PostFader => &self.prev_sidechain_taps,
+            };
+            let tap = &taps[src.index()];
             mix_add_gain(&mut self.sc_l, &tap.left, 1.0);
             mix_add_gain(&mut self.sc_r, &tap.right, 1.0);
         }
@@ -2787,6 +3076,13 @@ impl AudioEngine {
                 let cfg = &mut self.tracks[rack.index()][track.index()];
                 cfg.send_a = clean_gain(send_a, 1.0);
                 cfg.send_b = clean_gain(send_b, 1.0);
+            }
+            RtCommand::SetSendPrePost {
+                send_a_post,
+                send_b_post,
+            } => {
+                self.send_a_post = send_a_post;
+                self.send_b_post = send_b_post;
             }
             RtCommand::SetTrackOutputRoute { rack, track, route } => {
                 self.router.set_route(rack, track, route);
@@ -3674,6 +3970,12 @@ impl AudioEngine {
             .has_sidechain_edges
             .store(has_sidechain_edges, Ordering::Release);
         self.rack_parallel
+            .send_a_post
+            .store(self.send_a_post, Ordering::Release);
+        self.rack_parallel
+            .send_b_post
+            .store(self.send_b_post, Ordering::Release);
+        self.rack_parallel
             .total_mod_evals
             .store(0, Ordering::Release);
 
@@ -3784,7 +4086,17 @@ impl AudioEngine {
                 rp.sidechain_ref.scope(&self.sidechain, || {
                     rp.sidechain_taps_ref
                         .scope_slice(&self.prev_sidechain_taps, || {
-                            let _fj_report = fork_join.dispatch_mask(dispatch_mask);
+                            rp.sidechain_taps_pre_ref.scope_slice(
+                                &self.prev_sidechain_taps_pre,
+                                || {
+                                    rp.sidechain_taps_postinsert_ref.scope_slice(
+                                        &self.prev_sidechain_taps_postinsert,
+                                        || {
+                                            let _fj_report = fork_join.dispatch_mask(dispatch_mask);
+                                        },
+                                    );
+                                },
+                            );
                         });
                 });
             });
@@ -3815,14 +4127,19 @@ impl AudioEngine {
                 self.last_rack_blocks[r] = Block64Stereo::silent();
                 if has_sidechain_edges {
                     let rack_id = RackId::clamped(r as u8);
-                    self.next_sidechain_taps[SidechainNode::Rack(rack_id).index()] =
-                        Block64Stereo::silent();
+                    let rack_idx = SidechainNode::Rack(rack_id).index();
+                    self.next_sidechain_taps[rack_idx] = Block64Stereo::silent();
+                    self.next_sidechain_taps_pre[rack_idx] = Block64Stereo::silent();
+                    self.next_sidechain_taps_postinsert[rack_idx] = Block64Stereo::silent();
                     for t in 0..TRACK_COUNT {
                         let track_node = SidechainNode::Track {
                             rack: rack_id,
                             track: TrackId::clamped(t as u8),
                         };
-                        self.next_sidechain_taps[track_node.index()] = Block64Stereo::silent();
+                        let idx = track_node.index();
+                        self.next_sidechain_taps[idx] = Block64Stereo::silent();
+                        self.next_sidechain_taps_pre[idx] = Block64Stereo::silent();
+                        self.next_sidechain_taps_postinsert[idx] = Block64Stereo::silent();
                     }
                 }
                 continue;
@@ -3927,6 +4244,8 @@ impl AudioEngine {
                         has_sidechain_edges,
                         Some(&self.sidechain),
                         Some(&self.prev_sidechain_taps),
+                        Some(&self.prev_sidechain_taps_pre),
+                        Some(&self.prev_sidechain_taps_postinsert),
                         &self.bus_delay_pool,
                         &self.clap_pool,
                         bpm_f32,
@@ -3950,12 +4269,15 @@ impl AudioEngine {
                     active_rack_track_vus = unit.track_vus;
                 }
                 if has_sidechain_edges {
-                    for (t, &tap) in unit.track_taps.iter().enumerate() {
+                    for t in 0..TRACK_COUNT {
                         let track_node = SidechainNode::Track {
                             rack: rack_id,
                             track: TrackId::clamped(t as u8),
                         };
-                        self.next_sidechain_taps[track_node.index()] = tap;
+                        let idx = track_node.index();
+                        self.next_sidechain_taps[idx] = unit.track_taps[t];
+                        self.next_sidechain_taps_pre[idx] = unit.track_taps_pre[t];
+                        self.next_sidechain_taps_postinsert[idx] = unit.track_taps_postinsert[t];
                     }
                 }
 
@@ -4026,10 +4348,14 @@ impl AudioEngine {
             };
 
             if has_sidechain_edges {
-                self.next_sidechain_taps[SidechainNode::Rack(rack_id).index()] = Block64Stereo {
+                let rack_idx = SidechainNode::Rack(rack_id).index();
+                let tap = Block64Stereo {
                     left: buf_l,
                     right: buf_r,
                 };
+                self.next_sidechain_taps[rack_idx] = tap;
+                self.next_sidechain_taps_pre[rack_idx] = tap;
+                self.next_sidechain_taps_postinsert[rack_idx] = tap;
             }
 
             *rack_vu_slot = rack_vu;
@@ -4061,7 +4387,10 @@ impl AudioEngine {
                             rack: rack_id,
                             track: TrackId::clamped(t as u8),
                         };
-                        self.next_sidechain_taps[track_node.index()] = Block64Stereo::silent();
+                        let idx = track_node.index();
+                        self.next_sidechain_taps[idx] = Block64Stereo::silent();
+                        self.next_sidechain_taps_pre[idx] = Block64Stereo::silent();
+                        self.next_sidechain_taps_postinsert[idx] = Block64Stereo::silent();
                     }
                 }
                 let quiet_enough = rack_energy_peak < MUTED_RACK_SILENCE_THRESHOLD;
@@ -4191,16 +4520,22 @@ impl AudioEngine {
         }
 
         if has_sidechain_edges {
-            self.next_sidechain_taps[SidechainNode::Send(SendBusId::from_const(0)).index()] =
-                Block64Stereo {
-                    left: self.send_a_l,
-                    right: self.send_a_r,
-                };
-            self.next_sidechain_taps[SidechainNode::Send(SendBusId::from_const(1)).index()] =
-                Block64Stereo {
-                    left: self.send_b_l,
-                    right: self.send_b_r,
-                };
+            let sa = Block64Stereo {
+                left: self.send_a_l,
+                right: self.send_a_r,
+            };
+            let sb = Block64Stereo {
+                left: self.send_b_l,
+                right: self.send_b_r,
+            };
+            let ia = SidechainNode::Send(SendBusId::from_const(0)).index();
+            let ib = SidechainNode::Send(SendBusId::from_const(1)).index();
+            self.next_sidechain_taps[ia] = sa;
+            self.next_sidechain_taps_pre[ia] = sa;
+            self.next_sidechain_taps_postinsert[ia] = sa;
+            self.next_sidechain_taps[ib] = sb;
+            self.next_sidechain_taps_pre[ib] = sb;
+            self.next_sidechain_taps_postinsert[ib] = sb;
         }
 
         if self.send_a_return_gain > 0.0 {
@@ -4293,10 +4628,27 @@ impl AudioEngine {
         }
 
         if has_sidechain_edges {
-            self.next_sidechain_taps[SidechainNode::Master.index()] = Block64Stereo {
+            let m = Block64Stereo {
                 left: self.master_l,
                 right: self.master_r,
             };
+            let mi = SidechainNode::Master.index();
+            self.next_sidechain_taps[mi] = m;
+            self.next_sidechain_taps_pre[mi] = m;
+            self.next_sidechain_taps_postinsert[mi] = m;
+            core::mem::swap(&mut self.prev_sidechain_taps, &mut self.next_sidechain_taps);
+            core::mem::swap(
+                &mut self.prev_sidechain_taps_pre,
+                &mut self.next_sidechain_taps_pre,
+            );
+            core::mem::swap(
+                &mut self.prev_sidechain_taps_postinsert,
+                &mut self.next_sidechain_taps_postinsert,
+            );
+            self.next_sidechain_taps.fill(Block64Stereo::silent());
+            self.next_sidechain_taps_pre.fill(Block64Stereo::silent());
+            self.next_sidechain_taps_postinsert
+                .fill(Block64Stereo::silent());
         }
 
         // Fallback: if focused FX slot is empty/inactive, keep visual clean if never updated.
@@ -4356,6 +4708,7 @@ impl AudioEngine {
         }
 
         let master_vu = VuMeter::from_stereo_block(&self.output.main_l, &self.output.main_r);
+        if self.blocks_processed < 3 { eprintln!("DBG block={} main0={} mastervu={}", self.blocks_processed, self.output.main_l[0], master_vu.rms_l); }
         self.blocks_processed = self.blocks_processed.saturating_add(1);
         self.sample_clock = block_end_sample;
 
@@ -4799,7 +5152,7 @@ mod b4b_tests {
             left: [9.0; BLOCK_FRAMES],
             right: [9.0; BLOCK_FRAMES],
         };
-        assert!(unit_a.fill_sidechain_key(n1, &graph_0_to_1, &global));
+        assert!(unit_a.fill_sidechain_key(n1, &graph_0_to_1, &global, &global, &global));
         assert!((unit_a.sc_l[0] - 0.10).abs() < 1e-5);
 
         let mut graph_1_to_0 = SidechainGraph::new();
@@ -4813,7 +5166,7 @@ mod b4b_tests {
             left: [9.0; BLOCK_FRAMES],
             right: [9.0; BLOCK_FRAMES],
         };
-        assert!(unit_b.fill_sidechain_key(n0, &graph_1_to_0, &global));
+        assert!(unit_b.fill_sidechain_key(n0, &graph_1_to_0, &global, &global, &global));
         assert!((unit_b.sc_l[0] - 0.20).abs() < 1e-5);
     }
 

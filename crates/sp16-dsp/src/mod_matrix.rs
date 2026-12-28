@@ -26,11 +26,14 @@ pub enum ModSource {
     TouchStrip = 4,
     Macro1 = 5,
     Macro2 = 6,
+    PitchBend = 7,
+    Motion = 8,
+    Ribbon = 9,
 }
 
 impl ModSource {
     /// Total number of canonical modulation sources (`7`).
-    pub const COUNT: usize = 7;
+    pub const COUNT: usize = 10;
 
     /// All canonical modulation sources in enum order.
     pub const ALL: [Self; Self::COUNT] = [
@@ -41,6 +44,9 @@ impl ModSource {
         Self::TouchStrip,
         Self::Macro1,
         Self::Macro2,
+        Self::PitchBend,
+        Self::Motion,
+        Self::Ribbon,
     ];
 
     /// Convert a raw discriminant (`0..7`) into a [`ModSource`].
@@ -54,6 +60,9 @@ impl ModSource {
             4 => Some(Self::TouchStrip),
             5 => Some(Self::Macro1),
             6 => Some(Self::Macro2),
+            7 => Some(Self::PitchBend),
+            8 => Some(Self::Motion),
+            9 => Some(Self::Ribbon),
             _ => None,
         }
     }
@@ -62,6 +71,17 @@ impl ModSource {
     pub const fn index(self) -> usize {
         self as usize
     }
+}
+
+/// Kind of modulation contribution for [`ModSlot`].
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum ModSlotKind {
+    /// Additive contribution (default).
+    #[default]
+    Offset = 0,
+    /// Override/replace contribution (lerp/replace by amount).
+    Override = 1,
 }
 
 /// Canonical modulation destination target for [`ModSlot`].
@@ -85,6 +105,7 @@ pub struct ModSlot {
     pub dest: ModDest,
     pub depth: f32,
     pub enabled: bool,
+    pub kind: ModSlotKind,
 }
 
 impl ModSlot {
@@ -94,6 +115,7 @@ impl ModSlot {
         dest: ModDest::Pitch,
         depth: 0.0,
         enabled: false,
+        kind: ModSlotKind::Offset,
     };
 
     /// Construct a slot with bipolar depth strictly clamped to `[-1.0, 1.0]` and NaN-scrubbed.
@@ -104,6 +126,25 @@ impl ModSlot {
             dest,
             depth: clamp_f32(depth, -1.0, 1.0),
             enabled,
+            kind: ModSlotKind::Offset,
+        }
+    }
+
+    /// Construct a slot with an explicit [`ModSlotKind`].
+    #[inline]
+    pub fn new_with_kind(
+        source: ModSource,
+        dest: ModDest,
+        depth: f32,
+        enabled: bool,
+        kind: ModSlotKind,
+    ) -> Self {
+        Self {
+            source,
+            dest,
+            depth: clamp_f32(depth, -1.0, 1.0),
+            enabled,
+            kind,
         }
     }
 
@@ -135,6 +176,9 @@ pub struct ModSourcesInput {
     pub macro1: f32,
     pub macro2: f32,
     pub macro3: f32,
+    pub pitch_bend: f32,
+    pub motion: f32,
+    pub ribbon: f32,
 }
 
 impl ModSourcesInput {
@@ -147,6 +191,9 @@ impl ModSourcesInput {
         macro1: 0.0,
         macro2: 0.0,
         macro3: 0.0,
+        pitch_bend: 0.0,
+        motion: 0.0,
+        ribbon: 0.0,
     };
 
     /// Construct from a 7-element array ordered by [`ModSource::ALL`].
@@ -161,6 +208,9 @@ impl ModSourcesInput {
             macro1: values[5],
             macro2: values[6],
             macro3: 0.0,
+            pitch_bend: 0.0,
+            motion: 0.0,
+            ribbon: 0.0,
         }
     }
 
@@ -175,6 +225,9 @@ impl ModSourcesInput {
             ModSource::TouchStrip => self.touch_strip,
             ModSource::Macro1 => self.macro1,
             ModSource::Macro2 => self.macro2,
+            ModSource::PitchBend => self.pitch_bend,
+            ModSource::Motion => self.motion,
+            ModSource::Ribbon => self.ribbon,
         };
         clamp_f32(raw, -1.0, 1.0)
     }
@@ -248,6 +301,26 @@ impl ModEvalOutput {
     }
 
     #[inline]
+    fn set(&mut self, dest: ModDest, value: f32) {
+        let v = scrub_f32(value);
+        match dest {
+            ModDest::Pitch => self.pitch = v,
+            ModDest::Cutoff => self.cutoff = v,
+            ModDest::Resonance => self.resonance = v,
+            ModDest::Level => self.level = v,
+            ModDest::Pan => self.pan = v,
+            ModDest::SendA => self.send_a = v,
+            ModDest::SendB => self.send_b = v,
+            ModDest::FxParam(idx) => {
+                let i = idx as usize;
+                if i < MOD_FX_PARAM_COUNT {
+                    self.fx_params[i] = v;
+                }
+            }
+        }
+    }
+
+    #[inline]
     fn finalize(&mut self) {
         self.pitch = clamp_f32(self.pitch, -1.0, 1.0);
         self.cutoff = clamp_f32(self.cutoff, -1.0, 1.0);
@@ -300,6 +373,31 @@ impl TrackModMatrix {
             return false;
         }
         let slot = ModSlot::new(source, dest, depth, enabled);
+        self.slots[slot_idx] = slot;
+        let bit = 1u16 << slot_idx;
+        if slot.is_active() {
+            self.active_mask |= bit;
+        } else {
+            self.active_mask &= !bit;
+        }
+        true
+    }
+
+    /// Configure slot with explicit [`ModSlotKind`].
+    #[inline]
+    pub fn set_slot_with_kind(
+        &mut self,
+        slot_idx: usize,
+        source: ModSource,
+        dest: ModDest,
+        depth: f32,
+        enabled: bool,
+        kind: ModSlotKind,
+    ) -> bool {
+        if slot_idx >= MOD_SLOTS_PER_TRACK {
+            return false;
+        }
+        let slot = ModSlot::new_with_kind(source, dest, depth, enabled, kind);
         self.slots[slot_idx] = slot;
         let bit = 1u16 << slot_idx;
         if slot.is_active() {
@@ -396,7 +494,10 @@ impl TrackModMatrix {
             let src_val = inputs.get(slot.source);
             let depth = clamp_f32(slot.depth, -1.0, 1.0);
             let delta = scrub_f32(src_val * depth);
-            out.accumulate(slot.dest, delta);
+            match slot.kind {
+                ModSlotKind::Offset => out.accumulate(slot.dest, delta),
+                ModSlotKind::Override => out.set(slot.dest, delta),
+            }
         }
         out.finalize();
         out
@@ -458,6 +559,23 @@ impl ModMatrixGrid {
     ) -> bool {
         self.track_mut(rack, track)
             .set_slot(slot_idx, source, dest, depth, enabled)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_slot_with_kind(
+        &mut self,
+        rack: RackId,
+        track: TrackId,
+        slot_idx: usize,
+        source: ModSource,
+        dest: ModDest,
+        depth: f32,
+        enabled: bool,
+        kind: ModSlotKind,
+    ) -> bool {
+        self.track_mut(rack, track)
+            .set_slot_with_kind(slot_idx, source, dest, depth, enabled, kind)
     }
 
     /// Configure a single slot on `(rack, track)` from a [`ModSlot`] descriptor.

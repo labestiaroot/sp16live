@@ -741,6 +741,7 @@ fn convert_stretch_mode(mode: ModelStretchMode) -> AudioStretchMode {
         ModelStretchMode::Off => AudioStretchMode::Off,
         ModelStretchMode::Wsola => AudioStretchMode::Wsola,
         ModelStretchMode::Pvoc => AudioStretchMode::Pvoc,
+        ModelStretchMode::MasterTempo => AudioStretchMode::MasterTempo,
     }
 }
 
@@ -1330,6 +1331,8 @@ struct ModelAudioBridge {
     send_a_ret: f32,
     send_b_ret: f32,
     master_vol: f32,
+    send_a_post: bool,
+    send_b_post: bool,
     p6_owner: ModelProphet6Owner,
     p6_bypass: bool,
     p6_cutoff: f32,
@@ -1440,6 +1443,10 @@ fn sync_full_model_to_engine(model: &AppModel, engine: &mut AudioEngine) {
     engine.apply_command(RtCommand::SetSendReturnGain {
         bus: SendBusId::from_const(1),
         gain: sp16_model::bus_vol_u8_to_linear(model.send_b_vol()),
+    });
+    engine.apply_command(RtCommand::SetSendPrePost {
+        send_a_post: model.send_a_post(),
+        send_b_post: model.send_b_post(),
     });
 
     let sc = model.scale_chord();
@@ -1855,6 +1862,8 @@ impl ModelAudioBridge {
             send_a_ret: gb.send_a_return,
             send_b_ret: gb.send_b_return,
             master_vol: gb.master_volume,
+            send_a_post: model.send_a_post(),
+            send_b_post: model.send_b_post(),
             p6_owner: model.prophet6().owner,
             p6_bypass: model.prophet6().bypassed,
             p6_cutoff: model.prophet6().cutoff,
@@ -2039,6 +2048,16 @@ impl ModelAudioBridge {
             let _ = cmd_ring.try_push(RtCommand::SetSendReturnGain {
                 bus: SendBusId::from_const(1),
                 gain,
+            });
+        }
+        let cur_send_a_post = model.send_a_post();
+        let cur_send_b_post = model.send_b_post();
+        if cur_send_a_post != self.send_a_post || cur_send_b_post != self.send_b_post {
+            self.send_a_post = cur_send_a_post;
+            self.send_b_post = cur_send_b_post;
+            let _ = cmd_ring.try_push(RtCommand::SetSendPrePost {
+                send_a_post: cur_send_a_post,
+                send_b_post: cur_send_b_post,
             });
         }
         for s_idx in 0..SEND_FX_SLOT_COUNT {
@@ -7091,6 +7110,9 @@ fn route_incoming_midi_with_profile_and_transport(
                                         track: selected_track,
                                         inputs: ModSourcesInput {
                                             macro3: norm,
+                                            pitch_bend: 0.0,
+                                            motion: 0.0,
+                                            ribbon: 0.0,
                                             ..ModSourcesInput::default()
                                         },
                                     });

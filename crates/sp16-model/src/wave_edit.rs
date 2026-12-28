@@ -15,10 +15,11 @@ pub enum StretchMode {
     Off,
     Wsola,
     Pvoc,
+    MasterTempo,
 }
 
 impl StretchMode {
-    pub const ALL: [Self; 3] = [Self::Off, Self::Wsola, Self::Pvoc];
+    pub const ALL: [Self; 4] = [Self::Off, Self::Wsola, Self::Pvoc, Self::MasterTempo];
 
     #[inline]
     pub const fn as_str(self) -> &'static str {
@@ -26,6 +27,7 @@ impl StretchMode {
             Self::Off => "off",
             Self::Wsola => "wsola",
             Self::Pvoc => "pvoc",
+            Self::MasterTempo => "mastertempo",
         }
     }
 
@@ -35,6 +37,7 @@ impl StretchMode {
             Self::Off => "OFF",
             Self::Wsola => "WSOLA",
             Self::Pvoc => "PVOC",
+            Self::MasterTempo => "MASTER TEMPO",
         }
     }
 
@@ -44,6 +47,7 @@ impl StretchMode {
             "off" | "none" => Some(Self::Off),
             "wsola" | "beats" => Some(Self::Wsola),
             "pvoc" | "phase_vocoder" | "complex" => Some(Self::Pvoc),
+            "mastertempo" | "master_tempo" | "master tempo" | "mt" => Some(Self::MasterTempo),
             _ => None,
         }
     }

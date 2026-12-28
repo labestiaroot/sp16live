@@ -896,6 +896,9 @@ fn m2_rt_audit_256_blocks_studio_fx_fft_mod_matrix_prophet6_clap_and_global_pani
             macro1: 0.4,
             macro2: 0.0,
             macro3: 0.0,
+            pitch_bend: 0.0,
+            motion: 0.0,
+            ribbon: 0.0,
         },
     );
 

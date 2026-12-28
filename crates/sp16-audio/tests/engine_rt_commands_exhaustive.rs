@@ -521,7 +521,9 @@ fn engine_voice_sequencer_arranger_and_mod_commands() -> Result<(), String> {
             RtCommand::SetTrackModSources {
                 rack: r0,
                 track: t0,
-                inputs: ModSourcesInput::from_array([0.5, -0.25, 0.75, 1.0, 0.2, 0.3, 0.4]),
+                inputs: ModSourcesInput::from_array([
+                    0.5, -0.25, 0.75, 1.0, 0.2, 0.3, 0.4, 0.0, 0.0, 0.0,
+                ]),
             },
         ],
     )?;

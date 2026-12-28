@@ -575,6 +575,9 @@ fn run_16rack_soak(
                     macro1: 0.5,
                     macro2: 0.25,
                     macro3: 0.5,
+                    pitch_bend: 0.0,
+                    motion: 0.0,
+                    ribbon: 0.0,
                 },
             );
         }

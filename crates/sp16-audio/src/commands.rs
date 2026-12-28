@@ -260,6 +260,11 @@ pub enum RtCommand {
         send_a: f32,
         send_b: f32,
     },
+    /// Configure global Send A/B tap point (`true` = post-fader, `false` = pre-fader).
+    SetSendPrePost {
+        send_a_post: bool,
+        send_b_post: bool,
+    },
     SetTrackOutputRoute {
         rack: RackId,
         track: TrackId,

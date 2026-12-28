@@ -1460,7 +1460,8 @@ fn next_stretch_mode(cur: StretchMode) -> StretchMode {
     match cur {
         StretchMode::Off => StretchMode::Wsola,
         StretchMode::Wsola => StretchMode::Pvoc,
-        StretchMode::Pvoc => StretchMode::Off,
+        StretchMode::Pvoc => StretchMode::MasterTempo,
+        StretchMode::MasterTempo => StretchMode::Off,
     }
 }
 
@@ -4173,9 +4174,10 @@ fn xy_fx_overlay_active(ui: &UiState) -> bool {
 
 fn prev_stretch_mode(cur: StretchMode) -> StretchMode {
     match cur {
-        StretchMode::Off => StretchMode::Pvoc,
+        StretchMode::Off => StretchMode::MasterTempo,
         StretchMode::Wsola => StretchMode::Off,
         StretchMode::Pvoc => StretchMode::Wsola,
+        StretchMode::MasterTempo => StretchMode::Pvoc,
     }
 }
 

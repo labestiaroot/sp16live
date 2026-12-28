@@ -1140,6 +1140,27 @@ impl SidechainNode {
     }
 }
 
+/// Tap point used when reading a sidechain source signal.
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum SidechainTapPoint {
+    /// Before track/rack fader gain.
+    PreFader = 0,
+    /// After insert/track FX processing, before fader.
+    PostInsert = 1,
+    /// After fader (default, backward compatible).
+    #[default]
+    PostFader = 2,
+}
+
+/// Directed sidechain edge metadata.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct SidechainEdge {
+    pub src: SidechainNode,
+    pub dst: SidechainNode,
+    pub tap: SidechainTapPoint,
+}
+
 /// Deterministic error returned when a sidechain route would introduce a feedback cycle (`INV-V3-15`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum SidechainCycleError {
@@ -1161,6 +1182,7 @@ pub enum SidechainCycleError {
 pub struct SidechainGraph {
     adj: [[u64; SIDECHAIN_WORDS]; SIDECHAIN_NODE_COUNT],
     edges: usize,
+    edge_meta: [SidechainEdge; 256],
 }
 
 impl SidechainGraph {
@@ -1170,6 +1192,11 @@ impl SidechainGraph {
         Self {
             adj: [[0u64; SIDECHAIN_WORDS]; SIDECHAIN_NODE_COUNT],
             edges: 0,
+            edge_meta: [SidechainEdge {
+                src: SidechainNode::Master,
+                dst: SidechainNode::Master,
+                tap: SidechainTapPoint::PostFader,
+            }; 256],
         }
     }
 
@@ -1248,15 +1275,25 @@ impl SidechainGraph {
         count
     }
 
-    /// Add directed sidechain route `src -> dst`.
-    ///
-    /// Rejects self-loops (`src == dst`), multi-hop cycles (`dst ->* src`), and attempts to
-    /// exceed `MAX_SIDECHAIN_SOURCES_PER_NODE` (`16`) incoming edges to `dst` deterministically
-    /// with `Err(SidechainCycleError)` while leaving the existing acyclic graph 100% unchanged.
+    /// Add directed sidechain route `src -> dst` with default [`SidechainTapPoint::PostFader`].
     pub fn connect(
         &mut self,
         src: SidechainNode,
         dst: SidechainNode,
+    ) -> Result<(), SidechainCycleError> {
+        self.connect_tap(src, dst, SidechainTapPoint::PostFader)
+    }
+
+    /// Add directed sidechain route `src -> dst` with an explicit tap point.
+    ///
+    /// Rejects self-loops (`src == dst`), multi-hop cycles (`dst ->* src`), and attempts to
+    /// exceed `MAX_SIDECHAIN_SOURCES_PER_NODE` (`16`) incoming edges to `dst` deterministically
+    /// with `Err(SidechainCycleError)` while leaving the existing acyclic graph 100% unchanged.
+    pub fn connect_tap(
+        &mut self,
+        src: SidechainNode,
+        dst: SidechainNode,
+        tap: SidechainTapPoint,
     ) -> Result<(), SidechainCycleError> {
         if src == dst {
             return Err(SidechainCycleError::SelfLoop(src));
@@ -1265,8 +1302,14 @@ impl SidechainGraph {
         let src_idx = src.index();
         let dst_idx = dst.index();
 
-        // Idempotent connect when edge already exists.
+        // Idempotent connect when edge already exists: update tap point.
         if Self::bit_is_set(&self.adj[src_idx], dst_idx) {
+            for i in 0..self.edges.min(self.edge_meta.len()) {
+                if self.edge_meta[i].src == src && self.edge_meta[i].dst == dst {
+                    self.edge_meta[i].tap = tap;
+                    break;
+                }
+            }
             return Ok(());
         }
 
@@ -1280,6 +1323,8 @@ impl SidechainGraph {
         }
 
         Self::set_bit(&mut self.adj[src_idx], dst_idx);
+        let slot = self.edges.min(self.edge_meta.len().saturating_sub(1));
+        self.edge_meta[slot] = SidechainEdge { src, dst, tap };
         self.edges += 1;
         Ok(())
     }
@@ -1290,6 +1335,23 @@ impl SidechainGraph {
         let dst_idx = dst.index();
         if Self::bit_is_set(&self.adj[src_idx], dst_idx) {
             Self::clear_bit(&mut self.adj[src_idx], dst_idx);
+            // compact edge_meta
+            let mut i = 0usize;
+            let last = self.edges.min(self.edge_meta.len());
+            while i < last {
+                if self.edge_meta[i].src == src && self.edge_meta[i].dst == dst {
+                    if last > 0 {
+                        self.edge_meta[i] = self.edge_meta[last - 1];
+                        self.edge_meta[last - 1] = SidechainEdge {
+                            src: SidechainNode::Master,
+                            dst: SidechainNode::Master,
+                            tap: SidechainTapPoint::PostFader,
+                        };
+                    }
+                    break;
+                }
+                i += 1;
+            }
             self.edges = self.edges.saturating_sub(1);
             true
         } else {
@@ -1317,6 +1379,11 @@ impl SidechainGraph {
     /// Remove all sidechain edges from the graph.
     pub fn clear(&mut self) {
         self.adj.fill([0u64; SIDECHAIN_WORDS]);
+        self.edge_meta = [SidechainEdge {
+            src: SidechainNode::Master,
+            dst: SidechainNode::Master,
+            tap: SidechainTapPoint::PostFader,
+        }; 256];
         self.edges = 0;
     }
 
@@ -1342,6 +1409,18 @@ impl SidechainGraph {
             }
         }
         written
+    }
+
+    /// Return tap point for edge `src -> dst` (defaults to [`SidechainTapPoint::PostFader`]).
+    #[inline]
+    pub fn tap_for(&self, src: SidechainNode, dst: SidechainNode) -> SidechainTapPoint {
+        let n = self.edges.min(self.edge_meta.len());
+        for e in self.edge_meta.iter().take(n) {
+            if e.src == src && e.dst == dst {
+                return e.tap;
+            }
+        }
+        SidechainTapPoint::PostFader
     }
 
     /// Verify global acyclicity across all 277 nodes using Kahn's in-degree algorithm.

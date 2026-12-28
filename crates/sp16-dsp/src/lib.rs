@@ -51,8 +51,8 @@ pub use math::{
     scrub_stereo_block, semitones_to_ratio, wrap_pi_f32, F32_ABS_MASK, F32_EXP_MASK,
 };
 pub use mod_matrix::{
-    ModDest, ModEvalOutput, ModMatrixGrid, ModSlot, ModSource, ModSourcesInput, TrackModMatrix,
-    MOD_FX_PARAM_COUNT, MOD_SLOTS_PER_TRACK,
+    ModDest, ModEvalOutput, ModMatrixGrid, ModSlot, ModSlotKind, ModSource, ModSourcesInput,
+    TrackModMatrix, MOD_FX_PARAM_COUNT, MOD_SLOTS_PER_TRACK,
 };
 pub use neon_ffi::NeonBiquad;
 pub use prophet6::{
@@ -72,11 +72,11 @@ pub use stretch::{
 };
 pub use studio_fx::{
     compute_spectrum_32, CompDetectorMode, DuckerMode, EqBandKind, EqBandParams, ReverbAlgo,
-    SaturatorMode, SidechainCycleError, SidechainGraph, SidechainNode, StudioCompFx,
-    StudioDuckerFx, StudioEqFx, StudioFxInstance, StudioFxKind, StudioMultiDelayFx,
-    StudioMultiReverbFx, StudioSaturatorFx, COMP_DEFAULT_HYSTERESIS_DB, COMP_LOOKAHEAD_SAMPLES,
-    COMP_RMS_WIN_SAMPLES, MAX_SIDECHAIN_SOURCES_PER_NODE, SIDECHAIN_NODE_COUNT,
-    STUDIO_DELAY_RING_LEN, STUDIO_REVERB_PREDELAY_LEN,
+    SaturatorMode, SidechainCycleError, SidechainEdge, SidechainGraph, SidechainNode,
+    SidechainTapPoint, StudioCompFx, StudioDuckerFx, StudioEqFx, StudioFxInstance, StudioFxKind,
+    StudioMultiDelayFx, StudioMultiReverbFx, StudioSaturatorFx, COMP_DEFAULT_HYSTERESIS_DB,
+    COMP_LOOKAHEAD_SAMPLES, COMP_RMS_WIN_SAMPLES, MAX_SIDECHAIN_SOURCES_PER_NODE,
+    SIDECHAIN_NODE_COUNT, STUDIO_DELAY_RING_LEN, STUDIO_REVERB_PREDELAY_LEN,
 };
 pub use svf::{SvfFilter, SvfMode, SVF_MAX_FREQ_HZ, SVF_MAX_RES, SVF_MIN_FREQ_HZ, SVF_MIN_RES};
 pub use wave_edit::{
@@ -269,6 +269,64 @@ pub fn resample_sinc16_block(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sidechain_tap_point_prefader_vs_postfader_selects_distinct_source() {
+        let mut graph = SidechainGraph::new();
+        let src = SidechainNode::Track {
+            rack: RackId::from_const(0),
+            track: TrackId::from_const(0),
+        };
+        let dst = SidechainNode::Track {
+            rack: RackId::from_const(0),
+            track: TrackId::from_const(1),
+        };
+        let _ = graph.connect_tap(src, dst, SidechainTapPoint::PreFader);
+        assert_eq!(graph.tap_for(src, dst), SidechainTapPoint::PreFader);
+        let _ = graph.connect_tap(src, dst, SidechainTapPoint::PostInsert);
+        assert_eq!(graph.tap_for(src, dst), SidechainTapPoint::PostInsert);
+        let _ = graph.connect_tap(src, dst, SidechainTapPoint::PostFader);
+        assert_eq!(graph.tap_for(src, dst), SidechainTapPoint::PostFader);
+    }
+
+    #[test]
+    fn mod_matrix_supports_pitchbend_motion_ribbon_and_override() {
+        let mut m = TrackModMatrix::new();
+        assert!(m.set_slot(0, ModSource::PitchBend, ModDest::Pitch, 1.0, true));
+        let out = m.evaluate(&ModSourcesInput {
+            pitch_bend: 0.5,
+            ..ModSourcesInput::ZERO
+        });
+        assert!((out.pitch - 0.5).abs() < 1e-6);
+
+        let mut m2 = TrackModMatrix::new();
+        assert!(m2.set_slot(0, ModSource::Motion, ModDest::Cutoff, 0.25, true));
+        assert!(m2.set_slot(1, ModSource::Ribbon, ModDest::Level, -0.5, true));
+        let out2 = m2.evaluate(&ModSourcesInput {
+            motion: 1.0,
+            ribbon: 1.0,
+            ..ModSourcesInput::ZERO
+        });
+        assert!((out2.cutoff - 0.25).abs() < 1e-6);
+        assert!((out2.level + 0.5).abs() < 1e-6);
+
+        let mut m3 = TrackModMatrix::new();
+        m3.set_slot_with_kind(
+            0,
+            ModSource::Lfo1,
+            ModDest::Pan,
+            0.5,
+            true,
+            ModSlotKind::Override,
+        );
+        let out3 = m3.evaluate(&ModSourcesInput {
+            lfo1: 1.0,
+            ribbon: -1.0,
+            ..ModSourcesInput::ZERO
+        });
+        assert!((out3.pan - 0.5).abs() < 1e-6);
+        let _ = ModSlotKind::Override;
+    }
+
     use super::*;
     use crate::math::{abs_f32, sin_f32, TAU};
 
@@ -1177,6 +1235,9 @@ mod tests {
             macro1: 1.0,
             macro2: f32::NAN,
             macro3: 0.0,
+            pitch_bend: 0.0,
+            motion: 0.0,
+            ribbon: 0.0,
         };
         assert_eq!(grid.evaluate_track(r3, t7, &inputs), ModEvalOutput::ZERO);
 

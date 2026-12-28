@@ -1923,8 +1923,9 @@ fn dynamic_footer_knobs(snap: &AppSnapshot, ui: &UiState) -> [KnobDisplay; KNOB_
                     value_text: we.stretch_mode.label().to_owned(),
                     norm_01: match we.stretch_mode {
                         sp16_model::StretchMode::Off => 0.0,
-                        sp16_model::StretchMode::Wsola => 0.5,
-                        sp16_model::StretchMode::Pvoc => 1.0,
+                        sp16_model::StretchMode::Wsola => 0.33,
+                        sp16_model::StretchMode::Pvoc => 0.66,
+                        sp16_model::StretchMode::MasterTempo => 1.0,
                     },
                     bipolar: false,
                     stepped_enum: true,

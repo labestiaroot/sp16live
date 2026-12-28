@@ -1680,6 +1680,7 @@ fn model_to_value_tree_with_options(
                         StretchMode::Off => "Off",
                         StretchMode::Wsola => "MT",
                         StretchMode::Pvoc => "RS",
+                        StretchMode::MasterTempo => "MT",
                     }
                     .to_owned(),
                 ),

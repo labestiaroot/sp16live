@@ -28,6 +28,8 @@ use sp16_dsp::{
 use sp16_seq::{SequencerGrid, DEFAULT_STEP_DIV_PPQ};
 
 // Re-export M0 contracts for 100% compatibility with `sp16-app` and `sp16-sim`.
+pub use sp16_dsp::ModSlotKind;
+pub use sp16_dsp::SidechainTapPoint;
 pub use sp16_dsp::TailState;
 pub use stream_ring::{AudioIoSink, NullAudioSink, StreamRing};
 
@@ -181,6 +183,31 @@ pub fn run_dsp_neon_self_check() -> bool {
 #[cfg(test)]
 mod tests {
     use std::f32::consts::TAU;
+    #[test]
+    fn debug_mod_eval() {
+        let mut engine = AudioEngine::new();
+        let r0 = RackId::from_const(0);
+        let t0 = TrackId::from_const(0);
+        assert!(engine.set_mod_slot(
+            r0,
+            t0,
+            0,
+            sp16_dsp::ModSource::Lfo1,
+            sp16_dsp::ModDest::Level,
+            -0.5,
+            true
+        ));
+        println!("MASK={}", engine.mod_matrix.active_mask(r0, t0));
+        let before = engine.mod_eval_count();
+        let _ = engine.process_block();
+        println!(
+            "BEFORE={} AFTER={} RACKS={:x}",
+            before,
+            engine.mod_eval_count(),
+            engine.active_racks_mask()
+        );
+        assert!(engine.mod_eval_count() > before);
+    }
     use std::sync::Arc;
 
     use sp16_core::{FxSlotId, FxSlotTarget, SendBusId, StepIdx};
