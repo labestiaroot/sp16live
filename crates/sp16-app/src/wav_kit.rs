@@ -2277,6 +2277,152 @@ impl StorageOsBackend for LinuxStorageOsBackend {
     }
 }
 
+/// Metadata index entry for a discovered audio sample.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)]
+pub struct SampleMeta {
+    pub path: PathBuf,
+    pub name: String,
+    pub size_bytes: u64,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub frames: u64,
+    pub duration_ms: u64,
+    pub bpm_hint: Option<f32>,
+    pub sha256_prefix: String,
+}
+
+/// Fast metadata index over a directory tree of audio samples.
+#[derive(Clone, Debug, Default)]
+#[allow(dead_code)]
+pub struct SampleLibrary {
+    entries: Vec<SampleMeta>,
+}
+
+#[allow(dead_code)]
+impl SampleLibrary {
+    pub fn index_dir(root: &Path) -> Self {
+        let mut entries = Vec::new();
+        index_dir_recursive(root, root, 0, &mut entries);
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Self { entries }
+    }
+
+    pub fn entries(&self) -> &[SampleMeta] {
+        &self.entries
+    }
+
+    pub fn find_by_name(&self, query: &str) -> Vec<&SampleMeta> {
+        let q = query.to_lowercase();
+        self.entries
+            .iter()
+            .filter(|e| e.name.to_lowercase().contains(&q))
+            .collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+#[allow(dead_code)]
+fn index_dir_recursive(_root: &Path, dir: &Path, depth: usize, out: &mut Vec<SampleMeta>) {
+    if depth > MAX_SCAN_DEPTH {
+        return;
+    }
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        // Skip symlinks and hidden entries.
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(n) => n.to_owned(),
+            None => continue,
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if meta.is_dir() {
+            index_dir_recursive(_root, &path, depth + 1, out);
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        if !is_supported_audio_filename(&name) {
+            continue;
+        }
+        if out.len() >= MAX_SCANNED_SAMPLES {
+            break;
+        }
+
+        let size_bytes = meta.len();
+        let mut sample_rate = 0u32;
+        let mut channels = 0u16;
+        let mut frames = 0u64;
+        let mut duration_ms = 0u64;
+
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_lowercase())
+            .unwrap_or_default();
+        if ext == "wav" {
+            // Read only a small header window (no full PCM decode).
+            let mut buf = vec![0u8; 65536];
+            if let Ok(mut f) = File::open(&path) {
+                if let Ok(n) = f.read(&mut buf) {
+                    buf.truncate(n);
+                    if let Ok(hdr) = parse_wav_header(&buf) {
+                        sample_rate = hdr.sample_rate_hz;
+                        channels = hdr.channels;
+                        frames = hdr.frame_count as u64;
+                        duration_ms = u64::from(hdr.duration_ms);
+                    }
+                }
+            }
+        }
+
+        // Fast SHA-256 prefix over the first chunk of the file.
+        let mut prefix_buf = vec![0u8; 4096];
+        let sha256_prefix = if let Ok(mut f) = File::open(&path) {
+            let n = f.read(&mut prefix_buf).unwrap_or(0);
+            prefix_buf.truncate(n);
+            let hash = sp16_model::sha256(&prefix_buf);
+            let hex = sp16_model::hash::format_hex_32(&hash);
+            hex.chars().take(8).collect()
+        } else {
+            String::new()
+        };
+
+        let bpm_hint = None;
+
+        out.push(SampleMeta {
+            path: path.clone(),
+            name,
+            size_bytes,
+            sample_rate,
+            channels,
+            frames,
+            duration_ms,
+            bpm_hint,
+            sha256_prefix,
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

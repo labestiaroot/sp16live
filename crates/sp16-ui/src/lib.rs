@@ -7,6 +7,7 @@
 pub mod msg;
 pub mod theme;
 pub mod view;
+pub mod view_models;
 
 use sp16_core::{LampFrame, ScreenId, TouchPoint};
 
