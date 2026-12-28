@@ -72,6 +72,7 @@ name = "sp16-model"
 version = "2.0.0"
 dependencies = [
  "sp16-core",
+ "sp16-seq",
 ]
 
 [[package]]
