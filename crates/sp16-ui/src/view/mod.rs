@@ -1070,6 +1070,9 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
     } else if ui.pitch_range_popup.open
         || ui.input_sources_popup.open
         || ui.midi_channels_popup.open
+        || ui.adsr_setting_popup.open
+        || ui.lfo_setting_popup.open
+        || ui.lfo_shape_popup.open
     {
         popups_extra::render_extra_popups(&mut b, ui);
     } else if ui.progress_modal.is_some() {
@@ -1109,6 +1112,9 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
         || ui.pitch_range_popup.open
         || ui.input_sources_popup.open
         || ui.midi_channels_popup.open
+        || ui.adsr_setting_popup.open
+        || ui.lfo_setting_popup.open
+        || ui.lfo_shape_popup.open
         || ui.progress_modal.is_some()
         || ui.confirm_dialog.is_some()
         || ui.toast_message.is_some()

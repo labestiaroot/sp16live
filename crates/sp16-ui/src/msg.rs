@@ -550,6 +550,31 @@ pub struct MidiChannelsPopup {
     pub out_channel: u8,
 }
 
+/// Compact floating ADSR setting popup (attack/release curves + retrigger).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub struct AdsrSettingPopup {
+    pub open: bool,
+    pub attack_curve: u8,
+    pub release_curve: u8,
+    pub retrigger: bool,
+}
+
+/// Compact floating LFO setting popup (trigger mode + trigger on + random start).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub struct LfoSettingPopup {
+    pub open: bool,
+    pub trigger_mode: u8,
+    pub trigger_on: bool,
+    pub random_start: bool,
+}
+
+/// Compact floating 8-shape LFO picker popup.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub struct LfoShapePickerPopup {
+    pub open: bool,
+    pub selected_shape: u8,
+}
+
 /// Pure UI-session transient state (zero hardware/IO, deterministic, multi-instance safe).
 #[derive(Clone, PartialEq, Debug)]
 pub struct UiState {
@@ -615,6 +640,9 @@ pub struct UiState {
     pub pitch_range_popup: PitchRangePopup,
     pub input_sources_popup: InputSourcesPopup,
     pub midi_channels_popup: MidiChannelsPopup,
+    pub adsr_setting_popup: AdsrSettingPopup,
+    pub lfo_setting_popup: LfoSettingPopup,
+    pub lfo_shape_popup: LfoShapePickerPopup,
     pub last_screen: Option<ScreenId>,
     pub last_revision: u64,
 }
@@ -688,6 +716,9 @@ impl UiState {
             pitch_range_popup: PitchRangePopup::default(),
             input_sources_popup: InputSourcesPopup::default(),
             midi_channels_popup: MidiChannelsPopup::default(),
+            adsr_setting_popup: AdsrSettingPopup::default(),
+            lfo_setting_popup: LfoSettingPopup::default(),
+            lfo_shape_popup: LfoShapePickerPopup::default(),
             last_screen: None,
             last_revision: 0,
         }
@@ -730,6 +761,9 @@ impl UiState {
             || self.pitch_range_popup.open
             || self.input_sources_popup.open
             || self.midi_channels_popup.open
+            || self.adsr_setting_popup.open
+            || self.lfo_setting_popup.open
+            || self.lfo_shape_popup.open
     }
 
     pub fn open_pitch_range_popup(&mut self) {
@@ -777,10 +811,37 @@ impl UiState {
         self.midi_channels_popup.open = false;
     }
 
+    pub fn open_adsr_setting_popup(&mut self) {
+        self.adsr_setting_popup.open = true;
+    }
+
+    pub fn close_adsr_setting_popup(&mut self) {
+        self.adsr_setting_popup.open = false;
+    }
+
+    pub fn open_lfo_setting_popup(&mut self) {
+        self.lfo_setting_popup.open = true;
+    }
+
+    pub fn close_lfo_setting_popup(&mut self) {
+        self.lfo_setting_popup.open = false;
+    }
+
+    pub fn open_lfo_shape_popup(&mut self) {
+        self.lfo_shape_popup.open = true;
+    }
+
+    pub fn close_lfo_shape_popup(&mut self) {
+        self.lfo_shape_popup.open = false;
+    }
+
     pub fn close_extra_popups(&mut self) {
         self.pitch_range_popup.open = false;
         self.input_sources_popup.open = false;
         self.midi_channels_popup.open = false;
+        self.adsr_setting_popup.open = false;
+        self.lfo_setting_popup.open = false;
+        self.lfo_shape_popup.open = false;
     }
 
     pub fn toggle_copy_include_seq(&mut self) {
