@@ -901,6 +901,33 @@ pub(crate) fn lfo_dest_label(dest: LfoDest) -> &'static str {
     }
 }
 
+impl crate::msg::UiState {
+    pub fn footer_breadcrumb(&self) -> String {
+        if self.xy_fx_open
+            || self.show_xy_fx
+            || self.xy_fx_view
+            || self.xy_fx_active
+            || self.xy_fx_screen
+        {
+            "XY FX".to_owned()
+        } else {
+            match self.last_screen {
+                Some(ScreenId::Home) => "HOME".to_owned(),
+                Some(ScreenId::TrackView) => "TRACK".to_owned(),
+                Some(ScreenId::Mixer) => "MIXER".to_owned(),
+                Some(ScreenId::FxBuses) => "BUSES".to_owned(),
+                Some(ScreenId::Sequencer) => "SEQ".to_owned(),
+                Some(ScreenId::Arranger) => "SONG".to_owned(),
+                Some(ScreenId::Sampling) => "SAMPLING".to_owned(),
+                Some(ScreenId::SampleBrowser) => "BROWSER".to_owned(),
+                Some(ScreenId::Utility) => "UTILITY".to_owned(),
+                Some(ScreenId::TouchCal) => "TOUCH CAL".to_owned(),
+                None => "READY".to_owned(),
+            }
+        }
+    }
+}
+
 /// Pure Elm/TEA stateless view projection from immutable `AppSnapshot` to `800 x 480` `RenderPlan`.
 pub fn view(snap: &AppSnapshot) -> RenderPlan {
     let telemetry = TelemetrySnapshot::from_snapshot(snap);
@@ -2287,11 +2314,11 @@ fn render_encoder_footer(b: &mut PlanBuilder, snap: &AppSnapshot, ui: &UiState) 
     b.fill(RectI16::new(0, FOOTER_Y, SCREEN_W, 1), BORDER_HAIRLINE);
     b.fill(RectI16::new(0, FOOTER_Y + 13, SCREEN_W, 1), SURFACE_3);
 
-    let (ctx_label, rail_accent) = footer_context_label(snap, ui);
+    let (_ctx_label, rail_accent) = footer_context_label(snap, ui);
     b.fill(RectI16::new(0, FOOTER_Y + 1, 3, 12), rail_accent);
     b.styled_text(
         RectI16::new(10, FOOTER_Y + 1, 520, 12),
-        ctx_label,
+        format!("{}  ·  K1–K6", ui.footer_breadcrumb()),
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_PRIMARY,
