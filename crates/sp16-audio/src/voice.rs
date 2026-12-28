@@ -732,7 +732,9 @@ impl StretchEnginePool {
                     .compare_exchange(v, STRETCH_OWNER_NONE, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
                 {
-                    self.wsola[idx].borrow_mut_lockfree().reset();
+                    if let Some(mut st) = self.wsola[idx].borrow_mut_lockfree() {
+                        st.reset();
+                    }
                 }
             }
             StretchMode::Pvoc
@@ -746,7 +748,9 @@ impl StretchEnginePool {
                         )
                         .is_ok() =>
             {
-                self.pvoc[idx].borrow_mut_lockfree().reset();
+                if let Some(mut st) = self.pvoc[idx].borrow_mut_lockfree() {
+                    st.reset();
+                }
             }
             _ => {}
         }
@@ -760,7 +764,9 @@ impl StretchEnginePool {
                 .compare_exchange(v, STRETCH_OWNER_NONE, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                self.wsola[i].borrow_mut_lockfree().reset();
+                if let Some(mut st) = self.wsola[i].borrow_mut_lockfree() {
+                    st.reset();
+                }
             }
         }
         for (i, owner) in self.pvoc_owner_voice.iter().enumerate() {
@@ -768,7 +774,9 @@ impl StretchEnginePool {
                 .compare_exchange(v, STRETCH_OWNER_NONE, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                self.pvoc[i].borrow_mut_lockfree().reset();
+                if let Some(mut st) = self.pvoc[i].borrow_mut_lockfree() {
+                    st.reset();
+                }
             }
         }
     }
@@ -793,14 +801,14 @@ impl StretchEnginePool {
         let idx = usize::from(slot);
         match mode {
             StretchMode::Wsola if idx < self.wsola.len() => {
-                self.wsola[idx]
-                    .borrow_mut_lockfree()
-                    .set_pitch_semitones(pitch_st);
+                if let Some(mut st) = self.wsola[idx].borrow_mut_lockfree() {
+                    st.set_pitch_semitones(pitch_st);
+                }
             }
             StretchMode::Pvoc if idx < self.pvoc.len() => {
-                self.pvoc[idx]
-                    .borrow_mut_lockfree()
-                    .set_pitch_semitones(pitch_st);
+                if let Some(mut st) = self.pvoc[idx].borrow_mut_lockfree() {
+                    st.set_pitch_semitones(pitch_st);
+                }
             }
             _ => {}
         }
@@ -815,10 +823,11 @@ impl StretchEnginePool {
         end_f: usize,
         is_loop: bool,
     ) {
-        let mut ws = self.wsola[usize::from(slot)].borrow_mut_lockfree();
-        ws.set_time_stretch(time_stretch);
-        ws.set_pitch_semitones(pitch_st);
-        ws.trigger(start_f, end_f, is_loop);
+        if let Some(mut ws) = self.wsola[usize::from(slot)].borrow_mut_lockfree() {
+            ws.set_time_stretch(time_stretch);
+            ws.set_pitch_semitones(pitch_st);
+            ws.trigger(start_f, end_f, is_loop);
+        }
     }
 
     fn configure_pvoc(
@@ -830,10 +839,11 @@ impl StretchEnginePool {
         end_f: usize,
         is_loop: bool,
     ) {
-        let mut pv = self.pvoc[usize::from(slot)].borrow_mut_lockfree();
-        pv.set_time_stretch(time_stretch);
-        pv.set_pitch_semitones(pitch_st);
-        pv.trigger(start_f, end_f, is_loop);
+        if let Some(mut pv) = self.pvoc[usize::from(slot)].borrow_mut_lockfree() {
+            pv.set_time_stretch(time_stretch);
+            pv.set_pitch_semitones(pitch_st);
+            pv.trigger(start_f, end_f, is_loop);
+        }
     }
 
     #[inline]
@@ -849,7 +859,9 @@ impl StretchEnginePool {
         if idx >= self.wsola.len() {
             return 0;
         }
-        let mut st = self.wsola[idx].borrow_mut_lockfree();
+        let Some(mut st) = self.wsola[idx].borrow_mut_lockfree() else {
+            return 0;
+        };
         st.process_block(src_l, src_r, out_l, out_r)
     }
 
@@ -866,7 +878,9 @@ impl StretchEnginePool {
         if idx >= self.pvoc.len() {
             return 0;
         }
-        let mut st = self.pvoc[idx].borrow_mut_lockfree();
+        let Some(mut st) = self.pvoc[idx].borrow_mut_lockfree() else {
+            return 0;
+        };
         st.process_block(src_l, src_r, out_l, out_r)
     }
 }

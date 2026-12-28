@@ -35,6 +35,8 @@ pub const ELF32_HEADER_SIZE: usize = 52;
 pub const ELF32_SHDR_SIZE: usize = 40;
 /// ELF32 symbol entry size in bytes.
 pub const ELF32_SYM_SIZE: usize = 16;
+/// ELF32 program header size in bytes.
+pub const ELF32_PHDR_SIZE: usize = 32;
 
 /// ELF constants for Linux `armhf` shared objects (`ET_DYN` + `EM_ARM` + hard-float).
 pub const ELF_CLASS_32: u8 = 1;
@@ -45,6 +47,9 @@ pub const EM_ARM: u16 = 40;
 pub const EF_ARM_ABI_FLOAT_HARD: u32 = 0x0000_0400;
 pub const EF_ARM_ABI_FLOAT_SOFT: u32 = 0x0000_0200;
 pub const EF_ARM_EABI_VER5: u32 = 0x0500_0000;
+pub const EF_ARM_EABIMASK: u32 = 0xFF00_0000;
+
+const PT_LOAD: u32 = 1;
 
 const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
@@ -96,6 +101,8 @@ pub enum ClapPreflightError {
     UnsupportedType(u16),
     UnsupportedMachine(u16),
     MissingHardFloatAbi(u32),
+    UnsupportedEabiVersion(u32),
+    MalformedProgramHeaders,
     MalformedSectionTable,
     MalformedSymbolTable,
     MissingClapEntry,
@@ -173,9 +180,12 @@ pub fn validate_armhf_clap_elf(bytes: &[u8]) -> Result<ElfPreflightInfo, ClapPre
         return Err(ClapPreflightError::InvalidVersion((e_version & 0xFF) as u8));
     }
 
+    let e_phoff = read_u32_le(bytes, 28).ok_or(ClapPreflightError::TruncatedHeader)? as usize;
     let e_shoff = read_u32_le(bytes, 32).ok_or(ClapPreflightError::TruncatedHeader)? as usize;
     let e_flags = read_u32_le(bytes, 36).ok_or(ClapPreflightError::TruncatedHeader)?;
     let e_ehsize = read_u16_le(bytes, 40).ok_or(ClapPreflightError::TruncatedHeader)? as usize;
+    let e_phentsize = read_u16_le(bytes, 42).ok_or(ClapPreflightError::TruncatedHeader)? as usize;
+    let e_phnum = read_u16_le(bytes, 44).ok_or(ClapPreflightError::TruncatedHeader)? as usize;
     let e_shentsize = read_u16_le(bytes, 46).ok_or(ClapPreflightError::TruncatedHeader)? as usize;
     let e_shnum = read_u16_le(bytes, 48).ok_or(ClapPreflightError::TruncatedHeader)?;
 
@@ -183,8 +193,55 @@ pub fn validate_armhf_clap_elf(bytes: &[u8]) -> Result<ElfPreflightInfo, ClapPre
         return Err(ClapPreflightError::TruncatedHeader);
     }
 
+    let eabi = e_flags & EF_ARM_EABIMASK;
+    if eabi != EF_ARM_EABI_VER5 {
+        return Err(ClapPreflightError::UnsupportedEabiVersion(eabi));
+    }
+
     if (e_flags & EF_ARM_ABI_FLOAT_HARD) == 0 {
         return Err(ClapPreflightError::MissingHardFloatAbi(e_flags));
+    }
+
+    if e_phoff == 0 || e_phnum == 0 || e_phentsize < ELF32_PHDR_SIZE {
+        return Err(ClapPreflightError::MalformedProgramHeaders);
+    }
+    let ph_table_bytes = e_phnum
+        .checked_mul(e_phentsize)
+        .ok_or(ClapPreflightError::MalformedProgramHeaders)?;
+    let ph_table_end = e_phoff
+        .checked_add(ph_table_bytes)
+        .ok_or(ClapPreflightError::MalformedProgramHeaders)?;
+    if ph_table_end > bytes.len() {
+        return Err(ClapPreflightError::MalformedProgramHeaders);
+    }
+    let mut has_load_segment = false;
+    for idx in 0..e_phnum {
+        let base = idx
+            .checked_mul(e_phentsize)
+            .and_then(|o| e_phoff.checked_add(o))
+            .ok_or(ClapPreflightError::MalformedProgramHeaders)?;
+        let p_type = read_u32_le(bytes, base).ok_or(ClapPreflightError::MalformedProgramHeaders)?;
+        let p_offset = read_u32_le(bytes, base + 4)
+            .ok_or(ClapPreflightError::MalformedProgramHeaders)? as usize;
+        let p_filesz = read_u32_le(bytes, base + 16)
+            .ok_or(ClapPreflightError::MalformedProgramHeaders)? as usize;
+        let p_memsz = read_u32_le(bytes, base + 20)
+            .ok_or(ClapPreflightError::MalformedProgramHeaders)? as usize;
+        let seg_end = p_offset
+            .checked_add(p_filesz)
+            .ok_or(ClapPreflightError::MalformedProgramHeaders)?;
+        if seg_end > bytes.len() {
+            return Err(ClapPreflightError::MalformedProgramHeaders);
+        }
+        if p_type == PT_LOAD {
+            if p_memsz < p_filesz {
+                return Err(ClapPreflightError::MalformedProgramHeaders);
+            }
+            has_load_segment = true;
+        }
+    }
+    if !has_load_segment {
+        return Err(ClapPreflightError::MalformedProgramHeaders);
     }
 
     if e_shoff == 0 || e_shnum == 0 || e_shentsize < ELF32_SHDR_SIZE {
@@ -342,7 +399,8 @@ pub fn build_test_clap_elf(
         dynstr.push(0u8);
     }
 
-    let dynstr_off = ELF32_HEADER_SIZE;
+    let phdr_off = ELF32_HEADER_SIZE;
+    let dynstr_off = phdr_off + ELF32_PHDR_SIZE;
     let dynstr_size = dynstr.len();
 
     let mut dynsym = Vec::with_capacity((exported_symbols.len() + 1) * ELF32_SYM_SIZE);
@@ -364,7 +422,8 @@ pub fn build_test_clap_elf(
     let dynsym_size = dynsym.len();
     let shoff = dynsym_off + dynsym_size;
 
-    let mut out = Vec::with_capacity(shoff + 3 * ELF32_SHDR_SIZE);
+    let total_len = shoff + 3 * ELF32_SHDR_SIZE;
+    let mut out = Vec::with_capacity(total_len);
     let mut ehdr = [0u8; ELF32_HEADER_SIZE];
     ehdr[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
     ehdr[4] = ei_class;
@@ -373,14 +432,30 @@ pub fn build_test_clap_elf(
     ehdr[16..18].copy_from_slice(&e_type.to_le_bytes());
     ehdr[18..20].copy_from_slice(&e_machine.to_le_bytes());
     ehdr[20..24].copy_from_slice(&1u32.to_le_bytes());
+    ehdr[28..32].copy_from_slice(&(phdr_off as u32).to_le_bytes());
     ehdr[32..36].copy_from_slice(&(shoff as u32).to_le_bytes());
     ehdr[36..40].copy_from_slice(&e_flags.to_le_bytes());
     ehdr[40..42].copy_from_slice(&(ELF32_HEADER_SIZE as u16).to_le_bytes());
+    ehdr[42..44].copy_from_slice(&(ELF32_PHDR_SIZE as u16).to_le_bytes());
+    ehdr[44..46].copy_from_slice(&1u16.to_le_bytes());
     ehdr[46..48].copy_from_slice(&(ELF32_SHDR_SIZE as u16).to_le_bytes());
     ehdr[48..50].copy_from_slice(&3u16.to_le_bytes());
     ehdr[50..52].copy_from_slice(&1u16.to_le_bytes());
 
     out.extend_from_slice(&ehdr);
+
+    // Single PT_LOAD program header covering the entire synthetic image.
+    let mut phdr = [0u8; ELF32_PHDR_SIZE];
+    phdr[0..4].copy_from_slice(&PT_LOAD.to_le_bytes());
+    phdr[4..8].copy_from_slice(&0u32.to_le_bytes());
+    phdr[8..12].copy_from_slice(&0u32.to_le_bytes());
+    phdr[12..16].copy_from_slice(&0u32.to_le_bytes());
+    phdr[16..20].copy_from_slice(&(shoff as u32).to_le_bytes());
+    phdr[20..24].copy_from_slice(&(shoff as u32).to_le_bytes());
+    phdr[24..28].copy_from_slice(&5u32.to_le_bytes());
+    phdr[28..32].copy_from_slice(&0x1000u32.to_le_bytes());
+    out.extend_from_slice(&phdr);
+
     out.extend_from_slice(&dynstr);
     out.extend_from_slice(&dynsym);
 
@@ -1570,9 +1645,10 @@ impl ClapHostPool {
         if let Some((r, key)) = encode_rack_local_key(binding) {
             let bank = &self.rack_banks[r];
             if let Some(existing_idx) = bank.find_key(key) {
-                let old = bank.slots[existing_idx]
-                    .borrow_mut_lockfree()
-                    .replace(runtime);
+                let Some(mut guard) = bank.slots[existing_idx].borrow_mut_lockfree() else {
+                    return Err(runtime);
+                };
+                let old = guard.replace(runtime);
                 return Ok((existing_idx, old));
             }
             if self.active_count.load(Ordering::Acquire) >= MAX_CLAP_SLOTS {
@@ -1580,12 +1656,15 @@ impl ClapHostPool {
             }
             for i in 0..MAX_CLAP_SLOTS {
                 if bank.slot_keys[i].load(Ordering::Acquire) == RACK_KEY_EMPTY {
-                    *bank.slots[i].borrow_mut_lockfree() = Some(runtime);
-                    bank.slot_keys[i].store(key, Ordering::Release);
-                    bank.set_mask_bit(binding, true);
-                    bank.active_count.fetch_add(1, Ordering::AcqRel);
-                    self.active_count.fetch_add(1, Ordering::AcqRel);
-                    return Ok((i, None));
+                    if let Some(mut guard) = bank.slots[i].borrow_mut_lockfree() {
+                        *guard = Some(runtime);
+                        bank.slot_keys[i].store(key, Ordering::Release);
+                        bank.set_mask_bit(binding, true);
+                        bank.active_count.fetch_add(1, Ordering::AcqRel);
+                        self.active_count.fetch_add(1, Ordering::AcqRel);
+                        return Ok((i, None));
+                    }
+                    return Err(runtime);
                 }
             }
             return Err(runtime);
@@ -1599,7 +1678,10 @@ impl ClapHostPool {
         if !replacing && self.active_count.load(Ordering::Acquire) >= MAX_CLAP_SLOTS {
             return Err(runtime);
         }
-        let old = self.bus_slots[b_idx].borrow_mut_lockfree().replace(runtime);
+        let Some(mut bus_guard) = self.bus_slots[b_idx].borrow_mut_lockfree() else {
+            return Err(runtime);
+        };
+        let old = bus_guard.replace(runtime);
         if !replacing {
             self.bus_active_mask
                 .fetch_or(1u16 << b_idx, Ordering::Release);
@@ -1623,11 +1705,12 @@ impl ClapHostPool {
         if let Some((r, key)) = encode_rack_local_key(binding) {
             let bank = &self.rack_banks[r];
             let idx = bank.find_key(key)?;
+            let mut guard = bank.slots[idx].borrow_mut_lockfree()?;
             bank.set_mask_bit(binding, false);
             bank.slot_keys[idx].store(RACK_KEY_EMPTY, Ordering::Release);
             bank.active_count.fetch_sub(1, Ordering::AcqRel);
             self.active_count.fetch_sub(1, Ordering::AcqRel);
-            return bank.slots[idx].borrow_mut_lockfree().take();
+            return guard.take();
         }
 
         let b_idx = global_bus_slot_index(binding)?;
@@ -1635,9 +1718,10 @@ impl ClapHostPool {
         if (self.bus_active_mask.load(Ordering::Acquire) & bit) == 0 {
             return None;
         }
+        let mut guard = self.bus_slots[b_idx].borrow_mut_lockfree()?;
         self.bus_active_mask.fetch_and(!bit, Ordering::Release);
         self.active_count.fetch_sub(1, Ordering::AcqRel);
-        self.bus_slots[b_idx].borrow_mut_lockfree().take()
+        guard.take()
     }
 
     /// Lock-free per-slot access strictly partitioned by rack/bus:
@@ -1656,7 +1740,7 @@ impl ClapHostPool {
                 return None;
             }
             let idx = bank.find_key(key)?;
-            let mut guard = bank.slots[idx].borrow_mut_lockfree();
+            let mut guard = bank.slots[idx].borrow_mut_lockfree()?;
             return guard.as_mut().map(f);
         }
 
@@ -1664,7 +1748,7 @@ impl ClapHostPool {
         if (self.bus_active_mask.load(Ordering::Acquire) & (1u16 << b_idx)) == 0 {
             return None;
         }
-        let mut guard = self.bus_slots[b_idx].borrow_mut_lockfree();
+        let mut guard = self.bus_slots[b_idx].borrow_mut_lockfree()?;
         guard.as_mut().map(f)
     }
 
@@ -1701,7 +1785,10 @@ impl ClapHostPool {
         }
         for i in 0..MAX_CLAP_SLOTS {
             if bank.slot_keys[i].load(Ordering::Acquire) != RACK_KEY_EMPTY {
-                if let Some(rt) = bank.slots[i].borrow_mut_lockfree().as_ref() {
+                let Some(guard) = bank.slots[i].borrow_mut_lockfree() else {
+                    return false;
+                };
+                if let Some(rt) = guard.as_ref() {
                     if rt.has_active_tail() {
                         return false;
                     }
@@ -1761,8 +1848,10 @@ impl ClapHostPool {
             }
             for i in 0..MAX_CLAP_SLOTS {
                 if bank.slot_keys[i].load(Ordering::Acquire) != RACK_KEY_EMPTY {
-                    if let Some(rt) = bank.slots[i].borrow_mut_lockfree().as_mut() {
-                        rt.reset();
+                    if let Some(mut guard) = bank.slots[i].borrow_mut_lockfree() {
+                        if let Some(rt) = guard.as_mut() {
+                            rt.reset();
+                        }
                     }
                 }
             }
@@ -1771,8 +1860,10 @@ impl ClapHostPool {
         if bmask != 0 {
             for i in 0..GLOBAL_BUS_CLAP_SLOTS {
                 if (bmask & (1u16 << i)) != 0 {
-                    if let Some(rt) = self.bus_slots[i].borrow_mut_lockfree().as_mut() {
-                        rt.reset();
+                    if let Some(mut guard) = self.bus_slots[i].borrow_mut_lockfree() {
+                        if let Some(rt) = guard.as_mut() {
+                            rt.reset();
+                        }
                     }
                 }
             }
@@ -1795,15 +1886,21 @@ impl ClapHostPool {
             }
             for i in 0..MAX_CLAP_SLOTS {
                 if bank.slot_keys[i].load(Ordering::Acquire) != RACK_KEY_EMPTY {
-                    if let Some(rt) = bank.slots[i].borrow_mut_lockfree().as_mut() {
-                        if rt.is_quarantined()
-                            && !rt.is_missing()
-                            && matches!(
-                                rt.transfer_to_quarantine(ledger, budget, default_footprint_bytes),
-                                Ok(true)
-                            )
-                        {
-                            moved += 1;
+                    if let Some(mut guard) = bank.slots[i].borrow_mut_lockfree() {
+                        if let Some(rt) = guard.as_mut() {
+                            if rt.is_quarantined()
+                                && !rt.is_missing()
+                                && matches!(
+                                    rt.transfer_to_quarantine(
+                                        ledger,
+                                        budget,
+                                        default_footprint_bytes
+                                    ),
+                                    Ok(true)
+                                )
+                            {
+                                moved += 1;
+                            }
                         }
                     }
                 }
@@ -1813,15 +1910,21 @@ impl ClapHostPool {
         if bmask != 0 {
             for i in 0..GLOBAL_BUS_CLAP_SLOTS {
                 if (bmask & (1u16 << i)) != 0 {
-                    if let Some(rt) = self.bus_slots[i].borrow_mut_lockfree().as_mut() {
-                        if rt.is_quarantined()
-                            && !rt.is_missing()
-                            && matches!(
-                                rt.transfer_to_quarantine(ledger, budget, default_footprint_bytes),
-                                Ok(true)
-                            )
-                        {
-                            moved += 1;
+                    if let Some(mut guard) = self.bus_slots[i].borrow_mut_lockfree() {
+                        if let Some(rt) = guard.as_mut() {
+                            if rt.is_quarantined()
+                                && !rt.is_missing()
+                                && matches!(
+                                    rt.transfer_to_quarantine(
+                                        ledger,
+                                        budget,
+                                        default_footprint_bytes
+                                    ),
+                                    Ok(true)
+                                )
+                            {
+                                moved += 1;
+                            }
                         }
                     }
                 }

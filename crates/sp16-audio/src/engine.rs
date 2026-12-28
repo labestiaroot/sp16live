@@ -581,7 +581,9 @@ impl ForkJoinTask for RackParallelTask {
         if r >= self.units.len() {
             return;
         }
-        let mut unit_guard = self.units[r].borrow_mut_lockfree();
+        let Some(mut unit_guard) = self.units[r].borrow_mut_lockfree() else {
+            return;
+        };
         let unit: &mut RackDspUnit = &mut unit_guard;
         let rack_id = unit.rack_id;
         let bpm = f32::from_bits(self.bpm_bits.load(Ordering::Acquire));
@@ -1754,19 +1756,21 @@ impl AudioEngine {
     /// override mode so unit tests can assert exact source values alongside live LFO mode).
     #[inline]
     pub fn set_track_mod_sources(&mut self, rack: RackId, track: TrackId, inputs: ModSourcesInput) {
-        let mut unit = self.rack_parallel.units[rack.index()].borrow_mut_lockfree();
-        let lm = &mut unit.live_mods[track.index()];
-        lm.manual_override = true;
-        lm.manual_inputs = inputs;
+        if let Some(mut unit) = self.rack_parallel.units[rack.index()].borrow_mut_lockfree() {
+            let lm = &mut unit.live_mods[track.index()];
+            lm.manual_override = true;
+            lm.manual_inputs = inputs;
+        }
     }
 
     /// Update live pad aftertouch / poly-pressure (`0.0..=1.0` -> `Macro1`) WITHOUT toggling
     /// `manual_override`, keeping live LFO1, LFO2, AHDSR, Velocity, and TouchStrip active!
     #[inline]
     pub fn set_track_aftertouch(&mut self, rack: RackId, track: TrackId, pressure: f32) {
-        let mut unit = self.rack_parallel.units[rack.index()].borrow_mut_lockfree();
-        let lm = &mut unit.live_mods[track.index()];
-        lm.manual_inputs.macro1 = scrub_f32(pressure).clamp(0.0, 1.0);
+        if let Some(mut unit) = self.rack_parallel.units[rack.index()].borrow_mut_lockfree() {
+            let lm = &mut unit.live_mods[track.index()];
+            lm.manual_inputs.macro1 = scrub_f32(pressure).clamp(0.0, 1.0);
+        }
     }
 
     /// Configure one of the two live per-track 8-shape tempo-synced `Lfo`s (`lfo_index` `0` or `1`)
@@ -1784,18 +1788,19 @@ impl AudioEngine {
         beats_per_cycle: f32,
     ) {
         let bpm = (self.seq.effective_bpm_x100() as f32) * 0.01;
-        let mut unit = self.rack_parallel.units[rack.index()].borrow_mut_lockfree();
-        let lm = &mut unit.live_mods[track.index()];
-        lm.manual_override = false;
-        let lfo = if lfo_index == 0 {
-            &mut lm.lfo1
-        } else {
-            &mut lm.lfo2
-        };
-        lfo.set_shape(shape);
-        lfo.set_mode(mode);
-        lfo.set_rate_hz(rate_hz);
-        lfo.set_tempo_sync(tempo_sync, bpm, beats_per_cycle);
+        if let Some(mut unit) = self.rack_parallel.units[rack.index()].borrow_mut_lockfree() {
+            let lm = &mut unit.live_mods[track.index()];
+            lm.manual_override = false;
+            let lfo = if lfo_index == 0 {
+                &mut lm.lfo1
+            } else {
+                &mut lm.lfo2
+            };
+            lfo.set_shape(shape);
+            lfo.set_mode(mode);
+            lfo.set_rate_hz(rate_hz);
+            lfo.set_tempo_sync(tempo_sync, bpm, beats_per_cycle);
+        }
     }
 
     /// Inspect the last evaluated modulation deltas for `(rack, track)`.
@@ -1803,7 +1808,8 @@ impl AudioEngine {
     pub fn last_mod_eval(&self, rack: RackId, track: TrackId) -> ModEvalOutput {
         self.rack_parallel.units[rack.index()]
             .borrow_mut_lockfree()
-            .last_mod_eval[track.index()]
+            .map(|unit| unit.last_mod_eval[track.index()])
+            .unwrap_or(ModEvalOutput::ZERO)
     }
 
     /// Claim exclusive Prophet-6 AFS ownership (`maxActive = 1`, `256`-sample handoff fade).
@@ -1898,8 +1904,9 @@ impl AudioEngine {
     pub fn active_fx_count(&self) -> u16 {
         let mut rack_count = 0usize;
         for unit_cell in self.rack_parallel.units.iter() {
-            let unit = unit_cell.borrow_mut_lockfree();
-            rack_count += unit.fx.iter().filter(|s| s.is_occupied()).count();
+            if let Some(unit) = unit_cell.borrow_mut_lockfree() {
+                rack_count += unit.fx.iter().filter(|s| s.is_occupied()).count();
+            }
         }
         let bus_count = rack_count
             + self.send_a_fx.iter().filter(|s| s.is_occupied()).count()
@@ -1922,7 +1929,10 @@ impl AudioEngine {
                 if s >= RACK_FX_SLOTS {
                     return Err(AudioEngineError::InvalidFxSlot);
                 }
-                let mut unit = self.rack_parallel.units[rack.index()].borrow_mut_lockfree();
+                let Some(mut unit) = self.rack_parallel.units[rack.index()].borrow_mut_lockfree()
+                else {
+                    return Err(AudioEngineError::FxPool(FxPoolError::LockBusy));
+                };
                 Ok(f(&mut unit.fx[s], delay_pool))
             }
             FxSlotTarget::SendBus { bus, slot } => {
@@ -2153,8 +2163,9 @@ impl AudioEngine {
                 if s >= RACK_FX_SLOTS {
                     return None;
                 }
-                let unit = self.rack_parallel.units[rack.index()].borrow_mut_lockfree();
-                unit.fx[s].processor_kind()
+                self.rack_parallel.units[rack.index()]
+                    .borrow_mut_lockfree()
+                    .and_then(|unit| unit.fx[s].processor_kind())
             }
             FxSlotTarget::SendBus { bus, slot } => {
                 let s = slot.index();
@@ -2187,7 +2198,9 @@ impl AudioEngine {
 
     #[inline]
     fn all_rack_bus_fx_sleeping(&self, r: usize) -> bool {
-        let unit = self.rack_parallel.units[r].borrow_mut_lockfree();
+        let Some(unit) = self.rack_parallel.units[r].borrow_mut_lockfree() else {
+            return false;
+        };
         for s in 0..RACK_FX_SLOTS {
             if !unit.fx[s].tail_state().is_sleeping() {
                 return false;
@@ -2228,13 +2241,14 @@ impl AudioEngine {
     fn reset_all_fx_and_tails(&mut self) {
         self.track_fx.reset_all_tails();
         for unit_cell in self.rack_parallel.units.iter() {
-            let mut unit = unit_cell.borrow_mut_lockfree();
-            for slot in unit.fx.iter_mut() {
-                slot.reset();
+            if let Some(mut unit) = unit_cell.borrow_mut_lockfree() {
+                for slot in unit.fx.iter_mut() {
+                    slot.reset();
+                }
+                unit.last_eq_spectrum = None;
+                unit.scratch_active = false;
+                unit.scratch.reset();
             }
-            unit.last_eq_spectrum = None;
-            unit.scratch_active = false;
-            unit.scratch.reset();
         }
         for s in &mut self.send_a_fx {
             s.reset();
@@ -2272,12 +2286,13 @@ impl AudioEngine {
             *block = Block64Stereo::silent();
         }
         for unit_cell in self.rack_parallel.units.iter() {
-            let mut unit = unit_cell.borrow_mut_lockfree();
-            unit.live_mods = core::array::from_fn(|_| TrackLiveModState::new());
-            unit.last_mod_eval = [ModEvalOutput::ZERO; TRACK_COUNT];
-            unit.track_l.fill(0.0);
-            unit.track_r.fill(0.0);
-            unit.mod_evals_this_block = 0;
+            if let Some(mut unit) = unit_cell.borrow_mut_lockfree() {
+                unit.live_mods = core::array::from_fn(|_| TrackLiveModState::new());
+                unit.last_mod_eval = [ModEvalOutput::ZERO; TRACK_COUNT];
+                unit.track_l.fill(0.0);
+                unit.track_r.fill(0.0);
+                unit.mod_evals_this_block = 0;
+            }
         }
         for lane in self.motion_lanes.iter_mut() {
             *lane = MotionLaneState::new();
@@ -2358,8 +2373,7 @@ impl AudioEngine {
         self.wake_rack(rack);
 
         // Update track's live ModSource::Velocity & trigger Trigger/OneShot LFOs.
-        {
-            let mut unit = self.rack_parallel.units[rack.index()].borrow_mut_lockfree();
+        if let Some(mut unit) = self.rack_parallel.units[rack.index()].borrow_mut_lockfree() {
             let lm = &mut unit.live_mods[track.index()];
             lm.last_velocity = vel;
             lm.lfo1.trigger();
@@ -2871,8 +2885,10 @@ impl AudioEngine {
                 );
             }
             RtCommand::SetTrackTouchStrip { rack, track, value } => {
-                let mut unit = self.rack_parallel.units[rack.index()].borrow_mut_lockfree();
-                unit.live_mods[track.index()].touch_strip = scrub_f32(value).clamp(-1.0, 1.0);
+                if let Some(mut unit) = self.rack_parallel.units[rack.index()].borrow_mut_lockfree()
+                {
+                    unit.live_mods[track.index()].touch_strip = scrub_f32(value).clamp(-1.0, 1.0);
+                }
             }
             RtCommand::ScratchTouchDown {
                 rack,
@@ -2886,9 +2902,9 @@ impl AudioEngine {
                             cfg.slice_region
                                 .clamp_to_len(buf.len())
                                 .unwrap_or((0, buf.len(), 0));
+                        if let Some(mut unit) =
+                            self.rack_parallel.units[rack.index()].borrow_mut_lockfree()
                         {
-                            let mut unit =
-                                self.rack_parallel.units[rack.index()].borrow_mut_lockfree();
                             unit.scratch.set_region(s, e, true);
                             unit.scratch.touch_down(norm_pos);
                             unit.scratch_track = Some(track.get());
@@ -2903,16 +2919,20 @@ impl AudioEngine {
                 track,
                 norm_pos,
             } => {
-                let mut unit = self.rack_parallel.units[rack.index()].borrow_mut_lockfree();
-                if unit.scratch_track == Some(track.get()) {
-                    unit.scratch.touch_move(norm_pos, BLOCK_FRAMES as f32);
+                if let Some(mut unit) = self.rack_parallel.units[rack.index()].borrow_mut_lockfree()
+                {
+                    if unit.scratch_track == Some(track.get()) {
+                        unit.scratch.touch_move(norm_pos, BLOCK_FRAMES as f32);
+                    }
                 }
             }
             RtCommand::ScratchTouchRelease { rack, track } => {
-                let mut unit = self.rack_parallel.units[rack.index()].borrow_mut_lockfree();
-                if unit.scratch_track == Some(track.get()) {
-                    unit.scratch.touch_release();
-                    unit.scratch_active = false;
+                if let Some(mut unit) = self.rack_parallel.units[rack.index()].borrow_mut_lockfree()
+                {
+                    if unit.scratch_track == Some(track.get()) {
+                        unit.scratch.touch_release();
+                        unit.scratch_active = false;
+                    }
                 }
             }
             RtCommand::SetRackGain { rack, gain } => {
@@ -3706,7 +3726,9 @@ impl AudioEngine {
                 continue;
             }
             self.racks_processed_blocks = self.racks_processed_blocks.saturating_add(1);
-            let mut unit = self.rack_parallel.units[r].borrow_mut_lockfree();
+            let Some(mut unit) = self.rack_parallel.units[r].borrow_mut_lockfree() else {
+                continue;
+            };
             unit.tracks_cfg = self.tracks[r];
             unit.route_fades = self.router.rack_fades(r);
             unit.gain = self.racks[r].gain;
@@ -3724,7 +3746,9 @@ impl AudioEngine {
             if (dispatch_mask & (1u16 << r)) == 0 {
                 continue;
             }
-            let mut unit = self.rack_parallel.units[r].borrow_mut_lockfree();
+            let Some(mut unit) = self.rack_parallel.units[r].borrow_mut_lockfree() else {
+                continue;
+            };
             let k = unit.staged_voice_count;
             if k < GLOBAL_VOICE_COUNT {
                 unit.staged_voices[k] = *v;
@@ -3740,7 +3764,9 @@ impl AudioEngine {
             if (dispatch_mask & (1u16 << r)) == 0 {
                 continue;
             }
-            let mut unit = self.rack_parallel.units[r].borrow_mut_lockfree();
+            let Some(mut unit) = self.rack_parallel.units[r].borrow_mut_lockfree() else {
+                continue;
+            };
             let k = unit.staged_tail_count;
             if k < DYING_TAIL_COUNT {
                 unit.staged_tails[k] = *tail;
@@ -3775,6 +3801,11 @@ impl AudioEngine {
                     &mut self.output.p6_send_l,
                     &mut self.output.p6_send_r,
                 );
+            } else {
+                let _ = self.prophet6.process_ping_cal_block_silent(
+                    &mut self.output.p6_send_l,
+                    &mut self.output.p6_send_r,
+                );
             }
         }
 
@@ -3799,7 +3830,10 @@ impl AudioEngine {
             let rack_id = RackId::clamped(r as u8);
 
             let (mut buf_l, mut buf_r, mut rack_vu, rack_eq_spec, rack_vis, max_track_peak) = {
-                let mut unit = self.rack_parallel.units[r].borrow_mut_lockfree();
+                let Some(mut unit) = self.rack_parallel.units[r].borrow_mut_lockfree() else {
+                    self.last_rack_blocks[r] = Block64Stereo::silent();
+                    continue;
+                };
 
                 // Sync back updated voices, dying tails, and output route fades.
                 for k in 0..unit.staged_voice_count {
@@ -4397,8 +4431,7 @@ impl AudioEngine {
                 if s < RACK_FX_SLOTS {
                     self.rack_parallel.units[rack.index()]
                         .borrow_mut_lockfree()
-                        .fx[s]
-                        .visual_snapshot()
+                        .and_then(|unit| unit.fx[s].visual_snapshot())
                 } else {
                     None
                 }

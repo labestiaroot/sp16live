@@ -11,8 +11,8 @@
 //! - `HwDisplay::open` graceful error handling on nonexistent DRM/FB nodes.
 
 use sp16_hal_sys::{
-    gpio_line_is_forbidden, hw_backlight_set_step, HalStatus, HwAlsa, HwDac, HwDisplay, HwPanel,
-    HwStrip,
+    gpio_line_is_forbidden, gpio_line_is_forbidden_for_chip, hw_backlight_set_step, HalStatus,
+    HwAlsa, HwDac, HwDisplay, HwPanel, HwStrip,
 };
 
 #[test]
@@ -145,15 +145,24 @@ fn hw_panel_open_rejects_forbidden_paths_traversal_and_h05_gpiochip2_line29() {
 
     // H-05: gpiochip2 line 29 == global pin 93 (GPIO3_IO29 / SABRESD_POWER_OFF).
     assert!(gpio_line_is_forbidden(None, 2 * 32 + 29));
+    assert!(gpio_line_is_forbidden_for_chip(Some("/dev/gpiochip2"), 29));
+    assert!(gpio_line_is_forbidden_for_chip(Some("/dev/gpiochip4"), 93));
+    assert!(!gpio_line_is_forbidden_for_chip(Some("/dev/gpiochip2"), 30));
     assert!(gpio_line_is_forbidden(Some("GPIO3_IO29"), -1));
     assert!(gpio_line_is_forbidden(Some("SABRESD_POWER_OFF"), -1));
     assert!(
-        HwPanel::open(Some("/dev/spidev0.1"), Some("/dev/gpiochip2"), 29).is_err(),
+        matches!(
+            HwPanel::open(Some("/dev/spidev0.1"), Some("/dev/gpiochip2"), 29),
+            Err(HalStatus::ForbiddenPath)
+        ),
         "HwPanel::open must reject H-05 gpiochip2 line 29"
     );
     // Even if spidev points to an existing node (/dev/null), C guard rejects gpiochip2 line 29 before open().
     assert!(
-        HwPanel::open(Some("/dev/null"), Some("/dev/gpiochip2"), 29).is_err(),
+        matches!(
+            HwPanel::open(Some("/dev/null"), Some("/dev/gpiochip2"), 29),
+            Err(HalStatus::ForbiddenPath)
+        ),
         "HwPanel::open must fail-closed on H-05 gpiochip2 line 29 even with existing SPI path"
     );
     assert!(matches!(
@@ -190,7 +199,10 @@ fn hw_dac_open_and_backlight_step_enforce_zero_flash_h05_and_inv_ms_bl() {
         "HwDac::open must reject '../' path"
     );
     assert!(
-        HwDac::open(Some("/dev/spidev4.0"), Some("/dev/gpiochip2"), 29).is_err(),
+        matches!(
+            HwDac::open(Some("/dev/spidev4.0"), Some("/dev/gpiochip2"), 29),
+            Err(HalStatus::ForbiddenPath)
+        ),
         "HwDac::open must reject H-05 gpiochip2 line 29"
     );
     assert!(matches!(

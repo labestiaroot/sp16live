@@ -159,9 +159,6 @@ fn s02_02_chunked_wav_resampler_preserves_phase_and_total_output_frames() -> Res
         let mut r = [0.0f32; 64];
         let n = streamer.read_stereo_block(&mut l, &mut r);
         if n == 0 {
-            if streamer.is_eof() {
-                break;
-            }
             std::thread::yield_now();
             continue;
         }

@@ -73,6 +73,10 @@ pub enum FxPoolError {
     PoolExhausted,
     /// Swap requested identical indices (`slot_a == slot_b`).
     SameSlot,
+    /// All reorder crossfade lanes are busy or the target track already has an active crossfade.
+    ReorderBusy,
+    /// A disjoint `RackCell` remained contended beyond its bounded spin budget.
+    LockBusy,
 }
 
 /// Pre-allocated lock-free pool of `4,000 ms` stereo [`DelayBuffer`]s (zero RT heap allocs).
@@ -122,7 +126,9 @@ impl DelayBufferPool {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    self.buffers[i].borrow_mut_lockfree().reset();
+                    if let Some(mut buf) = self.buffers[i].borrow_mut_lockfree() {
+                        buf.reset();
+                    }
                     return Some(i as u8);
                 }
                 Err(obs) => mask = obs,
@@ -135,7 +141,9 @@ impl DelayBufferPool {
         use std::sync::atomic::Ordering;
         let i = usize::from(idx);
         if i < self.buffers.len() {
-            self.buffers[i].borrow_mut_lockfree().reset();
+            if let Some(mut buf) = self.buffers[i].borrow_mut_lockfree() {
+                buf.reset();
+            }
             self.in_use_mask.fetch_and(!(1u8 << i), Ordering::AcqRel);
         }
     }
@@ -149,14 +157,16 @@ impl DelayBufferPool {
     ) -> Option<R> {
         let i = usize::from(idx);
         let cell = self.buffers.get(i)?;
-        let mut guard = cell.borrow_mut_lockfree();
+        let mut guard = cell.try_borrow_mut()?;
         Some(f(&mut guard))
     }
 
     /// Reset all buffers cleanly (Panic / GlobalPanic).
     pub fn reset_all(&self) {
         for cell in self.buffers.iter() {
-            cell.borrow_mut_lockfree().reset();
+            if let Some(mut buf) = cell.borrow_mut_lockfree() {
+                buf.reset();
+            }
         }
     }
 }
@@ -650,7 +660,9 @@ impl TrackFxParallelStore {
         // Check if a clickless 441-sample slot reorder crossfade lane targets this track.
         let mut active_lane_idx: Option<usize> = None;
         for (i, lane_cell) in self.xfade_lanes.iter().enumerate() {
-            let lane = lane_cell.borrow_mut_lockfree();
+            let Some(lane) = lane_cell.borrow_mut_lockfree() else {
+                continue;
+            };
             if lane.target == Some((rack, track)) && lane.crossfade.is_active() {
                 active_lane_idx = Some(i);
                 break;
@@ -661,8 +673,7 @@ impl TrackFxParallelStore {
             let mut old_l = *left;
             let mut old_r = *right;
 
-            {
-                let mut lane = self.xfade_lanes[lane_idx].borrow_mut_lockfree();
+            if let Some(mut lane) = self.xfade_lanes[lane_idx].borrow_mut_lockfree() {
                 for s in 0..TRACK_FX_SLOTS {
                     if lane.old_active[s] {
                         let fx = &mut lane.old_chain[s];
@@ -690,8 +701,7 @@ impl TrackFxParallelStore {
 
             let mut blend_l = [0.0f32; BLOCK_FRAMES];
             let mut blend_r = [0.0f32; BLOCK_FRAMES];
-            {
-                let mut lane = self.xfade_lanes[lane_idx].borrow_mut_lockfree();
+            if let Some(mut lane) = self.xfade_lanes[lane_idx].borrow_mut_lockfree() {
                 lane.crossfade.process_block_stereo(
                     &old_l,
                     &old_r,
@@ -746,7 +756,9 @@ impl TrackFxParallelStore {
             let Some(pool_idx) = self.load_binding(r, t, slot_i) else {
                 continue;
             };
-            let mut entry = self.pool[pool_idx.index()].borrow_mut_lockfree();
+            let Some(mut entry) = self.pool[pool_idx.index()].borrow_mut_lockfree() else {
+                continue;
+            };
             if !entry.occupied || entry.bypassed {
                 continue;
             }
@@ -836,8 +848,13 @@ impl Clone for ActiveTrackFxPool {
             }
         }
         for i in 0..TRACK_FX_POOL_CAPACITY {
-            let src_e = self.store.pool[i].borrow_mut_lockfree().clone();
-            *cloned.store.pool[i].borrow_mut_lockfree() = src_e;
+            if let Some(src) = self.store.pool[i].borrow_mut_lockfree() {
+                let src_e = src.clone();
+                drop(src);
+                if let Some(mut dst) = cloned.store.pool[i].borrow_mut_lockfree() {
+                    *dst = src_e;
+                }
+            }
         }
         cloned
     }
@@ -907,7 +924,7 @@ impl ActiveTrackFxPool {
     #[inline]
     pub fn slot_kind(&self, rack: RackId, track: TrackId, slot: u8) -> Option<StockFxKind> {
         let idx = self.slot_pool_idx(rack, track, slot)?;
-        let entry = self.store.pool[idx.index()].borrow_mut_lockfree();
+        let entry = self.store.pool[idx.index()].borrow_mut_lockfree()?;
         entry
             .active_processor()
             .and_then(FxSlotProcessor::stock_kind)
@@ -916,7 +933,7 @@ impl ActiveTrackFxPool {
     #[inline]
     pub fn slot_studio_kind(&self, rack: RackId, track: TrackId, slot: u8) -> Option<StudioFxKind> {
         let idx = self.slot_pool_idx(rack, track, slot)?;
-        let entry = self.store.pool[idx.index()].borrow_mut_lockfree();
+        let entry = self.store.pool[idx.index()].borrow_mut_lockfree()?;
         entry
             .active_processor()
             .and_then(FxSlotProcessor::studio_kind)
@@ -930,14 +947,14 @@ impl ActiveTrackFxPool {
         slot: u8,
     ) -> Option<FxSlotKind> {
         let idx = self.slot_pool_idx(rack, track, slot)?;
-        let entry = self.store.pool[idx.index()].borrow_mut_lockfree();
+        let entry = self.store.pool[idx.index()].borrow_mut_lockfree()?;
         entry.active_processor().map(FxSlotProcessor::kind)
     }
 
     #[inline]
     pub fn slot_eq_spectrum(&self, rack: RackId, track: TrackId, slot: u8) -> Option<[f32; 32]> {
         let idx = self.slot_pool_idx(rack, track, slot)?;
-        let entry = self.store.pool[idx.index()].borrow_mut_lockfree();
+        let entry = self.store.pool[idx.index()].borrow_mut_lockfree()?;
         entry
             .active_processor()
             .and_then(FxSlotProcessor::eq_spectrum)
@@ -953,7 +970,7 @@ impl ActiveTrackFxPool {
         slot: u8,
     ) -> Option<FxVisualSnapshot> {
         let idx = self.slot_pool_idx(rack, track, slot)?;
-        let entry = self.store.pool[idx.index()].borrow_mut_lockfree();
+        let entry = self.store.pool[idx.index()].borrow_mut_lockfree()?;
         entry
             .active_processor()
             .map(FxSlotProcessor::visual_snapshot)
@@ -962,14 +979,14 @@ impl ActiveTrackFxPool {
     #[inline]
     pub fn slot_params(&self, rack: RackId, track: TrackId, slot: u8) -> Option<FxParams> {
         let idx = self.slot_pool_idx(rack, track, slot)?;
-        let entry = self.store.pool[idx.index()].borrow_mut_lockfree();
+        let entry = self.store.pool[idx.index()].borrow_mut_lockfree()?;
         Some(entry.params)
     }
 
     #[inline]
     pub fn slot_bypassed(&self, rack: RackId, track: TrackId, slot: u8) -> Option<bool> {
         let idx = self.slot_pool_idx(rack, track, slot)?;
-        let entry = self.store.pool[idx.index()].borrow_mut_lockfree();
+        let entry = self.store.pool[idx.index()].borrow_mut_lockfree()?;
         Some(entry.bypassed)
     }
 
@@ -980,8 +997,7 @@ impl ActiveTrackFxPool {
         };
         self.store.pool[idx.index()]
             .borrow_mut_lockfree()
-            .delay_buf_idx
-            .is_some()
+            .is_some_and(|entry| entry.delay_buf_idx.is_some())
     }
 
     #[inline]
@@ -992,7 +1008,7 @@ impl ActiveTrackFxPool {
         slot: u8,
     ) -> Option<usize> {
         let idx = self.slot_pool_idx(rack, track, slot)?;
-        let entry = self.store.pool[idx.index()].borrow_mut_lockfree();
+        let entry = self.store.pool[idx.index()].borrow_mut_lockfree()?;
         entry
             .active_processor()
             .and_then(FxSlotProcessor::comp_lookahead_samples)
@@ -1001,9 +1017,10 @@ impl ActiveTrackFxPool {
     #[inline]
     pub fn slot_tail_state(&self, rack: RackId, track: TrackId, slot: u8) -> TailState {
         match self.slot_pool_idx(rack, track, slot) {
-            Some(idx) => self.store.pool[idx.index()]
-                .borrow_mut_lockfree()
-                .tail_state(),
+            Some(idx) => match self.store.pool[idx.index()].borrow_mut_lockfree() {
+                Some(entry) => entry.tail_state(),
+                None => TailState::TailRemaining(1),
+            },
             None => TailState::Sleeping,
         }
     }
@@ -1011,7 +1028,9 @@ impl ActiveTrackFxPool {
     #[inline]
     pub fn is_track_reordering(&self, rack: RackId, track: TrackId) -> bool {
         self.store.xfade_lanes.iter().any(|cell| {
-            let lane = cell.borrow_mut_lockfree();
+            let Some(lane) = cell.borrow_mut_lockfree() else {
+                return false;
+            };
             lane.target == Some((rack, track)) && lane.crossfade.is_active()
         })
     }
@@ -1035,7 +1054,10 @@ impl ActiveTrackFxPool {
 
         let mut free_idx: Option<PoolIdx> = None;
         for (i, cell) in self.store.pool.iter().enumerate() {
-            if !cell.borrow_mut_lockfree().occupied {
+            if cell
+                .borrow_mut_lockfree()
+                .is_some_and(|entry| !entry.occupied)
+            {
                 free_idx = PoolIdx::new(i as u8);
                 break;
             }
@@ -1059,8 +1081,7 @@ impl ActiveTrackFxPool {
         let (pool_idx, reused) = self.acquire_or_reuse_slot(rack, track, slot)?;
         let old_db = self.store.pool[pool_idx.index()]
             .borrow_mut_lockfree()
-            .delay_buf_idx
-            .take();
+            .and_then(|mut entry| entry.delay_buf_idx.take());
         if let Some(db) = old_db {
             self.store.delay_pool.release(db);
         }
@@ -1072,7 +1093,9 @@ impl ActiveTrackFxPool {
         };
 
         {
-            let mut entry = self.store.pool[pool_idx.index()].borrow_mut_lockfree();
+            let Some(mut entry) = self.store.pool[pool_idx.index()].borrow_mut_lockfree() else {
+                return Err(FxPoolError::LockBusy);
+            };
             entry.occupied = true;
             entry.bypassed = false;
             entry.rack = rack;
@@ -1114,8 +1137,7 @@ impl ActiveTrackFxPool {
         let (pool_idx, reused) = self.acquire_or_reuse_slot(rack, track, slot)?;
         let old_db = self.store.pool[pool_idx.index()]
             .borrow_mut_lockfree()
-            .delay_buf_idx
-            .take();
+            .and_then(|mut entry| entry.delay_buf_idx.take());
         if let Some(db) = old_db {
             self.store.delay_pool.release(db);
         }
@@ -1126,7 +1148,9 @@ impl ActiveTrackFxPool {
         };
 
         {
-            let mut entry = self.store.pool[pool_idx.index()].borrow_mut_lockfree();
+            let Some(mut entry) = self.store.pool[pool_idx.index()].borrow_mut_lockfree() else {
+                return Err(FxPoolError::LockBusy);
+            };
             entry.occupied = true;
             entry.bypassed = false;
             entry.rack = rack;
@@ -1139,6 +1163,8 @@ impl ActiveTrackFxPool {
             entry.delay_buf_idx = new_db;
             entry.mod_params_dirty = false;
             init_studio_fx_in_box(&mut entry.storage, kind);
+            let params = entry.params;
+            entry.storage.set_params(params);
             entry.storage.set_external_buffer_attached(new_db.is_some());
         }
         if !reused {
@@ -1165,7 +1191,9 @@ impl ActiveTrackFxPool {
         let Some(idx) = self.slot_pool_idx(rack, track, slot) else {
             return false;
         };
-        let mut entry = self.store.pool[idx.index()].borrow_mut_lockfree();
+        let Some(mut entry) = self.store.pool[idx.index()].borrow_mut_lockfree() else {
+            return false;
+        };
         entry.tempo_sync = enabled;
         entry.tempo_division = division;
         let bpm = self.last_bpm;
@@ -1189,7 +1217,9 @@ impl ActiveTrackFxPool {
         let Some(idx) = self.slot_pool_idx(rack, track, slot) else {
             return false;
         };
-        let mut entry = self.store.pool[idx.index()].borrow_mut_lockfree();
+        let Some(mut entry) = self.store.pool[idx.index()].borrow_mut_lockfree() else {
+            return false;
+        };
         entry.delay_mode = mode;
         if let Some(fx) = entry.active_processor_mut() {
             fx.set_delay_mode(mode);
@@ -1210,7 +1240,9 @@ impl ActiveTrackFxPool {
         let Some(idx) = self.slot_pool_idx(rack, track, slot) else {
             return false;
         };
-        let mut entry = self.store.pool[idx.index()].borrow_mut_lockfree();
+        let Some(mut entry) = self.store.pool[idx.index()].borrow_mut_lockfree() else {
+            return false;
+        };
         entry
             .active_processor_mut()
             .is_some_and(|fx| fx.set_comp_lookahead_ms(lookahead_ms))
@@ -1227,7 +1259,9 @@ impl ActiveTrackFxPool {
         let Some(idx) = self.slot_pool_idx(rack, track, slot) else {
             return false;
         };
-        let mut entry = self.store.pool[idx.index()].borrow_mut_lockfree();
+        let Some(mut entry) = self.store.pool[idx.index()].borrow_mut_lockfree() else {
+            return false;
+        };
         let clean = FxParams::normalized(params.0);
         entry.params = clean;
         entry.mod_params_dirty = false;
@@ -1251,7 +1285,9 @@ impl ActiveTrackFxPool {
         let Some(idx) = self.slot_pool_idx(rack, track, slot) else {
             return;
         };
-        let mut entry = self.store.pool[idx.index()].borrow_mut_lockfree();
+        let Some(mut entry) = self.store.pool[idx.index()].borrow_mut_lockfree() else {
+            return;
+        };
         let mut effective = entry.params.0;
         for (dst, &delta) in effective.iter_mut().zip(deltas.iter()) {
             *dst = (*dst + delta).clamp(0.0, 1.0);
@@ -1273,7 +1309,10 @@ impl ActiveTrackFxPool {
         let Some(idx) = self.slot_pool_idx(rack, track, slot) else {
             return false;
         };
-        self.store.pool[idx.index()].borrow_mut_lockfree().bypassed = bypassed;
+        let Some(mut entry) = self.store.pool[idx.index()].borrow_mut_lockfree() else {
+            return false;
+        };
+        entry.bypassed = bypassed;
         true
     }
 
@@ -1288,15 +1327,14 @@ impl ActiveTrackFxPool {
         let Some(idx) = self.store.load_binding(r, t, s) else {
             return false;
         };
+        let Some(mut entry) = self.store.pool[idx.index()].borrow_mut_lockfree() else {
+            return false;
+        };
         self.store.store_binding(r, t, s, None);
-        let old_db = self.store.pool[idx.index()]
-            .borrow_mut_lockfree()
-            .delay_buf_idx
-            .take();
+        let old_db = entry.delay_buf_idx.take();
         if let Some(db) = old_db {
             self.store.delay_pool.release(db);
         }
-        let mut entry = self.store.pool[idx.index()].borrow_mut_lockfree();
         entry.occupied = false;
         entry.bypassed = false;
         entry.mod_params_dirty = false;
@@ -1331,40 +1369,37 @@ impl ActiveTrackFxPool {
         let old_bindings: [Option<PoolIdx>; TRACK_FX_SLOTS] =
             core::array::from_fn(|s| self.store.load_binding(r, t, s));
 
-        let mut lane_idx = 0usize;
-        let mut found = false;
+        let mut lane_idx = None;
         for (i, lane_cell) in self.store.xfade_lanes.iter().enumerate() {
-            if lane_cell.borrow_mut_lockfree().target == Some((rack, track)) {
-                lane_idx = i;
-                found = true;
-                break;
+            let lane = lane_cell.try_borrow_mut().ok_or(FxPoolError::ReorderBusy)?;
+            if lane.target == Some((rack, track)) && lane.crossfade.is_active() {
+                return Err(FxPoolError::ReorderBusy);
+            }
+            if lane_idx.is_none() && !lane.is_active() {
+                lane_idx = Some(i);
             }
         }
-        if !found {
-            let mut min_rem = usize::MAX;
-            for (i, lane_cell) in self.store.xfade_lanes.iter().enumerate() {
-                let lane = lane_cell.borrow_mut_lockfree();
-                if !lane.is_active() {
-                    lane_idx = i;
-                    break;
-                }
-                let rem = lane.crossfade.remaining_samples();
-                if rem < min_rem {
-                    min_rem = rem;
-                    lane_idx = i;
-                }
-            }
-        }
+        let Some(lane_idx) = lane_idx else {
+            return Err(FxPoolError::ReorderBusy);
+        };
 
         let bpm = self.last_bpm;
         let beat_phase = self.last_beat_phase;
         {
-            let mut lane = self.store.xfade_lanes[lane_idx].borrow_mut_lockfree();
+            let Some(mut lane) = self.store.xfade_lanes[lane_idx].borrow_mut_lockfree() else {
+                return Err(FxPoolError::LockBusy);
+            };
+            if lane.is_active() {
+                return Err(FxPoolError::ReorderBusy);
+            }
             lane.target = Some((rack, track));
             lane.old_active = [false; TRACK_FX_SLOTS];
             for s in 0..TRACK_FX_SLOTS {
                 if let Some(pool_idx) = old_bindings[s] {
-                    let mut entry = self.store.pool[pool_idx.index()].borrow_mut_lockfree();
+                    let Some(mut entry) = self.store.pool[pool_idx.index()].borrow_mut_lockfree()
+                    else {
+                        return Err(FxPoolError::LockBusy);
+                    };
                     if entry.occupied && !entry.bypassed {
                         let kind = entry.storage.kind();
                         let params = entry.params;
@@ -1396,10 +1431,14 @@ impl ActiveTrackFxPool {
         self.store.store_binding(r, t, a, old_bindings[b]);
         self.store.store_binding(r, t, b, old_bindings[a]);
         if let Some(idx_a) = old_bindings[b] {
-            self.store.pool[idx_a.index()].borrow_mut_lockfree().slot = slot_a;
+            if let Some(mut entry) = self.store.pool[idx_a.index()].borrow_mut_lockfree() {
+                entry.slot = slot_a;
+            }
         }
         if let Some(idx_b) = old_bindings[a] {
-            self.store.pool[idx_b.index()].borrow_mut_lockfree().slot = slot_b;
+            if let Some(mut entry) = self.store.pool[idx_b.index()].borrow_mut_lockfree() {
+                entry.slot = slot_b;
+            }
         }
 
         Ok(())
@@ -1447,7 +1486,9 @@ impl ActiveTrackFxPool {
     /// and no reorder crossfade is active for `rack`.
     pub fn all_rack_tails_sleeping(&self, rack: RackId) -> bool {
         if self.store.xfade_lanes.iter().any(|cell| {
-            let lane = cell.borrow_mut_lockfree();
+            let Some(lane) = cell.borrow_mut_lockfree() else {
+                return false;
+            };
             matches!(lane.target, Some((r, _)) if r == rack && lane.crossfade.is_active())
         }) {
             return false;
@@ -1456,11 +1497,11 @@ impl ActiveTrackFxPool {
         for t in 0..TRACK_COUNT {
             for s in 0..TRACK_FX_SLOTS {
                 if let Some(pool_idx) = self.store.load_binding(r, t, s) {
-                    if !self.store.pool[pool_idx.index()]
-                        .borrow_mut_lockfree()
-                        .tail_state()
-                        .is_sleeping()
-                    {
+                    let Some(entry) = self.store.pool[pool_idx.index()].borrow_mut_lockfree()
+                    else {
+                        return false;
+                    };
+                    if !entry.tail_state().is_sleeping() {
                         return false;
                     }
                 }
@@ -1472,16 +1513,18 @@ impl ActiveTrackFxPool {
     /// Reset all active Track FX tails immediately (used by Panic / GlobalPanic).
     pub fn reset_all_tails(&mut self) {
         for cell in self.store.pool.iter() {
-            let mut entry = cell.borrow_mut_lockfree();
-            if entry.occupied {
-                entry.storage.reset();
+            if let Some(mut entry) = cell.borrow_mut_lockfree() {
+                if entry.occupied {
+                    entry.storage.reset();
+                }
             }
         }
         for cell in self.store.xfade_lanes.iter() {
-            let mut lane = cell.borrow_mut_lockfree();
-            lane.target = None;
-            lane.crossfade.reset();
-            lane.old_active = [false; TRACK_FX_SLOTS];
+            if let Some(mut lane) = cell.borrow_mut_lockfree() {
+                lane.target = None;
+                lane.crossfade.reset();
+                lane.old_active = [false; TRACK_FX_SLOTS];
+            }
         }
         self.store.delay_pool.reset_all();
         self.last_eq_spectrum.fill(0.0);
@@ -1490,7 +1533,9 @@ impl ActiveTrackFxPool {
     /// Gracefully put one decaying (`TailRemaining`) FX tail to sleep (`DspBudgetGovernor` `Guard`).
     pub fn shed_one_decaying_tail(&mut self) -> bool {
         for cell in self.store.pool.iter() {
-            let mut entry = cell.borrow_mut_lockfree();
+            let Some(mut entry) = cell.borrow_mut_lockfree() else {
+                continue;
+            };
             if entry.occupied
                 && !entry.bypassed
                 && matches!(entry.storage.tail_state(), TailState::TailRemaining(_))
@@ -1669,6 +1714,7 @@ impl BusFxSlot {
         self.tempo_division = TempoDivision::EighthDotted;
         self.params = FxParams([0.5, 0.5, 0.5, 0.5, 0.5, 1.0]);
         storage.set_external_buffer_attached(self.delay_buf_idx.is_some());
+        storage.set_params(self.params);
     }
 
     pub fn set_tempo_sync(&mut self, enabled: bool, division: TempoDivision, bpm: f32, phase: f32) {

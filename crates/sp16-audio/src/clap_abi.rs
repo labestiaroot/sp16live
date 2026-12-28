@@ -2188,32 +2188,114 @@ pub fn probe_clap_out_of_process(path: &Path, timeout_ms: u64) -> ClapProbeOutco
     probe_clap_with_binary(&exe, path, timeout_ms)
 }
 
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+fn spawn_capped_drain<R: Read + Send + 'static>(
+    reader: R,
+    cap: usize,
+) -> (
+    std::sync::mpsc::Receiver<Vec<u8>>,
+    std::thread::JoinHandle<()>,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let bytes = drain_pipe_capped(reader, cap);
+        let _ = tx.send(bytes);
+    });
+    (rx, handle)
+}
+
+fn collect_bounded_pipe(
+    receiver: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    wait: Duration,
+) -> Vec<u8> {
+    let Some(rx) = receiver else {
+        return Vec::new();
+    };
+    match rx.recv_timeout(wait) {
+        Ok(bytes) => {
+            if let Some(h) = handle {
+                let _ = h.join();
+            }
+            bytes
+        }
+        Err(_) => {
+            // Never block joining a reader thread if a detached grandchild still holds the pipe.
+            drop(handle);
+            Vec::new()
+        }
+    }
+}
+
+fn kill_probe_process_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pgid = child.id() as i32;
+        if pgid > 0 {
+            // SAFETY: `child` was spawned with `process_group(0)`, so `-pgid` targets only
+            // the probe child and any grandchildren it spawned.
+            unsafe {
+                let _ = kill(-pgid, 9);
+            }
+        }
+    }
+    let _ = child.kill();
+    let deadline = Instant::now() + Duration::from_millis(250);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+}
+
 /// Probe a `.clap` binary using an explicit probe helper executable (`exe --clap-probe <path>`).
 ///
 /// Continuously drains both `stdout` and `stderr` pipes on dedicated bounded reader threads
 /// BEFORE waiting on child exit so noisy plugins emitting `> 64 KiB` never deadlock on a full
-/// kernel pipe buffer!
+/// kernel pipe buffer! On Unix the probe runs in its own process group; timeout kills the whole
+/// group and pipe joins are bounded so a lingering grandchild can never hang the caller.
 pub fn probe_clap_with_binary(exe: &Path, path: &Path, timeout_ms: u64) -> ClapProbeOutcome {
-    let mut child = match Command::new(exe)
-        .arg("--clap-probe")
+    let mut cmd = Command::new(exe);
+    cmd.arg("--clap-probe")
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
     {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return ClapProbeOutcome::SpawnError(e.to_string()),
     };
+    let pgid = child.id();
 
-    let stdout_handle = child
-        .stdout
-        .take()
-        .map(|out| std::thread::spawn(move || drain_pipe_capped(out, MAX_PROBE_PIPE_BYTES)));
-    let stderr_handle = child
-        .stderr
-        .take()
-        .map(|err| std::thread::spawn(move || drain_pipe_capped(err, MAX_PROBE_PIPE_BYTES)));
+    let (stdout_rx, stdout_handle) = match child.stdout.take() {
+        Some(out) => {
+            let (rx, h) = spawn_capped_drain(out, MAX_PROBE_PIPE_BYTES);
+            (Some(rx), Some(h))
+        }
+        None => (None, None),
+    };
+    let (stderr_rx, stderr_handle) = match child.stderr.take() {
+        Some(err) => {
+            let (rx, h) = spawn_capped_drain(err, MAX_PROBE_PIPE_BYTES);
+            (Some(rx), Some(h))
+        }
+        None => (None, None),
+    };
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(50));
     let status = loop {
@@ -2221,38 +2303,42 @@ pub fn probe_clap_with_binary(exe: &Path, path: &Path, timeout_ms: u64) -> ClapP
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    if let Some(h) = stdout_handle {
-                        let _ = h.join();
-                    }
-                    if let Some(h) = stderr_handle {
-                        let _ = h.join();
-                    }
+                    kill_probe_process_tree(&mut child);
+                    drop(stdout_rx);
+                    drop(stderr_rx);
+                    drop(stdout_handle);
+                    drop(stderr_handle);
                     return ClapProbeOutcome::TimedOut { timeout_ms };
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Some(h) = stdout_handle {
-                    let _ = h.join();
-                }
-                if let Some(h) = stderr_handle {
-                    let _ = h.join();
-                }
+                kill_probe_process_tree(&mut child);
+                drop(stdout_rx);
+                drop(stderr_rx);
+                drop(stdout_handle);
+                drop(stderr_handle);
                 return ClapProbeOutcome::SpawnError(e.to_string());
             }
         }
     };
 
-    let stdout_bytes = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr_bytes = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    // Reap any detached grandchildren still holding the pipe write ends after normal child exit.
+    #[cfg(unix)]
+    {
+        let group = pgid as i32;
+        if group > 0 {
+            // SAFETY: targets only the dedicated probe process group created above.
+            unsafe {
+                let _ = kill(-group, 9);
+            }
+        }
+    }
+    let _ = (pgid,);
+
+    let collect_wait = Duration::from_millis(300);
+    let stdout_bytes = collect_bounded_pipe(stdout_rx, stdout_handle, collect_wait);
+    let stderr_bytes = collect_bounded_pipe(stderr_rx, stderr_handle, collect_wait);
 
     #[cfg(unix)]
     {
