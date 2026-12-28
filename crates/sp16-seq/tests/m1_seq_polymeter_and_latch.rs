@@ -395,21 +395,29 @@ fn m1_muted_rack_phase_lock_16_bars_zero_drift_wf10() {
     let mut pairs_checked = 0usize;
     while grid.global_tick < end_tick {
         let n = grid.advance_block(BLOCK_FRAMES, SAMPLE_RATE_HZ, &mut buf);
-        let mut aud_ticks = [0u64; 16];
-        let mut mut_ticks = [0u64; 16];
+        let mut aud_fields = [(0u8, 0u16, 0u8, 0u8, 0u8, 0u64); 16];
+        let mut mut_fields = [(0u8, 0u16, 0u8, 0u8, 0u8, 0u64); 16];
         let mut na = 0usize;
         let mut nm = 0usize;
         for ev in &buf[..n] {
-            if ev.rack == r_audible && na < aud_ticks.len() {
-                aud_ticks[na] = ev.tick;
+            let fields = (
+                ev.step.get(),
+                ev.sample_offset,
+                ev.velocity,
+                ev.ratchet_index,
+                ev.ratchet_count,
+                ev.tick,
+            );
+            if ev.rack == r_audible && na < aud_fields.len() {
+                aud_fields[na] = fields;
                 na += 1;
-            } else if ev.rack == r_muted && nm < mut_ticks.len() {
-                mut_ticks[nm] = ev.tick;
+            } else if ev.rack == r_muted && nm < mut_fields.len() {
+                mut_fields[nm] = fields;
                 nm += 1;
             }
         }
         assert_eq!(na, nm);
-        assert_eq!(&aud_ticks[..na], &mut_ticks[..nm]);
+        assert_eq!(&aud_fields[..na], &mut_fields[..nm]);
         pairs_checked += na;
     }
     assert!(pairs_checked >= 8);

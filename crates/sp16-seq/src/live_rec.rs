@@ -2,8 +2,22 @@ use sp16_core::StepIdx;
 
 use crate::pattern::{
     clamp_micro_offset, clamp_pitch_semitones, clamp_steps, clamp_velocity, PatternData, StepEvent,
-    StepKind, DEFAULT_STEP_DIV_PPQ, DEFAULT_VELOCITY, PPQ, STEP_TICKS,
+    StepKind, TrigCondition, DEFAULT_STEP_DIV_PPQ, DEFAULT_VELOCITY, MAX_MICRO_OFFSET_TICKS,
+    MAX_PROBABILITY, MIN_RATCHET, PPQ, STEP_TICKS,
 };
+
+const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let rem = a % b;
+        a = b;
+        b = rem;
+    }
+    if a == 0 {
+        1
+    } else {
+        a
+    }
+}
 
 pub const MAX_PRE_COUNT_BARS: u8 = 2;
 
@@ -108,10 +122,16 @@ pub const fn quantize_tick_to_step(
             if snapped >= pat_len {
                 snapped = 0;
             }
-            let step_u8 = (snapped / step_div).rem_euclid(len) as u8;
-            let rem = snapped - (step_u8 as i64) * step_div;
+            let mut step_i = (snapped / step_div).rem_euclid(len);
+            let mut rem = snapped - step_i * step_div;
+            if matches!(quantize, RecordQuantize::ThirtySecond)
+                && rem > MAX_MICRO_OFFSET_TICKS as i64
+            {
+                step_i = (step_i + 1).rem_euclid(len);
+                rem -= step_div;
+            }
             QuantizedStepPos {
-                step: StepIdx::clamped(step_u8),
+                step: StepIdx::clamped(step_i as u8),
                 micro_offset_ticks: clamp_micro_offset(rem as i16),
             }
         }
@@ -217,6 +237,8 @@ pub struct LiveRecState {
     pub pre_count_elapsed_ticks: u64,
     pub pre_count_total_ticks: u64,
     pub last_erased_step: Option<StepIdx>,
+    pre_count_frac_num: u128,
+    pre_count_frac_den: u128,
 }
 
 impl LiveRecState {
@@ -233,6 +255,8 @@ impl LiveRecState {
             pre_count_elapsed_ticks: 0,
             pre_count_total_ticks: 0,
             last_erased_step: None,
+            pre_count_frac_num: 0,
+            pre_count_frac_den: 1,
         }
     }
 
@@ -275,6 +299,8 @@ impl LiveRecState {
         self.phase = RecPhase::Idle;
         self.pre_count_elapsed_ticks = 0;
         self.pre_count_total_ticks = 0;
+        self.pre_count_frac_num = 0;
+        self.pre_count_frac_den = 1;
     }
 
     /// Starts a live recording session with `0`, `1`, or `2` bars of pre-count countdown.
@@ -286,6 +312,8 @@ impl LiveRecState {
         } else {
             bar_length_ticks
         };
+        self.pre_count_frac_num = 0;
+        self.pre_count_frac_den = 1;
         if bars == 0 {
             self.phase = RecPhase::Recording;
             self.pre_count_elapsed_ticks = 0;
@@ -302,6 +330,8 @@ impl LiveRecState {
         self.phase = RecPhase::Idle;
         self.pre_count_elapsed_ticks = 0;
         self.pre_count_total_ticks = 0;
+        self.pre_count_frac_num = 0;
+        self.pre_count_frac_den = 1;
         self.last_erased_step = None;
     }
 
@@ -352,40 +382,40 @@ impl LiveRecState {
 
         let prev = self.pre_count_elapsed_ticks;
         let next = prev.saturating_add(delta_ticks);
-
-        // Beat 0 fires right as pre-count starts (`prev == 0 && delta_ticks > 0`), and every
-        // subsequent beat boundary `(prev / safe_beat) < (clamped_next / safe_beat)`.
-        let clamped_next = if next > self.pre_count_total_ticks {
-            self.pre_count_total_ticks
+        let prev_beat = prev / safe_beat;
+        let first_beat = if prev % safe_beat == 0 {
+            prev_beat
         } else {
-            next
-        };
-
-        let beat_fired = if prev == 0 && delta_ticks > 0 {
-            true
-        } else if clamped_next < self.pre_count_total_ticks {
-            (prev / safe_beat) < (clamped_next / safe_beat)
-        } else {
-            false
+            prev_beat + 1
         };
 
         if next >= self.pre_count_total_ticks {
+            let beat_pos = prev_beat;
+            let beats_per_bar = if safe_bar >= safe_beat {
+                safe_bar / safe_beat
+            } else {
+                4
+            };
+            let beat_in_bar = (beat_pos % beats_per_bar) as u8;
             self.pre_count_elapsed_ticks = self.pre_count_total_ticks;
             self.phase = RecPhase::Recording;
+            self.pre_count_frac_num = 0;
+            self.pre_count_frac_den = 1;
             return PreCountTickResult {
                 pre_count_active: false,
-                beat_fired,
-                is_downbeat: true,
-                beat_in_bar: 0,
+                beat_fired: false,
+                is_downbeat: false,
+                beat_in_bar,
                 bars_remaining: 0,
                 recording_started: true,
             };
         }
 
+        let beat_fired = first_beat.saturating_mul(safe_beat) < next;
+        let beat_pos = if beat_fired { first_beat } else { prev_beat };
         self.pre_count_elapsed_ticks = next;
         let remaining = self.pre_count_total_ticks.saturating_sub(next);
         let bars_remaining = remaining.div_ceil(safe_bar) as u8;
-        let beat_pos = if prev == 0 { 0 } else { next / safe_beat };
         let beats_per_bar = if safe_bar >= safe_beat {
             safe_bar / safe_beat
         } else {
@@ -396,7 +426,7 @@ impl LiveRecState {
         PreCountTickResult {
             pre_count_active: true,
             beat_fired,
-            is_downbeat: beat_in_bar == 0,
+            is_downbeat: beat_fired && beat_in_bar == 0,
             beat_in_bar,
             bars_remaining,
             recording_started: false,
@@ -417,8 +447,32 @@ impl LiveRecState {
         let clamped_bpm = crate::grid::clamp_bpm_x100(bpm_x100) as u128;
         let num = (sample_frames as u128) * clamped_bpm * (PPQ as u128);
         let den = 6_000u128 * (sample_rate as u128);
-        let delta_ticks = (num / den) as u64;
-        self.advance_precount(delta_ticks, bar_length_ticks, PPQ as u64)
+        let prev_num = self.pre_count_frac_num;
+        let prev_den = if self.pre_count_frac_den == 0 {
+            1
+        } else {
+            self.pre_count_frac_den
+        };
+        let total_num = prev_num
+            .saturating_mul(den)
+            .saturating_add(num.saturating_mul(prev_den));
+        let total_den = prev_den.saturating_mul(den);
+        let delta_ticks = (total_num / total_den) as u64;
+        let rem_num = total_num % total_den;
+        if rem_num == 0 {
+            self.pre_count_frac_num = 0;
+            self.pre_count_frac_den = 1;
+        } else {
+            let g = gcd_u128(rem_num, total_den);
+            self.pre_count_frac_num = rem_num / g;
+            self.pre_count_frac_den = total_den / g;
+        }
+        let result = self.advance_precount(delta_ticks, bar_length_ticks, PPQ as u64);
+        if result.recording_started || !result.pre_count_active {
+            self.pre_count_frac_num = 0;
+            self.pre_count_frac_den = 1;
+        }
+        result
     }
 
     /// Writes a live-recorded step into `PatternData` & `steps_mask` with velocity, pitch,
@@ -441,6 +495,9 @@ impl LiveRecState {
             slot.set_velocity(hit.velocity);
             slot.set_pitch_semitones(hit.pitch_semitones);
             slot.set_micro_offset(micro_offset_ticks);
+            slot.set_ratchet(MIN_RATCHET);
+            slot.set_condition(TrigCondition::Always);
+            slot.set_probability(MAX_PROBABILITY);
             slot.gate_ticks = if hit.gate_ticks == 0 {
                 STEP_TICKS as u16
             } else {

@@ -425,15 +425,8 @@ impl ScaleEngine {
             }
         };
 
-        // Apply chord inversion by lifting the lowest `inv` voices up an octave (+12) and sorting.
+        // Sort initial chord offsets ascending before applying inversions.
         let len_usize = len as usize;
-        let inv = (self.inversion as usize) % len_usize;
-        let mut k = 0usize;
-        while k < inv {
-            raw_offsets[k] += 12;
-            k += 1;
-        }
-        // Insertion sort the `len_usize <= 4` offsets ascending.
         let mut i = 1usize;
         while i < len_usize {
             let val = raw_offsets[i];
@@ -444,6 +437,30 @@ impl ScaleEngine {
             }
             raw_offsets[j] = val;
             i += 1;
+        }
+        // Apply chord inversion by moving the lowest voice up octaves until it strictly exceeds
+        // the previous highest voice (prevents duplicate/unison notes for Octave/Power chords).
+        let inv = (self.inversion as usize) % len_usize;
+        let mut applied = 0usize;
+        while applied < inv {
+            let mut lifted = raw_offsets[0];
+            let highest = raw_offsets[len_usize - 1];
+            while lifted <= highest {
+                lifted += 12;
+            }
+            raw_offsets[0] = lifted;
+            let mut s = 1usize;
+            while s < len_usize {
+                let val = raw_offsets[s];
+                let mut j = s;
+                while j > 0 && raw_offsets[j - 1] > val {
+                    raw_offsets[j] = raw_offsets[j - 1];
+                    j -= 1;
+                }
+                raw_offsets[j] = val;
+                s += 1;
+            }
+            applied += 1;
         }
 
         let mut offsets = [0i8; MAX_CHORD_VOICES];
@@ -518,7 +535,63 @@ pub enum ScaleType {
     Hirajoshi = 15,
 }
 
+impl ScaleKind {
+    /// Lossless conversion to [`ScaleType`]; returns `None` for [`ScaleKind::PhrygianDominant`],
+    /// which has no distinct `ScaleType` counterpart.
+    #[inline]
+    pub const fn to_scale_type(self) -> Option<ScaleType> {
+        match self {
+            Self::Chromatic => Some(ScaleType::Chromatic),
+            Self::Major => Some(ScaleType::Major),
+            Self::NaturalMinor => Some(ScaleType::Minor),
+            Self::HarmonicMinor => Some(ScaleType::HarmonicMinor),
+            Self::MelodicMinor => Some(ScaleType::MelodicMinor),
+            Self::Dorian => Some(ScaleType::Dorian),
+            Self::Phrygian => Some(ScaleType::Phrygian),
+            Self::Lydian => Some(ScaleType::Lydian),
+            Self::Mixolydian => Some(ScaleType::Mixolydian),
+            Self::Locrian => Some(ScaleType::Locrian),
+            Self::PentatonicMajor => Some(ScaleType::PentatonicMajor),
+            Self::PentatonicMinor => Some(ScaleType::PentatonicMinor),
+            Self::Blues => Some(ScaleType::Blues),
+            Self::WholeTone => Some(ScaleType::WholeTone),
+            Self::Hirajoshi => Some(ScaleType::Hirajoshi),
+            Self::PhrygianDominant => None,
+        }
+    }
+}
+
 impl ScaleType {
+    /// Lossless conversion to [`ScaleKind`]; returns `None` for [`ScaleType::Diminished`],
+    /// which has no distinct `ScaleKind` counterpart.
+    #[inline]
+    pub const fn to_scale_kind(self) -> Option<ScaleKind> {
+        match self {
+            Self::Chromatic => Some(ScaleKind::Chromatic),
+            Self::Major => Some(ScaleKind::Major),
+            Self::Minor => Some(ScaleKind::NaturalMinor),
+            Self::Dorian => Some(ScaleKind::Dorian),
+            Self::Phrygian => Some(ScaleKind::Phrygian),
+            Self::Lydian => Some(ScaleKind::Lydian),
+            Self::Mixolydian => Some(ScaleKind::Mixolydian),
+            Self::Locrian => Some(ScaleKind::Locrian),
+            Self::HarmonicMinor => Some(ScaleKind::HarmonicMinor),
+            Self::MelodicMinor => Some(ScaleKind::MelodicMinor),
+            Self::PentatonicMajor => Some(ScaleKind::PentatonicMajor),
+            Self::PentatonicMinor => Some(ScaleKind::PentatonicMinor),
+            Self::Blues => Some(ScaleKind::Blues),
+            Self::WholeTone => Some(ScaleKind::WholeTone),
+            Self::Diminished => None,
+            Self::Hirajoshi => Some(ScaleKind::Hirajoshi),
+        }
+    }
+
+    /// Lossless conversion from [`ScaleKind`]; see [`ScaleKind::to_scale_type`].
+    #[inline]
+    pub const fn from_scale_kind(kind: ScaleKind) -> Option<Self> {
+        kind.to_scale_type()
+    }
+
     pub const ALL: [Self; 16] = [
         Self::Chromatic,
         Self::Major,
@@ -563,13 +636,44 @@ impl ScaleType {
 
 #[cfg(test)]
 mod scale_type_tests {
-    use super::ScaleType;
+    use super::{ScaleKind, ScaleType, ALL_SCALES};
 
     #[test]
     fn diminished_exact_intervals() {
         assert_eq!(
             ScaleType::Diminished.intervals(),
             &[0, 2, 3, 5, 6, 8, 9, 11]
+        );
+    }
+
+    #[test]
+    fn scale_kind_and_scale_type_mapping_is_lossless() {
+        for &kind in &ALL_SCALES {
+            match kind.to_scale_type() {
+                Some(st) => {
+                    assert_eq!(st.intervals(), kind.intervals());
+                    assert_eq!(st.to_scale_kind(), Some(kind));
+                }
+                None => assert_eq!(kind, ScaleKind::PhrygianDominant),
+            }
+        }
+        for &st in &ScaleType::ALL {
+            match st.to_scale_kind() {
+                Some(kind) => {
+                    assert_eq!(kind.intervals(), st.intervals());
+                    assert_eq!(kind.to_scale_type(), Some(st));
+                    assert_eq!(ScaleType::from_scale_kind(kind), Some(st));
+                }
+                None => assert_eq!(st, ScaleType::Diminished),
+            }
+        }
+        assert_eq!(ScaleKind::Dorian.to_scale_type(), Some(ScaleType::Dorian));
+        assert_eq!(ScaleType::Dorian.to_scale_kind(), Some(ScaleKind::Dorian));
+        assert_eq!(ScaleType::Diminished.to_scale_kind(), None);
+        assert_eq!(ScaleKind::PhrygianDominant.to_scale_type(), None);
+        assert_eq!(
+            ScaleType::from_scale_kind(ScaleKind::NaturalMinor),
+            Some(ScaleType::Minor)
         );
     }
 }
