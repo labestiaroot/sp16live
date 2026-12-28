@@ -67,23 +67,26 @@ pub use pioneer_prj::{
     VT_MAX_PROPS_PER_NODE, VT_MAX_STRING_BYTES, VT_MAX_TOTAL_NODES, VT_MAX_TOTAL_VARS,
 };
 pub use presets::{
-    FxPreset, PresetEntry, PresetError, PresetStore, MAX_PRESET_FILE_BYTES,
-    MAX_PRESET_LIST_ENTRIES, MAX_PRESET_NAME_LEN, MAX_PRESET_OPAQUE_STATE_BYTES,
-    MAX_PRESET_PLUGIN_ID_LEN, PRESET_MAGIC, PRESET_SCHEMA_VERSION,
+    apply_fx_preset, factory_fx_presets, factory_fx_presets_for_family, FxFactoryPreset, FxPreset,
+    PresetEntry, PresetError, PresetStore, MAX_PRESET_FILE_BYTES, MAX_PRESET_LIST_ENTRIES,
+    MAX_PRESET_NAME_LEN, MAX_PRESET_OPAQUE_STATE_BYTES, MAX_PRESET_PLUGIN_ID_LEN, PRESET_MAGIC,
+    PRESET_SCHEMA_VERSION,
 };
 pub use project::{
     builtin_fx_name, bus_vol_u8_to_linear, filter_builtin_fx_catalog, finite_clamp,
-    linear_to_bus_vol_u8, AdsrConfig, ArmMuteLatchState, BrowserEntry, BrowserSortOrder,
-    BrowserStorageRoot, FxCatalogEntry, FxCategoryChip, FxDescriptorId, FxPickerSheetState,
-    FxPickerTab, FxSlotState, FxSlotTarget, FxSlotUndoBits, GlobalBusesModel, LfoConfig, LfoDest,
-    LfoMode, LfoShape, MixerLevel, ModMatrixSlot, ModSource, OfflineRenderConfig, OutputRoute,
-    PatternLaunchScope, ProjectBrowserAction, ProjectBrowserEntry, ProjectBrowserState,
+    linear_to_bus_vol_u8, AdsrConfig, AfsRouteMode, AfsSettings, AfsTargetKind, ArmMuteLatchState,
+    BrowserEntry, BrowserSortOrder, BrowserStorageRoot, FxCatalogEntry, FxCategoryChip,
+    FxDescriptorId, FxPickerSheetState, FxPickerTab, FxSlotState, FxSlotTarget, FxSlotUndoBits,
+    GlobalBusesModel, LfoConfig, LfoDest, LfoMode, LfoShape, MixerLevel, ModMatrixSlot, ModSource,
+    ModelStepLock, MuteMode, OfflineRenderConfig, OutputRoute, PatternLaunchScope,
+    PluginInstrumentConfig, ProjectBrowserAction, ProjectBrowserEntry, ProjectBrowserState,
     ProjectFormat, RackModel, RenderBitDepth, RenderMode, RenderTailMode, SampleBrowserState,
-    SoundTarget, StepData, StepKind, TouchStripConfig, TouchStripMode, TouchStripTarget,
-    TrackModel, TrackPatternData, TrigCondition, BUILTIN_FX_CATALOG, DEFAULT_BUS_VOL,
-    DEFAULT_FX_PARAM, DEFAULT_PAN, DEFAULT_PATTERN_LENGTH, DEFAULT_PROJECT_NAME, DEFAULT_SEND,
-    DEFAULT_SOURCE_BPM_X100, DEFAULT_STRETCH_RATIO, DEFAULT_VOLUME, EMPTY_TRACK_PATTERN,
-    FX_PARAM_COUNT, MASTER_FX_SLOT_COUNT, MAX_BUS_VOL, MAX_CHOKE_GROUP, MAX_PAN, MAX_PATTERN_INDEX,
+    SampleRef, ScaleAssignConfig, SliceSettings, SoundTarget, StepData, StepKind, TouchStripConfig,
+    TouchStripMode, TouchStripTarget, TrackModel, TrackPatternData, TrackSeqSettings,
+    TrigCondition, BUILTIN_FX_CATALOG, DEFAULT_BUS_VOL, DEFAULT_FX_PARAM, DEFAULT_PAN,
+    DEFAULT_PATTERN_LENGTH, DEFAULT_PROJECT_NAME, DEFAULT_SEND, DEFAULT_SOURCE_BPM_X100,
+    DEFAULT_STRETCH_RATIO, DEFAULT_VOLUME, EMPTY_TRACK_PATTERN, FX_PARAM_COUNT,
+    MASTER_FX_SLOT_COUNT, MAX_BUS_VOL, MAX_CHOKE_GROUP, MAX_PAN, MAX_PATTERN_INDEX,
     MAX_PATTERN_LENGTH, MAX_SEND, MAX_STRETCH_RATIO, MAX_VOLUME, MIN_PAN, MIN_PATTERN_LENGTH,
     MIN_SEND, MIN_STRETCH_RATIO, MIN_VOLUME, MOD_MATRIX_SLOT_COUNT, MOTION_LANE_COUNT, PLOCK_COUNT,
     RACK_FX_SLOT_COUNT, SEND_FX_SLOT_COUNT, STEPS_PER_PATTERN, TOUCH_STRIP_USER_TARGET_COUNT,
@@ -1974,6 +1977,16 @@ pub struct AppModel {
     panic_epoch: u64,
     pattern_clear_epoch: u64,
     pro_dj_link: ProDjLinkConfig,
+    afs: AfsSettings,
+    soft_limiter: bool,
+    play_arrangement: bool,
+    pattern_quantize: u8,
+    pad_quantize: u8,
+    rec_quantize: u8,
+    pad_starts_sequence: bool,
+    headphone_volume: f32,
+    monitor_volume: f32,
+    sample_pool: Vec<SampleRef>,
     midi: MidiConfig,
     last_error: Option<ModelError>,
     launch_mode: LaunchMode,
@@ -2046,6 +2059,16 @@ impl AppModel {
             panic_epoch: 0,
             pattern_clear_epoch: 0,
             pro_dj_link: ProDjLinkConfig::new(),
+            afs: AfsSettings::new(),
+            soft_limiter: false,
+            play_arrangement: false,
+            pattern_quantize: 0,
+            pad_quantize: 1,
+            rec_quantize: 0,
+            pad_starts_sequence: false,
+            headphone_volume: 1.0,
+            monitor_volume: 1.0,
+            sample_pool: Vec::new(),
             midi: MidiConfig::new(),
             last_error: None,
             launch_mode: LaunchMode::Concurrent,
@@ -2105,6 +2128,16 @@ impl AppModel {
         model.scale_chord = project.scale_chord;
         model.midi_profile = project.midi_profile;
         model.pro_dj_link = project.pro_dj_link;
+        model.afs = project.afs;
+        model.soft_limiter = project.soft_limiter;
+        model.play_arrangement = project.play_arrangement;
+        model.pattern_quantize = project.pattern_quantize;
+        model.pad_quantize = project.pad_quantize;
+        model.rec_quantize = project.rec_quantize;
+        model.pad_starts_sequence = project.pad_starts_sequence;
+        model.headphone_volume = project.headphone_volume;
+        model.monitor_volume = project.monitor_volume;
+        model.sample_pool = project.sample_pool;
         model.offline_render = project.offline_render;
         model.unknown_project_fields = project.unknown_fields;
         model.source_prj_bytes = project.source_prj_bytes;
@@ -2251,9 +2284,19 @@ impl AppModel {
         &self.racks[rack.index()]
     }
 
+    pub fn rack_mut(&mut self, rack: RackId) -> &mut RackModel {
+        let racks = Arc::make_mut(&mut self.racks);
+        &mut racks[rack.index()]
+    }
+
     #[inline]
     pub fn track(&self, rack: RackId, track: TrackId) -> &TrackModel {
         &self.racks[rack.index()].tracks[track.index()]
+    }
+
+    pub fn track_mut(&mut self, rack: RackId, track: TrackId) -> &mut TrackModel {
+        let racks = Arc::make_mut(&mut self.racks);
+        &mut racks[rack.index()].tracks[track.index()]
     }
 
     pub fn set_track_sample_id(&mut self, rack: RackId, track: TrackId, sample_id: Option<String>) {
@@ -2453,6 +2496,87 @@ impl AppModel {
     #[inline]
     pub fn pro_dj_link(&self) -> &ProDjLinkConfig {
         &self.pro_dj_link
+    }
+
+    #[inline]
+    pub fn afs(&self) -> &AfsSettings {
+        &self.afs
+    }
+
+    #[inline]
+    pub fn soft_limiter(&self) -> bool {
+        self.soft_limiter
+    }
+
+    #[inline]
+    pub fn play_arrangement(&self) -> bool {
+        self.play_arrangement
+    }
+
+    #[inline]
+    pub fn pattern_quantize(&self) -> u8 {
+        self.pattern_quantize
+    }
+
+    #[inline]
+    pub fn pad_quantize(&self) -> u8 {
+        self.pad_quantize
+    }
+
+    #[inline]
+    pub fn rec_quantize(&self) -> u8 {
+        self.rec_quantize
+    }
+
+    #[inline]
+    pub fn pad_starts_sequence(&self) -> bool {
+        self.pad_starts_sequence
+    }
+
+    #[inline]
+    pub fn headphone_volume(&self) -> f32 {
+        self.headphone_volume
+    }
+
+    #[inline]
+    pub fn monitor_volume(&self) -> f32 {
+        self.monitor_volume
+    }
+
+    #[inline]
+    pub fn sample_pool(&self) -> &[SampleRef] {
+        &self.sample_pool
+    }
+
+    pub fn set_afs(&mut self, afs: AfsSettings) {
+        self.afs = afs;
+    }
+    pub fn set_soft_limiter(&mut self, value: bool) {
+        self.soft_limiter = value;
+    }
+    pub fn set_play_arrangement(&mut self, value: bool) {
+        self.play_arrangement = value;
+    }
+    pub fn set_pattern_quantize(&mut self, value: u8) {
+        self.pattern_quantize = value;
+    }
+    pub fn set_pad_quantize(&mut self, value: u8) {
+        self.pad_quantize = value;
+    }
+    pub fn set_rec_quantize(&mut self, value: u8) {
+        self.rec_quantize = value;
+    }
+    pub fn set_pad_starts_sequence(&mut self, value: bool) {
+        self.pad_starts_sequence = value;
+    }
+    pub fn set_headphone_volume(&mut self, value: f32) {
+        self.headphone_volume = value;
+    }
+    pub fn set_monitor_volume(&mut self, value: f32) {
+        self.monitor_volume = value;
+    }
+    pub fn set_sample_pool(&mut self, value: Vec<SampleRef>) {
+        self.sample_pool = value;
     }
 
     #[inline]

@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::cbor::{
     decode_cbor_with_limits, encode_cbor, CborError, CborLimits, CborValue, DEFAULT_MAX_INPUT_BYTES,
 };
-use crate::project::{finite_clamp, FxDescriptorId, DEFAULT_FX_PARAM, FX_PARAM_COUNT};
+use crate::project::{finite_clamp, FxDescriptorId, FxSlotState, DEFAULT_FX_PARAM, FX_PARAM_COUNT};
 
 pub const PRESET_SCHEMA_VERSION: u64 = 1;
 pub const PRESET_MAGIC: &str = "SP16PRESET1";
@@ -492,6 +492,296 @@ fn validate_preset_path(path: &Path) -> Result<(), PresetError> {
             Component::CurDir | Component::Prefix(_) => {}
         }
     }
+    Ok(())
+}
+
+pub const FX_FACTORY_FAMILIES: [&str; 12] = [
+    "Filter",
+    "Delay",
+    "Reverb",
+    "Chorus",
+    "Phaser",
+    "Flanger",
+    "Drive",
+    "LoFi",
+    "Compressor",
+    "EQ",
+    "Pitch",
+    "Limiter",
+];
+
+#[derive(Copy, Clone, PartialEq, Debug)]
+pub struct FxFactoryPreset {
+    pub name: &'static str,
+    pub family: &'static str,
+    pub descriptor: FxDescriptorId,
+    pub params: [f32; FX_PARAM_COUNT],
+}
+
+impl FxFactoryPreset {
+    pub const fn new(
+        name: &'static str,
+        family: &'static str,
+        descriptor: FxDescriptorId,
+        params: [f32; FX_PARAM_COUNT],
+    ) -> Self {
+        Self {
+            name,
+            family,
+            descriptor,
+            params,
+        }
+    }
+
+    pub fn to_fx_preset(self) -> FxPreset {
+        FxPreset::new(self.name, self.family, self.descriptor, self.params)
+    }
+}
+
+pub const FX_FACTORY_PRESETS: &[FxFactoryPreset] = &[
+    FxFactoryPreset::new(
+        "Warm LP 12dB",
+        "Filter",
+        FxDescriptorId::STOCK_FILTER,
+        [0.46, 0.24, 0.18, 0.32, 0.85, 0.72],
+    ),
+    FxFactoryPreset::new(
+        "Resonant Sweep",
+        "Filter",
+        FxDescriptorId::STOCK_AUTO_FILTER,
+        [0.28, 0.76, 0.55, 0.68, 0.92, 0.70],
+    ),
+    FxFactoryPreset::new(
+        "Subtle HP Tilt",
+        "Filter",
+        FxDescriptorId::STOCK_FILTER,
+        [0.74, 0.12, 0.08, 0.20, 0.95, 0.80],
+    ),
+    FxFactoryPreset::new(
+        "Ping Pong Quarter",
+        "Delay",
+        FxDescriptorId::STOCK_DELAY,
+        [0.50, 0.34, 0.48, 0.30, 0.62, 0.75],
+    ),
+    FxFactoryPreset::new(
+        "Worn Tape Echo",
+        "Delay",
+        FxDescriptorId::STOCK_TAPE_DELAY,
+        [0.62, 0.52, 0.58, 0.44, 0.38, 0.68],
+    ),
+    FxFactoryPreset::new(
+        "Triple Dotted Mesh",
+        "Delay",
+        FxDescriptorId::STUDIO_MULTI_DELAY,
+        [0.38, 0.64, 0.42, 0.72, 0.55, 0.70],
+    ),
+    FxFactoryPreset::new(
+        "Small Room Plate",
+        "Reverb",
+        FxDescriptorId::STOCK_REVERB,
+        [0.42, 0.36, 0.55, 0.64, 0.28, 0.78],
+    ),
+    FxFactoryPreset::new(
+        "Cavernous Hall",
+        "Reverb",
+        FxDescriptorId::STUDIO_MULTI_REVERB,
+        [0.78, 0.58, 0.40, 0.72, 0.22, 0.66],
+    ),
+    FxFactoryPreset::new(
+        "Gated Drum Tail",
+        "Reverb",
+        FxDescriptorId::STOCK_REVERB,
+        [0.55, 0.28, 0.70, 0.18, 0.85, 0.82],
+    ),
+    FxFactoryPreset::new(
+        "Lush Ensemble",
+        "Chorus",
+        FxDescriptorId::STOCK_CHORUS,
+        [0.32, 0.64, 0.48, 0.26, 0.74, 0.78],
+    ),
+    FxFactoryPreset::new(
+        "Wide Pad Shimmer",
+        "Chorus",
+        FxDescriptorId::STOCK_CHORUS,
+        [0.18, 0.82, 0.60, 0.44, 0.88, 0.72],
+    ),
+    FxFactoryPreset::new(
+        "Subtle Vocal Thick",
+        "Chorus",
+        FxDescriptorId::STOCK_CHORUS,
+        [0.45, 0.30, 0.22, 0.18, 0.90, 0.85],
+    ),
+    FxFactoryPreset::new(
+        "Slow Vintage Vibe",
+        "Phaser",
+        FxDescriptorId::STOCK_PHASER,
+        [0.22, 0.68, 0.40, 0.34, 0.72, 0.76],
+    ),
+    FxFactoryPreset::new(
+        "Deep 12-Stage Wing",
+        "Phaser",
+        FxDescriptorId::STOCK_PHASER,
+        [0.36, 0.88, 0.62, 0.58, 0.84, 0.70],
+    ),
+    FxFactoryPreset::new(
+        "Fast Funk Sweep",
+        "Phaser",
+        FxDescriptorId::STOCK_PHASER,
+        [0.74, 0.56, 0.30, 0.80, 0.68, 0.80],
+    ),
+    FxFactoryPreset::new(
+        "Classic Jet Sweep",
+        "Flanger",
+        FxDescriptorId::STOCK_FLANGER,
+        [0.28, 0.72, 0.46, 0.38, 0.76, 0.74],
+    ),
+    FxFactoryPreset::new(
+        "Metallic Through-Zero",
+        "Flanger",
+        FxDescriptorId::STOCK_FLANGER,
+        [0.52, 0.90, 0.68, 0.62, 0.80, 0.66],
+    ),
+    FxFactoryPreset::new(
+        "Soft Tape Flange",
+        "Flanger",
+        FxDescriptorId::STOCK_FLANGER,
+        [0.18, 0.36, 0.24, 0.22, 0.92, 0.84],
+    ),
+    FxFactoryPreset::new(
+        "Warm Tube Push",
+        "Drive",
+        FxDescriptorId::STOCK_DRIVE,
+        [0.42, 0.24, 0.60, 0.30, 0.88, 0.72],
+    ),
+    FxFactoryPreset::new(
+        "Saturated Tape",
+        "Drive",
+        FxDescriptorId::STUDIO_SATURATOR,
+        [0.58, 0.48, 0.72, 0.40, 0.76, 0.68],
+    ),
+    FxFactoryPreset::new(
+        "Fuzz Riot",
+        "Drive",
+        FxDescriptorId::STOCK_DRIVE,
+        [0.82, 0.70, 0.88, 0.64, 0.60, 0.58],
+    ),
+    FxFactoryPreset::new(
+        "Crushed 8-Bit",
+        "LoFi",
+        FxDescriptorId::STOCK_BITCRUSHER,
+        [0.78, 0.84, 0.32, 0.26, 0.90, 0.64],
+    ),
+    FxFactoryPreset::new(
+        "Dusty Vinyl Loop",
+        "LoFi",
+        FxDescriptorId::STOCK_LOFI_VINYL,
+        [0.34, 0.62, 0.48, 0.70, 0.82, 0.70],
+    ),
+    FxFactoryPreset::new(
+        "Degraded Cassette",
+        "LoFi",
+        FxDescriptorId::STOCK_BITCRUSHER,
+        [0.46, 0.40, 0.58, 0.52, 0.72, 0.74],
+    ),
+    FxFactoryPreset::new(
+        "Gentle Bus Glue",
+        "Compressor",
+        FxDescriptorId::STUDIO_COMP,
+        [0.28, 0.42, 0.36, 0.55, 0.88, 0.76],
+    ),
+    FxFactoryPreset::new(
+        "Punchy Drum Clamp",
+        "Compressor",
+        FxDescriptorId::STUDIO_COMP,
+        [0.52, 0.72, 0.22, 0.78, 0.92, 0.68],
+    ),
+    FxFactoryPreset::new(
+        "Multiband Smooth",
+        "Compressor",
+        FxDescriptorId::STOCK_MULTIBAND_COMP,
+        [0.40, 0.50, 0.62, 0.44, 0.84, 0.78],
+    ),
+    FxFactoryPreset::new(
+        "Warm Low Shelf",
+        "EQ",
+        FxDescriptorId::STUDIO_EQ,
+        [0.26, 0.62, 0.50, 0.48, 0.50, 0.82],
+    ),
+    FxFactoryPreset::new(
+        "Airy High Lift",
+        "EQ",
+        FxDescriptorId::STUDIO_EQ,
+        [0.78, 0.58, 0.50, 0.46, 0.64, 0.80],
+    ),
+    FxFactoryPreset::new(
+        "Mid-Side Clarity",
+        "EQ",
+        FxDescriptorId::STOCK_MID_SIDE_EQ,
+        [0.44, 0.54, 0.38, 0.72, 0.56, 0.76],
+    ),
+    FxFactoryPreset::new(
+        "Detuned Harmony",
+        "Pitch",
+        FxDescriptorId::STOCK_VINTAGE_PITCH,
+        [0.48, 0.36, 0.42, 0.58, 0.84, 0.74],
+    ),
+    FxFactoryPreset::new(
+        "Octave Down Thick",
+        "Pitch",
+        FxDescriptorId::STOCK_VINTAGE_PITCH,
+        [0.22, 0.64, 0.50, 0.30, 0.72, 0.68],
+    ),
+    FxFactoryPreset::new(
+        "Tape Wow Drift",
+        "Pitch",
+        FxDescriptorId::STOCK_VINTAGE_PITCH,
+        [0.54, 0.28, 0.66, 0.76, 0.88, 0.80],
+    ),
+    FxFactoryPreset::new(
+        "Transparent Ceiling",
+        "Limiter",
+        FxDescriptorId::STOCK_LIMITER,
+        [0.88, 0.16, 0.24, 0.12, 0.96, 0.80],
+    ),
+    FxFactoryPreset::new(
+        "Master Brickwall",
+        "Limiter",
+        FxDescriptorId::STUDIO_LIMITER,
+        [0.94, 0.10, 0.18, 0.08, 1.00, 0.78],
+    ),
+    FxFactoryPreset::new(
+        "Soft Clip Safety",
+        "Limiter",
+        FxDescriptorId::STOCK_LIMITER,
+        [0.80, 0.32, 0.46, 0.26, 0.92, 0.74],
+    ),
+];
+
+pub fn factory_fx_presets() -> &'static [FxFactoryPreset] {
+    FX_FACTORY_PRESETS
+}
+
+pub fn factory_fx_presets_for_family(family: &str) -> Vec<FxFactoryPreset> {
+    FX_FACTORY_PRESETS
+        .iter()
+        .copied()
+        .filter(|preset| preset.family.eq_ignore_ascii_case(family))
+        .collect()
+}
+
+pub fn apply_fx_preset(
+    slot: &mut FxSlotState,
+    preset: &FxFactoryPreset,
+) -> Result<(), PresetError> {
+    for &value in &preset.params {
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            return Err(PresetError::InvalidField("params"));
+        }
+    }
+    slot.descriptor = Some(preset.descriptor);
+    slot.bypassed = false;
+    slot.params = preset.params;
+    slot.tape_mode = preset.descriptor == FxDescriptorId::STOCK_TAPE_DELAY;
     Ok(())
 }
 

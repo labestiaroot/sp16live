@@ -9,6 +9,7 @@ description = "Authoritative application state model, Command, transactional Und
 
 [dependencies]
 sp16-core = { workspace = true }
+sp16-seq = { workspace = true }
 
 [lints]
 workspace = true
