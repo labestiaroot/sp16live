@@ -451,6 +451,8 @@ for req_file in \
   "lib/libc.so.6" \
   "lib/libm.so.6" \
   "lib/libgcc_s.so.1" \
+  "lib/libstdc++.so.6" \
+  "share/alsa/alsa.conf" \
   "SHA256SUMS.txt"; do
   [ -f "${SP16_APP_SRC}/${req_file}" ] || die "SP16:LIVE bundle missing required self-contained file: ${req_file}"
 done

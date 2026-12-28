@@ -60,7 +60,7 @@
         <h2>1. 10-Crate Acyclic Rust Architecture</h2>
         <p>
           The workspace enforces strict compile-time separation: <code>4/10</code> crates are pure <code>#![no_std]</code>,
-          <code>6/10</code> crates declare <code>#![forbid(unsafe_code)]</code>, and workspace lints globally deny
+          <code>7/10</code> crates declare <code>#![forbid(unsafe_code)]</code>, and workspace lints globally deny
           <code>warnings</code>, <code>unwrap_used</code>, <code>expect_used</code>, <code>panic</code>, <code>todo</code>,
           <code>unimplemented</code>, and <code>dbg_macro</code>.
         </p>
@@ -108,11 +108,11 @@
               <tr>
                 <td><code>crates/sp16-audio</code></td>
                 <td><code>#![deny(unsafe_code)]</code></td>
-                <td>Lock-free Core 3 <code>AudioEngine</code>, 64-voice <code>GlobalVoicePool</code>, <code>ActiveTrackFxPool</code>, 100% lock-free futex <code>ForkJoinPool</code>, real <code>#[repr(C)]</code> CLAP 1.2 dynamic host + ELF32 preflight + <code>ManuallyDrop</code> quarantine, WAV/AIFF/FLAC + 32-tap Kaiser resampler, Core 1 <code>DiskStreamer</code>, <code>LiveSampler</code>, <code>--features rt-audit</code> allocator tripwire.</td>
+                <td>Lock-free Core 3 <code>AudioEngine</code>, 64-voice <code>GlobalVoicePool</code>, <code>ActiveTrackFxPool</code>, 100% lock-free futex <code>ForkJoinPool</code>, real <code>#[repr(C)]</code> CLAP 1.2 dynamic host + ELF32 preflight + <code>ManuallyDrop</code> quarantine, WAV/AIFF/FLAC + 16-tap Kaiser Sinc resampler, Core 1 <code>DiskStreamer</code>, <code>LiveSampler</code>, <code>--features rt-audit</code> allocator tripwire.</td>
               </tr>
               <tr>
                 <td><code>crates/sp16-render</code></td>
-                <td><code>#![deny(unsafe_code)]</code></td>
+                <td><code>#![forbid(unsafe_code)]</code></td>
                 <td>Damage-tracked <code>800×480</code> renderer, 8-bit anti-aliased multi-size <code>GlyphAtlas</code>, analytic SDF primitives, 32 vector icons, order-preserving <code>FrameDiff</code> (0-damage idle skip), zero-dep PNG encoder, and triple-buffered <code>Gles2PlanCompiler</code> (&le;128 KiB streaming VBO chunks + damage culling).</td>
               </tr>
               <tr>
@@ -160,10 +160,12 @@
 ├── launch.sh                   # POSIX launcher invoking bundled ld-linux-armhf.so.3 &amp; /run/sp16-next
 ├── bin/sp16live                # Stripped armv7-unknown-linux-gnueabihf release ELF
 ├── lib/
-│   ├── ld-linux-armhf.so.3     # Bundled Bookworm armhf dynamic loader (zero host sysroot deps)
+│   ├── ld-linux-armhf.so.3     # Bundled armhf loader (Ubuntu/Debian armhf cross sysroot, or Bookworm armhf via --sysroot-lib; zero host sysroot deps)
 │   ├── libc.so.6
 │   ├── libm.so.6
-│   └── libgcc_s.so.1
+│   ├── libgcc_s.so.1
+│   ├── libstdc++.so.6          # GNU C++ runtime for armhf CLAP plugins
+│   └── dri/etnaviv_dri.so      # Optional etnaviv GLES2/DRM DRI driver (--require-dri fails closed if absent)
 ├── share/alsa/alsa.conf        # Minimal initramfs ALSA config
 ├── SBOM.spdx.json              # Reproducible SPDX 2.3 Software Bill of Materials
 └── SHA256SUMS.txt              # Sorted SHA-256 verification manifest</pre>
@@ -320,7 +322,8 @@ qemu-arm -L /usr/arm-linux-gnueabihf \
           <pre id="cmd-ssh"># Preview exact SSH/SCP actions without touching the network
 SP16_IP=169.254.16.16 bash scripts/deploy-sp16-ssh.sh --dry-run --restart
 
-# Hot-deploy newly built armhf binary + atomic restart (/run/sp16-next=sp16live + SIGTERM)
+# Hot-deploy newly built armhf binary + clean SIGTERM restart
+# (sp16live signals exit via /run/sp16-next with BOOT-CONTRACT menu | poweroff)
 SP16_IP="${SP16_IP}" bash scripts/deploy-sp16-ssh.sh \
   --binary "${CARGO_TARGET_DIR:-$HOME/builds/sp16live}/armv7-unknown-linux-gnueabihf/release/sp16live" \
   --restart

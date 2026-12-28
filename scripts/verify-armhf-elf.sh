@@ -48,6 +48,20 @@ if echo "${ATTRS}" | grep -Eq '^[[:space:]]*Tag_DIV_use:'; then
   fi
 fi
 
+DISASM=""
+if command -v arm-linux-gnueabihf-objdump >/dev/null 2>&1; then
+  DISASM="arm-linux-gnueabihf-objdump"
+elif command -v llvm-objdump >/dev/null 2>&1; then
+  DISASM="llvm-objdump"
+fi
+if [ -n "${DISASM}" ]; then
+  DISASM_OUT="$("${DISASM}" -d "${ELF_PATH}")"
+  if echo "${DISASM_OUT}" | grep -Eq '(^|[[:space:]])(u|s)div(eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)?([[:space:]]|$)'; then
+    DIV_INSN="$(echo "${DISASM_OUT}" | grep -E '(^|[[:space:]])(u|s)div(eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)?([[:space:]]|$)' | head -n 1)"
+    fail "Cortex-A9 has no udiv/sdiv; forbidden instruction: ${DIV_INSN}"
+  fi
+fi
+
 echo "${PROGS}" | grep -Fq '[Requesting program interpreter: /lib/ld-linux-armhf.so.3]' \
   || fail "expected dynamic linker /lib/ld-linux-armhf.so.3"
 

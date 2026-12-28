@@ -12,7 +12,7 @@ PAIRS = [
     ("home-rack-focused.png", "core-home-rack-focused.png", "HOME (Rack Focused)"),
     ("mixer-tracks.png", "core-mixer-tracks.png", "MIXER (Tracks)"),
     ("mixer-racks.png", "core-mixer-racks.png", "MIXER (Racks)"),
-    ("mixer-split.png", "core-mixer-tracks.png", "MIXER (Split 16T+16R)"),
+    ("mixer-split.png", "mixer-split.png", "MIXER (Split 16T+16R)"),
     ("mixer-afs.png", "mixer-afs.png", "MIXER (Prophet-6 AFS)"),
     ("buses-tracks.png", "core-buses-tracks.png", "BUSES (19)"),
     ("xyfx.png", "core-xyfx.png", "XY FX (22 Modes)"),

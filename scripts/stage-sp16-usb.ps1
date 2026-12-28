@@ -599,7 +599,7 @@ try {
     $sp16AppSrc = Resolve-BundleSubdir -ExtractedRoot $sp16Extracted -ExpectedRelSubdir 'apps\sp16live' -MarkerFile 'app.ini'
 
     # Fail-closed check: verify self-contained runtime loader and SHA256SUMS.txt in source bundle.
-    foreach ($reqRel in @('app.ini', 'launch.sh', 'bin\sp16live', 'lib\ld-linux-armhf.so.3', 'lib\libc.so.6', 'lib\libm.so.6', 'lib\libgcc_s.so.1', 'SHA256SUMS.txt')) {
+    foreach ($reqRel in @('app.ini', 'launch.sh', 'bin\sp16live', 'lib\ld-linux-armhf.so.3', 'lib\libc.so.6', 'lib\libm.so.6', 'lib\libgcc_s.so.1', 'lib\libstdc++.so.6', 'share\alsa\alsa.conf', 'SHA256SUMS.txt')) {
         $reqPath = Join-Path -Path $sp16AppSrc -ChildPath $reqRel
         if (-not (Test-Path -LiteralPath $reqPath -PathType Leaf)) {
             throw "SP16:LIVE bundle is missing required self-contained file: $reqRel (under $sp16AppSrc)"

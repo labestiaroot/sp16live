@@ -6,7 +6,7 @@
 # - Verifies armv7-unknown-linux-gnueabihf ELF ABI via scripts/verify-armhf-elf.sh before upload.
 # - Refuses ZERO-FLASH/raw device targets and path traversal ("..").
 # - Stages atomically (.tmp -> mv), verifies SHA-256 on the SP-16, and runs sync for FAT32 safety.
-# - On --restart, writes /run/sp16-next=sp16live and sends clean SIGTERM (never touches watchdog/flash).
+# - On --restart, syncs and sends clean SIGTERM (exit signalling stays BOOT-CONTRACT menu|poweroff; never touches watchdog/flash).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -38,7 +38,7 @@ Options:
       --bundle-dir <dir>    Deploy a full staged apps/sp16live bundle directory
   -b, --binary <path>       Deploy a single armhf sp16live ELF into <remote-dir>/bin/sp16live
                             (default: ${CARGO_TARGET_DIR:-target}/armv7-unknown-linux-gnueabihf/release/sp16live)
-      --restart             After verified sync, write /run/sp16-next=sp16live and signal clean SIGTERM
+      --restart             After verified sync, signal clean SIGTERM (exit signalling stays BOOT-CONTRACT menu|poweroff)
       --dry-run             Validate inputs and print exact SSH/SCP actions without touching network
   -h, --help                Show this help text
 EOF
@@ -198,14 +198,21 @@ if [ "${MODE}" = "bundle" ]; then
     scp "${SCP_OPTS[@]}" "${BUNDLE_DIR}/SBOM.spdx.json" "${TARGET}:${REMOTE_DIR}/SBOM.spdx.json.tmp"
   fi
   if [ -d "${BUNDLE_DIR}/lib" ]; then
-    ssh "${SSH_OPTS[@]}" "${TARGET}" "set -eu; mkdir -p '${REMOTE_DIR}/lib'"
-    for lib_file in "${BUNDLE_DIR}"/lib/*; do
-      [ -f "${lib_file}" ] || continue
-      base_lib="$(basename -- "${lib_file}")"
-      scp "${SCP_OPTS[@]}" "${lib_file}" "${TARGET}:${REMOTE_DIR}/lib/${base_lib}.tmp"
-      ssh "${SSH_OPTS[@]}" "${TARGET}" "set -eu; mv -f '${REMOTE_DIR}/lib/${base_lib}.tmp' '${REMOTE_DIR}/lib/${base_lib}'"
-    done
-    ssh "${SSH_OPTS[@]}" "${TARGET}" "set -eu; [ -f '${REMOTE_DIR}/lib/ld-linux-armhf.so.3' ] && chmod 0755 '${REMOTE_DIR}/lib/ld-linux-armhf.so.3' || true"
+    ssh "${SSH_OPTS[@]}" "${TARGET}" "set -eu
+      rm -rf '${REMOTE_DIR}/lib.stage.tmp' '${REMOTE_DIR}/lib.prev.tmp'
+      mkdir -p '${REMOTE_DIR}/lib.stage.tmp'
+    "
+    scp "${SCP_OPTS[@]}" -rp "${BUNDLE_DIR}/lib/." "${TARGET}:${REMOTE_DIR}/lib.stage.tmp/"
+    ssh "${SSH_OPTS[@]}" "${TARGET}" "set -eu
+      if [ -f '${REMOTE_DIR}/lib.stage.tmp/ld-linux-armhf.so.3' ]; then
+        chmod 0755 '${REMOTE_DIR}/lib.stage.tmp/ld-linux-armhf.so.3'
+      fi
+      if [ -d '${REMOTE_DIR}/lib' ]; then
+        mv '${REMOTE_DIR}/lib' '${REMOTE_DIR}/lib.prev.tmp'
+      fi
+      mv '${REMOTE_DIR}/lib.stage.tmp' '${REMOTE_DIR}/lib'
+      rm -rf '${REMOTE_DIR}/lib.prev.tmp'
+    "
   fi
 
   ssh "${SSH_OPTS[@]}" "${TARGET}" "set -eu
@@ -247,12 +254,8 @@ else
 fi
 
 if [ "${RESTART}" -eq 1 ]; then
-  echo "deploy-sp16-ssh: requesting clean restart on ${TARGET} (/run/sp16-next=sp16live + SIGTERM)"
+  echo "deploy-sp16-ssh: requesting clean SIGTERM restart on ${TARGET} (sp16live writes BOOT-CONTRACT menu|poweroff via /run/sp16-next)"
   ssh "${SSH_OPTS[@]}" "${TARGET}" "set -eu
-    if [ -d /run ] && [ -w /run ]; then
-      printf 'sp16live\n' > /run/sp16-next.tmp
-      mv -f /run/sp16-next.tmp /run/sp16-next
-    fi
     sync
     if command -v pidof >/dev/null 2>&1; then
       pids=\$(pidof sp16live 2>/dev/null || true)

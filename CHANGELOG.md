@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Cartographer 100% File-by-File Audit — Ola A (`PR #33–#47`):** Audited all 10 Rust crates plus `native/`, `packaging/`, `scripts/`, `.github/` CI workflows, and `site/`, closing `130+` verified defects across RT/DSP/model/UI/sim behavior, hardware-safety guards, packaging/CI hygiene, and documentation parity.
 - **Floating Live Modal Architecture (`PR #1–#5`, mirror of `livesp16/two-layer` `pop-*` / `rt-*`):**
   - `SoftwareKeyboard` + `RENAME TRACK` floating modal over dimmed live screen with 8 quick-tags (`KICK..FX`) and bottom-docked QWERTY (`OVERLAY (Keyboard)` RGB delta `17.2 -> 8.2`).
   - `FxPickerSheet` floating modal over dimmed live screen with 5×3 custom geometric vector-icon FX card grid (`OVERLAY (FX Picker)` vs `pop-fx-select.png` delta `14.6`).
