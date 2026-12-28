@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Cartographer 1:1 Paired Parity — Ola B1, B2 & B3 (`PR #49–#58`):** Audited and closed all `livesp16 two-layer` DSP/FX/Audio (`L-11`, `L-14`, `L-17`), Domain/Model/Sequencer/Params/Presets (`L-13`, `L-16`, `L-21`, `L-22`, `L-25`), and HAL/MIDI/Platform/Surface/Sync (`L-19`, `L-20`, `L-23`, `L-27`, `L-28`) parity gaps cleanly in Rust:
+  - `PR #49–#51`: Pre/Post-fader sends, 3-tap `SidechainTapPoint`, `StretchMode::MasterTempo`, `ModMatrix` `PitchBend`/`Motion`/`Ribbon` + `Override`, 2× halfband `StockDriveFx`, `StockLofiFx`, 2-band `StockEq2Fx`, `StockDelayFx` loCut/mod/spread, and zero-alloc look-ahead `StockCompFx`.
+  - `PR #52, #54, #55`: Boxed `RackDspUnit` sidechain taps (`0` RT allocs) and `4 MiB` debug RT thread stack floor (`--release` ARMv7 stays `1 MiB`) restoring `100%` green `llvm-cov` CI.
+  - `PR #53, #56`: `ParamRegistry`, `LockChange::{Revert,Hold,Glide,Ring}` + sparse `StepLock` / `ModelStepLock` CBOR v2, configurable `RetriggerSpeed`, full `RackModel`/`TrackModel`/`AdsrConfig`/`LfoConfig`/`SliceSettings`/`ScaleAssignConfig`/`MidiTrackConfig`/`AfsSettings` round-trip, and 36-preset `FxFactoryPreset` catalog.
+  - `PR #57–#58`: `TimedHoldGuard`, `StepDebounce`, `TrackLengthAnchor`, `PadModeHoldState`, run-based `EncoderAccel`, `LampSchedule` (`10 ms` min gap / `4 Hz` heartbeat / standby resend), `Dsx1128Debouncer` `2 px` held deadband, `ThermalMonitor` `80°C/75°C` hysteresis, MIDI `PolyAftertouch`/`PitchBend`/`MidiSynthProfile`/`MidiTrackTxGen`/`DinBudget`, Pro DJ Link mixer `0x29`/`next_bar_ms`/`MasterSelectMode`, and live surface wiring (`H-05` & `BOOT-CONTRACT v0.2` enforced).
 - **Cartographer 100% File-by-File Audit — Ola A (`PR #33–#47`):** Audited all 10 Rust crates plus `native/`, `packaging/`, `scripts/`, `.github/` CI workflows, and `site/`, closing `130+` verified defects across RT/DSP/model/UI/sim behavior, hardware-safety guards, packaging/CI hygiene, and documentation parity.
 - **Floating Live Modal Architecture (`PR #1–#5`, mirror of `livesp16/two-layer` `pop-*` / `rt-*`):**
   - `SoftwareKeyboard` + `RENAME TRACK` floating modal over dimmed live screen with 8 quick-tags (`KICK..FX`) and bottom-docked QWERTY (`OVERLAY (Keyboard)` RGB delta `17.2 -> 8.2`).
