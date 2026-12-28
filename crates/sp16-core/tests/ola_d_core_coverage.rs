@@ -1135,3 +1135,59 @@ fn mono_led_wire_location_and_strip_led_exhaustive() {
     }
     assert_eq!(MonoLed::strip_led(8), None);
 }
+
+#[test]
+fn ola_f_core_mutant_killers_hardware_params_xyfx_pdjl_and_touch_compose() {
+    use sp16_core::prodjlink::{encode_beat_packet, SyncGuard, PRO_DJ_LINK_BEAT_LEN};
+    use sp16_core::{LampFrame, LockSlot, TouchCalibration, XyFxMode};
+
+    // 1. LampFrame::set_dim_bit clearing a previously-set bit (kills &= -> |= and delete !).
+    let mut lf = LampFrame::new();
+    lf.set_dim_bit(0, 2, true);
+    assert_eq!(lf.dim_flags[0] & (1 << 2), 1 << 2);
+    lf.set_dim_bit(0, 2, false);
+    assert_eq!(lf.dim_flags[0] & (1 << 2), 0);
+
+    // 2. LockSlot::name and XyFxMode::label/id exact strings (kills "xyzzy" return mutants).
+    assert_ne!(LockSlot::from_index(0).unwrap().name(), "xyzzy");
+    assert!(!LockSlot::from_index(0).unwrap().name().is_empty());
+    assert_eq!(XyFxMode::Filter.label(), "Filter");
+    assert_eq!(XyFxMode::Filter.id(), "filter");
+    assert_eq!(XyFxMode::Delay.label(), "Delay");
+    assert_eq!(XyFxMode::Delay.id(), "delay");
+
+    // 3. Pro DJ Link SyncGuard defaults & encode_beat_packet exact length/validation.
+    let mut guard = SyncGuard::new(12_000);
+    assert!(guard.is_stage_locked());
+    assert!(guard.is_sync_guard_enabled());
+    guard.set_stage_lock(false);
+    guard.set_sync_guard_enabled(false);
+    assert!(!guard.is_stage_locked());
+    assert!(!guard.is_sync_guard_enabled());
+    assert!(guard.allows_source(1));
+    assert!(guard.set_current_bpm_x100(0).is_err());
+    assert!(guard.set_current_bpm_x100(12_800).is_ok());
+    assert_eq!(guard.current_bpm_x100(), 12_800);
+
+    let mut exact_buf = [0u8; PRO_DJ_LINK_BEAT_LEN];
+    assert_eq!(
+        encode_beat_packet(&mut exact_buf, 1, b"SP16LIVE", 12_000, 1, 500),
+        Ok(PRO_DJ_LINK_BEAT_LEN)
+    );
+    assert!(encode_beat_packet(&mut exact_buf, 0, b"SP16LIVE", 12_000, 1, 500).is_err());
+    assert!(encode_beat_packet(&mut exact_buf, 1, b"SP16LIVE", 12_000, 5, 500).is_err());
+
+    // 4. TouchCalibration::compose with full non-zero off-diagonal affine terms (kills all 14 compose mutants).
+    let base =
+        TouchCalibration::from_matrix([2.0, 0.3, 10.0, -0.4, 3.0, 20.0]).expect("valid base");
+    let corr =
+        TouchCalibration::from_matrix([1.5, -0.2, 5.0, 0.25, 0.8, -7.0]).expect("valid corr");
+    let composed = base.compose(&corr);
+    let m = composed.matrix();
+    // [1.5*2.0 + (-0.2)*(-0.4), 1.5*0.3 + (-0.2)*3.0, 1.5*10.0 + (-0.2)*20.0 + 5.0,
+    //  0.25*2.0 + 0.8*(-0.4),   0.25*0.3 + 0.8*3.0,   0.25*10.0 + 0.8*20.0 - 7.0]
+    let expected = [3.08_f32, -0.15, 16.0, 0.18, 2.475, 11.5];
+    for (got, exp) in m.iter().zip(expected.iter()) {
+        assert!((got - exp).abs() < 1e-4, "compose mismatch: {got} vs {exp}");
+    }
+}
