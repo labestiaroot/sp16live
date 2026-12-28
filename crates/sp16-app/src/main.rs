@@ -566,6 +566,270 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn compound_parser_covers_all_flag_forms_validation_errors_and_usage() {
+        fn args(items: &[&str]) -> Vec<String> {
+            items.iter().map(|s| (*s).to_owned()).collect()
+        }
+
+        assert_eq!(
+            parse_compound_args(&args(&[])),
+            Err("incomplete arguments (use --help)".to_owned())
+        );
+
+        // Standalone modes are handled by parse_cli_args; direct compound parsing rejects them.
+        assert_eq!(parse_cli_args(args(&["--help"])), Ok(CliAction::Help));
+        assert_eq!(parse_cli_args(args(&["--version"])), Ok(CliAction::Version));
+        assert_eq!(
+            parse_cli_args(args(&["--self-check"])),
+            Ok(CliAction::SelfCheck)
+        );
+        assert_eq!(
+            parse_cli_args(args(&["--hil-probe"])),
+            Ok(CliAction::HilProbe)
+        );
+        for (flag, expected) in [
+            (
+                "--help",
+                "unknown argument '--help' (use --help)".to_owned(),
+            ),
+            (
+                "--version",
+                "unknown argument '--version' (use --help)".to_owned(),
+            ),
+            (
+                "--self-check",
+                "unknown argument '--self-check' (use --help)".to_owned(),
+            ),
+            (
+                "--offline-render",
+                "unknown argument '--offline-render' (use --help)".to_owned(),
+            ),
+            (
+                "--bogus",
+                "unknown argument '--bogus' (use --help)".to_owned(),
+            ),
+        ] {
+            assert_eq!(
+                parse_compound_args(&args(&[flag])),
+                Err(expected),
+                "flag {flag}"
+            );
+        }
+        assert_eq!(
+            parse_compound_args(&args(&["--hil-probe"])),
+            Err("--hil-probe cannot be combined with other runtime flags".to_owned())
+        );
+
+        // Missing / empty / invalid values for every value-bearing flag.
+        for (input, expected) in [
+            (&["--clap-probe="][..], "empty value for --clap-probe"),
+            (&["--clap-probe"][..], "missing value for --clap-probe"),
+            (&["--data-dir="][..], "empty value for --data-dir"),
+            (&["--data-dir"][..], "missing value for --data-dir"),
+            (&["--capture-dir="][..], "empty value for --capture-dir"),
+            (&["--capture-dir"][..], "missing value for --capture-dir"),
+            (
+                &["--headless-live-frames"][..],
+                "missing value for --headless-live-frames",
+            ),
+            (
+                &["--headless-live-frames=abc"][..],
+                "invalid integer 'abc' for --headless-live-frames",
+            ),
+            (
+                &["--headless-live-frames=0"][..],
+                "--headless-live-frames must be >= 1",
+            ),
+            (
+                &["--headless-live-frames", "nope"][..],
+                "invalid integer 'nope' for --headless-live-frames",
+            ),
+            (&["--exit-next"][..], "missing value for --exit-next"),
+            (&["--next-path"][..], "missing value for --next-path"),
+            (
+                &["--test-fault"][..],
+                "missing value for --test-fault (expected 'abort' or 'panic')",
+            ),
+            (
+                &["--test-fault=segv"][..],
+                "unsupported --test-fault mode 'segv' (expected 'abort' or 'panic')",
+            ),
+            (
+                &["--test-fault", "segv"][..],
+                "unsupported --test-fault mode 'segv' (expected 'abort' or 'panic')",
+            ),
+            (&["--crash-log"][..], "missing value for --crash-log"),
+            (&["--telemetry-dir="][..], "empty value for --telemetry-dir"),
+            (
+                &["--telemetry-dir"][..],
+                "missing value for --telemetry-dir",
+            ),
+        ] {
+            assert_eq!(
+                parse_compound_args(&args(input)),
+                Err(expected.to_owned()),
+                "input {input:?}"
+            );
+        }
+
+        // Valid forms: equals + separated value flags across all modes.
+        assert_eq!(
+            parse_compound_args(&args(&["--clap-probe", "/tmp/a.clap"])),
+            Ok(CliAction::ClapProbe {
+                path: PathBuf::from("/tmp/a.clap")
+            })
+        );
+        assert_eq!(
+            parse_compound_args(&args(&["--clap-probe=/tmp/b.clap"])),
+            Ok(CliAction::ClapProbe {
+                path: PathBuf::from("/tmp/b.clap")
+            })
+        );
+        assert_eq!(
+            parse_compound_args(&args(&["--data-dir=/tmp/dd"])),
+            Ok(CliAction::Live(LiveOptions {
+                data_dir: PathBuf::from("/tmp/dd"),
+                ..LiveOptions::default()
+            }))
+        );
+        assert_eq!(
+            parse_compound_args(&args(&["--headless-live-frames=12"])),
+            Ok(CliAction::Live(LiveOptions {
+                headless_frames: Some(12),
+                ..LiveOptions::default()
+            }))
+        );
+        assert_eq!(
+            parse_compound_args(&args(&["--capture-dir=/tmp/caps"])),
+            Ok(CliAction::Live(LiveOptions {
+                capture_dir: Some(PathBuf::from("/tmp/caps")),
+                ..LiveOptions::default()
+            }))
+        );
+        assert_eq!(
+            parse_compound_args(&args(&["--telemetry-stdout"])),
+            Ok(CliAction::Live(LiveOptions {
+                telemetry_stdout: true,
+                ..LiveOptions::default()
+            }))
+        );
+        assert_eq!(
+            parse_compound_args(&args(&[
+                "--live",
+                "--data-dir=/tmp/data",
+                "--next-path=/tmp/next",
+                "--headless-live-frames",
+                "7",
+                "--capture-dir",
+                "/tmp/cap",
+                "--telemetry-stdout",
+                "--telemetry-dir=/tmp/tel",
+            ])),
+            Ok(CliAction::Live(LiveOptions {
+                data_dir: PathBuf::from("/tmp/data"),
+                next_path: "/tmp/next".to_owned(),
+                headless_frames: Some(7),
+                capture_dir: Some(PathBuf::from("/tmp/cap")),
+                telemetry_stdout: true,
+                telemetry_dir: Some(PathBuf::from("/tmp/tel")),
+            }))
+        );
+        assert_eq!(
+            parse_compound_args(&args(&["--next-path", "/tmp/only-next"])),
+            Ok(CliAction::Live(LiveOptions {
+                next_path: "/tmp/only-next".to_owned(),
+                ..LiveOptions::default()
+            }))
+        );
+        assert_eq!(
+            parse_compound_args(&args(&["--exit-next=menu"])),
+            Ok(CliAction::ExitNext {
+                target: "menu".to_owned(),
+                next_path: DEFAULT_NEXT_PATH.to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_compound_args(&args(&["--exit-next", "poweroff", "--next-path=/tmp/np",])),
+            Ok(CliAction::ExitNext {
+                target: "poweroff".to_owned(),
+                next_path: "/tmp/np".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_compound_args(&args(
+                &["--test-fault=abort", "--crash-log=/tmp/crash.log",]
+            )),
+            Ok(CliAction::TestFault {
+                kind: TestFaultKind::Abort,
+                crash_log: Some("/tmp/crash.log".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse_compound_args(&args(&["--test-fault", "panic"])),
+            Ok(CliAction::TestFault {
+                kind: TestFaultKind::Panic,
+                crash_log: None,
+            })
+        );
+
+        // Combination validation errors.
+        for (input, expected) in [
+            (
+                &["--clap-probe", "/tmp/a", "--live"][..],
+                "--clap-probe cannot be combined with other runtime flags",
+            ),
+            (
+                &["--clap-probe", "/tmp/a", "--exit-next", "menu"][..],
+                "--clap-probe cannot be combined with other runtime flags",
+            ),
+            (
+                &["--clap-probe", "/tmp/a", "--test-fault", "abort"][..],
+                "--clap-probe cannot be combined with other runtime flags",
+            ),
+            (
+                &["--clap-probe", "/tmp/a", "--next-path", "/tmp/n"][..],
+                "--clap-probe cannot be combined with other runtime flags",
+            ),
+            (
+                &["--clap-probe", "/tmp/a", "--crash-log", "/tmp/c"][..],
+                "--clap-probe cannot be combined with other runtime flags",
+            ),
+            (
+                &["--exit-next", "menu", "--test-fault", "abort"][..],
+                "--exit-next and --test-fault cannot be combined",
+            ),
+            (
+                &["--data-dir", "/tmp/d", "--exit-next", "menu"][..],
+                "live runtime flags cannot be combined with --exit-next or --test-fault",
+            ),
+            (
+                &["--data-dir", "/tmp/d", "--test-fault", "abort"][..],
+                "live runtime flags cannot be combined with --exit-next or --test-fault",
+            ),
+            (
+                &["--exit-next", "menu", "--crash-log", "/tmp/c"][..],
+                "--crash-log is only valid with --test-fault",
+            ),
+            (
+                &["--next-path", "/tmp/n", "--crash-log", "/tmp/c"][..],
+                "--crash-log is only valid with --test-fault",
+            ),
+            (
+                &["--next-path", "/tmp/n", "--test-fault", "abort"][..],
+                "--next-path is only valid with --exit-next or live mode",
+            ),
+        ] {
+            assert_eq!(
+                parse_compound_args(&args(input)),
+                Err(expected.to_owned()),
+                "input {input:?}"
+            );
+        }
+
+        print_usage();
+    }
 }
 
 #[cfg(test)]
