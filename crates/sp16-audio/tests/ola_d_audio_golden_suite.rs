@@ -291,14 +291,9 @@ fn golden_gain_and_mixer_unity_pan_mute() {
     );
     assert!(rms(&rr) > 1e-3);
 
-    // Mute yields exact silence.
+    // Mute yields exact silence after clickless fade-out ramp.
     let mut eng_mute = AudioEngine::new();
     assert!(eng_mute.load_track_sample_mono(rack, track, &input).is_ok());
-    eng_mute.apply_command(RtCommand::SetTrackMute {
-        rack,
-        track,
-        muted: true,
-    });
     eng_mute.apply_command(RtCommand::TriggerTrack {
         rack,
         track,
@@ -306,8 +301,19 @@ fn golden_gain_and_mixer_unity_pan_mute() {
         pitch_semitones: 0,
         sample_offset: 0,
     });
+    let (pre_l, _pre_r, _) = collect_engine_main(&mut eng_mute, 2);
+    assert!(
+        peak(&pre_l) > 1e-3,
+        "voice must be audible before mute: peak={}",
+        peak(&pre_l)
+    );
+    eng_mute.apply_command(RtCommand::SetTrackMute {
+        rack,
+        track,
+        muted: true,
+    });
     // Settle clickless fade-out ramp before asserting silence.
-    let _ = collect_engine_main(&mut eng_mute, 4);
+    let _ = collect_engine_main(&mut eng_mute, 8);
     let (ml, mr, _) = collect_engine_main(&mut eng_mute, 4);
     assert!(
         peak(&ml) <= 1e-6,
