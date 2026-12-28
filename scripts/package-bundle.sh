@@ -14,6 +14,7 @@ BINARY_PATH=""
 OUT_DIR=""
 SYSROOT_LIB="${SP16LIVE_SYSROOT_LIB:-}"
 AUTO_SYSROOT=0
+REQUIRE_DRI=0
 VERIFY_QEMU=0
 MAKE_ARCHIVE=0
 ARCHIVE_NAME=""
@@ -40,6 +41,8 @@ Options:
                              (or --sysroot-lib if provided) into apps/sp16live/lib/
       --sysroot-lib <dir>    Explicit armhf lib/ directory containing ld-linux-armhf.so.3, libc.so.6,
                              libm.so.6, libgcc_s.so.1, and libstdc++.so.6
+      --require-dri          Fail closed if lib/dri/etnaviv_dri.so is absent from the sysroot
+                             (otherwise warn cleanly when staging without the DRI driver)
       --verify-qemu          Verify staged bundle via qemu-arm using ONLY its bundled lib/ld-linux-armhf.so.3
       --archive              Also emit reproducible .tar.gz and .zip archives in <output-dir>
       --archive-name <base>  Override archive basename (default: sp16live-v<version>-linux-6.12-armhf)
@@ -73,6 +76,10 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || { echo "package-bundle: missing value for $1" >&2; exit 2; }
       SYSROOT_LIB="$2"
       shift 2
+      ;;
+    --require-dri)
+      REQUIRE_DRI=1
+      shift
       ;;
     --verify-qemu)
       VERIFY_QEMU=1
@@ -260,7 +267,37 @@ if [ -n "${SYSROOT_LIB}" ]; then
     lib_sha="$(sha256sum "${APP_DIR}/lib/${lib_name}" | awk '{print $1}')"
     BUNDLED_RUNTIME_SPECS+=("${lib_name}:${lib_sha}")
   done
+fi
 
+# Stage the optional Mesa etnaviv DRI driver (lib/dri/etnaviv_dri.so) when present.
+DRI_SRC=""
+DRI_CANDIDATES=()
+if [ -n "${SYSROOT_LIB}" ]; then
+  DRI_CANDIDATES+=("${SYSROOT_LIB}/dri/etnaviv_dri.so")
+  DRI_CANDIDATES+=("${SYSROOT_LIB}/../dri/etnaviv_dri.so")
+fi
+DRI_CANDIDATES+=("/usr/lib/arm-linux-gnueabihf/dri/etnaviv_dri.so")
+for cand_dri in "${DRI_CANDIDATES[@]}"; do
+  if [ -f "${cand_dri}" ]; then
+    DRI_SRC="${cand_dri}"
+    break
+  fi
+done
+if [ -n "${DRI_SRC}" ]; then
+  mkdir -p "${APP_DIR}/lib/dri"
+  cp -L "${DRI_SRC}" "${APP_DIR}/lib/dri/etnaviv_dri.so"
+  chmod 0644 "${APP_DIR}/lib/dri/etnaviv_dri.so"
+  dri_sha="$(sha256sum "${APP_DIR}/lib/dri/etnaviv_dri.so" | awk '{print $1}')"
+  BUNDLED_RUNTIME_SPECS+=("dri/etnaviv_dri.so:${dri_sha}")
+  echo "package-bundle: staged DRI driver lib/dri/etnaviv_dri.so from sysroot"
+elif [ "${REQUIRE_DRI}" -eq 1 ]; then
+  echo "package-bundle: --require-dri requested but lib/dri/etnaviv_dri.so was not found in sysroot (${SYSROOT_LIB:-<unset>}) or /usr/lib/arm-linux-gnueabihf/dri" >&2
+  exit 1
+else
+  echo "package-bundle: WARNING: lib/dri/etnaviv_dri.so not found; staging bundle without etnaviv DRI driver (pass --require-dri to fail closed)" >&2
+fi
+
+if [ -n "${SYSROOT_LIB}" ]; then
   DETECTED_GLIBC="$(python3 - "${APP_DIR}/lib/libc.so.6" <<'PY'
 import pathlib
 import re
@@ -407,6 +444,12 @@ RUNTIME_LIB_META: dict[str, tuple[str, str, str, str]] = {
         "GPL-3.0-or-later WITH GCC-exception-3.1",
         gcc_supplier,
         "Bundled armhf GNU Standard C++ Library runtime (libstdc++.so.6, for C++ CLAP plugins)",
+    ),
+    "dri/etnaviv_dri.so": (
+        "SPDXRef-Package-runtime-etnaviv-dri",
+        "MIT",
+        "Organization: Mesa 3D / etnaviv",
+        "Bundled armhf etnaviv DRI GPU driver (lib/dri/etnaviv_dri.so) for GLES2/DRM rendering",
     ),
 }
 

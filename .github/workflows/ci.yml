@@ -4,8 +4,6 @@ on:
   push:
     branches:
       - main
-    tags:
-      - 'v*'
   pull_request:
     branches:
       - main
@@ -286,50 +284,6 @@ jobs:
               dist/out/sp16live-usb-all-in-one-armhf.zip \
               dist/out/USB_SHA256SUMS.txt \
               --clobber
-          fi
-
-      - name: Publish tagged GitHub Release assets
-        if: github.event_name == 'push' && github.ref_type == 'tag'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          NOTES_FILE="dist/tag-release-notes.md"
-          {
-            echo "**SP16:LIVE v3 (\`${TAG}\`)** targeting Mainline Linux 6.12 LTS (\`armhf\`, \`BOOT-CONTRACT v0.2\`)."
-            echo ""
-            echo "- **Plug-and-play ALL-IN-ONE FAT32 USB ZIP**: \`sp16live-usb-all-in-one-armhf.zip\` (extract directly onto the root of a FAT32 USB stick, plug into the TORAIZ SP-16, and select **SP16:LIVE v3**)"
-            echo "- Commit: \`${GITHUB_SHA}\`"
-            echo ""
-            echo "### \`USB_SHA256SUMS.txt\`"
-            echo '```text'
-            cat dist/out/USB_SHA256SUMS.txt
-            echo '```'
-            echo ""
-            echo "### \`apps/sp16live/SHA256SUMS.txt\`"
-            echo '```text'
-            cat dist/staging/apps/sp16live/SHA256SUMS.txt
-            echo '```'
-          } > "${NOTES_FILE}"
-
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" \
-              dist/out/sp16live-usb-all-in-one-armhf.zip \
-              dist/out/USB_SHA256SUMS.txt \
-              dist/out/sp16live-nightly-v3-612-armhf.zip \
-              dist/out/sp16live-nightly-v3-612-armhf.tar.gz \
-              --clobber
-          else
-            gh release create "${TAG}" \
-              dist/out/sp16live-usb-all-in-one-armhf.zip \
-              dist/out/USB_SHA256SUMS.txt \
-              dist/out/sp16live-nightly-v3-612-armhf.zip \
-              dist/out/sp16live-nightly-v3-612-armhf.tar.gz \
-              --prerelease \
-              --title "SP16:LIVE v3 (${TAG}) — Linux 6.12 armhf" \
-              --target "${GITHUB_SHA}" \
-              --notes-file "${NOTES_FILE}"
           fi
 
   ci-gate:

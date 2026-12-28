@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import pathlib
 import re
+import subprocess
 import sys
 
 repo_root = pathlib.Path(sys.argv[1]).resolve()
@@ -92,6 +93,34 @@ for lf_dir in ("scripts", ".github", "packaging", "crates", "native", "docs", "s
         if b"\r" in raw:
             rel = path.relative_to(repo_root).as_posix()
             errors.append(f"lf-check: CR/CRLF byte detected in {rel}")
+
+# Root-level tracked text files (Cargo.toml, README.md, CHANGELOG.md, etc.).
+root_tracked_files: list[pathlib.Path] = []
+try:
+    tracked = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-files", "-z"],
+        check=True,
+        capture_output=True,
+    ).stdout
+    for entry in tracked.split(b"\x00"):
+        if not entry or b"/" in entry:
+            continue
+        name = entry.decode("utf-8", errors="replace")
+        path = repo_root / name
+        if path.is_file():
+            root_tracked_files.append(path)
+except (OSError, subprocess.CalledProcessError):
+    root_tracked_files = [
+        p for p in sorted(repo_root.iterdir()) if p.is_file() and not p.name.startswith(".")
+    ]
+
+for path in sorted(set(root_tracked_files)):
+    raw = path.read_bytes()
+    if b"\x00" in raw:
+        continue
+    if b"\r" in raw:
+        rel = path.relative_to(repo_root).as_posix()
+        errors.append(f"lf-check: CR/CRLF byte detected in {rel}")
 
 
 # ---------------------------------------------------------------------------
@@ -237,7 +266,10 @@ def check_use_std_outside_cfg_test(rs_path: pathlib.Path) -> None:
     pending_cfg_test = False
     cfg_test_depths: list[int] = []
 
-    tokens = re.finditer(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]|\buse\s+std\s*::|[{}]|;", clean)
+    tokens = re.finditer(
+        r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]|\bextern\s+crate\s+std\b|\buse\s+std\s*::|::\s*std\s*::|[{}]|;",
+        clean,
+    )
     for tok in tokens:
         val = tok.group(0)
         if val.startswith("#["):
@@ -258,8 +290,14 @@ def check_use_std_outside_cfg_test(rs_path: pathlib.Path) -> None:
             in_test = pending_cfg_test or bool(cfg_test_depths)
             if not in_test:
                 line_no = clean[: tok.start()].count("\n") + 1
+                if "extern" in val:
+                    culprit = "extern crate std"
+                elif "use" in val:
+                    culprit = "use std::"
+                else:
+                    culprit = "::std::"
                 errors.append(
-                    f"no_std: {rel}:{line_no} forbidden `use std::` outside #[cfg(test)]"
+                    f"no_std: {rel}:{line_no} forbidden `{culprit}` outside #[cfg(test)]"
                 )
 
 
@@ -360,6 +398,12 @@ HW_FORBIDDEN_COMMON: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 ZERO_FLASH_CODE_RE = re.compile(_code_io_verbs + r"[^\n]*" + _zero_flash_devs)
 ZERO_FLASH_SHELL_RE = re.compile(_shell_io_verbs + r"[^\n]*" + _zero_flash_devs)
+WATCHDOG_SHELL_RE = re.compile(
+    r"\b(?:dd|echo|printf|tee|cp|mv|install)\b[^\n]*"
+    + _wdg_dev
+    + r"|>>?\s*"
+    + _wdg_dev
+)
 
 for hw_dir in ("crates", "native", "scripts", "packaging"):
     for path in iter_repo_files(repo_root / hw_dir):
@@ -384,6 +428,10 @@ for hw_dir in ("crates", "native", "scripts", "packaging"):
                 if not stripped.startswith("#") and ZERO_FLASH_SHELL_RE.search(line):
                     errors.append(
                         f"hw-safety: {rel}:{line_no} forbidden hardware pattern (zero_flash_shell_io)"
+                    )
+                if not stripped.startswith("#") and WATCHDOG_SHELL_RE.search(line):
+                    errors.append(
+                        f"hw-safety: {rel}:{line_no} forbidden hardware pattern (watchdog_shell_write)"
                     )
             else:
                 if not stripped.startswith(("//", "/*", "*")) and ZERO_FLASH_CODE_RE.search(line):

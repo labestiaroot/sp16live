@@ -2,6 +2,10 @@
 
 Target runtime: **Pioneer DJ TORAIZ SP-16** on **Mainline Linux 6.12 LTS** (`armv7-unknown-linux-gnueabihf` / `armhf`).
 
+## Legal & Trademark Notice
+
+SP16:LIVE is an independent, open-source community project with **zero affiliation, endorsement, or sponsorship** from **Pioneer DJ**, **AlphaTheta Corporation**, or any of their affiliates. *Pioneer DJ*, *TORAIZ*, *TORAIZ SP-16*, and *PRO DJ LINK* are trademarks or registered trademarks of **AlphaTheta Corporation**. All execution runs strictly in volatile RAM (**Zero-Flash**); factory firmware is never modified.
+
 ## Bundle Layout (`apps/sp16live/`)
 
 Generated deterministically by `scripts/package-bundle.sh`:
@@ -26,6 +30,8 @@ apps/sp16live/
     libm.so.6
     libgcc_s.so.1
     libstdc++.so.6
+    dri/
+      etnaviv_dri.so        # Optional Mesa etnaviv DRI driver (--require-dri fails closed if absent)
 ```
 
 ## Building the Release Bundle
@@ -40,7 +46,8 @@ scripts/package-bundle.sh \
 
 Optional flags:
 - `--version <semver>` (default: `2.0.0`, stamped directly into staged `app.ini` and `SBOM.spdx.json`)
-- `--auto-sysroot` / `--sysroot-lib <dir>` (bundles `armhf` `lib/ld-linux-armhf.so.3`, `libc.so.6`, `libm.so.6`, `libgcc_s.so.1`, `libstdc++.so.6`, and optional `lib/dri/etnaviv_dri.so`)
+- `--auto-sysroot` / `--sysroot-lib <dir>` (bundles `armhf` `lib/ld-linux-armhf.so.3`, `libc.so.6`, `libm.so.6`, `libgcc_s.so.1`, `libstdc++.so.6`, and `lib/dri/etnaviv_dri.so` when found in the sysroot)
+- `--require-dri` (fail closed if `lib/dri/etnaviv_dri.so` is absent from the sysroot; otherwise warns cleanly)
 - `--archive` (also emits reproducible `.tar.gz` and `.zip` archives alongside `apps/sp16live/`)
 
 ## How `launch.sh` Resolves Execution & Exit

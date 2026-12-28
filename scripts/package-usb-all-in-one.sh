@@ -413,6 +413,14 @@ Mainline Linux 6.12 LTS | 100% ZERO-FLASH (RAM-only kernel handoff)
   /sp16live/samples/        User WAV samples
   /sp16live/config/         Runtime configuration
   /Plugins/                 ARMv7 hard-float (.clap) plugins
+
+[LEGAL / TRADEMARKS]
+  SP16:LIVE is an independent community project with NO affiliation,
+  endorsement, or sponsorship from Pioneer DJ, AlphaTheta Corporation,
+  or any of their affiliates. Pioneer DJ, TORAIZ, TORAIZ SP-16, and
+  PRO DJ LINK are trademarks or registered trademarks of AlphaTheta
+  Corporation. Zero-Flash: factory firmware is never modified; Linux
+  6.12 LTS boots strictly in volatile RAM.
 ========================================================================
 EOF
 chmod 0644 "${USB_ROOT}/README-USB.txt"

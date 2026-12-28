@@ -40,6 +40,16 @@ jobs:
         run: |
           set -euo pipefail
           ulimit -c 0
+          ORIG_DIR="$PWD"
+          SCRATCH_DIR="$(mktemp -d)"
+          DIFF_FILE=""
+          cleanup() {
+            rm -rf "${SCRATCH_DIR}"
+            if [ -n "${DIFF_FILE}" ]; then
+              rm -f "${DIFF_FILE}"
+            fi
+          }
+          trap cleanup EXIT
           ARGS=(
             mutants
             --no-shuffle
@@ -50,13 +60,16 @@ jobs:
           )
           if [ -n "${DIFF_BASE}" ]; then
             DIFF_FILE="$(mktemp)"
-            trap 'rm -f "${DIFF_FILE}"' EXIT
             git diff "${DIFF_BASE}...HEAD" > "${DIFF_FILE}"
             if [ -s "${DIFF_FILE}" ]; then
               ARGS+=(--in-diff "${DIFF_FILE}")
             fi
           fi
+          tar --exclude=./target --exclude=./mutants.out -cf - . | tar -xf - -C "${SCRATCH_DIR}"
+          cd "${SCRATCH_DIR}"
           cargo "${ARGS[@]}"
+          rm -rf "${ORIG_DIR}/mutants.out"
+          cp -a "${SCRATCH_DIR}/mutants.out" "${ORIG_DIR}/mutants.out"
 
       - name: Upload mutation testing report
         if: always()

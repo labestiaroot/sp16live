@@ -161,7 +161,7 @@ jobs:
             echo "Self-contained \`BOOT-CONTRACT v0.2\` runtime bundle for the Pioneer DJ TORAIZ SP-16 running Mainline Linux 6.12 LTS (\`labestiaroot/newkernel\` + \`sp16boot\`)."
             echo ""
             echo "### Release Assets"
-            echo "- \`${ARCHIVE_BASE}.tar.gz\` — Self-contained \`apps/sp16live/\` bundle (stripped \`armhf\` binary + Bookworm runtime libs + \`app.ini\` + \`launch.sh\` + \`alsa.conf\` + SBOM)"
+            echo "- \`${ARCHIVE_BASE}.tar.gz\` — Self-contained \`apps/sp16live/\` bundle (stripped \`armhf\` binary + Ubuntu/Debian armhf cross-sysroot runtime libs, or Bookworm armhf via \`--sysroot-lib\` + \`app.ini\` + \`launch.sh\` + \`alsa.conf\` + SBOM)"
             echo "- \`${ARCHIVE_BASE}.zip\` — Same bundle for Windows USB staging"
             echo "- \`SHA256SUMS.txt\` — Deterministic SHA-256 checksums for all release assets"
             echo "- \`SBOM.spdx.json\` — SPDX 2.3 Software Bill of Materials"
@@ -181,6 +181,8 @@ jobs:
           PRERELEASE_FLAG=()
           if [ "${IS_PRERELEASE}" = "true" ]; then
             PRERELEASE_FLAG+=(--prerelease)
+          else
+            PRERELEASE_FLAG+=(--prerelease=false)
           fi
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
