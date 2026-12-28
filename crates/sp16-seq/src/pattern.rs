@@ -1,4 +1,4 @@
-use sp16_core::{StepIdx, PPQ_PER_QUARTER, STEP_COUNT};
+use sp16_core::{LockSlot, StepIdx, PPQ_PER_QUARTER, STEP_COUNT};
 
 pub const PPQ: u32 = PPQ_PER_QUARTER as u32;
 pub const STEP_TICKS: u32 = PPQ / 4;
@@ -6,6 +6,350 @@ pub const DEFAULT_PATTERN_STEPS: u8 = 16;
 pub const MIN_PATTERN_STEPS: u8 = 1;
 pub const MAX_PATTERN_STEPS: u8 = 64;
 pub const DEFAULT_STEP_DIV_PPQ: i64 = PPQ_PER_QUARTER / 4;
+pub const MAX_STEP_LOCKS: usize = 64;
+
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub enum LockChange {
+    #[default]
+    Revert = 0,
+    Hold = 1,
+    Glide = 2,
+    Ring = 3,
+}
+
+impl LockChange {
+    #[inline]
+    pub const fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Hold,
+            2 => Self::Glide,
+            3 => Self::Ring,
+            _ => Self::Revert,
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub enum RetriggerSpeed {
+    #[default]
+    Step1 = 0,
+    Half = 1,
+    Third = 2,
+    Quarter = 3,
+    Sixth = 4,
+    Eighth = 5,
+}
+
+impl RetriggerSpeed {
+    #[inline]
+    pub const fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Half,
+            2 => Self::Third,
+            3 => Self::Quarter,
+            4 => Self::Sixth,
+            5 => Self::Eighth,
+            _ => Self::Step1,
+        }
+    }
+
+    #[inline]
+    pub const fn window_denominator(self) -> u8 {
+        match self {
+            Self::Step1 => 1,
+            Self::Half => 2,
+            Self::Third => 3,
+            Self::Quarter => 4,
+            Self::Sixth => 6,
+            Self::Eighth => 8,
+        }
+    }
+
+    /// Spacing in PPQ ticks between ratchet sub-triggers for a step of `step_div_ppq`.
+    /// Default (`Step1`) preserves legacy behavior: ratchets spread across one full step.
+    #[inline]
+    pub const fn spacing_ticks(self, step_div_ppq: u64, ratchet_count: u8) -> u64 {
+        let ratchet = if ratchet_count == 0 {
+            1
+        } else {
+            ratchet_count as u64
+        };
+        let denom = self.window_denominator() as u64;
+        let window = step_div_ppq / denom;
+        let spacing = window / ratchet;
+        if spacing == 0 {
+            1
+        } else {
+            spacing
+        }
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Debug)]
+pub struct StepLock {
+    pub step: u8,
+    pub slot: LockSlot,
+    pub value: f32,
+    pub change: LockChange,
+}
+
+impl StepLock {
+    #[inline]
+    pub const fn new(step: u8, slot: LockSlot, value: f32, change: LockChange) -> Self {
+        Self {
+            step,
+            slot,
+            value,
+            change,
+        }
+    }
+}
+
+#[inline]
+const fn step_lock_key(step: u8, slot: LockSlot) -> u16 {
+    ((step as u16) << 8) | (slot as u16)
+}
+
+#[derive(Copy, Clone, PartialEq, Debug)]
+pub struct StepLockBank {
+    entries: [StepLock; MAX_STEP_LOCKS],
+    len: u8,
+}
+
+impl StepLockBank {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            entries: [StepLock {
+                step: 0,
+                slot: LockSlot::TrackVolume,
+                value: 0.0,
+                change: LockChange::Revert,
+            }; MAX_STEP_LOCKS],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
+    pub fn get(&self, step: u8, slot: LockSlot) -> Option<StepLock> {
+        let key = step_lock_key(step, slot);
+        let mut i = 0usize;
+        while i < self.len() {
+            let e = self.entries[i];
+            let ek = step_lock_key(e.step, e.slot);
+            if ek == key {
+                return Some(e);
+            }
+            if ek > key {
+                return None;
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Inserts or replaces a lock, keeping entries sorted by (step, slot) with no duplicates.
+    /// Returns false when full and inserting a new key.
+    pub fn insert(&mut self, lock: StepLock) -> bool {
+        let value = if lock.value.is_finite() {
+            lock.value
+        } else {
+            0.0
+        };
+        let lock = StepLock { value, ..lock };
+        let key = step_lock_key(lock.step, lock.slot);
+        let mut i = 0usize;
+        while i < self.len() {
+            let ek = step_lock_key(self.entries[i].step, self.entries[i].slot);
+            if ek == key {
+                self.entries[i] = lock;
+                return true;
+            }
+            if ek > key {
+                break;
+            }
+            i += 1;
+        }
+        if self.len() >= MAX_STEP_LOCKS {
+            return false;
+        }
+        let mut j = self.len();
+        while j > i {
+            self.entries[j] = self.entries[j - 1];
+            j -= 1;
+        }
+        self.entries[i] = lock;
+        self.len += 1;
+        true
+    }
+
+    #[inline]
+    pub fn remove(&mut self, step: u8, slot: LockSlot) -> bool {
+        let key = step_lock_key(step, slot);
+        let mut i = 0usize;
+        while i < self.len() {
+            let ek = step_lock_key(self.entries[i].step, self.entries[i].slot);
+            if ek == key {
+                let mut j = i;
+                while j + 1 < self.len() {
+                    self.entries[j] = self.entries[j + 1];
+                    j += 1;
+                }
+                self.len -= 1;
+                return true;
+            }
+            if ek > key {
+                return false;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    #[inline]
+    pub fn clear_step(&mut self, step: u8) {
+        let mut i = 0usize;
+        while i < self.len() {
+            if self.entries[i].step == step {
+                let mut j = i;
+                while j + 1 < self.len() {
+                    self.entries[j] = self.entries[j + 1];
+                    j += 1;
+                }
+                self.len -= 1;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn iter(&self) -> StepLockIter<'_> {
+        StepLockIter { bank: self, idx: 0 }
+    }
+}
+
+impl Default for StepLockBank {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct StepLockIter<'a> {
+    bank: &'a StepLockBank,
+    idx: usize,
+}
+
+impl<'a> Iterator for StepLockIter<'a> {
+    type Item = StepLock;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.idx >= self.bank.len() {
+            return None;
+        }
+        let item = self.bank.entries[self.idx];
+        self.idx += 1;
+        Some(item)
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Debug)]
+pub enum LockRenderValue {
+    Base,
+    Value(f32),
+    Glide { from: f32, to: f32 },
+}
+
+#[derive(Copy, Clone, PartialEq, Debug)]
+pub struct LockRuntimeState {
+    held: [Option<f32>; LockSlot::COUNT],
+    active: [bool; LockSlot::COUNT],
+}
+
+impl LockRuntimeState {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            held: [None; LockSlot::COUNT],
+            active: [false; LockSlot::COUNT],
+        }
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Evaluates one slot for a step boundary.
+    /// `lock` is the lock present on current step for this slot (if any).
+    /// `base_value` is the track/base parameter value.
+    pub fn evaluate(
+        &mut self,
+        slot: LockSlot,
+        lock: Option<StepLock>,
+        base_value: f32,
+    ) -> LockRenderValue {
+        let idx = slot.index();
+        match lock {
+            Some(l) => {
+                self.active[idx] = true;
+                match l.change {
+                    LockChange::Revert | LockChange::Ring => {
+                        self.held[idx] = None;
+                        LockRenderValue::Value(l.value)
+                    }
+                    LockChange::Hold => {
+                        self.held[idx] = Some(l.value);
+                        LockRenderValue::Value(l.value)
+                    }
+                    LockChange::Glide => {
+                        let from = self.held[idx].unwrap_or(base_value);
+                        self.held[idx] = Some(l.value);
+                        LockRenderValue::Glide { from, to: l.value }
+                    }
+                }
+            }
+            None => {
+                if let Some(v) = self.held[idx] {
+                    // Hold persists until next lock or stop/reset.
+                    LockRenderValue::Value(v)
+                } else if self.active[idx] {
+                    // Revert/Ring active lock no longer present: return to base.
+                    self.active[idx] = false;
+                    LockRenderValue::Base
+                } else {
+                    LockRenderValue::Base
+                }
+            }
+        }
+    }
+}
+
+impl Default for LockRuntimeState {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 pub const PLOCK_PARAM_COUNT: usize = 6;
 pub const PLOCK_VALID_MASK: u8 = (1u8 << PLOCK_PARAM_COUNT) - 1;
@@ -371,6 +715,7 @@ pub struct StepEvent {
     pub plock_mask: u8,
     pub plock_values: [f32; PLOCK_PARAM_COUNT],
     pub gate_ticks: u16,
+    pub retrigger_speed: RetriggerSpeed,
 }
 
 impl StepEvent {
@@ -388,6 +733,7 @@ impl StepEvent {
             plock_mask: 0,
             plock_values: [0.0; PLOCK_PARAM_COUNT],
             gate_ticks: STEP_TICKS as u16,
+            retrigger_speed: RetriggerSpeed::Step1,
         }
     }
 
@@ -571,6 +917,7 @@ impl StepEvent {
             plock_mask: self.plock_mask & PLOCK_VALID_MASK,
             plock_values,
             gate_ticks: self.gate_ticks,
+            retrigger_speed: self.retrigger_speed,
         }
     }
 }

@@ -7,6 +7,7 @@ pub mod hardware;
 pub mod ids;
 pub mod midi;
 pub mod panel;
+pub mod params;
 pub mod prodjlink;
 pub mod surface;
 pub mod touch;
@@ -38,6 +39,10 @@ pub use panel::{
     PANEL_RX_HEADER, PANEL_TICK_MS, PANEL_TX_DIMMER_IDX, PANEL_TX_HARD_MUTE_IDX, PANEL_TX_HEADER,
     PANEL_TX_HEARTBEAT_IDX, PANEL_TX_STANDBY_ACK_IDX, PANEL_TX_SYNC_IDX, PANEL_TX_SYNC_MARKER,
     POWER_DEBOUNCE_FRAMES, TX_HARD_MUTE_FRAME, TX_HARD_MUTE_FRAME_SWAB32,
+};
+pub use params::{
+    clamp_param, denormalize, lock_slot_for_param, normalize, param_by_lock_slot, param_spec,
+    LockSlot, ParamCurve, ParamId, ParamSpec, ParamUnit, PARAM_SPECS,
 };
 pub use prodjlink::{
     encode_beat_packet, encode_keepalive_packet, encode_status_packet, parse_packet,

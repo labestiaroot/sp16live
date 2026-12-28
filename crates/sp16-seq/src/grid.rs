@@ -1456,10 +1456,14 @@ impl SequencerGrid {
                 }
             };
 
+            let spacing = step_ev.retrigger_speed.spacing_ticks(step_div_u64, ratchet);
             let mut j = 0u8;
             while j < ratchet {
-                let sub_tick =
-                    base_tick.saturating_add((u64::from(j) * step_div_u64) / u64::from(ratchet));
+                let sub_tick = if step_ev.retrigger_speed == crate::pattern::RetriggerSpeed::Step1 {
+                    base_tick.saturating_add((u64::from(j) * step_div_u64) / u64::from(ratchet))
+                } else {
+                    base_tick.saturating_add(u64::from(j).saturating_mul(spacing))
+                };
                 if sub_tick >= seg_start && sub_tick < seg_end {
                     let event_pos = u128::from(sub_tick) * denom;
                     let delta_pos = event_pos.saturating_sub(start_pos);

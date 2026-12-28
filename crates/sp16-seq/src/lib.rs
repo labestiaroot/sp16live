@@ -30,10 +30,11 @@ pub use note_off::{gate_ticks_to_samples, NoteOffEvent, NoteOffScheduler, MAX_PE
 pub use pattern::{
     clamp_choke_group, clamp_micro_offset, clamp_pitch_semitones, clamp_probability, clamp_ratchet,
     clamp_steps, clamp_swing_pct, clamp_velocity, euclidean_mask, rotate_step_mask,
-    swing_offset_ticks, BarClipboard, PatternData, StepClipboard, StepEvent, StepKind,
+    swing_offset_ticks, BarClipboard, LockChange, LockRenderValue, LockRuntimeState, PatternData,
+    RetriggerSpeed, StepClipboard, StepEvent, StepKind, StepLock, StepLockBank, StepLockIter,
     TrigCondition, BAR_STEPS, DEFAULT_PATTERN_STEPS, DEFAULT_STEP_DIV_PPQ, DEFAULT_VELOCITY,
     MAX_BAR_INDEX, MAX_CHOKE_GROUP, MAX_MICRO_OFFSET_TICKS, MAX_PATTERN_STEPS, MAX_PITCH_SEMITONES,
-    MAX_PROBABILITY, MAX_RATCHET, MAX_RATIO_DENOM, MAX_SWING_PCT, MAX_VELOCITY,
+    MAX_PROBABILITY, MAX_RATCHET, MAX_RATIO_DENOM, MAX_STEP_LOCKS, MAX_SWING_PCT, MAX_VELOCITY,
     MIN_MICRO_OFFSET_TICKS, MIN_PATTERN_STEPS, MIN_PITCH_SEMITONES, MIN_RATCHET, MIN_RATIO_DENOM,
     MIN_SWING_PCT, MIN_VELOCITY, MOTION_LANE_COUNT, PLOCK_PARAM_COUNT, PLOCK_VALID_MASK, PPQ,
     STEP_TICKS,
