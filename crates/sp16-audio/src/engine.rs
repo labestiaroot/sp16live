@@ -4708,7 +4708,6 @@ impl AudioEngine {
         }
 
         let master_vu = VuMeter::from_stereo_block(&self.output.main_l, &self.output.main_r);
-        if self.blocks_processed < 3 { eprintln!("DBG block={} main0={} mastervu={}", self.blocks_processed, self.output.main_l[0], master_vu.rms_l); }
         self.blocks_processed = self.blocks_processed.saturating_add(1);
         self.sample_clock = block_end_sample;
 
