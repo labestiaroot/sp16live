@@ -2469,7 +2469,7 @@ fn build_lamp_frame(snap: &AppSnapshot) -> LampFrame {
         let abs_step = (page * 16 + step).min(63);
         let step_data = &pat_data.steps[abs_step];
         let rgb = if snap.focus.pad_mode == PadMode::StepSelect {
-            if (step as u8) < pat_len {
+            if (abs_step as u8) < pat_len {
                 swatch_to_led(ACCENT_AMBER, 0)
             } else {
                 [0, 0, 0]

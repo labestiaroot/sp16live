@@ -457,6 +457,9 @@ pub enum Command {
 
     // --- M1 2-Level Mixer & 16x16 Rack/Track Edits (WF-05/WF-12) ---
     SetMixerLevel(MixerLevel),
+    SetSendAPost(bool),
+    SetSendBPost(bool),
+    ToggleMotionRecord,
     RackMute {
         rack: RackId,
         muted: bool,
@@ -1827,6 +1830,9 @@ pub struct AppSnapshot {
     pub send_a_vol: u8,
     pub send_b_vol: u8,
     pub master_vol: u8,
+    pub send_a_post: bool,
+    pub send_b_post: bool,
+    pub motion_rec_armed: bool,
     pub fx_picker: FxPickerSheetState,
     pub sample_browser: SampleBrowserState,
     pub project_browser: ProjectBrowserState,
@@ -1943,6 +1949,9 @@ pub struct AppModel {
     send_a_vol: u8,
     send_b_vol: u8,
     master_vol: u8,
+    send_a_post: bool,
+    send_b_post: bool,
+    motion_rec_armed: bool,
     fx_picker: FxPickerSheetState,
     sample_browser: SampleBrowserState,
     project_browser: ProjectBrowserState,
@@ -2012,6 +2021,9 @@ impl AppModel {
             send_a_vol: DEFAULT_BUS_VOL,
             send_b_vol: DEFAULT_BUS_VOL,
             master_vol: DEFAULT_BUS_VOL,
+            send_a_post: true,
+            send_b_post: true,
+            motion_rec_armed: false,
             fx_picker: FxPickerSheetState::default(),
             sample_browser: SampleBrowserState::default(),
             project_browser: ProjectBrowserState::default(),
@@ -2081,6 +2093,8 @@ impl AppModel {
         model.send_a_vol = project.send_a_vol.min(MAX_BUS_VOL);
         model.send_b_vol = project.send_b_vol.min(MAX_BUS_VOL);
         model.master_vol = project.master_vol.min(MAX_BUS_VOL);
+        model.send_a_post = project.send_a_post;
+        model.send_b_post = project.send_b_post;
         model.arranger = project.arranger;
         model.prophet6 = project.prophet6;
         model.prophet6.pin133_locked_zero = true;
@@ -2267,6 +2281,21 @@ impl AppModel {
     #[inline]
     pub fn send_b_vol(&self) -> u8 {
         self.send_b_vol
+    }
+
+    #[inline]
+    pub fn send_a_post(&self) -> bool {
+        self.send_a_post
+    }
+
+    #[inline]
+    pub fn send_b_post(&self) -> bool {
+        self.send_b_post
+    }
+
+    #[inline]
+    pub fn motion_rec_armed(&self) -> bool {
+        self.motion_rec_armed
     }
 
     #[inline]
@@ -3008,6 +3037,24 @@ impl AppModel {
                     self.project_dirty = true;
                     self.revision = self.revision.wrapping_add(1);
                 }
+            }
+            Command::SetSendAPost(post) => {
+                if self.send_a_post != post {
+                    self.send_a_post = post;
+                    self.project_dirty = true;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::SetSendBPost(post) => {
+                if self.send_b_post != post {
+                    self.send_b_post = post;
+                    self.project_dirty = true;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Command::ToggleMotionRecord => {
+                self.motion_rec_armed = !self.motion_rec_armed;
+                self.revision = self.revision.wrapping_add(1);
             }
             Command::SetPatternLaunchScope(scope) => {
                 if self.pattern_launch_scope != scope {
@@ -3870,6 +3917,9 @@ impl AppModel {
             send_a_vol: self.send_a_vol,
             send_b_vol: self.send_b_vol,
             master_vol: self.master_vol,
+            send_a_post: self.send_a_post,
+            send_b_post: self.send_b_post,
+            motion_rec_armed: self.motion_rec_armed,
             fx_picker: self.fx_picker,
             sample_browser: self.sample_browser.clone(),
             project_browser: self.project_browser.clone(),

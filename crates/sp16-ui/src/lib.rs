@@ -13,8 +13,9 @@ use sp16_core::{LampFrame, ScreenId, TouchPoint};
 pub use msg::{
     update, update_ui, ActiveDrag, BusesMode, BusesScreenTab, BusesSubTab, BusesTab, BusesView,
     BusesViewMode, ClapGuiFrame, ConfirmDialogKind, CopyTargetKind, DragKind, DragTarget,
-    GlobalBusId, HomeViewMode, KeyboardTarget, MixerViewMode, SeqSubmode, SoftwareKeyboardState,
-    TrackChainNode, UiEffects, UiMsg, UiState, UtilityPage, UtilityStorageSubView,
+    GlobalBusId, HomeViewMode, KeyboardTarget, MidiAs1SubTab, MixerViewMode, SeqSubmode,
+    SoftwareKeyboardState, TrackChainNode, UiEffects, UiMsg, UiState, UtilityPage,
+    UtilityStorageSubView,
 };
 pub use view::{view, view_ui, view_with_telemetry, FxVisualSnapshot, TelemetrySnapshot};
 
@@ -1430,7 +1431,7 @@ mod tests {
         tel_active.eq_spectrum = [0.75; 32];
         let plan_active = view_with_telemetry(&snap, &tel_active);
         assert_strict_band_and_zero_overlap(&plan_active);
-        assert!(plan_contains_text(&plan_active, "32-BIN FFT"));
+        assert!(plan_contains_text(&plan_active, "STUDIO EQ · RESPONSE"));
         let fill_count = |p: &RenderPlan| {
             p.commands
                 .iter()

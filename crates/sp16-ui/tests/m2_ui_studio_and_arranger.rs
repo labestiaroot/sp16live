@@ -338,7 +338,7 @@ fn m2_wf13_studio_eq_fft_and_clap_picker_and_k1_k6_remotes() -> Result<(), Strin
     assert_plan_geometry_and_safety(&clap_track_plan, "wf13_track_view_clap_fx2");
     assert!(plan_has_text(
         &clap_track_plan,
-        "CLAP 1.2 · TAPE ECHO · REMOTE CONTROLS"
+        "PLUGIN · TAPE ECHO · REMOTE CONTROLS"
     ));
     for remote in &tape_remotes {
         assert!(
@@ -375,10 +375,7 @@ fn m2_wf13_studio_eq_fft_and_clap_picker_and_k1_k6_remotes() -> Result<(), Strin
     }
     let eq_plan = view_with_telemetry(&snap, &tel);
     assert_plan_geometry_and_safety(&eq_plan, "wf13_track_view_studio_eq_fft");
-    assert!(plan_has_text(
-        &eq_plan,
-        "STUDIO EQ · 32-BIN FFT · 64-PT BODE"
-    ));
+    assert!(plan_has_text(&eq_plan, "STUDIO EQ · RESPONSE"));
 
     // Verify all 32 FFT spectrum bins render live ascending FillRect bars and a 64-point Bode Polyline.
     let fft_bars: Vec<sp16_ui::RectI16> = eq_plan

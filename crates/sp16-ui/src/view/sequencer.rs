@@ -173,9 +173,9 @@ pub(crate) fn render_sequencer_body(
         b.semantic_button(
             RectI16::new(734, BODY_Y, 60, 40),
             "REC",
-            snap.wave_edit.recording,
+            snap.motion_rec_armed,
             ACCENT_AMBER,
-            UiMsg::WaveEditToggleRecord,
+            UiMsg::ToggleMotionRecord,
         );
     }
 

@@ -21,6 +21,7 @@ pub const DEFAULT_SECTION_BARS: u8 = 4;
 pub struct ArrangerSection {
     pub name: String,
     pub bars: u8,
+    pub repeat_count: u8,
     pub rack_mask: u16,
     pub rack_patterns: [u8; RACK_COUNT],
     pub tempo_override_x100: Option<u32>,
@@ -31,6 +32,7 @@ impl ArrangerSection {
         Self {
             name: name.into(),
             bars: DEFAULT_SECTION_BARS,
+            repeat_count: 1,
             rack_mask: 0,
             rack_patterns: [0; RACK_COUNT],
             tempo_override_x100: None,

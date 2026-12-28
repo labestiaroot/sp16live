@@ -24,7 +24,17 @@ use sp16_ui::{
     FOOTER_H, HEADER_H, MIN_FONT_PX, MIN_TOUCH_H, MIN_TOUCH_W, SCREEN_H, SCREEN_W,
 };
 
-const FORBIDDEN_JARGON: [&str; 6] = ["pin 133", "no abs", "gaintest", "todo", "fixme", "0x"];
+const FORBIDDEN_JARGON: [&str; 9] = [
+    "pin 133",
+    "no abs",
+    "gaintest",
+    "todo",
+    "fixme",
+    "0x",
+    "ad7147",
+    "32-bin fft",
+    "clap 1.2",
+];
 
 fn render_plan(model: &AppModel, ui: &UiState) -> RenderPlan {
     let snap = model.snapshot();
@@ -100,6 +110,16 @@ fn assert_plan_valid(plan: &RenderPlan, label: &str, expected_screen: Option<Scr
         );
     }
     for target in &plan.compact_hit_targets {
+        assert!(
+            !target.rect.is_empty(),
+            "{label}: compact target rect is empty"
+        );
+        assert_eq!(
+            target.rect.clamp_to_screen(),
+            target.rect,
+            "{label}: compact target rect {:?} escaped 800x480 screen bounds",
+            target.rect
+        );
         assert_rect_inside(target.rect, &format!("{label} compact_target"));
     }
     for drag in &plan.drag_targets {
@@ -339,6 +359,10 @@ fn all_mixer_modes_render_valid_clean_plans() {
         let _ = update_ui(&mut model, &mut ui, UiMsg::SetMixerViewMode(mode));
         let plan = render_plan(&model, &ui);
         assert_plan_valid(&plan, &format!("mixer_{mode:?}"), Some(ScreenId::Mixer));
+        assert!(
+            !plan.compact_hit_targets.is_empty(),
+            "mixer_{mode:?}: expected non-empty compact_hit_targets"
+        );
         assert!(plan_has_text(&plan, "S-A"));
         assert!(plan_has_text(&plan, "S-B"));
         assert!(plan_has_text(&plan, "MST"));

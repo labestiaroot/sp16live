@@ -1214,6 +1214,7 @@ fn decode_stock_sections_zlib(
         sec.rack_mask = 1u16 << scene;
         sec.set_rack_pattern(RackId::clamped(scene as u8), pattern);
         sec.bars = ArrangerSection::clamp_bars(repeats);
+        sec.repeat_count = repeats;
         if fixed_bpm.is_finite() && fixed_bpm > 0.0 {
             let scaled = (fixed_bpm * 100.0).round();
             if scaled.is_finite() && scaled >= 0.0 {
