@@ -1791,6 +1791,30 @@ impl StudioMultiDelayFx {
     }
 
     pub fn set_delay_mode(&mut self, mode: DelayMode) {
+        if mode == self.mode {
+            return;
+        }
+        if mode == DelayMode::Digital && self.mode == DelayMode::Tape {
+            let mid_l = abs_f32(self.cur_delay_l - self.target_delay_l) > 0.5;
+            let mid_r = abs_f32(self.cur_delay_r - self.target_delay_r) > 0.5;
+            let mid_s = abs_f32(self.cur_sub_tap - self.target_sub_tap) > 0.5;
+            if mid_l || mid_r || mid_s {
+                if self.tail_state.is_sleeping() {
+                    self.cur_delay_l = self.target_delay_l;
+                    self.cur_delay_r = self.target_delay_r;
+                    self.cur_sub_tap = self.target_sub_tap;
+                    self.xfade_rem = 0;
+                } else {
+                    self.xfade_from_l = self.cur_delay_l;
+                    self.xfade_from_r = self.cur_delay_r;
+                    self.xfade_from_sub = self.cur_sub_tap;
+                    self.cur_delay_l = self.target_delay_l;
+                    self.cur_delay_r = self.target_delay_r;
+                    self.cur_sub_tap = self.target_sub_tap;
+                    self.xfade_rem = DELAY_DIGITAL_XFADE_SAMPLES;
+                }
+            }
+        }
         self.mode = mode;
     }
 
@@ -2262,8 +2286,11 @@ impl FxProcessor for StudioMultiDelayFx {
     }
 
     fn set_params(&mut self, p: FxParams) {
-        self.explicit_delay_ms = None;
-        self.params = FxParams::normalized(p.0);
+        let new_params = FxParams::normalized(p.0);
+        if abs_f32(new_params.get(0) - self.params.get(0)) > 1.0e-6 {
+            self.explicit_delay_ms = None;
+        }
+        self.params = new_params;
         self.apply_params();
     }
 
@@ -2276,9 +2303,13 @@ impl FxProcessor for StudioMultiDelayFx {
         self.hp_l = 0.0;
         self.hp_r = 0.0;
         self.xfade_rem = 0;
+        self.tape_wow_phase = 0.0;
         self.cur_delay_l = self.target_delay_l;
         self.cur_delay_r = self.target_delay_r;
         self.cur_sub_tap = self.target_sub_tap;
+        self.xfade_from_l = self.target_delay_l;
+        self.xfade_from_r = self.target_delay_r;
+        self.xfade_from_sub = self.target_sub_tap;
         self.tail_state = TailState::Sleeping;
     }
 }
@@ -2540,25 +2571,23 @@ impl FxProcessor for StudioMultiReverbFx {
             let in_l = scrub_f32(left[i]);
             let in_r = scrub_f32(right[i]);
 
-            // Pre-delay stage (0..100 ms).
+            // Pre-delay stage (0..100 ms); ring always advances to avoid stale replay.
+            let r_idx = if self.pre_idx >= pre_d {
+                self.pre_idx - pre_d
+            } else {
+                self.pre_idx + STUDIO_REVERB_PREDELAY_LEN - pre_d
+            };
             let (p_l, p_r) = if pre_d == 0 {
                 (in_l, in_r)
             } else {
-                let r_idx = if self.pre_idx >= pre_d {
-                    self.pre_idx - pre_d
-                } else {
-                    self.pre_idx + STUDIO_REVERB_PREDELAY_LEN - pre_d
-                };
-                let out_l = scrub_f32(self.pre_l[r_idx]);
-                let out_r = scrub_f32(self.pre_r[r_idx]);
-                self.pre_l[self.pre_idx] = in_l;
-                self.pre_r[self.pre_idx] = in_r;
-                self.pre_idx += 1;
-                if self.pre_idx >= STUDIO_REVERB_PREDELAY_LEN {
-                    self.pre_idx = 0;
-                }
-                (out_l, out_r)
+                (scrub_f32(self.pre_l[r_idx]), scrub_f32(self.pre_r[r_idx]))
             };
+            self.pre_l[self.pre_idx] = in_l;
+            self.pre_r[self.pre_idx] = in_r;
+            self.pre_idx += 1;
+            if self.pre_idx >= STUDIO_REVERB_PREDELAY_LEN {
+                self.pre_idx = 0;
+            }
 
             // 4-stage stereo input allpass diffusion.
             let d1_l = Self::process_allpass(&mut self.ap1_l, self.ap_idx[0], p_l, diff);
@@ -2716,6 +2745,9 @@ impl FxProcessor for StudioMultiReverbFx {
         self.fdn_idx = [0; 8];
         self.lp_state = [0.0; 8];
         self.hp_state = [0.0; 8];
+        self.lfo_phase = [0.0, 0.25, 0.5, 0.75];
+        self.cur_size_scale = self.target_size_scale;
+        self.update_jot_coeffs(self.cur_size_scale);
         self.tail_state = TailState::Sleeping;
     }
 }

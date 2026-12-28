@@ -31,8 +31,8 @@ pub use crossfade::{
 pub use envelope::{AhdsrEnvelope, AhdsrParams, AhdsrStage};
 pub use flagship_fx::{
     AutoFilterFx, BeatRepeatFx, FlangerFx, MasterLimiterFx, PhaserFx, UtilityFx, VintagePitchFx,
-    BEAT_REPEAT_RING_LEN, FLANGER_RING_LEN, LIMITER_LOOKAHEAD_SAMPLES, LIMITER_RING_LEN,
-    PHASER_STAGES, VINTAGE_PITCH_RING_LEN,
+    BEAT_REPEAT_INLINE_MAX_SLICE, BEAT_REPEAT_RING_LEN, FLANGER_RING_LEN,
+    LIMITER_LOOKAHEAD_SAMPLES, LIMITER_RING_LEN, PHASER_STAGES, VINTAGE_PITCH_RING_LEN,
 };
 pub use fx::{
     CrusherFilterPos, FxParams, FxProcessor, FxSlotBinding, StockBitcrusherFx, StockChorusFx,

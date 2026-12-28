@@ -336,12 +336,26 @@ impl HermiteSamplerVoice {
                 neon_ffi::hermite_interp_f32(y0, y1, y2, y3, frac)
             }
             SamplerQuality::Sinc16 => {
-                // Evaluate 1-frame block on clamped slice [lo..hi].
-                let slice = &sample[lo..hi];
-                let rel_pos =
-                    (pos - (lo as f64)).clamp(0.0, (slice.len().saturating_sub(1)) as f64);
+                if hi <= lo {
+                    return 0.0;
+                }
                 let mut single = [0.0_f32; 1];
-                let _ = neon_ffi::resample_sinc16_block_f32(slice, &mut single, rel_pos, 0.0);
+                if wrap {
+                    // Gather the 16-tap window with loop-periodic indexing so sinc16
+                    // crosses the loop boundary exactly like Hermite4.
+                    let mut tap_buf = [0.0_f32; 16];
+                    for (k, slot) in tap_buf.iter_mut().enumerate() {
+                        *slot = Self::sample_region_wrapped(sample, lo, hi, i1 - 7 + (k as isize));
+                    }
+                    let rel_pos = 7.0 + (frac as f64);
+                    let _ =
+                        neon_ffi::resample_sinc16_block_f32(&tap_buf, &mut single, rel_pos, 0.0);
+                } else {
+                    let slice = &sample[lo..hi];
+                    let rel_pos =
+                        (pos - (lo as f64)).clamp(0.0, (slice.len().saturating_sub(1)) as f64);
+                    let _ = neon_ffi::resample_sinc16_block_f32(slice, &mut single, rel_pos, 0.0);
+                }
                 scrub_f32(single[0])
             }
         }
@@ -452,7 +466,7 @@ impl HermiteSamplerVoice {
                 scrub_f32(tail * g_out + head * g_in)
             }
             PlaybackMode::Loop | PlaybackMode::ReverseLoop => {
-                self.eval_at(sample, loop_start.min(start), end, self.phase, true)
+                self.eval_at(sample, loop_start, end, self.phase, true)
             }
             PlaybackMode::OneShot | PlaybackMode::Reverse | PlaybackMode::PingPong => {
                 self.eval_at(sample, start, end, self.phase, false)
