@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use std::panic;
 use std::process;
 
@@ -9,7 +10,8 @@ use sp16_core::{
 };
 use sp16_hal_sys::{
     alsa_teardown_order, crash_guard_install, crash_guard_register_fds, crc16_x25 as hal_crc16_x25,
-    is_valid_next_target, validate_device_path, write_next_target, HalStatus,
+    is_forbidden_device_path, is_valid_next_target, validate_device_path, write_next_target,
+    HalStatus,
 };
 
 pub const DEFAULT_NEXT_PATH: &str = "/run/sp16-next";
@@ -163,6 +165,147 @@ pub fn execute_test_fault(
             let _ = std::hint::black_box(empty[idx]);
             process::abort()
         }
+    }
+}
+
+pub const STANDBY_EXIT_CODE: i32 = 76;
+
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum StandbyRefusal {
+    NoHandoffPath,
+    RelativePath,
+    ForbiddenFlashPath,
+    PersistFailed(String),
+    ReceiptWriteFailed(String),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StandbyHandoff {
+    pub receipt_path: Option<std::path::PathBuf>,
+    pub handoff_path: Option<std::path::PathBuf>,
+    pub path: Option<std::path::PathBuf>,
+    pub ready_path: Option<std::path::PathBuf>,
+    pub receipt: Option<std::path::PathBuf>,
+    pub handoff: Option<std::path::PathBuf>,
+}
+
+impl StandbyHandoff {
+    pub fn new() -> Self {
+        Self::from_env()
+    }
+
+    pub fn from_env() -> Self {
+        let p = std::env::var_os("BOOTMENU_STANDBY_READY").map(std::path::PathBuf::from);
+        Self {
+            receipt_path: p.clone(),
+            handoff_path: p.clone(),
+            path: p.clone(),
+            ready_path: p.clone(),
+            receipt: p.clone(),
+            handoff: p,
+        }
+    }
+
+    pub fn with_receipt_path(path: impl Into<std::path::PathBuf>) -> Self {
+        Self::with_path(Some(path.into()))
+    }
+
+    pub fn with_handoff_path(path: impl Into<std::path::PathBuf>) -> Self {
+        Self::with_path(Some(path.into()))
+    }
+
+    pub fn with_path(path: Option<std::path::PathBuf>) -> Self {
+        Self {
+            receipt_path: path.clone(),
+            handoff_path: path.clone(),
+            path: path.clone(),
+            ready_path: path.clone(),
+            receipt: path.clone(),
+            handoff: path,
+        }
+    }
+
+    pub fn from_path(path: impl Into<std::path::PathBuf>) -> Self {
+        Self::with_path(Some(path.into()))
+    }
+
+    pub fn from_receipt_path(path: impl Into<std::path::PathBuf>) -> Self {
+        Self::with_path(Some(path.into()))
+    }
+
+    pub fn from_handoff_path(path: impl Into<std::path::PathBuf>) -> Self {
+        Self::with_path(Some(path.into()))
+    }
+
+    fn primary_path(&self) -> Option<&std::path::PathBuf> {
+        self.receipt_path
+            .as_ref()
+            .or(self.handoff_path.as_ref())
+            .or(self.path.as_ref())
+            .or(self.ready_path.as_ref())
+            .or(self.receipt.as_ref())
+            .or(self.handoff.as_ref())
+    }
+
+    pub fn offered(&self) -> bool {
+        self.primary_path()
+            .map(|p| !p.as_os_str().is_empty() && p.is_absolute())
+            .unwrap_or(false)
+    }
+
+    pub fn prepare<F>(&self, persist: F) -> Result<i32, StandbyRefusal>
+    where
+        F: FnOnce() -> Result<(), String>,
+    {
+        let path = self
+            .primary_path()
+            .cloned()
+            .ok_or(StandbyRefusal::NoHandoffPath)?;
+        if path.as_os_str().is_empty() {
+            return Err(StandbyRefusal::NoHandoffPath);
+        }
+        if !path.is_absolute() {
+            return Err(StandbyRefusal::RelativePath);
+        }
+        if is_forbidden_device_path(&path.to_string_lossy()) {
+            return Err(StandbyRefusal::ForbiddenFlashPath);
+        }
+
+        persist().map_err(StandbyRefusal::PersistFailed)?;
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    return Err(StandbyRefusal::ReceiptWriteFailed(e.to_string()));
+                }
+            }
+        }
+
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+        {
+            Ok(f) => {
+                if let Err(e) = f.sync_all() {
+                    return Err(StandbyRefusal::ReceiptWriteFailed(e.to_string()));
+                }
+            }
+            Err(e) => {
+                return Err(StandbyRefusal::ReceiptWriteFailed(e.to_string()));
+            }
+        }
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+        }
+
+        Ok(STANDBY_EXIT_CODE)
     }
 }
 
@@ -342,5 +485,53 @@ mod tests {
             Ok("SP16_CRASH sig=11 phase=3 clap=0x0123456789abcdef budget=1048576\n")
         );
         assert_eq!(crash_guard_format_summary(11, 0, 0, 0, &mut []), 0);
+    }
+
+    #[test]
+    fn standby_handoff_persist_before_receipt_and_refusal() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let seq = 9999u64;
+        let receipt = dir.join(format!("sp16_standby_{pid}_{seq}"));
+        let _ = std::fs::remove_file(&receipt);
+
+        let handoff = StandbyHandoff::with_path(Some(receipt.clone()));
+        assert!(handoff.offered());
+
+        // persist fails -> no receipt
+        let res = handoff.prepare(|| Err("persist boom".to_string()));
+        assert!(matches!(res, Err(StandbyRefusal::PersistFailed(_))));
+        assert!(!receipt.exists());
+
+        // success -> receipt created and exit 76
+        let res = handoff.prepare(|| Ok(()));
+        assert_eq!(res, Ok(STANDBY_EXIT_CODE));
+        assert!(receipt.exists());
+
+        let _ = std::fs::remove_file(&receipt);
+    }
+
+    #[test]
+    fn standby_handoff_path_validation() {
+        // no path
+        let h = StandbyHandoff::with_path(None);
+        assert_eq!(h.prepare(|| Ok(())), Err(StandbyRefusal::NoHandoffPath));
+
+        // relative
+        let h = StandbyHandoff::with_path(Some(std::path::PathBuf::from("relative/receipt")));
+        assert_eq!(h.prepare(|| Ok(())), Err(StandbyRefusal::RelativePath));
+
+        // forbidden flash
+        let forbidden = std::path::PathBuf::from(concat!("/dev/", "mtd0"));
+        let h = StandbyHandoff::with_path(Some(forbidden));
+        assert_eq!(
+            h.prepare(|| Ok(())),
+            Err(StandbyRefusal::ForbiddenFlashPath)
+        );
+
+        // env-based default (may be unset) -> NoHandoffPath
+        std::env::remove_var("BOOTMENU_STANDBY_READY");
+        let h = StandbyHandoff::new();
+        assert_eq!(h.prepare(|| Ok(())), Err(StandbyRefusal::NoHandoffPath));
     }
 }
