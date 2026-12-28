@@ -25,8 +25,8 @@ pub use frame_diff::FrameDiff;
 pub use gles2::{
     rect_to_egl_damage, shader_sources, ActiveRenderBackend, CompiledDrawBatch, Gles2Capabilities,
     Gles2DrawRun, Gles2FrameOutput, Gles2PlanCompiler, Gles2Runtime, ProCompiledDrawBatch,
-    ShaderKind, ShaderSourcePair, UiVertex, VboRing, SHADER_SOURCES, UI_VERTEX_STRIDE_BYTES,
-    VBO_RING_SLOTS, VBO_SLOT_CAPACITY_BYTES,
+    ShaderKind, ShaderSourcePair, UiVertex, VboChunkInfo, VboRing, SHADER_SOURCES,
+    UI_VERTEX_STRIDE_BYTES, VBO_RING_SLOTS, VBO_SLOT_CAPACITY_BYTES,
 };
 pub use icons::{VectorIcon, VectorIcons};
 pub use png::{
@@ -1184,6 +1184,39 @@ mod tests {
             batch_full.quad_count
         );
         assert!(batch_full.byte_len <= VBO_SLOT_CAPACITY_BYTES);
+        assert_eq!(batch_full.vertex_count, batch_full.quad_count * 6);
+        assert_eq!(batch_full.chunks.len(), 2);
+        assert_eq!(
+            batch_full
+                .chunks
+                .iter()
+                .map(|chunk| chunk.quad_count)
+                .sum::<usize>(),
+            batch_full.quad_count,
+            "chunked VBO must preserve every emitted quad across chunk flushes"
+        );
+        assert_eq!(
+            batch_full
+                .chunks
+                .iter()
+                .map(|chunk| chunk.vertex_count)
+                .sum::<usize>(),
+            batch_full.vertex_count
+        );
+        for chunk in &batch_full.chunks {
+            assert!(chunk.byte_len <= VBO_SLOT_CAPACITY_BYTES);
+            assert_eq!(chunk.byte_len, chunk.vertex_count * UI_VERTEX_STRIDE_BYTES);
+            assert_eq!(chunk.vertex_count, chunk.quad_count * 6);
+        }
+        assert!(!batch_full.draw_runs.is_empty());
+        for run in &batch_full.draw_runs {
+            assert!(run.chunk_index < batch_full.chunks.len());
+            let Some(chunk) = batch_full.chunks.get(run.chunk_index) else {
+                continue;
+            };
+            assert!(run.first_vertex + run.vertex_count <= chunk.vertex_count);
+            assert_eq!(run.vertex_count % 6, 0);
+        }
 
         // 2. Partial damage culling drastically reduces quad count when only one strip changes!
         let partial = compiler.compile(&plan, &[RectI16::new(4, 98, 40, 155)]);
@@ -1198,7 +1231,35 @@ mod tests {
 
         // 3. ProRenderPlan compile_pro also succeeds cleanly on dense 16-ch Split Mixer!
         let pro = ProRenderPlan::from(&plan);
-        assert!(compiler.compile_pro(&pro, &[RectI16::FULL_SCREEN]).is_ok());
+        let pro_full = compiler.compile_pro(&pro, &[RectI16::FULL_SCREEN]);
+        assert!(pro_full.is_ok());
+        if let Ok(pro_batch) = pro_full {
+            assert!(pro_batch.base.quad_count > 0);
+            assert_eq!(pro_batch.base.vertex_count, pro_batch.base.quad_count * 6);
+            assert!(pro_batch.base.chunks.len() >= 2);
+            assert!(pro_batch.base.chunks.len() <= VBO_RING_SLOTS);
+            assert_eq!(
+                pro_batch
+                    .base
+                    .chunks
+                    .iter()
+                    .map(|chunk| chunk.quad_count)
+                    .sum::<usize>(),
+                pro_batch.base.quad_count
+            );
+            for chunk in &pro_batch.base.chunks {
+                assert!(chunk.byte_len <= VBO_SLOT_CAPACITY_BYTES);
+                assert_eq!(chunk.vertex_count, chunk.quad_count * 6);
+            }
+            assert!(!pro_batch.draw_runs.is_empty());
+            for run in &pro_batch.draw_runs {
+                assert!(run.chunk_index < pro_batch.base.chunks.len());
+                let Some(chunk) = pro_batch.base.chunks.get(run.chunk_index) else {
+                    continue;
+                };
+                assert!(run.first_vertex + run.vertex_count <= chunk.vertex_count);
+            }
+        }
 
         // 4. FrameDiff + Gles2Runtime skip consecutive identical frames cleanly!
         let mut diff = FrameDiff::new();
@@ -1307,5 +1368,308 @@ mod tests {
         assert!(batch.is_ok());
         let Ok(compiled) = batch else { return };
         assert!(compiled.quad_count >= 10);
+    }
+
+    #[test]
+    fn s07_02_pro_compile_emits_all_commands_culls_damage_and_tracks_clips() {
+        let mut plan = ProRenderPlan::new(1, ScreenId::Mixer);
+        plan.push(ProDrawCmd::ArcAa {
+            cx: 120.0,
+            cy: 120.0,
+            radius: 24.0,
+            thickness: 3.0,
+            start_deg: 20.0,
+            end_deg: 200.0,
+            color: ColorRgba8::rgb(90, 200, 255),
+        });
+        plan.push(ProDrawCmd::KnobArc {
+            cx: 200.0,
+            cy: 120.0,
+            radius: 18.0,
+            value_01: 0.6,
+            bipolar: false,
+            accent: ColorRgba8::rgb(46, 184, 92),
+            track_bg: ColorRgba8::rgb(38, 47, 66),
+        });
+        plan.push(ProDrawCmd::Waveform {
+            rect: RectI16::new(240, 80, 140, 70),
+            peaks: vec![(-80, 90), (-40, 60), (10, 100), (-20, 40)],
+            fill_color: ColorRgba8::rgb(36, 120, 190),
+            crest_color: ColorRgba8::rgb(180, 230, 255),
+            zero_color: ColorRgba8::rgb(90, 100, 110),
+        });
+        plan.push(ProDrawCmd::Icon {
+            icon: VectorIcon::Play,
+            rect: RectI16::new(420, 80, 24, 24),
+            color: ColorRgba8::rgb(240, 246, 252),
+        });
+        plan.push(ProDrawCmd::DocumentIcon {
+            rect: RectI16::new(460, 80, 24, 24),
+            color: ColorRgba8::rgb(240, 246, 252),
+        });
+        plan.push(ProDrawCmd::ConsoleFader {
+            rect: RectI16::new(520, 100, 22, 120),
+            value_01: 0.7,
+            active: true,
+        });
+        plan.push(ProDrawCmd::LedMeter {
+            rect: RectI16::new(560, 100, 5, 120),
+            level_01: 0.9,
+            peak_01: 0.95,
+            low_color: ColorRgba8::rgb(74, 221, 140),
+            mid_color: ColorRgba8::rgb(247, 184, 61),
+            high_color: ColorRgba8::rgb(245, 60, 65),
+        });
+        plan.push(ProDrawCmd::MiniRingKnob {
+            cx: 620.0,
+            cy: 140.0,
+            radius: 10.0,
+            value_01: 0.55,
+            bipolar: false,
+            letter: 'S',
+            active_arc: ColorRgba8::rgb(74, 221, 140),
+            bg: ColorRgba8::rgb(26, 30, 37),
+        });
+        plan.push(ProDrawCmd::FooterSlider {
+            rect: RectI16::new(660, 200, 100, 8),
+            value_01: 0.5,
+            bipolar: true,
+            stepped_enum: false,
+            active_color: ColorRgba8::rgb(190, 200, 215),
+            track_color: ColorRgba8::rgb(42, 48, 59),
+        });
+
+        let mut compiler = Gles2PlanCompiler::new();
+        let full = compiler.compile_pro(&plan, &[RectI16::FULL_SCREEN]);
+        assert!(full.is_ok());
+        let Ok(batch) = full else { return };
+        assert!(batch.base.quad_count > 20);
+        assert_eq!(batch.base.vertex_count, batch.base.quad_count * 6);
+        assert!(!batch.draw_runs.is_empty());
+        assert!(batch.sdf_quad_count > 0);
+        assert!(batch.glyph_quad_count > 0);
+        assert_eq!(
+            batch
+                .base
+                .chunks
+                .iter()
+                .map(|chunk| chunk.quad_count)
+                .sum::<usize>(),
+            batch.base.quad_count
+        );
+
+        let far_damage = RectI16::new(0, 460, 20, 20);
+        let culled = compiler.compile_pro(&plan, &[far_damage]);
+        assert!(culled.is_ok());
+        if let Ok(culled_batch) = culled {
+            assert_eq!(culled_batch.base.quad_count, 0);
+            assert!(culled_batch.draw_runs.is_empty());
+        }
+
+        let damage = RectI16::new(400, 200, 80, 80);
+        let mut clip_plan = ProRenderPlan::new(2, ScreenId::Mixer);
+        clip_plan.push(ProDrawCmd::PushClip {
+            rect: RectI16::new(0, 0, 100, 100),
+        });
+        clip_plan.push(ProDrawCmd::FillRect {
+            rect: RectI16::new(410, 210, 40, 40),
+            color: ColorRgba8::rgb(200, 40, 40),
+        });
+        clip_plan.push(ProDrawCmd::PopClip);
+        clip_plan.push(ProDrawCmd::FillRect {
+            rect: RectI16::new(420, 220, 30, 30),
+            color: ColorRgba8::rgb(40, 200, 40),
+        });
+        let clipped = compiler.compile_pro(&clip_plan, &[damage]);
+        assert!(clipped.is_ok());
+        if let Ok(clip_batch) = clipped {
+            assert_eq!(clip_batch.base.quad_count, 1);
+            assert_eq!(clip_batch.base.draw_runs.len(), 1);
+        }
+    }
+
+    #[test]
+    fn s07_03_legacy_draw_runs_and_waveform_crest_color_are_preserved() {
+        let fill = ColorRgba8::rgb(20, 80, 160);
+        let crest = ColorRgba8::rgb(0, 255, 0);
+        let zero = ColorRgba8::rgb(0, 0, 255);
+        let plan = RenderPlan {
+            frame_revision: 3,
+            active_screen: ScreenId::Mixer,
+            full_redraw: true,
+            dirty_rects: vec![RectI16::FULL_SCREEN],
+            commands: vec![DrawCmd::Waveform {
+                rect: RectI16::new(20, 20, 120, 80),
+                peaks: vec![(-100, 100), (-80, 60), (-20, 90), (20, 110)],
+                fill_color: fill,
+                crest_color: crest,
+                zero_color: zero,
+            }],
+            touch_targets: vec![],
+            hit_targets: vec![],
+            compact_hit_targets: vec![],
+            drag_targets: vec![],
+            lamp_frame: LampFrame::new(),
+        };
+        let mut compiler = Gles2PlanCompiler::new();
+        let result = compiler.compile(&plan, &[RectI16::FULL_SCREEN]);
+        assert!(result.is_ok());
+        let Ok(batch) = result else { return };
+        assert!(!batch.draw_runs.is_empty());
+        assert!(batch
+            .draw_runs
+            .iter()
+            .all(|run| run.shader == ShaderKind::Solid));
+        let run_vertices: usize = batch.draw_runs.iter().map(|run| run.vertex_count).sum();
+        assert_eq!(run_vertices, batch.vertex_count);
+        let bytes = compiler.vbo_ring().active_bytes();
+        let mut saw_fill = false;
+        let mut saw_crest = false;
+        let mut saw_zero = false;
+        for vertex in bytes.chunks_exact(UI_VERTEX_STRIDE_BYTES) {
+            let rgba = &vertex[16..20];
+            saw_fill |= rgba == [fill.r, fill.g, fill.b, fill.a];
+            saw_crest |= rgba == [crest.r, crest.g, crest.b, crest.a];
+            saw_zero |= rgba == [zero.r, zero.g, zero.b, zero.a];
+        }
+        assert!(saw_fill && saw_crest && saw_zero);
+    }
+
+    #[test]
+    fn s07_04_failed_frames_do_not_commit_frame_diff_state() {
+        let mut plan = ProRenderPlan::new(1, ScreenId::Home);
+        plan.push(ProDrawCmd::FillRect {
+            rect: RectI16::new(10, 10, 40, 40),
+            color: ColorRgba8::rgb(100, 120, 140),
+        });
+        plan.lamp_frame.pads_rgb[0][0] = 200;
+        let mut runtime = Gles2Runtime::with_capabilities(Gles2Capabilities::software_only());
+        assert!(runtime.submit_pro_plan(&plan).is_err());
+        assert_eq!(runtime.frames_presented(), 0);
+        plan.lamp_frame.pads_rgb[0][0] = 0;
+        let recovered = runtime.submit_pro_plan(&plan);
+        assert!(matches!(recovered, Ok(ref out) if !out.skipped_idle));
+        assert_eq!(runtime.frames_presented(), 1);
+
+        let mut probe_plan = ProRenderPlan::new(1, ScreenId::Home);
+        probe_plan.push(ProDrawCmd::FillRect {
+            rect: RectI16::new(20, 20, 30, 30),
+            color: ColorRgba8::rgb(90, 110, 130),
+        });
+        probe_plan.lamp_frame.step_rgb[0][1] = 200;
+        let mut raster = ProRasterizer::new();
+        assert!(raster.submit_pro_auto_diff(&probe_plan).is_err());
+        probe_plan.lamp_frame.step_rgb[0][1] = 0;
+        let auto = raster.submit_pro_auto_diff(&probe_plan);
+        assert!(matches!(auto, Ok((cmds, ref tracker)) if cmds > 0 && !tracker.is_empty()));
+
+        let mut legacy = RenderPlan {
+            frame_revision: 1,
+            active_screen: ScreenId::Home,
+            full_redraw: false,
+            dirty_rects: vec![],
+            commands: vec![DrawCmd::FillRect {
+                rect: RectI16::new(5, 5, 20, 20),
+                color: ColorRgba8::rgb(10, 20, 30),
+            }],
+            touch_targets: vec![],
+            hit_targets: vec![],
+            compact_hit_targets: vec![],
+            drag_targets: vec![],
+            lamp_frame: LampFrame::new(),
+        };
+        let mut rt_legacy = Gles2Runtime::with_capabilities(Gles2Capabilities::software_only());
+        legacy.lamp_frame.pads_rgb[1][0] = 200;
+        assert!(rt_legacy.submit_plan(&legacy).is_err());
+        legacy.lamp_frame.pads_rgb[1][0] = 0;
+        let ok = rt_legacy.submit_plan(&legacy);
+        assert!(matches!(ok, Ok(ref out) if !out.skipped_idle));
+    }
+
+    #[test]
+    fn s07_05_drop_shadow_clamp_and_pad_are_unified() {
+        let legacy_plan = |blur: u8| RenderPlan {
+            frame_revision: 1,
+            active_screen: ScreenId::Home,
+            full_redraw: false,
+            dirty_rects: vec![],
+            commands: vec![DrawCmd::DropShadow {
+                rect: RectI16::new(100, 100, 50, 50),
+                radius: 4,
+                blur,
+                color: ColorRgba8::rgb(0, 0, 0),
+            }],
+            touch_targets: vec![],
+            hit_targets: vec![],
+            compact_hit_targets: vec![],
+            drag_targets: vec![],
+            lamp_frame: LampFrame::new(),
+        };
+        let edge_damage = [RectI16::new(200, 150, 10, 10)];
+        let mut compiler = Gles2PlanCompiler::new();
+        let a = compiler.compile(&legacy_plan(64), &edge_damage);
+        assert!(a.is_ok());
+        let Ok(batch_a) = a else { return };
+        assert_eq!(batch_a.quad_count, 1);
+        let bytes_a = compiler.vbo_ring().active_bytes().to_vec();
+        let b = compiler.compile(&legacy_plan(200), &edge_damage);
+        assert!(b.is_ok());
+        let Ok(batch_b) = b else { return };
+        assert_eq!(batch_b.quad_count, 1);
+        assert_eq!(bytes_a, compiler.vbo_ring().active_bytes());
+
+        let pro_plan = |blur_px: f32| {
+            let mut plan = ProRenderPlan::new(1, ScreenId::Home);
+            plan.push(ProDrawCmd::DropShadow {
+                rect: RectI16::new(100, 100, 50, 50),
+                radius_px: 4.0,
+                blur_px,
+                color: ColorRgba8::rgb(0, 0, 0),
+            });
+            plan
+        };
+        let p1 = compiler.compile_pro(&pro_plan(64.0), &edge_damage);
+        assert!(p1.is_ok());
+        let Ok(pb1) = p1 else { return };
+        assert_eq!(pb1.base.quad_count, 1);
+        let p2 = compiler.compile_pro(&pro_plan(128.0), &edge_damage);
+        assert!(p2.is_ok());
+        let Ok(pb2) = p2 else { return };
+        assert_eq!(pb2.base.quad_count, 1);
+        assert_eq!(
+            pb1.draw_runs.iter().map(|r| r.vertex_count).sum::<usize>(),
+            pb2.draw_runs.iter().map(|r| r.vertex_count).sum::<usize>()
+        );
+
+        let mut fb64 = RgbaFramebuffer::new(240, 240);
+        let mut fb128 = RgbaFramebuffer::new(240, 240);
+        fb64.draw_drop_shadow(
+            RectI16::new(80, 80, 60, 60),
+            4.0,
+            64.0,
+            ColorRgba8::rgb(0, 0, 0),
+        );
+        fb128.draw_drop_shadow(
+            RectI16::new(80, 80, 60, 60),
+            4.0,
+            128.0,
+            ColorRgba8::rgb(0, 0, 0),
+        );
+        assert_eq!(fb64.pixels(), fb128.pixels());
+    }
+
+    #[test]
+    fn s07_06_framebuffer_allocates_checked_rgba8_length() {
+        let fb = RgbaFramebuffer::new(7, 5);
+        assert_eq!(fb.pixels().len(), 7 * 5 * 4);
+        let empty = RgbaFramebuffer::new(0, u16::MAX);
+        assert!(empty.pixels().is_empty());
+        #[cfg(target_pointer_width = "32")]
+        {
+            let overflow = RgbaFramebuffer::new(u16::MAX, u16::MAX);
+            assert_eq!(overflow.width(), 0);
+            assert_eq!(overflow.height(), 0);
+            assert!(overflow.pixels().is_empty());
+        }
     }
 }

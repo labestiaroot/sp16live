@@ -196,6 +196,15 @@ impl UiVertex {
     }
 }
 
+/// Summary of one bounded streaming VBO chunk emitted during a frame compile.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct VboChunkInfo {
+    pub slot_index: usize,
+    pub byte_len: usize,
+    pub vertex_count: usize,
+    pub quad_count: usize,
+}
+
 /// Triple-buffered `3 x 128 KiB` streaming vertex ring avoiding `etnaviv` GC2000
 /// GPU-read buffer reuse stalls (`ADR §4.1`).
 #[derive(Clone, Debug)]
@@ -203,6 +212,7 @@ pub struct VboRing {
     slots: [Vec<u8>; VBO_RING_SLOTS],
     active_slot: usize,
     frame_counter: u64,
+    chunk_slots: Vec<usize>,
 }
 
 impl VboRing {
@@ -215,6 +225,7 @@ impl VboRing {
             ],
             active_slot: VBO_RING_SLOTS - 1,
             frame_counter: 0,
+            chunk_slots: vec![VBO_RING_SLOTS - 1],
         }
     }
 
@@ -247,8 +258,41 @@ impl VboRing {
     pub fn advance_slot(&mut self) -> usize {
         self.active_slot = (self.active_slot + 1) % VBO_RING_SLOTS;
         self.slots[self.active_slot].clear();
+        self.chunk_slots.clear();
+        self.chunk_slots.push(self.active_slot);
         self.frame_counter = self.frame_counter.saturating_add(1);
         self.active_slot
+    }
+
+    #[inline]
+    pub fn active_chunk_index(&self) -> usize {
+        self.chunk_slots.len().saturating_sub(1)
+    }
+
+    #[inline]
+    pub fn active_chunk_vertex_count(&self) -> usize {
+        self.slots[self.active_slot].len() / UI_VERTEX_STRIDE_BYTES
+    }
+
+    #[inline]
+    pub fn chunk_flushes(&self) -> usize {
+        self.chunk_slots.len().saturating_sub(1)
+    }
+
+    pub fn chunk_infos(&self) -> Vec<VboChunkInfo> {
+        self.chunk_slots
+            .iter()
+            .map(|&slot_index| {
+                let byte_len = self.slots[slot_index].len();
+                let vertex_count = byte_len / UI_VERTEX_STRIDE_BYTES;
+                VboChunkInfo {
+                    slot_index,
+                    byte_len,
+                    vertex_count,
+                    quad_count: vertex_count / 6,
+                }
+            })
+            .collect()
     }
 
     /// Appends one `UiVertex` (`20 B`) into the active slot, enforcing the `128 KiB` ceiling.
@@ -280,18 +324,28 @@ impl VboRing {
         Ok(())
     }
 
-    /// Appends 6 vertices into the active 128 KiB streaming VBO slot, flushing the pass
-    /// cleanly whenever a dense 16-channel screen exceeds a single 128 KiB chunk so the
-    /// active slot never overflows `VBO_SLOT_CAPACITY_BYTES`.
-    pub fn push_quad_chunked(&mut self, quad: [UiVertex; 6]) {
+    /// Appends 6 vertices into the active 128 KiB streaming VBO chunk, explicitly rotating to
+    /// the next ring slot whenever a dense 16-channel screen exceeds a single 128 KiB chunk.
+    /// Never silently clears the slot being built: callers receive an error if all `3` ring
+    /// slots are exhausted so `quad_count`/`first_vertex` stay consistent with actual vertices.
+    pub fn push_quad_chunked(&mut self, quad: [UiVertex; 6]) -> Result<(), RenderError> {
         let needed = 6 * UI_VERTEX_STRIDE_BYTES;
-        let slot = &mut self.slots[self.active_slot];
-        if slot.len() + needed > VBO_SLOT_CAPACITY_BYTES {
-            slot.clear();
+        if self.slots[self.active_slot].len() + needed > VBO_SLOT_CAPACITY_BYTES {
+            if self.chunk_slots.len() >= VBO_RING_SLOTS {
+                return Err(RenderError::VboSlotOverflow {
+                    capacity: VBO_SLOT_CAPACITY_BYTES,
+                    attempted: self.slots[self.active_slot].len() + needed,
+                });
+            }
+            self.active_slot = (self.active_slot + 1) % VBO_RING_SLOTS;
+            self.slots[self.active_slot].clear();
+            self.chunk_slots.push(self.active_slot);
         }
+        let slot = &mut self.slots[self.active_slot];
         for v in quad {
             slot.extend_from_slice(&v.to_le_bytes());
         }
+        Ok(())
     }
 }
 
@@ -306,6 +360,8 @@ impl Default for VboRing {
 #[derive(Copy, Clone, PartialEq, Debug)]
 pub struct Gles2DrawRun {
     pub shader: ShaderKind,
+    /// Index into `CompiledDrawBatch::chunks` for this run's VBO slot.
+    pub chunk_index: usize,
     pub first_vertex: usize,
     pub vertex_count: usize,
     /// Uniform `u_sdf_params` (`[half_w, half_h, radius_px, stroke_px]`) for `SdfRoundedRect`.
@@ -314,13 +370,17 @@ pub struct Gles2DrawRun {
 
 /// Output of `Gles2PlanCompiler::compile()` ready for `glBufferSubData`, `glScissor`,
 /// and `eglSwapBuffersWithDamageKHR`.
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct CompiledDrawBatch {
     pub frame_revision: u64,
     pub slot_index: usize,
     pub vertex_count: usize,
     pub quad_count: usize,
     pub byte_len: usize,
+    /// Bounded streaming VBO chunks emitted in order (one slot per `<= 128 KiB` chunk).
+    pub chunks: Vec<VboChunkInfo>,
+    /// Ordered per-shader draw runs (each `first_vertex` is local to its `chunk_index`).
+    pub draw_runs: Vec<Gles2DrawRun>,
     /// `glScissor` rects in bottom-left origin `[x, SCREEN_H - (y + h), w, h]`.
     pub scissor_rects: Vec<[i32; 4]>,
     /// `eglSwapBuffersWithDamageKHR` payload in bottom-left origin `[x, SCREEN_H - (y + h), w, h]`.
@@ -497,18 +557,98 @@ fn line_quad(
 
 /// Emits one textured quad per visible glyph in `text` with exact `GlyphAtlas` UV coordinates,
 /// clipping cleanly against `rect` (fixing the legacy 1-quad-per-string limitation).
+#[inline]
+fn legacy_shadow_pad(blur: u8) -> i16 {
+    (f32::from(blur.min(64)) * 1.25).ceil() as i16
+}
+
+#[inline]
+fn pro_shadow_pad(blur_px: f32) -> i16 {
+    if blur_px.is_finite() {
+        (blur_px.clamp(0.0, 64.0) * 1.25).ceil() as i16
+    } else {
+        0
+    }
+}
+
+struct BatchRecorder<'a> {
+    ring: &'a mut VboRing,
+    runs: Vec<Gles2DrawRun>,
+    quad_count: usize,
+    glyph_quad_count: usize,
+    sdf_quad_count: usize,
+    image_quad_count: usize,
+}
+
+impl<'a> BatchRecorder<'a> {
+    fn new(ring: &'a mut VboRing) -> Self {
+        Self {
+            ring,
+            runs: Vec::with_capacity(16),
+            quad_count: 0,
+            glyph_quad_count: 0,
+            sdf_quad_count: 0,
+            image_quad_count: 0,
+        }
+    }
+
+    fn emit_quad(
+        &mut self,
+        shader: ShaderKind,
+        sdf_params: [f32; 4],
+        quad: [UiVertex; 6],
+    ) -> Result<(), RenderError> {
+        self.ring.push_quad_chunked(quad)?;
+        let chunk_index = self.ring.active_chunk_index();
+        let vertex_count = self.ring.active_chunk_vertex_count();
+        let first_vertex = vertex_count.saturating_sub(6);
+        push_draw_run(
+            &mut self.runs,
+            shader,
+            sdf_params,
+            chunk_index,
+            first_vertex,
+            6,
+        );
+        self.quad_count += 1;
+        match shader {
+            ShaderKind::Solid => {}
+            ShaderKind::SdfRoundedRect => self.sdf_quad_count += 1,
+            ShaderKind::GlyphAtlas => self.glyph_quad_count += 1,
+            ShaderKind::RgbaImage => self.image_quad_count += 1,
+        }
+        Ok(())
+    }
+
+    fn emit_solid(&mut self, quad: [UiVertex; 6]) -> Result<(), RenderError> {
+        self.emit_quad(ShaderKind::Solid, [0.0; 4], quad)
+    }
+
+    fn emit_sdf(&mut self, sdf_params: [f32; 4], quad: [UiVertex; 6]) -> Result<(), RenderError> {
+        self.emit_quad(ShaderKind::SdfRoundedRect, sdf_params, quad)
+    }
+
+    fn emit_glyph(&mut self, quad: [UiVertex; 6]) -> Result<(), RenderError> {
+        self.emit_quad(ShaderKind::GlyphAtlas, [0.0; 4], quad)
+    }
+
+    fn emit_image(&mut self, quad: [UiVertex; 6]) -> Result<(), RenderError> {
+        self.emit_quad(ShaderKind::RgbaImage, [0.0; 4], quad)
+    }
+}
+
 fn emit_glyph_quads(
-    vbo: &mut VboRing,
+    recorder: &mut BatchRecorder<'_>,
     rect: RectI16,
     text: &str,
     color: ColorRgba8,
     style: TextStyle,
     align: TextAlign,
     ellipsis: bool,
-) -> Result<usize, RenderError> {
+) -> Result<(), RenderError> {
     let clamped = rect.clamp_to_screen();
     if clamped.is_empty() || text.is_empty() || color.a == 0 {
-        return Ok(0);
+        return Ok(());
     }
 
     let atlas = GlyphAtlas::global();
@@ -520,7 +660,7 @@ fn emit_glyph_quads(
         text
     };
     if render_str.is_empty() {
-        return Ok(0);
+        return Ok(());
     }
 
     let (text_w, line_h) = atlas.measure_text(render_str, style);
@@ -537,7 +677,6 @@ fn emit_glyph_quads(
     let clip_y1 = clamped.bottom() as f32;
 
     let mut cursor_x = start_x;
-    let mut emitted = 0usize;
 
     for ch in render_str.chars() {
         let g = atlas.glyph(style, ch);
@@ -562,10 +701,9 @@ fn emit_glyph_quads(
                 let cu1 = u0 + ((cx1 - gx0) / gw) * (u1 - u0);
                 let cv1 = v0 + ((cy1 - gy0) / gh) * (v1 - v0);
 
-                vbo.push_quad_chunked(quad_f32(
+                recorder.emit_glyph(quad_f32(
                     cx0, cy0, cx1, cy1, cu0, cv0, cu1, cv1, color, color,
-                ));
-                emitted += 1;
+                ))?;
             }
         }
         cursor_x = cursor_x.saturating_add(i32::from(g.advance_x));
@@ -574,13 +712,14 @@ fn emit_glyph_quads(
         }
     }
 
-    Ok(emitted)
+    Ok(())
 }
 
 fn push_draw_run(
     runs: &mut Vec<Gles2DrawRun>,
     shader: ShaderKind,
     sdf_params: [f32; 4],
+    chunk_index: usize,
     first_vertex: usize,
     vertex_count: usize,
 ) {
@@ -589,6 +728,7 @@ fn push_draw_run(
     }
     if let Some(last) = runs.last_mut() {
         if last.shader == shader
+            && last.chunk_index == chunk_index
             && last.sdf_params == sdf_params
             && last.first_vertex + last.vertex_count == first_vertex
         {
@@ -598,10 +738,754 @@ fn push_draw_run(
     }
     runs.push(Gles2DrawRun {
         shader,
+        chunk_index,
         first_vertex,
         vertex_count,
         sdf_params,
     });
+}
+
+fn emit_solid_rect(
+    recorder: &mut BatchRecorder<'_>,
+    rect: RectI16,
+    color: ColorRgba8,
+) -> Result<bool, RenderError> {
+    let clamped = rect.clamp_to_screen();
+    if clamped.is_empty() {
+        return Ok(false);
+    }
+    recorder.emit_solid(rect_quad(clamped, color, false))?;
+    Ok(true)
+}
+
+fn emit_sdf_rect(
+    recorder: &mut BatchRecorder<'_>,
+    rect: RectI16,
+    radius: f32,
+    stroke: f32,
+    top_color: ColorRgba8,
+    bot_color: ColorRgba8,
+) -> Result<bool, RenderError> {
+    let clamped = rect.clamp_to_screen();
+    if clamped.is_empty() {
+        return Ok(false);
+    }
+    let hx = f32::from(clamped.w) * 0.5;
+    let hy = f32::from(clamped.h) * 0.5;
+    let r = if radius.is_finite() {
+        radius.max(0.0).min(hx).min(hy)
+    } else {
+        0.0
+    };
+    let s = if stroke.is_finite() {
+        stroke.max(0.0)
+    } else {
+        0.0
+    };
+    if r <= 0.25 && s <= 0.0 {
+        recorder.emit_solid(rect_quad(clamped, top_color, false))?;
+    } else {
+        recorder.emit_sdf([hx, hy, r, s], sdf_rect_quad(clamped, top_color, bot_color))?;
+    }
+    Ok(true)
+}
+
+fn emit_stroke_rect_quads(
+    recorder: &mut BatchRecorder<'_>,
+    rect: RectI16,
+    color: ColorRgba8,
+    thickness: u8,
+) -> Result<usize, RenderError> {
+    let clamped = rect.clamp_to_screen();
+    if clamped.is_empty() {
+        return Ok(0);
+    }
+    let mut count = 0usize;
+    let t = u16::from(thickness.max(1)).min(clamped.w).min(clamped.h);
+    let top = RectI16::new(clamped.x, clamped.y, clamped.w, t);
+    recorder.emit_solid(rect_quad(top, color, false))?;
+    count += 1;
+    let bot = RectI16::new(clamped.x, clamped.y + (clamped.h - t) as i16, clamped.w, t);
+    recorder.emit_solid(rect_quad(bot, color, false))?;
+    count += 1;
+    let mid_h = clamped.h.saturating_sub(t.saturating_mul(2));
+    if mid_h > 0 {
+        let left = RectI16::new(clamped.x, clamped.y + t as i16, t, mid_h);
+        let right = RectI16::new(
+            clamped.x + (clamped.w - t) as i16,
+            clamped.y + t as i16,
+            t,
+            mid_h,
+        );
+        recorder.emit_solid(rect_quad(left, color, false))?;
+        recorder.emit_solid(rect_quad(right, color, false))?;
+        count += 2;
+    }
+    Ok(count)
+}
+
+fn emit_crosshair_quads(
+    recorder: &mut BatchRecorder<'_>,
+    cx: i16,
+    cy: i16,
+    radius: u16,
+    color: ColorRgba8,
+) -> Result<usize, RenderError> {
+    let mut count = 0usize;
+    let r = i32::from(radius);
+    let span = (r.saturating_mul(2).saturating_add(1)).min(i32::from(SCREEN_W)) as u16;
+    let h_bar = RectI16::new((i32::from(cx) - r) as i16, cy - 1, span, 3).clamp_to_screen();
+    let v_bar = RectI16::new(cx - 1, (i32::from(cy) - r) as i16, 3, span).clamp_to_screen();
+    if !h_bar.is_empty() {
+        recorder.emit_solid(rect_quad(h_bar, color, false))?;
+        count += 1;
+    }
+    if !v_bar.is_empty() {
+        recorder.emit_solid(rect_quad(v_bar, color, false))?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_arc_quads(
+    recorder: &mut BatchRecorder<'_>,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    thickness: f32,
+    start_deg: f32,
+    end_deg: f32,
+    color: ColorRgba8,
+) -> Result<usize, RenderError> {
+    if !cx.is_finite()
+        || !cy.is_finite()
+        || !radius.is_finite()
+        || !thickness.is_finite()
+        || !start_deg.is_finite()
+        || !end_deg.is_finite()
+        || radius <= 0.0
+        || thickness <= 0.0
+    {
+        return Ok(0);
+    }
+    let span_deg = end_deg - start_deg;
+    if span_deg.abs() <= 0.01 {
+        let rad = start_deg.to_radians();
+        let dot = RectI16::new(
+            (cx + radius * rad.cos() - thickness * 0.5).round() as i16,
+            (cy + radius * rad.sin() - thickness * 0.5).round() as i16,
+            thickness.max(1.0).ceil() as u16,
+            thickness.max(1.0).ceil() as u16,
+        );
+        return Ok(usize::from(emit_solid_rect(recorder, dot, color)?));
+    }
+    let segments = ((span_deg.abs() / 30.0).ceil() as usize).clamp(4, 20);
+    let mut count = 0usize;
+    let mut prev = (
+        cx + radius * start_deg.to_radians().cos(),
+        cy + radius * start_deg.to_radians().sin(),
+    );
+    for i in 1..=segments {
+        let a = (start_deg + span_deg * (i as f32 / segments as f32)).to_radians();
+        let next = (cx + radius * a.cos(), cy + radius * a.sin());
+        if let Some(q) = line_quad(prev.0, prev.1, next.0, next.1, thickness, color) {
+            recorder.emit_solid(q)?;
+            count += 1;
+        }
+        prev = next;
+    }
+    Ok(count)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_knob_arc_quads(
+    recorder: &mut BatchRecorder<'_>,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    value_01: f32,
+    bipolar: bool,
+    accent: ColorRgba8,
+    track_bg: ColorRgba8,
+) -> Result<usize, RenderError> {
+    if !cx.is_finite() || !cy.is_finite() || !radius.is_finite() || radius <= 0.0 {
+        return Ok(0);
+    }
+    let v = if value_01.is_finite() {
+        value_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let thickness = (radius * 0.22).clamp(2.2, 6.0);
+    let arc_r = (radius - thickness * 0.5).max(2.0);
+    let start_deg = 135.0;
+    let end_deg = 405.0;
+    let val_deg = start_deg + v * 270.0;
+    let cap_r = (arc_r - thickness * 0.85).max(1.5);
+    let mut count = 0usize;
+    let body = RectI16::new(
+        (cx - cap_r).round() as i16,
+        (cy - cap_r).round() as i16,
+        (cap_r * 2.0).ceil().max(1.0) as u16,
+        (cap_r * 2.0).ceil().max(1.0) as u16,
+    );
+    if emit_sdf_rect(
+        recorder,
+        body,
+        cap_r,
+        0.0,
+        ColorRgba8::rgba(22, 28, 40, 230),
+        ColorRgba8::rgba(22, 28, 40, 230),
+    )? {
+        count += 1;
+    }
+    count += emit_arc_quads(
+        recorder, cx, cy, arc_r, thickness, start_deg, end_deg, track_bg,
+    )?;
+    if bipolar {
+        let center_deg = 270.0;
+        if (val_deg - center_deg).abs() > 0.5 {
+            let (a0, a1) = if val_deg < center_deg {
+                (val_deg, center_deg)
+            } else {
+                (center_deg, val_deg)
+            };
+            count += emit_arc_quads(recorder, cx, cy, arc_r, thickness, a0, a1, accent)?;
+        }
+    } else if v > 0.002 {
+        count += emit_arc_quads(
+            recorder, cx, cy, arc_r, thickness, start_deg, val_deg, accent,
+        )?;
+    }
+    let rad = val_deg.to_radians();
+    let p_in = cap_r * 0.28;
+    let p_out = cap_r * 0.88;
+    if let Some(q) = line_quad(
+        cx + p_in * rad.cos(),
+        cy + p_in * rad.sin(),
+        cx + p_out * rad.cos(),
+        cy + p_out * rad.sin(),
+        (thickness * 0.55).clamp(1.4, 2.8),
+        ColorRgba8::rgb(240, 246, 252),
+    ) {
+        recorder.emit_solid(q)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_waveform_quads(
+    recorder: &mut BatchRecorder<'_>,
+    rect: RectI16,
+    peaks: &[(i8, i8)],
+    fill_color: ColorRgba8,
+    crest_color: ColorRgba8,
+    zero_color: ColorRgba8,
+) -> Result<usize, RenderError> {
+    let clamped = rect.clamp_to_screen();
+    if clamped.is_empty() {
+        return Ok(0);
+    }
+    let mut count = 0usize;
+    let mid_y = clamped.y + (clamped.h as i16) / 2;
+    if zero_color.a > 0 {
+        recorder.emit_solid(rect_quad(
+            RectI16::new(clamped.x, mid_y, clamped.w, 1),
+            zero_color,
+            false,
+        ))?;
+        count += 1;
+    }
+    if peaks.is_empty() {
+        return Ok(count);
+    }
+    let step_bins = (peaks.len() / 64).max(1);
+    let cols = (peaks.len() / step_bins).max(1);
+    let col_w = (f32::from(clamped.w) / cols as f32).max(1.0);
+    let half_h = f32::from(clamped.h) * 0.48;
+    let cy = f32::from(clamped.y) + f32::from(clamped.h) * 0.5;
+    let mut crest_points: Vec<(f32, f32, f32)> = Vec::with_capacity(cols);
+    for (i, chunk) in peaks.chunks(step_bins).enumerate() {
+        let lo = chunk.iter().map(|p| p.0).min().unwrap_or(0);
+        let hi = chunk.iter().map(|p| p.1).max().unwrap_or(0);
+        let x0 = f32::from(clamped.x) + (i as f32) * col_w;
+        let x1 = (x0 + col_w).min(clamped.right() as f32);
+        let y0 = (cy - (f32::from(hi) / 127.0) * half_h)
+            .clamp(f32::from(clamped.y), clamped.bottom() as f32);
+        let y1 = (cy - (f32::from(lo) / 127.0) * half_h).clamp(y0 + 1.0, clamped.bottom() as f32);
+        if fill_color.a > 0 {
+            recorder.emit_solid(quad_f32(
+                x0, y0, x1, y1, 0.0, 0.0, 0.0, 0.0, fill_color, fill_color,
+            ))?;
+            count += 1;
+        }
+        crest_points.push(((x0 + x1) * 0.5, y0, y1));
+    }
+    if crest_color.a > 0 {
+        for pair in crest_points.windows(2) {
+            let (x0, top0, bot0) = pair[0];
+            let (x1, top1, bot1) = pair[1];
+            if let Some(q) = line_quad(x0, top0, x1, top1, 1.35, crest_color) {
+                recorder.emit_solid(q)?;
+                count += 1;
+            }
+            if let Some(q) = line_quad(x0, bot0, x1, bot1, 1.35, crest_color) {
+                recorder.emit_solid(q)?;
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
+}
+
+fn emit_console_fader_quads(
+    recorder: &mut BatchRecorder<'_>,
+    rect: RectI16,
+    value_01: f32,
+    active: bool,
+) -> Result<usize, RenderError> {
+    let clamped = rect.clamp_to_screen();
+    if clamped.w < 4 || clamped.h < 9 {
+        return Ok(0);
+    }
+    let mut count = 0usize;
+    let rail_x = i32::from(clamped.x) + (i32::from(clamped.w) - 2) / 2;
+    let rail_h = i32::from(clamped.h).saturating_sub(4).max(1) as u16;
+    if emit_solid_rect(
+        recorder,
+        RectI16::new((rail_x - 1) as i16, clamped.y + 2, 4, rail_h),
+        ColorRgba8::rgba(42, 48, 59, 120),
+    )? {
+        count += 1;
+    }
+    if emit_solid_rect(
+        recorder,
+        RectI16::new(rail_x as i16, clamped.y + 2, 2, rail_h),
+        ColorRgba8::rgb(11, 13, 16),
+    )? {
+        count += 1;
+    }
+    let v = if value_01.is_finite() {
+        value_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let cap_h: i32 = 5;
+    let cap_w = i32::from(clamped.w)
+        .saturating_sub(2)
+        .max(6)
+        .min(i32::from(clamped.w)) as u16;
+    let cap_x = i32::from(clamped.x) + (i32::from(clamped.w) - i32::from(cap_w)) / 2;
+    let travel_top = i32::from(clamped.y) + 1;
+    let travel_span = (i32::from(clamped.h) - cap_h - 2).max(0);
+    let cap_y = travel_top + ((1.0 - v) * travel_span as f32 + 0.5).floor() as i32;
+    let halo = RectI16::new(
+        (cap_x - 1) as i16,
+        (cap_y - 1) as i16,
+        cap_w.saturating_add(2),
+        (cap_h + 2) as u16,
+    );
+    if emit_sdf_rect(
+        recorder,
+        halo,
+        1.5,
+        0.0,
+        ColorRgba8::rgba(11, 13, 16, 225),
+        ColorRgba8::rgba(11, 13, 16, 225),
+    )? {
+        count += 1;
+    }
+    let cap_col = if active {
+        ColorRgba8::rgb(236, 240, 246)
+    } else {
+        ColorRgba8::rgb(198, 204, 214)
+    };
+    if emit_sdf_rect(
+        recorder,
+        RectI16::new(cap_x as i16, cap_y as i16, cap_w, cap_h as u16),
+        1.0,
+        0.0,
+        cap_col,
+        cap_col,
+    )? {
+        count += 1;
+    }
+    let groove_inset = if cap_w >= 8 { 1 } else { 0 };
+    let groove_w = cap_w.saturating_sub(groove_inset * 2).max(1);
+    if emit_solid_rect(
+        recorder,
+        RectI16::new(
+            (cap_x + i32::from(groove_inset)) as i16,
+            (cap_y + 2) as i16,
+            groove_w,
+            1,
+        ),
+        ColorRgba8::rgb(21, 25, 32),
+    )? {
+        count += 1;
+    }
+    Ok(count)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_led_meter_quads(
+    recorder: &mut BatchRecorder<'_>,
+    rect: RectI16,
+    level_01: f32,
+    peak_01: f32,
+    low_color: ColorRgba8,
+    mid_color: ColorRgba8,
+    high_color: ColorRgba8,
+) -> Result<usize, RenderError> {
+    let clamped = rect.clamp_to_screen();
+    if clamped.is_empty() {
+        return Ok(0);
+    }
+    let mut count = 0usize;
+    if emit_solid_rect(recorder, clamped, ColorRgba8::rgb(20, 24, 31))? {
+        count += 1;
+    }
+    let lvl = if level_01.is_finite() {
+        level_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let raw_pk = if peak_01.is_finite() {
+        peak_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let pk = raw_pk.max(lvl);
+    let h_f = f32::from(clamped.h);
+    let bottom = clamped.bottom();
+    let top = i32::from(clamped.y);
+    const MID_THR: f32 = 0.82;
+    const HIGH_THR: f32 = 0.95;
+    let total_px = (lvl * h_f + 0.5).floor() as i32;
+    if total_px > 0 {
+        let low_y0 = (bottom - ((lvl.min(MID_THR) * h_f) + 0.5).floor() as i32).clamp(top, bottom);
+        if bottom > low_y0
+            && emit_solid_rect(
+                recorder,
+                RectI16::new(
+                    clamped.x,
+                    low_y0 as i16,
+                    clamped.w,
+                    (bottom - low_y0) as u16,
+                ),
+                low_color,
+            )?
+        {
+            count += 1;
+        }
+        if lvl > MID_THR {
+            let mid_y0 =
+                (bottom - ((lvl.min(HIGH_THR) * h_f) + 0.5).floor() as i32).clamp(top, low_y0);
+            if low_y0 > mid_y0
+                && emit_solid_rect(
+                    recorder,
+                    RectI16::new(
+                        clamped.x,
+                        mid_y0 as i16,
+                        clamped.w,
+                        (low_y0 - mid_y0) as u16,
+                    ),
+                    mid_color,
+                )?
+            {
+                count += 1;
+            }
+            if lvl > HIGH_THR {
+                let hi_y0 = (bottom - total_px).clamp(top, mid_y0);
+                if mid_y0 > hi_y0
+                    && emit_solid_rect(
+                        recorder,
+                        RectI16::new(clamped.x, hi_y0 as i16, clamped.w, (mid_y0 - hi_y0) as u16),
+                        high_color,
+                    )?
+                {
+                    count += 1;
+                }
+            }
+        }
+    }
+    if pk > 0.005 {
+        let tick_h: i32 = if clamped.h >= 80 { 2 } else { 1 };
+        let peak_y =
+            (bottom - (pk * h_f + 0.5).floor() as i32).clamp(top, bottom.saturating_sub(tick_h));
+        if emit_solid_rect(
+            recorder,
+            RectI16::new(clamped.x, peak_y as i16, clamped.w, tick_h as u16),
+            ColorRgba8::rgb(232, 236, 242),
+        )? {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_mini_ring_knob_quads(
+    recorder: &mut BatchRecorder<'_>,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    value_01: f32,
+    bipolar: bool,
+    letter: char,
+    active_arc: ColorRgba8,
+    bg: ColorRgba8,
+) -> Result<usize, RenderError> {
+    if !cx.is_finite() || !cy.is_finite() || !radius.is_finite() || radius <= 0.0 {
+        return Ok(0);
+    }
+    let v = if value_01.is_finite() {
+        value_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let ring_t = (radius * 0.16).clamp(1.25, 2.0);
+    let arc_r = (radius - ring_t * 0.5).max(2.5);
+    let body_r = (arc_r - ring_t * 0.45).max(2.0);
+    let mut count = 0usize;
+    let body = RectI16::new(
+        (cx - body_r).round() as i16,
+        (cy - body_r).round() as i16,
+        (body_r * 2.0).ceil().max(1.0) as u16,
+        (body_r * 2.0).ceil().max(1.0) as u16,
+    );
+    if emit_sdf_rect(recorder, body, body_r, 0.0, bg, bg)? {
+        count += 1;
+    }
+    let start_deg = 135.0;
+    let val_deg = start_deg + v * 270.0;
+    count += emit_arc_quads(
+        recorder,
+        cx,
+        cy,
+        arc_r,
+        ring_t,
+        start_deg,
+        405.0,
+        ColorRgba8::rgb(42, 48, 59),
+    )?;
+    let mut is_lit = false;
+    if bipolar {
+        let center_deg = 270.0;
+        if (val_deg - center_deg).abs() > 1.0 {
+            is_lit = true;
+            let (a0, a1) = if val_deg < center_deg {
+                (val_deg, center_deg)
+            } else {
+                (center_deg, val_deg)
+            };
+            count += emit_arc_quads(recorder, cx, cy, arc_r, ring_t, a0, a1, active_arc)?;
+        }
+    } else if v > 0.005 {
+        is_lit = true;
+        count += emit_arc_quads(
+            recorder, cx, cy, arc_r, ring_t, start_deg, val_deg, active_arc,
+        )?;
+    }
+    let box_d = (radius * 2.0).ceil() as u16;
+    let text_rect = RectI16::new(
+        (cx - f32::from(box_d) * 0.5).round() as i16,
+        (cy - f32::from(box_d) * 0.5).round() as i16 + 1,
+        box_d,
+        box_d,
+    );
+    let text_col = if is_lit {
+        ColorRgba8::rgb(220, 226, 235)
+    } else {
+        ColorRgba8::rgb(138, 146, 160)
+    };
+    let mut utf8 = [0u8; 4];
+    let glyph_str = letter.encode_utf8(&mut utf8);
+    let before = recorder.glyph_quad_count;
+    emit_glyph_quads(
+        recorder,
+        text_rect,
+        glyph_str,
+        text_col,
+        TextStyle::Caption,
+        TextAlign::Center,
+        false,
+    )?;
+    count += recorder.glyph_quad_count.saturating_sub(before);
+    Ok(count)
+}
+
+fn emit_footer_slider_quads(
+    recorder: &mut BatchRecorder<'_>,
+    rect: RectI16,
+    value_01: f32,
+    bipolar: bool,
+    stepped_enum: bool,
+    active_color: ColorRgba8,
+    track_color: ColorRgba8,
+) -> Result<usize, RenderError> {
+    let clamped = rect.clamp_to_screen();
+    let mut count = 0usize;
+    if stepped_enum {
+        if clamped.w < 14 || clamped.h < 4 {
+            return Ok(0);
+        }
+        let cy = f32::from(clamped.y) + f32::from(clamped.h) * 0.5;
+        let bar_y = clamped.y + (clamped.h as i16 - 2) / 2;
+        let rail_x = i32::from(clamped.x) + 6;
+        let rail_w = i32::from(clamped.w).saturating_sub(12).max(2) as u16;
+        if emit_sdf_rect(
+            recorder,
+            RectI16::new(rail_x as i16, bar_y, rail_w, 2),
+            1.0,
+            0.0,
+            track_color,
+            track_color,
+        )? {
+            count += 1;
+        }
+        let lx = f32::from(clamped.x) + 1.5;
+        let rx = clamped.right() as f32 - 1.5;
+        let ch = (f32::from(clamped.h) * 0.38).clamp(2.0, 3.0);
+        for (x0, y0, x1, y1) in [
+            (lx + ch, cy - ch, lx, cy),
+            (lx, cy, lx + ch, cy + ch),
+            (rx - ch, cy - ch, rx, cy),
+            (rx, cy, rx - ch, cy + ch),
+        ] {
+            if let Some(q) = line_quad(x0, y0, x1, y1, 1.1, active_color) {
+                recorder.emit_solid(q)?;
+                count += 1;
+            }
+        }
+        return Ok(count);
+    }
+    if clamped.w < 4 || clamped.h < 2 {
+        return Ok(0);
+    }
+    let v = if value_01.is_finite() {
+        value_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let bar_h: u16 = 2;
+    let bar_y = clamped.y + (clamped.h as i16 - bar_h as i16) / 2;
+    if emit_sdf_rect(
+        recorder,
+        RectI16::new(clamped.x, bar_y, clamped.w, bar_h),
+        1.0,
+        0.0,
+        track_color,
+        track_color,
+    )? {
+        count += 1;
+    }
+    let w_f = f32::from(clamped.w);
+    if bipolar {
+        let mid_x = i32::from(clamped.x) + i32::from(clamped.w) / 2;
+        let pos_x = i32::from(clamped.x) + (v * w_f + 0.5).floor() as i32;
+        let fill_x0 = mid_x.min(pos_x).max(i32::from(clamped.x));
+        let fill_x1 = mid_x.max(pos_x).min(clamped.right());
+        if fill_x1 > fill_x0
+            && emit_sdf_rect(
+                recorder,
+                RectI16::new(fill_x0 as i16, bar_y, (fill_x1 - fill_x0) as u16, bar_h),
+                1.0,
+                0.0,
+                active_color,
+                active_color,
+            )?
+        {
+            count += 1;
+        }
+        let tick_h = i32::from(clamped.h).clamp(4, 6);
+        let tick_y = i32::from(clamped.y) + (i32::from(clamped.h) - tick_h) / 2;
+        if emit_solid_rect(
+            recorder,
+            RectI16::new(mid_x as i16, tick_y as i16, 1, tick_h as u16),
+            active_color,
+        )? {
+            count += 1;
+        }
+    } else {
+        let fill_w = (v * w_f + 0.5).floor().clamp(0.0, w_f) as u16;
+        if fill_w > 0
+            && emit_sdf_rect(
+                recorder,
+                RectI16::new(clamped.x, bar_y, fill_w, bar_h),
+                1.0,
+                0.0,
+                active_color,
+                active_color,
+            )?
+        {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn emit_document_icon_quads(
+    recorder: &mut BatchRecorder<'_>,
+    rect: RectI16,
+    color: ColorRgba8,
+) -> Result<usize, RenderError> {
+    if color.a == 0 || rect.w < 4 || rect.h < 4 {
+        return Ok(0);
+    }
+    let s = f32::from(rect.w.min(rect.h));
+    let ox = f32::from(rect.x) + (f32::from(rect.w) - s) * 0.5;
+    let oy = f32::from(rect.y) + (f32::from(rect.h) - s) * 0.5;
+    let stroke = (s * 0.075).clamp(1.15, 2.0);
+    let pt = |u: f32, v: f32| (ox + u * s, oy + v * s);
+    let mut count = 0usize;
+    let outline = [
+        (0.22, 0.14),
+        (0.58, 0.14),
+        (0.78, 0.34),
+        (0.78, 0.86),
+        (0.22, 0.86),
+        (0.22, 0.14),
+    ];
+    for pair in outline.windows(2) {
+        let (x0, y0) = pt(pair[0].0, pair[0].1);
+        let (x1, y1) = pt(pair[1].0, pair[1].1);
+        if let Some(q) = line_quad(x0, y0, x1, y1, stroke, color) {
+            recorder.emit_solid(q)?;
+            count += 1;
+        }
+    }
+    let fold = [(0.58, 0.14), (0.58, 0.34), (0.78, 0.34)];
+    for pair in fold.windows(2) {
+        let (x0, y0) = pt(pair[0].0, pair[0].1);
+        let (x1, y1) = pt(pair[1].0, pair[1].1);
+        if let Some(q) = line_quad(x0, y0, x1, y1, stroke * 0.92, color) {
+            recorder.emit_solid(q)?;
+            count += 1;
+        }
+    }
+    for (u0, u1, v) in [(0.34, 0.66, 0.48), (0.34, 0.66, 0.61), (0.34, 0.56, 0.74)] {
+        let (x0, y0) = pt(u0, v);
+        let (x1, y1) = pt(u1, v);
+        if let Some(q) = line_quad(x0, y0, x1, y1, stroke * 0.9, color) {
+            recorder.emit_solid(q)?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn pro_cmd_intersects_damage(cmd: &ProDrawCmd, active_clip: RectI16, damage: &[RectI16]) -> bool {
+    if active_clip.is_empty() {
+        return false;
+    }
+    let bounds = cmd.bounds().intersect(active_clip);
+    if bounds.is_empty() {
+        return false;
+    }
+    damage.iter().any(|d| bounds.intersects(*d))
 }
 
 fn build_egl_damage(damage: &[RectI16], plan_full_redraw: bool) -> (Vec<[i32; 4]>, bool) {
@@ -638,7 +1522,7 @@ fn draw_cmd_intersects_damage(cmd: &DrawCmd, damage: &[RectI16]) -> bool {
         | DrawCmd::LedMeter { rect, .. }
         | DrawCmd::FooterSlider { rect, .. } => rect.clamp_to_screen(),
         DrawCmd::DropShadow { rect, blur, .. } => {
-            let pad = i16::from((*blur).min(32));
+            let pad = legacy_shadow_pad(*blur);
             RectI16::new(
                 rect.x.saturating_sub(pad),
                 rect.y.saturating_sub(pad),
@@ -694,8 +1578,8 @@ impl Gles2PlanCompiler {
     }
 
     /// Compiles a `RenderPlan` into the next `VboRing` slot with damage-rect culling,
-    /// per-glyph `GlyphAtlas` UV quads, and automatic 128 KiB streaming chunking so dense
-    /// 16-channel simultaneous screens never overflow `VBO_SLOT_CAPACITY_BYTES`.
+    /// per-glyph `GlyphAtlas` UV quads, ordered shader runs, and explicit bounded VBO chunking
+    /// so dense 16-channel simultaneous screens never overflow `VBO_SLOT_CAPACITY_BYTES`.
     pub fn compile(
         &mut self,
         plan: &RenderPlan,
@@ -705,8 +1589,8 @@ impl Gles2PlanCompiler {
 
         let (egl_damage_rects, full_swap) = build_egl_damage(damage, plan.full_redraw);
         let cull_damage = !full_swap && !damage.is_empty();
-        let slot_index = self.vbo_ring.advance_slot();
-        let mut quad_count = 0usize;
+        self.vbo_ring.advance_slot();
+        let mut recorder = BatchRecorder::new(&mut self.vbo_ring);
 
         for cmd in &plan.commands {
             if cull_damage && !draw_cmd_intersects_damage(cmd, damage) {
@@ -714,16 +1598,12 @@ impl Gles2PlanCompiler {
             }
             match cmd {
                 DrawCmd::Clear { color } => {
-                    self.vbo_ring
-                        .push_quad_chunked(rect_quad(RectI16::FULL_SCREEN, *color, false));
-                    quad_count += 1;
+                    recorder.emit_solid(rect_quad(RectI16::FULL_SCREEN, *color, false))?;
                 }
                 DrawCmd::FillRect { rect, color } => {
                     let clamped = rect.clamp_to_screen();
                     if !clamped.is_empty() {
-                        self.vbo_ring
-                            .push_quad_chunked(rect_quad(clamped, *color, false));
-                        quad_count += 1;
+                        recorder.emit_solid(rect_quad(clamped, *color, false))?;
                     }
                 }
                 DrawCmd::StrokeRect {
@@ -731,7 +1611,7 @@ impl Gles2PlanCompiler {
                     color,
                     thickness,
                 } => {
-                    quad_count += self.push_stroke_rect_quads(*rect, *color, *thickness)?;
+                    emit_stroke_rect_quads(&mut recorder, *rect, *color, *thickness)?;
                 }
                 DrawCmd::TextLabel {
                     rect,
@@ -739,8 +1619,8 @@ impl Gles2PlanCompiler {
                     color,
                     size,
                 } => {
-                    quad_count += emit_glyph_quads(
-                        &mut self.vbo_ring,
+                    emit_glyph_quads(
+                        &mut recorder,
                         *rect,
                         text,
                         *color,
@@ -755,62 +1635,69 @@ impl Gles2PlanCompiler {
                     radius,
                     color,
                 } => {
-                    quad_count += self.push_crosshair_quads(*cx, *cy, *radius, *color)?;
+                    emit_crosshair_quads(&mut recorder, *cx, *cy, *radius, *color)?;
                 }
-                DrawCmd::FillRoundedRect { rect, color, .. } => {
-                    let clamped = rect.clamp_to_screen();
-                    if !clamped.is_empty() {
-                        self.vbo_ring
-                            .push_quad_chunked(sdf_rect_quad(clamped, *color, *color));
-                        quad_count += 1;
-                    }
+                DrawCmd::FillRoundedRect {
+                    rect,
+                    radius,
+                    color,
+                } => {
+                    emit_sdf_rect(
+                        &mut recorder,
+                        *rect,
+                        f32::from(*radius),
+                        0.0,
+                        *color,
+                        *color,
+                    )?;
                 }
                 DrawCmd::StrokeRoundedRect {
                     rect,
+                    radius,
                     stroke_width,
                     color,
-                    ..
                 } => {
-                    let clamped = rect.clamp_to_screen();
-                    if !clamped.is_empty() && *stroke_width > 0 {
-                        self.vbo_ring
-                            .push_quad_chunked(sdf_rect_quad(clamped, *color, *color));
-                        quad_count += 1;
+                    if *stroke_width > 0 {
+                        emit_sdf_rect(
+                            &mut recorder,
+                            *rect,
+                            f32::from(*radius),
+                            f32::from((*stroke_width).max(1)),
+                            *color,
+                            *color,
+                        )?;
                     }
                 }
                 DrawCmd::FillGradientRect {
                     rect,
+                    radius,
                     top_color,
                     bottom_color,
-                    ..
                 } => {
-                    let clamped = rect.clamp_to_screen();
-                    if !clamped.is_empty() {
-                        self.vbo_ring.push_quad_chunked(sdf_rect_quad(
-                            clamped,
-                            *top_color,
-                            *bottom_color,
-                        ));
-                        quad_count += 1;
-                    }
+                    emit_sdf_rect(
+                        &mut recorder,
+                        *rect,
+                        f32::from(*radius),
+                        0.0,
+                        *top_color,
+                        *bottom_color,
+                    )?;
                 }
                 DrawCmd::DropShadow {
-                    rect, blur, color, ..
+                    rect,
+                    radius,
+                    blur,
+                    color,
                 } => {
-                    let pad = i16::from((*blur).min(32));
+                    let pad = i32::from(legacy_shadow_pad(*blur));
                     let expanded = RectI16::new(
-                        rect.x.saturating_sub(pad),
-                        rect.y.saturating_sub(pad),
+                        rect.x.saturating_sub(pad as i16),
+                        rect.y.saturating_sub(pad as i16),
                         rect.w.saturating_add((pad as u16).saturating_mul(2)),
                         rect.h.saturating_add((pad as u16).saturating_mul(2)),
-                    )
-                    .clamp_to_screen();
-                    if !expanded.is_empty() {
-                        let soft = ColorRgba8::rgba(color.r, color.g, color.b, color.a / 2);
-                        self.vbo_ring
-                            .push_quad_chunked(sdf_rect_quad(expanded, soft, soft));
-                        quad_count += 1;
-                    }
+                    );
+                    let soft = ColorRgba8::rgba(color.r, color.g, color.b, color.a / 2);
+                    emit_sdf_rect(&mut recorder, expanded, f32::from(*radius), 0.0, soft, soft)?;
                 }
                 DrawCmd::Polyline {
                     points,
@@ -828,8 +1715,7 @@ impl Gles2PlanCompiler {
                             t,
                             *color,
                         ) {
-                            self.vbo_ring.push_quad_chunked(q);
-                            quad_count += 1;
+                            recorder.emit_solid(q)?;
                         }
                     }
                 }
@@ -838,93 +1724,43 @@ impl Gles2PlanCompiler {
                     cy,
                     radius,
                     value_01,
+                    bipolar,
                     accent,
                     track_bg,
-                    ..
                 } => {
-                    let r = i16::from((*radius).max(2));
-                    let box_rect = RectI16::new(
-                        cx.saturating_sub(r),
-                        cy.saturating_sub(r),
-                        (r as u16).saturating_mul(2),
-                        (r as u16).saturating_mul(2),
-                    )
-                    .clamp_to_screen();
-                    if !box_rect.is_empty() {
-                        self.vbo_ring
-                            .push_quad_chunked(sdf_rect_quad(box_rect, *track_bg, *track_bg));
-                        quad_count += 1;
-                        let angle_rad = (135.0 + value_01.clamp(0.0, 1.0) * 270.0).to_radians();
-                        let fx = f32::from(*cx);
-                        let fy = f32::from(*cy);
-                        let fr = f32::from(r);
-                        if let Some(q) = line_quad(
-                            fx,
-                            fy,
-                            fx + angle_rad.cos() * fr,
-                            fy + angle_rad.sin() * fr,
-                            2.0,
-                            *accent,
-                        ) {
-                            self.vbo_ring.push_quad_chunked(q);
-                            quad_count += 1;
-                        }
-                    }
+                    emit_knob_arc_quads(
+                        &mut recorder,
+                        f32::from(*cx),
+                        f32::from(*cy),
+                        f32::from((*radius).max(2)),
+                        *value_01,
+                        *bipolar,
+                        *accent,
+                        *track_bg,
+                    )?;
                 }
                 DrawCmd::Waveform {
                     rect,
                     peaks,
                     fill_color,
+                    crest_color,
                     zero_color,
-                    ..
                 } => {
-                    let clamped = rect.clamp_to_screen();
-                    if !clamped.is_empty() {
-                        let mid_y = clamped.y + (clamped.h as i16) / 2;
-                        self.vbo_ring.push_quad_chunked(rect_quad(
-                            RectI16::new(clamped.x, mid_y, clamped.w, 1),
-                            *zero_color,
-                            false,
-                        ));
-                        quad_count += 1;
-                        if !peaks.is_empty() {
-                            let step_bins = (peaks.len() / 64).max(1);
-                            let cols = (peaks.len() / step_bins).max(1);
-                            let col_w = (f32::from(clamped.w) / cols as f32).max(1.0);
-                            let half_h = f32::from(clamped.h) * 0.48;
-                            let cy = f32::from(clamped.y) + f32::from(clamped.h) * 0.5;
-                            for (i, chunk) in peaks.chunks(step_bins).enumerate() {
-                                let lo = chunk.iter().map(|p| p.0).min().unwrap_or(0);
-                                let hi = chunk.iter().map(|p| p.1).max().unwrap_or(0);
-                                let x0 = f32::from(clamped.x) + (i as f32) * col_w;
-                                let x1 = (x0 + col_w).min(clamped.right() as f32);
-                                let y0 = (cy - (f32::from(hi) / 127.0) * half_h)
-                                    .clamp(f32::from(clamped.y), clamped.bottom() as f32);
-                                let y1 = (cy - (f32::from(lo) / 127.0) * half_h)
-                                    .clamp(y0 + 1.0, clamped.bottom() as f32);
-                                self.vbo_ring.push_quad_chunked(quad_f32(
-                                    x0,
-                                    y0,
-                                    x1,
-                                    y1,
-                                    0.0,
-                                    0.0,
-                                    0.0,
-                                    0.0,
-                                    *fill_color,
-                                    *fill_color,
-                                ));
-                                quad_count += 1;
-                            }
-                        }
-                    }
+                    emit_waveform_quads(
+                        &mut recorder,
+                        *rect,
+                        peaks,
+                        *fill_color,
+                        *crest_color,
+                        *zero_color,
+                    )?;
                 }
                 DrawCmd::Icon { rect, color, .. } => {
                     let clamped = rect.clamp_to_screen();
                     if !clamped.is_empty() {
-                        self.vbo_ring
-                            .push_quad_chunked(sdf_rect_quad(clamped, *color, *color));
-                        quad_count += 1;
+                        let r = f32::from(clamped.w.min(clamped.h)) * 0.18;
+                        let stroke = (f32::from(clamped.w.min(clamped.h)) * 0.075).clamp(1.15, 2.0);
+                        emit_sdf_rect(&mut recorder, clamped, r, stroke, *color, *color)?;
                     }
                 }
                 DrawCmd::StyledText {
@@ -934,8 +1770,8 @@ impl Gles2PlanCompiler {
                     align,
                     color,
                 } => {
-                    quad_count += emit_glyph_quads(
-                        &mut self.vbo_ring,
+                    emit_glyph_quads(
+                        &mut recorder,
                         *rect,
                         text,
                         *color,
@@ -947,12 +1783,11 @@ impl Gles2PlanCompiler {
                 DrawCmd::BlitRgba { rect, .. } => {
                     let clamped = rect.clamp_to_screen();
                     if !clamped.is_empty() {
-                        self.vbo_ring.push_quad_chunked(rect_quad(
+                        recorder.emit_image(rect_quad(
                             clamped,
                             ColorRgba8::rgb(255, 255, 255),
                             true,
-                        ));
-                        quad_count += 1;
+                        ))?;
                     }
                 }
                 DrawCmd::ConsoleFader {
@@ -960,42 +1795,7 @@ impl Gles2PlanCompiler {
                     value_01,
                     active,
                 } => {
-                    let clamped = rect.clamp_to_screen();
-                    if clamped.w >= 4 && clamped.h >= 9 {
-                        let rail_x = i32::from(clamped.x) + (i32::from(clamped.w) - 2) / 2;
-                        let rail = RectI16::new(
-                            rail_x as i16,
-                            clamped.y + 2,
-                            2,
-                            clamped.h.saturating_sub(4).max(1),
-                        );
-                        self.vbo_ring.push_quad_chunked(rect_quad(
-                            rail,
-                            ColorRgba8::rgb(11, 13, 16),
-                            false,
-                        ));
-                        quad_count += 1;
-                        let v = if value_01.is_finite() {
-                            value_01.clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        let cap_w = clamped.w.saturating_sub(2).max(6).min(clamped.w);
-                        let cap_x = clamped.x + ((clamped.w - cap_w) as i16) / 2;
-                        let span = i32::from(clamped.h).saturating_sub(7).max(0);
-                        let cap_y = clamped.y + 1 + ((1.0 - v) * span as f32 + 0.5).floor() as i16;
-                        let cap_col = if *active {
-                            ColorRgba8::rgb(236, 240, 246)
-                        } else {
-                            ColorRgba8::rgb(198, 204, 214)
-                        };
-                        self.vbo_ring.push_quad_chunked(rect_quad(
-                            RectI16::new(cap_x, cap_y, cap_w, 5),
-                            cap_col,
-                            false,
-                        ));
-                        quad_count += 1;
-                    }
+                    emit_console_fader_quads(&mut recorder, *rect, *value_01, *active)?;
                 }
                 DrawCmd::LedMeter {
                     rect,
@@ -1005,99 +1805,37 @@ impl Gles2PlanCompiler {
                     mid_color,
                     high_color,
                 } => {
-                    let clamped = rect.clamp_to_screen();
-                    if !clamped.is_empty() {
-                        self.vbo_ring.push_quad_chunked(rect_quad(
-                            clamped,
-                            ColorRgba8::rgb(20, 24, 31),
-                            false,
-                        ));
-                        quad_count += 1;
-                        let lvl = if level_01.is_finite() {
-                            level_01.clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        if lvl > 0.005 {
-                            let h_px = (lvl * f32::from(clamped.h) + 0.5)
-                                .floor()
-                                .clamp(1.0, f32::from(clamped.h))
-                                as u16;
-                            let bar_col = if lvl > 0.95 {
-                                *high_color
-                            } else if lvl > 0.82 {
-                                *mid_color
-                            } else {
-                                *low_color
-                            };
-                            self.vbo_ring.push_quad_chunked(rect_quad(
-                                RectI16::new(
-                                    clamped.x,
-                                    clamped.y + (clamped.h - h_px) as i16,
-                                    clamped.w,
-                                    h_px,
-                                ),
-                                bar_col,
-                                false,
-                            ));
-                            quad_count += 1;
-                        }
-                        let pk = if peak_01.is_finite() {
-                            peak_01.clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        if pk > 0.005 {
-                            let py = (clamped.bottom()
-                                - (pk * f32::from(clamped.h) + 0.5).floor() as i32)
-                                .clamp(i32::from(clamped.y), clamped.bottom() - 1)
-                                as i16;
-                            self.vbo_ring.push_quad_chunked(rect_quad(
-                                RectI16::new(clamped.x, py, clamped.w, 1),
-                                ColorRgba8::rgb(232, 236, 242),
-                                false,
-                            ));
-                            quad_count += 1;
-                        }
-                    }
+                    emit_led_meter_quads(
+                        &mut recorder,
+                        *rect,
+                        *level_01,
+                        *peak_01,
+                        *low_color,
+                        *mid_color,
+                        *high_color,
+                    )?;
                 }
                 DrawCmd::MiniRingKnob {
                     cx,
                     cy,
                     radius,
                     value_01,
+                    bipolar,
+                    letter,
                     active_arc,
                     bg,
-                    ..
                 } => {
-                    let r = i16::from((*radius).max(4));
-                    let box_rect = RectI16::new(
-                        cx.saturating_sub(r),
-                        cy.saturating_sub(r),
-                        (r as u16).saturating_mul(2),
-                        (r as u16).saturating_mul(2),
-                    )
-                    .clamp_to_screen();
-                    if !box_rect.is_empty() {
-                        self.vbo_ring
-                            .push_quad_chunked(sdf_rect_quad(box_rect, *bg, *bg));
-                        quad_count += 1;
-                        let angle_rad = (135.0 + value_01.clamp(0.0, 1.0) * 270.0).to_radians();
-                        let fx = f32::from(*cx);
-                        let fy = f32::from(*cy);
-                        let fr = f32::from(r);
-                        if let Some(q) = line_quad(
-                            fx,
-                            fy,
-                            fx + angle_rad.cos() * fr,
-                            fy + angle_rad.sin() * fr,
-                            1.5,
-                            *active_arc,
-                        ) {
-                            self.vbo_ring.push_quad_chunked(q);
-                            quad_count += 1;
-                        }
-                    }
+                    emit_mini_ring_knob_quads(
+                        &mut recorder,
+                        f32::from(*cx),
+                        f32::from(*cy),
+                        f32::from((*radius).max(4)),
+                        *value_01,
+                        *bipolar,
+                        *letter,
+                        *active_arc,
+                        *bg,
+                    )?;
                 }
                 DrawCmd::FooterSlider {
                     rect,
@@ -1107,55 +1845,26 @@ impl Gles2PlanCompiler {
                     active_color,
                     track_color,
                 } => {
-                    let clamped = rect.clamp_to_screen();
-                    if clamped.w >= 4 && clamped.h >= 2 {
-                        let bar_y = clamped.y + (clamped.h as i16 - 2) / 2;
-                        self.vbo_ring.push_quad_chunked(rect_quad(
-                            RectI16::new(clamped.x, bar_y, clamped.w, 2),
-                            *track_color,
-                            false,
-                        ));
-                        quad_count += 1;
-                        if !*stepped_enum {
-                            let v = if value_01.is_finite() {
-                                value_01.clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            if *bipolar {
-                                let mid = i32::from(clamped.x) + i32::from(clamped.w) / 2;
-                                let pos = i32::from(clamped.x)
-                                    + (v * f32::from(clamped.w) + 0.5).floor() as i32;
-                                let x0 = mid.min(pos).max(i32::from(clamped.x));
-                                let x1 = mid.max(pos).min(clamped.right());
-                                if x1 > x0 {
-                                    self.vbo_ring.push_quad_chunked(rect_quad(
-                                        RectI16::new(x0 as i16, bar_y, (x1 - x0) as u16, 2),
-                                        *active_color,
-                                        false,
-                                    ));
-                                    quad_count += 1;
-                                }
-                            } else {
-                                let fw = (v * f32::from(clamped.w) + 0.5)
-                                    .floor()
-                                    .clamp(0.0, f32::from(clamped.w))
-                                    as u16;
-                                if fw > 0 {
-                                    self.vbo_ring.push_quad_chunked(rect_quad(
-                                        RectI16::new(clamped.x, bar_y, fw, 2),
-                                        *active_color,
-                                        false,
-                                    ));
-                                    quad_count += 1;
-                                }
-                            }
-                        }
-                    }
+                    emit_footer_slider_quads(
+                        &mut recorder,
+                        *rect,
+                        *value_01,
+                        *bipolar,
+                        *stepped_enum,
+                        *active_color,
+                        *track_color,
+                    )?;
                 }
             }
         }
 
+        let BatchRecorder {
+            runs: draw_runs,
+            quad_count,
+            ..
+        } = recorder;
+        let chunks = self.vbo_ring.chunk_infos();
+        let slot_index = self.vbo_ring.active_slot();
         let vertex_count = quad_count * 6;
         let byte_len = self.vbo_ring.active_bytes().len();
 
@@ -1165,6 +1874,8 @@ impl Gles2PlanCompiler {
             vertex_count,
             quad_count,
             byte_len,
+            chunks,
+            draw_runs,
             scissor_rects: egl_damage_rects.clone(),
             egl_damage_rects,
             full_swap_fallback: full_swap,
@@ -1172,7 +1883,8 @@ impl Gles2PlanCompiler {
     }
 
     /// Compiles a flagship `ProRenderPlan` into batched GLES 2.0 shader runs (`Solid`,
-    /// `SdfRoundedRect`, `GlyphAtlas`, `RgbaImage`) backed by the triple-buffered `VboRing`.
+    /// `SdfRoundedRect`, `GlyphAtlas`, `RgbaImage`) backed by the triple-buffered `VboRing`,
+    /// applying damage-rect culling, nested clip state, and bounded 128 KiB chunking.
     pub fn compile_pro(
         &mut self,
         plan: &ProRenderPlan,
@@ -1180,29 +1892,57 @@ impl Gles2PlanCompiler {
     ) -> Result<ProCompiledDrawBatch, RenderError> {
         validate_pro_plan_and_damage(plan, damage)?;
 
-        let slot_index = self.vbo_ring.advance_slot();
-        let mut quad_count = 0usize;
-        let mut glyph_quad_count = 0usize;
-        let mut sdf_quad_count = 0usize;
-        let mut image_quad_count = 0usize;
-        let mut draw_runs: Vec<Gles2DrawRun> = Vec::with_capacity(16);
+        let (egl_damage_rects, full_swap) = build_egl_damage(damage, plan.full_redraw);
+        let cull_damage = !full_swap && !damage.is_empty();
+        self.vbo_ring.advance_slot();
+        let mut recorder = BatchRecorder::new(&mut self.vbo_ring);
+        let mut clip_stack: Vec<RectI16> = Vec::with_capacity(4);
+        let mut active_clip = RectI16::FULL_SCREEN;
 
         for cmd in &plan.commands {
-            let start_vert = quad_count * 6;
+            match cmd {
+                ProDrawCmd::PushClip { rect } => {
+                    if clip_stack.len() < crate::primitives::MAX_CLIP_DEPTH {
+                        clip_stack.push(active_clip);
+                        active_clip = active_clip.intersect(rect.clamp_to_screen());
+                    }
+                    continue;
+                }
+                ProDrawCmd::PopClip => {
+                    active_clip = match clip_stack.pop() {
+                        Some(prev) => prev,
+                        None => RectI16::FULL_SCREEN,
+                    };
+                    continue;
+                }
+                _ => {}
+            }
+            if cull_damage && !pro_cmd_intersects_damage(cmd, active_clip, damage) {
+                continue;
+            }
+            let clip_rect = |rect: RectI16| -> RectI16 {
+                let clamped = rect.clamp_to_screen();
+                if active_clip == RectI16::FULL_SCREEN {
+                    clamped
+                } else {
+                    clamped.intersect(active_clip)
+                }
+            };
             match cmd {
                 ProDrawCmd::Clear { color } => {
-                    self.vbo_ring
-                        .push_quad_chunked(rect_quad(RectI16::FULL_SCREEN, *color, false));
-                    quad_count += 1;
-                    push_draw_run(&mut draw_runs, ShaderKind::Solid, [0.0; 4], start_vert, 6);
+                    let area = if active_clip == RectI16::FULL_SCREEN {
+                        RectI16::FULL_SCREEN
+                    } else {
+                        active_clip
+                    };
+                    if !area.is_empty() {
+                        recorder.emit_solid(rect_quad(area, *color, false))?;
+                    }
                 }
                 ProDrawCmd::FillRect { rect, color } => {
-                    let clamped = rect.clamp_to_screen();
+                    let clamped = clip_rect(*rect);
                     if !clamped.is_empty() {
-                        self.vbo_ring
-                            .push_quad_chunked(rect_quad(clamped, *color, false));
-                        quad_count += 1;
-                        push_draw_run(&mut draw_runs, ShaderKind::Solid, [0.0; 4], start_vert, 6);
+                        recorder.emit_solid(rect_quad(clamped, *color, false))?;
                     }
                 }
                 ProDrawCmd::StrokeRect {
@@ -1210,37 +1950,22 @@ impl Gles2PlanCompiler {
                     color,
                     thickness,
                 } => {
-                    let q = self.push_stroke_rect_quads(*rect, *color, *thickness)?;
-                    quad_count += q;
-                    push_draw_run(
-                        &mut draw_runs,
-                        ShaderKind::Solid,
-                        [0.0; 4],
-                        start_vert,
-                        q * 6,
-                    );
+                    let clamped = clip_rect(*rect);
+                    emit_stroke_rect_quads(&mut recorder, clamped, *color, *thickness)?;
                 }
                 ProDrawCmd::FillRoundedRect {
                     rect,
                     radius_px,
                     color,
                 } => {
-                    let clamped = rect.clamp_to_screen();
-                    if !clamped.is_empty() {
-                        let hx = f32::from(clamped.w) * 0.5;
-                        let hy = f32::from(clamped.h) * 0.5;
-                        self.vbo_ring
-                            .push_quad_chunked(sdf_rect_quad(clamped, *color, *color));
-                        quad_count += 1;
-                        sdf_quad_count += 1;
-                        push_draw_run(
-                            &mut draw_runs,
-                            ShaderKind::SdfRoundedRect,
-                            [hx, hy, radius_px.max(0.0), 0.0],
-                            start_vert,
-                            6,
-                        );
-                    }
+                    emit_sdf_rect(
+                        &mut recorder,
+                        clip_rect(*rect),
+                        *radius_px,
+                        0.0,
+                        *color,
+                        *color,
+                    )?;
                 }
                 ProDrawCmd::StrokeRoundedRect {
                     rect,
@@ -1248,21 +1973,15 @@ impl Gles2PlanCompiler {
                     stroke_px,
                     color,
                 } => {
-                    let clamped = rect.clamp_to_screen();
-                    if !clamped.is_empty() && *stroke_px > 0.0 {
-                        let hx = f32::from(clamped.w) * 0.5;
-                        let hy = f32::from(clamped.h) * 0.5;
-                        self.vbo_ring
-                            .push_quad_chunked(sdf_rect_quad(clamped, *color, *color));
-                        quad_count += 1;
-                        sdf_quad_count += 1;
-                        push_draw_run(
-                            &mut draw_runs,
-                            ShaderKind::SdfRoundedRect,
-                            [hx, hy, radius_px.max(0.0), stroke_px.max(0.5)],
-                            start_vert,
-                            6,
-                        );
+                    if *stroke_px > 0.0 {
+                        emit_sdf_rect(
+                            &mut recorder,
+                            clip_rect(*rect),
+                            *radius_px,
+                            stroke_px.max(0.5),
+                            *color,
+                            *color,
+                        )?;
                     }
                 }
                 ProDrawCmd::FillVerticalGradient {
@@ -1271,35 +1990,14 @@ impl Gles2PlanCompiler {
                     top_color,
                     bottom_color,
                 } => {
-                    let clamped = rect.clamp_to_screen();
-                    if !clamped.is_empty() {
-                        let hx = f32::from(clamped.w) * 0.5;
-                        let hy = f32::from(clamped.h) * 0.5;
-                        self.vbo_ring.push_quad_chunked(sdf_rect_quad(
-                            clamped,
-                            *top_color,
-                            *bottom_color,
-                        ));
-                        quad_count += 1;
-                        if *radius_px > 0.25 {
-                            sdf_quad_count += 1;
-                            push_draw_run(
-                                &mut draw_runs,
-                                ShaderKind::SdfRoundedRect,
-                                [hx, hy, radius_px.max(0.0), 0.0],
-                                start_vert,
-                                6,
-                            );
-                        } else {
-                            push_draw_run(
-                                &mut draw_runs,
-                                ShaderKind::Solid,
-                                [0.0; 4],
-                                start_vert,
-                                6,
-                            );
-                        }
-                    }
+                    emit_sdf_rect(
+                        &mut recorder,
+                        clip_rect(*rect),
+                        *radius_px,
+                        0.0,
+                        *top_color,
+                        *bottom_color,
+                    )?;
                 }
                 ProDrawCmd::DropShadow {
                     rect,
@@ -1307,30 +2005,27 @@ impl Gles2PlanCompiler {
                     blur_px,
                     color,
                 } => {
-                    let pad = blur_px.clamp(0.0, 32.0).ceil() as i16;
+                    let pad = i32::from(pro_shadow_pad(*blur_px));
                     let expanded = RectI16::new(
-                        rect.x.saturating_sub(pad),
-                        rect.y.saturating_sub(pad),
+                        rect.x.saturating_sub(pad as i16),
+                        rect.y.saturating_sub(pad as i16),
                         rect.w.saturating_add((pad as u16).saturating_mul(2)),
                         rect.h.saturating_add((pad as u16).saturating_mul(2)),
-                    )
-                    .clamp_to_screen();
-                    if !expanded.is_empty() {
-                        let hx = f32::from(expanded.w) * 0.5;
-                        let hy = f32::from(expanded.h) * 0.5;
-                        let soft_c = ColorRgba8::rgba(color.r, color.g, color.b, color.a / 2);
-                        self.vbo_ring
-                            .push_quad_chunked(sdf_rect_quad(expanded, soft_c, soft_c));
-                        quad_count += 1;
-                        sdf_quad_count += 1;
-                        push_draw_run(
-                            &mut draw_runs,
-                            ShaderKind::SdfRoundedRect,
-                            [hx, hy, radius_px.max(0.0) + blur_px.max(0.0) * 0.5, 0.0],
-                            start_vert,
-                            6,
-                        );
-                    }
+                    );
+                    let soft_c = ColorRgba8::rgba(color.r, color.g, color.b, color.a / 2);
+                    let blur = if blur_px.is_finite() {
+                        blur_px.clamp(0.0, 64.0)
+                    } else {
+                        0.0
+                    };
+                    emit_sdf_rect(
+                        &mut recorder,
+                        clip_rect(expanded),
+                        radius_px.max(0.0) + blur * 0.5,
+                        0.0,
+                        soft_c,
+                        soft_c,
+                    )?;
                 }
                 ProDrawCmd::LineAa {
                     x0,
@@ -1341,9 +2036,7 @@ impl Gles2PlanCompiler {
                     color,
                 } => {
                     if let Some(q) = line_quad(*x0, *y0, *x1, *y1, *thickness, *color) {
-                        self.vbo_ring.push_quad_chunked(q);
-                        quad_count += 1;
-                        push_draw_run(&mut draw_runs, ShaderKind::Solid, [0.0; 4], start_vert, 6);
+                        recorder.emit_solid(q)?;
                     }
                 }
                 ProDrawCmd::PolylineAa {
@@ -1352,23 +2045,77 @@ impl Gles2PlanCompiler {
                     color,
                     ..
                 } => {
-                    let mut seg_q = 0usize;
                     for win in points.windows(2) {
                         if let Some(q) =
                             line_quad(win[0].0, win[0].1, win[1].0, win[1].1, *thickness, *color)
                         {
-                            self.vbo_ring.push_quad_chunked(q);
-                            seg_q += 1;
+                            recorder.emit_solid(q)?;
                         }
                     }
-                    quad_count += seg_q;
-                    push_draw_run(
-                        &mut draw_runs,
-                        ShaderKind::Solid,
-                        [0.0; 4],
-                        start_vert,
-                        seg_q * 6,
-                    );
+                }
+                ProDrawCmd::ArcAa {
+                    cx,
+                    cy,
+                    radius,
+                    thickness,
+                    start_deg,
+                    end_deg,
+                    color,
+                } => {
+                    emit_arc_quads(
+                        &mut recorder,
+                        *cx,
+                        *cy,
+                        *radius,
+                        *thickness,
+                        *start_deg,
+                        *end_deg,
+                        *color,
+                    )?;
+                }
+                ProDrawCmd::KnobArc {
+                    cx,
+                    cy,
+                    radius,
+                    value_01,
+                    bipolar,
+                    accent,
+                    track_bg,
+                } => {
+                    emit_knob_arc_quads(
+                        &mut recorder,
+                        *cx,
+                        *cy,
+                        *radius,
+                        *value_01,
+                        *bipolar,
+                        *accent,
+                        *track_bg,
+                    )?;
+                }
+                ProDrawCmd::Waveform {
+                    rect,
+                    peaks,
+                    fill_color,
+                    crest_color,
+                    zero_color,
+                } => {
+                    emit_waveform_quads(
+                        &mut recorder,
+                        clip_rect(*rect),
+                        peaks,
+                        *fill_color,
+                        *crest_color,
+                        *zero_color,
+                    )?;
+                }
+                ProDrawCmd::Icon { rect, color, .. } => {
+                    let clamped = clip_rect(*rect);
+                    if !clamped.is_empty() {
+                        let r = f32::from(clamped.w.min(clamped.h)) * 0.18;
+                        let stroke = (f32::from(clamped.w.min(clamped.h)) * 0.075).clamp(1.15, 2.0);
+                        emit_sdf_rect(&mut recorder, clamped, r, stroke, *color, *color)?;
+                    }
                 }
                 ProDrawCmd::Text {
                     rect,
@@ -1378,24 +2125,15 @@ impl Gles2PlanCompiler {
                     align,
                     ellipsis,
                 } => {
-                    let gq = emit_glyph_quads(
-                        &mut self.vbo_ring,
-                        *rect,
+                    emit_glyph_quads(
+                        &mut recorder,
+                        clip_rect(*rect),
                         text,
                         *color,
                         *style,
                         *align,
                         *ellipsis,
                     )?;
-                    quad_count += gq;
-                    glyph_quad_count += gq;
-                    push_draw_run(
-                        &mut draw_runs,
-                        ShaderKind::GlyphAtlas,
-                        [0.0; 4],
-                        start_vert,
-                        gq * 6,
-                    );
                 }
                 ProDrawCmd::Crosshair {
                     cx,
@@ -1403,53 +2141,100 @@ impl Gles2PlanCompiler {
                     radius,
                     color,
                 } => {
-                    let q = self.push_crosshair_quads(*cx, *cy, *radius, *color)?;
-                    quad_count += q;
-                    push_draw_run(
-                        &mut draw_runs,
-                        ShaderKind::Solid,
-                        [0.0; 4],
-                        start_vert,
-                        q * 6,
-                    );
+                    emit_crosshair_quads(&mut recorder, *cx, *cy, *radius, *color)?;
                 }
                 ProDrawCmd::BlitRgba { dst_rect, .. } => {
-                    let clamped = dst_rect.clamp_to_screen();
+                    let clamped = clip_rect(*dst_rect);
                     if !clamped.is_empty() {
-                        self.vbo_ring.push_quad_chunked(rect_quad(
+                        recorder.emit_image(rect_quad(
                             clamped,
                             ColorRgba8::rgb(255, 255, 255),
                             true,
-                        ));
-                        quad_count += 1;
-                        image_quad_count += 1;
-                        push_draw_run(
-                            &mut draw_runs,
-                            ShaderKind::RgbaImage,
-                            [0.0; 4],
-                            start_vert,
-                            6,
-                        );
+                        ))?;
                     }
                 }
-                // Complex analytic curves/arcs/waveforms/icons render via software-backed
-                // texture upload or SDF approximation; reserve bounding quad in Solid/Image pass
-                // when GPU-presenting, while SoftwareRasterizer executes exact analytic SDF.
-                ProDrawCmd::ArcAa { .. }
-                | ProDrawCmd::KnobArc { .. }
-                | ProDrawCmd::Waveform { .. }
-                | ProDrawCmd::Icon { .. }
-                | ProDrawCmd::DocumentIcon { .. }
-                | ProDrawCmd::ConsoleFader { .. }
-                | ProDrawCmd::LedMeter { .. }
-                | ProDrawCmd::MiniRingKnob { .. }
-                | ProDrawCmd::FooterSlider { .. }
-                | ProDrawCmd::PushClip { .. }
-                | ProDrawCmd::PopClip => {}
+                ProDrawCmd::DocumentIcon { rect, color } => {
+                    emit_document_icon_quads(&mut recorder, clip_rect(*rect), *color)?;
+                }
+                ProDrawCmd::ConsoleFader {
+                    rect,
+                    value_01,
+                    active,
+                } => {
+                    emit_console_fader_quads(&mut recorder, clip_rect(*rect), *value_01, *active)?;
+                }
+                ProDrawCmd::LedMeter {
+                    rect,
+                    level_01,
+                    peak_01,
+                    low_color,
+                    mid_color,
+                    high_color,
+                } => {
+                    emit_led_meter_quads(
+                        &mut recorder,
+                        clip_rect(*rect),
+                        *level_01,
+                        *peak_01,
+                        *low_color,
+                        *mid_color,
+                        *high_color,
+                    )?;
+                }
+                ProDrawCmd::MiniRingKnob {
+                    cx,
+                    cy,
+                    radius,
+                    value_01,
+                    bipolar,
+                    letter,
+                    active_arc,
+                    bg,
+                } => {
+                    emit_mini_ring_knob_quads(
+                        &mut recorder,
+                        *cx,
+                        *cy,
+                        *radius,
+                        *value_01,
+                        *bipolar,
+                        *letter,
+                        *active_arc,
+                        *bg,
+                    )?;
+                }
+                ProDrawCmd::FooterSlider {
+                    rect,
+                    value_01,
+                    bipolar,
+                    stepped_enum,
+                    active_color,
+                    track_color,
+                } => {
+                    emit_footer_slider_quads(
+                        &mut recorder,
+                        clip_rect(*rect),
+                        *value_01,
+                        *bipolar,
+                        *stepped_enum,
+                        *active_color,
+                        *track_color,
+                    )?;
+                }
+                ProDrawCmd::PushClip { .. } | ProDrawCmd::PopClip => {}
             }
         }
 
-        let (egl_damage_rects, full_swap) = build_egl_damage(damage, plan.full_redraw);
+        let BatchRecorder {
+            runs: draw_runs,
+            quad_count,
+            glyph_quad_count,
+            sdf_quad_count,
+            image_quad_count,
+            ..
+        } = recorder;
+        let chunks = self.vbo_ring.chunk_infos();
+        let slot_index = self.vbo_ring.active_slot();
         let vertex_count = quad_count * 6;
         let byte_len = self.vbo_ring.active_bytes().len();
 
@@ -1460,6 +2245,8 @@ impl Gles2PlanCompiler {
                 vertex_count,
                 quad_count,
                 byte_len,
+                chunks,
+                draw_runs: draw_runs.clone(),
                 scissor_rects: egl_damage_rects.clone(),
                 egl_damage_rects,
                 full_swap_fallback: full_swap,
@@ -1469,71 +2256,6 @@ impl Gles2PlanCompiler {
             sdf_quad_count,
             image_quad_count,
         })
-    }
-
-    fn push_stroke_rect_quads(
-        &mut self,
-        rect: RectI16,
-        color: ColorRgba8,
-        thickness: u8,
-    ) -> Result<usize, RenderError> {
-        let clamped = rect.clamp_to_screen();
-        if clamped.is_empty() {
-            return Ok(0);
-        }
-        let mut count = 0usize;
-        let t = u16::from(thickness.max(1)).min(clamped.w).min(clamped.h);
-        let top = RectI16::new(clamped.x, clamped.y, clamped.w, t);
-        self.vbo_ring
-            .push_quad_chunked(rect_quad(top, color, false));
-        count += 1;
-
-        let bot = RectI16::new(clamped.x, clamped.y + (clamped.h - t) as i16, clamped.w, t);
-        self.vbo_ring
-            .push_quad_chunked(rect_quad(bot, color, false));
-        count += 1;
-
-        let mid_h = clamped.h.saturating_sub(t.saturating_mul(2));
-        if mid_h > 0 {
-            let left = RectI16::new(clamped.x, clamped.y + t as i16, t, mid_h);
-            let right = RectI16::new(
-                clamped.x + (clamped.w - t) as i16,
-                clamped.y + t as i16,
-                t,
-                mid_h,
-            );
-            self.vbo_ring
-                .push_quad_chunked(rect_quad(left, color, false));
-            self.vbo_ring
-                .push_quad_chunked(rect_quad(right, color, false));
-            count += 2;
-        }
-        Ok(count)
-    }
-
-    fn push_crosshair_quads(
-        &mut self,
-        cx: i16,
-        cy: i16,
-        radius: u16,
-        color: ColorRgba8,
-    ) -> Result<usize, RenderError> {
-        let mut count = 0usize;
-        let r = i32::from(radius);
-        let span = (r.saturating_mul(2).saturating_add(1)).min(i32::from(SCREEN_W)) as u16;
-        let h_bar = RectI16::new((i32::from(cx) - r) as i16, cy - 1, span, 3).clamp_to_screen();
-        let v_bar = RectI16::new(cx - 1, (i32::from(cy) - r) as i16, 3, span).clamp_to_screen();
-        if !h_bar.is_empty() {
-            self.vbo_ring
-                .push_quad_chunked(rect_quad(h_bar, color, false));
-            count += 1;
-        }
-        if !v_bar.is_empty() {
-            self.vbo_ring
-                .push_quad_chunked(rect_quad(v_bar, color, false));
-            count += 1;
-        }
-        Ok(count)
     }
 }
 
@@ -1770,9 +2492,13 @@ impl Gles2Runtime {
 
     /// Submits a legacy `RenderPlan` with automatic `FrameDiff` skipping on idle frames.
     pub fn submit_plan(&mut self, plan: &RenderPlan) -> Result<Gles2FrameOutput, RenderError> {
+        let snapshot = self.diff.clone();
         let damage = self.diff.diff_render_plan(plan);
         if damage.is_empty() {
-            validate_plan_and_damage(plan, &[])?;
+            if let Err(err) = validate_plan_and_damage(plan, &[]) {
+                self.diff = snapshot;
+                return Err(err);
+            }
             self.idle_frames_skipped = self.idle_frames_skipped.saturating_add(1);
             return Ok(Gles2FrameOutput {
                 backend: self.active_backend,
@@ -1786,10 +2512,19 @@ impl Gles2Runtime {
         let batch = if self.active_backend == ActiveRenderBackend::SoftwareAa {
             None
         } else {
-            Some(self.compiler.compile(plan, damage.rects())?)
+            match self.compiler.compile(plan, damage.rects()) {
+                Ok(batch) => Some(batch),
+                Err(err) => {
+                    self.diff = snapshot;
+                    return Err(err);
+                }
+            }
         };
         if self.active_backend == ActiveRenderBackend::SoftwareAa {
-            self.software.submit(plan, damage.rects())?;
+            if let Err(err) = self.software.submit(plan, damage.rects()) {
+                self.diff = snapshot;
+                return Err(err);
+            }
         }
         self.frames_presented = self.frames_presented.saturating_add(1);
 
@@ -1807,9 +2542,13 @@ impl Gles2Runtime {
         &mut self,
         plan: &ProRenderPlan,
     ) -> Result<Gles2FrameOutput, RenderError> {
+        let snapshot = self.diff.clone();
         let damage = self.diff.diff_pro_plan(plan);
         if damage.is_empty() {
-            validate_pro_plan_and_damage(plan, &[])?;
+            if let Err(err) = validate_pro_plan_and_damage(plan, &[]) {
+                self.diff = snapshot;
+                return Err(err);
+            }
             self.idle_frames_skipped = self.idle_frames_skipped.saturating_add(1);
             return Ok(Gles2FrameOutput {
                 backend: self.active_backend,
@@ -1820,9 +2559,18 @@ impl Gles2Runtime {
             });
         }
 
-        let pro_batch = self.compiler.compile_pro(plan, damage.rects())?;
+        let pro_batch = match self.compiler.compile_pro(plan, damage.rects()) {
+            Ok(batch) => batch,
+            Err(err) => {
+                self.diff = snapshot;
+                return Err(err);
+            }
+        };
         if self.active_backend == ActiveRenderBackend::SoftwareAa {
-            self.software.submit_pro(plan, damage.rects())?;
+            if let Err(err) = self.software.submit_pro(plan, damage.rects()) {
+                self.diff = snapshot;
+                return Err(err);
+            }
         }
         self.frames_presented = self.frames_presented.saturating_add(1);
 

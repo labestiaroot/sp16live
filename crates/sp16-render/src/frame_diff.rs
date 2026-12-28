@@ -243,7 +243,8 @@ fn draw_cmd_bounds(cmd: &DrawCmd) -> RectI16 {
         | DrawCmd::LedMeter { rect, .. }
         | DrawCmd::FooterSlider { rect, .. } => rect.clamp_to_screen(),
         DrawCmd::DropShadow { rect, blur, .. } => {
-            let pad = (i32::from(*blur) * 14 + 9) / 10;
+            let blur = f32::from((*blur).min(64));
+            let pad = (blur * 1.25).ceil() as i32;
             let x0 = (i32::from(rect.x) - pad).clamp(0, i32::from(SCREEN_W));
             let y0 = (i32::from(rect.y) - pad).clamp(0, i32::from(SCREEN_H));
             let x1 = (rect.right() + pad).clamp(0, i32::from(SCREEN_W));

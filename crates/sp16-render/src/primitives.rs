@@ -36,7 +36,13 @@ impl RgbaFramebuffer {
 
     /// Creates a zero-initialized RGBA8 framebuffer of arbitrary dimensions `(width, height)`.
     pub fn new(width: u16, height: u16) -> Self {
-        let len = usize::from(width) * usize::from(height) * 4;
+        let len = usize::from(width)
+            .checked_mul(usize::from(height))
+            .and_then(|pixels| pixels.checked_mul(4));
+        let (width, height, len) = match len {
+            Some(len) => (width, height, len),
+            None => (0, 0, 0),
+        };
         Self {
             width,
             height,
