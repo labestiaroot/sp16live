@@ -8985,6 +8985,7 @@ mod tests {
                 sustain: 0.6,
                 release_ms: 200.0,
                 curve: 0.5,
+                ..AdsrConfig::default()
             },
         });
         model.dispatch(Command::SetTrackLfo {
@@ -8999,6 +9000,7 @@ mod tests {
                 depth: 0.5,
                 dest: LfoDest::Cutoff,
                 phase_deg: 90,
+                ..LfoConfig::default()
             },
         });
         model.dispatch(Command::SetTrackModSlot {
@@ -9253,6 +9255,7 @@ mod tests {
                 sustain: 0.9,
                 release_ms: 40.0,
                 curve: -0.3,
+                ..AdsrConfig::default()
             },
         });
         model.dispatch(Command::SetTrackLfo {

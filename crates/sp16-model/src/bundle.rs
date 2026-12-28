@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use sp16_core::{RackId, TrackId, XyFxParams, XyFxTarget, PATTERN_COUNT, RACK_COUNT, TRACK_COUNT};
+use sp16_core::{
+    LockSlot, RackId, TrackId, XyFxParams, XyFxTarget, PATTERN_COUNT, RACK_COUNT, TRACK_COUNT,
+};
 
 use crate::arranger::{
     ArrangerSection, ArrangerState, MAX_ARRANGER_SECTIONS, MAX_SECTION_BARS, MIN_SECTION_BARS,
@@ -32,18 +34,19 @@ use crate::clap::{
 use crate::hash::{crc32c, sha256, sha256_hex, Crc32cHasher};
 use crate::pioneer_prj::{LaunchMode, PRJ_MAX_INFLATE_BYTES};
 use crate::project::{
-    bus_vol_u8_to_linear, finite_clamp, linear_to_bus_vol_u8, AdsrConfig, FxDescriptorId,
-    FxSlotState, FxSlotTarget, GlobalBusesModel, LfoConfig, LfoDest, LfoMode, LfoShape, MixerLevel,
-    ModMatrixSlot, ModSource, OfflineRenderConfig, OutputRoute, PatternLaunchScope, RackModel,
-    RenderBitDepth, RenderMode, RenderTailMode, StepData, StepKind, TouchStripConfig,
-    TouchStripMode, TouchStripTarget, TrackModel, TrackPatternData, TrigCondition,
-    DEFAULT_FX_PARAM, DEFAULT_PAN, DEFAULT_PATTERN_LENGTH, DEFAULT_PROJECT_NAME, DEFAULT_SEND,
-    DEFAULT_SOURCE_BPM_X100, DEFAULT_STRETCH_RATIO, DEFAULT_VOLUME, FX_PARAM_COUNT,
-    MASTER_FX_SLOT_COUNT, MAX_BUS_VOL, MAX_CHOKE_GROUP, MAX_PAN, MAX_PATTERN_INDEX,
-    MAX_PATTERN_LENGTH, MAX_SEND, MAX_STRETCH_RATIO, MAX_VOLUME, MIN_PAN, MIN_PATTERN_LENGTH,
-    MIN_SEND, MIN_STRETCH_RATIO, MIN_VOLUME, MOD_MATRIX_SLOT_COUNT, MOTION_LANE_COUNT, PLOCK_COUNT,
-    RACK_FX_SLOT_COUNT, SEND_FX_SLOT_COUNT, STEPS_PER_PATTERN, TOUCH_STRIP_USER_TARGET_COUNT,
-    TRACK_FX_SLOT_COUNT,
+    bus_vol_u8_to_linear, finite_clamp, linear_to_bus_vol_u8, AdsrConfig, AfsSettings,
+    FxDescriptorId, FxSlotState, FxSlotTarget, GlobalBusesModel, LfoConfig, LfoDest, LfoMode,
+    LfoShape, MixerLevel, ModMatrixSlot, ModSource, ModelStepLock, MuteMode, OfflineRenderConfig,
+    OutputRoute, PatternLaunchScope, PluginInstrumentConfig, RackModel, RenderBitDepth, RenderMode,
+    RenderTailMode, SampleRef, ScaleAssignConfig, SliceSettings, StepData, StepKind,
+    TouchStripConfig, TouchStripMode, TouchStripTarget, TrackModel, TrackPatternData,
+    TrackSeqSettings, TrigCondition, DEFAULT_FX_PARAM, DEFAULT_PAN, DEFAULT_PATTERN_LENGTH,
+    DEFAULT_PROJECT_NAME, DEFAULT_SEND, DEFAULT_SOURCE_BPM_X100, DEFAULT_STRETCH_RATIO,
+    DEFAULT_VOLUME, FX_PARAM_COUNT, MASTER_FX_SLOT_COUNT, MAX_BUS_VOL, MAX_CHOKE_GROUP, MAX_PAN,
+    MAX_PATTERN_INDEX, MAX_PATTERN_LENGTH, MAX_SEND, MAX_STRETCH_RATIO, MAX_VOLUME, MIN_PAN,
+    MIN_PATTERN_LENGTH, MIN_SEND, MIN_STRETCH_RATIO, MIN_VOLUME, MOD_MATRIX_SLOT_COUNT,
+    MOTION_LANE_COUNT, PLOCK_COUNT, RACK_FX_SLOT_COUNT, SEND_FX_SLOT_COUNT, STEPS_PER_PATTERN,
+    TOUCH_STRIP_USER_TARGET_COUNT, TRACK_FX_SLOT_COUNT,
 };
 use crate::prophet6::{
     Prophet6CalState, Prophet6Owner, Prophet6State, DEFAULT_PROPHET6_CUTOFF,
@@ -2503,6 +2506,16 @@ pub(crate) struct DecodedProjectData {
     pub scale_chord: ScaleChordConfig,
     pub midi_profile: MidiControllerProfile,
     pub pro_dj_link: ProDjLinkConfig,
+    pub afs: AfsSettings,
+    pub soft_limiter: bool,
+    pub play_arrangement: bool,
+    pub pattern_quantize: u8,
+    pub pad_quantize: u8,
+    pub rec_quantize: u8,
+    pub pad_starts_sequence: bool,
+    pub headphone_volume: f32,
+    pub monitor_volume: f32,
+    pub sample_pool: Vec<SampleRef>,
     pub offline_render: OfflineRenderConfig,
     pub unknown_fields: Vec<(String, CborValue)>,
     pub source_prj_bytes: Option<Vec<u8>>,
@@ -3448,6 +3461,101 @@ fn encode_project_cbor(model: &AppModel) -> Result<Vec<u8>, BundleError> {
         ));
     }
 
+    // B2-12 project settings (always encoded for deterministic roundtrip).
+    fields.push((
+        CborValue::Text("afs".to_owned()),
+        CborValue::Map(vec![
+            (
+                CborValue::Text("enabled".to_owned()),
+                CborValue::Bool(model.afs().enabled),
+            ),
+            (
+                CborValue::Text("route_mode".to_owned()),
+                CborValue::Unsigned(u64::from(model.afs().route_mode)),
+            ),
+            (
+                CborValue::Text("send_mode".to_owned()),
+                CborValue::Unsigned(u64::from(model.afs().send_mode)),
+            ),
+            (
+                CborValue::Text("send_track".to_owned()),
+                CborValue::from_i64(i64::from(model.afs().send_track)),
+            ),
+            (
+                CborValue::Text("target_kind".to_owned()),
+                CborValue::Unsigned(u64::from(model.afs().target_kind)),
+            ),
+            (
+                CborValue::Text("target_rack".to_owned()),
+                CborValue::Unsigned(u64::from(model.afs().target_rack)),
+            ),
+        ]),
+    ));
+    if model.soft_limiter() {
+        fields.push((
+            CborValue::Text("soft_limiter".to_owned()),
+            CborValue::Bool(true),
+        ));
+    }
+    if model.play_arrangement() {
+        fields.push((
+            CborValue::Text("play_arrangement".to_owned()),
+            CborValue::Bool(true),
+        ));
+    }
+    fields.push((
+        CborValue::Text("pattern_quantize".to_owned()),
+        CborValue::Unsigned(u64::from(model.pattern_quantize())),
+    ));
+    fields.push((
+        CborValue::Text("pad_quantize".to_owned()),
+        CborValue::Unsigned(u64::from(model.pad_quantize())),
+    ));
+    fields.push((
+        CborValue::Text("rec_quantize".to_owned()),
+        CborValue::Unsigned(u64::from(model.rec_quantize())),
+    ));
+    if model.pad_starts_sequence() {
+        fields.push((
+            CborValue::Text("pad_starts_sequence".to_owned()),
+            CborValue::Bool(true),
+        ));
+    }
+    fields.push((
+        CborValue::Text("headphone_volume".to_owned()),
+        CborValue::Float64(f64::from(model.headphone_volume())),
+    ));
+    fields.push((
+        CborValue::Text("monitor_volume".to_owned()),
+        CborValue::Float64(f64::from(model.monitor_volume())),
+    ));
+    if !model.sample_pool().is_empty() {
+        let arr: Vec<CborValue> = model
+            .sample_pool()
+            .iter()
+            .map(|s| {
+                CborValue::Map(vec![
+                    (
+                        CborValue::Text("id".to_owned()),
+                        CborValue::Text(s.id.clone()),
+                    ),
+                    (
+                        CborValue::Text("path".to_owned()),
+                        CborValue::Text(s.path.clone()),
+                    ),
+                    (
+                        CborValue::Text("name".to_owned()),
+                        CborValue::Text(s.name.clone()),
+                    ),
+                ])
+            })
+            .collect();
+        fields.push((
+            CborValue::Text("sample_pool".to_owned()),
+            CborValue::Array(arr),
+        ));
+    }
+
     // Preserve forward-compatible unknown CBOR keys without colliding with known keys.
     for (k, v) in model
         .unknown_project_fields()
@@ -4061,6 +4169,16 @@ fn decode_project_cbor_with_dir(
     let mut scale_chord = ScaleChordConfig::new();
     let mut midi_profile = MidiControllerProfile::default();
     let mut pro_dj_link = ProDjLinkConfig::new();
+    let mut afs = AfsSettings::new();
+    let mut soft_limiter = false;
+    let mut play_arrangement = false;
+    let mut pattern_quantize = 0u8;
+    let mut pad_quantize = 1u8;
+    let mut rec_quantize = 0u8;
+    let mut pad_starts_sequence = false;
+    let mut headphone_volume = 1.0f32;
+    let mut monitor_volume = 1.0f32;
+    let mut sample_pool: Vec<SampleRef> = Vec::new();
     let mut offline_render = OfflineRenderConfig::new();
     let mut unknown_fields: Vec<(String, CborValue)> = Vec::new();
     let mut unknown = 0usize;
@@ -4248,6 +4366,93 @@ fn decode_project_cbor_with_dir(
             "offline_render" => {
                 offline_render = decode_offline_render_cbor(v)?;
             }
+            "afs" => {
+                if v.as_map().is_some() {
+                    if let Some(b) = v.map_get_text("enabled").and_then(CborValue::as_bool) {
+                        afs.enabled = b;
+                    }
+                    if let Some(u) = v.map_get_text("route_mode").and_then(CborValue::as_u64) {
+                        afs.route_mode = u as u8;
+                    }
+                    if let Some(u) = v.map_get_text("send_mode").and_then(CborValue::as_u64) {
+                        afs.send_mode = u as u8;
+                    }
+                    if let Some(i) = v.map_get_text("send_track").and_then(CborValue::as_i64) {
+                        afs.send_track = i as i8;
+                    }
+                    if let Some(u) = v.map_get_text("target_kind").and_then(CborValue::as_u64) {
+                        afs.target_kind = u as u8;
+                    }
+                    if let Some(u) = v.map_get_text("target_rack").and_then(CborValue::as_u64) {
+                        afs.target_rack = u as u8;
+                    }
+                }
+                let _ = k;
+            }
+            "soft_limiter" => {
+                if let Some(b) = v.as_bool() {
+                    soft_limiter = b;
+                }
+            }
+            "play_arrangement" => {
+                if let Some(b) = v.as_bool() {
+                    play_arrangement = b;
+                }
+            }
+            "pattern_quantize" => {
+                if let Some(u) = v.as_u64() {
+                    pattern_quantize = u as u8;
+                }
+            }
+            "pad_quantize" => {
+                if let Some(u) = v.as_u64() {
+                    pad_quantize = u as u8;
+                }
+            }
+            "rec_quantize" => {
+                if let Some(u) = v.as_u64() {
+                    rec_quantize = u as u8;
+                }
+            }
+            "pad_starts_sequence" => {
+                if let Some(b) = v.as_bool() {
+                    pad_starts_sequence = b;
+                }
+            }
+            "headphone_volume" => {
+                if let Some(f) = v.as_f64() {
+                    headphone_volume = f as f32;
+                }
+            }
+            "monitor_volume" => {
+                if let Some(f) = v.as_f64() {
+                    monitor_volume = f as f32;
+                }
+            }
+            "sample_pool" => {
+                if let Some(arr) = v.as_array() {
+                    for item in arr {
+                        if item.as_map().is_some() {
+                            let id = item
+                                .map_get_text("id")
+                                .and_then(CborValue::as_text)
+                                .unwrap_or("")
+                                .to_owned();
+                            let path = item
+                                .map_get_text("path")
+                                .and_then(CborValue::as_text)
+                                .unwrap_or("")
+                                .to_owned();
+                            let name = item
+                                .map_get_text("name")
+                                .and_then(CborValue::as_text)
+                                .unwrap_or("")
+                                .to_owned();
+                            sample_pool.push(SampleRef { id, path, name });
+                        }
+                    }
+                }
+            }
             _ => {
                 unknown = unknown.saturating_add(1);
                 if unknown > MAX_UNKNOWN_BUNDLE_FIELDS {
@@ -4312,10 +4517,45 @@ fn decode_project_cbor_with_dir(
         scale_chord,
         midi_profile,
         pro_dj_link,
+        afs,
+        soft_limiter,
+        play_arrangement,
+        pattern_quantize,
+        pad_quantize,
+        rec_quantize,
+        pad_starts_sequence,
+        headphone_volume,
+        monitor_volume,
+        sample_pool,
         offline_render,
         unknown_fields,
         source_prj_bytes: None,
     })
+}
+
+fn encode_scale_assign_cbor(v: ScaleAssignConfig) -> CborValue {
+    CborValue::Map(vec![
+        (
+            CborValue::Text("scale_type".to_owned()),
+            CborValue::Unsigned(u64::from(v.scale_type)),
+        ),
+        (
+            CborValue::Text("key_shift".to_owned()),
+            CborValue::from_i64(i64::from(v.key_shift)),
+        ),
+        (
+            CborValue::Text("window_offset".to_owned()),
+            CborValue::from_i64(i64::from(v.window_offset)),
+        ),
+        (
+            CborValue::Text("position".to_owned()),
+            CborValue::Unsigned(u64::from(v.position)),
+        ),
+        (
+            CborValue::Text("root_note".to_owned()),
+            CborValue::Unsigned(u64::from(v.root_note)),
+        ),
+    ])
 }
 
 fn encode_track_cbor(track_idx: usize, track: &TrackModel, active_pattern: u8) -> CborValue {
@@ -4494,13 +4734,55 @@ fn encode_track_cbor(track_idx: usize, track: &TrackModel, active_pattern: u8) -
     if track.adsr != AdsrConfig::new() {
         fields.push((
             CborValue::Text("adsr".to_owned()),
-            CborValue::Array(vec![
-                CborValue::Float64(f64::from(track.adsr.attack_ms)),
-                CborValue::Float64(f64::from(track.adsr.hold_ms)),
-                CborValue::Float64(f64::from(track.adsr.decay_ms)),
-                CborValue::Float64(f64::from(track.adsr.sustain)),
-                CborValue::Float64(f64::from(track.adsr.release_ms)),
-                CborValue::Float64(f64::from(track.adsr.curve)),
+            CborValue::Map(vec![
+                (
+                    CborValue::Text("attack_ms".to_owned()),
+                    CborValue::Float64(f64::from(track.adsr.attack_ms)),
+                ),
+                (
+                    CborValue::Text("hold_ms".to_owned()),
+                    CborValue::Float64(f64::from(track.adsr.hold_ms)),
+                ),
+                (
+                    CborValue::Text("decay_ms".to_owned()),
+                    CborValue::Float64(f64::from(track.adsr.decay_ms)),
+                ),
+                (
+                    CborValue::Text("sustain".to_owned()),
+                    CborValue::Float64(f64::from(track.adsr.sustain)),
+                ),
+                (
+                    CborValue::Text("release_ms".to_owned()),
+                    CborValue::Float64(f64::from(track.adsr.release_ms)),
+                ),
+                (
+                    CborValue::Text("curve".to_owned()),
+                    CborValue::Float64(f64::from(track.adsr.curve)),
+                ),
+                (
+                    CborValue::Text("velocity_sensitive".to_owned()),
+                    CborValue::Bool(track.adsr.velocity_sensitive),
+                ),
+                (
+                    CborValue::Text("retrigger".to_owned()),
+                    CborValue::Bool(track.adsr.retrigger),
+                ),
+                (
+                    CborValue::Text("attack_curve".to_owned()),
+                    CborValue::Float64(f64::from(track.adsr.attack_curve)),
+                ),
+                (
+                    CborValue::Text("release_curve".to_owned()),
+                    CborValue::Float64(f64::from(track.adsr.release_curve)),
+                ),
+                (
+                    CborValue::Text("tempo_sync".to_owned()),
+                    CborValue::Bool(track.adsr.tempo_sync),
+                ),
+                (
+                    CborValue::Text("bypass".to_owned()),
+                    CborValue::Bool(track.adsr.bypass),
+                ),
             ]),
         ));
     }
@@ -4539,6 +4821,33 @@ fn encode_track_cbor(track_idx: usize, track: &TrackModel, active_pattern: u8) -
                 (
                     CborValue::Text("phase_deg".to_owned()),
                     CborValue::Unsigned(u64::from(track.lfo.phase_deg)),
+                ),
+                (
+                    CborValue::Text("extra_targets".to_owned()),
+                    CborValue::Array(
+                        track
+                            .lfo
+                            .extra_targets
+                            .iter()
+                            .map(|&x| CborValue::Unsigned(u64::from(x)))
+                            .collect(),
+                    ),
+                ),
+                (
+                    CborValue::Text("trigger_on".to_owned()),
+                    CborValue::Bool(track.lfo.trigger_on),
+                ),
+                (
+                    CborValue::Text("random_seed_count".to_owned()),
+                    CborValue::Unsigned(u64::from(track.lfo.random_seed_count)),
+                ),
+                (
+                    CborValue::Text("bypass".to_owned()),
+                    CborValue::Bool(track.lfo.bypass),
+                ),
+                (
+                    CborValue::Text("sync_table".to_owned()),
+                    CborValue::Unsigned(u64::from(track.lfo.sync_table)),
                 ),
             ]),
         ));
@@ -4610,7 +4919,202 @@ fn encode_track_cbor(track_idx: usize, track: &TrackModel, active_pattern: u8) -
                             .collect(),
                     ),
                 ),
+                (
+                    CborValue::Text("notes".to_owned()),
+                    CborValue::Array(
+                        track
+                            .midi_track
+                            .notes
+                            .iter()
+                            .map(|&n| CborValue::Unsigned(u64::from(n)))
+                            .collect(),
+                    ),
+                ),
+                (
+                    CborValue::Text("velocity".to_owned()),
+                    CborValue::Unsigned(u64::from(track.midi_track.velocity)),
+                ),
+                (
+                    CborValue::Text("note_length".to_owned()),
+                    CborValue::Unsigned(u64::from(track.midi_track.note_length)),
+                ),
+                (
+                    CborValue::Text("note_bypass".to_owned()),
+                    CborValue::Bool(track.midi_track.note_bypass),
+                ),
+                (
+                    CborValue::Text("pitch_bend".to_owned()),
+                    CborValue::from_i64(i64::from(track.midi_track.pitch_bend)),
+                ),
+                (
+                    CborValue::Text("aftertouch".to_owned()),
+                    CborValue::Unsigned(u64::from(track.midi_track.aftertouch)),
+                ),
+                (
+                    CborValue::Text("cc_bank2".to_owned()),
+                    CborValue::Array(
+                        track
+                            .midi_track
+                            .cc_bank2
+                            .iter()
+                            .map(|&c| CborValue::Unsigned(u64::from(c)))
+                            .collect(),
+                    ),
+                ),
             ]),
+        ));
+    }
+
+    // B2-02.. track settings
+    if track.seq_settings != TrackSeqSettings::new() {
+        fields.push((
+            CborValue::Text("seq_settings".to_owned()),
+            CborValue::Map(vec![
+                (
+                    CborValue::Text("retrigger_count".to_owned()),
+                    CborValue::Unsigned(u64::from(track.seq_settings.retrigger_count)),
+                ),
+                (
+                    CborValue::Text("retrigger_speed_idx".to_owned()),
+                    CborValue::Unsigned(u64::from(track.seq_settings.retrigger_speed_idx)),
+                ),
+                (
+                    CborValue::Text("offset".to_owned()),
+                    CborValue::from_i64(i64::from(track.seq_settings.offset)),
+                ),
+                (
+                    CborValue::Text("step_shift_area".to_owned()),
+                    CborValue::Unsigned(u64::from(track.seq_settings.step_shift_area)),
+                ),
+                (
+                    CborValue::Text("transpose".to_owned()),
+                    CborValue::from_i64(i64::from(track.seq_settings.transpose)),
+                ),
+                (
+                    CborValue::Text("step_prob".to_owned()),
+                    CborValue::Unsigned(u64::from(track.seq_settings.step_prob)),
+                ),
+                (
+                    CborValue::Text("step_mute".to_owned()),
+                    CborValue::Bool(track.seq_settings.step_mute),
+                ),
+            ]),
+        ));
+    }
+    if track.slice_settings != SliceSettings::new() {
+        fields.push((
+            CborValue::Text("slice_settings".to_owned()),
+            CborValue::Map(vec![
+                (
+                    CborValue::Text("grid_count".to_owned()),
+                    CborValue::Unsigned(u64::from(track.slice_settings.grid_count)),
+                ),
+                (
+                    CborValue::Text("window_offset".to_owned()),
+                    CborValue::from_i64(i64::from(track.slice_settings.window_offset)),
+                ),
+                (
+                    CborValue::Text("colour_scheme".to_owned()),
+                    CborValue::Unsigned(u64::from(track.slice_settings.colour_scheme)),
+                ),
+            ]),
+        ));
+    }
+    if track.pad_scale != ScaleAssignConfig::new() {
+        fields.push((
+            CborValue::Text("pad_scale".to_owned()),
+            encode_scale_assign_cbor(track.pad_scale),
+        ));
+    }
+    if track.midi_scale != ScaleAssignConfig::new() {
+        fields.push((
+            CborValue::Text("midi_scale".to_owned()),
+            encode_scale_assign_cbor(track.midi_scale),
+        ));
+    }
+    if track.send_a_pre_fader {
+        fields.push((
+            CborValue::Text("send_a_pre_fader".to_owned()),
+            CborValue::Bool(true),
+        ));
+    }
+    if track.send_b_pre_fader {
+        fields.push((
+            CborValue::Text("send_b_pre_fader".to_owned()),
+            CborValue::Bool(true),
+        ));
+    }
+    if track.send_channel != 0 {
+        fields.push((
+            CborValue::Text("send_channel".to_owned()),
+            CborValue::Unsigned(u64::from(track.send_channel)),
+        ));
+    }
+    if let Some(pi) = &track.plugin_instrument {
+        fields.push((
+            CborValue::Text("plugin_instrument".to_owned()),
+            CborValue::Map(vec![
+                (
+                    CborValue::Text("id".to_owned()),
+                    CborValue::Text(pi.id.clone()),
+                ),
+                (
+                    CborValue::Text("name".to_owned()),
+                    CborValue::Text(pi.name.clone()),
+                ),
+                (
+                    CborValue::Text("state".to_owned()),
+                    CborValue::Text(pi.state.clone()),
+                ),
+                (
+                    CborValue::Text("bypass".to_owned()),
+                    CborValue::Bool(pi.bypass),
+                ),
+                (
+                    CborValue::Text("preset".to_owned()),
+                    CborValue::Text(pi.preset.clone()),
+                ),
+            ]),
+        ));
+    }
+    if track.motion_rec {
+        fields.push((
+            CborValue::Text("motion_rec".to_owned()),
+            CborValue::Bool(true),
+        ));
+    }
+    if track.mute_mode != MuteMode::Sound {
+        fields.push((
+            CborValue::Text("mute_mode".to_owned()),
+            CborValue::Unsigned(if matches!(track.mute_mode, MuteMode::Steps) {
+                1
+            } else {
+                0
+            }),
+        ));
+    }
+    if track.colour != 0 {
+        fields.push((
+            CborValue::Text("colour".to_owned()),
+            CborValue::Unsigned(u64::from(track.colour)),
+        ));
+    }
+    if track.category != 0 {
+        fields.push((
+            CborValue::Text("category".to_owned()),
+            CborValue::Unsigned(u64::from(track.category)),
+        ));
+    }
+    if track.input_source != 0 {
+        fields.push((
+            CborValue::Text("input_source".to_owned()),
+            CborValue::Unsigned(u64::from(track.input_source)),
+        ));
+    }
+    if track.thru_bypass {
+        fields.push((
+            CborValue::Text("thru_bypass".to_owned()),
+            CborValue::Bool(true),
         ));
     }
 
@@ -4729,6 +5233,36 @@ fn encode_track_pattern_cbor(pat_idx: u8, pat: &TrackPatternData) -> CborValue {
             CborValue::Array(motion_arr),
         ));
     }
+    if !pat.step_locks.is_empty() {
+        let locks: Vec<CborValue> = pat
+            .step_locks
+            .iter()
+            .map(|l| {
+                CborValue::Map(vec![
+                    (
+                        CborValue::Text("step".to_owned()),
+                        CborValue::Unsigned(u64::from(l.step)),
+                    ),
+                    (
+                        CborValue::Text("slot".to_owned()),
+                        CborValue::Unsigned(u64::from(l.slot as u16)),
+                    ),
+                    (
+                        CborValue::Text("value".to_owned()),
+                        CborValue::Float64(f64::from(l.value)),
+                    ),
+                    (
+                        CborValue::Text("change".to_owned()),
+                        CborValue::Unsigned(u64::from(l.change as u8)),
+                    ),
+                ])
+            })
+            .collect();
+        map.push((
+            CborValue::Text("step_locks".to_owned()),
+            CborValue::Array(locks),
+        ));
+    }
     CborValue::Map(map)
 }
 
@@ -4827,7 +5361,61 @@ fn decode_track_pattern_cbor(val: &CborValue) -> Option<(u8, TrackPatternData)> 
             }
         }
     }
+    if let Some(locks) = val.map_get_text("step_locks").and_then(CborValue::as_array) {
+        for item in locks {
+            let Some(step) = item.map_get_text("step").and_then(CborValue::as_u64) else {
+                continue;
+            };
+            let Some(slot_u) = item.map_get_text("slot").and_then(CborValue::as_u64) else {
+                continue;
+            };
+            let value = item
+                .map_get_text("value")
+                .and_then(CborValue::as_f64)
+                .unwrap_or(0.0) as f32;
+            let change = item
+                .map_get_text("change")
+                .and_then(CborValue::as_u64)
+                .unwrap_or(0) as u8;
+            let Ok(step_u8) = u8::try_from(step) else {
+                continue;
+            };
+            let Some(slot) = LockSlot::from_index(slot_u as usize) else {
+                continue;
+            };
+            let lock = ModelStepLock {
+                step: step_u8,
+                slot,
+                value,
+                change: sp16_seq::LockChange::from_u8(change),
+            };
+            pat.set_step_lock(lock);
+        }
+    }
     Some((u8::try_from(idx).ok()?, pat))
+}
+
+fn decode_scale_assign_cbor(val: &CborValue) -> ScaleAssignConfig {
+    let mut out = ScaleAssignConfig::new();
+    if let Some(u) = val.map_get_text("scale_type").and_then(CborValue::as_u64) {
+        out.scale_type = u as u8;
+    }
+    if let Some(i) = val.map_get_text("key_shift").and_then(CborValue::as_i64) {
+        out.key_shift = i as i8;
+    }
+    if let Some(i) = val
+        .map_get_text("window_offset")
+        .and_then(CborValue::as_i64)
+    {
+        out.window_offset = i as i8;
+    }
+    if let Some(u) = val.map_get_text("position").and_then(CborValue::as_u64) {
+        out.position = u as u8;
+    }
+    if let Some(u) = val.map_get_text("root_note").and_then(CborValue::as_u64) {
+        out.root_note = u as u8;
+    }
+    out
 }
 
 fn decode_track_cbor(expected_idx: usize, val: &CborValue) -> Result<TrackModel, BundleError> {
@@ -5051,9 +5639,9 @@ fn decode_track_cbor(expected_idx: usize, val: &CborValue) -> Result<TrackModel,
                 base.sampler_sinc16 = b;
             }
             "adsr" => {
+                let mut adsr = AdsrConfig::new();
                 if let Some(arr) = v.as_array() {
                     if arr.len() >= 6 {
-                        let mut adsr = AdsrConfig::new();
                         if let Some(f) = arr[0].as_f64() {
                             adsr.attack_ms = f as f32;
                         }
@@ -5072,9 +5660,69 @@ fn decode_track_cbor(expected_idx: usize, val: &CborValue) -> Result<TrackModel,
                         if let Some(f) = arr[5].as_f64() {
                             adsr.curve = f as f32;
                         }
-                        base.adsr = adsr.sanitized();
+                        if arr.len() >= 12 {
+                            if let Some(b) = arr[6].as_bool() {
+                                adsr.velocity_sensitive = b;
+                            }
+                            if let Some(b) = arr[7].as_bool() {
+                                adsr.retrigger = b;
+                            }
+                            if let Some(f) = arr[8].as_f64() {
+                                adsr.attack_curve = f as f32;
+                            }
+                            if let Some(f) = arr[9].as_f64() {
+                                adsr.release_curve = f as f32;
+                            }
+                            if let Some(b) = arr[10].as_bool() {
+                                adsr.tempo_sync = b;
+                            }
+                            if let Some(b) = arr[11].as_bool() {
+                                adsr.bypass = b;
+                            }
+                        }
+                    }
+                } else if v.as_map().is_some() {
+                    if let Some(f) = v.map_get_text("attack_ms").and_then(CborValue::as_f64) {
+                        adsr.attack_ms = f as f32;
+                    }
+                    if let Some(f) = v.map_get_text("hold_ms").and_then(CborValue::as_f64) {
+                        adsr.hold_ms = f as f32;
+                    }
+                    if let Some(f) = v.map_get_text("decay_ms").and_then(CborValue::as_f64) {
+                        adsr.decay_ms = f as f32;
+                    }
+                    if let Some(f) = v.map_get_text("sustain").and_then(CborValue::as_f64) {
+                        adsr.sustain = f as f32;
+                    }
+                    if let Some(f) = v.map_get_text("release_ms").and_then(CborValue::as_f64) {
+                        adsr.release_ms = f as f32;
+                    }
+                    if let Some(f) = v.map_get_text("curve").and_then(CborValue::as_f64) {
+                        adsr.curve = f as f32;
+                    }
+                    if let Some(b) = v
+                        .map_get_text("velocity_sensitive")
+                        .and_then(CborValue::as_bool)
+                    {
+                        adsr.velocity_sensitive = b;
+                    }
+                    if let Some(b) = v.map_get_text("retrigger").and_then(CborValue::as_bool) {
+                        adsr.retrigger = b;
+                    }
+                    if let Some(f) = v.map_get_text("attack_curve").and_then(CborValue::as_f64) {
+                        adsr.attack_curve = f as f32;
+                    }
+                    if let Some(f) = v.map_get_text("release_curve").and_then(CborValue::as_f64) {
+                        adsr.release_curve = f as f32;
+                    }
+                    if let Some(b) = v.map_get_text("tempo_sync").and_then(CborValue::as_bool) {
+                        adsr.tempo_sync = b;
+                    }
+                    if let Some(b) = v.map_get_text("bypass").and_then(CborValue::as_bool) {
+                        adsr.bypass = b;
                     }
                 }
+                base.adsr = adsr.sanitized();
             }
             "lfo" => {
                 let mut lfo = LfoConfig::new();
@@ -5102,6 +5750,31 @@ fn decode_track_cbor(expected_idx: usize, val: &CborValue) -> Result<TrackModel,
                 if let Some(u) = v.map_get_text("phase_deg").and_then(CborValue::as_u64) {
                     lfo.phase_deg = (u % 360) as u16;
                 }
+                if let Some(arr) = v
+                    .map_get_text("extra_targets")
+                    .and_then(CborValue::as_array)
+                {
+                    for (i, item) in arr.iter().take(3).enumerate() {
+                        if let Some(u) = item.as_u64() {
+                            lfo.extra_targets[i] = u as u8;
+                        }
+                    }
+                }
+                if let Some(b) = v.map_get_text("trigger_on").and_then(CborValue::as_bool) {
+                    lfo.trigger_on = b;
+                }
+                if let Some(u) = v
+                    .map_get_text("random_seed_count")
+                    .and_then(CborValue::as_u64)
+                {
+                    lfo.random_seed_count = u as u8;
+                }
+                if let Some(b) = v.map_get_text("bypass").and_then(CborValue::as_bool) {
+                    lfo.bypass = b;
+                }
+                if let Some(u) = v.map_get_text("sync_table").and_then(CborValue::as_u64) {
+                    lfo.sync_table = u as u8;
+                }
                 base.lfo = lfo.sanitized();
             }
             "mod_matrix" => {
@@ -5125,6 +5798,127 @@ fn decode_track_cbor(expected_idx: usize, val: &CborValue) -> Result<TrackModel,
                     }
                 }
             }
+            "seq_settings" => {
+                let mut ss = TrackSeqSettings::new();
+                if let Some(u) = v
+                    .map_get_text("retrigger_count")
+                    .and_then(CborValue::as_u64)
+                {
+                    ss.retrigger_count = u as u8;
+                }
+                if let Some(u) = v
+                    .map_get_text("retrigger_speed_idx")
+                    .and_then(CborValue::as_u64)
+                {
+                    ss.retrigger_speed_idx = u as u8;
+                }
+                if let Some(i) = v.map_get_text("offset").and_then(CborValue::as_i64) {
+                    ss.offset = i as i8;
+                }
+                if let Some(u) = v
+                    .map_get_text("step_shift_area")
+                    .and_then(CborValue::as_u64)
+                {
+                    ss.step_shift_area = u as u8;
+                }
+                if let Some(i) = v.map_get_text("transpose").and_then(CborValue::as_i64) {
+                    ss.transpose = i as i8;
+                }
+                if let Some(u) = v.map_get_text("step_prob").and_then(CborValue::as_u64) {
+                    ss.step_prob = u as u8;
+                }
+                if let Some(b) = v.map_get_text("step_mute").and_then(CborValue::as_bool) {
+                    ss.step_mute = b;
+                }
+                base.seq_settings = ss;
+            }
+            "slice_settings" => {
+                let mut sl = SliceSettings::new();
+                if let Some(u) = v.map_get_text("grid_count").and_then(CborValue::as_u64) {
+                    sl.grid_count = u as u8;
+                }
+                if let Some(i) = v.map_get_text("window_offset").and_then(CborValue::as_i64) {
+                    sl.window_offset = i as i32;
+                }
+                if let Some(u) = v.map_get_text("colour_scheme").and_then(CborValue::as_u64) {
+                    sl.colour_scheme = u as u8;
+                }
+                base.slice_settings = sl;
+            }
+            "pad_scale" => {
+                base.pad_scale = decode_scale_assign_cbor(v);
+            }
+            "midi_scale" => {
+                base.midi_scale = decode_scale_assign_cbor(v);
+            }
+            "send_a_pre_fader" => {
+                if let Some(b) = v.as_bool() {
+                    base.send_a_pre_fader = b;
+                }
+            }
+            "send_b_pre_fader" => {
+                if let Some(b) = v.as_bool() {
+                    base.send_b_pre_fader = b;
+                }
+            }
+            "send_channel" => {
+                if let Some(u) = v.as_u64() {
+                    base.send_channel = u as u8;
+                }
+            }
+            "plugin_instrument" => {
+                let mut pi = PluginInstrumentConfig::default();
+                if let Some(s) = v.map_get_text("id").and_then(CborValue::as_text) {
+                    pi.id = s.to_owned();
+                }
+                if let Some(s) = v.map_get_text("name").and_then(CborValue::as_text) {
+                    pi.name = s.to_owned();
+                }
+                if let Some(s) = v.map_get_text("state").and_then(CborValue::as_text) {
+                    pi.state = s.to_owned();
+                }
+                if let Some(b) = v.map_get_text("bypass").and_then(CborValue::as_bool) {
+                    pi.bypass = b;
+                }
+                if let Some(s) = v.map_get_text("preset").and_then(CborValue::as_text) {
+                    pi.preset = s.to_owned();
+                }
+                base.plugin_instrument = Some(pi);
+            }
+            "motion_rec" => {
+                if let Some(b) = v.as_bool() {
+                    base.motion_rec = b;
+                }
+            }
+            "mute_mode" => {
+                if let Some(u) = v.as_u64() {
+                    base.mute_mode = if u == 1 {
+                        MuteMode::Steps
+                    } else {
+                        MuteMode::Sound
+                    };
+                }
+            }
+            "colour" => {
+                if let Some(u) = v.as_u64() {
+                    base.colour = u as u8;
+                }
+            }
+            "category" => {
+                if let Some(u) = v.as_u64() {
+                    base.category = u as u8;
+                }
+            }
+            "input_source" => {
+                if let Some(u) = v.as_u64() {
+                    base.input_source = u as u8;
+                }
+            }
+            "thru_bypass" => {
+                if let Some(b) = v.as_bool() {
+                    base.thru_bypass = b;
+                }
+            }
             "midi_track" => {
                 let mut mt = MidiTrackConfig::new(expected_idx);
                 if let Some(b) = v.map_get_text("is_midi").and_then(CborValue::as_bool) {
@@ -5146,6 +5940,35 @@ fn decode_track_cbor(expected_idx: usize, val: &CborValue) -> Result<TrackModel,
                     for (i, item) in arr.iter().take(MIDI_TRACK_CC_SLOTS).enumerate() {
                         if let Some(u) = item.as_u64() {
                             mt.cc_map[i] = u.min(127) as u8;
+                        }
+                    }
+                }
+                if let Some(arr) = v.map_get_text("notes").and_then(CborValue::as_array) {
+                    for (i, item) in arr.iter().take(4).enumerate() {
+                        if let Some(u) = item.as_u64() {
+                            mt.notes[i] = u as u8;
+                        }
+                    }
+                }
+                if let Some(u) = v.map_get_text("velocity").and_then(CborValue::as_u64) {
+                    mt.velocity = u as u8;
+                }
+                if let Some(u) = v.map_get_text("note_length").and_then(CborValue::as_u64) {
+                    mt.note_length = u as u8;
+                }
+                if let Some(b) = v.map_get_text("note_bypass").and_then(CborValue::as_bool) {
+                    mt.note_bypass = b;
+                }
+                if let Some(i) = v.map_get_text("pitch_bend").and_then(CborValue::as_i64) {
+                    mt.pitch_bend = i as i16;
+                }
+                if let Some(u) = v.map_get_text("aftertouch").and_then(CborValue::as_u64) {
+                    mt.aftertouch = u as u8;
+                }
+                if let Some(arr) = v.map_get_text("cc_bank2").and_then(CborValue::as_array) {
+                    for (i, item) in arr.iter().take(6).enumerate() {
+                        if let Some(u) = item.as_u64() {
+                            mt.cc_bank2[i] = u as u8;
                         }
                     }
                 }
@@ -5231,6 +6054,58 @@ fn encode_scene_cbor(rack_idx: usize, rack: &RackModel) -> Result<Vec<u8>, Bundl
         (CborValue::Text("tracks".to_owned()), tracks_arr),
     ];
 
+    fields.push((
+        CborValue::Text("pan".to_owned()),
+        CborValue::Float64(f64::from(finite_clamp(
+            rack.pan,
+            MIN_PAN,
+            MAX_PAN,
+            DEFAULT_PAN,
+        ))),
+    ));
+    fields.push((
+        CborValue::Text("send_a".to_owned()),
+        CborValue::Float64(f64::from(finite_clamp(
+            rack.send_a,
+            MIN_SEND,
+            MAX_SEND,
+            DEFAULT_SEND,
+        ))),
+    ));
+    fields.push((
+        CborValue::Text("send_b".to_owned()),
+        CborValue::Float64(f64::from(finite_clamp(
+            rack.send_b,
+            MIN_SEND,
+            MAX_SEND,
+            DEFAULT_SEND,
+        ))),
+    ));
+    fields.push((
+        CborValue::Text("send_a_pre_fader".to_owned()),
+        CborValue::Bool(rack.send_a_pre_fader),
+    ));
+    fields.push((
+        CborValue::Text("send_b_pre_fader".to_owned()),
+        CborValue::Bool(rack.send_b_pre_fader),
+    ));
+    fields.push((
+        CborValue::Text("output_assign".to_owned()),
+        CborValue::Unsigned(u64::from(rack.output_assign)),
+    ));
+    fields.push((
+        CborValue::Text("launch_quantize".to_owned()),
+        CborValue::Unsigned(u64::from(rack.launch_quantize)),
+    ));
+    fields.push((
+        CborValue::Text("launch_mode".to_owned()),
+        CborValue::Unsigned(u64::from(rack.launch_mode)),
+    ));
+    fields.push((
+        CborValue::Text("colour".to_owned()),
+        CborValue::Unsigned(u64::from(rack.colour)),
+    ));
+
     // Preserve forward-compatible unknown CBOR keys on scene chunks.
     for (k, v) in rack
         .unknown_cbor_fields
@@ -5264,6 +6139,15 @@ fn decode_scene_cbor(expected_rack_idx: usize, bytes: &[u8]) -> Result<RackModel
     let mut active_pattern: Option<u8> = None;
     let mut queued_pattern: Option<Option<u8>> = None;
     let mut fx_slots: Option<[FxSlotState; RACK_FX_SLOT_COUNT]> = None;
+    let mut pan: Option<f32> = None;
+    let mut send_a: Option<f32> = None;
+    let mut send_b: Option<f32> = None;
+    let mut send_a_pre_fader = false;
+    let mut send_b_pre_fader = false;
+    let mut output_assign: Option<u8> = None;
+    let mut launch_quantize: Option<u8> = None;
+    let mut launch_mode: Option<u8> = None;
+    let mut colour: Option<u8> = None;
     let mut tracks_vec: Option<Vec<TrackModel>> = None;
     let mut unknown_cbor_fields: Vec<(String, CborValue)> = Vec::new();
     let mut unknown = 0usize;
@@ -5364,6 +6248,49 @@ fn decode_scene_cbor(expected_rack_idx: usize, bytes: &[u8]) -> Result<RackModel
                 }
                 tracks_vec = Some(parsed);
             }
+            "pan" => {
+                pan = Some(decode_finite_f32(v, MIN_PAN, MAX_PAN, "scene.pan")?);
+            }
+            "send_a" => {
+                send_a = Some(decode_finite_f32(v, MIN_SEND, MAX_SEND, "scene.send_a")?);
+            }
+            "send_b" => {
+                send_b = Some(decode_finite_f32(v, MIN_SEND, MAX_SEND, "scene.send_b")?);
+            }
+            "send_a_pre_fader" => {
+                send_a_pre_fader = v
+                    .as_bool()
+                    .ok_or(BundleError::InvalidFieldType("scene.send_a_pre_fader"))?;
+            }
+            "send_b_pre_fader" => {
+                send_b_pre_fader = v
+                    .as_bool()
+                    .ok_or(BundleError::InvalidFieldType("scene.send_b_pre_fader"))?;
+            }
+            "output_assign" => {
+                let Some(u) = v.as_u64() else {
+                    return Err(BundleError::InvalidFieldType("scene.output_assign"));
+                };
+                output_assign = Some(u as u8);
+            }
+            "launch_quantize" => {
+                let Some(u) = v.as_u64() else {
+                    return Err(BundleError::InvalidFieldType("scene.launch_quantize"));
+                };
+                launch_quantize = Some(u as u8);
+            }
+            "launch_mode" => {
+                let Some(u) = v.as_u64() else {
+                    return Err(BundleError::InvalidFieldType("scene.launch_mode"));
+                };
+                launch_mode = Some(u as u8);
+            }
+            "colour" => {
+                let Some(u) = v.as_u64() else {
+                    return Err(BundleError::InvalidFieldType("scene.colour"));
+                };
+                colour = Some(u as u8);
+            }
             _ => {
                 unknown = unknown.saturating_add(1);
                 if unknown > MAX_UNKNOWN_BUNDLE_FIELDS {
@@ -5398,6 +6325,15 @@ fn decode_scene_cbor(expected_rack_idx: usize, bytes: &[u8]) -> Result<RackModel
         queued_pattern: queued_pattern.ok_or(BundleError::MissingField("scene.queued_pattern"))?,
         fx_slots: fx_slots.ok_or(BundleError::MissingField("scene.fx_slots"))?,
         tracks: tracks_arr,
+        pan: pan.unwrap_or(DEFAULT_PAN),
+        send_a: send_a.unwrap_or(DEFAULT_SEND),
+        send_b: send_b.unwrap_or(DEFAULT_SEND),
+        send_a_pre_fader,
+        send_b_pre_fader,
+        output_assign: output_assign.unwrap_or(0),
+        launch_quantize: launch_quantize.unwrap_or(0),
+        launch_mode: launch_mode.unwrap_or(0),
+        colour: colour.unwrap_or(0),
         unknown_cbor_fields,
     })
 }
@@ -5792,6 +6728,16 @@ fn decode_v1_project_cbor(bytes: &[u8]) -> Result<DecodedProjectData, BundleErro
         scale_chord: ScaleChordConfig::new(),
         midi_profile: MidiControllerProfile::default(),
         pro_dj_link: ProDjLinkConfig::new(),
+        afs: AfsSettings::new(),
+        soft_limiter: false,
+        play_arrangement: false,
+        pattern_quantize: 0,
+        pad_quantize: 1,
+        rec_quantize: 0,
+        pad_starts_sequence: false,
+        headphone_volume: 1.0,
+        monitor_volume: 1.0,
+        sample_pool: Vec::new(),
         offline_render: OfflineRenderConfig::new(),
         unknown_fields: Vec::new(),
         source_prj_bytes: None,

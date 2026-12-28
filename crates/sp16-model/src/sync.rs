@@ -128,6 +128,13 @@ pub struct MidiTrackConfig {
     pub bank_lsb: Option<u8>,
     /// 6 assignable MIDI CC numbers (`0..=127`) mapped to K1..K6.
     pub cc_map: [u8; MIDI_TRACK_CC_SLOTS],
+    pub notes: [u8; 4],
+    pub velocity: u8,
+    pub note_length: u8,
+    pub note_bypass: bool,
+    pub pitch_bend: i16,
+    pub aftertouch: u8,
+    pub cc_bank2: [u8; 6],
 }
 
 impl MidiTrackConfig {
@@ -140,6 +147,13 @@ impl MidiTrackConfig {
             bank_msb: None,
             bank_lsb: None,
             cc_map: [74, 71, 73, 72, 91, 93],
+            notes: [60, 0, 0, 0],
+            velocity: 100,
+            note_length: 0,
+            note_bypass: false,
+            pitch_bend: 0,
+            aftertouch: 0,
+            cc_bank2: [71, 72, 73, 74, 75, 76],
         }
     }
 
@@ -165,6 +179,27 @@ impl MidiTrackConfig {
                 self.cc_map[i] = 127;
             }
             i += 1;
+        }
+        if self.velocity > 127 {
+            self.velocity = 127;
+        }
+        if self.note_length > 64 {
+            self.note_length = 64;
+        }
+        if self.pitch_bend < -8192 {
+            self.pitch_bend = -8192;
+        } else if self.pitch_bend > 8191 {
+            self.pitch_bend = 8191;
+        }
+        if self.aftertouch > 127 {
+            self.aftertouch = 127;
+        }
+        let mut j = 0usize;
+        while j < 6 {
+            if self.cc_bank2[j] > 127 {
+                self.cc_bank2[j] = 127;
+            }
+            j += 1;
         }
         self
     }
@@ -485,6 +520,7 @@ mod tests {
             bank_msb: Some(128),
             bank_lsb: None,
             cc_map: [200, 1, 2, 3, 4, 5],
+            ..MidiTrackConfig::default()
         }
         .sanitized();
         assert_eq!(mt.midi_channel, 16);

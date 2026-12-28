@@ -18,7 +18,10 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use sp16_core::{FxSlotId, RackId, SendBusId, TrackId, PATTERN_COUNT, RACK_COUNT, TRACK_COUNT};
+use sp16_core::{
+    FxSlotId, LockSlot, RackId, SendBusId, TrackId, PATTERN_COUNT, RACK_COUNT, TRACK_COUNT,
+};
+use sp16_seq::LockChange;
 
 use crate::cbor::CborValue;
 use crate::sync::MidiTrackConfig;
@@ -897,6 +900,15 @@ impl Default for StepData {
     }
 }
 
+/// Sparse model-level step lock record (`step`, `slot`, `value`, `change`).
+#[derive(Copy, Clone, PartialEq, Debug)]
+pub struct ModelStepLock {
+    pub step: u8,
+    pub slot: LockSlot,
+    pub value: f32,
+    pub change: LockChange,
+}
+
 /// Complete 64-step pattern grid + 6 motion lanes + optional per-pattern swing for one
 /// `(rack, track, pattern)` slot.
 #[derive(Clone, PartialEq, Debug)]
@@ -906,6 +918,7 @@ pub struct TrackPatternData {
     pub motion_enabled: [bool; MOTION_LANE_COUNT],
     pub swing_pct: Option<u8>,
     pub length: u8,
+    pub step_locks: Vec<ModelStepLock>,
 }
 
 impl TrackPatternData {
@@ -916,6 +929,7 @@ impl TrackPatternData {
             motion_enabled: [false; MOTION_LANE_COUNT],
             swing_pct: None,
             length: DEFAULT_PATTERN_LENGTH,
+            step_locks: Vec::new(),
         }
     }
 
@@ -924,10 +938,52 @@ impl TrackPatternData {
         self.motion_lanes = [[0u8; STEPS_PER_PATTERN]; MOTION_LANE_COUNT];
         self.motion_enabled = [false; MOTION_LANE_COUNT];
         self.swing_pct = None;
+        self.step_locks.clear();
     }
 
     pub fn active_step_count(&self) -> usize {
         self.steps.iter().filter(|s| s.active).count()
+    }
+
+    pub fn set_step_lock(&mut self, lock: ModelStepLock) -> bool {
+        let value = if lock.value.is_finite() {
+            lock.value
+        } else {
+            0.0
+        };
+        let lock = ModelStepLock { value, ..lock };
+        let key = (lock.step, lock.slot);
+        for existing in &mut self.step_locks {
+            if (existing.step, existing.slot) == key {
+                *existing = lock;
+                return true;
+            }
+        }
+        let pos = self
+            .step_locks
+            .binary_search_by(|e| (e.step, e.slot).cmp(&key))
+            .unwrap_or_else(|p| p);
+        self.step_locks.insert(pos, lock);
+        true
+    }
+
+    pub fn clear_step_lock(&mut self, step: u8, slot: LockSlot) -> bool {
+        let before = self.step_locks.len();
+        self.step_locks
+            .retain(|e| !(e.step == step && e.slot == slot));
+        self.step_locks.len() != before
+    }
+
+    pub fn clear_step_locks_for_step(&mut self, step: u8) {
+        self.step_locks.retain(|e| e.step != step);
+    }
+
+    pub fn step_locks_for_step(&self, step: u8) -> Vec<ModelStepLock> {
+        self.step_locks
+            .iter()
+            .copied()
+            .filter(|e| e.step == step)
+            .collect()
     }
 
     pub fn is_default_empty(&self) -> bool {
@@ -939,6 +995,7 @@ impl TrackPatternData {
                 .motion_lanes
                 .iter()
                 .all(|lane| lane.iter().all(|&v| v == 0))
+            && self.step_locks.is_empty()
     }
 
     /// Generates an exact Bjorklund Euclidean rhythm across `steps` (`1..=64`) with `pulses`
@@ -990,6 +1047,12 @@ pub struct AdsrConfig {
     pub sustain: f32,
     pub release_ms: f32,
     pub curve: f32,
+    pub velocity_sensitive: bool,
+    pub retrigger: bool,
+    pub attack_curve: f32,
+    pub release_curve: f32,
+    pub tempo_sync: bool,
+    pub bypass: bool,
 }
 
 impl AdsrConfig {
@@ -1001,6 +1064,12 @@ impl AdsrConfig {
             sustain: 1.0,
             release_ms: 60.0,
             curve: 0.0,
+            velocity_sensitive: true,
+            retrigger: false,
+            attack_curve: 0.0,
+            release_curve: 0.0,
+            tempo_sync: false,
+            bypass: false,
         }
     }
 
@@ -1012,6 +1081,12 @@ impl AdsrConfig {
             sustain: finite_clamp(self.sustain, 0.0, 1.0, 1.0),
             release_ms: finite_clamp(self.release_ms, 0.0, 10_000.0, 60.0),
             curve: finite_clamp(self.curve, -1.0, 1.0, 0.0),
+            velocity_sensitive: self.velocity_sensitive,
+            retrigger: self.retrigger,
+            attack_curve: finite_clamp(self.attack_curve, -1.0, 1.0, 0.0),
+            release_curve: finite_clamp(self.release_curve, -1.0, 1.0, 0.0),
+            tempo_sync: self.tempo_sync,
+            bypass: self.bypass,
         }
     }
 }
@@ -1198,6 +1273,11 @@ pub struct LfoConfig {
     pub depth: f32,
     pub dest: LfoDest,
     pub phase_deg: u16,
+    pub extra_targets: [u8; 3],
+    pub trigger_on: bool,
+    pub random_seed_count: u8,
+    pub bypass: bool,
+    pub sync_table: u8,
 }
 
 impl LfoConfig {
@@ -1211,6 +1291,11 @@ impl LfoConfig {
             depth: 0.0,
             dest: LfoDest::None,
             phase_deg: 0,
+            extra_targets: [0; 3],
+            trigger_on: false,
+            random_seed_count: 0,
+            bypass: false,
+            sync_table: 0,
         }
     }
 
@@ -1224,6 +1309,11 @@ impl LfoConfig {
             depth: finite_clamp(self.depth, -1.0, 1.0, 0.0),
             dest: self.dest,
             phase_deg: self.phase_deg % 360,
+            extra_targets: self.extra_targets,
+            trigger_on: self.trigger_on,
+            random_seed_count: self.random_seed_count,
+            bypass: self.bypass,
+            sync_table: self.sync_table,
         }
     }
 }
@@ -1925,6 +2015,155 @@ impl SampleBrowserState {
 // Per-Track & Per-Rack Authoritative Models (`16 × 16 × 16`)
 // ===========================================================================
 
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum MuteMode {
+    #[default]
+    Sound,
+    Steps,
+}
+
+#[derive(Copy, Clone, PartialEq, Debug)]
+pub struct TrackSeqSettings {
+    pub retrigger_count: u8,
+    pub retrigger_speed_idx: u8,
+    pub offset: i8,
+    pub step_shift_area: u8,
+    pub transpose: i8,
+    pub step_prob: u8,
+    pub step_mute: bool,
+}
+
+impl TrackSeqSettings {
+    pub const fn new() -> Self {
+        Self {
+            retrigger_count: 1,
+            retrigger_speed_idx: 2,
+            offset: 0,
+            step_shift_area: 1,
+            transpose: 0,
+            step_prob: 100,
+            step_mute: false,
+        }
+    }
+}
+
+impl Default for TrackSeqSettings {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct SliceSettings {
+    pub grid_count: u8,
+    pub window_offset: i32,
+    pub colour_scheme: u8,
+}
+
+impl SliceSettings {
+    pub const fn new() -> Self {
+        Self {
+            grid_count: 16,
+            window_offset: 0,
+            colour_scheme: 0,
+        }
+    }
+}
+
+impl Default for SliceSettings {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Debug)]
+pub struct ScaleAssignConfig {
+    pub scale_type: u8,
+    pub key_shift: i8,
+    pub window_offset: i8,
+    pub position: u8,
+    pub root_note: u8,
+}
+
+impl ScaleAssignConfig {
+    pub const fn new() -> Self {
+        Self {
+            scale_type: 0,
+            key_shift: 0,
+            window_offset: 0,
+            position: 0,
+            root_note: 60,
+        }
+    }
+}
+
+impl Default for ScaleAssignConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct PluginInstrumentConfig {
+    pub id: String,
+    pub name: String,
+    pub state: String,
+    pub bypass: bool,
+    pub preset: String,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum AfsRouteMode {
+    #[default]
+    Off,
+    A,
+    B,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum AfsTargetKind {
+    #[default]
+    Master,
+    Rack,
+    Track,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct AfsSettings {
+    pub enabled: bool,
+    pub route_mode: u8,
+    pub send_mode: u8,
+    pub send_track: i8,
+    pub target_kind: u8,
+    pub target_rack: u8,
+}
+
+impl AfsSettings {
+    pub const fn new() -> Self {
+        Self {
+            enabled: false,
+            route_mode: 0,
+            send_mode: 0,
+            send_track: -1,
+            target_kind: 0,
+            target_rack: 0,
+        }
+    }
+}
+
+impl Default for AfsSettings {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub struct SampleRef {
+    pub id: String,
+    pub path: String,
+    pub name: String,
+}
+
 /// Per-track authoritative state inside `RackModel::tracks` (`16` per Rack = `256` total).
 #[derive(Clone, PartialEq, Debug)]
 pub struct TrackModel {
@@ -1963,6 +2202,20 @@ pub struct TrackModel {
     pub lfo: LfoConfig,
     pub mod_matrix: [ModMatrixSlot; MOD_MATRIX_SLOT_COUNT],
     pub midi_track: MidiTrackConfig,
+    pub seq_settings: TrackSeqSettings,
+    pub slice_settings: SliceSettings,
+    pub pad_scale: ScaleAssignConfig,
+    pub midi_scale: ScaleAssignConfig,
+    pub send_a_pre_fader: bool,
+    pub send_b_pre_fader: bool,
+    pub send_channel: u8,
+    pub plugin_instrument: Option<PluginInstrumentConfig>,
+    pub motion_rec: bool,
+    pub mute_mode: MuteMode,
+    pub colour: u8,
+    pub category: u8,
+    pub input_source: u8,
+    pub thru_bypass: bool,
     /// Forward-compatible unknown CBOR keys preserved across `.sixteen` load/save (`<= 64`).
     pub unknown_cbor_fields: Vec<(String, CborValue)>,
 }
@@ -1998,6 +2251,20 @@ impl TrackModel {
             lfo: LfoConfig::new(),
             mod_matrix: [ModMatrixSlot::empty(); MOD_MATRIX_SLOT_COUNT],
             midi_track: MidiTrackConfig::new(track_index),
+            seq_settings: TrackSeqSettings::new(),
+            slice_settings: SliceSettings::new(),
+            pad_scale: ScaleAssignConfig::new(),
+            midi_scale: ScaleAssignConfig::new(),
+            send_a_pre_fader: false,
+            send_b_pre_fader: false,
+            send_channel: 0,
+            plugin_instrument: None,
+            motion_rec: false,
+            mute_mode: MuteMode::Sound,
+            colour: 0,
+            category: 0,
+            input_source: 0,
+            thru_bypass: false,
             unknown_cbor_fields: Vec::new(),
         }
     }
@@ -2056,6 +2323,15 @@ pub struct RackModel {
     pub queued_pattern: Option<u8>,
     pub fx_slots: [FxSlotState; RACK_FX_SLOT_COUNT],
     pub tracks: [TrackModel; TRACK_COUNT],
+    pub pan: f32,
+    pub send_a: f32,
+    pub send_b: f32,
+    pub send_a_pre_fader: bool,
+    pub send_b_pre_fader: bool,
+    pub output_assign: u8,
+    pub launch_quantize: u8,
+    pub launch_mode: u8,
+    pub colour: u8,
     /// Forward-compatible unknown CBOR keys preserved across `.sixteen` load/save (`<= 64`).
     pub unknown_cbor_fields: Vec<(String, CborValue)>,
 }
@@ -2071,6 +2347,15 @@ impl RackModel {
             queued_pattern: None,
             fx_slots: [FxSlotState::empty(); RACK_FX_SLOT_COUNT],
             tracks: array::from_fn(TrackModel::new),
+            pan: DEFAULT_PAN,
+            send_a: DEFAULT_SEND,
+            send_b: DEFAULT_SEND,
+            send_a_pre_fader: false,
+            send_b_pre_fader: false,
+            output_assign: 0,
+            launch_quantize: 0,
+            launch_mode: 0,
+            colour: 0,
             unknown_cbor_fields: Vec::new(),
         }
     }

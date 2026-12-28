@@ -171,6 +171,7 @@ fn build_rich_model() -> AppModel {
             sustain: 0.7,
             release_ms: 300.0,
             curve: 0.4,
+            ..AdsrConfig::default()
         },
     });
     model.dispatch(Command::SetTrackLfo {
@@ -185,6 +186,7 @@ fn build_rich_model() -> AppModel {
             depth: 0.6,
             dest: LfoDest::Cutoff,
             phase_deg: 90,
+            ..LfoConfig::default()
         },
     });
     model.dispatch(Command::SetTrackModSlot {

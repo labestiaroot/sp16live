@@ -217,6 +217,7 @@ fn project_domain_sanitization_clamping_and_bounded_types() -> Result<(), String
         sustain: 2.0,
         release_ms: 99_999.0,
         curve: -9.0,
+        ..AdsrConfig::default()
     }
     .sanitized();
     assert_eq!(adsr.attack_ms, 0.0);
@@ -232,6 +233,7 @@ fn project_domain_sanitization_clamping_and_bounded_types() -> Result<(), String
         sustain: f32::NAN,
         release_ms: f32::NAN,
         curve: 9.0,
+        ..AdsrConfig::default()
     }
     .sanitized();
     assert_eq!(adsr_hi.attack_ms, 0.0);
@@ -250,6 +252,7 @@ fn project_domain_sanitization_clamping_and_bounded_types() -> Result<(), String
         depth: 9.0,
         dest: LfoDest::Cutoff,
         phase_deg: 725,
+        ..LfoConfig::default()
     }
     .sanitized();
     assert_eq!(lfo.shape, LfoShape::Square);
@@ -899,6 +902,7 @@ fn model_commands_rename_copy_patterns_coalescing_and_sanitization() -> Result<(
             sustain: 2.0,
             release_ms: -5.0,
             curve: 9.0,
+            ..AdsrConfig::default()
         },
     });
     let adsr = model.track(r0, t0).adsr;
@@ -921,6 +925,7 @@ fn model_commands_rename_copy_patterns_coalescing_and_sanitization() -> Result<(
             depth: -9.0,
             dest: LfoDest::Volume,
             phase_deg: 361,
+            ..LfoConfig::default()
         },
     });
     let lfo = model.track(r0, t0).lfo;
@@ -959,6 +964,7 @@ fn model_commands_rename_copy_patterns_coalescing_and_sanitization() -> Result<(
             bank_msb: Some(250),
             bank_lsb: Some(130),
             cc_map: [200, 1, 2, 3, 4, 250],
+            ..MidiTrackConfig::default()
         },
     });
     let mtc = model.track(r0, t0).midi_track;
@@ -1421,6 +1427,7 @@ fn bundle_roundtrip_all_scenes_incremental_save_and_wal_error_paths() -> Result<
                 sustain: 0.65,
                 release_ms: 80.0,
                 curve: 0.25,
+                ..AdsrConfig::default()
             },
         });
         model.dispatch(Command::SetTrackLfo {
@@ -1435,6 +1442,7 @@ fn bundle_roundtrip_all_scenes_incremental_save_and_wal_error_paths() -> Result<
                 depth: 0.5,
                 dest: LfoDest::Cutoff,
                 phase_deg: 90,
+                ..LfoConfig::default()
             },
         });
         model.dispatch(Command::SetTrackModSlot {
@@ -1501,6 +1509,7 @@ fn bundle_roundtrip_all_scenes_incremental_save_and_wal_error_paths() -> Result<
                 bank_msb: Some(1),
                 bank_lsb: Some(2),
                 cc_map: [74, 71, 73, 72, 91, 93],
+                ..MidiTrackConfig::default()
             },
         });
         let track_fx = FxSlotTarget::Track {
