@@ -148,11 +148,13 @@ impl WaveEditState {
         }
         let actual_bins = bins.min(pcm.len());
         let mut out = Vec::with_capacity(actual_bins);
+        let pcm_len = pcm.len() as u64;
+        let bins_u64 = actual_bins as u64;
         for bin in 0..actual_bins {
-            let start = (bin * pcm.len()) / actual_bins;
-            let end = (((bin + 1) * pcm.len()) / actual_bins)
-                .max(start + 1)
-                .min(pcm.len());
+            let bin_u64 = bin as u64;
+            let start = ((bin_u64 * pcm_len) / bins_u64) as usize;
+            let end_raw = (((bin_u64 + 1) * pcm_len) / bins_u64) as usize;
+            let end = end_raw.max(start + 1).min(pcm.len());
             let mut min_v = 1.0f32;
             let mut max_v = -1.0f32;
             let mut any_finite = false;

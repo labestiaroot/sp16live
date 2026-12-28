@@ -969,13 +969,15 @@ pub fn is_safe_zip_entry_name(name: &str) -> bool {
 
 #[inline]
 fn read_u16_le(slice: &[u8], off: usize) -> Result<u16, ZlibZipError> {
-    let b = slice.get(off..off + 2).ok_or(ZlibZipError::UnexpectedEof)?;
+    let end = off.checked_add(2).ok_or(ZlibZipError::UnexpectedEof)?;
+    let b = slice.get(off..end).ok_or(ZlibZipError::UnexpectedEof)?;
     Ok(u16::from_le_bytes([b[0], b[1]]))
 }
 
 #[inline]
 fn read_u32_le(slice: &[u8], off: usize) -> Result<u32, ZlibZipError> {
-    let b = slice.get(off..off + 4).ok_or(ZlibZipError::UnexpectedEof)?;
+    let end = off.checked_add(4).ok_or(ZlibZipError::UnexpectedEof)?;
+    let b = slice.get(off..end).ok_or(ZlibZipError::UnexpectedEof)?;
     Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
@@ -995,9 +997,11 @@ pub fn read_zip(bytes: &[u8], limits: ZipLimits) -> Result<Vec<ZipEntry>, ZlibZi
     loop {
         if read_u32_le(bytes, pos)? == ZIP_EOCD_SIG {
             let comment_len = usize::from(read_u16_le(bytes, pos + 20)?);
-            if pos + 22 + comment_len == bytes.len() {
-                eocd_off = Some(pos);
-                break;
+            if let Some(end) = pos.checked_add(22).and_then(|v| v.checked_add(comment_len)) {
+                if end == bytes.len() {
+                    eocd_off = Some(pos);
+                    break;
+                }
             }
         }
         if pos == min_eocd {
@@ -1037,9 +1041,10 @@ pub fn read_zip(bytes: &[u8], limits: ZipLimits) -> Result<Vec<ZipEntry>, ZlibZi
         });
     }
 
-    let cd_start = cd_offset as usize;
+    let cd_start = usize::try_from(cd_offset).map_err(|_| ZlibZipError::Zip64Unsupported)?;
+    let cd_size_usize = usize::try_from(cd_size).map_err(|_| ZlibZipError::Zip64Unsupported)?;
     let cd_end = cd_start
-        .checked_add(cd_size as usize)
+        .checked_add(cd_size_usize)
         .ok_or(ZlibZipError::InvalidZipSignature)?;
     if cd_end > eocd {
         return Err(ZlibZipError::InvalidZipSignature);
@@ -1051,7 +1056,8 @@ pub fn read_zip(bytes: &[u8], limits: ZipLimits) -> Result<Vec<ZipEntry>, ZlibZi
     let mut cursor = cd_start;
 
     for _ in 0..entry_count {
-        if cursor + 46 > cd_end {
+        let header_end = cursor.checked_add(46).ok_or(ZlibZipError::UnexpectedEof)?;
+        if header_end > cd_end {
             return Err(ZlibZipError::UnexpectedEof);
         }
         if read_u32_le(bytes, cursor)? != ZIP_CENTRAL_HEADER_SIG {
@@ -1076,7 +1082,7 @@ pub fn read_zip(bytes: &[u8], limits: ZipLimits) -> Result<Vec<ZipEntry>, ZlibZi
             return Err(ZlibZipError::Zip64Unsupported);
         }
 
-        let name_start = cursor + 46;
+        let name_start = header_end;
         let name_end = name_start
             .checked_add(name_len)
             .ok_or(ZlibZipError::UnexpectedEof)?;
@@ -1122,7 +1128,8 @@ pub fn read_zip(bytes: &[u8], limits: ZipLimits) -> Result<Vec<ZipEntry>, ZlibZi
             return Err(ZlibZipError::DuplicateEntryName(name));
         }
 
-        let declared_uncomp = uncomp_size as usize;
+        let declared_uncomp =
+            usize::try_from(uncomp_size).map_err(|_| ZlibZipError::Zip64Unsupported)?;
         let projected = cumulative_uncompressed.saturating_add(declared_uncomp);
         if projected > limits.max_total_uncompressed {
             return Err(ZlibZipError::InflateCapExceeded {
@@ -1132,8 +1139,11 @@ pub fn read_zip(bytes: &[u8], limits: ZipLimits) -> Result<Vec<ZipEntry>, ZlibZi
         }
 
         // Parse Local File Header and extract payload.
-        let lfh = local_offset as usize;
-        if lfh + 30 > bytes.len() || read_u32_le(bytes, lfh)? != ZIP_LOCAL_HEADER_SIG {
+        let lfh = usize::try_from(local_offset).map_err(|_| ZlibZipError::Zip64Unsupported)?;
+        let lfh_header_end = lfh
+            .checked_add(30)
+            .ok_or(ZlibZipError::InvalidZipSignature)?;
+        if lfh_header_end > bytes.len() || read_u32_le(bytes, lfh)? != ZIP_LOCAL_HEADER_SIG {
             return Err(ZlibZipError::InvalidZipSignature);
         }
         let lfh_name_len = usize::from(read_u16_le(bytes, lfh + 26)?);
@@ -1143,8 +1153,9 @@ pub fn read_zip(bytes: &[u8], limits: ZipLimits) -> Result<Vec<ZipEntry>, ZlibZi
             .and_then(|v| v.checked_add(lfh_name_len))
             .and_then(|v| v.checked_add(lfh_extra_len))
             .ok_or(ZlibZipError::InvalidZipSignature)?;
+        let comp_len = usize::try_from(comp_size).map_err(|_| ZlibZipError::Zip64Unsupported)?;
         let data_end = data_start
-            .checked_add(comp_size as usize)
+            .checked_add(comp_len)
             .ok_or(ZlibZipError::InvalidZipSignature)?;
         let comp_slice = bytes
             .get(data_start..data_end)

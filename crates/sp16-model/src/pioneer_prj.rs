@@ -1855,7 +1855,7 @@ fn model_to_value_tree_with_options(
                 trk.pattern(pat_idx as u8)
                     .is_some_and(|p| !p.is_default_empty())
             });
-            if pat_idx != 0 && !has_data {
+            if pat_idx != 0 && pat_idx != usize::from(rack.active_pattern) && !has_data {
                 continue;
             }
             let mut pat_len = map_stock_pattern_length(rack.tracks[0].pattern_length);
@@ -1989,7 +1989,8 @@ fn value_tree_to_model(
         return Err(PrjError::InvalidHeader);
     }
 
-    let version_no = root.prop("versionNo").and_then(VtVar::as_i64).unwrap_or(3) as i32;
+    let version_raw = root.prop("versionNo").and_then(VtVar::as_i64).unwrap_or(3);
+    let version_no = i32::try_from(version_raw).map_err(|_| PrjError::InvalidHeader)?;
     if !(1..=4).contains(&version_no) {
         return Err(PrjError::InvalidHeader);
     }
@@ -2118,7 +2119,7 @@ fn value_tree_to_model(
                 child_node
                     .prop("index")
                     .and_then(VtVar::as_i64)
-                    .map(|v| v as usize)
+                    .and_then(|v| usize::try_from(v).ok())
                     .unwrap_or(child_pos)
             } else {
                 rest.parse::<usize>().unwrap_or(RACK_COUNT)
@@ -2127,7 +2128,7 @@ fn value_tree_to_model(
             child_node
                 .prop("index")
                 .and_then(VtVar::as_i64)
-                .map(|v| v as usize)
+                .and_then(|v| usize::try_from(v).ok())
                 .unwrap_or(child_pos)
         } else {
             continue;
@@ -2194,7 +2195,7 @@ fn value_tree_to_model(
                 if rest.is_empty() {
                     sub.prop("index")
                         .and_then(VtVar::as_i64)
-                        .map(|v| v as usize)
+                        .and_then(|v| usize::try_from(v).ok())
                         .unwrap_or(t_pos)
                 } else {
                     rest.parse::<usize>().unwrap_or(TRACK_COUNT)
@@ -2202,7 +2203,7 @@ fn value_tree_to_model(
             } else if sub.tag == "Track" {
                 sub.prop("index")
                     .and_then(VtVar::as_i64)
-                    .map(|v| v as usize)
+                    .and_then(|v| usize::try_from(v).ok())
                     .unwrap_or(t_pos)
             } else {
                 continue;
@@ -2210,7 +2211,7 @@ fn value_tree_to_model(
             if track_idx >= TRACK_COUNT {
                 continue;
             }
-            parse_vt_track_node(sub, &mut rack.tracks[track_idx])?;
+            parse_vt_track_node(sub, &mut rack.tracks[track_idx], rack.active_pattern)?;
         }
 
         // Second pass: decode real stock SceneData -> PatternData0..15 with binary `Steps` matrix!
@@ -2306,7 +2307,9 @@ fn parse_stock_scene_pattern_node(
                 let mut pat = TrackPatternData::new();
                 pat.length = pat_len;
                 pat.swing_pct = pat_swing;
-                trk.pattern_length = pat_len;
+                if pat_idx == rack.active_pattern {
+                    trk.pattern_length = pat_len;
+                }
                 *trk.pattern_mut(pat_idx) = pat;
             }
         }
@@ -2409,14 +2412,20 @@ fn parse_stock_scene_pattern_node(
         }
 
         if any_step || has_metadata {
-            trk.pattern_length = pat_len;
+            if pat_idx == rack.active_pattern {
+                trk.pattern_length = pat_len;
+            }
             *trk.pattern_mut(pat_idx) = pat;
         }
     }
     Ok(())
 }
 
-fn parse_vt_track_node(node: &ValueTreeNode, trk: &mut TrackModel) -> Result<(), PrjError> {
+fn parse_vt_track_node(
+    node: &ValueTreeNode,
+    trk: &mut TrackModel,
+    active_pattern: u8,
+) -> Result<(), PrjError> {
     if let Some(name) = node.prop("name").and_then(VtVar::as_str) {
         if !name.is_empty() && name.len() <= 64 && !name.contains('\0') {
             trk.name = name.to_owned();
@@ -2747,7 +2756,9 @@ fn parse_vt_track_node(node: &ValueTreeNode, trk: &mut TrackModel) -> Result<(),
                     let has_explicit_length =
                         child.prop("length").is_some() || child.prop("Length").is_some();
                     let pat = parse_vt_pattern_node(child);
-                    if !pat.is_default_empty() || has_explicit_length {
+                    if (pat_idx as u8) == active_pattern
+                        && (!pat.is_default_empty() || has_explicit_length)
+                    {
                         trk.pattern_length = pat.length;
                     }
                     if !pat.is_default_empty() {
@@ -3917,7 +3928,7 @@ fn parse_pattern_text(text: &str, racks: &mut [RackModel]) -> Result<(), PrjErro
         return Err(PrjError::InvalidHeader);
     }
 
-    let mut scene_idx: usize = 0;
+    let mut scene_idx: Option<usize> = None;
     let mut pattern_idx: Option<u8> = None;
     let mut track_lengths: Vec<(usize, u8)> = Vec::new();
 
@@ -3935,7 +3946,7 @@ fn parse_pattern_text(text: &str, racks: &mut [RackModel]) -> Result<(), PrjErro
             "scene" => {
                 if let Ok(s) = val.parse::<usize>() {
                     if (1..=RACK_COUNT).contains(&s) {
-                        scene_idx = s - 1;
+                        scene_idx = Some(s - 1);
                     }
                 }
             }
@@ -3961,6 +3972,9 @@ fn parse_pattern_text(text: &str, racks: &mut [RackModel]) -> Result<(), PrjErro
         }
     }
 
+    let Some(scene_idx) = scene_idx else {
+        return Ok(());
+    };
     if let Some(rack) = racks.get_mut(scene_idx) {
         if let Some(p) = pattern_idx {
             rack.active_pattern = p;
@@ -4633,7 +4647,7 @@ mod tests {
         pat_node.set_prop("length", VtVar::Int(24));
         track_node.add_child(pat_node);
         let mut trk = TrackModel::new(0);
-        assert!(parse_vt_track_node(&track_node, &mut trk).is_ok());
+        assert!(parse_vt_track_node(&track_node, &mut trk, 0).is_ok());
         assert_eq!(trk.pattern_length, 24);
         assert_eq!(trk.pattern(0).map(|p| p.length), Some(24));
     }
@@ -4644,14 +4658,16 @@ mod tests {
         trk.pattern_length = 12;
         let mut track_node = ValueTreeNode::new("TrackData0");
         track_node.add_child(ValueTreeNode::new("PatternData0"));
-        assert!(parse_vt_track_node(&track_node, &mut trk).is_ok());
+        assert!(parse_vt_track_node(&track_node, &mut trk, 0).is_ok());
         assert_eq!(trk.pattern_length, 12);
 
         let mut explicit_node = ValueTreeNode::new("PatternData1");
         explicit_node.set_prop("Length", VtVar::Int(32));
         let mut track_node2 = ValueTreeNode::new("TrackData0");
         track_node2.add_child(explicit_node);
-        assert!(parse_vt_track_node(&track_node2, &mut trk).is_ok());
+        assert!(parse_vt_track_node(&track_node2, &mut trk, 0).is_ok());
+        assert_eq!(trk.pattern_length, 12);
+        assert!(parse_vt_track_node(&track_node2, &mut trk, 1).is_ok());
         assert_eq!(trk.pattern_length, 32);
     }
 

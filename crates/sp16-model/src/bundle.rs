@@ -25,7 +25,10 @@ use crate::arranger::{
 use crate::cbor::{
     decode_cbor_with_limits, encode_cbor, CborError, CborLimits, CborValue, DEFAULT_MAX_INPUT_BYTES,
 };
-use crate::clap::{ClapSlotRecord, CLAP_REMOTE_CONTROL_COUNT, MAX_CLAP_INLINE_CBOR_STATE_BYTES};
+use crate::clap::{
+    ClapSlotRecord, CLAP_REMOTE_CONTROL_COUNT, MAX_CLAP_INLINE_CBOR_STATE_BYTES,
+    MAX_CLAP_OPAQUE_STATE_BYTES,
+};
 use crate::hash::{crc32c, sha256, sha256_hex, Crc32cHasher};
 use crate::pioneer_prj::{LaunchMode, PRJ_MAX_INFLATE_BYTES};
 use crate::project::{
@@ -194,7 +197,7 @@ impl FreeSpaceChecker for HookFreeSpaceChecker {
 /// 1. Uses a registered zero-fork [`StatvfsHook`] (`sp16-hal-sys`) when installed.
 /// 2. Uses zero-fork `/proc/self/mountinfo` + `/proc/meminfo` for `tmpfs`/`ramfs` mounts.
 /// 3. Falls back to absolute-path `/usr/bin/stat` or `/bin/stat` (never searching untrusted `$PATH`)
-///    and `/sys/class/block/<dev>/size` when running on host without a registered `statvfs` hook.
+///    when running on host without a registered `statvfs` hook; otherwise fails closed.
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 pub struct SystemFreeSpaceChecker;
 
@@ -208,9 +211,6 @@ impl FreeSpaceChecker for SystemFreeSpaceChecker {
             return Ok(bytes);
         }
         if let Some(bytes) = query_free_bytes_via_absolute_stat(&probe_dir) {
-            return Ok(bytes);
-        }
-        if let Some(bytes) = query_free_bytes_via_sys_block(&probe_dir) {
             return Ok(bytes);
         }
         Err(BundleError::Io(ErrorKind::Unsupported))
@@ -242,7 +242,6 @@ fn existing_ancestor_dir(path: &Path) -> Result<PathBuf, BundleError> {
 
 struct MountInfoMatch {
     fstype: String,
-    source: String,
     read_only: bool,
     super_opts: String,
 }
@@ -268,7 +267,6 @@ fn find_mount_info(dir: &Path) -> Option<MountInfoMatch> {
             let ro = pre_parts[5].split(',').any(|o| o == "ro");
             best = Some(MountInfoMatch {
                 fstype: post_parts[0].to_owned(),
-                source: post_parts[1].to_owned(),
                 read_only: ro,
                 super_opts: post_parts[2].to_owned(),
             });
@@ -349,23 +347,6 @@ fn query_free_bytes_via_absolute_stat(dir: &Path) -> Option<u64> {
         }
     }
     None
-}
-
-fn query_free_bytes_via_sys_block(dir: &Path) -> Option<u64> {
-    let m = find_mount_info(dir)?;
-    let dev_name = m.source.strip_prefix("/dev/")?;
-    if dev_name.contains('/') || dev_name.contains("..") {
-        return None;
-    }
-    let sectors_path = PathBuf::from("/sys/class/block")
-        .join(dev_name)
-        .join("size");
-    let sectors = fs::read_to_string(sectors_path)
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()?;
-    sectors.checked_mul(512)
 }
 
 /// Deterministic mock free-space checker for unit and chaos tests.
@@ -1012,6 +993,7 @@ impl AtomicFs {
         };
 
         let project_bytes = encode_project_cbor(model)?;
+        let external_clap_states = collect_external_clap_states(model)?;
 
         enum SceneStagePlan {
             Fresh {
@@ -1119,9 +1101,14 @@ impl AtomicFs {
                     })
                     .fold(0u64, u64::saturating_add),
             );
+        let external_clap_bytes = external_clap_states
+            .values()
+            .map(|bytes| bytes.len() as u64)
+            .fold(0u64, u64::saturating_add);
         let staged_bytes = cbor_bytes
             .saturating_add(carry_over_bytes)
-            .saturating_add(source_prj_bytes);
+            .saturating_add(source_prj_bytes)
+            .saturating_add(external_clap_bytes);
         let _ = self
             .guard
             .check(&paths.parent, staged_bytes, self.checker.as_ref())?;
@@ -1162,6 +1149,29 @@ impl AtomicFs {
 
         if live_exists {
             carry_over_subdirs(&paths.live, &paths.staging, &mut written_files)?;
+        }
+        for (fname, &bytes) in &external_clap_states {
+            let dst = paths.staging.join("plugins").join(fname);
+            match fs::symlink_metadata(&dst) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(BundleError::SymlinkNotAllowed);
+                    }
+                    if !meta.file_type().is_file() {
+                        return Err(BundleError::NotARegularFile);
+                    }
+                    let existing = read_regular_file_capped(&dst, MAX_CLAP_OPAQUE_STATE_BYTES)?;
+                    if existing != bytes {
+                        fs::remove_file(&dst)?;
+                        write_new_file(&dst, bytes)?;
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    write_new_file(&dst, bytes)?;
+                }
+                Err(err) => return Err(BundleError::from(err)),
+            }
+            written_files.push(dst);
         }
 
         // Preserve original imported Pioneer `.prj` under `source/original.prj`.
@@ -1334,7 +1344,7 @@ impl AtomicFs {
 
         // Decode project.cbor and scene-01.cbor..scene-16.cbor into AppModel.
         let project_raw = &verified_chunks[0].1;
-        let mut project_data = decode_project_cbor(project_raw)?;
+        let mut project_data = decode_project_cbor_with_dir(project_raw, Some(&paths.live))?;
 
         // Restore preserved `source/original.prj` if present (non-symlink, <= 64 MiB).
         let src_prj = paths.live.join("source").join("original.prj");
@@ -1483,12 +1493,18 @@ impl ResumeGuard {
         ]))?;
         let tmp = resuming_dir.join("resume.cbor.tmp");
         let dst = resuming_dir.join("resume.cbor");
+        match fs::symlink_metadata(&tmp) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(BundleError::SymlinkNotAllowed);
+                }
+                fs::remove_file(&tmp)?;
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(BundleError::from(err)),
+        }
         {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp)?;
+            let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
             f.write_all(&cbor)?;
             f.sync_all()?;
         }
@@ -2670,7 +2686,8 @@ fn decode_arranger_cbor(val: &CborValue) -> Result<ArrangerState, BundleError> {
                 let Some(raw) = v.as_u64() else {
                     return Err(BundleError::InvalidFieldType("arranger.active_section"));
                 };
-                active_section = raw as usize;
+                active_section = usize::try_from(raw)
+                    .map_err(|_| BundleError::InvalidFieldValue("arranger.active_section"))?;
             }
             "playing_song" => {
                 playing_song = v
@@ -2945,12 +2962,11 @@ fn decode_prophet6_cbor(val: &CborValue) -> Result<Prophet6State, BundleError> {
     })
 }
 
-fn encode_clap_slots_cbor(slots: &BTreeMap<FxSlotTarget, ClapSlotRecord>) -> CborValue {
+fn encode_clap_slots_cbor(
+    slots: &BTreeMap<FxSlotTarget, ClapSlotRecord>,
+) -> Result<CborValue, BundleError> {
     let mut items = Vec::with_capacity(slots.len());
     for (&target, rec) in slots {
-        if rec.opaque_state.len() > MAX_CLAP_INLINE_CBOR_STATE_BYTES {
-            continue;
-        }
         let (scope, rack, track, slot) = match target {
             FxSlotTarget::Track { rack, track, slot } => {
                 ("track", rack.get() as u64, track.get() as u64, slot as u64)
@@ -2966,7 +2982,7 @@ fn encode_clap_slots_cbor(slots: &BTreeMap<FxSlotTarget, ClapSlotRecord>) -> Cbo
                 .map(|&v| CborValue::Float64(finite_clamp(v, 0.0, 1.0, DEFAULT_FX_PARAM) as f64))
                 .collect(),
         );
-        items.push(CborValue::Map(vec![
+        let mut fields = vec![
             (
                 CborValue::Text("scope".to_owned()),
                 CborValue::Text(scope.to_owned()),
@@ -2988,10 +3004,6 @@ fn encode_clap_slots_cbor(slots: &BTreeMap<FxSlotTarget, ClapSlotRecord>) -> Cbo
                 CborValue::Text(rec.plugin_id.clone()),
             ),
             (
-                CborValue::Text("opaque_state".to_owned()),
-                CborValue::Bytes(rec.opaque_state.clone()),
-            ),
-            (
                 CborValue::Text("missing".to_owned()),
                 CborValue::Bool(rec.missing),
             ),
@@ -3004,13 +3016,89 @@ fn encode_clap_slots_cbor(slots: &BTreeMap<FxSlotTarget, ClapSlotRecord>) -> Cbo
                 CborValue::Bool(rec.auto_bypassed),
             ),
             (CborValue::Text("remote_values".to_owned()), remote_arr),
-        ]));
+        ];
+        if rec.opaque_state.len() > MAX_CLAP_INLINE_CBOR_STATE_BYTES {
+            if rec.opaque_state.len() > MAX_CLAP_OPAQUE_STATE_BYTES {
+                return Err(BundleError::InvalidFieldValue("clap_slot.opaque_state"));
+            }
+            let sha = sha256_hex(&rec.opaque_state);
+            fields.push((
+                CborValue::Text("opaque_state_file".to_owned()),
+                CborValue::Text(format!("plugins/{sha}.clapstate")),
+            ));
+        } else {
+            fields.push((
+                CborValue::Text("opaque_state".to_owned()),
+                CborValue::Bytes(rec.opaque_state.clone()),
+            ));
+        }
+        items.push(CborValue::Map(fields));
     }
-    CborValue::Array(items)
+    Ok(CborValue::Array(items))
+}
+
+fn collect_external_clap_states(model: &AppModel) -> Result<BTreeMap<String, &[u8]>, BundleError> {
+    let mut out = BTreeMap::new();
+    for rec in model.clap_slots().values() {
+        if rec.opaque_state.len() > MAX_CLAP_INLINE_CBOR_STATE_BYTES {
+            if rec.opaque_state.len() > MAX_CLAP_OPAQUE_STATE_BYTES {
+                return Err(BundleError::InvalidFieldValue("clap_slot.opaque_state"));
+            }
+            let sha = sha256_hex(&rec.opaque_state);
+            out.insert(format!("{sha}.clapstate"), rec.opaque_state.as_slice());
+        }
+    }
+    Ok(out)
+}
+
+fn is_valid_clap_state_ref(path_ref: &str) -> Option<&str> {
+    let rest = path_ref.strip_prefix("plugins/")?;
+    let hash = rest.strip_suffix(".clapstate")?;
+    if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    Some(hash)
+}
+
+fn load_external_clap_state(
+    bundle_dir: Option<&Path>,
+    file_ref: &str,
+) -> Result<Vec<u8>, BundleError> {
+    let Some(expected_sha) = is_valid_clap_state_ref(file_ref) else {
+        return Err(BundleError::InvalidFieldValue(
+            "clap_slot.opaque_state_file",
+        ));
+    };
+    let Some(bundle_dir) = bundle_dir else {
+        return Err(BundleError::MissingFile(file_ref.to_owned()));
+    };
+    let plugins_dir = bundle_dir.join("plugins");
+    let meta = match fs::symlink_metadata(&plugins_dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Err(BundleError::MissingFile(file_ref.to_owned()));
+        }
+        Err(err) => return Err(BundleError::from(err)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(BundleError::SymlinkNotAllowed);
+    }
+    if !meta.file_type().is_dir() {
+        return Err(BundleError::NotADirectory);
+    }
+    let fname = &file_ref["plugins/".len()..];
+    let bytes = read_regular_file_capped(&plugins_dir.join(fname), MAX_CLAP_OPAQUE_STATE_BYTES)?;
+    if sha256_hex(&bytes) != expected_sha {
+        return Err(BundleError::ChecksumMismatch {
+            path: file_ref.to_owned(),
+        });
+    }
+    Ok(bytes)
 }
 
 fn decode_clap_slots_cbor(
     val: &CborValue,
+    bundle_dir: Option<&Path>,
 ) -> Result<BTreeMap<FxSlotTarget, ClapSlotRecord>, BundleError> {
     let Some(items) = val.as_array() else {
         return Err(BundleError::InvalidFieldType("clap_slots"));
@@ -3026,6 +3114,8 @@ fn decode_clap_slots_cbor(
         let mut slot: u8 = 0;
         let mut plugin_id: Option<String> = None;
         let mut opaque_state: Vec<u8> = Vec::new();
+        let mut has_inline_state = false;
+        let mut opaque_state_file: Option<String> = None;
         let mut missing = false;
         let mut quarantined = false;
         let mut auto_bypassed = false;
@@ -3093,6 +3183,18 @@ fn decode_clap_slots_cbor(
                         return Err(BundleError::InvalidFieldValue("clap_slot.opaque_state"));
                     }
                     opaque_state = bytes.to_vec();
+                    has_inline_state = true;
+                }
+                "opaque_state_file" => {
+                    let Some(s) = v.as_text() else {
+                        return Err(BundleError::InvalidFieldType("clap_slot.opaque_state_file"));
+                    };
+                    if is_valid_clap_state_ref(s).is_none() {
+                        return Err(BundleError::InvalidFieldValue(
+                            "clap_slot.opaque_state_file",
+                        ));
+                    }
+                    opaque_state_file = Some(s.to_owned());
                 }
                 "missing" => {
                     missing = v
@@ -3137,6 +3239,12 @@ fn decode_clap_slots_cbor(
             return Err(BundleError::InvalidFieldValue("clap_slot.slot"));
         }
         let pid = plugin_id.ok_or(BundleError::MissingField("clap_slot.plugin_id"))?;
+        if let Some(file_ref) = opaque_state_file {
+            if has_inline_state {
+                return Err(BundleError::InvalidFieldValue("clap_slot.opaque_state"));
+            }
+            opaque_state = load_external_clap_state(bundle_dir, &file_ref)?;
+        }
         out.insert(
             target,
             ClapSlotRecord {
@@ -3260,7 +3368,7 @@ fn encode_project_cbor(model: &AppModel) -> Result<Vec<u8>, BundleError> {
     if !model.clap_slots().is_empty() {
         fields.push((
             CborValue::Text("clap_slots".to_owned()),
-            encode_clap_slots_cbor(model.clap_slots()),
+            encode_clap_slots_cbor(model.clap_slots())?,
         ));
     }
     if model.launch_mode() != LaunchMode::Concurrent {
@@ -3877,7 +3985,15 @@ fn decode_offline_render_cbor(val: &CborValue) -> Result<OfflineRenderConfig, Bu
     Ok(rc.sanitized())
 }
 
+#[cfg(test)]
 fn decode_project_cbor(bytes: &[u8]) -> Result<DecodedProjectData, BundleError> {
+    decode_project_cbor_with_dir(bytes, None)
+}
+
+fn decode_project_cbor_with_dir(
+    bytes: &[u8],
+    bundle_dir: Option<&Path>,
+) -> Result<DecodedProjectData, BundleError> {
     let root = decode_cbor_with_limits(bytes, CborLimits::default())?;
     let Some(entries) = root.as_map() else {
         return Err(BundleError::InvalidFieldType("project"));
@@ -4059,7 +4175,7 @@ fn decode_project_cbor(bytes: &[u8]) -> Result<DecodedProjectData, BundleError> 
                 prophet6 = decode_prophet6_cbor(v)?;
             }
             "clap_slots" => {
-                clap_slots = decode_clap_slots_cbor(v)?;
+                clap_slots = decode_clap_slots_cbor(v, bundle_dir)?;
             }
             "launch_mode" => {
                 let Some(tok) = v.as_text() else {
@@ -4636,7 +4752,13 @@ fn decode_track_pattern_cbor(val: &CborValue) -> Option<(u8, TrackPatternData)> 
                     }
                 }
             }
-            pat.steps[si as usize] = st.sanitized();
+            let Some(si_idx) = usize::try_from(si).ok() else {
+                continue;
+            };
+            if si_idx >= STEPS_PER_PATTERN {
+                continue;
+            }
+            pat.steps[si_idx] = st.sanitized();
         }
     }
     if let Some(motion) = val.map_get_text("motion").and_then(CborValue::as_array) {
@@ -4644,7 +4766,9 @@ fn decode_track_pattern_cbor(val: &CborValue) -> Option<(u8, TrackPatternData)> 
             if let Some(pair) = item.as_array() {
                 if pair.len() == 2 {
                     if let (Some(lane), Some(raw)) = (pair[0].as_u64(), pair[1].as_bytes()) {
-                        let l = lane as usize;
+                        let Some(l) = usize::try_from(lane).ok() else {
+                            continue;
+                        };
                         if l < MOTION_LANE_COUNT {
                             let n = raw.len().min(STEPS_PER_PATTERN);
                             pat.motion_lanes[l][..n].copy_from_slice(&raw[..n]);
@@ -4655,7 +4779,7 @@ fn decode_track_pattern_cbor(val: &CborValue) -> Option<(u8, TrackPatternData)> 
             }
         }
     }
-    Some((idx as u8, pat))
+    Some((u8::try_from(idx).ok()?, pat))
 }
 
 fn decode_track_cbor(expected_idx: usize, val: &CborValue) -> Result<TrackModel, BundleError> {
@@ -5867,10 +5991,9 @@ mod tests {
     }
 
     #[test]
-    fn bundle_save_and_load_roundtrips_full_16x16_state_and_carry_over_assets() {
-        let Ok(root) = make_temp_dir("roundtrip") else {
-            return;
-        };
+    fn bundle_save_and_load_roundtrips_full_16x16_state_and_carry_over_assets() -> Result<(), String>
+    {
+        let root = make_temp_dir("roundtrip").map_err(|err| format!("make_temp_dir: {err}"))?;
         let bundle_path = root.join("live_set.sixteen");
         let afs = make_fs_with_space(EMMC_MIN_FREE_BYTES * 4);
 
@@ -6006,13 +6129,13 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 
     #[test]
-    fn hard_schema_guard_rejects_legacy_rack_cbor_and_detects_checksum_tamper() {
-        let Ok(root) = make_temp_dir("schema_guard") else {
-            return;
-        };
+    fn hard_schema_guard_rejects_legacy_rack_cbor_and_detects_checksum_tamper() -> Result<(), String>
+    {
+        let root = make_temp_dir("schema_guard").map_err(|err| format!("make_temp_dir: {err}"))?;
         let bundle_path = root.join("guarded.sixteen");
         let afs = make_fs_with_space(EMMC_MIN_FREE_BYTES * 2);
 
@@ -6044,13 +6167,12 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 
     #[test]
-    fn free_space_guard_blocks_writes_below_256_mib_floor() {
-        let Ok(root) = make_temp_dir("free_space") else {
-            return;
-        };
+    fn free_space_guard_blocks_writes_below_256_mib_floor() -> Result<(), String> {
+        let root = make_temp_dir("free_space").map_err(|err| format!("make_temp_dir: {err}"))?;
         let bundle_path = root.join("lowspace.sixteen");
         let afs = make_fs_with_space(EMMC_MIN_FREE_BYTES - 1);
         let model = AppModel::new();
@@ -6060,10 +6182,12 @@ mod tests {
         assert!(!bundle_path.exists());
 
         let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 
     #[test]
-    fn power_cut_fault_hooks_recover_cleanly_at_every_phase_and_preserve_orphans() {
+    fn power_cut_fault_hooks_recover_cleanly_at_every_phase_and_preserve_orphans(
+    ) -> Result<(), String> {
         let hooks = [
             (FaultHook::FailAfterPhase1Stage, 12_000u16, true),
             (FaultHook::FailAfterPhase2Sync, 12_000u16, true),
@@ -6073,9 +6197,8 @@ mod tests {
         ];
 
         for (idx, (hook, expected_bpm, expect_orphan)) in hooks.into_iter().enumerate() {
-            let Ok(root) = make_temp_dir(&format!("fault_{idx}")) else {
-                return;
-            };
+            let root = make_temp_dir(&format!("fault_{idx}"))
+                .map_err(|err| format!("make_temp_dir: {err}"))?;
             let bundle_path = root.join("cut.sixteen");
             let afs = make_fs_with_space(EMMC_MIN_FREE_BYTES * 4);
 
@@ -6103,13 +6226,14 @@ mod tests {
 
             let _ = fs::remove_dir_all(&root);
         }
+        Ok(())
     }
 
     #[test]
-    fn recover_verifies_live_against_commit_marker_and_restores_valid_old_on_corrupt_live() {
-        let Ok(root) = make_temp_dir("recover_corrupt_live_old") else {
-            return;
-        };
+    fn recover_verifies_live_against_commit_marker_and_restores_valid_old_on_corrupt_live(
+    ) -> Result<(), String> {
+        let root = make_temp_dir("recover_corrupt_live_old")
+            .map_err(|err| format!("make_temp_dir: {err}"))?;
         let bundle_path = root.join("corrupt_live.sixteen");
         let afs = make_fs_with_space(EMMC_MIN_FREE_BYTES * 4);
 
@@ -6157,13 +6281,13 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 
     #[test]
-    fn euclidean_pattern_length_survives_bundle_roundtrip_atomically() {
-        let Ok(root) = make_temp_dir("euclid_roundtrip") else {
-            return;
-        };
+    fn euclidean_pattern_length_survives_bundle_roundtrip_atomically() -> Result<(), String> {
+        let root =
+            make_temp_dir("euclid_roundtrip").map_err(|err| format!("make_temp_dir: {err}"))?;
         let bundle_path = root.join("euclid.sixteen");
         let afs = make_fs_with_space(EMMC_MIN_FREE_BYTES * 4);
         let r0 = RackId::from_const(0);
@@ -6193,13 +6317,13 @@ mod tests {
             assert_eq!(pat.active_step_count(), 5);
         }
         let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 
     #[test]
-    fn torn_rename_quarantines_without_deleting_and_guards_reject_bad_paths_and_symlinks() {
-        let Ok(root) = make_temp_dir("torn_and_sec") else {
-            return;
-        };
+    fn torn_rename_quarantines_without_deleting_and_guards_reject_bad_paths_and_symlinks(
+    ) -> Result<(), String> {
+        let root = make_temp_dir("torn_and_sec").map_err(|err| format!("make_temp_dir: {err}"))?;
         let bundle_path = root.join("torn.sixteen");
         let afs = make_fs_with_space(EMMC_MIN_FREE_BYTES * 4);
 
@@ -6261,6 +6385,7 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 
     fn snapshot_dir_digests(dir: &Path) -> Vec<(String, String)> {
@@ -6281,10 +6406,8 @@ mod tests {
     }
 
     #[test]
-    fn import_v1_bundle_readonly_migrates_cleanly_without_modifying_v1_dir() {
-        let Ok(root) = make_temp_dir("v1_import") else {
-            return;
-        };
+    fn import_v1_bundle_readonly_migrates_cleanly_without_modifying_v1_dir() -> Result<(), String> {
+        let root = make_temp_dir("v1_import").map_err(|err| format!("make_temp_dir: {err}"))?;
         let v1_dir = root.join("legacy_live.sixteen");
         assert!(fs::create_dir_all(&v1_dir).is_ok());
 
@@ -6311,9 +6434,8 @@ mod tests {
                 CborValue::Unsigned(2),
             ),
         ]);
-        let Ok(project_bytes) = encode_cbor(&project_cbor) else {
-            return;
-        };
+        let project_bytes =
+            encode_cbor(&project_cbor).map_err(|err| format!("encode_cbor: {err}"))?;
 
         let track0_cbor = CborValue::Map(vec![
             (
@@ -6364,9 +6486,8 @@ mod tests {
                 CborValue::Array(vec![track0_cbor]),
             ),
         ]);
-        let Ok(scene01_bytes) = encode_cbor(&scene01_cbor) else {
-            return;
-        };
+        let scene01_bytes =
+            encode_cbor(&scene01_cbor).map_err(|err| format!("encode_cbor: {err}"))?;
 
         let manifest_cbor = CborValue::Map(vec![
             (
@@ -6423,9 +6544,8 @@ mod tests {
                 ]),
             ),
         ]);
-        let Ok(manifest_bytes) = encode_cbor(&manifest_cbor) else {
-            return;
-        };
+        let manifest_bytes =
+            encode_cbor(&manifest_cbor).map_err(|err| format!("encode_cbor: {err}"))?;
 
         assert!(fs::write(v1_dir.join("manifest.cbor"), &manifest_bytes).is_ok());
         assert!(fs::write(v1_dir.join("project.cbor"), &project_bytes).is_ok());
@@ -6513,13 +6633,13 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 
     #[test]
-    fn m2_v2_bundle_roundtrips_arranger_prophet6_clap_slots_and_enforces_stage_lock() {
-        let Ok(root) = make_temp_dir("m2_roundtrip") else {
-            return;
-        };
+    fn m2_v2_bundle_roundtrips_arranger_prophet6_clap_slots_and_enforces_stage_lock(
+    ) -> Result<(), String> {
+        let root = make_temp_dir("m2_roundtrip").map_err(|err| format!("make_temp_dir: {err}"))?;
         let bundle_path = root.join("m2_stage.sixteen");
         let afs = AtomicFs::with_checker(
             FreeSpaceGuard::default(),
@@ -6596,13 +6716,13 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 
     #[test]
-    fn wave1_dirty_scene_save_source_prj_unknown_keys_and_resume_quarantine() {
-        let Ok(root) = make_temp_dir("wave1_full") else {
-            return;
-        };
+    fn wave1_dirty_scene_save_source_prj_unknown_keys_and_resume_quarantine() -> Result<(), String>
+    {
+        let root = make_temp_dir("wave1_full").map_err(|err| format!("make_temp_dir: {err}"))?;
         let bundle_path = root.join("wave1.sixteen");
         let afs = AtomicFs::with_checker(
             FreeSpaceGuard::default(),
@@ -6758,10 +6878,11 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 
     #[test]
-    fn decode_project_cbor_backwards_compat_missing_u8_bus_vols() {
+    fn decode_project_cbor_backwards_compat_missing_u8_bus_vols() -> Result<(), String> {
         let mut model = AppModel::new();
         model.dispatch(crate::Command::SetGlobalBusVolume {
             bus_idx: 0,
@@ -6776,15 +6897,12 @@ mod tests {
             volume: 85,
         });
 
-        let raw_res = encode_project_cbor(&model);
-        assert!(raw_res.is_ok());
-        let Ok(raw_bytes) = raw_res else {
-            return;
-        };
-        let parsed = decode_cbor_with_limits(&raw_bytes, CborLimits::default());
-        assert!(parsed.is_ok());
-        let Ok(CborValue::Map(entries)) = parsed else {
-            return;
+        let raw_bytes =
+            encode_project_cbor(&model).map_err(|err| format!("encode_project_cbor: {err:?}"))?;
+        let parsed = decode_cbor_with_limits(&raw_bytes, CborLimits::default())
+            .map_err(|err| format!("decode_cbor: {err:?}"))?;
+        let CborValue::Map(entries) = parsed else {
+            return Err("project CBOR root must be a map".to_owned());
         };
         let filtered: Vec<(CborValue, CborValue)> = entries
             .into_iter()
@@ -6806,18 +6924,17 @@ mod tests {
                 assert_eq!(proj.master_vol, 85);
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn cross_project_save_never_corrupts_scenes_and_same_origin_reuses_clean_inodes() {
+    fn cross_project_save_never_corrupts_scenes_and_same_origin_reuses_clean_inodes(
+    ) -> Result<(), String> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
 
-        let root_res = make_temp_dir("cross_proj_origin");
-        assert!(root_res.is_ok());
-        let Ok(root) = root_res else {
-            return;
-        };
+        let root =
+            make_temp_dir("cross_proj_origin").map_err(|err| format!("make_temp_dir: {err}"))?;
         let afs = AtomicFs::with_checker(
             FreeSpaceGuard::default(),
             Box::new(FixedFreeSpaceChecker::new(2 * 1024 * 1024 * 1024)),
@@ -6857,12 +6974,8 @@ mod tests {
         assert!(afs.save_bundle(&proj_b, &project_b_path).is_ok());
 
         // Load Project B -> dirty_scenes_mask == 0, loaded_bundle_origin == ProjectB.sixteen
-        let loaded_b = AtomicFs::load_bundle(&project_b_path);
-        assert!(loaded_b.is_ok());
-        let Ok(mut b_bundle) = loaded_b else {
-            let _ = fs::remove_dir_all(&root);
-            return;
-        };
+        let mut b_bundle = AtomicFs::load_bundle(&project_b_path)
+            .map_err(|err| format!("load_bundle: {err:?}"))?;
         assert_eq!(b_bundle.model.dirty_scenes_mask(), 0);
         assert!(b_bundle.model.loaded_bundle_origin().is_some());
 
@@ -6927,15 +7040,13 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 
     #[test]
-    fn chunked_64kib_streaming_copy_verifies_multi_chunk_payloads() {
-        let root_res = make_temp_dir("stream_copy_64k");
-        assert!(root_res.is_ok());
-        let Ok(root) = root_res else {
-            return;
-        };
+    fn chunked_64kib_streaming_copy_verifies_multi_chunk_payloads() -> Result<(), String> {
+        let root =
+            make_temp_dir("stream_copy_64k").map_err(|err| format!("make_temp_dir: {err}"))?;
         let src = root.join("large_sample.wav");
         let dst = root.join("large_sample_copy.wav");
 
@@ -6953,15 +7064,14 @@ mod tests {
         assert_eq!(copied.ok(), Some(payload));
 
         let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 
     #[test]
-    fn track_unknown_cbor_keys_and_new_stretch_sidechain_fx_fields_roundtrip() {
-        let root_res = make_temp_dir("track_unknown_and_r1a_fields");
-        assert!(root_res.is_ok());
-        let Ok(root) = root_res else {
-            return;
-        };
+    fn track_unknown_cbor_keys_and_new_stretch_sidechain_fx_fields_roundtrip() -> Result<(), String>
+    {
+        let root = make_temp_dir("track_unknown_and_r1a_fields")
+            .map_err(|err| format!("make_temp_dir: {err}"))?;
         let afs = AtomicFs::with_checker(
             FreeSpaceGuard::default(),
             Box::new(FixedFreeSpaceChecker::new(2 * 1024 * 1024 * 1024)),
@@ -7061,10 +7171,12 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 
     #[test]
-    fn pro_dj_link_audio_beat_sync_roundtrips_project_cbor_without_stage_lock() {
+    fn pro_dj_link_audio_beat_sync_roundtrips_project_cbor_without_stage_lock() -> Result<(), String>
+    {
         let mut model = AppModel::new();
         model.dispatch(crate::Command::SetProDjLinkConfig(ProDjLinkConfig {
             enabled: true,
@@ -7073,19 +7185,14 @@ mod tests {
             audio_beat_sync_enabled: false,
             ..ProDjLinkConfig::new()
         }));
-        let bytes = encode_project_cbor(&model);
-        assert!(bytes.is_ok());
-        let Ok(bytes) = bytes else {
-            return;
-        };
-        let decoded = decode_project_cbor(&bytes);
-        assert!(decoded.is_ok());
-        let Ok(project) = decoded else {
-            return;
-        };
+        let bytes =
+            encode_project_cbor(&model).map_err(|err| format!("encode_project_cbor: {err:?}"))?;
+        let project =
+            decode_project_cbor(&bytes).map_err(|err| format!("decode_project_cbor: {err:?}"))?;
         assert!(project.pro_dj_link.enabled);
         assert!(!project.pro_dj_link.sync_guard);
         assert!(!project.pro_dj_link.audio_beat_sync_enabled);
         assert!(!project.pro_dj_link.stage_lock);
+        Ok(())
     }
 }
