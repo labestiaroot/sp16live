@@ -2,7 +2,9 @@
 
 > **Document Scope:** Complete clean-room (`INV-FW-03`, pure LF) 3-generation UI/UX and screen-architecture cross-reference for **`labestiaroot/sp16live`** (`SP16:LIVE v3`, `AGPL-3.0-only`, clean-slate Rust).  
 > **Authoritative Specs:** [`PRD-SP16LIVE-V3-RUST.md`](../00-inception/PRD-SP16LIVE-V3-RUST.md) · [`ADR-V3-ARCHITECTURE-AND-CRATES.md`](../00-inception/ADR-V3-ARCHITECTURE-AND-CRATES.md) · [`LEGACY-BUGHUNT-LESSONS.md`](../00-inception/LEGACY-BUGHUNT-LESSONS.md) · [`screen-and-workflow-catalog.md`](./screens-and-workflows/screen-and-workflow-catalog.md) · [`visual-gallery/README.md`](./visual-gallery/README.md)  
-> **Coverage Guarantee:** `91 / 91` unique Stock `v1.60` declarative layouts (`LS_L_*`), `53 / 53` `livesp16 v2` corpus screen records (`45` unique IDs), `42 / 42` registered v2 popups (`40` unique IDs), `15 / 15` ad-hoc/duplicate v2 modal flows, and all `196 / 196` bundled `visual-gallery` PNG captures (`11` audit contact sheets + `179` individual `800×480` shots covering `46/46` screens, `66/66` popups, `24/24` FX visuals, `16` runtime modals/toasts, `10` chrome/bar/P-lock states, `2` icon/glyph atlases + `5` media + `1` plugin) mapped 1:1 into `SP16:LIVE v3`'s `10` primary surfaces and unified sheets with zero lost musical features.
+> **Workflow Scope Note:** the frozen Wave 0 traceability matrix covers `WF-01..WF-18`; Wave 3 flagship workflows `WF-19..WF-22` (Split Mixer/Dual Home, WSOLA/PVoc/Flagship FX/Studio visualizers, Live Sequencer/Motion/Arranger, FLAC/AIFF/WAV/Kaiser/LiveSampler/MemoryBudget/FrameDiff/TouchStrip/Browser/Keyboard) are implemented and executed by `sp16-sim` (`crates/sp16-sim/src/w3.rs`), bringing total `sp16-sim` coverage to `WF-01..WF-22`.
+>
+> **Coverage Guarantee:** `91 / 91` unique Stock `v1.60` declarative layouts (`LS_L_*`), `53 / 53` `livesp16 v2` corpus screen records (`45` unique IDs), `42 / 42` registered v2 popups (`40` unique IDs), `15 / 15` ad-hoc/duplicate v2 modal flows, and all `196 / 196` bundled `visual-gallery` PNG captures (`179` individual `800×480` screen shots covering `46/46` screens, `66/66` popups, `24/24` FX visuals, `16` runtime modals/toasts, `10` chrome/bar/P-lock states, `2` icon/glyph atlases + `11` audit contact sheets + `5` media + `1` plugin) mapped 1:1 into `SP16:LIVE v3`'s `10` primary surfaces and unified sheets with zero lost musical features.
 
 ---
 
@@ -300,7 +302,7 @@ Every single one of the `91` stock declarative layout CSVs is accounted for belo
 
 ## 4. Visual Gallery Cross-Reference Index (`196 / 196` PNG Captures: `11` Sheets + `179` Screens + `5` Media + `1` Plugin)
 
-All `196` clean-room `800×480` captures under `./visual-gallery/` (`11` Master Audit Contact Sheets + `179` individual `screens/` captures + `5` `media/` + `1` `plugins/`) are linked below. For the complete `196`-file flat checklist, see [`visual-gallery/README.md`](./visual-gallery/README.md), [`catalog.json`](./visual-gallery/catalog.json), and [`audit-manifest.json`](./visual-gallery/audit-manifest.json).
+All `196` clean-room PNG captures under `./visual-gallery/` (`179` individual `800×480` `screens/` captures + `11` Master Audit Contact Sheets + `5` `media/` + `1` `plugins/`) are linked below. For the complete `196`-file flat checklist, see [`visual-gallery/README.md`](./visual-gallery/README.md), [`catalog.json`](./visual-gallery/catalog.json), and [`audit-manifest.json`](./visual-gallery/audit-manifest.json).
 
 | # | Primary Highlight PNG Link (`30` Core Rows + Complete Coverage Below) | Stock `LS_L_*` Ancestor | `v2` Screen / Popup | `v3` Target Surface (`1..10`) | Keep Visual Proportion | Eliminate `v2` Bug |
 | :---: | :--- | :--- | :--- | :--- | :--- | :--- |

@@ -1,6 +1,6 @@
 ---
 trigger: glob
-globs: "lib/**/*.js, scripts/**/*.js, mcp/**/*.js, src/**/*.{js,ts,py,go,rs}"
+globs: "crates/**/src/**/*.rs, native/**, packaging/**, scripts/**"
 description: "Core production code Separation of Duties, security hardening, and zero-mock standards."
 ---
 
