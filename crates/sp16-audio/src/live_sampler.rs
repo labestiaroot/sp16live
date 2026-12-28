@@ -681,6 +681,23 @@ pub struct AudioBeatSyncEstimate {
 
 pub type BeatSyncEstimate = AudioBeatSyncEstimate;
 
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub enum BeatGridState {
+    #[default]
+    Searching,
+    Holding,
+}
+
+#[derive(Copy, Clone, PartialEq, Debug, Default)]
+pub struct BeatGrid {
+    pub valid: bool,
+    pub bpm: f32,
+    pub holding: bool,
+    pub beat_frame: u64,
+    pub beat_in_bar: u8,
+    pub generation: u32,
+}
+
 pub struct AudioBeatSync {
     sample_rate: u32,
     ring: Vec<f32>,
@@ -692,6 +709,18 @@ pub struct AudioBeatSync {
     locked: bool,
     lock_count: u32,
     last_estimate: Option<AudioBeatSyncEstimate>,
+    afs_latency_frames: u32,
+    lead_frames: u32,
+    period_frames: u32,
+    offset_ms: f32,
+    tap_base_frame: u64,
+    tap_origin_frame: u64,
+    last_tap_frame: u64,
+    has_tap: bool,
+    beat_frame_anchor: u64,
+    beat_in_bar: u8,
+    generation: u32,
+    grid_state: BeatGridState,
 }
 
 impl AudioBeatSync {
@@ -713,6 +742,18 @@ impl AudioBeatSync {
             locked: false,
             lock_count: 0,
             last_estimate: None,
+            afs_latency_frames: 0,
+            lead_frames: 0,
+            period_frames: 0,
+            offset_ms: 0.0,
+            tap_base_frame: 0,
+            tap_origin_frame: 0,
+            last_tap_frame: 0,
+            has_tap: false,
+            beat_frame_anchor: 0,
+            beat_in_bar: 0,
+            generation: 0,
+            grid_state: BeatGridState::Searching,
         }
     }
 
@@ -786,6 +827,18 @@ impl AudioBeatSync {
         self.locked = false;
         self.lock_count = 0;
         self.last_estimate = None;
+        self.afs_latency_frames = 0;
+        self.lead_frames = 0;
+        self.period_frames = 0;
+        self.offset_ms = 0.0;
+        self.tap_base_frame = 0;
+        self.tap_origin_frame = 0;
+        self.last_tap_frame = 0;
+        self.has_tap = false;
+        self.beat_frame_anchor = 0;
+        self.beat_in_bar = 0;
+        self.generation = 0;
+        self.grid_state = BeatGridState::Searching;
     }
 
     pub fn analyze(&mut self) -> Option<AudioBeatSyncEstimate> {
@@ -997,6 +1050,91 @@ impl AudioBeatSync {
     pub fn update(&mut self, samples: &[f32]) -> Option<AudioBeatSyncEstimate> {
         self.process(samples)
     }
+
+    pub fn set_latency_compensation(
+        &mut self,
+        afs_latency_frames: u32,
+        lead_frames: u32,
+        period_frames: u32,
+        offset_ms: f32,
+    ) {
+        self.afs_latency_frames = afs_latency_frames;
+        self.lead_frames = lead_frames;
+        self.period_frames = period_frames;
+        self.offset_ms = if offset_ms.is_finite() {
+            offset_ms
+        } else {
+            0.0
+        };
+    }
+
+    pub fn record_tap_frame(&mut self, tap_base_frame: u64, tap_origin_frame: u64) {
+        let tap_frame = tap_base_frame.wrapping_add(tap_origin_frame);
+        let gap_limit = self.sample_rate as u64;
+        if self.has_tap {
+            let gap = tap_frame.saturating_sub(self.last_tap_frame);
+            if gap > gap_limit {
+                self.smoothed_bpm = 120.0;
+                self.phase_error = 0.0;
+                self.confidence = 0.0;
+                self.locked = false;
+                self.lock_count = 0;
+                self.last_estimate = None;
+                self.beat_frame_anchor = 0;
+                self.beat_in_bar = 0;
+                self.generation = 0;
+                self.grid_state = BeatGridState::Searching;
+            }
+        }
+        self.tap_base_frame = tap_base_frame;
+        self.tap_origin_frame = tap_origin_frame;
+        self.last_tap_frame = tap_frame;
+        self.has_tap = true;
+    }
+
+    pub fn mark_downbeat(&mut self, render_frame: u64) {
+        self.beat_frame_anchor = render_frame;
+        self.beat_in_bar = 0;
+        self.generation = self.generation.wrapping_add(1);
+        self.grid_state = if self.locked || self.has_tap {
+            BeatGridState::Holding
+        } else {
+            BeatGridState::Searching
+        };
+    }
+
+    pub fn beat_grid(&self) -> BeatGrid {
+        let bpm = if self.smoothed_bpm.is_finite() && self.smoothed_bpm > 0.0 {
+            self.smoothed_bpm
+        } else {
+            120.0
+        };
+        let offset_frames = ((self.offset_ms / 1000.0) * (self.sample_rate as f32)).round() as i64;
+        let round_trip = (self.afs_latency_frames as i64) + (self.lead_frames as i64);
+        let base = if self.beat_frame_anchor != 0 {
+            self.beat_frame_anchor as i64
+        } else if self.has_tap {
+            (self.tap_base_frame as i64) + (self.tap_origin_frame as i64)
+        } else {
+            0
+        };
+        let compensated = base + offset_frames - round_trip;
+        let beat_frame = if compensated < 0 {
+            0
+        } else {
+            compensated as u64
+        };
+        let valid = self.has_tap || self.beat_frame_anchor != 0 || self.last_estimate.is_some();
+        let holding = matches!(self.grid_state, BeatGridState::Holding) || self.locked;
+        BeatGrid {
+            valid,
+            bpm,
+            holding,
+            beat_frame,
+            beat_in_bar: self.beat_in_bar,
+            generation: self.generation,
+        }
+    }
 }
 
 impl Default for AudioBeatSync {
@@ -1028,5 +1166,54 @@ mod audio_beat_sync_tests {
         } else {
             unreachable!("no estimate");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_latency_compensation_updates_grid_offset() {
+        let mut sync = AudioBeatSync::with_sample_rate(44_100);
+        sync.record_tap_frame(10_000, 500);
+        sync.set_latency_compensation(128, 64, 0, 10.0);
+        let grid = sync.beat_grid();
+        // offset = 10ms * 44100 = 441 frames; round_trip = 128+64=192
+        // base = 10500; compensated = 10500 + 441 - 192 = 10749
+        assert!(grid.valid);
+        assert_eq!(grid.beat_frame, 10_749);
+    }
+
+    #[test]
+    fn record_tap_frame_resets_on_large_gap() {
+        let mut sync = AudioBeatSync::with_sample_rate(44_100);
+        sync.record_tap_frame(1_000, 0);
+        sync.mark_downbeat(1_000);
+        let g1 = sync.beat_grid();
+        assert!(g1.generation >= 1);
+        assert!(matches!(sync.grid_state, BeatGridState::Holding) || sync.has_tap);
+
+        // gap larger than 1 second (44100 frames) should reset tracker state
+        sync.record_tap_frame(100_000, 0);
+        let g2 = sync.beat_grid();
+        assert_eq!(g2.generation, 0);
+        assert!(!g2.holding);
+        assert_eq!(sync.smoothed_bpm, 120.0);
+        assert!(!sync.is_locked());
+    }
+
+    #[test]
+    fn mark_downbeat_sets_anchor_and_beat_grid_holds() {
+        let mut sync = AudioBeatSync::with_sample_rate(44_100);
+        sync.record_tap_frame(5_000, 0);
+        sync.mark_downbeat(8_000);
+        let grid = sync.beat_grid();
+        assert!(grid.valid);
+        assert!(grid.holding);
+        assert_eq!(grid.beat_frame, 8_000);
+        assert_eq!(grid.beat_in_bar, 0);
+        assert_eq!(grid.generation, 1);
+        assert!(grid.bpm > 0.0);
     }
 }

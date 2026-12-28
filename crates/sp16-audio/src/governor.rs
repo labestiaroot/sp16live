@@ -18,6 +18,18 @@ pub const GOVERNOR_WARN_THRESHOLD: f32 = 0.80;
 /// EMA guard / shedding threshold (`85%` of period budget).
 pub const GOVERNOR_GUARD_THRESHOLD: f32 = 0.85;
 
+// B4P1-11 centralized DSP thresholds.
+/// DSP warn threshold (`85%` of period budget).
+pub const DSP_WARN_THRESHOLD: f32 = 0.85;
+/// Idle sleep DBFS floor (`-90.0 dBFS`).
+pub const IDLE_SLEEP_DBFS: f32 = -90.0;
+/// Idle hard silence DBFS floor (`-120.0 dBFS`).
+pub const IDLE_HARD_SILENCE_DBFS: f32 = -120.0;
+/// Idle sleep hold blocks (`64` blocks @ 64-frame / 44.1kHz).
+pub const IDLE_SLEEP_HOLD_BLOCKS: u32 = 64;
+/// Denormal flush epsilon (`1.0e-20`).
+pub const DENORMAL_FLUSH_EPS: f32 = 1.0e-20;
+
 /// Hysteresis recovery threshold back to `Nominal` (`< 75%`).
 pub const GOVERNOR_NOMINAL_RECOVERY_THRESHOLD: f32 = 0.75;
 
@@ -224,5 +236,35 @@ impl DspBudgetGovernor {
 impl Default for DspBudgetGovernor {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod governor_tests {
+    use super::*;
+
+    #[test]
+    fn dsp_warn_threshold_is_0_85() {
+        assert_eq!(DSP_WARN_THRESHOLD, 0.85);
+    }
+
+    #[test]
+    fn idle_sleep_dbfs_is_neg_90() {
+        assert_eq!(IDLE_SLEEP_DBFS, -90.0);
+    }
+
+    #[test]
+    fn idle_hard_silence_dbfs_is_neg_120() {
+        assert_eq!(IDLE_HARD_SILENCE_DBFS, -120.0);
+    }
+
+    #[test]
+    fn idle_sleep_hold_blocks_is_64() {
+        assert_eq!(IDLE_SLEEP_HOLD_BLOCKS, 64);
+    }
+
+    #[test]
+    fn denormal_flush_eps_is_1_e20() {
+        assert_eq!(DENORMAL_FLUSH_EPS, 1.0e-20);
     }
 }
