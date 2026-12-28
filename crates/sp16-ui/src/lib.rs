@@ -447,7 +447,7 @@ impl RenderPlan {
     /// Deterministic hit-testing in reverse Z-order (topmost primary overlay wins,
     /// then compact 16-strip targets).
     pub fn hit_test(&self, pt: TouchPoint) -> Option<UiMsg> {
-        let scrim = RectI16::new(0, HEADER_H as i16, SCREEN_W, BODY_H);
+        let scrim = RectI16::FULL_SCREEN;
         if let Some(scrim_pos) = self.hit_targets.iter().position(|t| t.rect == scrim) {
             if let Some(action) = self.hit_targets[(scrim_pos + 1)..]
                 .iter()
@@ -817,7 +817,7 @@ mod tests {
             return;
         }
 
-        let scrim = RectI16::new(0, HEADER_H as i16, SCREEN_W, BODY_H);
+        let scrim = RectI16::FULL_SCREEN;
         let scrim_pos = plan.hit_targets.iter().position(|t| t.rect == scrim);
 
         let mut header_rects = Vec::new();
@@ -889,7 +889,7 @@ mod tests {
 
     fn require_target_center(plan: &RenderPlan, expected: UiMsg, label: &str) -> TouchPoint {
         let found = plan.hit_targets.iter().rev().find_map(|t| {
-            if t.action == expected {
+            if t.action == expected && t.rect != RectI16::FULL_SCREEN {
                 let cx = (t.rect.x + (t.rect.w as i16) / 2) as u16;
                 let cy = (t.rect.y + (t.rect.h as i16) / 2) as u16;
                 Some(TouchPoint::new_clamped(cx, cy))
@@ -912,7 +912,7 @@ mod tests {
             .chain(plan.compact_hit_targets.iter())
             .rev()
             .find_map(|t| {
-                if t.action == expected {
+                if t.action == expected && t.rect != RectI16::FULL_SCREEN {
                     let cx = (t.rect.x + (t.rect.w as i16) / 2) as u16;
                     let cy = (t.rect.y + (t.rect.h as i16) / 2) as u16;
                     Some(TouchPoint::new_clamped(cx, cy))
@@ -3936,7 +3936,7 @@ mod pr26_wiring_tests {
         label: &str,
     ) -> sp16_core::TouchPoint {
         let found = plan.hit_targets.iter().rev().find_map(|t| {
-            if t.action == expected {
+            if t.action == expected && t.rect != crate::RectI16::FULL_SCREEN {
                 let cx = (t.rect.x + (t.rect.w as i16) / 2) as u16;
                 let cy = (t.rect.y + (t.rect.h as i16) / 2) as u16;
                 Some(sp16_core::TouchPoint::new_clamped(cx, cy))

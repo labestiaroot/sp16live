@@ -147,7 +147,7 @@ fn find_target_rect(plan: &RenderPlan, expected: &UiMsg) -> Option<RectI16> {
     plan.hit_targets
         .iter()
         .rev()
-        .find(|t| &t.action == expected)
+        .find(|t| t.rect != RectI16::FULL_SCREEN && &t.action == expected)
         .map(|t| t.rect)
         .or_else(|| {
             plan.compact_hit_targets
@@ -1193,30 +1193,20 @@ fn knob_xyfx_arranger_utility_samplebrowser_bindings_and_resets() {
     assert!(plan_has_text(&plan, "XY FX"));
     for col in 0..6u8 {
         reset_knob(&mut model, &mut ui, col);
-        if col < PROPHET6_PARAM_COUNT as u8 {
-            let before = model.prophet6().param(col).unwrap_or(0.0);
-            let _ = send(&mut model, &mut ui, UiMsg::TurnKnob { col, delta: -1 });
-            let expected = (before - 0.02).clamp(0.0, 1.0);
-            assert_f32_close(
-                model.prophet6().param(col).unwrap_or(0.0),
-                expected,
-                "xyfx p6 knob",
-            );
-        } else {
-            let before = if col == 4 {
-                model.send_a_vol()
-            } else {
-                model.master_vol()
-            };
-            let _ = send(&mut model, &mut ui, UiMsg::TurnKnob { col, delta: 1 });
-            let after = if col == 4 {
-                model.send_a_vol()
-            } else {
-                model.master_vol()
-            };
-            assert_eq!(after, (i32::from(before) + 3).clamp(0, 127) as u8);
+        let before = *model.xy_fx();
+        let _ = send(&mut model, &mut ui, UiMsg::TurnKnob { col, delta: -1 });
+        let after = *model.xy_fx();
+        match col {
+            0 => assert_ne!(after.mode, before.mode, "xyfx K1 must change mode"),
+            1 => assert!(after.x < before.x, "xyfx K2 must lower X"),
+            2 => assert!(after.y < before.y, "xyfx K3 must lower Y"),
+            3 => assert!(after.mix < before.mix, "xyfx K4 must lower mix"),
+            4 => assert_ne!(after.hold, before.hold, "xyfx K5 must toggle hold"),
+            5 => assert_ne!(after.target, before.target, "xyfx K6 must step target"),
+            _ => unreachable!(),
         }
         reset_knob(&mut model, &mut ui, col);
+        assert_eq!(*model.xy_fx(), before, "xyfx K{} reset", col + 1);
     }
 
     // Arranger K1..K6 fallback knobs + reset.

@@ -197,7 +197,7 @@ fn assert_plan_valid(plan: &RenderPlan, label: &str, expected_screen: Option<Scr
         return;
     }
 
-    let scrim = RectI16::new(0, HEADER_H as i16, SCREEN_W, BODY_H);
+    let scrim = RectI16::FULL_SCREEN;
     let scrim_idx = plan.hit_targets.iter().position(|t| t.rect == scrim);
     let mut header = Vec::new();
     let mut body = Vec::new();
@@ -260,7 +260,7 @@ fn find_action_rect(plan: &RenderPlan, action: &UiMsg) -> Option<RectI16> {
     plan.hit_targets
         .iter()
         .rev()
-        .find(|t| &t.action == action)
+        .find(|t| t.rect != RectI16::FULL_SCREEN && &t.action == action)
         .map(|t| t.rect)
         .or_else(|| {
             plan.compact_hit_targets

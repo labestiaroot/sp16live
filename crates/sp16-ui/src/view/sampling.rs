@@ -767,7 +767,7 @@ pub(crate) fn render_arranger_body(
                 UiTextAlign::Left,
                 TEXT_PRIMARY,
             );
-            b.add_target(row, UiMsg::ArrangerSelectSection(idx));
+            b.add_compact_target(row, UiMsg::ArrangerSelectSection(idx));
         }
         let end_y = table.y + 32 + (arr.sections.len().min(max_rows) as i16) * row_h + 6;
         if end_y <= table.bottom() as i16 - 24 {

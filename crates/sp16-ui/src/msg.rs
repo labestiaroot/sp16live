@@ -623,6 +623,28 @@ impl UiState {
         s.utility_page = UtilityPage::from_utility_tab(snap.utility_tab);
         s
     }
+
+    /// Returns `true` when any modal, popup, dialog, or keyboard sheet is open.
+    pub fn any_modal_open(&self, snap: &AppSnapshot) -> bool {
+        let model_modal = !matches!(
+            snap.active_modal(),
+            None | Some(sp16_model::ModalSnapshot::Toast(_))
+        );
+        model_modal
+            || self.keyboard.open
+            || self.preset_popup_open
+            || self.project_popup_open
+            || self.bpm_popup_open
+            || self.scale_popup_open
+            || self.sidechain_popup_open
+            || self.strip_param_popup_open
+            || self.copy_popup.is_some()
+            || self.track_type_popup_open
+            || self.slice_grid_popup_open
+            || self.motion_param_popup_open
+            || self.progress_modal.is_some()
+            || self.confirm_dialog.is_some()
+    }
 }
 
 /// Pure Elm/TEA message space covering resistive touch (`Down`/`Move`/`Up`),
@@ -1091,7 +1113,7 @@ fn update_ui_inner(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffe
             let plan = crate::view::view_ui(&snap, &tel, ui);
 
             // Check if the touch hit a continuous drag region first when no higher modal blocks it.
-            let has_modal = snap.active_modal().is_some() || ui.keyboard.open;
+            let has_modal = ui.any_modal_open(&snap);
             if !has_modal {
                 if let Some(drag) = plan.drag_hit_test(pt) {
                     ui.active_drag = Some(ActiveDrag {
@@ -4064,6 +4086,51 @@ fn current_fx_slot_param(model: &AppModel, target: FxSlotTarget, param_idx: u8) 
     slot.map_or(0.5, |s| s.params[idx])
 }
 
+fn xy_fx_overlay_active(ui: &UiState) -> bool {
+    ui.xy_fx_open || ui.show_xy_fx || ui.xy_fx_view || ui.xy_fx_active || ui.xy_fx_screen
+}
+
+fn prev_stretch_mode(cur: StretchMode) -> StretchMode {
+    match cur {
+        StretchMode::Off => StretchMode::Pvoc,
+        StretchMode::Wsola => StretchMode::Off,
+        StretchMode::Pvoc => StretchMode::Wsola,
+    }
+}
+
+fn step_xy_fx_target(cur: XyFxTarget, delta: i16, rack: RackId, track: TrackId) -> XyFxTarget {
+    if delta == 0 {
+        return cur;
+    }
+    let total: isize = 3 + 16 + 256;
+    let cur_idx = match cur {
+        XyFxTarget::Master => 0,
+        XyFxTarget::SendA => 1,
+        XyFxTarget::SendB => 2,
+        XyFxTarget::Rack(r) => 3 + isize::from(r.min(15)),
+        XyFxTarget::Track { rack: r, track: t } => {
+            19 + isize::from(r.min(15)) * 16 + isize::from(t.min(15))
+        }
+    };
+    let step = if delta > 0 { 1isize } else { -1isize };
+    let next = (cur_idx + step).rem_euclid(total);
+    if next == 0 {
+        XyFxTarget::Master
+    } else if next == 1 {
+        XyFxTarget::SendA
+    } else if next == 2 {
+        XyFxTarget::SendB
+    } else if next < 19 {
+        XyFxTarget::Rack(((next - 3).clamp(0, 15)) as u8)
+    } else {
+        let idx = (next - 19).clamp(0, 255);
+        let r = (idx / 16) as u8;
+        let t = (idx % 16) as u8;
+        let _ = (rack, track);
+        XyFxTarget::Track { rack: r, track: t }
+    }
+}
+
 /// Handles `TapKnobCol(col)` (SHIFT + Tap resets the exact dynamically-bound parameter to default).
 fn apply_tap_knob_col(model: &mut AppModel, ui: &mut UiState, col: u8) {
     if !model.shift_held() {
@@ -4072,6 +4139,28 @@ fn apply_tap_knob_col(model: &mut AppModel, ui: &mut UiState, col: u8) {
     let rack = model.focus().focused_rack;
     let track = model.focus().selected_track;
     match model.active_screen() {
+        ScreenId::FxBuses if xy_fx_overlay_active(ui) => {
+            let def = XyFxParams::default();
+            match col {
+                0 => model.dispatch(Command::SetXyFxMode(def.mode)),
+                1 | 2 => model.dispatch(Command::SetXyFxPosition {
+                    x: def.x,
+                    y: def.y,
+                    touch: false,
+                }),
+                3 => model.dispatch(Command::SetXyFxMix(def.mix)),
+                4 => model.dispatch(Command::SetXyFxToggle {
+                    hold: Some(def.hold),
+                    latch: None,
+                    strip_enabled: None,
+                    bypass: None,
+                    reverse: None,
+                    limiter: None,
+                }),
+                5 => model.dispatch(Command::SetXyFxTarget(def.target)),
+                _ => {}
+            }
+        }
         ScreenId::FxBuses if (col as usize) < PROPHET6_PARAM_COUNT => {
             if let Some(def) = Prophet6State::default_param(col) {
                 model.dispatch(Command::Prophet6SetParam {
@@ -4163,11 +4252,83 @@ fn apply_tap_knob_col(model: &mut AppModel, ui: &mut UiState, col: u8) {
             _ => model.dispatch(Command::ResetKnobToDefault(col)),
         },
         ScreenId::SampleBrowser => match col {
+            0 => model.dispatch(Command::SetBrowserStorageRoot(BrowserStorageRoot::Emmc)),
+            1 => model.dispatch(Command::SetBrowserSortOrder(BrowserSortOrder::DirsFirst)),
+            2 => model.dispatch(Command::SetBrowserPreviewActive(false)),
+            3 => model.dispatch(Command::SelectBrowserSoundTarget {
+                rack: RackId::clamped(0),
+                track: TrackId::clamped(0),
+            }),
             4 => model.dispatch(Command::SetBrowserPreviewVolume(
                 sp16_model::SampleBrowserState::default().preview_volume,
             )),
-            _ => model.dispatch(Command::ResetKnobToDefault(col)),
+            5 => model.dispatch(Command::SetBrowserCursor(0)),
+            _ => {}
         },
+        ScreenId::Sampling => {
+            let we = model.wave_edit().clone();
+            let total = we.total_frames.max(44_100);
+            let cur_end = if we.trim_end > 0 {
+                we.trim_end.min(total)
+            } else {
+                total
+            };
+            match col {
+                0 => model.dispatch(Command::WaveEditTrim {
+                    start: 0,
+                    end: cur_end,
+                }),
+                1 => model.dispatch(Command::WaveEditTrim {
+                    start: we.trim_start.min(total),
+                    end: total,
+                }),
+                2 => model.dispatch(Command::WaveEditScale(sp16_model::DEFAULT_WAVE_SCALE_PCT)),
+                3 => ui.wave_slice_count = 8,
+                4 => ui.wave_zoom = 1,
+                5 => {
+                    model.dispatch(Command::WaveEditSetStretchMode(StretchMode::Off));
+                    model.dispatch(Command::SetTrackStretchMode {
+                        rack: we.source_rack,
+                        track: we.source_track,
+                        mode: StretchMode::Off,
+                    });
+                }
+                _ => {}
+            }
+        }
+        ScreenId::Home if ui.home_mode == HomeViewMode::PerfStrip => {
+            let ts = model.touch_strip().clone();
+            match col {
+                0 => model.dispatch(Command::SetTouchStripMode(TouchStripMode::Pitch)),
+                1 => model.dispatch(Command::SetTouchStripPosition(0.5)),
+                2 => model.dispatch(Command::SetTouchStripHold(false)),
+                3 => {
+                    let mut sc = *model.scale_chord();
+                    let def = sp16_model::ScaleChordConfig::new();
+                    sc.scale = def.scale;
+                    sc.enabled = def.enabled;
+                    model.dispatch(Command::SetScaleChordConfig(sc));
+                }
+                4 => {
+                    let mut sc = *model.scale_chord();
+                    sc.chord_mode = sp16_model::ScaleChordConfig::new().chord_mode;
+                    model.dispatch(Command::SetScaleChordConfig(sc));
+                }
+                5 => {
+                    for (slot, target) in ts.user_targets.iter().enumerate() {
+                        if target.enabled {
+                            let mut cleared = target.clone();
+                            cleared.enabled = false;
+                            model.dispatch(Command::SetTouchStripUserTarget {
+                                slot: slot as u8,
+                                target: cleared,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         ScreenId::Sequencer => {
             let pattern = model.rack(rack).active_pattern;
             let step = ui.seq_selected_step.min(63);
@@ -4214,10 +4375,74 @@ fn apply_tap_knob_col(model: &mut AppModel, ui: &mut UiState, col: u8) {
 fn apply_turn_knob(model: &mut AppModel, ui: &mut UiState, col: u8, delta: i16) {
     let fine = model.shift_held();
     let step_f = if fine { 0.005 } else { 0.025 };
+    let step_i: isize = {
+        let total = model.wave_edit().total_frames.max(44_100);
+        if fine {
+            (total / 1000).max(1) as isize
+        } else {
+            (total / 100).max(1) as isize
+        }
+    };
     let rack = model.focus().focused_rack;
     let track = model.focus().selected_track;
 
     match model.active_screen() {
+        ScreenId::FxBuses if xy_fx_overlay_active(ui) => {
+            let xy = *model.xy_fx();
+            match col {
+                0 => {
+                    let idx = XyFxMode::ALL
+                        .iter()
+                        .position(|m| *m == xy.mode)
+                        .unwrap_or(0);
+                    let next = if delta > 0 {
+                        (idx + 1) % XyFxMode::ALL.len()
+                    } else if delta < 0 {
+                        (idx + XyFxMode::ALL.len() - 1) % XyFxMode::ALL.len()
+                    } else {
+                        idx
+                    };
+                    model.dispatch(Command::SetXyFxMode(XyFxMode::ALL[next]));
+                }
+                1 => {
+                    let x = (xy.x + delta as f32 * step_f).clamp(0.0, 1.0);
+                    model.dispatch(Command::SetXyFxPosition {
+                        x,
+                        y: xy.y,
+                        touch: false,
+                    });
+                }
+                2 => {
+                    let y = (xy.y + delta as f32 * step_f).clamp(0.0, 1.0);
+                    model.dispatch(Command::SetXyFxPosition {
+                        x: xy.x,
+                        y,
+                        touch: false,
+                    });
+                }
+                3 => {
+                    let mix = (xy.mix + delta as f32 * step_f).clamp(0.0, 1.0);
+                    model.dispatch(Command::SetXyFxMix(mix));
+                }
+                4 => {
+                    if delta != 0 {
+                        model.dispatch(Command::SetXyFxToggle {
+                            hold: Some(!xy.hold),
+                            latch: None,
+                            strip_enabled: None,
+                            bypass: None,
+                            reverse: None,
+                            limiter: None,
+                        });
+                    }
+                }
+                5 => {
+                    let target = step_xy_fx_target(xy.target, delta, rack, track);
+                    model.dispatch(Command::SetXyFxTarget(target));
+                }
+                _ => {}
+            }
+        }
         ScreenId::FxBuses if (col as usize) < PROPHET6_PARAM_COUNT => {
             if let Some(cur) = model.prophet6().param(col) {
                 let step = if fine { 0.005 } else { 0.02 };
@@ -4453,10 +4678,253 @@ fn apply_turn_knob(model: &mut AppModel, ui: &mut UiState, col: u8, delta: i16) 
                 }
             }
         }
-        ScreenId::SampleBrowser if col == 4 => {
-            let next =
-                (model.sample_browser().preview_volume + delta as f32 * step_f).clamp(0.0, 1.0);
-            model.dispatch(Command::SetBrowserPreviewVolume(next));
+        ScreenId::SampleBrowser => {
+            let sb = model.sample_browser().clone();
+            match col {
+                0 => {
+                    let cur = if sb.root == BrowserStorageRoot::Usb {
+                        1isize
+                    } else {
+                        0isize
+                    };
+                    if delta != 0 {
+                        let next = ((cur + if delta > 0 { 1 } else { -1 }).rem_euclid(2)) as u8;
+                        let root = if next == 1 {
+                            BrowserStorageRoot::Usb
+                        } else {
+                            BrowserStorageRoot::Emmc
+                        };
+                        if root != sb.root {
+                            model.dispatch(Command::SetBrowserStorageRoot(root));
+                        }
+                    }
+                }
+                1 => {
+                    const ORDERS: [BrowserSortOrder; 5] = [
+                        BrowserSortOrder::DirsFirst,
+                        BrowserSortOrder::NameAsc,
+                        BrowserSortOrder::NameDesc,
+                        BrowserSortOrder::DurationAsc,
+                        BrowserSortOrder::DurationDesc,
+                    ];
+                    let idx = ORDERS.iter().position(|&o| o == sb.sort_order).unwrap_or(0);
+                    if delta != 0 {
+                        let next = if delta > 0 {
+                            (idx + 1) % ORDERS.len()
+                        } else {
+                            (idx + ORDERS.len() - 1) % ORDERS.len()
+                        };
+                        model.dispatch(Command::SetBrowserSortOrder(ORDERS[next]));
+                    }
+                }
+                2 => {
+                    if delta != 0 {
+                        model.dispatch(Command::SetBrowserPreviewActive(!sb.preview_active));
+                    }
+                }
+                3 => {
+                    if delta != 0 {
+                        let cur = sb.target.rack.index() * 16 + sb.target.track.index();
+                        let step: isize = if delta > 0 { 1 } else { -1 };
+                        let next = ((cur as isize + step).rem_euclid(256)) as usize;
+                        model.dispatch(Command::SelectBrowserSoundTarget {
+                            rack: RackId::clamped((next / 16) as u8),
+                            track: TrackId::clamped((next % 16) as u8),
+                        });
+                    }
+                }
+                4 => {
+                    let next = (sb.preview_volume + delta as f32 * step_f).clamp(0.0, 1.0);
+                    model.dispatch(Command::SetBrowserPreviewVolume(next));
+                }
+                5 => {
+                    let len = sb.entries.len();
+                    if len > 0 && delta != 0 {
+                        let step: isize = if delta > 0 { 1 } else { -1 };
+                        let next =
+                            (sb.cursor as isize + step).clamp(0, (len - 1) as isize) as usize;
+                        model.dispatch(Command::SetBrowserCursor(next));
+                    }
+                }
+                _ => {}
+            }
+        }
+        ScreenId::Sampling => {
+            let we = model.wave_edit().clone();
+            let total = we.total_frames.max(44_100);
+            let cur_end = if we.trim_end > 0 {
+                we.trim_end.min(total)
+            } else {
+                total
+            };
+            match col {
+                0 => {
+                    let max_start = cur_end.saturating_sub(1) as isize;
+                    let start = (we.trim_start as isize + delta as isize * step_i)
+                        .clamp(0, max_start) as usize;
+                    if start != we.trim_start {
+                        model.dispatch(Command::WaveEditTrim {
+                            start,
+                            end: cur_end,
+                        });
+                    }
+                }
+                1 => {
+                    let min_end = we.trim_start.saturating_add(1).min(total) as isize;
+                    let end = (cur_end as isize + delta as isize * step_i)
+                        .clamp(min_end, total as isize) as usize;
+                    if end != cur_end {
+                        model.dispatch(Command::WaveEditTrim {
+                            start: we.trim_start.min(end),
+                            end,
+                        });
+                    }
+                }
+                2 => {
+                    let pct_step = if fine { 1i32 } else { 5i32 };
+                    let cur = i32::from(we.scale_pct);
+                    let raw = cur + i32::from(delta.signum()) * pct_step;
+                    let wrapped = if raw > i32::from(sp16_model::MAX_WAVE_SCALE_PCT) {
+                        i32::from(sp16_model::MIN_WAVE_SCALE_PCT)
+                    } else if raw < i32::from(sp16_model::MIN_WAVE_SCALE_PCT) {
+                        i32::from(sp16_model::MAX_WAVE_SCALE_PCT)
+                    } else {
+                        raw
+                    };
+                    model.dispatch(Command::WaveEditScale(wrapped as u16));
+                }
+                3 => {
+                    let presets = [4u8, 8, 16, 32, 48, 64];
+                    let pos = presets
+                        .iter()
+                        .position(|&p| p == ui.wave_slice_count)
+                        .unwrap_or(1);
+                    if delta > 0 {
+                        ui.wave_slice_count = presets[(pos + 1) % presets.len()];
+                    } else if delta < 0 {
+                        ui.wave_slice_count = presets[(pos + presets.len() - 1) % presets.len()];
+                    }
+                }
+                4 => {
+                    let levels = [1u8, 2, 4, 8];
+                    let pos = levels.iter().position(|&z| z == ui.wave_zoom).unwrap_or(0);
+                    if delta > 0 {
+                        ui.wave_zoom = levels[(pos + 1).min(levels.len() - 1)];
+                    } else if delta < 0 {
+                        ui.wave_zoom = levels[pos.saturating_sub(1)];
+                    }
+                }
+                5 => {
+                    let next = if delta > 0 {
+                        next_stretch_mode(we.stretch_mode)
+                    } else if delta < 0 {
+                        prev_stretch_mode(we.stretch_mode)
+                    } else {
+                        we.stretch_mode
+                    };
+                    if next != we.stretch_mode {
+                        model.dispatch(Command::WaveEditSetStretchMode(next));
+                        model.dispatch(Command::SetTrackStretchMode {
+                            rack: we.source_rack,
+                            track: we.source_track,
+                            mode: next,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        ScreenId::Home if ui.home_mode == HomeViewMode::PerfStrip => {
+            let ts = model.touch_strip().clone();
+            match col {
+                0 => {
+                    let idx = TouchStripMode::ALL
+                        .iter()
+                        .position(|m| *m == ts.mode)
+                        .unwrap_or(0);
+                    if delta != 0 {
+                        let next = if delta > 0 {
+                            (idx + 1) % TouchStripMode::ALL.len()
+                        } else {
+                            (idx + TouchStripMode::ALL.len() - 1) % TouchStripMode::ALL.len()
+                        };
+                        model.dispatch(Command::SetTouchStripMode(TouchStripMode::ALL[next]));
+                    }
+                }
+                1 => {
+                    let pos = (ts.position + delta as f32 * step_f).clamp(0.0, 1.0);
+                    model.dispatch(Command::SetTouchStripPosition(pos));
+                }
+                2 => {
+                    if delta != 0 {
+                        model.dispatch(Command::SetTouchStripHold(!ts.hold));
+                    }
+                }
+                3 => {
+                    if delta != 0 {
+                        let mut sc = *model.scale_chord();
+                        let idx = ScaleType::ALL
+                            .iter()
+                            .position(|&s| s == sc.scale)
+                            .unwrap_or(0);
+                        let next = if delta > 0 {
+                            (idx + 1) % ScaleType::ALL.len()
+                        } else {
+                            (idx + ScaleType::ALL.len() - 1) % ScaleType::ALL.len()
+                        };
+                        sc.scale = ScaleType::ALL[next];
+                        sc.enabled = true;
+                        model.dispatch(Command::SetScaleChordConfig(sc));
+                    }
+                }
+                4 => {
+                    if delta != 0 {
+                        let mut sc = *model.scale_chord();
+                        let idx = ChordMode::ALL
+                            .iter()
+                            .position(|&c| c == sc.chord_mode)
+                            .unwrap_or(0);
+                        let next = if delta > 0 {
+                            (idx + 1) % ChordMode::ALL.len()
+                        } else {
+                            (idx + ChordMode::ALL.len() - 1) % ChordMode::ALL.len()
+                        };
+                        sc.chord_mode = ChordMode::ALL[next];
+                        sc.enabled = true;
+                        model.dispatch(Command::SetScaleChordConfig(sc));
+                    }
+                }
+                5 => {
+                    if delta > 0 {
+                        if let Some((slot, target)) =
+                            ts.user_targets.iter().enumerate().find(|(_, t)| !t.enabled)
+                        {
+                            let mut enabled = target.clone();
+                            enabled.enabled = true;
+                            model.dispatch(Command::SetTouchStripUserTarget {
+                                slot: slot as u8,
+                                target: enabled,
+                            });
+                        }
+                    } else if delta < 0 {
+                        if let Some((slot, target)) = ts
+                            .user_targets
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .find(|(_, t)| t.enabled)
+                        {
+                            let mut disabled = target.clone();
+                            disabled.enabled = false;
+                            model.dispatch(Command::SetTouchStripUserTarget {
+                                slot: slot as u8,
+                                target: disabled,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
         _ => {
             model.dispatch(Command::AdjustKnob { col, delta, fine });

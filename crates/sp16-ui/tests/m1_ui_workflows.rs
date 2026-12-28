@@ -93,7 +93,7 @@ fn assert_plan_geometry_and_safety(plan: &RenderPlan, label: &str) {
     }
 
     // Separate interactive targets by chrome band + modal scrim Z-layer and assert ZERO overlap!
-    let scrim = RectI16::new(0, HEADER_H as i16, SCREEN_W, BODY_H);
+    let scrim = RectI16::FULL_SCREEN;
     let scrim_idx = plan.hit_targets.iter().position(|t| t.rect == scrim);
 
     let mut header = Vec::new();
@@ -160,7 +160,7 @@ fn plan_has_text(plan: &RenderPlan, needle: &str) -> bool {
 
 fn find_target_center(plan: &RenderPlan, expected: UiMsg) -> Option<TouchPoint> {
     plan.hit_targets.iter().rev().find_map(|t| {
-        if t.action == expected {
+        if t.action == expected && t.rect != RectI16::FULL_SCREEN {
             let cx = (t.rect.x + (t.rect.w as i16) / 2) as u16;
             let cy = (t.rect.y + (t.rect.h as i16) / 2) as u16;
             Some(TouchPoint::new_clamped(cx, cy))

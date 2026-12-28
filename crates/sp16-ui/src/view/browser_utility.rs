@@ -1446,9 +1446,7 @@ fn draw_kb_key(
 
 pub(crate) fn render_software_keyboard_modal(b: &mut PlanBuilder, ui: &UiState) {
     // 1. Live dimmed background: full-screen semi-transparent scrim over the active screen.
-    b.compact_hit_targets.clear();
     b.fill(RectI16::FULL_SCREEN, KB_SCRIM);
-    b.add_target(RectI16::new(0, BODY_Y, SCREEN_W, BODY_H), UiMsg::NoOp);
 
     // 2. Centered top Rename / Input Dialog card (x=130..670, y=30..242, w=540, h=212).
     let dialog = RectI16::new(130, 30, 540, 212);
@@ -1809,10 +1807,8 @@ pub(crate) fn render_touch_cal_fullscreen(b: &mut PlanBuilder, snap: &AppSnapsho
 }
 
 pub(crate) fn render_power_sheet_modal(b: &mut PlanBuilder) {
-    let body_rect = RectI16::new(0, BODY_Y, SCREEN_W, BODY_H);
-    b.compact_hit_targets.clear();
+    let body_rect = RectI16::FULL_SCREEN;
     b.fill(body_rect, BG_MODAL_SCRIM);
-    b.add_target(body_rect, UiMsg::NoOp);
 
     let modal = RectI16::new(180, BODY_Y + 46, 440, 290);
     b.shadow(modal, 6, 10, SHADOW_MODAL);
@@ -1862,10 +1858,8 @@ pub(crate) fn render_power_sheet_modal(b: &mut PlanBuilder) {
 }
 
 pub(crate) fn render_context_sheet_modal(b: &mut PlanBuilder, snap: &AppSnapshot) {
-    let body_rect = RectI16::new(0, BODY_Y, SCREEN_W, BODY_H);
-    b.compact_hit_targets.clear();
+    let body_rect = RectI16::FULL_SCREEN;
     b.fill(body_rect, BG_MODAL_SCRIM);
-    b.add_target(body_rect, UiMsg::NoOp);
 
     let modal = RectI16::new(120, BODY_Y + 24, 560, 316);
     b.shadow(modal, 6, 10, SHADOW_MODAL);
@@ -1948,9 +1942,7 @@ const QUANTIZE_LABELS: [&str; 6] = ["OFF", "1/32", "1/16T", "1/16", "1/8T", "1/8
 const RACK_LAUNCH_LABELS: [&str; 5] = ["OFF", "STEP", "BEAT", "BAR", "PAT"];
 
 pub(crate) fn render_bpm_quantize_popup(b: &mut PlanBuilder, snap: &AppSnapshot, ui: &UiState) {
-    b.compact_hit_targets.clear();
     b.fill(RectI16::FULL_SCREEN, KB_SCRIM);
-    b.add_target(RectI16::new(0, BODY_Y, SCREEN_W, BODY_H), UiMsg::NoOp);
 
     // Centered modal card (x=54..746, y=38..442, w=692, h=404)
     let modal = RectI16::new(54, 38, 692, 404);
@@ -2191,9 +2183,7 @@ fn scale_popup_label(scale: ScaleType) -> &'static str {
 }
 
 pub(crate) fn render_scale_picker_popup(b: &mut PlanBuilder, snap: &AppSnapshot) {
-    b.compact_hit_targets.clear();
     b.fill(RectI16::FULL_SCREEN, KB_SCRIM);
-    b.add_target(RectI16::new(0, BODY_Y, SCREEN_W, BODY_H), UiMsg::NoOp);
 
     // Centered vertical list modal (x=200..600, y=96..384, w=400, h=288)
     let modal = RectI16::new(200, 96, 400, 288);
@@ -2282,12 +2272,7 @@ pub(crate) fn render_scale_picker_popup(b: &mut PlanBuilder, snap: &AppSnapshot)
 const PRESET_MODAL_SCRIM: ColorRgba8 = ColorRgba8::rgba(0, 0, 0, 175);
 
 pub(crate) fn render_preset_browser_popup(b: &mut PlanBuilder, snap: &AppSnapshot, ui: &UiState) {
-    b.touch_targets.clear();
-    b.hit_targets.clear();
-    b.compact_hit_targets.clear();
-    b.drag_targets.clear();
     b.fill(RectI16::FULL_SCREEN, PRESET_MODAL_SCRIM);
-    b.add_target(RectI16::new(0, BODY_Y, SCREEN_W, BODY_H), UiMsg::NoOp);
 
     // Centered floating modal (x = 28..772, y = 28..444)
     let modal = RectI16::new(28, 28, 744, 416);
@@ -2492,12 +2477,7 @@ pub(crate) fn render_preset_browser_popup(b: &mut PlanBuilder, snap: &AppSnapsho
 }
 
 pub(crate) fn render_project_modal_popup(b: &mut PlanBuilder, snap: &AppSnapshot) {
-    b.touch_targets.clear();
-    b.hit_targets.clear();
-    b.compact_hit_targets.clear();
-    b.drag_targets.clear();
     b.fill(RectI16::FULL_SCREEN, PRESET_MODAL_SCRIM);
-    b.add_target(RectI16::new(0, BODY_Y, SCREEN_W, BODY_H), UiMsg::NoOp);
 
     // Centered floating modal (x = 42..758, y = 28..448)
     let modal = RectI16::new(42, 28, 716, 420);
@@ -2770,12 +2750,7 @@ fn draw_popup_list_row(
 }
 
 pub(crate) fn render_sidechain_source_popup(b: &mut PlanBuilder, ui: &UiState) {
-    b.touch_targets.clear();
-    b.hit_targets.clear();
-    b.compact_hit_targets.clear();
-    b.drag_targets.clear();
     b.fill(RectI16::FULL_SCREEN, PRESET_MODAL_SCRIM);
-    b.add_target(RectI16::new(0, BODY_Y, SCREEN_W, BODY_H), UiMsg::NoOp);
 
     // Centered floating vertical list modal (x=150..650, y=58..408).
     let modal = RectI16::new(150, 58, 500, 350);
@@ -2837,12 +2812,7 @@ pub(crate) fn render_sidechain_source_popup(b: &mut PlanBuilder, ui: &UiState) {
 }
 
 pub(crate) fn render_strip_param_popup(b: &mut PlanBuilder, ui: &UiState) {
-    b.touch_targets.clear();
-    b.hit_targets.clear();
-    b.compact_hit_targets.clear();
-    b.drag_targets.clear();
     b.fill(RectI16::FULL_SCREEN, PRESET_MODAL_SCRIM);
-    b.add_target(RectI16::new(0, BODY_Y, SCREEN_W, BODY_H), UiMsg::NoOp);
 
     // Centered floating vertical list modal (x=200..600, y=58..406).
     let modal = RectI16::new(200, 58, 400, 348);
@@ -2888,12 +2858,7 @@ pub(crate) fn render_confirm_dialog_popup(b: &mut PlanBuilder, ui: &UiState) {
     let Some(kind) = ui.confirm_dialog else {
         return;
     };
-    b.touch_targets.clear();
-    b.hit_targets.clear();
-    b.compact_hit_targets.clear();
-    b.drag_targets.clear();
     b.fill(RectI16::FULL_SCREEN, PRESET_MODAL_SCRIM);
-    b.add_target(RectI16::new(0, BODY_Y, SCREEN_W, BODY_H), UiMsg::NoOp);
 
     // Compact centered floating dialog (x=180..620, y=140..336).
     let modal = RectI16::new(180, 140, 440, 196);
@@ -2961,12 +2926,7 @@ const MOTION_PARAM_LABELS: [&str; 8] = [
 ];
 
 fn clear_modal_surfaces(b: &mut PlanBuilder) {
-    b.touch_targets.clear();
-    b.hit_targets.clear();
-    b.compact_hit_targets.clear();
-    b.drag_targets.clear();
     b.fill(RectI16::FULL_SCREEN, PRESET_MODAL_SCRIM);
-    b.add_target(RectI16::new(0, BODY_Y, SCREEN_W, BODY_H), UiMsg::NoOp);
 }
 
 pub(crate) fn render_copy_target_popup(b: &mut PlanBuilder, ui: &UiState) {

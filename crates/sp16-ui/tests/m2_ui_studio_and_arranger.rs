@@ -111,7 +111,7 @@ fn assert_plan_geometry_and_safety(plan: &RenderPlan, label: &str) {
         return;
     }
 
-    let scrim = RectI16::new(0, HEADER_H as i16, SCREEN_W, BODY_H);
+    let scrim = RectI16::FULL_SCREEN;
     let scrim_idx = plan.hit_targets.iter().position(|t| t.rect == scrim);
 
     let mut header = Vec::new();
@@ -204,7 +204,7 @@ fn target_center(rect: RectI16) -> TouchPoint {
 
 fn find_target_center(plan: &RenderPlan, expected: UiMsg) -> Option<TouchPoint> {
     plan.hit_targets.iter().rev().find_map(|t| {
-        if t.action == expected {
+        if t.action == expected && t.rect != RectI16::FULL_SCREEN {
             Some(target_center(t.rect))
         } else {
             None
@@ -217,7 +217,7 @@ where
     F: Fn(&UiMsg) -> bool,
 {
     plan.hit_targets.iter().rev().find_map(|t| {
-        if predicate(&t.action) {
+        if t.rect != RectI16::FULL_SCREEN && predicate(&t.action) {
             Some(target_center(t.rect))
         } else {
             None
