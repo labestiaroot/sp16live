@@ -13,6 +13,7 @@ mod buses;
 pub(crate) mod fx_visuals;
 mod home;
 mod mixer;
+mod popups_extra;
 mod sampling;
 mod sequencer;
 mod track;
@@ -1066,6 +1067,11 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
         browser_utility::render_slice_grid_popup(&mut b, ui);
     } else if ui.motion_param_popup_open {
         browser_utility::render_motion_param_popup(&mut b, ui);
+    } else if ui.pitch_range_popup.open
+        || ui.input_sources_popup.open
+        || ui.midi_channels_popup.open
+    {
+        popups_extra::render_extra_popups(&mut b, ui);
     } else if ui.progress_modal.is_some() {
         browser_utility::render_progress_modal(&mut b, ui);
     } else if ui.confirm_dialog.is_some() {
@@ -1100,6 +1106,9 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
         || ui.track_type_popup_open
         || ui.slice_grid_popup_open
         || ui.motion_param_popup_open
+        || ui.pitch_range_popup.open
+        || ui.input_sources_popup.open
+        || ui.midi_channels_popup.open
         || ui.progress_modal.is_some()
         || ui.confirm_dialog.is_some()
         || ui.toast_message.is_some()

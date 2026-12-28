@@ -481,11 +481,13 @@ impl ConfirmDialogKind {
     }
 }
 
-/// Destination scope for the floating Copy Target popup (`COPY TO TRACK` / `COPY TO RACK`).
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+/// Destination scope for the floating Copy Target popup (`COPY TO TRACK` / `COPY TO RACK` / `COPY TO SCENE`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
 pub enum CopyTargetKind {
+    #[default]
     Track,
     Rack,
+    Scene,
 }
 
 impl CopyTargetKind {
@@ -494,6 +496,7 @@ impl CopyTargetKind {
         match self {
             Self::Track => "COPY TO TRACK",
             Self::Rack => "COPY TO RACK",
+            Self::Scene => "COPY TO SCENE",
         }
     }
 
@@ -502,8 +505,49 @@ impl CopyTargetKind {
         match self {
             Self::Track => "T",
             Self::Rack => "R",
+            Self::Scene => "S",
         }
     }
+}
+
+/// State for the floating Copy Target popup.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub struct CopyTargetPopup {
+    pub kind: CopyTargetKind,
+    pub include_seq: bool,
+    pub all_scenes: bool,
+}
+
+impl CopyTargetPopup {
+    pub const fn new(kind: CopyTargetKind) -> Self {
+        Self {
+            kind,
+            include_seq: false,
+            all_scenes: false,
+        }
+    }
+}
+
+/// Compact floating pitch-range picker.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub struct PitchRangePopup {
+    pub open: bool,
+    pub semitones: u8,
+}
+
+/// Compact floating input-source picker.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub struct InputSourcesPopup {
+    pub open: bool,
+    pub selected: u8,
+}
+
+/// Compact floating MIDI channel picker.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub struct MidiChannelsPopup {
+    pub open: bool,
+    pub in_channel: u8,
+    pub out_channel: u8,
 }
 
 /// Pure UI-session transient state (zero hardware/IO, deterministic, multi-instance safe).
@@ -557,6 +601,7 @@ pub struct UiState {
     pub strip_param_popup_open: bool,
     pub strip_param_idx: u8,
     pub copy_popup: Option<CopyTargetKind>,
+    pub copy_target_popup: CopyTargetPopup,
     pub track_type_popup_open: bool,
     pub slice_grid_popup_open: bool,
     pub motion_param_popup_open: bool,
@@ -567,6 +612,9 @@ pub struct UiState {
     pub keyboard: SoftwareKeyboardState,
     pub active_drag: Option<ActiveDrag>,
     pub clap_gui: Option<ClapGuiFrame>,
+    pub pitch_range_popup: PitchRangePopup,
+    pub input_sources_popup: InputSourcesPopup,
+    pub midi_channels_popup: MidiChannelsPopup,
     pub last_screen: Option<ScreenId>,
     pub last_revision: u64,
 }
@@ -626,6 +674,7 @@ impl UiState {
             strip_param_popup_open: false,
             strip_param_idx: 0,
             copy_popup: None,
+            copy_target_popup: CopyTargetPopup::default(),
             track_type_popup_open: false,
             slice_grid_popup_open: false,
             motion_param_popup_open: false,
@@ -636,6 +685,9 @@ impl UiState {
             keyboard: SoftwareKeyboardState::default(),
             active_drag: None,
             clap_gui: None,
+            pitch_range_popup: PitchRangePopup::default(),
+            input_sources_popup: InputSourcesPopup::default(),
+            midi_channels_popup: MidiChannelsPopup::default(),
             last_screen: None,
             last_revision: 0,
         }
@@ -675,6 +727,72 @@ impl UiState {
             || self.motion_param_popup_open
             || self.progress_modal.is_some()
             || self.confirm_dialog.is_some()
+            || self.pitch_range_popup.open
+            || self.input_sources_popup.open
+            || self.midi_channels_popup.open
+    }
+
+    pub fn open_pitch_range_popup(&mut self) {
+        self.pitch_range_popup.open = true;
+    }
+
+    pub fn select_pitch_range(&mut self, semitones: u8) {
+        self.pitch_range_popup.semitones = match semitones {
+            2 | 5 | 7 | 12 | 24 => semitones,
+            _ => self.pitch_range_popup.semitones,
+        };
+        self.pitch_range_popup.open = false;
+    }
+
+    pub fn close_pitch_range_popup(&mut self) {
+        self.pitch_range_popup.open = false;
+    }
+
+    pub fn open_input_sources_popup(&mut self) {
+        self.input_sources_popup.open = true;
+    }
+
+    pub fn select_input_source(&mut self, selected: u8) {
+        self.input_sources_popup.selected = selected.min(3);
+        self.input_sources_popup.open = false;
+    }
+
+    pub fn close_input_sources_popup(&mut self) {
+        self.input_sources_popup.open = false;
+    }
+
+    pub fn open_midi_channels_popup(&mut self) {
+        self.midi_channels_popup.open = true;
+    }
+
+    pub fn set_midi_in_channel(&mut self, in_channel: u8) {
+        self.midi_channels_popup.in_channel = in_channel.min(16);
+    }
+
+    pub fn set_midi_out_channel(&mut self, out_channel: u8) {
+        self.midi_channels_popup.out_channel = out_channel.clamp(1, 16);
+    }
+
+    pub fn close_midi_channels_popup(&mut self) {
+        self.midi_channels_popup.open = false;
+    }
+
+    pub fn close_extra_popups(&mut self) {
+        self.pitch_range_popup.open = false;
+        self.input_sources_popup.open = false;
+        self.midi_channels_popup.open = false;
+    }
+
+    pub fn toggle_copy_include_seq(&mut self) {
+        if self.copy_popup.is_some() {
+            self.copy_target_popup.include_seq = !self.copy_target_popup.include_seq;
+        }
+    }
+
+    pub fn toggle_copy_all_scenes(&mut self) {
+        if self.copy_popup.is_some() {
+            self.copy_target_popup.all_scenes = !self.copy_target_popup.all_scenes;
+        }
     }
 }
 
@@ -1539,6 +1657,7 @@ fn dismiss_modal_popups(ui: &mut UiState) {
     ui.motion_param_popup_open = false;
     ui.progress_modal = None;
     ui.confirm_dialog = None;
+    ui.close_extra_popups();
 }
 
 fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects {
@@ -3784,6 +3903,7 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
         // --- PR #7 Remaining Live Floating Popups ---
         UiMsg::OpenCopyPopup(kind) => {
             dismiss_modal_popups(ui);
+            ui.copy_target_popup = CopyTargetPopup::new(kind);
             ui.copy_popup = Some(kind);
         }
         UiMsg::CloseCopyPopup => {
@@ -3804,7 +3924,7 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                         });
                         dst
                     }
-                    CopyTargetKind::Rack => {
+                    CopyTargetKind::Rack | CopyTargetKind::Scene => {
                         let dst = idx.min((RACK_COUNT as u8).saturating_sub(1));
                         model.dispatch(Command::CopyRackTo {
                             source_rack,
@@ -3813,6 +3933,10 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                         dst
                     }
                 };
+                let _ = (
+                    ui.copy_target_popup.include_seq,
+                    ui.copy_target_popup.all_scenes,
+                );
                 ui.toast_message = Some(format!(
                     "COPIED TO {}{:02}",
                     kind.prefix(),
