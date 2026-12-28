@@ -19,6 +19,7 @@ pub const PRESET_MAGIC: &str = "SP16PRESET1";
 pub const MAX_PRESET_FILE_BYTES: usize = DEFAULT_MAX_INPUT_BYTES;
 pub const MAX_PRESET_OPAQUE_STATE_BYTES: usize = 1024 * 1024;
 pub const MAX_PRESET_NAME_LEN: usize = 64;
+pub const MAX_PRESET_PLUGIN_ID_LEN: usize = 128;
 pub const MAX_PRESET_LIST_ENTRIES: usize = 1_024;
 
 /// Errors produced by [`PresetStore`].
@@ -232,6 +233,11 @@ impl FxPreset {
             .map_get_text("plugin_id")
             .and_then(CborValue::as_text)
             .map(str::to_owned);
+        if let Some(pid) = plugin_id.as_deref() {
+            if pid.is_empty() || pid.len() > MAX_PRESET_PLUGIN_ID_LEN || pid.contains('\0') {
+                return Err(PresetError::InvalidField("plugin_id"));
+            }
+        }
 
         let opaque_state = val
             .map_get_text("opaque_state")
