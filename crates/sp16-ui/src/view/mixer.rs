@@ -877,14 +877,14 @@ fn render_mixer_afs_panel(
     );
     let mode_label = if p6.bypassed { "BYPASS ON" } else { "BYPASS" };
     b.semantic_button(
-        RectI16::new(panel.x + 562, panel.y + 4, 62, 32),
+        RectI16::new(panel.x + 562, panel.y + 4, 62, 40),
         mode_label,
         p6.bypassed,
         ACCENT_AMBER,
         UiMsg::Prophet6ToggleBypass,
     );
     b.matte_button(
-        RectI16::new(panel.x + 628, panel.y + 4, 44, 32),
+        RectI16::new(panel.x + 628, panel.y + 4, 44, 40),
         "REL",
         false,
         UiMsg::Prophet6Release,
@@ -900,19 +900,19 @@ fn render_mixer_afs_panel(
         TEXT_SECONDARY,
     );
     b.matte_button(
-        RectI16::new(panel.x + 104, row2_y - 2, 104, 36),
+        RectI16::new(panel.x + 104, row2_y - 2, 104, 40),
         "MASTER",
         p6.owner == Prophet6Owner::Master,
         UiMsg::Prophet6Claim(Prophet6Owner::Master),
     );
     b.matte_button(
-        RectI16::new(panel.x + 214, row2_y - 2, 104, 36),
+        RectI16::new(panel.x + 214, row2_y - 2, 104, 40),
         "RACK",
         matches!(p6.owner, Prophet6Owner::Rack(_)),
         UiMsg::Prophet6Claim(Prophet6Owner::Rack(r_id)),
     );
     b.matte_button(
-        RectI16::new(panel.x + 324, row2_y - 2, 140, 36),
+        RectI16::new(panel.x + 324, row2_y - 2, 140, 40),
         "RACK > TRACK",
         matches!(p6.owner, Prophet6Owner::Track(_, _)),
         UiMsg::Prophet6Claim(Prophet6Owner::Track(r_id, t_id)),
@@ -960,7 +960,7 @@ fn render_mixer_afs_panel(
             UiTextAlign::Center,
             if active { TEXT_PRIMARY } else { TEXT_MUTED },
         );
-        b.add_target(rr, UiMsg::Prophet6Claim(Prophet6Owner::Rack(rid)));
+        b.add_compact_target(rr, UiMsg::Prophet6Claim(Prophet6Owner::Rack(rid)));
     }
 
     // Row 4: TRACK 01-16
@@ -994,7 +994,7 @@ fn render_mixer_afs_panel(
             UiTextAlign::Center,
             if active { TEXT_PRIMARY } else { TEXT_MUTED },
         );
-        b.add_target(tr, UiMsg::Prophet6Claim(Prophet6Owner::Track(r_id, tid)));
+        b.add_compact_target(tr, UiMsg::Prophet6Claim(Prophet6Owner::Track(r_id, tid)));
     }
 
     // Row 5: compact response curve (musician-facing, no raw calibration clutter)

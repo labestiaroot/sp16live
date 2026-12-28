@@ -916,6 +916,43 @@ pub fn view_with_telemetry(snap: &AppSnapshot, telemetry: &TelemetrySnapshot) ->
 
 /// Flagship pure Elm/TEA view projection accepting [`AppSnapshot`], [`TelemetrySnapshot`],
 /// and transient [`UiState`] (Split Mixer mode, SoftwareKeyboard, active submodes, CLAP GUI).
+fn active_modal_dismiss(snap: &AppSnapshot, ui: &UiState) -> Option<UiMsg> {
+    if ui.keyboard.open {
+        Some(UiMsg::KeyboardCancel)
+    } else if ui.preset_popup_open {
+        Some(UiMsg::ClosePresetPopup)
+    } else if ui.project_popup_open {
+        Some(UiMsg::CloseProjectPopup)
+    } else if ui.bpm_popup_open {
+        Some(UiMsg::CloseBpmPopup)
+    } else if ui.scale_popup_open {
+        Some(UiMsg::CloseScalePopup)
+    } else if ui.sidechain_popup_open {
+        Some(UiMsg::CloseSidechainPopup)
+    } else if ui.strip_param_popup_open {
+        Some(UiMsg::CloseStripParamPopup)
+    } else if ui.copy_popup.is_some() {
+        Some(UiMsg::CloseCopyPopup)
+    } else if ui.track_type_popup_open {
+        Some(UiMsg::CloseTrackTypePopup)
+    } else if ui.slice_grid_popup_open {
+        Some(UiMsg::CloseSliceGridPopup)
+    } else if ui.motion_param_popup_open {
+        Some(UiMsg::CloseMotionParamPopup)
+    } else if ui.progress_modal.is_some() {
+        Some(UiMsg::NoOp)
+    } else if ui.confirm_dialog.is_some() {
+        Some(UiMsg::CancelConfirmDialog)
+    } else {
+        match snap.active_modal() {
+            Some(ModalSnapshot::PowerSheet) => Some(UiMsg::PowerCancel),
+            Some(ModalSnapshot::FxPicker) => Some(UiMsg::CloseFxPicker),
+            Some(ModalSnapshot::ContextSheet) => Some(UiMsg::CloseContextSheet),
+            Some(ModalSnapshot::Toast(_)) | None => None,
+        }
+    }
+}
+
 pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) -> RenderPlan {
     let mut b = PlanBuilder::new();
     let lamp_frame = build_lamp_frame(snap);
@@ -973,6 +1010,13 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
     render_encoder_footer(&mut b, snap, ui);
 
     // Modals render inside body band y: 52..416 preserving header/footer (INV-V3-05).
+    if let Some(dismiss) = active_modal_dismiss(snap, ui) {
+        b.touch_targets.clear();
+        b.hit_targets.clear();
+        b.compact_hit_targets.clear();
+        b.drag_targets.clear();
+        b.add_target(RectI16::FULL_SCREEN, dismiss);
+    }
     if ui.keyboard.open {
         browser_utility::render_software_keyboard_modal(&mut b, ui);
     } else if ui.preset_popup_open {
@@ -1890,7 +1934,7 @@ fn dynamic_footer_knobs(snap: &AppSnapshot, ui: &UiState) -> [KnobDisplay; KNOB_
         }
         (ScreenId::SampleBrowser, _) => [
             KnobDisplay {
-                label: "VOLUME".to_owned(),
+                label: "STORAGE".to_owned(),
                 value_text: match snap.sample_browser.root {
                     sp16_model::BrowserStorageRoot::Emmc => "EMMC",
                     sp16_model::BrowserStorageRoot::Usb => "USB",

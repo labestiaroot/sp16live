@@ -20,7 +20,7 @@ use crate::view::{
     compact_sample_name, fx_descriptor_display_name, fx_param_labels, fx_slot_label,
     lfo_dest_label, PlanBuilder, TelemetrySnapshot, BODY_Y,
 };
-use crate::{ColorRgba8, RectI16, UiIcon, UiMsg, UiTextAlign, UiTextStyle, BODY_H, SCREEN_W};
+use crate::{ColorRgba8, RectI16, UiIcon, UiMsg, UiTextAlign, UiTextStyle, SCREEN_W};
 
 pub(crate) fn render_track_view_body(
     b: &mut PlanBuilder,
@@ -978,12 +978,14 @@ fn render_mod_pane(
     let tab_w: u16 = 128;
     for (i, tab) in tabs.iter().enumerate() {
         let x = 6 + (i as i16) * (tab_w as i16 + 4);
+        let tab_rect = RectI16::new(x, BODY_Y + 46, tab_w, 28);
         b.matte_button(
-            RectI16::new(x, BODY_Y + 46, tab_w, 28),
+            tab_rect,
             mod_tab_label(*tab),
             ui.mod_subtab == *tab,
             UiMsg::SetModSubTab(*tab),
         );
+        b.add_compact_target(tab_rect, UiMsg::SetModSubTab(*tab));
     }
     match ui.mod_subtab {
         ModSubTab::AmpEnvelope => render_adsr_mod_pane(b, trk),
@@ -1061,12 +1063,14 @@ fn render_midi_as1_pane(
         let active = (i == 0 && !trk.midi_track.as1_mode)
             || (i == 3 && snap.scale_chord.enabled)
             || (i == 1 && trk.midi_track.as1_mode);
+        let tab_rect = RectI16::new(16 + (i as i16) * 150, BODY_Y + 100, 142, 34);
         b.matte_button(
-            RectI16::new(16 + (i as i16) * 150, BODY_Y + 100, 142, 34),
+            tab_rect,
             *lbl,
             active,
             UiMsg::SetModSubTab(ModSubTab::MidiAs1),
         );
+        b.add_compact_target(tab_rect, UiMsg::SetModSubTab(ModSubTab::MidiAs1));
     }
     let m = &trk.midi_track;
     b.styled_text(
@@ -3220,9 +3224,7 @@ fn draw_fx_card_glyph(b: &mut PlanBuilder, card: RectI16, id: FxDescriptorId, co
 /// True Floating Modal `FxPickerSheet` Popup (`ALL | STOCK | STUDIO | PLUGIN` + 5×3 Icon Card Grid).
 pub(crate) fn render_fx_picker_sheet(b: &mut PlanBuilder, snap: &AppSnapshot) {
     // 1. Live dimmed background: full-screen dark scrim over header, body & footer.
-    b.compact_hit_targets.clear();
     b.fill(RectI16::FULL_SCREEN, FX_MODAL_SCRIM);
-    b.add_target(RectI16::new(0, BODY_Y, SCREEN_W, BODY_H), UiMsg::NoOp);
 
     // 2. Centered floating modal card (x = 28..772, y = 28..444, w = 744, h = 416)
     let modal = RectI16::new(28, 28, 744, 416);

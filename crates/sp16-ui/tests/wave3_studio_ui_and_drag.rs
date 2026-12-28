@@ -16,7 +16,6 @@ use sp16_ui::{
     update_ui, view_ui, DragKind, DrawCmd, GlobalBusId, HomeViewMode, KeyboardTarget,
     MixerViewMode, RectI16, RenderPlan, SeqSubmode, TelemetrySnapshot, UiMsg, UiState,
     UtilityStorageSubView, BODY_H, FOOTER_H, HEADER_H, MIN_TOUCH_H, MIN_TOUCH_W, SCREEN_H,
-    SCREEN_W,
 };
 
 fn plan_has_text(plan: &RenderPlan, needle: &str) -> bool {
@@ -66,7 +65,7 @@ fn assert_plan_safe(plan: &RenderPlan, label: &str) {
     assert!((SPI_DIMMER_MIN..=SPI_DIMMER_MAX).contains(&plan.lamp_frame.dimmer));
 
     // Band-isolated zero hitbox overlap check.
-    let scrim = RectI16::new(0, HEADER_H as i16, SCREEN_W, BODY_H);
+    let scrim = RectI16::FULL_SCREEN;
     let scrim_pos = plan.hit_targets.iter().position(|t| t.rect == scrim);
     let mut header = Vec::new();
     let mut body = Vec::new();
