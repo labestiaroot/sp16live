@@ -46,6 +46,8 @@ pub enum StretchMode {
     Wsola = 1,
     /// 1024-pt Identity-Phase-Locking Phase Vocoder for Master Tempo / polyphonic loops.
     Pvoc = 2,
+    /// Pitch-preserving tempo lock (Master Tempo) via WSOLA/PVoc.
+    MasterTempo = 3,
 }
 
 impl StretchMode {
@@ -54,6 +56,7 @@ impl StretchMode {
         match raw {
             1 => Self::Wsola,
             2 => Self::Pvoc,
+            3 => Self::MasterTempo,
             _ => Self::Off,
         }
     }
@@ -727,7 +730,7 @@ impl StretchEnginePool {
         let idx = usize::from(slot);
         let v = voice_idx as u8;
         match mode {
-            StretchMode::Wsola if idx < MAX_STRETCH_VOICES => {
+            StretchMode::Wsola | StretchMode::MasterTempo if idx < MAX_STRETCH_VOICES => {
                 if self.wsola_owner_voice[idx]
                     .compare_exchange(v, STRETCH_OWNER_NONE, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
@@ -800,7 +803,7 @@ impl StretchEnginePool {
     pub(crate) fn set_slot_pitch(&self, mode: StretchMode, slot: u8, pitch_st: f32) {
         let idx = usize::from(slot);
         match mode {
-            StretchMode::Wsola if idx < self.wsola.len() => {
+            StretchMode::Wsola | StretchMode::MasterTempo if idx < self.wsola.len() => {
                 if let Some(mut st) = self.wsola[idx].borrow_mut_lockfree() {
                     st.set_pitch_semitones(pitch_st);
                 }
@@ -1036,7 +1039,7 @@ pub(crate) fn render_voice_slot_into(
             let mut raw_r = [0.0f32; BLOCK_FRAMES];
             let produced =
                 match v.stretch_mode {
-                    StretchMode::Wsola => stretchers
+                    StretchMode::Wsola | StretchMode::MasterTempo => stretchers
                         .process_wsola_lockfree(st_slot, src_l, src_r, &mut raw_l, &mut raw_r),
                     StretchMode::Pvoc => stretchers
                         .process_pvoc_lockfree(st_slot, src_l, src_r, &mut raw_l, &mut raw_r),
@@ -1633,7 +1636,7 @@ impl GlobalVoicePool {
         if stretch_mode != StretchMode::Off && end_f > start_f {
             let pitch_st = params.pitch_semitones + params.fine_cents * 0.01;
             let (s, displaced_owner) = match stretch_mode {
-                StretchMode::Wsola => {
+                StretchMode::Wsola | StretchMode::MasterTempo => {
                     let (s, disp) = self.stretchers.acquire_wsola(idx);
                     self.stretchers.configure_wsola(
                         s,

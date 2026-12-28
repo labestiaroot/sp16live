@@ -562,6 +562,9 @@ fn sparse_2d_mod_matrix_skips_inactive_slots_and_clamps_active_routes_nan_free()
         macro1: -99.0,
         macro2: f32::from_bits(0x7F80_0001),
         macro3: f32::NAN,
+        pitch_bend: 0.0,
+        motion: 0.0,
+        ribbon: 0.0,
     };
     assert_eq!(
         grid.evaluate_track(r0, t0, &dirty_inputs),
@@ -616,6 +619,9 @@ fn sparse_2d_mod_matrix_skips_inactive_slots_and_clamps_active_routes_nan_free()
         macro1: 0.9,
         macro2: 0.6,
         macro3: 0.25,
+        pitch_bend: 0.0,
+        motion: 0.0,
+        ribbon: 0.0,
     };
     let out_r0 = grid.evaluate_track(r0, t0, &clean_in);
     assert!((out_r0.pitch - 1.0).abs() < 1e-6);

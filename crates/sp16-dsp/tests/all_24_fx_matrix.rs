@@ -736,6 +736,9 @@ fn modulation_matrix_bounds_clamping_saturation_and_2d_isolation() {
         macro1: 1.0,
         macro2: 1.0,
         macro3: 1.0,
+        pitch_bend: 0.0,
+        motion: 0.0,
+        ribbon: 0.0,
     });
     assert_eq!(sat.level, 1.0);
     assert_eq!(sat.get(ModDest::Level), 1.0);
@@ -762,6 +765,9 @@ fn modulation_matrix_bounds_clamping_saturation_and_2d_isolation() {
         macro1: f32::from_bits(0x0000_0001),
         macro2: 0.5,
         macro3: f32::NAN,
+        pitch_bend: 0.0,
+        motion: 0.0,
+        ribbon: 0.0,
     };
     for src in ModSource::ALL {
         let v = dirty_inputs.get(src);
