@@ -13,6 +13,27 @@ use crate::pattern::{
     DEFAULT_STEP_DIV_PPQ, DEFAULT_VELOCITY, MIN_SWING_PCT, MOTION_LANE_COUNT, PLOCK_PARAM_COUNT,
     PPQ,
 };
+
+const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let rem = a % b;
+        a = b;
+        b = rem;
+    }
+    if a == 0 {
+        1
+    } else {
+        a
+    }
+}
+
+const fn reduce_frac(num: u128, den: u128) -> (u128, u128) {
+    if num == 0 || den == 0 {
+        return (0, 1);
+    }
+    let g = gcd_u128(num, den);
+    (num / g, den / g)
+}
 use crate::rng::SeqRng;
 
 pub const DEFAULT_BAR_LENGTH_TICKS: u32 = PPQ * 4;
@@ -119,6 +140,8 @@ impl TrackSeqState {
         self.pattern_start_ppq = now_ppq;
         self.step_cursor = 0;
         self.tick_in_step = 0;
+        self.steps_mask = 0;
+        self.swing_pct = MIN_SWING_PCT;
     }
 
     #[inline]
@@ -269,6 +292,7 @@ pub struct BlockAdvanceReport {
     pub commit_report: Option<CommitReport>,
     pub patterns_switched: u16,
     pub arranger_event: ArrangerAdvanceEvent,
+    pub arranger_events_count: u16,
     pub start_tick: u64,
     pub end_tick: u64,
 }
@@ -282,6 +306,7 @@ impl BlockAdvanceReport {
             commit_report: None,
             patterns_switched: 0,
             arranger_event: ArrangerAdvanceEvent::None,
+            arranger_events_count: 0,
             start_tick: tick,
             end_tick: tick,
         }
@@ -730,16 +755,20 @@ impl SequencerGrid {
             }
         }
 
+        if !self.playing || !self.live_rec.is_recording_now() {
+            return outcome;
+        }
+
         if self.live_rec.erase_held {
-            let step = self.step_at(rack, track, self.global_tick as i64);
+            let len_steps = match pattern {
+                Some(ref pat) => pat.clamped_length(),
+                None => self.tracks[rack.index()][track.index()].length_steps,
+            };
+            let step = self.playhead_step_for_len(rack, track, len_steps);
             let st = &mut self.tracks[rack.index()][track.index()];
             LiveRecState::erase_step(pattern, &mut st.steps_mask, step);
             self.live_rec.last_erased_step = Some(step);
             outcome.erased_step = Some(step);
-            return outcome;
-        }
-
-        if !self.playing || !self.live_rec.is_recording_now() {
             return outcome;
         }
 
@@ -769,6 +798,15 @@ impl SequencerGrid {
         outcome
     }
 
+    #[inline]
+    fn playhead_step_for_len(&self, rack: RackId, track: TrackId, len_steps: u8) -> StepIdx {
+        let st = &self.tracks[rack.index()][track.index()];
+        let elapsed = (self.global_tick as i64).saturating_sub(st.pattern_start_ppq);
+        let total_steps = elapsed.div_euclid(st.effective_step_div());
+        let len = clamp_steps(len_steps) as i64;
+        StepIdx::clamped(total_steps.rem_euclid(len) as u8)
+    }
+
     /// Hold-ERASE helper: clears the step currently under the playhead for `(rack, track)`.
     pub fn erase_playhead_step(
         &mut self,
@@ -779,7 +817,11 @@ impl SequencerGrid {
         if !self.live_rec.erase_held {
             return None;
         }
-        let step = self.step_at(rack, track, self.global_tick as i64);
+        let len_steps = match pattern {
+            Some(ref pat) => pat.clamped_length(),
+            None => self.tracks[rack.index()][track.index()].length_steps,
+        };
+        let step = self.playhead_step_for_len(rack, track, len_steps);
         let st = &mut self.tracks[rack.index()][track.index()];
         LiveRecState::erase_step(pattern, &mut st.steps_mask, step);
         self.live_rec.last_erased_step = Some(step);
@@ -861,8 +903,10 @@ impl SequencerGrid {
         let mut commit_report: Option<CommitReport> = None;
         let mut patterns_switched = 0u16;
         let mut arranger_event = ArrangerAdvanceEvent::None;
+        let mut arranger_events_count = 0u16;
         let mut seg_origin_pos = start_pos;
-        let mut seg_origin_frame = 0u128;
+        let mut seg_origin_frame_num: u128 = 0;
+        let mut seg_origin_frame_den: u128 = 1;
 
         let mut cursor = t_first;
         while cursor < t_last_excl {
@@ -872,6 +916,7 @@ impl SequencerGrid {
             if is_bar && self.arranger.playing {
                 let ev = self.arranger.advance_bar();
                 arranger_event = ev;
+                arranger_events_count = arranger_events_count.saturating_add(1);
                 match ev {
                     ArrangerAdvanceEvent::SectionChanged {
                         active_racks_mask,
@@ -891,16 +936,20 @@ impl SequencerGrid {
                         if new_bpm != bpm {
                             let boundary_pos = u128::from(cursor) * denom;
                             let consumed = boundary_pos.saturating_sub(seg_origin_pos);
-                            let total_rem_frames =
-                                u128::from(sample_frames).saturating_sub(seg_origin_frame);
-                            let rem_old =
-                                (total_rem_frames * ticks_per_frame_num).saturating_sub(consumed);
+                            let old_tpf = ticks_per_frame_num;
+                            let new_origin_num = seg_origin_frame_num
+                                .saturating_mul(old_tpf)
+                                .saturating_add(consumed.saturating_mul(seg_origin_frame_den));
+                            let new_origin_den = seg_origin_frame_den.saturating_mul(old_tpf);
+                            let (origin_num, origin_den) =
+                                reduce_frac(new_origin_num, new_origin_den);
                             let new_tpf = u128::from(new_bpm) * u128::from(PPQ);
-                            let rem_new = (rem_old * new_tpf) / ticks_per_frame_num;
-                            let elapsed_frames = consumed / ticks_per_frame_num;
-                            seg_origin_frame = seg_origin_frame
-                                .saturating_add(elapsed_frames)
-                                .min(u128::from(sample_frames));
+                            let remaining_num = u128::from(sample_frames)
+                                .saturating_mul(origin_den)
+                                .saturating_sub(origin_num);
+                            let rem_new = remaining_num.saturating_mul(new_tpf) / origin_den;
+                            seg_origin_frame_num = origin_num;
+                            seg_origin_frame_den = origin_den;
                             seg_origin_pos = boundary_pos;
                             bpm = new_bpm;
                             ticks_per_frame_num = new_tpf;
@@ -976,7 +1025,8 @@ impl SequencerGrid {
                         cursor,
                         seg_end,
                         seg_origin_pos,
-                        seg_origin_frame,
+                        seg_origin_frame_num,
+                        seg_origin_frame_den,
                         denom,
                         ticks_per_frame_num,
                         sample_frames,
@@ -1014,6 +1064,7 @@ impl SequencerGrid {
             commit_report,
             patterns_switched,
             arranger_event,
+            arranger_events_count,
             start_tick,
             end_tick,
         }
@@ -1043,13 +1094,16 @@ impl SequencerGrid {
             let target_pat = PatternId::clamped(rack_patterns[r]);
             for (t, st) in rack_tracks.iter_mut().enumerate() {
                 let track_id = TrackId::clamped(t as u8);
-                let new_len = if let Some(pat) = pattern_lookup(rack, track_id, target_pat.get()) {
-                    let len = pat.clamped_length();
-                    st.swing_pct = pat.clamped_swing_pct();
-                    st.steps_mask = pat.active_steps_mask();
-                    len
-                } else {
-                    st.length_steps
+                let derived = pattern_lookup(rack, track_id, target_pat.get()).map(|pat| {
+                    (
+                        pat.clamped_length(),
+                        pat.clamped_swing_pct(),
+                        pat.active_steps_mask(),
+                    )
+                });
+                let new_len = match derived {
+                    Some((len, _, _)) => len,
+                    None => st.length_steps,
                 };
                 if st.pattern_index != target_pat.get() {
                     st.switch_pattern(target_pat, new_len, now_ppq);
@@ -1057,6 +1111,11 @@ impl SequencerGrid {
                 } else {
                     st.pattern = target_pat;
                     st.set_length_steps(new_len);
+                }
+                if let Some((len, swing, mask)) = derived {
+                    st.length_steps = len;
+                    st.swing_pct = swing;
+                    st.steps_mask = mask;
                 }
             }
         }
@@ -1145,16 +1204,24 @@ impl SequencerGrid {
 
                 let track_id = TrackId::clamped(t as u8);
                 let target_pat = PatternId::clamped(queued_raw);
-                let new_len = if let Some(pat) = pattern_lookup(rack, track_id, target_pat.get()) {
-                    let len = pat.clamped_length();
-                    st.swing_pct = pat.clamped_swing_pct();
-                    st.steps_mask = pat.active_steps_mask();
-                    len
-                } else {
-                    st.length_steps
+                let derived = pattern_lookup(rack, track_id, target_pat.get()).map(|pat| {
+                    (
+                        pat.clamped_length(),
+                        pat.clamped_swing_pct(),
+                        pat.active_steps_mask(),
+                    )
+                });
+                let new_len = match derived {
+                    Some((len, _, _)) => len,
+                    None => st.length_steps,
                 };
 
                 st.switch_pattern(target_pat, new_len, now_ppq);
+                if let Some((len, swing, mask)) = derived {
+                    st.length_steps = len;
+                    st.swing_pct = swing;
+                    st.steps_mask = mask;
+                }
                 switched = switched.saturating_add(1);
             }
         }
@@ -1266,7 +1333,8 @@ impl SequencerGrid {
         seg_start: u64,
         seg_end: u64,
         start_pos: u128,
-        start_frame: u128,
+        start_frame_num: u128,
+        start_frame_den: u128,
         denom: u128,
         ticks_per_frame_num: u128,
         sample_frames: u32,
@@ -1395,9 +1463,11 @@ impl SequencerGrid {
                 if sub_tick >= seg_start && sub_tick < seg_end {
                     let event_pos = u128::from(sub_tick) * denom;
                     let delta_pos = event_pos.saturating_sub(start_pos);
-                    let sample_offset = start_frame
-                        .saturating_add(delta_pos / ticks_per_frame_num)
-                        .min(max_frame_u128) as u16;
+                    let frame_num = start_frame_num
+                        .saturating_mul(ticks_per_frame_num)
+                        .saturating_add(delta_pos.saturating_mul(start_frame_den));
+                    let frame_den = start_frame_den.saturating_mul(ticks_per_frame_num);
+                    let sample_offset = (frame_num / frame_den.max(1)).min(max_frame_u128) as u16;
 
                     if *written < out_events.len() {
                         out_events[*written] = SeqTrigger {

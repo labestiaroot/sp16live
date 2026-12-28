@@ -314,11 +314,14 @@ mod tests {
 
         assert!(switched_beat_checked);
         assert!(switched_bar_checked);
-        // R02 T04 (12-step polymeter) fired at tick 0, wrapped at tick 2880 (12*240), then reset at bar switch 3840!
-        assert_eq!(t3_r1_count, 3);
+        // R02 T04 (12-step polymeter) fired at tick 0, wrapped at tick 2880 (12*240).
+        // At the bar switch 3840 the pattern lookup is None, so stale steps_mask is cleared
+        // (no stale trigger from the previous pattern).
+        assert_eq!(t3_r1_count, 2);
         assert_eq!(t3_r1_ticks[0], 0);
         assert_eq!(t3_r1_ticks[1], 2_880);
-        assert_eq!(t3_r1_ticks[2], 3_840);
+        assert_eq!(grid.track(r1, t3).steps_mask, 0);
+        assert_eq!(grid.track(r1, t3).swing_pct, MIN_SWING_PCT);
     }
 
     #[test]
@@ -835,8 +838,8 @@ mod tests {
         assert_eq!(q_4.micro_offset_ticks, 0);
 
         let q_32 = quantize_tick_to_step(118, 16, 240, RecordQuantize::ThirtySecond);
-        assert_eq!(q_32.step.get(), 0);
-        assert_eq!(q_32.micro_offset_ticks, MAX_MICRO_OFFSET_TICKS);
+        assert_eq!(q_32.step.get(), 1);
+        assert_eq!(q_32.micro_offset_ticks, MIN_MICRO_OFFSET_TICKS);
 
         // Pre-count countdown (2 bars = 7680 ticks -> 8 beats -> transitions to Recording).
         let mut rec = LiveRecState::new();

@@ -3,9 +3,10 @@ use sp16_seq::{
     clamp_octave_shift, clamp_pre_count_bars, normalize_root, note_name, quantize_tick_to_step,
     ChordType, LiveRecState, PatternData, PreCountTickResult, RecPhase, RecordHitInput,
     RecordQuantize, ScaleEngine, ScaleKind, ScaleType, SequencerGrid, StepEvent, TrackSeqState,
-    ALL_SCALES, DEFAULT_BAR_LENGTH_TICKS, DEFAULT_BASE_MIDI_NOTE, MAX_CHORD_INVERSION,
-    MAX_CHORD_VOICES, MAX_MIDI_NOTE, MAX_OCTAVE_SHIFT, MAX_PRE_COUNT_BARS, MIN_OCTAVE_SHIFT, PPQ,
-    SCALE_COUNT, STEP_TICKS,
+    TrigCondition, ALL_SCALES, DEFAULT_BAR_LENGTH_TICKS, DEFAULT_BASE_MIDI_NOTE,
+    MAX_CHORD_INVERSION, MAX_CHORD_VOICES, MAX_MIDI_NOTE, MAX_OCTAVE_SHIFT, MAX_PRE_COUNT_BARS,
+    MAX_PROBABILITY, MIN_MICRO_OFFSET_TICKS, MIN_OCTAVE_SHIFT, MIN_RATCHET, PPQ, SCALE_COUNT,
+    STEP_TICKS,
 };
 
 const CHORD_TYPES: [ChordType; 8] = [
@@ -207,9 +208,9 @@ fn all_chord_modes_voicings_and_inversions() -> Result<(), String> {
                         assert_eq!(len, chord.voice_count() as usize);
                         assert_eq!(v.offsets_slice().len(), len);
                         assert_eq!(v.midi_notes_slice().len(), len);
-                        // Offsets ascending after inversion sort; MIDI notes bounded.
+                        // Voices must be strictly ascending and distinct (never unison/duplicate).
                         let offs = v.offsets_slice();
-                        assert!(offs.windows(2).all(|w| w[0] <= w[1]));
+                        assert!(offs.windows(2).all(|w| w[0] < w[1]));
                         for &n in v.midi_notes_slice() {
                             assert!(n <= MAX_MIDI_NOTE);
                         }
@@ -307,7 +308,10 @@ fn live_rec_quantize_erase_precount_and_overdub_edge_cases() -> Result<(), Strin
     let q_4 = quantize_tick_to_step(700, 16, 240, RecordQuantize::Quarter);
     assert_eq!((q_4.step.get(), q_4.micro_offset_ticks), (4, 0));
     let q_32 = quantize_tick_to_step(118, 16, 240, RecordQuantize::ThirtySecond);
-    assert_eq!((q_32.step.get(), q_32.micro_offset_ticks), (0, 119));
+    assert_eq!(
+        (q_32.step.get(), q_32.micro_offset_ticks),
+        (1, MIN_MICRO_OFFSET_TICKS)
+    );
 
     // RecordHitInput clamping and defaults.
     assert_eq!(clamp_pre_count_bars(0), 0);
@@ -428,6 +432,10 @@ fn live_rec_quantize_erase_precount_and_overdub_edge_cases() -> Result<(), Strin
     let step0 = StepIdx::from_const(0);
     pat.step_mut(step0).set_plock(0, 0.42);
     pat.step_mut(step0).set_plock(2, 0.75);
+    pat.step_mut(step0).set_ratchet(6);
+    pat.step_mut(step0)
+        .set_condition(TrigCondition::Ratio(1, 3));
+    pat.step_mut(step0).set_probability(17);
     let mut mask = 0u64;
     let hit = RecordHitInput::with_pitch_and_gate(118, 5, 360);
     LiveRecState::write_step(Some(&mut pat), &mut mask, step0, -20, hit, true);
@@ -438,6 +446,9 @@ fn live_rec_quantize_erase_precount_and_overdub_edge_cases() -> Result<(), Strin
     assert_eq!(pat.step(step0).pitch_semitones, 5);
     assert_eq!(pat.step(step0).micro_offset_ticks, -20);
     assert_eq!(pat.step(step0).gate_ticks, 360);
+    assert_eq!(pat.step(step0).ratchet, MIN_RATCHET);
+    assert_eq!(pat.step(step0).condition, TrigCondition::Always);
+    assert_eq!(pat.step(step0).probability, MAX_PROBABILITY);
 
     // overdub = false resets step (clearing P-locks), gate 0 becomes default STEP_TICKS.
     let hit_zero_gate = RecordHitInput {
@@ -525,4 +536,81 @@ fn live_rec_quantize_erase_precount_and_overdub_edge_cases() -> Result<(), Strin
     assert_eq!(st.length_steps, 4);
     assert_eq!(st.pattern.get(), 2);
     Ok(())
+}
+
+#[test]
+fn live_rec_precount_exact_rational_timing_and_beat_sequence() {
+    // Exact 1-bar pre-count @ 120 BPM, 44.1 kHz = 3840 ticks = 2.0 s = 88,200 frames.
+    // Feeding 1378 64-frame blocks must accumulate exactly 3839 ticks (not floor-lost 2756).
+    let mut rec = LiveRecState::new();
+    rec.set_pre_count_bars(1);
+    rec.begin_session(3840);
+    for _ in 0..1378u32 {
+        let r = rec.advance_precount_frames(64, 44_100, 12_000, 3840);
+        assert!(!r.recording_started);
+    }
+    assert!(rec.is_pre_counting());
+    assert_eq!(rec.pre_count_elapsed_ticks, 3839);
+    assert_eq!(rec.pre_count_remaining_ticks(), 1);
+    let done = rec.advance_precount_frames(8, 44_100, 12_000, 3840);
+    assert!(done.recording_started);
+    assert!(!done.pre_count_active);
+    assert_eq!(rec.pre_count_elapsed_ticks, 3840);
+    assert!(rec.is_recording_now());
+
+    // Same duration fed as 88200 single-frame blocks must trigger on exact frame 88200.
+    let mut rec1 = LiveRecState::new();
+    rec1.set_pre_count_bars(1);
+    rec1.begin_session(3840);
+    let mut frames = 0u32;
+    loop {
+        let r = rec1.advance_precount_frames(1, 44_100, 12_000, 3840);
+        frames += 1;
+        if r.recording_started {
+            break;
+        }
+        assert!(frames <= 88_200);
+    }
+    assert_eq!(frames, 88_200);
+
+    // Beat metadata progression must be exactly 0, 1, 2, 3 for a 1-bar 4-beat pre-count.
+    let mut recb = LiveRecState::new();
+    recb.set_pre_count_bars(1);
+    recb.begin_session(3840);
+    let mut beats = Vec::new();
+    let mut downbeats = Vec::new();
+    for _ in 0..4 {
+        let r = recb.advance_precount(960, 3840, 960);
+        beats.push(r.beat_in_bar);
+        downbeats.push(r.is_downbeat);
+    }
+    assert_eq!(beats, vec![0, 1, 2, 3]);
+    assert_eq!(downbeats, vec![true, false, false, false]);
+    assert!(recb.is_recording_now());
+}
+
+#[test]
+fn chord_inversions_never_duplicate_octave_or_power_voices() {
+    let mut eng = ScaleEngine::new();
+    for chord in [ChordType::Octave, ChordType::Power] {
+        eng.set_chord(chord);
+        for inv in 0..=MAX_CHORD_INVERSION {
+            eng.set_inversion(inv);
+            for pad in 0..16u8 {
+                let v = eng.pad_chord_voicing(pad);
+                let offs = v.offsets_slice();
+                assert!(offs.windows(2).all(|w| w[0] < w[1]));
+                let notes = v.midi_notes_slice();
+                assert!(notes.windows(2).all(|w| w[0] < w[1]));
+            }
+        }
+    }
+    eng.set_chord(ChordType::Octave);
+    eng.set_inversion(0);
+    assert_eq!(eng.pad_chord_voicing(0).offsets_slice(), &[0, 12]);
+    eng.set_inversion(1);
+    assert_eq!(eng.pad_chord_voicing(0).offsets_slice(), &[12, 24]);
+    eng.set_chord(ChordType::Power);
+    eng.set_inversion(1);
+    assert_eq!(eng.pad_chord_voicing(0).offsets_slice(), &[7, 12, 24]);
 }

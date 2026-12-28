@@ -343,8 +343,12 @@ impl ArrangerRtState {
             self.has_saved_pre_song_state = false;
         } else if idx < (self.current_section as usize) {
             self.current_section -= 1;
-        } else if (self.current_section as usize) >= (self.section_count as usize) {
-            self.current_section = self.section_count - 1;
+        } else if idx == (self.current_section as usize)
+            || (self.current_section as usize) >= (self.section_count as usize)
+        {
+            if (self.current_section as usize) >= (self.section_count as usize) {
+                self.current_section = self.section_count - 1;
+            }
             self.current_repeat = 0;
             self.current_bar = 0;
         }
@@ -587,5 +591,36 @@ mod tests {
         assert_eq!(st.current_section, 1);
         assert!(st.remove_section(1));
         assert_eq!(st.current_section, 0);
+    }
+
+    #[test]
+    fn remove_current_section_resets_bar_and_repeat() {
+        let mut st = ArrangerRtState::new();
+        let mut s0 = ArrangerRtSection::new();
+        s0.bars = 4;
+        let mut s1 = ArrangerRtSection::new();
+        s1.bars = 2;
+        assert_eq!(st.push_section(s0), Some(0));
+        assert_eq!(st.push_section(s1), Some(1));
+        assert!(st.start_from_section(0, 0xFFFF, 12_000).is_some());
+        let _ = st.advance_bar();
+        assert_eq!(st.current_bar, 1);
+        assert!(st.remove_section(0));
+        assert_eq!(st.current_section, 0);
+        assert_eq!(st.current_bar, 0);
+        assert_eq!(st.current_repeat, 0);
+
+        let mut s2 = ArrangerRtSection::new();
+        s2.bars = 3;
+        s2.repeat_count = 3;
+        assert_eq!(st.push_section(s2), Some(1));
+        assert!(st.start_from_section(1, 0xFFFF, 12_000).is_some());
+        let _ = st.advance_bar();
+        let _ = st.advance_bar();
+        assert_eq!(st.current_bar, 2);
+        assert!(st.remove_section(1));
+        assert_eq!(st.current_section, 0);
+        assert_eq!(st.current_bar, 0);
+        assert_eq!(st.current_repeat, 0);
     }
 }
