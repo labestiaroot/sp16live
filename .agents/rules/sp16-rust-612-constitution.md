@@ -7,11 +7,11 @@ globs: "crates/**/*.rs,native/**/*.c,native/**/*.h"
 # SP16:LIVE v3 — Rust & Mainline 6.12 C11 Constitution
 
 - **Acyclic Crate DAG & `unsafe` Containment:**
-  - `sp16-core`, `sp16-seq`, `sp16-model`, `sp16-ui`, `sp16-app`, and `sp16-sim` MUST remain `#![forbid(unsafe_code)]`.
-  - `sp16-core`, `sp16-dsp`, and `sp16-seq` MUST compile cleanly with `#![no_std]` and zero heap allocations.
-  - Isolate `unsafe` strictly inside `sp16-hal-sys/src/ffi.rs`, `sp16-dsp/src/neon_ffi.rs`, `sp16-audio/src/clap_host.rs`, and `sp16-render/src/{gles2_ffi,gbm_egl}.rs`.
+  - `sp16-core`, `sp16-seq`, `sp16-model`, `sp16-ui`, `sp16-render`, `sp16-app`, and `sp16-sim` MUST remain `#![forbid(unsafe_code)]`.
+  - `sp16-core`, `sp16-hal-sys`, `sp16-dsp`, and `sp16-seq` MUST compile cleanly with `#![no_std]` and zero heap allocations.
+  - Isolate `unsafe` strictly inside `sp16-hal-sys/src/ffi.rs`, `sp16-dsp/src/neon_ffi.rs`, and the bounded `sp16-audio` RT/CLAP/FFI boundary modules; `sp16-render` is safe Rust only in `src/gles2.rs` (zero `unsafe`).
 - **RT Audio & Threading Discipline (`Core 3`):**
-  - Spawn every RT/DSP thread exclusively through `spawn_rt_thread()` (ban direct `std::thread::spawn` / `pthread_create` in audio/dsp crates via `clippy.toml`).
+  - Spawn every RT/DSP thread exclusively through `spawn_rt_thread()`; direct `std::thread::spawn` / `pthread_create` in audio/DSP paths is prohibited. Keep file/socket I/O off Core 3 RT paths (persistence goes through `sp16-model` atomic writers only). `clippy.toml` currently sets only `msrv = "1.80.0"` and does not define `disallowed-methods`; thread/file discipline is enforced by review, tests, and the explicit lint gates below.
   - Set `FPSCR.FZ | FPSCR.DN` (`0x0300_0000` RMW) on every RT/DSP/CLAP thread and wrap CLAP `process()` in `KeepDenormalMode`.
   - Call `mlockall(MCL_CURRENT)` ONLY (`MCL_FUTURE` permanently forbidden, `ERR-12`).
   - Zero heap allocations, zero `Mutex`/`RwLock`/`Condvar`, zero logging, zero file/socket I/O, and `<= 7` syscalls/block on the Core 3 RT audio thread.

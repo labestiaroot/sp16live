@@ -1,6 +1,6 @@
 ---
 trigger: glob
-globs: "mcp/**/ui/**/*.html, ui/**/*.{html,css,js,ts,tsx,jsx,vue,svelte}, frontend/**/*.{html,css,js,ts,tsx,jsx}"
+globs: "crates/sp16-ui/**/*.rs, crates/sp16-render/**/*.rs, site/**/*.{html,css,js}"
 description: "Wire-to-Glass UI security, strict CSP, accessibility, and responsive layout standards."
 ---
 

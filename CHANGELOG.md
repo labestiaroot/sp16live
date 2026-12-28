@@ -59,6 +59,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [2.0.0] - 2026-12-27
 
 > Comprehensive clean-slate Rust `2.0.0` release for Pioneer DJ TORAIZ SP-16 on Mainline Linux `6.12 LTS` (`BOOT-CONTRACT v0.2`, `armv7-unknown-linux-gnueabihf`). Phases A–D deliver HAL/runtime hardening, DSP/interop feature parity, pixel-perfect 800x480 UI, and deterministic visual/W2G certification.
+>
+> **Rust Super-Build Milestone:** Complete clean-slate Rust production architecture targeting Mainline Linux `6.12 LTS` (`armv7-unknown-linux-gnueabihf`, `BOOT-CONTRACT v0.2`) across all 10 workspace crates, 2 native C11/NEON libraries, CI/CD + `rt-audit` release pipelines, and the official GitHub Pages showcase & developer hub.
 
 ### Added
 
@@ -93,25 +95,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 #### Phase D — Visual Parity & Multimodal Audit
 - **23-screen visual parity suite**: Deterministic `sp16-sim` 800x480 captures for parity review.
 - **Multimodal audit evidence pack**: Screenshot/W2G artifact capture wired into CI for regression review.
-
-### Changed
-- **Phase A**: `-0.5f/180deg` TPDF refinement and dedicated Core 2 `FIFO 75` MIDI thread integration.
-- **Phase B**: `AudioBeatSync` moved to an off-RT architecture.
-- **CI/CD hardening**: `ci.yml` runs release `rt-audit` soak (`m3_soak_16rack_rt_audit`) plus workspace `rt-audit` tests, `cargo deny check`, hygiene, and QEMU ARMv7 parity; `release.yml` gates packaging on clippy + workspace `rt-audit` tests + `sp16-sim --headless-smoke`; `mutation.yml` sets `ulimit -c 0`; `pages.yml` verifies referenced screenshot assets exist and are non-empty.
-
-### Fixed
-- Fixed `packaging/sp16live-bundle/launch.sh` `SP16LIVE_DATA_DIR` default for `BOOTMENU_KERNEL=6.12`.
-- Fixed `PotId::DsfDrive` absolute tracking and `HOLD STEP + Turn Knob` P-lock accumulation.
-- Fixed bulk 16-track pattern switch sync (eliminating `RtRing` overflow).
-- Fixed Home `K1–K5` parameter mapping isolation.
-- Fixed Track LFO slot isolation.
-- Fixed persistent `StorageLease` phase synchronization.
-- Fixed 64-slice `BAR 1..4` pad banking.
-- Fixed paired MIDI CC 91/93 send preservation.
-
-> **Rust Super-Build Milestone:** Complete clean-slate Rust production architecture targeting Mainline Linux `6.12 LTS` (`armv7-unknown-linux-gnueabihf`, `BOOT-CONTRACT v0.2`) across all 10 workspace crates, 2 native C11/NEON libraries, CI/CD + `rt-audit` release pipelines, and the official GitHub Pages showcase & developer hub.
-
-### Added
 - **Verified SP-16 Panel Wire Protocol & Mainline `6.12` 5-Stream HAL (`sp16-core`, `sp16-hal-sys`, `native/sp16-hal-612`):**
   - Complete hardware-verified panel protocol (`crates/sp16-core/src/panel.rs`): all `37` active-HIGH tactile buttons (incl. `16` Step buttons `RX[3..4]`, `4` Bar buttons `RX[5] bits 0..3`, `AfsActive`), strictly active-LOW `POWER` (`RX[5] bit 4`), wrapping `EncoderDeltaTracker`, Pads-first RGB `PanelTxFrame` (`TX[1..=48]` Pads, `TX[49..=96]` Steps, clamped `<= 74`), mono & 8-LED strip bitfields (`TX[97..=101]`), DIM flags (`TX[105..=107]`), `PotDecoder` (`DSF_DRIVE`, `MAIN_VOLUME`, `DSF_HP_CUTOFF`), and `PadVelocityTracker` (peak-hold, anti-retrigger blanking, aftertouch, release).
   - Full 5-stream raw kernel Triple-SSI ALSA I/O (`ak4458` 16-ch TDM256 + `ak4452` Phones, Line In, Prophet-6 Send, Prophet-6 Return) preserving `RED-09` slave-first close, `AD7147` power-on (`GPIO4_IO25`) & clean-room init, `GPIO_V2` helpers (`LMT_xOFF_ON`, `MIDI_PASS`) enforcing `H-05` & `ERR-11`, `DRM_IOCTL_MODE_PAGE_FLIP` VSync double-buffering with `SETCRTC`/`/dev/fb0` fallback, thermal (`thermal_zone0`) & USB over-current readers, clean atomic `SIGTERM`/`SIGINT` shutdown flag separating clean exit from fatal `CrashGuard` signals, standby ACK preservation (`TX[103]=1`) in `close_with_standby`, and native C helpers for `dlopen`/`statvfs`/futex/`SCHED_FIFO`.
@@ -134,9 +117,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - Added [`.github/workflows/release.yml`](./.github/workflows/release.yml) for tagged `v*.*.*` `armhf` Linux `6.12` releases (`sp16live-<tag>-armhf-612.tar.gz`, `.zip`, `SHA256SUMS.txt`, `SBOM.spdx.json`) and [`.github/workflows/pages.yml`](./.github/workflows/pages.yml) deploying `site/` via official GitHub Pages actions.
   - Created the zero-dependency Studio Obsidian official public & developer website (`site/index.html`, `site/docs.html`, `site/styles.css`, `site/app.js`), flagship [`README.md`](./README.md), [`CONTRIBUTING.md`](./CONTRIBUTING.md), and musician [`docs/USER-GUIDE.md`](./docs/USER-GUIDE.md).
 
+### Changed
+- **Phase A**: `-0.5f/180deg` TPDF refinement and dedicated Core 2 `FIFO 75` MIDI thread integration.
+- **Phase B**: `AudioBeatSync` moved to an off-RT architecture.
+- **CI/CD hardening**: `ci.yml` runs release `rt-audit` soak (`m3_soak_16rack_rt_audit`) plus workspace `rt-audit` tests, `cargo deny check`, hygiene, and QEMU ARMv7 parity; `release.yml` gates packaging on clippy + workspace `rt-audit` tests + `sp16-sim --headless-smoke`; `mutation.yml` sets `ulimit -c 0`; `pages.yml` verifies referenced screenshot assets exist and are non-empty.
+
 ### Fixed
-- Fixed `packaging/sp16live-bundle/launch.sh` to default `SP16LIVE_DATA_DIR="${HOME}"` when booted under `BOOTMENU_KERNEL=6.12` or `BOOTMENU_STICK`.
-- Fixed `PotId::DsfDrive` absolute tracking, `HOLD STEP + Turn Knob` relative P-lock accumulation, bulk 16-track pattern switch sync (eliminating `RtRing` overflow), Home `K1–K5` parameter mapping, Track LFO slot isolation, persistent `StorageLease` phase synchronization, 64-slice `BAR 1..4` pad banking, and paired MIDI CC 91/93 send preservation.
+- Fixed `packaging/sp16live-bundle/launch.sh` `SP16LIVE_DATA_DIR` default for `BOOTMENU_KERNEL=6.12` (defaults to `${HOME}` when booted under `BOOTMENU_KERNEL=6.12` or `BOOTMENU_STICK`).
+- Fixed `PotId::DsfDrive` absolute tracking and `HOLD STEP + Turn Knob` P-lock accumulation.
+- Fixed bulk 16-track pattern switch sync (eliminating `RtRing` overflow).
+- Fixed Home `K1–K5` parameter mapping isolation.
+- Fixed Track LFO slot isolation.
+- Fixed persistent `StorageLease` phase synchronization.
+- Fixed 64-slice `BAR 1..4` pad banking.
+- Fixed paired MIDI CC 91/93 send preservation.
 
 ## [0.1.0-hil.1] - 2026-12-26
 

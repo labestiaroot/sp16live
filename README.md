@@ -111,7 +111,7 @@ SP16:LIVE enforces every physical survival contract at compile time, in C11 HAL 
 | **Model** | [`sp16-model`](./crates/sp16-model/) | `#![forbid(unsafe_code)]` | `16×16×16` `AppModel`, CBOR v2 `B.commit` WAL, binary `.prj`/`.sp16`, `UndoLog`, `StorageLease`, Presets |
 | **UI** | [`sp16-ui`](./crates/sp16-ui/) | `#![forbid(unsafe_code)]` | Pure Elm/TEA `800×480` planner (Split Mixer, Dual Home, `FxPickerSheet`, Sequencer, Arranger, Wave Edit, TouchStrip, Keyboard) |
 | **Audio** | [`sp16-audio`](./crates/sp16-audio/) | `#![deny(unsafe_code)]` | Core 3 RT `AudioEngine`, lock-free futex `ForkJoinPool`, real CLAP 1.2 host, WAV/AIFF/FLAC + Kaiser, Core 1 `DiskStreamer`, `rt-audit` |
-| **Render** | [`sp16-render`](./crates/sp16-render/) | `#![deny(unsafe_code)]` | `SoftwareAa` dirty-rect renderer + Inter 4.1 8-bit AA `GlyphAtlas`, SDF primitives, `32` vector icons, `FrameDiff` idle-skip, PNG encoder; presented over Linux DRM/KMS (`/dev/dri/card0`, `/dev/fb0` fallback) with no unused VBO compilation path |
+| **Render** | [`sp16-render`](./crates/sp16-render/) | `#![forbid(unsafe_code)]` | `SoftwareAa` dirty-rect renderer + Inter 4.1 8-bit AA `GlyphAtlas`, SDF primitives, `32` vector icons, `FrameDiff` idle-skip, PNG encoder; presented over Linux DRM/KMS (`/dev/dri/card0`, `/dev/fb0` fallback) with no unused VBO compilation path |
 | **App** | [`sp16-app`](./crates/sp16-app/) | `#![forbid(unsafe_code)]` | `sp16live` 4-core live runtime, `ModelAudioBridge`, `LampRules`, 5-stream ALSA, MIDI/Pro DJ Link, `--clap-probe`, `--self-check` |
 | **Sim** | [`sp16-sim`](./crates/sp16-sim/) | `#![forbid(unsafe_code)]` | Headless Wire-to-Glass E2E simulator (`WF-01..WF-22`), `800×480` PNG + `44.1 kHz` WAV + `w2g-v1-report.json` |
 

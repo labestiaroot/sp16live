@@ -25,13 +25,15 @@ sp16-sim --headless --script <scenario.json> --snap-dir <out_png_dir> --wav <out
 ```
 Every `W2G-*` scenario injects physical hardware events (`Pad 1..16` press/release/pressure, `Step 1..16`, `BAR 1..4`, `Selector` turn/push, `K1..K6` deltas, `AD7147` strip slides, `DSX1128` touch coordinates, `POWER`, DIN/USB MIDI) and asserts **all four live output planes**:
 1. **Audio WAV Oracle:** Real `44,100 Hz` stereo/multi-bus float32/PCM frames — asserting RMS/peak windows, spectral/phase polarity (`-180°` DSF check), **`0` `NaN`/`±Inf`/subnormals**, **`0` XRUNs**, **`0` RT heap allocs** (`rt-audit`), and click-free sample step deltas (`<= -60 dB` / `max_step_delta < 0.05f` on transitions/crossfades).
-2. **`800×480` PNG Framebuffer Oracle:** Real `glReadPixels` RGBA/RGB565 captures from `sp16-render` (`backend-gl` / `SoftRasterizer`) — asserting `52+364+64 px` chrome, persistent `52 px` Header, `>= 44×40 px` hitboxes, exact target breadcrumbs (`BROWSE · R02·T04`, `FX PICKER · R02·T04·FX2`), and golden perceptual/SHA-256 parity.
+2. **`800×480` PNG Framebuffer Oracle:** Real software-rasterized RGBA captures encoded to PNG by `sp16-render` (`SoftRasterizer`, or `backend-gl` framebuffer where available) — asserting `52+364+64 px` chrome, persistent `52 px` Header, `>= 44×40 px` hitboxes, exact target breadcrumbs (`BROWSE · R02·T04`, `FX PICKER · R02·T04·FX2`), and golden perceptual/SHA-256 parity.
 3. **`LampFrame` LED Oracle:** `TX[1..96]` clamped strictly `<= 74` (`0x4A`), `dimmer` in `1..4`, `TX[102]` HardMute, `TX[103]` Standby separation, and pad/step layer LED parity.
 4. **Disk `.sixteen` CBOR v2 Oracle:** Canonical `manifest.cbor` + `project.cbor` + `scene-01.cbor..scene-16.cbor` verified via CRC-32C Castagnoli + SHA-256 tree, zero `rack-*.cbor` shadows, and zero leftover `.tmp-*` after clean commit.
 
 ---
 
 ## 2. Complete 1:1 Traceability Matrix (`WF-01..18`, `INV-V3-01..18`, `TM-V3-01..12`)
+
+> **Wave 3 Scope Note (`WF-19..WF-22`):** The frozen Wave 0 matrix below defines `WF-01..WF-18`. The Wave 3 flagship workflows `WF-19..WF-22` — `WF-19` 16-channel Split Mixer + Dual-Pane Home, `WF-20` WSOLA/PVoc/Scratch + 7 Flagship FX + Studio visualizers, `WF-21` Live Sequencer/P-Locks/Motion/Euclidean/Arranger, and `WF-22` FLAC/AIFF/WAV + Kaiser resampler + LiveSampler Overdub + `MemoryBudget` + `FrameDiff` + TouchStrip/Browser/Keyboard — are implemented and executed by `sp16-sim` (`crates/sp16-sim/src/w3.rs`), covering the full `WF-01..WF-22` scope.
 
 ### 2.1 User Workflow E2E Matrix (`WF-01` .. `WF-18` -> `W2G-01` .. `W2G-18`)
 

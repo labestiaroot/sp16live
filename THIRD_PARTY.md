@@ -2,12 +2,14 @@
 
 ## Rust Workspace Crates
 
-All Rust dependencies are audited via `cargo deny` (`deny.toml`) and `cargo audit` in CI. Only permissive open-source licenses (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`) are permitted in the dependency graph.
+All Rust dependencies are audited via `cargo deny` (`deny.toml`) and `cargo audit` in CI. The workspace crates have **zero runtime external crate dependencies** — they are 100% clean-room Rust using only `core`/`std` and each other. The only external crates in `Cargo.lock` are build-time dependencies for compiling the bundled C11 libraries (`cc`, `find-msvc-tools`, and `shlex`).
 
-Core runtime/tooling dependencies include:
-- **CBOR / Serialization:** `ciborium` / `serde` (Apache-2.0 / MIT)
-- **Typography & Rendering:** `fontdue` / `ab_glyph` & Inter 4.1 font metrics (OFL-1.1 / MIT / Apache-2.0)
-- **Audio & Codec Testing:** Pure-Rust clean-room WAV/AIFF/FLAC decoders in `sp16-model` (zero external proprietary codecs)
+License allowlist (`deny.toml`): `AGPL-3.0-only`, `MIT`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`, `Unicode-DFS-2016`, `BSL-1.0`, `CC0-1.0`, and `MPL-2.0`.
+
+Clean-room implementation highlights:
+- **CBOR / Serialization:** Native clean-room CBOR v2 encoder/decoder in `sp16-model` (zero `ciborium`/`serde` runtime crates).
+- **Typography & Rendering:** Clean-room 8-bit AA `GlyphAtlas` with bundled Inter 4.1 metrics (OFL-1.1) in `sp16-render` (zero `fontdue`/`ab_glyph` runtime crates).
+- **Audio & Codec Testing:** Pure-Rust clean-room WAV/AIFF/FLAC decoders in `sp16-model`/`sp16-audio` (zero external proprietary codecs).
 - **CLAP 1.2 ABI:** Clean-room `#[repr(C)]` ABI definitions compatible with the open-source MIT-licensed [CLAP (Clever Audio Plugin)](https://github.com/free-audio/clap) specification.
 
 ## Community Ecosystem & Linux `6.12 LTS` Stack

@@ -114,16 +114,15 @@
 ├── .agents/rules/                      # Scoped Rust/6.12 + ecosystem naming rules
 ├── docs/00-inception/                  # Frozen Wave 0 SSOT specifications + hardware truth
 ├── native/
-│   ├── sp16-hal/                       # C11 Lib #1 (Mainline 6.12 + host backend; or SP16_HAL_LIB_DIR)
-│   │   ├── CMakeLists.txt              # SP16_HAL_BACKEND=linux612 | host
-│   │   ├── include/sp16_hal/           # Canonical C11 ABI (+ sp16_rt_set_cpu_affinity)
-│   │   └── src/{common,host,linux612}/ # 7 Linux 6.12 C11 modules (GPIO_V2, spidev, ALSA, DRM, RawMIDI, FAT32)
+│   ├── sp16-hal-612/                   # C11 Lib #1 compiled via cc crate in sp16-hal-sys/build.rs (no CMake)
+│   │   ├── include/sp16_hal_612.h      # Canonical C11 ABI (+ sp16_hal_rt_set_cpu_affinity)
+│   │   └── src/{sp16_hal_612.c, sp16_hal_hw_612.c}  # Linux 6.12 C11 HAL (GPIO_V2, spidev, ALSA, DRM, RawMIDI, FAT32)
 │   └── sp16-neon/                      # C11 Lib #2 (~400 LOC): ARMv7 NEON + portable scalar fallback
 │       ├── include/sp16_neon.h
-│       ├── sp16_neon_fp.c              # FPSCR.FZ|DN RMW (0x0300_0000), peak/RMS, NaN/denormal scrub
-│       ├── sp16_neon_mix.c             # Gain/pan/SelectorFade/sum/soft-clip (4x f32x4 unrolled)
-│       ├── sp16_neon_filter.c          # SVF / 2-pole biquad block kernels + Prophet-6 gain/invert
-│       └── sp16_neon_resample.c        # Linear/Hermite 4-point fractional pitch resampler
+│       ├── src/sp16_neon_fp.c          # FPSCR.FZ|DN RMW (0x0300_0000), peak/RMS, NaN/denormal scrub
+│       ├── src/sp16_neon_mix.c         # Gain/pan/SelectorFade/sum/soft-clip (4x f32x4 unrolled)
+│       ├── src/sp16_neon_filter.c      # SVF / 2-pole biquad block kernels + Prophet-6 gain/invert
+│       └── src/sp16_neon_resample.c    # Hermite4 + 16-tap Kaiser-windowed Sinc16 fractional pitch resamplers
 ├── packaging/
 │   └── sp16live-bundle/                # Bookworm armhf bundler, app.ini, launch.sh, alsa.conf
 ├── tests/                              # Forensic integration, E2E, fault-injection & mutation suites (SoD)
@@ -134,8 +133,8 @@
     ├── sp16-seq/                       # Crate 4 (Tier 1, #![no_std], forbid(unsafe_code))
     ├── sp16-model/                     # Crate 5 (Tier 1, std, forbid(unsafe_code))
     ├── sp16-ui/                        # Crate 6 (Tier 2, std, forbid(unsafe_code))
-    ├── sp16-audio/                     # Crate 7 (Tier 2, std, deny(unsafe_code) except clap_host.rs)
-    ├── sp16-render/                    # Crate 8 (Tier 3, std, deny(unsafe_code) except gles2_ffi.rs & gbm_egl.rs)
+    ├── sp16-audio/                     # Crate 7 (Tier 2, std, deny(unsafe_code), bounded RT/CLAP FFI modules)
+    ├── sp16-render/                    # Crate 8 (Tier 3, std, forbid(unsafe_code), safe gles2.rs)
     ├── sp16-app/                       # Crate 9 (Tier 4 bin: sp16live, std, forbid(unsafe_code))
     └── sp16-sim/                       # Crate 10 (Tier 4 bin: sp16-sim, std, forbid(unsafe_code))
 ```
@@ -173,6 +172,7 @@ flowchart TD
     AUDIO --> CORE
     AUDIO --> DSP
     AUDIO --> SEQ
+    AUDIO --> HALSYS
     RENDER --> CORE
     RENDER --> UI
     APP --> CORE
@@ -182,6 +182,8 @@ flowchart TD
     APP --> AUDIO
     APP --> HALSYS
     SIM --> CORE
+    SIM --> SEQ
+    SIM --> DSP
     SIM --> MODEL
     SIM --> UI
     SIM --> RENDER
@@ -193,19 +195,19 @@ flowchart TD
 | # | Crate | Kind | `no_std` / `std` | Exact Crate Dependencies | `unsafe` Policy | Forbidden Imports / Invariants |
 | :---: | :--- | :--- | :---: | :--- | :--- | :--- |
 | **1** | `sp16-core` | lib | `#![no_std]` (0 heap) | *(none)* | `#![forbid(unsafe_code)]` | No `std`, no `alloc`, no I/O, no floats in ID/focus/PPQ logic; owns `MemoryBudget` atomic ceilings. |
-| **2** | `sp16-hal-sys` | lib | `#![no_std]` | *(none; links `libsp16_hal.a` via `build.rs`)* | `#![deny(unsafe_code)]`; `unsafe` solely in `src/ffi.rs` | No `sp16-core`/`sp16-model`; enforces `H-05`, `ERR-11`, `ERR-12`, `RED-09`, `CDC-SPI-32`, `ZERO-FLASH`, `INV-MS-BL`, `INV-MS-WDG`. |
+| **2** | `sp16-hal-sys` | lib | `#![no_std]` | *(none; compiles `native/sp16-hal-612` C11 via `cc` crate in `build.rs`)* | `#![deny(unsafe_code)]`; `unsafe` solely in `src/ffi.rs` | No `sp16-core`/`sp16-model`; enforces `H-05`, `ERR-11`, `ERR-12`, `RED-09`, `CDC-SPI-32`, `ZERO-FLASH`, `INV-MS-BL`, `INV-MS-WDG`. |
 | **3** | `sp16-dsp` | lib | `#![no_std]` (0 heap) | `sp16-core` *(links `libsp16_neon.a` via `build.rs`)* | `#![deny(unsafe_code)]`; `unsafe` solely in `src/neon_ffi.rs` | No `std`, no `alloc`, no syscalls, no locks, no logging. |
 | **4** | `sp16-seq` | lib | `#![no_std]` (0 heap) | `sp16-core` | `#![forbid(unsafe_code)]` | No `std`, no `alloc`, no wall-clock calls (pure `i64` `960` PPQ). |
 | **5** | `sp16-model` | lib | `std` | `sp16-core` | `#![forbid(unsafe_code)]` | Owns `Command`, `UndoLog`, `AppSnapshot`, `.sixteen` CBOR v2 `AtomicFs`, `.prj`/`.midnam`/`.zss` codecs. No `sp16-audio`, no `sp16-render`, no `sp16-hal-sys`, no raw pointers. |
 | **6** | `sp16-ui` | lib | `std` | `sp16-core`, `sp16-model` | `#![forbid(unsafe_code)]` | Pure Elm/TEA: zero GL/EGL, zero ALSA, zero `std::fs`, zero `std::net`, zero `std::time::Instant::now()`. |
-| **7** | `sp16-audio` | lib | `std` | `sp16-core`, `sp16-dsp`, `sp16-seq` | `#![deny(unsafe_code)]`; `unsafe` solely in `src/clap_host.rs` | Zero `sp16-hal-sys` dep (hardware injected via traits `AudioIoSink`, `ClockSource`, `RtThreadHooks` so `sp16-sim` links zero Linux 6.12 HAL C code!). Owns `spawn_rt_thread`, `clack-host` + `ElfPreflight` + `ManuallyDrop` quarantine, `StreamRing`, `ForkJoin`. Zero `Mutex`/`RwLock`/alloc/log inside `process_block()`. |
-| **8** | `sp16-render` | lib | `std` | `sp16-core`, `sp16-ui` | `#![deny(unsafe_code)]`; `unsafe` solely in `src/gles2_ffi.rs` & `src/gbm_egl.rs` | Zero `sp16-model`, zero `sp16-audio`, zero backlight sysfs writes. |
+| **7** | `sp16-audio` | lib | `std` | `sp16-core`, `sp16-dsp`, `sp16-seq`, `sp16-hal-sys` | `#![deny(unsafe_code)]`; bounded `unsafe` in RT/CLAP FFI modules (`clap_abi`, `rack_cell`, `rt_ring`, `rt_audit`) | Links `sp16-hal-sys` for `spawn_rt_thread` affinity/mlock/syscalls; hardware audio I/O is injected via traits (`AudioIoSink`, `ClockSource`, `RtThreadHooks`). Owns `spawn_rt_thread`, `clack-host` + `ElfPreflight` + `ManuallyDrop` quarantine, `StreamRing`, `ForkJoin`. Zero `Mutex`/`RwLock`/alloc/log inside `process_block()`. |
+| **8** | `sp16-render` | lib | `std` | `sp16-core`, `sp16-ui` | `#![forbid(unsafe_code)]` (safe Rust in `src/gles2.rs`) | Zero `sp16-model`, zero `sp16-audio`, zero backlight sysfs writes. |
 | **9** | `sp16-app` | bin (`sp16live`) | `std` | `sp16-core`, `sp16-model`, `sp16-ui`, `sp16-render`, `sp16-audio`, `sp16-hal-sys` | `#![forbid(unsafe_code)]` | Never opens `/dev/watchdog`, `/sys/class/backlight/backlight*`, `/dev/mtd*`, `/dev/ubi*`, `/dev/mmcblk0*` directly; all HW (`path_guard`, `panel`, `dsf`, `crash_guard`, `storage_lease`, `ProDjLink`) passes through `sp16-hal-sys`. |
-| **10** | `sp16-sim` | bin (`sp16-sim`) | `std` | `sp16-core`, `sp16-model`, `sp16-ui`, `sp16-render`, `sp16-audio` | `#![forbid(unsafe_code)]` | Zero `sp16-hal-sys`, zero `sp16-app`. Uses `winit 0.30` + `glutin 0.32` + `cpal` (or `--headless` WAV sink). |
+| **10** | `sp16-sim` | bin (`sp16-sim`) | `std` | `sp16-core`, `sp16-seq`, `sp16-dsp`, `sp16-model`, `sp16-ui`, `sp16-render`, `sp16-audio` | `#![forbid(unsafe_code)]` | Zero direct `sp16-hal-sys`/`sp16-app` deps. Headless software `sp16-sim` renders deterministic `800×480` PNG + `44.1 kHz` WAV + `w2g-v1-report.json` (no winit/glutin/cpal runtime crates). |
 
 ### 1.3 C11 Libraries & Workspace Governance (`clippy.toml` + `Cargo.toml`)
-- **C11 Lib #1 (`libsp16_hal.a`, `native/sp16-hal/` or `SP16_HAL_LIB_DIR`):** Compiled `-std=c11 -Wall -Wextra -Werror -pedantic`, `SP16_HAL_BACKEND=linux612` for `armv7-unknown-linux-gnueabihf` and `SP16_HAL_BACKEND=host` for desktop tests. `sp16-hal-sys/build.rs` verifies `hal-contract.json` SHA-256 parity before linking.
-  - Additive v0.2 symbol in `sp16_hal_rt.h`: `sp16_status_t sp16_rt_set_cpu_affinity(uint32_t cpu_mask);` (single-core pinning wrapper keeping `sp16-app` `#![forbid(unsafe_code)]`).
+- **C11 Lib #1 (`libsp16_hal_612.a`, `native/sp16-hal-612/`):** Compiled via the `cc` crate inside `sp16-hal-sys/build.rs` (no CMake) with `-std=c11 -Wall -Wextra -Werror -pedantic -ffp-contract=off -fno-fast-math`; `armv7-unknown-linux-gnueabihf` adds `-mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard`. Sources: `native/sp16-hal-612/src/{sp16_hal_612.c, sp16_hal_hw_612.c}` with `include/sp16_hal_612.h`.
+  - Single-core pinning wrapper in `sp16_hal_612.h`: `sp16_hal_status_t sp16_hal_rt_set_cpu_affinity(uint32_t cpu_index);` (keeping `sp16-app` `#![forbid(unsafe_code)]`).
 - **C11 Lib #2 (`libsp16_neon.a`, `native/sp16-neon/`):** Compiled via `cc` crate in `sp16-dsp/build.rs`.
   - On `armv7-unknown-linux-gnueabihf`: **`-std=c11 -O3 -mfpu=neon -ffp-contract=off -fno-fast-math -march=armv7-a -mfloat-abi=hard -Wall -Wextra -Werror -pedantic`**.
   - On non-ARM hosts (`x86_64` / `aarch64`): **`-std=c11 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -pedantic`** (portable scalar C11 reference path, avoiding nightly Rust `core::arch::arm` `#111800`!).
@@ -219,6 +221,7 @@ flowchart TD
     - `void sp16_neon_biquad_block_f32(float *buf, float *z1, float *z2, const float coeff[5], size_t n);`
     - `void sp16_neon_dsf_condition_f32(float *send_l, float *send_r, float *ret_l, float *ret_r, size_t n);` (`sendGain=0.5f`, `returnGain=-2.1672f` combining `180°` invert)
     - `void sp16_neon_resample_hermite_f32(float *dst, const float *src, size_t src_len, double *phase, double ratio, size_t n);`
+    - `size_t sp16_neon_resample_sinc16_block_f32(const float *src, size_t src_len, float *dst, size_t dst_len, double start_pos, double ratio, double *out_end_pos);` (16-tap Kaiser-windowed `Sinc16` polyphase resampler in `native/sp16-neon/src/sp16_neon_resample.c`)
 - **Workspace `clippy.toml` & `[workspace.lints]`:**
   - `warnings = "deny"`, `unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`, `todo = "deny"`, `unimplemented = "deny"`, `dbg_macro = "deny"`, `print_stdout = "deny"`, `print_stderr = "deny"` (allowed only in `sp16-sim` CLI reporting).
   - `disallowed-methods` blocks `std::fs::File::create` outside `sp16-model` atomic writer (`B.commit`), blocks `libc::mlockall` outside `sp16-hal-sys`, blocks `std::thread::spawn` / `pthread_create` inside audio/dsp crates (must use `spawn_rt_thread()`), and blocks `std::thread::sleep` inside `sp16-audio`/`sp16-dsp`/`sp16-seq`.
@@ -649,13 +652,12 @@ flowchart LR
 - **Damage-Tracked Partial Swaps:** Consumes `RenderPlan::dirty_rects` (`RectI16` merged/coalesced, max `16` rects/frame), sets `glScissor` per rect, and calls **`eglSwapBuffersWithDamageKHR`** on SP-16 Mesa `etnaviv`/`kmsro` (cutting GL time from `1.4 -> 0.96 ms/frame` and DDR traffic from `398/146 -> ~300/72 MB/s`), with deterministic full-swap fallback when the desktop GL context lacks `EGL_KHR_swap_buffers_with_damage`.
 - **Two Compile-Time Platform Adapters:**
   1. `backend-drm` (SP-16 `armv7-unknown-linux-gnueabihf`): `/dev/dri/card0` (`imx-drm` LVDS `800×480` `CWX4352`) + `/dev/dri/renderD128` (`etnaviv` GBM/EGL/GLES 2.0). Backlight remains outside `sp16-render` (owned by `sp16-app` -> `sp16-hal-sys` -> `pwm-backlight.1`).
-  2. `backend-gl` (Desktop `sp16-sim`): Binds GL loader function pointers supplied by `glutin 0.32` (`winit 0.30` surface).
+  2. `backend-gl` (optional desktop GLES2 preview): Binds GL loader function pointers supplied by the host GL context; headless `sp16-sim` uses the deterministic software rasterizer (PNG + WAV) with no GUI/audio runtime crates.
 
-### 4.2 Desktop Simulator & Wire-to-Glass E2E Harness (`sp16-sim`)
-- Runs natively on Linux (`x86_64-unknown-linux-gnu`) or desktop with exact `800×480` GLES 2.0 canvas + surrounding virtual faceplate rendering `LampFrame::pads_rgb` (`16` pads), `LampFrame::step_rgb` (`16` steps), `6` encoders, touch strip, transport, and `POWER` key.
-- Audio injected via `cpal` host sink in interactive mode and deterministic offline renderer in CI mode:
-  `sp16-sim --headless --script <scenario.json> --snap-dir <out> --wav <out.wav>`
-- Asserts both **audio output** (RMS/peak/click-free THD bounds on rendered `.wav`) and **visual output** (`glReadPixels` PNG SHA-256 / perceptual pixel-diff vs golden snapshots). Zero `sp16-hal-sys` linkage.
+### 4.2 Headless Software Simulator & Wire-to-Glass E2E Harness (`sp16-sim`)
+- Runs headless on Linux (`x86_64-unknown-linux-gnu`) with zero external GUI/audio crates: the deterministic software rasterizer in `sp16-render` renders exact `800×480` framebuffers and writes PNG captures, while `sp16-audio` renders deterministic `44.1 kHz` WAV artifacts and `w2g-v1-report.json`. `sp16-render` is `#![forbid(unsafe_code)]`; its GLES2 compiler lives in the safe `src/gles2.rs`.
+- Headless CLI: `sp16-sim --headless-smoke [--out-dir <dir>] [--wf all|m0|m1|m2|m3] [--soak-blocks <N>]` covering `WF-01..WF-22` (`22` workflows, required `800×480` PNGs and WAVs, plus `--render-parity-suite <out_dir>`).
+- Asserts both **audio output** (RMS/peak/click-free bounds on rendered `.wav`) and **visual output** (deterministic software PNG pixels / perceptual pixel-diff vs golden snapshots) with zero direct `sp16-hal-sys` or `sp16-app` linkage.
 
 ---
 
@@ -670,8 +672,8 @@ flowchart LR
   1. `cargo clippy --workspace --all-targets -- -D warnings`
   2. `cargo check -p sp16-core -p sp16-seq -p sp16-dsp --no-default-features`
   3. `cargo test --workspace` (with `rt-audit` allocator tripwire active on `sp16-audio`)
-  4. `cmake -S native/sp16-hal -B "$SP16_HAL_BUILD_DIR/host" -DSP16_HAL_BACKEND=host` + `ctest --test-dir "$SP16_HAL_BUILD_DIR/host" --output-on-failure`
-  5. Cross-compile (`armv7-unknown-linux-gnueabihf`): `cargo build --release --target armv7-unknown-linux-gnueabihf -p sp16-app` + `cmake ... -DSP16_HAL_BACKEND=linux612` + `readelf -h -d -V` verifying `ELF32`, `ARM EABI5`, hard-float `Tag_ABI_VFP_args`, `GLIBC <= 2.36`, and closed `DT_NEEDED` inside `apps/sp16live/lib/` (`<= 16 MiB`).
+  4. `cargo test -p sp16-hal-sys` (compiles `native/sp16-hal-612` C11 via the `cc` crate in `sp16-hal-sys/build.rs`; no CMake step).
+  5. Cross-compile (`armv7-unknown-linux-gnueabihf`): `cargo build --release --target armv7-unknown-linux-gnueabihf -p sp16-app` (which builds the C11 HAL via `cc` in `sp16-hal-sys/build.rs`) + `readelf -h -d -V` verifying `ELF32`, `ARM EABI5`, hard-float `Tag_ABI_VFP_args`, `GLIBC <= 2.36`, and closed `DT_NEEDED` inside `apps/sp16live/lib/` (`<= 16 MiB`).
   6. `sp16-neon` scalar-vs-NEON differential test under `qemu-arm` (`max_abs_err <= 1e-6`, `FPSCR.FZ|DN == 0x0300_0000` verified, bit-exact NaN/Inf/subnormal clamp).
   7. `cargo audit --deny warnings` + `cargo deny check advisories bans licenses sources` (`AGPL-3.0-only` compatible) + `INV-FW-03` clean-room scan.
   8. L4 Mutation Testing (`cargo-mutants` inside disposable `$HOME/builds/sandboxes/sp16live-mut`, `ulimit -c 0`, **`100%` killed** on `sp16-core` invariants, `sp16-seq` `pattern_start_ppq`, and `sp16-model` `UndoLog` + `AtomicFs`).
@@ -680,7 +682,7 @@ flowchart LR
 
 | Milestone | Waves | Concrete Deliverables | Exit Gate (Pass Criteria) |
 | :--- | :---: | :--- | :--- |
-| **M0 — Foundation, `BOOT-CONTRACT v0.2` Bundle & Silent Vertical Slice** | **W0–W2** | • W0: Scaffold `/` workspace (`10` crates + `native/sp16-neon` + `native/sp16-hal` / `SP16_HAL_LIB_DIR`), `clippy.toml`, `rust-toolchain.toml`, CI workflow.<br>• W1: Implement `sp16-hal` `linux612` backend (`7` files) + additive `sp16_rt_set_cpu_affinity()`; build `sp16-core` complete contracts (`MemoryBudget`, `RtFocusWord`, `GestureRule`) + `sp16-hal-sys`.<br>• W2: `sp16-ui` Persistent `52/364/64` Chrome + `DSX1128` 5-point Touch Cal + `sp16-render` damage-tracked GLES2 (`backend-drm` + `backend-gl`) + `sp16-sim` window + `apps/sp16live/` Bookworm `armhf` bundler (`alsa.conf`, `launch.sh`, `app.ini`, `SHA256SUMS.txt`). | Gates 1–5 + 7 green; `WF-01..WF-03` pass; physical SP-16 boots `apps/sp16live/` via `newkernel` `6.12`, renders `59.5 Hz` GLES2 Home screen via `etnaviv`, resets `k612.boots=0`, exits cleanly via `/run/sp16-next`. |
+| **M0 — Foundation, `BOOT-CONTRACT v0.2` Bundle & Silent Vertical Slice** | **W0–W2** | • W0: Scaffold `/` workspace (`10` crates + `native/sp16-neon` + `native/sp16-hal-612`), `clippy.toml`, `rust-toolchain.toml`, CI workflow.<br>• W1: Implement `sp16-hal-612` C11 HAL via `cc` in `sp16-hal-sys/build.rs` + `sp16_hal_rt_set_cpu_affinity()`; build `sp16-core` complete contracts (`MemoryBudget`, `RtFocusWord`, `GestureRule`) + `sp16-hal-sys`.<br>• W2: `sp16-ui` Persistent `52/364/64` Chrome + `DSX1128` 5-point Touch Cal + `sp16-render` damage-tracked GLES2 (`backend-drm` + `backend-gl`) + headless software PNG+WAV `sp16-sim` + `apps/sp16live/` Bookworm `armhf` bundler (`alsa.conf`, `launch.sh`, `app.ini`, `SHA256SUMS.txt`). | Gates 1–5 + 7 green; `WF-01..WF-03` pass; physical SP-16 boots `apps/sp16live/` via `newkernel` `6.12`, renders `59.5 Hz` GLES2 Home screen via `etnaviv`, resets `k612.boots=0`, exits cleanly via `/run/sp16-next`. |
 | **M1 — Playable RT Audio, Core `16×16` MVP & Panel SPI** | **W3–W5** | • W3: `native/sp16-neon` (`~400` LOC C11 ARMv7 NEON + scalar ref) + `sp16-dsp` (SVF/biquad, sampler/Hermite resampler, `SelectorFade`, Prophet-6 DSF conditioning, FX-owned tail/sleep trait, stock FX).<br>• W4: `sp16-seq` `[[TrackSeqState; 16]; 16]` (`pattern_start_ppq`, `960` PPQ, 64-step polymeter, 3-scope Pattern Launch, Arm Mute Latch) + `sp16-audio` Core 3 loop, `StreamRing` consumer-acked pool, `rt-audit` alloc tripwire.<br>• W5: Wire Core 2 `panel-spi` (`XREADY2` + `SPI_CS_WORD` + PIO, `DSX1128`, `POWER` key, `LampFrame`), `strip-spi` (`AD7147`), `dac7811-slew`, Core 1 `sp16-audio-irqs` + `disk-streamer`, Triple-SSI ALSA (`RED-09`), Home/Track View (`3` FX slots)/`FxPickerSheet`/`SampleBrowser`/Mixer/Sequencer, and `.sixteen` CBOR v2 `AtomicFs` (`B.commit` WAL). | Gates 1–7 green; `WF-04..WF-12` pass; physical SP-16 plays pads + `16×16` multi-rack patterns through `ak4458audio`/`ak4452audio` (`0` xruns in `300 s` @ `64×2`, `0` all-`00` SPI blocks, `<= 1` bad CRC / `10,000` frames, `0` RT heap allocs); power-cut WAL tests pass. |
 | **M2 — Studio DSP, `armhf` CLAP, Arranger, Sampling & v1 Migration** | **W6–W8** | • W6: Studio DSP suite (EQ+FFT, Comp+Sidechain DAG cycle guard, MultiDelay, MultiReverb, Saturator) + full 2D Mixer/OutputRouter + 2D ModMatrix + Core 1 `ForkJoin` lazy-wake worker.<br>• W7: Complete `sp16-model` `Command`, transactional `UndoLog` (`256` groups, `64 MiB` cap), `SHIFT+SelectorPush` Context Action Sheet, Arranger visual `4×4` Rack Mask, Live Sampling/Wave Edit, and read-only `.sixteen` v1 migration import.<br>• W8: `clack-host` (`armhf` sealed-`memfd` + `sp16-clap-probe` + `ManuallyDrop` quarantine + inline CLAP Instruments/FX), DIN MIDI (`serdev`) + USB-B `S1R72V27` RawMIDI (`31,250` baud, `50 ms` stale drop), Pro DJ Link `UDP 50000–50002` (`IP_MULTICAST_IF=eth0`). | Gates 1–8 green including `WF-13..WF-17`, `sp16-sim --headless` Wire-to-Glass E2E (WAV + PNG golden diffs), `UndoLog` rollback fuzzing, sudden power-cut fault injection on FAT32 `B.commit`, ASan/TSan/Miri, and **100% L4 mutation score**. |
 | **M3 — Pioneer `.prj` Interop & Stage Certification** | **W9–W11** | • W9: Bidirectional Pioneer `.prj` import (`LaunchMode::Exclusive` preserved) and export with compatibility report + `USB STOP` safe unmount (`StorageLease`).<br>• W10: Prophet-6 analog calibration wizard (`0.5f`/`2.1672f`, `180°` signed ping, `36`-sample lag metadata, `ERR-11` pin `133=0`) + 2-hour SP-16 thermal/xrun soak (`<= 55 °C` mainline, `0` xruns @ `64×2`, `0` FD leaks).<br>• W11: Release packaging (`SHA256SUMS.txt`, SPDX SBOM, Keep a Changelog `1.1.0`, `INV-FW-03` clean-room audit). | All Gates 1–8 + `WF-01..WF-18` + 2-hour physical soak (`<= 55 °C`, `0` xruns, `0` allocs on Core 3, `0` leaked FDs, `RSS <= 832 MiB`) certified. |

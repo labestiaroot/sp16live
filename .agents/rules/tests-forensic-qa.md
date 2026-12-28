@@ -1,6 +1,6 @@
 ---
 trigger: glob
-globs: "tests/**/*, **/*.test.{js,ts,tsx}, **/*.spec.{js,ts,tsx}, **/test_*.py, **/*_test.{go,rs}"
+globs: "crates/**/tests/**/*.rs"
 description: "Forensic QA, executable assertions, and Separation of Duties rules for test suites."
 ---
 

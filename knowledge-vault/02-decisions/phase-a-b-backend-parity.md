@@ -2,7 +2,7 @@
 title: "SP16:LIVE v2.0.0 Phase A + Phase B Backend Parity"
 type: decision
 aliases: ["Phase A-B Backend Parity"]
-date: 2026-12-27
+date: 2026-12-28
 status: active
 tags: [sp16live, phase-a, phase-b, backend-parity]
 ---
@@ -11,7 +11,7 @@ tags: [sp16live, phase-a, phase-b, backend-parity]
 
 ## Clean-slate Rust v2.0.0 Backend Architecture
 
-This document summarizes the completed waves and verified gates for SP16:LIVE v2.0.0, documenting the clean-slate Rust backend architecture across Phase A and Phase B waves.
+This document summarizes the completed waves and verified gates for SP16:LIVE v2.0.0, documenting the clean-slate Rust backend architecture across Phase A and Phase B waves, plus the subsequently delivered Phase C (Two-Layer 800x480 UI) and Phase D (visual parity & multimodal audit) milestones recorded in `CHANGELOG.md` `[2.0.0]`.
 
 ### Completed Waves
 
@@ -43,9 +43,9 @@ This document summarizes the completed waves and verified gates for SP16:LIVE v2
 - **10k-block release soak**: `<1451us` worst-case latency over 10,000 real-time blocks; 0 XRUNs; 0 RT heap allocations; 0 NaN/Inf/subnormal outputs; RSS <= 700 MiB envelope.
 - **armhf ELF + qemu-arm**: `armv7-unknown-linux-gnueabihf` cross-compile produces valid ELF; QEMU ARMv7 parity across all 18 Wire-to-Glass workflows (WF-01..WF-18); 12/12 pass; NEON `vmaxq`/`vminq` NaN/Inf/subnormal scrubbing (0x7F80_0000 mask) verified; 25/25 NEON parity tests pass.
 
-### Next Milestones
+### Phase Delivery Status & Remaining Milestones
 
-- **Phase B 5-Expert Backend Council**: Formal charter and membership for 5-expert backend council reviewing DSP engine optimization, CLAP host stability, and StorageOsBackend WAL invariants.
-- **Phase C — Pixel-Perfect Two-Layer UI with Split Mixer Tracks-top/Racks-bottom**: Split-Screen 16-channel two-layer UI implementation (SPLIT | RACKS | TRACKS), zero 1–8/9–16 paging, dynamic K1–K6 KnobArc footer, hierarchical Sample/Project Browser, TouchStrip screen, TouchDown/TouchMove/TouchUp drag engine, 8-bit AA GlyphAtlas, FrameDiff zero-damage idle skip.
-- **Phase D — Visual Diff**: Visual diffing and regression gallery for 196 clean-room 800×480 PNG captures across all screens and popups.
-- **Phase E — 5/5 Release**: Final release gate requiring 5/5 Wire-to-Glass parity, 5/5 NEON parity, 5/5 real-hardware certification, and 5/5 cargo-mutants kill-rate.
+- **Phase C — DELIVERED (v2.0.0, Pixel-Perfect Two-Layer UI with Split Mixer Tracks-top/Racks-bottom)**: Split-Screen 16-channel two-layer UI (SPLIT | RACKS | TRACKS), zero 1–8/9–16 paging, dynamic K1–K6 KnobArc footer, hierarchical Sample/Project Browser, TouchStrip screen, TouchDown/TouchMove/TouchUp drag engine, 8-bit AA GlyphAtlas, and FrameDiff zero-damage idle skip.
+- **Phase D — DELIVERED (v2.0.0, Visual Parity & Multimodal Audit)**: Visual parity suite and regression gallery for 196 clean-room PNG captures (`179` `800×480` screens + `11` contact sheets + `5` media + `1` plugin) across all screens and popups, with screenshot/W2G artifact capture wired into CI.
+- **Phase B 5-Expert Backend Council** *(pending)*: Formal charter and membership for 5-expert backend council reviewing DSP engine optimization, CLAP host stability, and StorageOsBackend WAL invariants.
+- **Phase E — 5/5 Release** *(pending)*: Final release gate requiring 5/5 Wire-to-Glass parity, 5/5 NEON parity, 5/5 real-hardware certification, and 5/5 cargo-mutants kill-rate.
