@@ -66,6 +66,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run workspace tests with LLVM coverage
+        env:
+          RUST_MIN_STACK: "8388608"
         run: |
           ulimit -c 0
           cargo llvm-cov --workspace --lcov --output-path lcov.info --summary-only
