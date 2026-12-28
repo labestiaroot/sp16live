@@ -493,3 +493,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir_w3);
     }
 }
+
+#[cfg(test)]
+mod ola_d_sim_coverage;
