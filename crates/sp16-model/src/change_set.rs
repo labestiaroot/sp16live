@@ -1,81 +1,5 @@
 //! ChangeSet & DirtyChunks for structural project edits (`PRD §5.3`).
 
-#[cfg(test)]
-mod change_set_tests {
-    use super::*;
-
-    #[test]
-    fn dirty_chunks_default_is_empty() {
-        let dc = DirtyChunks::default();
-        assert!(dc.is_empty());
-    }
-
-    #[test]
-    fn dirty_chunks_mark_project() {
-        let mut dc = DirtyChunks::default();
-        dc.mark_project();
-        assert!(dc.project);
-        assert_eq!(dc.scene_mask, 0);
-    }
-
-    #[test]
-    fn dirty_chunks_mark_scene() {
-        let mut dc = DirtyChunks::default();
-        dc.mark_scene(0);
-        assert!(!dc.project);
-        assert_eq!(dc.scene_mask, 1);
-    }
-
-    #[test]
-    fn dirty_chunks_merge() {
-        let mut dc1 = DirtyChunks::default();
-        dc1.mark_project();
-        dc1.mark_scene(1);
-
-        let mut dc2 = DirtyChunks::default();
-        dc2.mark_scene(2);
-
-        dc1.merge(&mut dc2);
-        assert!(dc1.project);
-        assert_eq!(dc1.scene_mask, (1 << 1) | (1 << 2));
-    }
-
-    #[test]
-    fn change_set_record_param() {
-        let mut cs = ChangeSet::default();
-        cs.record_param();
-        assert_eq!(cs.kind, ChangeKind::Param);
-        assert!(cs.dirty_chunks.project);
-    }
-
-    #[test]
-    fn change_set_record_structural() {
-        let mut cs = ChangeSet::default();
-        cs.record_structural(ChangeKind::Scene);
-        assert_eq!(cs.kind, ChangeKind::Scene);
-        assert!(cs.dirty_chunks.project);
-    }
-
-    #[test]
-    fn change_set_merge() {
-        let mut cs1 = ChangeSet::default();
-        cs1.record_param();
-
-        let mut cs2 = ChangeSet::default();
-        cs2.record_structural(ChangeKind::Scene);
-
-        cs1.merge(&mut cs2);
-        assert_eq!(cs1.kind, ChangeKind::Scene);
-    }
-
-    #[test]
-    fn change_set_dirty_chunks() {
-        let cs = ChangeSet::default();
-        let dc = cs.dirty_chunks();
-        assert!(dc.is_empty());
-    }
-}
-
 /// The kind of project change recorded in a [`ChangeSet`].
 #[derive(Copy, Clone, Default, Eq, PartialEq, Hash, Debug)]
 pub enum ChangeKind {
@@ -168,5 +92,81 @@ impl Default for ChangeSet {
             kind: ChangeKind::Param,
             dirty_chunks: DirtyChunks::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod change_set_tests {
+    use super::*;
+
+    #[test]
+    fn dirty_chunks_default_is_empty() {
+        let dc = DirtyChunks::default();
+        assert!(dc.is_empty());
+    }
+
+    #[test]
+    fn dirty_chunks_mark_project() {
+        let mut dc = DirtyChunks::default();
+        dc.mark_project();
+        assert!(dc.project);
+        assert_eq!(dc.scene_mask, 0);
+    }
+
+    #[test]
+    fn dirty_chunks_mark_scene() {
+        let mut dc = DirtyChunks::default();
+        dc.mark_scene(0);
+        assert!(!dc.project);
+        assert_eq!(dc.scene_mask, 1);
+    }
+
+    #[test]
+    fn dirty_chunks_merge() {
+        let mut dc1 = DirtyChunks::default();
+        dc1.mark_project();
+        dc1.mark_scene(1);
+
+        let mut dc2 = DirtyChunks::default();
+        dc2.mark_scene(2);
+
+        dc1.merge(&mut dc2);
+        assert!(dc1.project);
+        assert_eq!(dc1.scene_mask, (1 << 1) | (1 << 2));
+    }
+
+    #[test]
+    fn change_set_record_param() {
+        let mut cs = ChangeSet::default();
+        cs.record_param();
+        assert_eq!(cs.kind, ChangeKind::Param);
+        assert!(cs.dirty_chunks.project);
+    }
+
+    #[test]
+    fn change_set_record_structural() {
+        let mut cs = ChangeSet::default();
+        cs.record_structural(ChangeKind::Scene);
+        assert_eq!(cs.kind, ChangeKind::Scene);
+        assert!(cs.dirty_chunks.project);
+    }
+
+    #[test]
+    fn change_set_merge() {
+        let mut cs1 = ChangeSet::default();
+        cs1.record_param();
+
+        let mut cs2 = ChangeSet::default();
+        cs2.record_structural(ChangeKind::Scene);
+
+        cs1.merge(&mut cs2);
+        assert_eq!(cs1.kind, ChangeKind::Scene);
+    }
+
+    #[test]
+    fn change_set_dirty_chunks() {
+        let cs = ChangeSet::default();
+        let dc = cs.dirty_chunks();
+        assert!(dc.is_empty());
     }
 }
