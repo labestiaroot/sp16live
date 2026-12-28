@@ -1,4 +1,5 @@
 //! Domain 1 Fuzz Tests for `sp16-audio` (PR #68).
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 //! Strictly executable, zero-mock, zero-source-string assertions.
 //! Audio engine command burst threaded + decoder corruption + FX 512-block finite check.
 
@@ -69,21 +70,21 @@ fn d1_01_audio_engine_command_burst_threaded() {
         // Alternate command types to exercise the lock-free ring.
         match ev % 8 {
             0 => {
-                let _ = engine.apply_command(sp16_audio::RtCommand::SetTrackGain {
+                engine.apply_command(sp16_audio::RtCommand::SetTrackGain {
                     rack: RackId::from_const(0),
                     track: TrackId::from_const(0),
                     gain: 1_000.0,
                 });
             }
             1 => {
-                let _ = engine.apply_command(sp16_audio::RtCommand::SetTrackMute {
+                engine.apply_command(sp16_audio::RtCommand::SetTrackMute {
                     rack: RackId::from_const(0),
                     track: TrackId::from_const(0),
                     muted: true,
                 });
             }
             2 => {
-                let _ = engine.apply_command(sp16_audio::RtCommand::TriggerTrack {
+                engine.apply_command(sp16_audio::RtCommand::TriggerTrack {
                     rack: RackId::from_const(0),
                     track: TrackId::from_const(0),
                     velocity: 100,
@@ -92,17 +93,17 @@ fn d1_01_audio_engine_command_burst_threaded() {
                 });
             }
             3 => {
-                let _ = engine.apply_command(sp16_audio::RtCommand::SetBpmX100(13_000));
+                engine.apply_command(sp16_audio::RtCommand::SetBpmX100(13_000));
             }
             4 => {
-                let _ = engine.apply_command(sp16_audio::RtCommand::SetTrackPan {
+                engine.apply_command(sp16_audio::RtCommand::SetTrackPan {
                     rack: RackId::from_const(0),
                     track: TrackId::from_const(0),
                     pan: 0.5,
                 });
             }
             5 => {
-                let _ = engine.apply_command(sp16_audio::RtCommand::SetTrackSends {
+                engine.apply_command(sp16_audio::RtCommand::SetTrackSends {
                     rack: RackId::from_const(0),
                     track: TrackId::from_const(0),
                     send_a: 0.5,
@@ -110,14 +111,14 @@ fn d1_01_audio_engine_command_burst_threaded() {
                 });
             }
             6 => {
-                let _ = engine.apply_command(sp16_audio::RtCommand::SetTrackOutputRoute {
+                engine.apply_command(sp16_audio::RtCommand::SetTrackOutputRoute {
                     rack: RackId::from_const(0),
                     track: TrackId::from_const(0),
                     route: OutputRoute::Main,
                 });
             }
             _ => {
-                let _ = engine.apply_command(sp16_audio::RtCommand::SetTrackRegion {
+                engine.apply_command(sp16_audio::RtCommand::SetTrackRegion {
                     rack: RackId::from_const(0),
                     track: TrackId::from_const(0),
                     region: SliceRegion::default(),
@@ -127,7 +128,7 @@ fn d1_01_audio_engine_command_burst_threaded() {
 
         // Process block and verify finite output.
         let out = engine.process_block();
-        assert_output_clean(&out);
+        assert_output_clean(out);
 
         // Drain telemetry to keep rings clean.
         while engine.pop_telemetry().is_some() {}

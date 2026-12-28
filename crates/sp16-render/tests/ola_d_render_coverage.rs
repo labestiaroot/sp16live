@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use sp16_core::{LampFrame, ScreenId};
 use sp16_render::pro::execute_pro_cmd;
