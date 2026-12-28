@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-use sp16_core::{LampFrame, ScreenId};
+use sp16_core::{LampFrame, ScreenId, SPI_LED_RGB_MAX};
 use sp16_render::pro::execute_pro_cmd;
 use sp16_render::{
     rect_to_egl_damage, shader_sources, FontStyleMetrics, FrameDiff, Gles2PlanCompiler, GlyphAtlas,
@@ -797,4 +797,352 @@ fn font_atlas_metrics_text_measurement_and_fallback_glyphs() {
     // Also exercise a representative symbol fallback through measurement/render path.
     let sym = atlas.glyph(TextStyle::Caption, 'Ω'); // may fallback depending atlas
     assert!(sym.codepoint == 'Ω' as u32 || sym.codepoint == '?' as u32);
+}
+
+#[test]
+fn gles2_compile_pro_covers_all_variants_clipping_culling_and_chunk_rotation() {
+    let mut compiler = Gles2PlanCompiler::new();
+    let mut plan = ProRenderPlan::new(7, ScreenId::Home);
+    plan.full_redraw = false;
+    plan.dirty_rects = vec![RectI16::FULL_SCREEN];
+
+    let cmds: Vec<ProDrawCmd> = vec![
+        ProDrawCmd::Clear {
+            color: ColorRgba8::rgb(8, 9, 12),
+        },
+        ProDrawCmd::FillRect {
+            rect: RectI16::new(0, 0, 120, 60),
+            color: ColorRgba8::rgba(20, 30, 40, 200),
+        },
+        ProDrawCmd::StrokeRect {
+            rect: RectI16::new(4, 4, 100, 40),
+            color: ColorRgba8::rgb(255, 180, 0),
+            thickness: 2,
+        },
+        ProDrawCmd::FillRoundedRect {
+            rect: RectI16::new(130, 10, 90, 50),
+            radius_px: 8.0,
+            color: ColorRgba8::rgb(40, 90, 160),
+        },
+        ProDrawCmd::StrokeRoundedRect {
+            rect: RectI16::new(230, 10, 90, 50),
+            radius_px: 8.0,
+            stroke_px: 2.0,
+            color: ColorRgba8::rgb(255, 220, 120),
+        },
+        ProDrawCmd::FillVerticalGradient {
+            rect: RectI16::new(330, 10, 90, 50),
+            radius_px: 6.0,
+            top_color: ColorRgba8::rgb(90, 40, 20),
+            bottom_color: ColorRgba8::rgb(20, 10, 10),
+        },
+        ProDrawCmd::DropShadow {
+            rect: RectI16::new(430, 10, 80, 40),
+            radius_px: 6.0,
+            blur_px: 8.0,
+            color: ColorRgba8::rgba(0, 0, 0, 120),
+        },
+        ProDrawCmd::LineAa {
+            x0: 10.0,
+            y0: 80.0,
+            x1: 120.0,
+            y1: 120.0,
+            thickness: 2.0,
+            color: ColorRgba8::rgb(255, 255, 255),
+        },
+        ProDrawCmd::PolylineAa {
+            bounds: RectI16::new(130, 70, 120, 60),
+            points: vec![(130.0, 120.0), (150.0, 90.0), (180.0, 100.0), (240.0, 75.0)],
+            thickness: 1.5,
+            color: ColorRgba8::rgb(120, 220, 255),
+            fill_under_color: Some(ColorRgba8::rgba(120, 220, 255, 40)),
+        },
+        ProDrawCmd::ArcAa {
+            cx: 300.0,
+            cy: 100.0,
+            radius: 22.0,
+            thickness: 3.0,
+            start_deg: 0.0,
+            end_deg: 270.0,
+            color: ColorRgba8::rgb(255, 120, 60),
+        },
+        ProDrawCmd::KnobArc {
+            cx: 360.0,
+            cy: 100.0,
+            radius: 24.0,
+            value_01: 0.7,
+            bipolar: true,
+            accent: ColorRgba8::rgb(255, 160, 60),
+            track_bg: ColorRgba8::rgb(50, 55, 62),
+        },
+        ProDrawCmd::Waveform {
+            rect: RectI16::new(400, 70, 180, 60),
+            peaks: (0..96).map(|i| (-(i as i8) / 2, (i as i8) / 2)).collect(),
+            fill_color: ColorRgba8::rgb(40, 120, 220),
+            crest_color: ColorRgba8::rgb(140, 220, 255),
+            zero_color: ColorRgba8::rgb(90, 95, 100),
+        },
+        ProDrawCmd::Icon {
+            icon: sp16_render::VectorIcon::Settings,
+            rect: RectI16::new(590, 80, 24, 24),
+            color: ColorRgba8::rgb(240, 240, 240),
+        },
+        ProDrawCmd::Text {
+            rect: RectI16::new(620, 80, 120, 24),
+            text: "HELLO 123".to_string(),
+            color: ColorRgba8::rgb(255, 255, 255),
+            style: TextStyle::BodyStrong,
+            align: TextAlign::Left,
+            ellipsis: false,
+        },
+        ProDrawCmd::Crosshair {
+            cx: 760,
+            cy: 100,
+            radius: 10,
+            color: ColorRgba8::rgb(0, 255, 128),
+        },
+        ProDrawCmd::BlitRgba {
+            dst_rect: RectI16::new(10, 150, 32, 32),
+            src_w: 2,
+            src_h: 2,
+            rgba: vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 128,
+            ],
+        },
+        ProDrawCmd::DocumentIcon {
+            rect: RectI16::new(60, 150, 24, 32),
+            color: ColorRgba8::rgb(220, 220, 230),
+        },
+        ProDrawCmd::ConsoleFader {
+            rect: RectI16::new(100, 150, 24, 120),
+            value_01: 0.65,
+            active: true,
+        },
+        ProDrawCmd::LedMeter {
+            rect: RectI16::new(140, 150, 20, 120),
+            level_01: 0.8,
+            peak_01: 0.92,
+            low_color: ColorRgba8::rgb(80, 220, 120),
+            mid_color: ColorRgba8::rgb(240, 210, 70),
+            high_color: ColorRgba8::rgb(255, 90, 80),
+        },
+        ProDrawCmd::MiniRingKnob {
+            cx: 210.0,
+            cy: 190.0,
+            radius: 18.0,
+            value_01: 0.35,
+            bipolar: false,
+            letter: 'F',
+            active_arc: ColorRgba8::rgb(120, 200, 255),
+            bg: ColorRgba8::rgb(30, 34, 40),
+        },
+        ProDrawCmd::FooterSlider {
+            rect: RectI16::new(250, 170, 140, 16),
+            value_01: 0.4,
+            bipolar: true,
+            stepped_enum: false,
+            active_color: ColorRgba8::rgb(120, 200, 255),
+            track_color: ColorRgba8::rgb(50, 55, 62),
+        },
+        ProDrawCmd::FooterSlider {
+            rect: RectI16::new(250, 200, 140, 16),
+            value_01: 0.0,
+            bipolar: false,
+            stepped_enum: true,
+            active_color: ColorRgba8::rgb(255, 180, 90),
+            track_color: ColorRgba8::rgb(50, 55, 62),
+        },
+        // Clip stack: nested push/pop and out-of-bounds clip interaction.
+        ProDrawCmd::PushClip {
+            rect: RectI16::new(420, 150, 120, 100),
+        },
+        ProDrawCmd::FillRect {
+            rect: RectI16::new(400, 130, 200, 160),
+            color: ColorRgba8::rgb(255, 0, 255),
+        },
+        ProDrawCmd::PushClip {
+            rect: RectI16::new(450, 170, 40, 40),
+        },
+        ProDrawCmd::StrokeRoundedRect {
+            rect: RectI16::new(440, 160, 80, 80),
+            radius_px: 6.0,
+            stroke_px: 1.5,
+            color: ColorRgba8::rgb(255, 255, 0),
+        },
+        ProDrawCmd::PopClip,
+        ProDrawCmd::PopClip,
+        // No-op/edge cases that should be safely ignored by compiler.
+        ProDrawCmd::LineAa {
+            x0: f32::NAN,
+            y0: 0.0,
+            x1: 1.0,
+            y1: 1.0,
+            thickness: 1.0,
+            color: ColorRgba8::rgb(255, 0, 0),
+        },
+        ProDrawCmd::ArcAa {
+            cx: 0.0,
+            cy: 0.0,
+            radius: 0.0,
+            thickness: 1.0,
+            start_deg: 0.0,
+            end_deg: 90.0,
+            color: ColorRgba8::rgb(255, 0, 0),
+        },
+        ProDrawCmd::FillRoundedRect {
+            rect: RectI16::new(0, 0, 0, 0),
+            radius_px: 4.0,
+            color: ColorRgba8::rgb(1, 2, 3),
+        },
+        ProDrawCmd::BlitRgba {
+            dst_rect: RectI16::new(900, 900, 10, 10),
+            src_w: 1,
+            src_h: 1,
+            rgba: vec![0, 0, 0, 255],
+        },
+        ProDrawCmd::PopClip, // extra pop should be safe
+    ];
+    for cmd in cmds {
+        plan.push(cmd);
+    }
+
+    // Full damage: exercises all command paths.
+    let full = compiler
+        .compile_pro(&plan, &[RectI16::FULL_SCREEN])
+        .expect("compile_pro full");
+    assert_eq!(full.base.frame_revision, 7);
+    assert!(full.base.quad_count > 0);
+    assert!(full.base.vertex_count == full.base.quad_count * 6);
+    assert!(full.glyph_quad_count > 0);
+    assert!(full.sdf_quad_count > 0);
+    assert!(full.image_quad_count > 0);
+    assert!(full.draw_runs.iter().any(|r| r.shader == ShaderKind::Solid));
+    assert!(full
+        .draw_runs
+        .iter()
+        .any(|r| r.shader == ShaderKind::SdfRoundedRect));
+    assert!(full
+        .draw_runs
+        .iter()
+        .any(|r| r.shader == ShaderKind::GlyphAtlas));
+    assert!(full
+        .draw_runs
+        .iter()
+        .any(|r| r.shader == ShaderKind::RgbaImage));
+    assert!(full
+        .base
+        .chunks
+        .iter()
+        .all(|c| c.byte_len <= VBO_SLOT_CAPACITY_BYTES));
+    assert!(full.base.chunks.iter().all(|c| c.vertex_count % 6 == 0));
+    assert!(!full.base.egl_damage_rects.is_empty());
+    assert_eq!(full.base.scissor_rects, full.base.egl_damage_rects);
+
+    // Partial damage culling: only a small region intersects.
+    let partial = compiler
+        .compile_pro(&plan, &[RectI16::new(420, 150, 120, 100)])
+        .expect("compile_pro partial");
+    assert!(partial.base.quad_count > 0);
+    assert!(partial.base.quad_count <= full.base.quad_count);
+    assert!(!partial.base.full_swap_fallback);
+    assert_eq!(partial.base.egl_damage_rects.len(), 1);
+
+    // Force chunk rotation by compiling a plan dense enough to exceed 128 KiB.
+    let mut dense = ProRenderPlan::new(8, ScreenId::Home);
+    dense.full_redraw = true;
+    for i in 0..1200u16 {
+        let x = ((i % 40) * 20) as i16;
+        let y = ((i / 40) * 8) as i16;
+        dense.push(ProDrawCmd::FillRect {
+            rect: RectI16::new(x, y.min(460), 18, 6),
+            color: ColorRgba8::rgb((i % 255) as u8, 40, 80),
+        });
+    }
+    let dense_batch = compiler
+        .compile_pro(&dense, &[RectI16::FULL_SCREEN])
+        .expect("dense compile");
+    assert!(dense_batch.base.quad_count >= 1200);
+    assert!(
+        dense_batch.base.chunks.len() >= 2,
+        "expected chunk rotation across 128KiB boundary"
+    );
+    assert!(dense_batch
+        .base
+        .chunks
+        .iter()
+        .all(|c| c.byte_len <= VBO_SLOT_CAPACITY_BYTES));
+    let total_chunk_quads: usize = dense_batch.base.chunks.iter().map(|c| c.quad_count).sum();
+    assert_eq!(total_chunk_quads, dense_batch.base.quad_count);
+}
+
+#[test]
+fn gles2_compile_pro_validation_and_error_edges() {
+    let mut compiler = Gles2PlanCompiler::new();
+
+    // Invalid damage rect (out of bounds) is rejected.
+    let mut bad = ProRenderPlan::new(1, ScreenId::Home);
+    bad.push(ProDrawCmd::Clear {
+        color: ColorRgba8::rgb(0, 0, 0),
+    });
+    let err = compiler
+        .compile_pro(&bad, &[RectI16::new(790, 470, 50, 50)])
+        .unwrap_err();
+    assert!(matches!(err, sp16_render::RenderError::RectOutOfBounds(_)));
+
+    // Too many damage rects rejected.
+    let too_many = vec![RectI16::new(0, 0, 1, 1); MAX_DAMAGE_RECTS + 1];
+    let err = compiler.compile_pro(&bad, &too_many).unwrap_err();
+    assert!(
+        matches!(err, sp16_render::RenderError::TooManyDamageRects(n) if n == MAX_DAMAGE_RECTS + 1)
+    );
+
+    // Invalid LED level in plan is rejected by validate_pro_plan_and_damage.
+    let mut bad_led = ProRenderPlan::new(2, ScreenId::Home);
+    bad_led.lamp_frame.pads_rgb[0] = [SPI_LED_RGB_MAX + 1, 0, 0];
+    bad_led.push(ProDrawCmd::Clear {
+        color: ColorRgba8::rgb(0, 0, 0),
+    });
+    let err = compiler
+        .compile_pro(&bad_led, &[RectI16::FULL_SCREEN])
+        .unwrap_err();
+    assert!(matches!(err, sp16_render::RenderError::UnsafeLedLevel(v) if v == SPI_LED_RGB_MAX + 1));
+
+    // Empty-damage valid plan compiles as full-swap fallback (no scissor rects required to draw).
+    let mut ok = ProRenderPlan::new(3, ScreenId::Home);
+    ok.push(ProDrawCmd::Clear {
+        color: ColorRgba8::rgb(1, 2, 3),
+    });
+    ok.push(ProDrawCmd::FillRect {
+        rect: RectI16::new(10, 10, 20, 20),
+        color: ColorRgba8::rgb(9, 9, 9),
+    });
+    let batch = compiler
+        .compile_pro(&ok, &[])
+        .expect("empty damage compiles");
+    assert!(batch.base.full_swap_fallback);
+    assert!(batch.base.egl_damage_rects.is_empty());
+    assert!(batch.base.quad_count > 0);
+
+    // Rect->EGL clipping edges (negative / oversized / partial bottom edge).
+    let clipped = rect_to_egl_damage(RectI16::new(-5, -5, 20, 20));
+    assert_eq!(clipped, [0, i32::from(SCREEN_H) - 15, 15, 15]);
+    let bottom = rect_to_egl_damage(RectI16::new(10, 470, 20, 30));
+    assert_eq!(bottom[0], 10);
+    assert_eq!(bottom[2], 20);
+    assert_eq!(bottom[3], 10);
+    assert_eq!(bottom[1], 0);
+
+    // Shader source sanity for all kinds (guards against accidental empty/invalid strings).
+    for kind in [
+        ShaderKind::Solid,
+        ShaderKind::SdfRoundedRect,
+        ShaderKind::GlyphAtlas,
+        ShaderKind::RgbaImage,
+    ] {
+        let src = shader_sources(kind);
+        assert!(!src.name.is_empty());
+        assert!(src.vertex_src.contains("attribute vec2 a_pos"));
+        assert!(src.fragment_src.contains("precision"));
+        assert!(src.fragment_src.contains("gl_FragColor"));
+    }
 }
