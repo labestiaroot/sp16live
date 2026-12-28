@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+use crate::project::truncate_utf8_bytes;
 use crate::{DEFAULT_BPM_X100, MAX_BPM_X100, MIN_BPM_X100};
 
 pub const DEFAULT_PRO_DJ_LINK_BPM_X100: u32 = DEFAULT_BPM_X100 as u32;
@@ -200,9 +201,7 @@ impl MidiControllerProfile {
         self.cc_assignments.truncate(MAX_MIDI_CC_ASSIGNMENTS);
         for (cc, target) in &mut self.cc_assignments {
             *cc = (*cc).min(127);
-            if target.len() > 64 {
-                target.truncate(64);
-            }
+            truncate_utf8_bytes(target, 64);
         }
         self
     }

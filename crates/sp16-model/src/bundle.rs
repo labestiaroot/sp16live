@@ -3369,34 +3369,50 @@ fn decode_xy_fx_target_cbor(val: &CborValue) -> Result<XyFxTarget, BundleError> 
         return Err(BundleError::InvalidFieldType("xy_fx.target"));
     };
     let mut kind = None;
-    let mut rack = 0u8;
-    let mut track = 0u8;
+    let mut rack = None;
+    let mut track = None;
     for (k, v) in map {
         let Some(key) = k.as_text() else {
             continue;
         };
         match key {
             "kind" => {
-                if let Some(t) = v.as_text() {
-                    kind = Some(t.to_owned());
-                }
+                let Some(t) = v.as_text() else {
+                    return Err(BundleError::InvalidFieldType("xy_fx.target.kind"));
+                };
+                kind = Some(t.to_owned());
             }
             "rack" => {
-                if let Some(n) = v.as_u64() {
-                    rack = n.min(255) as u8;
+                let Some(n) = v.as_u64() else {
+                    return Err(BundleError::InvalidFieldType("xy_fx.target.rack"));
+                };
+                if n >= RACK_COUNT as u64 {
+                    return Err(BundleError::InvalidFieldValue("xy_fx.target.rack"));
                 }
+                rack = Some(n as u8);
             }
             "track" => {
-                if let Some(n) = v.as_u64() {
-                    track = n.min(255) as u8;
+                let Some(n) = v.as_u64() else {
+                    return Err(BundleError::InvalidFieldType("xy_fx.target.track"));
+                };
+                if n >= TRACK_COUNT as u64 {
+                    return Err(BundleError::InvalidFieldValue("xy_fx.target.track"));
                 }
+                track = Some(n as u8);
             }
             _ => {}
         }
     }
     match kind.as_deref() {
-        Some("rack") => Ok(XyFxTarget::Rack(rack)),
-        Some("track") => Ok(XyFxTarget::Track { rack, track }),
+        Some("rack") => {
+            let rack = rack.ok_or(BundleError::InvalidFieldValue("xy_fx.target.rack"))?;
+            Ok(XyFxTarget::Rack(rack))
+        }
+        Some("track") => {
+            let rack = rack.ok_or(BundleError::InvalidFieldValue("xy_fx.target.rack"))?;
+            let track = track.ok_or(BundleError::InvalidFieldValue("xy_fx.target.track"))?;
+            Ok(XyFxTarget::Track { rack, track })
+        }
         _ => Err(BundleError::InvalidFieldValue("xy_fx.target")),
     }
 }
@@ -3532,8 +3548,8 @@ fn decode_xy_fx_cbor(val: &CborValue) -> Result<XyFxParams, BundleError> {
                     }
                 }
             }
-            "x" => out.x = decode_finite_f32(v, 0.0, 1.0, "xy_fx.x").unwrap_or(out.x),
-            "y" => out.y = decode_finite_f32(v, 0.0, 1.0, "xy_fx.y").unwrap_or(out.y),
+            "x" => out.x = decode_finite_f32(v, 0.0, 1.0, "xy_fx.x")?,
+            "y" => out.y = decode_finite_f32(v, 0.0, 1.0, "xy_fx.y")?,
             "touch" => {
                 if let Some(b) = v.as_bool() {
                     out.touch = b;
@@ -3549,25 +3565,20 @@ fn decode_xy_fx_cbor(val: &CborValue) -> Result<XyFxParams, BundleError> {
                     out.latch = b;
                 }
             }
-            "mix" => out.mix = decode_finite_f32(v, 0.0, 1.0, "xy_fx.mix").unwrap_or(out.mix),
+            "mix" => out.mix = decode_finite_f32(v, 0.0, 1.0, "xy_fx.mix")?,
             "strip_enabled" => {
                 if let Some(b) = v.as_bool() {
                     out.strip_enabled = b;
                 }
             }
-            "target" => {
-                if let Ok(t) = decode_xy_fx_target_cbor(v) {
-                    out.target = t;
-                }
-            }
+            "target" => out.target = decode_xy_fx_target_cbor(v)?,
             "bypass" => {
                 if let Some(b) = v.as_bool() {
                     out.bypass = b;
                 }
             }
             "release_ms" => {
-                out.release_ms =
-                    decode_finite_f32(v, 0.0, 2000.0, "xy_fx.release_ms").unwrap_or(out.release_ms)
+                out.release_ms = decode_finite_f32(v, 0.0, 2000.0, "xy_fx.release_ms")?;
             }
             "reverse" => {
                 if let Some(b) = v.as_bool() {
@@ -3580,8 +3591,7 @@ fn decode_xy_fx_cbor(val: &CborValue) -> Result<XyFxParams, BundleError> {
                 }
             }
             "looper_speed" => {
-                out.looper_speed = decode_finite_f32(v, 0.25, 2.0, "xy_fx.looper_speed")
-                    .unwrap_or(out.looper_speed)
+                out.looper_speed = decode_finite_f32(v, 0.25, 2.0, "xy_fx.looper_speed")?;
             }
             "track_mask" => {
                 if let Some(n) = v.as_u64() {

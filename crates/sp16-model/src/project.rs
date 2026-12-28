@@ -75,6 +75,18 @@ pub fn finite_clamp(v: f32, min: f32, max: f32, default: f32) -> f32 {
     }
 }
 
+/// Truncates `value` to at most `max_bytes` bytes on a valid UTF-8 character boundary.
+pub(crate) fn truncate_utf8_bytes(value: &mut String, max_bytes: usize) {
+    if value.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value.truncate(end);
+}
+
 /// Converts a `0..=127` global bus volume (`100` = `0.0 dB` unity) to linear gain (`0.0..=1.27`).
 #[inline]
 pub fn bus_vol_u8_to_linear(vol: u8) -> f32 {
@@ -1385,9 +1397,7 @@ impl TouchStripTarget {
     pub fn sanitized(mut self) -> Self {
         self.min = finite_clamp(self.min, 0.0, 1.0, 0.0);
         self.max = finite_clamp(self.max, 0.0, 1.0, 1.0);
-        if self.label.len() > 32 {
-            self.label.truncate(32);
-        }
+        truncate_utf8_bytes(&mut self.label, 32);
         self
     }
 }

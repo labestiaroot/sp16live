@@ -68,8 +68,8 @@ pub use pioneer_prj::{
 };
 pub use presets::{
     FxPreset, PresetEntry, PresetError, PresetStore, MAX_PRESET_FILE_BYTES,
-    MAX_PRESET_LIST_ENTRIES, MAX_PRESET_NAME_LEN, MAX_PRESET_OPAQUE_STATE_BYTES, PRESET_MAGIC,
-    PRESET_SCHEMA_VERSION,
+    MAX_PRESET_LIST_ENTRIES, MAX_PRESET_NAME_LEN, MAX_PRESET_OPAQUE_STATE_BYTES,
+    MAX_PRESET_PLUGIN_ID_LEN, PRESET_MAGIC, PRESET_SCHEMA_VERSION,
 };
 pub use project::{
     builtin_fx_name, bus_vol_u8_to_linear, filter_builtin_fx_catalog, finite_clamp,
@@ -132,6 +132,16 @@ pub const KNOB_COUNT: usize = 6;
 pub const SWING_KNOB_COL: usize = 5;
 
 const TX_LABEL_ARM_MUTE_COMMIT: u16 = 11;
+
+fn xy_fx_target_in_bounds(target: XyFxTarget) -> bool {
+    match target {
+        XyFxTarget::Master | XyFxTarget::SendA | XyFxTarget::SendB => true,
+        XyFxTarget::Rack(rack) => usize::from(rack) < RACK_COUNT,
+        XyFxTarget::Track { rack, track } => {
+            usize::from(rack) < RACK_COUNT && usize::from(track) < sp16_core::TRACK_COUNT
+        }
+    }
+}
 
 /// Canonical 5-point `DSX1128` calibration crosshair targets on the native `800 x 480` LCD.
 pub const TOUCH_CAL_TARGETS: [(u16, u16); 5] =
@@ -1063,14 +1073,6 @@ pub enum ReversibleOp {
         before: bool,
         after: bool,
     },
-    ClearPattern {
-        rack: RackId,
-        track: TrackId,
-        before_len: u8,
-        after_len: u8,
-        before_epoch: u64,
-        after_epoch: u64,
-    },
     LaunchMode {
         before: LaunchMode,
         after: LaunchMode,
@@ -1378,6 +1380,19 @@ pub enum UndoEntry {
         before: Option<Arc<TrackPatternData>>,
         after: Option<Arc<TrackPatternData>>,
     },
+    ClearPattern {
+        rack: RackId,
+        track: TrackId,
+        pattern: u8,
+        before_pattern: Option<Arc<TrackPatternData>>,
+        after_pattern: Option<Arc<TrackPatternData>>,
+        before_len: u8,
+        after_len: u8,
+        before_queued: Option<u8>,
+        after_queued: Option<u8>,
+        before_epoch: u64,
+        after_epoch: u64,
+    },
     FxPresetApplied {
         target: FxSlotTarget,
         before_slot: FxSlotUndoBits,
@@ -1427,6 +1442,23 @@ impl UndoEntry {
                     0
                 };
                 let a_sz = if after.is_some() {
+                    core::mem::size_of::<TrackPatternData>()
+                } else {
+                    0
+                };
+                base.saturating_add(b_sz).saturating_add(a_sz)
+            }
+            Self::ClearPattern {
+                before_pattern,
+                after_pattern,
+                ..
+            } => {
+                let b_sz = if before_pattern.is_some() {
+                    core::mem::size_of::<TrackPatternData>()
+                } else {
+                    0
+                };
+                let a_sz = if after_pattern.is_some() {
                     core::mem::size_of::<TrackPatternData>()
                 } else {
                     0
@@ -1895,6 +1927,7 @@ pub struct AppModel {
     created_unix_ms: u64,
     saved_unix_ms: u64,
     dirty_scenes_mask: u16,
+    project_dirty: bool,
     loaded_bundle_origin: Option<(PathBuf, [u8; 32])>,
     source_prj_bytes: Option<Vec<u8>>,
     unknown_project_fields: Vec<(String, CborValue)>,
@@ -1963,6 +1996,7 @@ impl AppModel {
             created_unix_ms: 0,
             saved_unix_ms: 0,
             dirty_scenes_mask: u16::MAX,
+            project_dirty: true,
             loaded_bundle_origin: None,
             source_prj_bytes: None,
             unknown_project_fields: Vec::new(),
@@ -2062,6 +2096,7 @@ impl AppModel {
         model.source_prj_bytes = project.source_prj_bytes;
         model.racks = racks_arc;
         model.dirty_scenes_mask = 0;
+        model.project_dirty = false;
         model.undo_log.mark_saved();
         model
     }
@@ -2099,6 +2134,7 @@ impl AppModel {
         self.launch_mode = launch_mode;
         self.loaded_bundle_origin = None;
         self.dirty_scenes_mask = u16::MAX;
+        self.project_dirty = true;
         self.prophet6.pin133_locked_zero = true;
     }
 
@@ -2207,6 +2243,11 @@ impl AppModel {
     }
 
     pub fn set_track_sample_id(&mut self, rack: RackId, track: TrackId, sample_id: Option<String>) {
+        if let Some(ref id) = sample_id {
+            if !is_safe_rel_asset_path(id) {
+                return;
+            }
+        }
         let racks = Arc::make_mut(&mut self.racks);
         racks[rack.index()].tracks[track.index()].sample_id = sample_id;
         self.dirty_scenes_mask |= 1u16 << rack.index();
@@ -2430,6 +2471,7 @@ impl AppModel {
     #[inline]
     pub fn mark_saved(&mut self) {
         self.dirty_scenes_mask = 0;
+        self.project_dirty = false;
         self.undo_log.mark_saved();
     }
 
@@ -2441,6 +2483,7 @@ impl AppModel {
             std::fs::canonicalize(bundle_path).unwrap_or_else(|_| bundle_path.to_path_buf());
         self.loaded_bundle_origin = Some((canon, manifest_sha256));
         self.dirty_scenes_mask = 0;
+        self.project_dirty = false;
         self.undo_log.mark_saved();
     }
 
@@ -2462,7 +2505,7 @@ impl AppModel {
     /// Returns `true` when unsaved edits exist since creation or last [`Self::mark_saved`].
     #[inline]
     pub fn is_dirty(&self) -> bool {
-        self.undo_log.is_dirty() || self.dirty_scenes_mask != 0
+        self.undo_log.is_dirty() || self.dirty_scenes_mask != 0 || self.project_dirty
     }
 
     #[inline]
@@ -2962,12 +3005,14 @@ impl AppModel {
             Command::SetMixerLevel(level) => {
                 if self.mixer_level != level {
                     self.mixer_level = level;
+                    self.project_dirty = true;
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
             Command::SetPatternLaunchScope(scope) => {
                 if self.pattern_launch_scope != scope {
                     self.pattern_launch_scope = scope;
+                    self.project_dirty = true;
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3039,6 +3084,7 @@ impl AppModel {
             Command::ArrangerSetPlayingSong(playing) => {
                 if self.arranger.playing_song != playing {
                     self.arranger.playing_song = playing;
+                    self.project_dirty = true;
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3054,12 +3100,18 @@ impl AppModel {
                 self.wave_edit.total_frames = total_frames;
                 self.wave_edit.trim_start = 0;
                 self.wave_edit.trim_end = total_frames;
+                self.wave_edit.loop_start = 0;
+                self.wave_edit.loop_end = total_frames;
                 self.wave_edit.fade_in_frames = 0;
                 self.wave_edit.fade_out_frames = 0;
                 self.wave_edit.slice_markers.clear();
+                self.wave_edit.waveform_peaks.clear();
                 self.wave_edit.normalized = false;
                 self.wave_edit.reversed = false;
+                self.wave_edit.stretch_mode = StretchMode::Off;
                 self.wave_edit.scale_pct = DEFAULT_WAVE_SCALE_PCT;
+                self.wave_edit.recording = false;
+                self.wave_edit.resample_armed = false;
                 self.revision = self.revision.wrapping_add(1);
             }
             Command::WaveEditStartRecord => {
@@ -3161,6 +3213,7 @@ impl AppModel {
                     slot_state.bypassed = true;
                 }
                 self.set_fx_slot_state(target, slot_state);
+                self.project_dirty = true;
                 self.revision = self.revision.wrapping_add(1);
             }
             Command::SetClapSlotQuarantined { target, reason } => {
@@ -3182,6 +3235,7 @@ impl AppModel {
                 }
                 self.clap_quarantine_reasons
                     .insert(target, clean_reason.clone());
+                self.project_dirty = true;
                 self.toast = Some(if clean_reason.is_empty() {
                     "CLAP PLUGIN QUARANTINED".to_owned()
                 } else {
@@ -3244,6 +3298,7 @@ impl AppModel {
                 let clean = cfg.sanitized();
                 if self.pro_dj_link != clean {
                     self.pro_dj_link = clean;
+                    self.project_dirty = true;
                     self.storage_lease.set_stage_lock(clean.stage_lock);
                     self.revision = self.revision.wrapping_add(1);
                 }
@@ -3251,18 +3306,21 @@ impl AppModel {
             Command::SetProDjLinkEnabled(enabled) => {
                 if self.pro_dj_link.enabled != enabled {
                     self.pro_dj_link.enabled = enabled;
+                    self.project_dirty = true;
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
             Command::SetSyncGuard(sync_guard) => {
                 if self.pro_dj_link.sync_guard != sync_guard {
                     self.pro_dj_link.sync_guard = sync_guard;
+                    self.project_dirty = true;
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
             Command::SetStageLock(stage_lock) => {
                 if self.pro_dj_link.stage_lock != stage_lock {
                     self.pro_dj_link.stage_lock = stage_lock;
+                    self.project_dirty = true;
                     self.storage_lease.set_stage_lock(stage_lock);
                     self.revision = self.revision.wrapping_add(1);
                 }
@@ -3270,6 +3328,7 @@ impl AppModel {
             Command::SetAudioBeatSyncEnabled(enabled) => {
                 if self.pro_dj_link.audio_beat_sync_enabled != enabled {
                     self.pro_dj_link.audio_beat_sync_enabled = enabled;
+                    self.project_dirty = true;
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3291,54 +3350,63 @@ impl AppModel {
             Command::SetMidiConfig(cfg) => {
                 if self.midi != cfg {
                     self.midi = cfg;
+                    self.project_dirty = true;
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
             Command::SetMidiDinIn(v) => {
                 if self.midi.din_in != v {
                     self.midi.din_in = v;
+                    self.project_dirty = true;
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
             Command::SetMidiDinOut(v) => {
                 if self.midi.din_out != v {
                     self.midi.din_out = v;
+                    self.project_dirty = true;
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
             Command::SetMidiUsbBIn(v) => {
                 if self.midi.usb_b_in != v {
                     self.midi.usb_b_in = v;
+                    self.project_dirty = true;
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
             Command::SetMidiUsbBOut(v) => {
                 if self.midi.usb_b_out != v {
                     self.midi.usb_b_out = v;
+                    self.project_dirty = true;
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
             Command::SetMidiClockTx(v) => {
                 if self.midi.clock_tx != v {
                     self.midi.clock_tx = v;
+                    self.project_dirty = true;
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
             Command::SetMidiClockRx(v) => {
                 if self.midi.clock_rx != v {
                     self.midi.clock_rx = v;
+                    self.project_dirty = true;
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
             Command::SetMidiTransportTx(v) => {
                 if self.midi.transport_tx != v {
                     self.midi.transport_tx = v;
+                    self.project_dirty = true;
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
             Command::SetMidiTransportRx(v) => {
                 if self.midi.transport_rx != v {
                     self.midi.transport_rx = v;
+                    self.project_dirty = true;
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3564,12 +3632,14 @@ impl AppModel {
             Command::SetTouchStripMode(mode) => {
                 if self.touch_strip.mode != mode {
                     self.touch_strip.mode = mode;
+                    self.project_dirty = true;
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
             Command::SetTouchStripHold(hold) => {
                 if self.touch_strip.hold != hold {
                     self.touch_strip.hold = hold;
+                    self.project_dirty = true;
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3577,6 +3647,7 @@ impl AppModel {
                 let clamped = finite_clamp(pos, 0.0, 1.0, 0.5);
                 if (self.touch_strip.position - clamped).abs() > f32::EPSILON {
                     self.touch_strip.position = clamped;
+                    self.project_dirty = true;
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3584,6 +3655,7 @@ impl AppModel {
                 let idx = usize::from(slot);
                 if idx < TOUCH_STRIP_USER_TARGET_COUNT {
                     self.touch_strip.user_targets[idx] = target.sanitized();
+                    self.project_dirty = true;
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3591,6 +3663,7 @@ impl AppModel {
                 let clean = cfg.sanitized();
                 if self.scale_chord != clean {
                     self.scale_chord = clean;
+                    self.project_dirty = true;
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3598,6 +3671,7 @@ impl AppModel {
                 let clean = profile.sanitized();
                 if self.midi_profile != clean {
                     self.midi_profile = clean;
+                    self.project_dirty = true;
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3617,9 +3691,7 @@ impl AppModel {
             }
             Command::SetBrowserSearchQuery(q) => {
                 let mut clean = q;
-                if clean.len() > 64 {
-                    clean.truncate(64);
-                }
+                project::truncate_utf8_bytes(&mut clean, 64);
                 if self.sample_browser.search_query != clean {
                     self.sample_browser.search_query = clean;
                     self.sample_browser.cursor = 0;
@@ -3671,6 +3743,7 @@ impl AppModel {
             }
             Command::SetOfflineRenderConfig(cfg) => {
                 self.offline_render = cfg.sanitized();
+                self.project_dirty = true;
                 self.revision = self.revision.wrapping_add(1);
             }
             Command::SetOfflineRenderProgress {
@@ -3687,7 +3760,18 @@ impl AppModel {
             }
             Command::ApplyFxPreset { target, preset }
             | Command::ApplyLoadedFxPreset { target, preset } => {
-                if target.is_valid_slot() {
+                let valid_plugin_id = match preset.plugin_id.as_deref() {
+                    Some(pid) => {
+                        !pid.is_empty()
+                            && pid.len() <= MAX_PRESET_PLUGIN_ID_LEN
+                            && !pid.contains('\0')
+                    }
+                    None => true,
+                };
+                if target.is_valid_slot()
+                    && valid_plugin_id
+                    && preset.opaque_state.len() <= MAX_PRESET_OPAQUE_STATE_BYTES
+                {
                     let mut clean_params = [DEFAULT_FX_PARAM; FX_PARAM_COUNT];
                     for (dst, &v) in clean_params.iter_mut().zip(preset.params.iter()) {
                         *dst = finite_clamp(v, 0.0, 1.0, DEFAULT_FX_PARAM);
@@ -3959,6 +4043,11 @@ impl AppModel {
         track: TrackId,
         sample_id: Option<String>,
     ) -> Option<UndoEntry> {
+        if let Some(ref id) = sample_id {
+            if !is_safe_rel_asset_path(id) {
+                return None;
+            }
+        }
         let before = self.racks[rack.index()].tracks[track.index()]
             .sample_id
             .clone();
@@ -4423,6 +4512,33 @@ impl AppModel {
                     pattern: pat_idx,
                     before,
                     after: None,
+                })
+            }
+            Command::ExecuteContextAction(ContextAction::ClearPattern) => {
+                let rack = self.focus.focused_rack;
+                let track = self.focus.selected_track;
+                let pattern = self.racks[rack.index()]
+                    .active_pattern
+                    .min(MAX_PATTERN_INDEX);
+                let before_pattern = self.racks[rack.index()].tracks[track.index()].patterns
+                    [usize::from(pattern)]
+                .as_ref()
+                .map(Arc::clone);
+                let before_len = self.track(rack, track).pattern_length;
+                let before_queued = self.racks[rack.index()].queued_pattern;
+                let before_epoch = self.pattern_clear_epoch;
+                Some(UndoEntry::ClearPattern {
+                    rack,
+                    track,
+                    pattern,
+                    before_pattern,
+                    after_pattern: None,
+                    before_len,
+                    after_len: DEFAULT_PATTERN_LENGTH,
+                    before_queued,
+                    after_queued: None,
+                    before_epoch,
+                    after_epoch: before_epoch.wrapping_add(1),
                 })
             }
             other => self.build_scalar_op(other).map(UndoEntry::Op),
@@ -5156,21 +5272,6 @@ impl AppModel {
             }
 
             // --- M2 Context Action Sheet scalar undoable actions ---
-            Command::ExecuteContextAction(ContextAction::ClearPattern) => {
-                let rack = self.focus.focused_rack;
-                let track = self.focus.selected_track;
-                let before_len = self.track(rack, track).pattern_length;
-                let before_epoch = self.pattern_clear_epoch;
-                let after_epoch = before_epoch.wrapping_add(1);
-                Some(ReversibleOp::ClearPattern {
-                    rack,
-                    track,
-                    before_len,
-                    after_len: DEFAULT_PATTERN_LENGTH,
-                    before_epoch,
-                    after_epoch,
-                })
-            }
             Command::ExecuteContextAction(ContextAction::AssignProphet6) => {
                 let rack = self.focus.focused_rack;
                 let track = self.focus.selected_track;
@@ -5208,8 +5309,8 @@ impl AppModel {
             }
             Command::SetXyFxPosition { x, y, touch } => {
                 let mut after = self.xy_fx;
-                after.x = x;
-                after.y = y;
+                after.x = finite_clamp(x, 0.0, 1.0, 0.5);
+                after.y = finite_clamp(y, 0.0, 1.0, 0.5);
                 after.touch = touch;
                 if after == self.xy_fx {
                     None
@@ -5258,7 +5359,7 @@ impl AppModel {
             }
             Command::SetXyFxMix(mix) => {
                 let mut after = self.xy_fx;
-                after.mix = mix;
+                after.mix = finite_clamp(mix, 0.0, 1.0, 1.0);
                 if after == self.xy_fx {
                     None
                 } else {
@@ -5269,6 +5370,9 @@ impl AppModel {
                 }
             }
             Command::SetXyFxTarget(target) => {
+                if !xy_fx_target_in_bounds(target) {
+                    return None;
+                }
                 if target == self.xy_fx.target {
                     None
                 } else {
@@ -5282,7 +5386,7 @@ impl AppModel {
             }
             Command::SetXyFxReleaseMs(ms) => {
                 let mut after = self.xy_fx;
-                after.release_ms = ms;
+                after.release_ms = finite_clamp(ms, 0.0, 2000.0, 120.0);
                 if after == self.xy_fx {
                     None
                 } else {
@@ -5396,8 +5500,7 @@ impl AppModel {
             | ReversibleOp::RackSolo { rack, .. }
             | ReversibleOp::RackVolumeBits { rack, .. }
             | ReversibleOp::RackActivePattern { rack, .. }
-            | ReversibleOp::SwapTrackFxSlots { rack, .. }
-            | ReversibleOp::ClearPattern { rack, .. } => {
+            | ReversibleOp::SwapTrackFxSlots { rack, .. } => {
                 self.dirty_scenes_mask |= 1u16 << rack.index();
             }
             ReversibleOp::FxSlot {
@@ -5487,6 +5590,25 @@ impl AppModel {
                 let idx = usize::from((*pattern).min(MAX_PATTERN_INDEX));
                 racks[rack.index()].tracks[track.index()].patterns[idx] =
                     after.as_ref().map(Arc::clone);
+                self.dirty_scenes_mask |= 1u16 << rack.index();
+            }
+            UndoEntry::ClearPattern {
+                rack,
+                track,
+                pattern,
+                after_pattern,
+                after_len,
+                after_queued,
+                after_epoch,
+                ..
+            } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                let idx = usize::from((*pattern).min(MAX_PATTERN_INDEX));
+                racks[rack.index()].queued_pattern = *after_queued;
+                racks[rack.index()].tracks[track.index()].patterns[idx] =
+                    after_pattern.as_ref().map(Arc::clone);
+                racks[rack.index()].tracks[track.index()].pattern_length = *after_len;
+                self.pattern_clear_epoch = *after_epoch;
                 self.dirty_scenes_mask |= 1u16 << rack.index();
             }
             UndoEntry::FxPresetApplied {
@@ -5594,6 +5716,25 @@ impl AppModel {
                 let idx = usize::from((*pattern).min(MAX_PATTERN_INDEX));
                 racks[rack.index()].tracks[track.index()].patterns[idx] =
                     before.as_ref().map(Arc::clone);
+                self.dirty_scenes_mask |= 1u16 << rack.index();
+            }
+            UndoEntry::ClearPattern {
+                rack,
+                track,
+                pattern,
+                before_pattern,
+                before_len,
+                before_queued,
+                before_epoch,
+                ..
+            } => {
+                let racks = Arc::make_mut(&mut self.racks);
+                let idx = usize::from((*pattern).min(MAX_PATTERN_INDEX));
+                racks[rack.index()].queued_pattern = *before_queued;
+                racks[rack.index()].tracks[track.index()].patterns[idx] =
+                    before_pattern.as_ref().map(Arc::clone);
+                racks[rack.index()].tracks[track.index()].pattern_length = *before_len;
+                self.pattern_clear_epoch = *before_epoch;
                 self.dirty_scenes_mask |= 1u16 << rack.index();
             }
             UndoEntry::FxPresetApplied {
@@ -5815,18 +5956,6 @@ impl AppModel {
             ReversibleOp::Prophet6Bypass { after, .. } => {
                 self.prophet6.bypassed = after;
                 self.prophet6.pin133_locked_zero = true;
-            }
-            ReversibleOp::ClearPattern {
-                rack,
-                track,
-                after_len,
-                after_epoch,
-                ..
-            } => {
-                let racks = Arc::make_mut(&mut self.racks);
-                racks[rack.index()].queued_pattern = None;
-                racks[rack.index()].tracks[track.index()].pattern_length = after_len;
-                self.pattern_clear_epoch = after_epoch;
             }
             ReversibleOp::LaunchMode { after, .. } => {
                 self.launch_mode = after;
@@ -6101,17 +6230,6 @@ impl AppModel {
             ReversibleOp::Prophet6Bypass { before, .. } => {
                 self.prophet6.bypassed = before;
                 self.prophet6.pin133_locked_zero = true;
-            }
-            ReversibleOp::ClearPattern {
-                rack,
-                track,
-                before_len,
-                before_epoch,
-                ..
-            } => {
-                let racks = Arc::make_mut(&mut self.racks);
-                racks[rack.index()].tracks[track.index()].pattern_length = before_len;
-                self.pattern_clear_epoch = before_epoch;
             }
             ReversibleOp::LaunchMode { before, .. } => {
                 self.launch_mode = before;
