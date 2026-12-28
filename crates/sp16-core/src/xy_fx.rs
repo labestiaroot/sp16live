@@ -1,6 +1,27 @@
 //! Shared XY FX types for the SP-16 `22`-mode performance pad (`#![no_std]`).
 
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum XyTrackGroup {
+    #[default]
+    All = 0xFFFF,
+    Output,
+    GroupA,
+    GroupB,
+}
+
+impl XyTrackGroup {
+    #[inline]
+    pub fn resolve_track_mask(self, output_mask: u16, group_a_mask: u16, group_b_mask: u16) -> u16 {
+        match self {
+            XyTrackGroup::All => 0xFFFF,
+            XyTrackGroup::Output => output_mask,
+            XyTrackGroup::GroupA => group_a_mask,
+            XyTrackGroup::GroupB => group_b_mask,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
 #[repr(u8)]
 pub enum XyFxMode {
     #[default]
@@ -199,5 +220,42 @@ impl XyFxParams {
     #[inline]
     pub fn active(&self) -> bool {
         self.touch || self.hold || self.latch
+    }
+}
+
+#[cfg(test)]
+mod xy_fx_tests {
+    use super::*;
+
+    #[test]
+    fn xy_track_group_all_resolves_to_0xffff() {
+        let mask = XyTrackGroup::All.resolve_track_mask(0x1234, 0x5678, 0x9ABC);
+        assert_eq!(mask, 0xFFFF);
+    }
+
+    #[test]
+    fn xy_track_group_output_resolves_to_output_mask() {
+        let mask = XyTrackGroup::Output.resolve_track_mask(0xABCD, 0x1111, 0x2222);
+        assert_eq!(mask, 0xABCD);
+    }
+
+    #[test]
+    fn xy_track_group_group_a_resolves_to_group_a_mask() {
+        let mask = XyTrackGroup::GroupA.resolve_track_mask(0xABCD, 0x1111, 0x2222);
+        assert_eq!(mask, 0x1111);
+    }
+
+    #[test]
+    fn xy_track_group_group_b_resolves_to_group_b_mask() {
+        let mask = XyTrackGroup::GroupB.resolve_track_mask(0xABCD, 0x1111, 0x2222);
+        assert_eq!(mask, 0x2222);
+    }
+
+    #[test]
+    fn xy_track_group_default_is_all() {
+        let group = XyTrackGroup::default();
+        assert_eq!(group, XyTrackGroup::All);
+        let mask = group.resolve_track_mask(0x1111, 0x2222, 0x3333);
+        assert_eq!(mask, 0xFFFF);
     }
 }

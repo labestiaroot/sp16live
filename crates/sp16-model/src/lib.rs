@@ -3,6 +3,7 @@
 pub mod arranger;
 pub mod bundle;
 pub mod cbor;
+pub mod change_set;
 pub mod clap;
 pub mod config;
 pub mod context_sheet;
@@ -43,6 +44,7 @@ pub use cbor::{
     CborError, CborLimits, CborValue, DEFAULT_MAX_ARRAY_ENTRIES, DEFAULT_MAX_DEPTH,
     DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_MAP_ENTRIES, DEFAULT_MAX_TOTAL_VALUES,
 };
+pub use change_set::{ChangeKind, DirtyChunks};
 pub use clap::{
     clap_descriptor_id, ClapPluginDescriptor, ClapPluginKind, ClapSlotRecord, FxPickerCatalogEntry,
     CLAP_REMOTE_CONTROL_COUNT, MAX_CLAP_CATALOG_ENTRIES, MAX_CLAP_INLINE_CBOR_STATE_BYTES,
@@ -1524,6 +1526,9 @@ pub struct UndoLog {
     estimated_bytes: usize,
     next_tx_id: u64,
     save_checkpoint: SaveCheckpoint,
+    evicted_count: u64,
+    state_id: u64,
+    sealed: bool,
 }
 
 impl UndoLog {
@@ -1547,6 +1552,9 @@ impl UndoLog {
             estimated_bytes: 0,
             next_tx_id: 1,
             save_checkpoint: SaveCheckpoint::Initial,
+            evicted_count: 0,
+            state_id: 0,
+            sealed: false,
         }
     }
 
@@ -1605,6 +1613,7 @@ impl UndoLog {
         {
             if let Some(evicted) = self.past.pop_front() {
                 self.estimated_bytes = self.estimated_bytes.saturating_sub(evicted.estimated_bytes);
+                self.evicted_count = self.evicted_count.saturating_add(1);
                 if matches!(self.save_checkpoint, SaveCheckpoint::Initial)
                     || matches!(self.save_checkpoint, SaveCheckpoint::AtTx(id) if id == evicted.tx_id)
                 {
@@ -1655,6 +1664,7 @@ impl UndoLog {
             let at_saved_boundary =
                 matches!(self.save_checkpoint, SaveCheckpoint::AtTx(id) if id == last.tx_id);
             !at_saved_boundary
+                && !self.sealed
                 && last.label_id == label_id
                 && last.entries.len() == 1
                 && now_ms >= last.timestamp_ms
@@ -1768,6 +1778,41 @@ impl UndoLog {
             SaveCheckpoint::Initial => !self.past.is_empty(),
             SaveCheckpoint::AtTx(saved_id) => self.past.back().map(|g| g.tx_id) != Some(saved_id),
             SaveCheckpoint::Lost => true,
+        }
+    }
+
+    /// Returns the count of evicted undo groups.
+    pub fn evicted_count(&self) -> u64 {
+        self.evicted_count
+    }
+
+    /// Seals the undo log, preventing the next edit from coalescing into the top entry.
+    pub fn seal(&mut self) {
+        self.sealed = true;
+    }
+
+    /// Touches the undo log, bumping the state ID and marking it dirty.
+    /// This prevents coalescing of subsequent edits into the top group.
+    pub fn touch(&mut self) {
+        self.state_id = self.state_id.wrapping_add(1);
+        self.sealed = false;
+    }
+
+    /// Clears the redo stack.
+    pub fn clear_redo(&mut self) {
+        self.future.clear();
+    }
+
+    /// Returns the current state ID, which increments on each `touch()` call.
+    pub fn state_id(&self) -> u64 {
+        self.state_id
+    }
+
+    /// Marks the log clean at a saved state ID, only clearing the dirty flag if
+    /// `self.state_id == saved_state_id`, preventing background-save races.
+    pub fn mark_clean_at(&mut self, saved_state_id: u64) {
+        if self.state_id == saved_state_id {
+            self.save_checkpoint = SaveCheckpoint::Initial;
         }
     }
 

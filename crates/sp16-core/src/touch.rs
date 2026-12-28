@@ -281,6 +281,93 @@ impl TouchCalibration {
         let y = self.matrix[3] * rx + self.matrix[4] * ry + self.matrix[5];
         TouchPoint::from_f32_clamped(x, y)
     }
+
+    /// Returns `true` if this calibration is plausible against a reference calibration.
+    /// Rejects NaN/Inf, degenerate determinant (`|det| < 1e-6`), extreme scale delta
+    /// vs reference (`scale < 0.5 || scale > 2.0`), or translation shift exceeding
+    /// half screen (`> 400.0` px in X or `> 240.0` px in Y).
+    /// Scale is compared via squared values to avoid `f32::sqrt()` in `#![no_std]`.
+    pub fn is_plausible_against(&self, reference: &Self) -> bool {
+        let det = self.determinant();
+        if !det.is_finite() || det.abs() < 1e-6 {
+            return false;
+        }
+        let ref_det = reference.determinant();
+        if !ref_det.is_finite() || ref_det.abs() < 1e-6 {
+            return false;
+        }
+
+        // Extract squared scale from first row: scale^2 = a^2 + b^2.
+        // Compare scale^2 < 0.25 (i.e. scale < 0.5) or scale^2 > 4.0 (i.e. scale > 2.0).
+        let self_scale_sq = self.matrix[0] * self.matrix[0] + self.matrix[1] * self.matrix[1];
+        let ref_scale_sq =
+            reference.matrix[0] * reference.matrix[0] + reference.matrix[1] * reference.matrix[1];
+        if self_scale_sq < 0.25 || self_scale_sq > 4.0 {
+            return false;
+        }
+        if ref_scale_sq < 0.25 || ref_scale_sq > 4.0 {
+            return false;
+        }
+
+        // Translation shift: difference in the c,f offsets after normalizing for scale.
+        let self_tx = self.matrix[2];
+        let self_ty = self.matrix[5];
+        let ref_tx = reference.matrix[2];
+        let ref_ty = reference.matrix[5];
+
+        // Avoid sqrt/div by comparing squared shifts against (400 * scale)^2 and (240 * scale)^2.
+        // shift_x <= 400.0  <=>  shift_x^2 <= 400^2 * scale_sq  <=>  shift_x^2 / scale_sq <= 160000
+        // But to avoid division, we compare: shift_x^2 <= 160000 * scale_sq
+        let shift_x_sq = (self_tx - ref_tx).abs() * (self_tx - ref_tx).abs();
+        let shift_y_sq = (self_ty - ref_ty).abs() * (self_ty - ref_ty).abs();
+        let max_shift_sq_x = 160_000.0 * self_scale_sq; // 400^2
+        let max_shift_sq_y = 57_600.0 * self_scale_sq; // 240^2
+
+        shift_x_sq <= max_shift_sq_x && shift_y_sq <= max_shift_sq_y
+    }
+
+    /// Composes two calibrations: `after(self(raw))`, returning the combined calibration.
+    pub fn compose(&self, after: &Self) -> Self {
+        // self.matrix is [a b c; d e f] where x' = a*rx + b*ry + c, y' = d*rx + e*ry + f
+        // after.matrix is [a' b' c'; d' e' f']
+        // composition: after ∘ self means first apply self, then after
+        // result.x = after.a * self.x + after.b * self.y + after.c
+        // where self.x = self.a * rx + self.b * ry + self.c
+        //     self.y = self.d * rx + self.e * ry + self.f
+        //
+        // So: result = after ∘ self has matrix:
+        //   result_a = after.a * self.a + after.b * self.d
+        //   result_b = after.a * self.b + after.b * self.e
+        //   result_c = after.a * self.c + after.b * self.f + after.c
+        //   result_d = after.d * self.a + after.e * self.d
+        //   result_e = after.d * self.b + after.e * self.e
+        //   result_f = after.d * self.c + after.e * self.f + after.f
+
+        let a = self.matrix[0];
+        let b = self.matrix[1];
+        let c = self.matrix[2];
+        let d = self.matrix[3];
+        let e = self.matrix[4];
+        let f = self.matrix[5];
+
+        let a2 = after.matrix[0];
+        let b2 = after.matrix[1];
+        let c2 = after.matrix[2];
+        let d2 = after.matrix[3];
+        let e2 = after.matrix[4];
+        let f2 = after.matrix[5];
+
+        Self {
+            matrix: [
+                a2 * a + b2 * d,
+                a2 * b + b2 * e,
+                a2 * c + b2 * f + c2,
+                d2 * a + e2 * d,
+                d2 * b + e2 * e,
+                d2 * c + e2 * f + f2,
+            ],
+        }
+    }
 }
 
 impl Default for TouchCalibration {
@@ -638,5 +725,44 @@ mod tests {
         // larger move emits
         let mv = db.process(RawTouchSample::new(520, 490));
         assert!(matches!(mv, TouchEvent::Move(_)));
+    }
+
+    #[test]
+    fn touch_calibration_is_plausible_against() {
+        let cal = TouchCalibration::factory_default();
+        let ref_cal = TouchCalibration::factory_default();
+
+        // Same calibration is plausible.
+        assert!(cal.is_plausible_against(&ref_cal));
+
+        // Slightly shifted calibration should be plausible within half-screen bounds.
+        let mut shifted = TouchCalibration::factory_default();
+        shifted.matrix[2] += 100.0; // shift x by +100 px (<= 400)
+        shifted.matrix[5] += 50.0; // shift y by +50 px (<= 240)
+        assert!(cal.is_plausible_against(&shifted));
+
+        // Large shift (> half screen) must fail.
+        let mut large_shift = TouchCalibration::factory_default();
+        large_shift.matrix[2] += 500.0; // shift x by +500 px > 400
+        large_shift.matrix[5] += 300.0; // shift y by +300 px > 240
+        assert!(!cal.is_plausible_against(&large_shift));
+    }
+
+    #[test]
+    fn touch_calibration_compose() {
+        let cal = TouchCalibration::factory_default();
+        let identity = TouchCalibration {
+            matrix: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        };
+
+        // Composing with the true 2D affine identity matrix yields the original calibration.
+        assert_eq!(cal.compose(&identity), cal);
+
+        // Composing with a +50 px X translation shifts matrix[2] by +50.
+        let after_shift = TouchCalibration {
+            matrix: [1.0, 0.0, 50.0, 0.0, 1.0, 0.0],
+        };
+        let composed = cal.compose(&after_shift);
+        assert!((composed.matrix[2] - (cal.matrix[2] + 50.0)).abs() < 1e-4);
     }
 }
