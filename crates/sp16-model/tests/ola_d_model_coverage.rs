@@ -14,13 +14,16 @@ use sp16_model::{
     CLAP_REMOTE_CONTROL_COUNT,
 };
 use sp16_model::{
-    is_safe_partition_device_path, AppModel, AtomicFs, BundleError, ClapPluginDescriptor,
-    ClapPluginKind, Command, ExternalControllerProfile, FaultHook, FixedFreeSpaceChecker,
-    FreeSpaceGuard, FxDescriptorId, FxPreset, MidiConfig, MidiControllerProfile, MidiTrackConfig,
-    ModelError, NoopStorageOsBackend, PresetError, PresetStore, ProDjLinkConfig, Prophet6CalState,
-    Prophet6Owner, Prophet6State, RecoveryOutcome, ResumeDecision, ResumeGuard, ScaleChordConfig,
-    ScaleType, StorageLease, StorageLeasePhase, DEFAULT_PROPHET6_CUTOFF, DEFAULT_PROPHET6_HPF,
-    DEFAULT_PROPHET6_LAG_SAMPLES, DEFAULT_PROPHET6_RESONANCE, MAX_PROPHET6_LAG_SAMPLES,
+    decode_pioneer_binary_prj, encode_value_tree, is_safe_partition_device_path, AppModel,
+    AtomicFs, BundleError, CborError, ClapPluginDescriptor, ClapPluginKind, Command,
+    ExternalControllerProfile, FaultHook, FixedFreeSpaceChecker, FreeSpaceGuard, FxCategoryChip,
+    FxDescriptorId, FxFactoryPreset, FxPreset, LfoDest, LfoShape, MidiConfig,
+    MidiControllerProfile, MidiTrackConfig, ModelError, NoopStorageOsBackend, PresetError,
+    PresetStore, ProDjLinkConfig, Prophet6CalState, Prophet6Owner, Prophet6State, RecoveryOutcome,
+    ResumeDecision, ResumeGuard, ScaleChordConfig, ScaleType, StepKind, StorageLease,
+    StorageLeasePhase, StretchMode, TouchStripMode, TrigCondition, ValueTreeNode, VtVar,
+    XyFxTarget, DEFAULT_PROPHET6_CUTOFF, DEFAULT_PROPHET6_HPF, DEFAULT_PROPHET6_LAG_SAMPLES,
+    DEFAULT_PROPHET6_RESONANCE, MAX_PROPHET6_LAG_SAMPLES, PRJ_MAX_INFLATE_BYTES,
     PROPHET6_PARAM_CUTOFF, PROPHET6_PARAM_DRIVE, PROPHET6_PARAM_HPF, PROPHET6_PARAM_RESONANCE,
 };
 use sp16_model::{ChordMode, EMMC_MIN_FREE_BYTES};
@@ -778,6 +781,511 @@ fn bundle_path_validation_legacy_rack_ban_and_corruption_errors() {
     assert!(AtomicFs::load_bundle(&bundle_path).is_err());
 
     let _ = fs::remove_dir_all(&base);
+}
+
+fn vt_node(tag: &str, props: &[(&str, VtVar)], children: Vec<ValueTreeNode>) -> ValueTreeNode {
+    let mut node = ValueTreeNode::new(tag);
+    for (name, value) in props {
+        node.set_prop(*name, value.clone());
+    }
+    for child in children {
+        node.add_child(child);
+    }
+    node
+}
+
+#[test]
+fn binary_vt_prj_legacy_steps_plocks_motion_and_track_scene_metadata() {
+    let mut locks0 = ValueTreeNode::new("ParamLocks");
+    locks0.set_prop("p0", VtVar::Double(0.25));
+    locks0.set_prop("p3", VtVar::Double(0.8));
+    let step0 = vt_node(
+        "Step",
+        &[
+            ("index", VtVar::Int(0)),
+            ("active", VtVar::Bool(true)),
+            ("kind", VtVar::Int(2)),
+            ("velocity", VtVar::Int(117)),
+            ("probability", VtVar::Int(75)),
+            ("microOffset", VtVar::Int(-12)),
+            ("ratchet", VtVar::Int(3)),
+            ("pitch", VtVar::Int(5)),
+            ("gateTicks", VtVar::Int(480)),
+            ("condKind", VtVar::Int(8)),
+            ("condNum", VtVar::Int(3)),
+            ("condDen", VtVar::Int(4)),
+        ],
+        vec![locks0],
+    );
+
+    let mut locks4 = ValueTreeNode::new("ParamLocks");
+    locks4.set_prop("p1", VtVar::Double(0.5));
+    let step4 = vt_node(
+        "StepData",
+        &[
+            ("index", VtVar::Int(4)),
+            ("active", VtVar::Bool(false)),
+            ("kind", VtVar::Int(0)),
+            ("velocity", VtVar::Int(95)),
+            ("probability", VtVar::Int(50)),
+            ("microOffset", VtVar::Int(10)),
+            ("ratchet", VtVar::Int(2)),
+            ("pitch", VtVar::Int(-7)),
+            ("gateTicks", VtVar::Int(120)),
+            ("condKind", VtVar::Int(1)),
+        ],
+        vec![locks4],
+    );
+
+    let no_index_step = vt_node("Step", &[("velocity", VtVar::Int(90))], Vec::new());
+    let out_of_range_step = vt_node("Step", &[("index", VtVar::Int(200))], Vec::new());
+    let motion_lane2 = vt_node(
+        "MotionLane",
+        &[
+            ("lane", VtVar::Int(2)),
+            ("data", VtVar::Binary(vec![0xAB; 64])),
+        ],
+        Vec::new(),
+    );
+    let motion_lane_bad = vt_node(
+        "MotionLane",
+        &[
+            ("lane", VtVar::Int(99)),
+            ("data", VtVar::Binary(vec![1, 2, 3])),
+        ],
+        Vec::new(),
+    );
+    let pattern0 = vt_node(
+        "PatternData0",
+        &[("length", VtVar::Int(32)), ("swing", VtVar::Int(55))],
+        vec![
+            step0,
+            no_index_step,
+            out_of_range_step,
+            step4,
+            motion_lane2,
+            motion_lane_bad,
+        ],
+    );
+    let active_step = vt_node(
+        "Step",
+        &[
+            ("index", VtVar::Int(1)),
+            ("active", VtVar::Bool(true)),
+            ("velocity", VtVar::Int(90)),
+        ],
+        Vec::new(),
+    );
+    let pattern1 = vt_node(
+        "PatternData1",
+        &[("length", VtVar::Int(24))],
+        vec![active_step],
+    );
+    let legacy_adsr = vt_node(
+        "Adsr",
+        &[
+            ("attackMs", VtVar::Double(15.0)),
+            ("holdMs", VtVar::Double(5.0)),
+            ("decayMs", VtVar::Double(120.0)),
+            ("sustain", VtVar::Double(0.7)),
+            ("releaseMs", VtVar::Double(80.0)),
+            ("curve", VtVar::Double(0.1)),
+        ],
+        Vec::new(),
+    );
+    let legacy_lfo = vt_node(
+        "Lfo",
+        &[
+            ("shape", VtVar::Int(2)),
+            ("mode", VtVar::Int(3)),
+            ("sync", VtVar::Bool(true)),
+            ("rateHz", VtVar::Double(4.5)),
+            ("syncDiv", VtVar::Int(5)),
+            ("depth", VtVar::Double(0.65)),
+            ("dest", VtVar::Int(2)),
+            ("phaseDeg", VtVar::Int(270)),
+        ],
+        Vec::new(),
+    );
+
+    let track0 = vt_node(
+        "TrackData0",
+        &[
+            ("name", VtVar::String("Kick".to_owned())),
+            ("trackMode", VtVar::String("Midi".to_owned())),
+            ("samplePath", VtVar::String("samples/kick.wav".to_owned())),
+            ("volume", VtVar::Int(100)),
+            ("pan", VtVar::Int(32)),
+            ("sendA", VtVar::Double(0.4)),
+            ("sendB", VtVar::Double(0.6)),
+            ("muteSetting", VtVar::Bool(false)),
+            ("soloSetting", VtVar::Bool(true)),
+            ("chokeGroup", VtVar::Int(2)),
+            ("patternLength", VtVar::Int(32)),
+            ("assignableOutCh", VtVar::String("Out1L".to_owned())),
+            ("reverse", VtVar::Bool(true)),
+            ("loopStart", VtVar::Int(128)),
+            ("loopEnd", VtVar::Int(1024)),
+            ("stretchMode", VtVar::String("wsola".to_owned())),
+            (
+                "slices",
+                VtVar::Array(vec![VtVar::Int(0), VtVar::Int(512), VtVar::Int(-3)]),
+            ),
+            ("fx1Id", VtVar::Int(17)),
+            ("fx1Bypass", VtVar::Bool(true)),
+            (
+                "fx1Params",
+                VtVar::Array(vec![
+                    VtVar::Double(0.2),
+                    VtVar::Double(0.5),
+                    VtVar::Double(0.8),
+                ]),
+            ),
+            ("fx2Id", VtVar::Int(2)),
+            ("fx2Bypass", VtVar::Bool(false)),
+            ("fx2Params", VtVar::Array(vec![VtVar::Double(0.1)])),
+        ],
+        vec![legacy_adsr, legacy_lfo, pattern0, pattern1],
+    );
+
+    let scene1 = vt_node(
+        "SceneData1",
+        &[
+            ("name", VtVar::String("Drums".to_owned())),
+            ("volume", VtVar::Double(0.75)),
+            ("mute", VtVar::Bool(false)),
+            ("solo", VtVar::Bool(true)),
+            ("patternIndex", VtVar::Int(1)),
+        ],
+        vec![track0],
+    );
+
+    let root = vt_node(
+        "ProjectData",
+        &[
+            ("versionNo", VtVar::Int(3)),
+            ("name", VtVar::String("LegacyVT".to_owned())),
+            ("projectBpm", VtVar::Double(128.5)),
+            ("swingRate", VtVar::Int(62)),
+            ("sceneIndex", VtVar::Int(1)),
+            ("trackIndex", VtVar::Int(2)),
+            ("patternIndex", VtVar::Int(1)),
+        ],
+        vec![scene1],
+    );
+
+    let raw = encode_value_tree(&root).unwrap();
+    let model = decode_pioneer_binary_prj(&raw, PRJ_MAX_INFLATE_BYTES).unwrap();
+
+    assert_eq!(model.project_name(), "LegacyVT");
+    assert_eq!(model.bpm_x100(), 12_850);
+    assert_eq!(model.swing_pct(), 62);
+    assert_eq!(model.focus().focused_rack, RackId::from_const(1));
+    assert_eq!(model.focus().selected_track, TrackId::from_const(2));
+
+    let rack = model.rack(RackId::from_const(1));
+    assert_eq!(rack.name, "Drums");
+    assert!((rack.volume - 0.75).abs() < 1e-4);
+    assert!(!rack.mute);
+    assert!(rack.solo);
+    assert_eq!(rack.active_pattern, 1);
+
+    let trk = model.track(RackId::from_const(1), TrackId::from_const(0));
+    assert_eq!(trk.name, "Kick");
+    assert!(trk.midi_track.is_midi_track);
+    assert_eq!(trk.sample_id.as_deref(), Some("samples/kick.wav"));
+    assert!((trk.send_a - 0.4).abs() < 1e-4);
+    assert!((trk.send_b - 0.6).abs() < 1e-4);
+    assert!(!trk.mute);
+    assert!(trk.solo);
+    assert_eq!(trk.choke_group, 2);
+    assert_eq!(trk.pattern_length, 24);
+    assert!(trk.reverse);
+    assert_eq!(trk.loop_start, 128);
+    assert_eq!(trk.loop_end, 1024);
+    assert_eq!(trk.stretch_mode, StretchMode::Wsola);
+    assert!(trk.slice_markers.contains(&512));
+    assert_eq!(
+        trk.fx_slots[0].descriptor,
+        Some(FxDescriptorId::STOCK_TAPE_DELAY)
+    );
+    assert!(trk.fx_slots[0].bypassed);
+    assert!((trk.fx_slots[0].params[0] - 0.2).abs() < 1e-4);
+    assert!((trk.fx_slots[0].params[2] - 0.8).abs() < 1e-4);
+    assert!(trk.fx_slots[0].tape_mode);
+    assert_eq!(
+        trk.fx_slots[1].descriptor,
+        Some(FxDescriptorId::STOCK_DELAY)
+    );
+    assert!(!trk.fx_slots[1].bypassed);
+    assert!((trk.fx_slots[1].params[0] - 0.1).abs() < 1e-4);
+
+    assert!((trk.adsr.attack_ms - 15.0).abs() < 1e-4);
+    assert!((trk.adsr.hold_ms - 5.0).abs() < 1e-4);
+    assert!((trk.adsr.decay_ms - 120.0).abs() < 1e-4);
+    assert!((trk.adsr.sustain - 0.7).abs() < 1e-4);
+    assert!((trk.adsr.release_ms - 80.0).abs() < 1e-4);
+    assert!((trk.adsr.curve - 0.1).abs() < 1e-4);
+
+    assert_eq!(trk.lfo.shape, LfoShape::SawUp);
+    assert!(trk.lfo.sync);
+    assert!((trk.lfo.rate_hz - 4.5).abs() < 1e-3);
+    assert_eq!(trk.lfo.sync_div, 5);
+    assert!((trk.lfo.depth - 0.65).abs() < 1e-4);
+    assert_eq!(trk.lfo.dest, LfoDest::Cutoff);
+    assert_eq!(trk.lfo.phase_deg, 270);
+
+    let pat0 = trk
+        .pattern(0)
+        .expect("legacy PatternData0 step/plock pattern");
+    assert_eq!(pat0.length, 32);
+    assert_eq!(pat0.swing_pct, Some(55));
+    let st0 = pat0.steps[0];
+    assert!(st0.active);
+    assert_eq!(st0.kind, StepKind::Accent);
+    assert_eq!(st0.velocity, 117);
+    assert_eq!(st0.probability, 75);
+    assert_eq!(st0.micro_offset, -12);
+    assert_eq!(st0.ratchet, 3);
+    assert_eq!(st0.pitch, 5);
+    assert_eq!(st0.gate_ticks, 480);
+    assert_eq!(st0.condition, TrigCondition::Ratio { num: 3, den: 4 });
+    assert!(st0.p_locks[0].is_some_and(|v| (v - 0.25).abs() < 1e-4));
+    assert!(st0.p_locks[3].is_some_and(|v| (v - 0.8).abs() < 1e-4));
+
+    let st4 = pat0.steps[4];
+    assert!(!st4.active);
+    assert_eq!(st4.kind, StepKind::Off);
+    assert_eq!(st4.velocity, 95);
+    assert_eq!(st4.probability, 50);
+    assert_eq!(st4.micro_offset, 10);
+    assert_eq!(st4.ratchet, 2);
+    assert_eq!(st4.pitch, -7);
+    assert_eq!(st4.gate_ticks, 120);
+    assert_eq!(st4.condition, TrigCondition::Fill);
+    assert!(st4.p_locks[1].is_some_and(|v| (v - 0.5).abs() < 1e-4));
+
+    assert!(pat0.motion_enabled[2]);
+    assert_eq!(pat0.motion_lanes[2][0], 0xAB);
+    assert_eq!(pat0.motion_lanes[2][63], 0xAB);
+    assert!(!pat0.motion_enabled[5]);
+
+    let pat1 = trk.pattern(1).expect("active PatternData1 pattern");
+    assert_eq!(pat1.length, 24);
+    assert!(pat1.steps[1].active);
+    assert_eq!(pat1.steps[1].velocity, 90);
+}
+
+#[test]
+fn bundle_prophet6_calibration_arranger_sections_and_xy_fx_targets_roundtrip() {
+    let base = temp_dir("bundle_cal_arr_xy");
+    let store = AtomicFs::with_checker(
+        FreeSpaceGuard::new(EMMC_MIN_FREE_BYTES),
+        Box::new(FixedFreeSpaceChecker::new(EMMC_MIN_FREE_BYTES * 8)),
+    );
+    let mut model = AppModel::new();
+    model.dispatch(Command::RecordProphet6Calibration {
+        lag_samples: 36,
+        signed_corr: -0.85,
+        polarity_ok: true,
+    });
+    let expected_cal = model.prophet6().calibration;
+    assert!(expected_cal.calibrated);
+    assert_eq!(expected_cal.measured_lag_samples, 36);
+    assert!((expected_cal.signed_correlation + 0.85).abs() < 1e-4);
+    assert!(expected_cal.inverted_polarity_ok);
+    assert_eq!(expected_cal.last_run_epoch, 1);
+
+    for _ in 0..3 {
+        model.dispatch(Command::ArrangerAddSection);
+    }
+    model.dispatch(Command::ArrangerToggleRackMask {
+        section: 0,
+        rack: RackId::from_const(0),
+    });
+    model.dispatch(Command::ArrangerToggleRackMask {
+        section: 0,
+        rack: RackId::from_const(2),
+    });
+    model.dispatch(Command::ArrangerSetSectionBars {
+        section: 0,
+        bars: 8,
+    });
+    model.dispatch(Command::ArrangerSetRackPattern {
+        section: 0,
+        rack: RackId::from_const(1),
+        pattern: 5,
+    });
+    model.dispatch(Command::ArrangerSetTempoOverride {
+        section: 0,
+        tempo_override_x100: Some(12_345),
+    });
+    model.dispatch(Command::ArrangerSetSectionBars {
+        section: 1,
+        bars: 2,
+    });
+    model.dispatch(Command::ArrangerSetRackPattern {
+        section: 1,
+        rack: RackId::from_const(3),
+        pattern: 2,
+    });
+    model.dispatch(Command::ArrangerSetTempoOverride {
+        section: 2,
+        tempo_override_x100: Some(14_000),
+    });
+    model.dispatch(Command::ArrangerSelectSection(2));
+    model.dispatch(Command::ArrangerSetPlayingSong(true));
+    model.dispatch(Command::SetXyFxMix(0.42));
+
+    let expected_sections = model.arranger().sections.clone();
+    assert_eq!(expected_sections.len(), 3);
+    assert_eq!(expected_sections[0].tempo_override_x100, Some(12_345));
+    assert_eq!(expected_sections[1].tempo_override_x100, None);
+
+    let targets = [
+        XyFxTarget::Master,
+        XyFxTarget::Rack(4),
+        XyFxTarget::SendA,
+        XyFxTarget::SendB,
+        XyFxTarget::Track { rack: 7, track: 3 },
+    ];
+    for (idx, target) in targets.iter().enumerate() {
+        model.dispatch(Command::SetXyFxTarget(*target));
+        let bundle = base.join(format!("case_{idx}.sixteen"));
+        store.save_bundle(&model, &bundle).unwrap();
+        let loaded = AtomicFs::load_bundle(&bundle).unwrap().model;
+        assert_eq!(loaded.xy_fx().target, *target);
+        assert!((loaded.xy_fx().mix - 0.42).abs() < 1e-4);
+        assert_eq!(loaded.prophet6().calibration, expected_cal);
+        assert_eq!(loaded.arranger().sections, expected_sections);
+        assert_eq!(loaded.arranger().active_section, 2);
+        assert!(loaded.arranger().playing_song);
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn preset_error_display_factory_constructor_and_enum_labels() {
+    let preset_errors = [
+        (PresetError::InvalidPath, "invalid or unsafe preset path"),
+        (
+            PresetError::SymlinkNotAllowed,
+            "symlinks are forbidden in preset store",
+        ),
+        (
+            PresetError::FileTooLarge,
+            "preset file exceeds maximum byte ceiling",
+        ),
+        (PresetError::InvalidMagic, "invalid .preset file magic"),
+        (PresetError::UnsupportedVersion(9), "schema version: 9"),
+        (
+            PresetError::InvalidField("name"),
+            "invalid or missing preset field: name",
+        ),
+        (
+            PresetError::Cbor(CborError::UnexpectedEof),
+            "preset CBOR error",
+        ),
+        (
+            PresetError::Io(std::io::ErrorKind::NotFound),
+            "preset I/O error",
+        ),
+    ];
+    for (err, needle) in preset_errors {
+        let text = err.to_string();
+        assert!(!text.is_empty());
+        assert!(
+            text.contains(needle),
+            "unexpected PresetError display: {text}"
+        );
+    }
+
+    let manual = FxFactoryPreset::new(
+        "Manual Filter",
+        "Filter",
+        FxDescriptorId::STOCK_FILTER,
+        [0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+    );
+    assert_eq!(manual.name, "Manual Filter");
+    assert_eq!(manual.family, "Filter");
+    assert_eq!(manual.descriptor, FxDescriptorId::STOCK_FILTER);
+    assert!((manual.params[5] - 0.6).abs() < 1e-6);
+    let manual_preset = manual.to_fx_preset();
+    assert_eq!(manual_preset.name, "Manual Filter");
+    assert_eq!(manual_preset.category, "Filter");
+    assert_eq!(manual_preset.descriptor, FxDescriptorId::STOCK_FILTER);
+
+    let chips = [
+        (FxCategoryChip::All, "ALL"),
+        (FxCategoryChip::Filter, "FILTER"),
+        (FxCategoryChip::Delay, "DELAY"),
+        (FxCategoryChip::Reverb, "REVERB"),
+        (FxCategoryChip::Dynamics, "DYN"),
+        (FxCategoryChip::Drive, "DRIVE"),
+        (FxCategoryChip::Mod, "MOD"),
+        (FxCategoryChip::Utility, "UTIL"),
+    ];
+    assert_eq!(chips.len(), FxCategoryChip::ALL.len());
+    for (chip, label) in chips {
+        assert_eq!(chip.label(), label);
+    }
+
+    let shapes = [
+        (LfoShape::Sine, 0u8, "SINE"),
+        (LfoShape::Triangle, 1, "TRI"),
+        (LfoShape::SawUp, 2, "SAW UP"),
+        (LfoShape::SawDown, 3, "SAW DN"),
+        (LfoShape::Square, 4, "SQUARE"),
+        (LfoShape::SampleAndHold, 5, "S&H"),
+        (LfoShape::RandomSmooth, 6, "RND SM"),
+        (LfoShape::Exponential, 7, "EXP"),
+    ];
+    for (shape, code, label) in shapes {
+        assert_eq!(shape.as_u8(), code);
+        assert_eq!(LfoShape::from_u8(code), shape);
+        assert_eq!(shape.label(), label);
+    }
+    assert_eq!(LfoShape::from_u8(99), LfoShape::Sine);
+
+    for dest in LfoDest::ALL {
+        let code = dest.as_u8();
+        assert!(code <= 9);
+        assert_eq!(LfoDest::from_u8(code), dest);
+    }
+    assert_eq!(LfoDest::from_u8(200), LfoDest::None);
+
+    let strip_modes = [
+        (TouchStripMode::Pitch, 0u8, "PITCH"),
+        (TouchStripMode::Repeat, 1, "REPEAT"),
+        (TouchStripMode::Scratch, 2, "SCRATCH"),
+        (TouchStripMode::User1, 3, "USER 1"),
+        (TouchStripMode::User2, 4, "USER 2"),
+    ];
+    for (mode, code, label) in strip_modes {
+        assert_eq!(mode.as_u8(), code);
+        assert_eq!(TouchStripMode::from_u8(code), mode);
+        assert_eq!(mode.label(), label);
+    }
+    assert_eq!(TouchStripMode::from_u8(9), TouchStripMode::Pitch);
+
+    let phases = [
+        (StorageLeasePhase::LiveMounted, "live_mounted"),
+        (StorageLeasePhase::Quiescing, "quiescing"),
+        (StorageLeasePhase::Synced, "synced"),
+        (StorageLeasePhase::Unmounted, "unmounted"),
+        (StorageLeasePhase::UsbExported, "usb_exported"),
+        (StorageLeasePhase::Reclaiming, "reclaiming"),
+        (StorageLeasePhase::Faulted, "faulted"),
+    ];
+    for (phase, token) in phases {
+        assert_eq!(phase.as_str(), token);
+        assert!(!phase.label().is_empty());
+    }
+    assert!(StorageLeasePhase::LiveMounted.is_live());
+    assert!(StorageLeasePhase::Unmounted.is_safe_to_remove());
+    assert!(StorageLeasePhase::UsbExported.is_usb_exported());
+    assert!(StorageLeasePhase::Faulted.is_faulted());
 }
 
 #[test]
