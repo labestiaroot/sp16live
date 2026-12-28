@@ -1,4 +1,5 @@
 //! Ola D: Real executable chaos/concurrency/fuzz tests for sp16-core (ZERO mocks, ZERO source-string assertions).
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -408,7 +409,7 @@ fn d1_11_pdjl_packet_adversarial_fuzz_and_flood_guard() {
 
     // 256 deterministic malformed/truncated/oversized/random packets.
     for case in 0..256u32 {
-        let len = (lcg_next(&mut rng) as usize % 1100) as usize;
+        let len = lcg_next(&mut rng) as usize % 1100;
         let mut bytes = vec![0u8; len];
         for b in &mut bytes {
             *b = (lcg_next(&mut rng) & 0xFF) as u8;

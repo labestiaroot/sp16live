@@ -1,4 +1,5 @@
 //! Domain 1 Fuzz Tests for `sp16-model` (PR #68).
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 //! Strictly executable, zero-mock, zero-source-string assertions.
 //! CBOR adversarial bit-flip/truncation/depth-bomb + Pioneer PRJ/ZIP corruption fuzzing.
 
@@ -144,7 +145,7 @@ fn d1_12_pioneer_prj_corrupt_truncated_and_traversal_fuzz() {
     ];
 
     for payload in corrupt_cases {
-        let result = decode_pioneer_binary_prj(*payload, MAX_INFLATE_BYTES);
+        let result = decode_pioneer_binary_prj(payload, MAX_INFLATE_BYTES);
         assert!(
             result.is_err(),
             "corrupt PRJ payload of len {} should yield Err, got Ok({:?})",

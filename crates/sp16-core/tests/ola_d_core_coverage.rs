@@ -1,4 +1,9 @@
-#![allow(clippy::float_cmp)]
+#![allow(
+    clippy::float_cmp,
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic
+)]
 
 use sp16_core::hardware::{DimLevel, LampFrame, LedLevel};
 use sp16_core::lamp_rules::LampSchedule;
@@ -56,7 +61,7 @@ fn params_registry_exhaustive_contract() {
     assert_eq!(LockSlot::COUNT, 46);
     assert_eq!(PARAM_SPECS.len(), ParamId::COUNT);
 
-    for idx in 0..ParamId::COUNT {
+    for (idx, spec_entry) in PARAM_SPECS.iter().enumerate().take(ParamId::COUNT) {
         let id = ParamId::from_index(idx).expect("id");
         let slot = LockSlot::from_index(idx).expect("slot");
         assert_eq!(id.index(), idx);
@@ -70,7 +75,7 @@ fn params_registry_exhaustive_contract() {
 
         let spec = param_spec(id);
         assert_eq!(spec.id, id);
-        assert_eq!(PARAM_SPECS[idx].id, id);
+        assert_eq!(spec_entry.id, id);
         assert_eq!(spec.name, id.name());
         assert!(spec.max >= spec.min);
         assert!(spec.default_val.is_finite());
@@ -83,7 +88,7 @@ fn params_registry_exhaustive_contract() {
         let clamped = clamp_param(id, spec.default_val);
         assert_eq!(clamped, spec.default_val);
         let n = normalize(id, spec.default_val);
-        assert!(n >= 0.0 && n <= 1.0);
+        assert!((0.0..=1.0).contains(&n));
         let dn = denormalize(id, n);
         // stepped/ratio params can quantize, but must remain in-range and finite
         assert!(dn.is_finite());
@@ -549,7 +554,7 @@ fn midi_nrpn_din_budget_and_track_tx_profiles() {
     assert_eq!(asm2.feed_raw(1, 99, 1), None);
     assert_eq!(asm2.feed_control_change(1, 98, 2), None);
     assert_eq!(asm2.push_cc(1, 6, 3), None);
-    assert_eq!(asm2.update_cc(1, 38, 4).is_some(), true);
+    assert!(asm2.update_cc(1, 38, 4).is_some());
     asm2.reset();
     assert_eq!(asm2.last(), None);
 
@@ -839,7 +844,7 @@ fn panel_decoders_edge_hysteresis_and_power_debounce() {
     match ev {
         Some(PadEvent::NoteOn { pad, velocity }) => {
             assert_eq!(pad, 0);
-            assert!(velocity >= 1 && velocity <= 127);
+            assert!((1..=127).contains(&velocity));
         }
         other => panic!("expected note on, got {other:?}"),
     }
