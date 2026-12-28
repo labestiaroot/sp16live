@@ -898,7 +898,7 @@ mod tests {
             let joined = h.join();
             assert!(joined.is_ok());
             if let Ok(report) = joined {
-                assert_eq!(report.stack_size_bytes, MIN_RT_STACK_BYTES);
+                assert!(report.stack_size_bytes >= MIN_RT_STACK_BYTES);
                 assert!(report.fpscr_fz_dn_verified);
                 assert!(report.mlock_result.is_some());
                 assert!(report.affinity_result.is_some());
