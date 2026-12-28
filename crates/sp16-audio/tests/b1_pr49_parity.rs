@@ -36,13 +36,11 @@ fn b1_05_pre_vs_post_fader_send_rms_when_gain_zero() {
         sample_offset: 0,
     });
     let mut post_rms = 0.0f32;
-    let mut post_tel = 0.0f32;
     for _ in 0..8 {
         let out = eng_post.process_block();
         for i in 0..BLOCK_FRAMES {
             post_rms += out.main_l[i] * out.main_l[i] + out.main_r[i] * out.main_r[i];
         }
-        post_tel = eng_post.last_telemetry().master_vu.rms_l + eng_post.last_telemetry().master_vu.rms_r;
     }
 
     let mut eng_pre = AudioEngine::new();
@@ -70,16 +68,13 @@ fn b1_05_pre_vs_post_fader_send_rms_when_gain_zero() {
         sample_offset: 0,
     });
     let mut pre_rms = 0.0f32;
-    let mut pre_tel = 0.0f32;
     for _ in 0..8 {
         let out = eng_pre.process_block();
         for i in 0..BLOCK_FRAMES {
             pre_rms += out.main_l[i] * out.main_l[i] + out.main_r[i] * out.main_r[i];
         }
-        pre_tel = eng_pre.last_telemetry().master_vu.rms_l + eng_pre.last_telemetry().master_vu.rms_r;
     }
 
-    eprintln!("PRE_RMS={} POST_RMS={} PRE_TEL={} POST_TEL={}", pre_rms, post_rms, pre_tel, post_tel);
     assert!(
         pre_rms > post_rms + 1e-6,
         "pre={} post={}",
