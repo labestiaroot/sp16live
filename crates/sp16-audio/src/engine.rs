@@ -2250,6 +2250,45 @@ impl AudioEngine {
         self.last_fx_visual = FxVisualSnapshot::empty();
     }
 
+    /// Reset transient voices, dying tails, FX tails, sidechain taps, and MIDI poly tracking
+    /// between offline stem render passes so every stem starts deterministic (off-RT only).
+    pub(crate) fn reset_offline_render_state(&mut self) {
+        self.voices.reset_all_voices();
+        self.reset_all_fx_and_tails();
+        let n_off = self
+            .note_off_scheduler
+            .drain_all(&mut self.due_note_offs_scratch);
+        self.emit_cancelled_note_offs(n_off);
+        self.midi_poly_tracker = [[[None; 4]; TRACK_COUNT]; RACK_COUNT];
+        self.trigger_scratch.fill(SeqTrigger::empty());
+        self.suppress_triggers_this_block = false;
+        for tap in self.prev_sidechain_taps.iter_mut() {
+            *tap = Block64Stereo::silent();
+        }
+        for tap in self.next_sidechain_taps.iter_mut() {
+            *tap = Block64Stereo::silent();
+        }
+        for block in self.last_rack_blocks.iter_mut() {
+            *block = Block64Stereo::silent();
+        }
+        for unit_cell in self.rack_parallel.units.iter() {
+            let mut unit = unit_cell.borrow_mut_lockfree();
+            unit.live_mods = core::array::from_fn(|_| TrackLiveModState::new());
+            unit.last_mod_eval = [ModEvalOutput::ZERO; TRACK_COUNT];
+            unit.track_l.fill(0.0);
+            unit.track_r.fill(0.0);
+            unit.mod_evals_this_block = 0;
+        }
+        for lane in self.motion_lanes.iter_mut() {
+            *lane = MotionLaneState::new();
+        }
+        self.sample_clock = 0;
+        self.blocks_processed = 0;
+        self.racks_processed_blocks = 0;
+        self.mod_eval_count = 0;
+        self.governor.reset();
+    }
+
     fn execute_global_panic(&mut self) {
         self.seq.stop();
         self.seq.arm_mute.cancel();
@@ -2669,22 +2708,35 @@ impl AudioEngine {
             }
             RtCommand::ReleaseTrack { rack, track } => {
                 self.voices.release_track(rack, track);
-                let note = self.tracks[rack.index()][track.index()].midi_base_note;
-                let slots = &mut self.midi_poly_tracker[rack.index()][track.index()];
-                if let Some(idx) = slots.iter().position(|s| *s == Some(note)) {
-                    slots[idx] = None;
+                let cfg = self.tracks[rack.index()][track.index()];
+                let mut notes = [0u8; 4];
+                let mut note_count = 0usize;
+                {
+                    let slots = &mut self.midi_poly_tracker[rack.index()][track.index()];
+                    for slot in slots.iter_mut() {
+                        if let Some(note) = slot.take() {
+                            if !notes[..note_count].contains(&note) && note_count < notes.len() {
+                                notes[note_count] = note;
+                                note_count += 1;
+                            }
+                        }
+                    }
                 }
-                let ch = self.tracks[rack.index()][track.index()].midi_channel;
-                let _ = self
-                    .clap_pool
-                    .with_slot_lockfree(ClapSlotBinding::TrackInstrument { rack, track }, |rt| {
-                        rt.note_off(note)
+                if note_count == 0 {
+                    notes[0] = cfg.midi_base_note;
+                    note_count = 1;
+                }
+                for &note in &notes[..note_count] {
+                    let _ = self.clap_pool.with_slot_lockfree(
+                        ClapSlotBinding::TrackInstrument { rack, track },
+                        |rt| rt.note_off(note),
+                    );
+                    self.emit_midi(MidiOutEvent::NoteOff {
+                        channel: cfg.midi_channel,
+                        note,
+                        sample_offset: 0,
                     });
-                self.emit_midi(MidiOutEvent::NoteOff {
-                    channel: ch,
-                    note,
-                    sample_offset: 0,
-                });
+                }
             }
             RtCommand::SetTrackGain { rack, track, gain } => {
                 self.tracks[rack.index()][track.index()].gain = clean_gain(gain, 2.0);

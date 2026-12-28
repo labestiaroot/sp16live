@@ -389,6 +389,11 @@ impl Default for SampleBank {
     }
 }
 
+/// Dedicated non-sentinel code reserved for the `(voice 63, seq 0x03FF_FFFF)` edge so the
+/// packed sequence bits are never mutated by XOR remapping. `unpack_voice_tag` restores the
+/// exact `(63, 0x03FF_FFFF)` pair from this code.
+const VOICE_TAG_EDGE_MAX: u32 = u32::MAX - 1;
+
 /// Pack `(voice_index: 0..64, trigger_seq: 26-bit)` into `NoteOffEvent::voice_tag` (`u32`),
 /// reserving `u32::MAX` as sentinel for "no specific voice".
 #[inline]
@@ -396,8 +401,7 @@ pub const fn pack_voice_tag(voice_index: usize, trigger_seq: u64) -> u32 {
     let seq_26 = (trigger_seq as u32) & 0x03FF_FFFF;
     let packed = (seq_26 << 6) | ((voice_index as u32) & 0x3F);
     if packed == u32::MAX {
-        // Avoid colliding with `u32::MAX` sentinel (1-in-67M edge).
-        packed ^ (1u32 << 6)
+        VOICE_TAG_EDGE_MAX
     } else {
         packed
     }
@@ -408,6 +412,8 @@ pub const fn pack_voice_tag(voice_index: usize, trigger_seq: u64) -> u32 {
 pub const fn unpack_voice_tag(voice_tag: u32) -> Option<(usize, u32)> {
     if voice_tag == u32::MAX {
         None
+    } else if voice_tag == VOICE_TAG_EDGE_MAX {
+        Some((63, 0x03FF_FFFF))
     } else {
         Some(((voice_tag & 0x3F) as usize, (voice_tag >> 6) & 0x03FF_FFFF))
     }
@@ -1837,6 +1843,26 @@ impl GlobalVoicePool {
                 v.fade_out_16();
                 v.env.release();
             }
+        }
+    }
+
+    /// Deterministically silence and reset all voices, stretcher bindings, and dying tails
+    /// (used between offline stem render passes; zero heap allocations).
+    pub fn reset_all_voices(&mut self) {
+        for (i, v) in self.voices.iter_mut().enumerate() {
+            self.stretchers.release_voice(i);
+            v.sampler.stop();
+            v.env.reset();
+            v.active = false;
+            v.streaming_from_disk = false;
+            v.stretch_mode = StretchMode::Off;
+            v.stretch_slot = None;
+            v.fade_out_16_rem = 0;
+            v.last_out_l = 0.0;
+            v.last_out_r = 0.0;
+        }
+        for t in &mut self.dying_tails {
+            *t = DyingVoiceTail::empty();
         }
     }
 

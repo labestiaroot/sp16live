@@ -375,24 +375,84 @@ impl<T: ForkJoinTask> ForkJoinPool<T> {
             };
         }
 
-        // If the worker is still finishing an earlier stalled generation, never overwrite its slot;
-        // execute all racks cleanly inline on Core 3 and account for the fallback.
-        if self.shared.worker_busy.load(Ordering::Acquire) {
-            let upper_len = count - (count / 2);
+        // Never reuse the worker slot until the previous generation has published completion
+        // (`worker_done_gen == job_gen`) AND the worker has cleared `worker_busy` (worker stores
+        // done_gen before clearing busy). Wait safely for the active generation within the bounded
+        // stall budget; if Core 1 is still busy past that budget, execute ONLY racks that are
+        // provably not in-flight on Core 1 so Core 3 and Core 1 never touch the same rack.
+        let active_gen = self.shared.job_gen.load(Ordering::Acquire);
+        let mut worker_idle = !self.shared.worker_busy.load(Ordering::Acquire)
+            && self.shared.worker_done_gen.load(Ordering::Acquire) == active_gen;
+        if !worker_idle {
+            let stall_budget =
+                Duration::from_micros(self.shared.worker_stall_timeout_us.load(Ordering::Acquire));
+            let wait_t0 = Instant::now();
+            loop {
+                worker_idle = !self.shared.worker_busy.load(Ordering::Acquire)
+                    && self.shared.worker_done_gen.load(Ordering::Acquire) == active_gen;
+                if worker_idle || wait_t0.elapsed() >= stall_budget {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+        }
+        if !worker_idle {
+            let upper_len = self
+                .shared
+                .slot
+                .upper_len
+                .load(Ordering::Acquire)
+                .min(RACK_COUNT);
+            let mut skipped_mask = 0u16;
+            for k in 0..upper_len {
+                let rack = self.shared.slot.upper_racks[k].load(Ordering::Relaxed);
+                if usize::from(rack) >= RACK_COUNT {
+                    continue;
+                }
+                let bit = 1u16 << rack;
+                let state = self.shared.slot.item_states[k].load(Ordering::Acquire);
+                if state == ITEM_DONE {
+                    continue;
+                }
+                if state == ITEM_PENDING
+                    && self.shared.slot.item_states[k]
+                        .compare_exchange(
+                            ITEM_PENDING,
+                            ITEM_CLAIMED_INLINE,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                {
+                    continue;
+                }
+                skipped_mask |= bit;
+            }
+            let mut inline_processed = 0u32;
+            let mut worker_owned = 0u32;
             for &rack in &active_racks[..count] {
-                self.shared.task.execute_rack(rack, false);
+                if usize::from(rack) >= RACK_COUNT {
+                    continue;
+                }
+                if (skipped_mask & (1u16 << rack)) != 0 {
+                    worker_owned += 1;
+                } else {
+                    self.shared.task.execute_rack(rack, false);
+                    inline_processed += 1;
+                }
             }
             self.shared.fallback_count.fetch_add(1, Ordering::Relaxed);
             self.shared
                 .inline_fallback_items
-                .fetch_add(upper_len as u64, Ordering::Relaxed);
+                .fetch_add(u64::from(inline_processed), Ordering::Relaxed);
             return ForkJoinDispatchReport {
                 active_racks: count as u32,
-                inline_processed: count as u32,
-                worker_processed: 0,
+                inline_processed,
+                worker_processed: worker_owned,
                 woke_worker: false,
                 fallback_triggered: true,
-                worker_stalled: self.shared.worker_stalled.load(Ordering::Acquire),
+                worker_stalled: self.shared.worker_stalled.load(Ordering::Acquire)
+                    || worker_owned > 0,
             };
         }
 
@@ -559,11 +619,15 @@ fn worker_loop<T: ForkJoinTask>(shared: &ForkJoinShared<T>) {
             }
         }
 
-        let upper_len = shared
-            .slot
-            .upper_len
-            .load(Ordering::Acquire)
-            .min(RACK_COUNT);
+        let upper_len = if shared.slot.active_gen.load(Ordering::Acquire) == target_gen {
+            shared
+                .slot
+                .upper_len
+                .load(Ordering::Acquire)
+                .min(RACK_COUNT)
+        } else {
+            0
+        };
         let mut completed_here = 0u64;
         for k in 0..upper_len {
             if shared.slot.item_states[k]
@@ -588,10 +652,11 @@ fn worker_loop<T: ForkJoinTask>(shared: &ForkJoinShared<T>) {
                 .fetch_add(completed_here, Ordering::Relaxed);
         }
 
-        // Clear `worker_stalled` and `worker_busy` BEFORE publishing `worker_done_gen` so Core 3's
-        // Acquire load of `worker_done_gen == gen` happens-after `worker_busy == false`.
+        // Publish `worker_done_gen` BEFORE clearing `worker_busy=false`, so Core 3 can never
+        // observe a stale completion paired with a reused slot, and guard slot reuse on both
+        // `worker_done_gen == job_gen` and `worker_busy == false`.
         shared.worker_stalled.store(false, Ordering::Release);
-        shared.worker_busy.store(false, Ordering::Release);
         shared.worker_done_gen.store(target_gen, Ordering::Release);
+        shared.worker_busy.store(false, Ordering::Release);
     }
 }
