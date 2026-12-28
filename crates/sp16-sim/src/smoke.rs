@@ -624,20 +624,37 @@ pub(crate) fn verify_plan_invariants(plan: &RenderPlan, expect_header: bool) -> 
     }
 
     for cmd in &plan.commands {
-        if let DrawCmd::TextLabel { size, rect, .. } = cmd {
-            if size.px() < MIN_FONT_PX {
-                return Err(format!(
-                    "font size {} px below 13 px minimum on {:?}",
-                    size.px(),
-                    plan.active_screen
-                ));
+        match cmd {
+            DrawCmd::TextLabel { size, rect, .. } => {
+                if size.px() < MIN_FONT_PX {
+                    return Err(format!(
+                        "font size {} px below 13 px minimum on {:?}",
+                        size.px(),
+                        plan.active_screen
+                    ));
+                }
+                if rect.clamp_to_screen() != *rect {
+                    return Err(format!(
+                        "text label {:?} escaped 800x480 on {:?}",
+                        rect, plan.active_screen
+                    ));
+                }
             }
-            if rect.clamp_to_screen() != *rect {
-                return Err(format!(
-                    "text label {:?} escaped 800x480 on {:?}",
-                    rect, plan.active_screen
-                ));
+            DrawCmd::StyledText { rect, .. } => {
+                if rect.is_empty() {
+                    return Err(format!(
+                        "styled text {:?} has zero size on {:?}",
+                        rect, plan.active_screen
+                    ));
+                }
+                if rect.clamp_to_screen() != *rect {
+                    return Err(format!(
+                        "styled text {:?} escaped 800x480 on {:?}",
+                        rect, plan.active_screen
+                    ));
+                }
             }
+            _ => {}
         }
     }
 
@@ -1091,7 +1108,7 @@ fn run_wf03(out_dir: &Path, captured: &mut Vec<(String, Vec<u8>)>) -> Result<(),
         verify_plan_invariants(&plan, true)?;
         if expected_screen == ScreenId::Arranger {
             for cmd in &plan.commands {
-                if let DrawCmd::TextLabel { text, .. } = cmd {
+                if let DrawCmd::TextLabel { text, .. } | DrawCmd::StyledText { text, .. } = cmd {
                     if text.contains("0x") || text.contains("0X") {
                         return Err("WF-03: Arranger rendered raw uint16 hex string".to_owned());
                     }

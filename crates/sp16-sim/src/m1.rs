@@ -25,7 +25,8 @@ use sp16_render::{
     DamageTracker, HeadlessRenderer, RendererBackend, SoftwareRasterizer, FRAMEBUFFER_BYTES,
 };
 use sp16_ui::{
-    update, view_with_telemetry, DrawCmd, RenderPlan, TelemetrySnapshot, UiMsg, HEADER_H, SCREEN_W,
+    update, view_with_telemetry, DrawCmd, FxVisualSnapshot as UiFxVisualSnapshot, RenderPlan,
+    TelemetrySnapshot, UiMsg, HEADER_H, SCREEN_W,
 };
 
 use crate::smoke::{verify_plan_invariants, verify_png_bytes};
@@ -194,7 +195,36 @@ pub fn telemetry_from_rt(rt: &RtTelemetry) -> TelemetrySnapshot {
     snap.dsp_load_pct = rt.dsp_load_pct.clamp(0.0, 100.0).round() as u8;
     snap.eq_spectrum = rt.last_eq_spectrum;
     snap.detected_input_bpm = rt.detected_input_bpm;
+    let fv = &rt.focused_fx_visual;
+    snap.fx_visual = UiFxVisualSnapshot {
+        input_level: rt_db_to_unit_level(fv.comp_in_db),
+        output_level: rt_db_to_unit_level(fv.comp_out_db),
+        gain_reduction_db: if fv.comp_gr_db.is_finite() {
+            fv.comp_gr_db.clamp(0.0, 24.0)
+        } else {
+            0.0
+        },
+        lfo_phase_01: if fv.lfo_phase.is_finite() {
+            fv.lfo_phase.clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+        stereo_corr: if fv.stereo_correlation.is_finite() {
+            fv.stereo_correlation.clamp(-1.0, 1.0)
+        } else {
+            0.85
+        },
+        sidechain_env: (fv.comp_gr_db.max(0.0) / 24.0).clamp(0.0, 1.0),
+    };
     snap
+}
+
+#[inline]
+fn rt_db_to_unit_level(db: f32) -> f32 {
+    if !db.is_finite() || db <= -60.0 {
+        return 0.0;
+    }
+    ((db + 60.0) / 60.0).clamp(0.0, 1.0)
 }
 
 pub(crate) fn make_sine_sample(

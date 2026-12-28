@@ -19,12 +19,13 @@ use sp16_audio::{
     WavBitDepth,
 };
 use sp16_core::{
-    BudgetPool, FxSlotId, FxSlotTarget as CoreFxSlotTarget, MemoryBudget, RackId, RackLayer,
-    ScreenId, TouchPoint, TrackId,
+    BudgetPool, FxSlotId, FxSlotTarget as CoreFxSlotTarget, MemoryBudget, PatternId, RackId,
+    RackLayer, ScreenId, StepIdx, TouchPoint, TrackId, RACK_COUNT,
 };
 use sp16_dsp::{
-    peak_abs, scrub_f32, FxProcessor, MasterLimiterFx, PvocStretcher, ScratchScrubber, StockFxKind,
-    StudioFxKind, TempoDivision, WsolaStretcher, BLOCK_FRAMES, SAMPLE_RATE_F32, SAMPLE_RATE_HZ,
+    peak_abs, scrub_f32, FxParams, FxProcessor, MasterLimiterFx, PvocStretcher, ScratchScrubber,
+    StockFxKind, StudioFxKind, TempoDivision, WsolaStretcher, BLOCK_FRAMES, SAMPLE_RATE_F32,
+    SAMPLE_RATE_HZ,
 };
 use sp16_model::{
     AppModel, BrowserEntry, Command, FxDescriptorId, FxSlotTarget as ModelFxSlotTarget, StepData,
@@ -32,8 +33,8 @@ use sp16_model::{
 };
 use sp16_render::FrameDiff;
 use sp16_seq::{
-    euclidean_mask, ArrangerRtSection, ArrangerRtState, ChordType, PatternData, ScaleEngine,
-    ScaleKind, StepEvent,
+    euclidean_mask, ArrangerRtSection, ChordType, PatternData, ScaleEngine, ScaleKind, StepEvent,
+    TrigCondition as SeqTrigCondition,
 };
 use sp16_ui::{
     update_ui, view_ui, DragKind, HomeViewMode, KeyboardTarget, MixerViewMode, SeqSubmode,
@@ -310,7 +311,6 @@ fn run_wf20(
     let mut engine = AudioEngine::new();
     let r1 = RackId::from_const(0);
     let t1 = TrackId::from_const(0);
-    let t2 = TrackId::from_const(1);
 
     // Rich harmonic source for stretch & visualizer audio.
     let mut harmonic = Vec::with_capacity(8_192);
@@ -397,6 +397,13 @@ fn run_wf20(
             StudioFxKind::Compressor,
         )
         .map_err(|e| format!("WF-20: assign StudioComp: {e:?}"))?;
+    let comp_target = CoreFxSlotTarget::Track {
+        rack: r1,
+        track: t1,
+        slot: FxSlotId::from_const(1),
+    };
+    let _ = engine.set_fx_params(comp_target, FxParams([0.10, 0.90, 0.02, 0.10, 0.0, 1.0]));
+    engine.apply_command(RtCommand::SetFocusedFxTarget(comp_target));
 
     for (idx, kind) in [
         StockFxKind::Flanger,
@@ -420,6 +427,16 @@ fn run_wf20(
             .assign_fx(fx_tgt, kind)
             .map_err(|e| format!("WF-20: assign flagship {kind:?}: {e:?}"))?;
         let _ = engine.set_fx_tempo_sync(fx_tgt, true, TempoDivision::Eighth);
+        engine
+            .load_track_sample_mono(r1, trk, &harmonic)
+            .map_err(|e| format!("WF-20: load flagship track {trk:?}: {e:?}"))?;
+        engine.apply_command(RtCommand::TriggerTrack {
+            rack: r1,
+            track: trk,
+            velocity: 127,
+            pitch_semitones: 0,
+            sample_offset: 0,
+        });
     }
 
     engine.apply_command(RtCommand::TriggerTrack {
@@ -429,11 +446,20 @@ fn run_wf20(
         pitch_semitones: 0,
         sample_offset: 0,
     });
-    for blk in 0..8usize {
+    let mut processed_peak = 0.0f32;
+    for blk in 0..40usize {
         let out = engine.process_block_with_elapsed_us(320.0);
         check_block_output_clean(out, &format!("WF-20 engine block {blk}"))?;
+        let peak = peak_abs(&out.main_l).max(peak_abs(&out.main_r));
+        if peak > processed_peak {
+            processed_peak = peak;
+        }
     }
-    let _ = t2;
+    if processed_peak <= 0.01 {
+        return Err(format!(
+            "WF-20: flagship FX engine render was silent (peak={processed_peak:.5})"
+        ));
+    }
 
     // 3. Mirror StudioEq (FX1) + StudioComp (FX2) into AppModel and capture all 3 crisp PNGs!
     model.dispatch(Command::SetTrackSample {
@@ -485,10 +511,18 @@ fn run_wf20(
         value: 0.78,
     });
 
-    let mut live_tel = telemetry_from_rt(engine.last_telemetry());
-    live_tel.fx_visual.gain_reduction_db = 5.4;
-    live_tel.fx_visual.input_level = 0.78;
-    live_tel.fx_visual.output_level = 0.56;
+    let live_tel = telemetry_from_rt(engine.last_telemetry());
+    if live_tel.fx_visual.gain_reduction_db <= 0.05
+        || live_tel.fx_visual.input_level <= 0.0
+        || live_tel.fx_visual.output_level <= 0.0
+    {
+        return Err(format!(
+            "WF-20: real compressor telemetry missing (gr={:.3}dB in={:.3} out={:.3})",
+            live_tel.fx_visual.gain_reduction_db,
+            live_tel.fx_visual.input_level,
+            live_tel.fx_visual.output_level
+        ));
+    }
 
     let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::TrackView));
     let _ = update_ui(&mut model, &mut ui, UiMsg::SelectTrackFxSlot(0));
@@ -562,52 +596,89 @@ fn run_wf21(
         ));
     }
 
-    let mut arr_rt = ArrangerRtState::new();
-    let _ = arr_rt.push_section(ArrangerRtSection::with_config(
-        1,
-        1,
-        0x0001,
-        [0; 16],
-        Some(12_800),
-    ));
-    let _ = arr_rt.push_section(ArrangerRtSection::with_config(
-        1,
-        1,
-        0x0003,
-        [1; 16],
-        Some(13_200),
-    ));
-    let _ = arr_rt.start_from_section(0, 0x0001, 12_000);
-    let _ = arr_rt.advance_bar();
-    if arr_rt.current_section != 1 {
-        return Err("WF-21: ArrangerRtState did not advance to section 1".to_owned());
-    }
-
     // Build rich PatternData with Euclidean steps, P-Locks, and Motion lane curve!
-    let mut pat = PatternData::new();
-    pat.set_length_steps(16);
+    let mut pat0 = PatternData::new();
+    pat0.set_length_steps(16);
     for step_idx in 0..16u8 {
         if ((euclid >> step_idx) & 1) != 0 {
             let mut ev = StepEvent::trigger(115);
             ev.set_pitch_semitones(if step_idx % 4 == 0 { 0 } else { 7 });
             let _ = ev.set_plock(0, 0.35 + (step_idx as f32) * 0.03);
-            pat.steps[usize::from(step_idx)] = ev;
+            pat0.steps[usize::from(step_idx)] = ev;
         }
         let motion_val = ((step_idx as f32 / 15.0) * 200.0 + 30.0).round() as u8;
-        let _ = pat.set_motion(0, sp16_core::StepIdx::clamped(step_idx), motion_val);
+        let _ = pat0.set_motion(0, StepIdx::clamped(step_idx), motion_val);
     }
+
+    // Distinct section-1 pattern so arranger transitions are audible in the rendered WAV.
+    let mut pat1 = PatternData::new();
+    pat1.set_length_steps(16);
+    for step_idx in 0..16u8 {
+        if step_idx % 4 == 0 {
+            let mut ev = StepEvent::trigger(122);
+            ev.set_pitch_semitones(12);
+            let _ = ev.set_plock(0, 0.80);
+            pat1.steps[usize::from(step_idx)] = ev;
+        }
+    }
+
+    let active_steps: Vec<u8> = (0..16u8).filter(|&s| ((euclid >> s) & 1) != 0).collect();
+    if active_steps.len() < 2 {
+        return Err("WF-21: expected at least 2 Euclidean active steps".to_owned());
+    }
+    let cond_step_a = active_steps[0];
+    let cond_step_b = *active_steps
+        .last()
+        .ok_or_else(|| "WF-21: missing conditional step".to_owned())?;
 
     let kick = make_sine_sample(140.0, 3_072, 0.65, 24);
     engine
         .load_track_sample_mono(r1, t1, &kick)
         .map_err(|e| format!("WF-21: load kick: {e:?}"))?;
-    engine.set_pattern_data(r1, t1, pat);
-    engine.apply_command(RtCommand::SetBpmX100(12_800));
-    engine.apply_command(RtCommand::Play);
+    engine.set_pattern_data_for(r1, t1, PatternId::from_const(0), pat0);
+    engine.set_pattern_data_for(r1, t1, PatternId::from_const(1), pat1);
+
+    // Drive trig conditions through AudioEngine's own RtCommand queue.
+    for (step, condition) in [
+        (cond_step_a, SeqTrigCondition::Ratio(1, 2)),
+        (cond_step_b, SeqTrigCondition::Ratio(2, 2)),
+    ] {
+        let mut ev = engine.pattern_data(r1, t1).steps[usize::from(step)];
+        ev.set_condition(condition);
+        engine.apply_command(RtCommand::SetStepEvent {
+            rack: r1,
+            track: t1,
+            step: StepIdx::clamped(step),
+            event: ev,
+        });
+    }
+    if engine.pattern_data(r1, t1).steps[usize::from(cond_step_a)].condition
+        != (SeqTrigCondition::Ratio(1, 2))
+        || engine.pattern_data(r1, t1).steps[usize::from(cond_step_b)].condition
+            != (SeqTrigCondition::Ratio(2, 2))
+    {
+        return Err("WF-21: RtCommand::SetStepEvent did not apply TrigCondition::Ratio".to_owned());
+    }
+
+    // Real AudioEngine Song Arranger RT progression (section 0 -> section 1 -> loop):
+    // section 0 = 2 bars P0 @ 240 BPM, section 1 = 1 bar P1 @ 280 BPM.
+    let mut pats0 = [0u8; RACK_COUNT];
+    pats0[0] = 0;
+    let mut pats1 = [0u8; RACK_COUNT];
+    pats1[0] = 1;
+    let sections = [
+        ArrangerRtSection::with_config(2, 1, 0x0001, pats0, Some(24_000)),
+        ArrangerRtSection::with_config(1, 1, 0x0001, pats1, Some(28_000)),
+    ];
+    engine.sync_arranger_sections(&sections);
+    engine.apply_command(RtCommand::SetArrangerLoop(true));
+    engine.apply_command(RtCommand::StartSongFromSection(0));
 
     // Also fire all 4 chord voices onto track 0 for harmonic fullness.
-    let mut seq_audio = Vec::with_capacity(220 * BLOCK_FRAMES * 2);
-    for blk in 0..220usize {
+    let mut seq_audio = Vec::with_capacity(2_200 * BLOCK_FRAMES * 2);
+    let mut section_peak = [0.0f32; 2];
+    let mut saw_section = [false; 2];
+    for blk in 0..2_200usize {
         if blk == 0 {
             for &midi_note in &chord.midi_notes[..usize::from(chord.len)] {
                 let pitch = (i16::from(midi_note) - 60).clamp(-24, 24) as i8;
@@ -622,7 +693,27 @@ fn run_wf21(
         }
         let out = engine.process_block_with_elapsed_us(320.0);
         check_block_output_clean(out, &format!("WF-21 block {blk}"))?;
+        let peak = peak_abs(&out.main_l).max(peak_abs(&out.main_r));
         append_block_main_stereo(out, &mut seq_audio);
+        if let Some(sec) = engine.last_telemetry().arranger_section {
+            let idx = usize::from(sec);
+            if idx < 2 {
+                saw_section[idx] = true;
+                if peak > section_peak[idx] {
+                    section_peak[idx] = peak;
+                }
+            }
+        }
+    }
+    if !saw_section[0] || !saw_section[1] {
+        return Err(format!(
+            "WF-21: AudioEngine arranger did not traverse sections 0->1 (saw={saw_section:?})"
+        ));
+    }
+    if section_peak[0] <= 0.01 || section_peak[1] <= 0.01 {
+        return Err(format!(
+            "WF-21: arranger sections rendered silent audio (peaks={section_peak:?})"
+        ));
     }
     let wav_rep = write_and_verify_wav(out_dir, "wf21-seq-arranger.wav", &seq_audio, 0.05)?;
 
