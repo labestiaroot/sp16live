@@ -12039,3 +12039,7 @@ mod pr33_regression_tests {
         assert_eq!(parse_fib_trie_local_ipv4(subnet_only), None);
     }
 }
+
+#[cfg(test)]
+#[path = "ola_d_live_coverage.rs"]
+mod ola_d_live_coverage;

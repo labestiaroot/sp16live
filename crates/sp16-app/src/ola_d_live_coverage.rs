@@ -1,0 +1,1167 @@
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+use super::*;
+use std::collections::BTreeMap;
+use std::sync::atomic::AtomicU32;
+use std::sync::mpsc;
+
+fn tmp_dir(tag: &str) -> std::path::PathBuf {
+    let p = std::env::temp_dir().join(format!("sp16_live_cov_{tag}_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&p);
+    p
+}
+
+#[derive(Default)]
+struct FakeStorageBackend {
+    usb_host: bool,
+    sync_ok: bool,
+    remount_ro_ok: bool,
+    remount_rw_ok: bool,
+    unmount_ok: bool,
+    bind_ok: bool,
+    disable_ok: bool,
+    sync_calls: u32,
+    ro_calls: u32,
+    rw_calls: u32,
+    unmount_calls: u32,
+    bind_calls: u32,
+    disable_calls: u32,
+}
+
+impl sp16_model::StorageOsBackend for FakeStorageBackend {
+    fn is_usb_host_configured(&self) -> bool {
+        self.usb_host
+    }
+    fn sync_all(&mut self) -> Result<(), sp16_model::StorageLeaseError> {
+        self.sync_calls += 1;
+        if self.sync_ok {
+            Ok(())
+        } else {
+            Err(sp16_model::StorageLeaseError::BackendIo("sync".to_string()))
+        }
+    }
+    fn remount_readonly(
+        &mut self,
+        _mount_point: &str,
+    ) -> Result<(), sp16_model::StorageLeaseError> {
+        self.ro_calls += 1;
+        if self.remount_ro_ok {
+            Ok(())
+        } else {
+            Err(sp16_model::StorageLeaseError::BackendIo("ro".to_string()))
+        }
+    }
+    fn remount_readwrite(
+        &mut self,
+        _mount_point: &str,
+    ) -> Result<(), sp16_model::StorageLeaseError> {
+        self.rw_calls += 1;
+        if self.remount_rw_ok {
+            Ok(())
+        } else {
+            Err(sp16_model::StorageLeaseError::BackendIo("rw".to_string()))
+        }
+    }
+    fn unmount(
+        &mut self,
+        _mount_point: &str,
+        _flags: StorageUnmountFlags,
+    ) -> Result<(), sp16_model::StorageLeaseError> {
+        self.unmount_calls += 1;
+        if self.unmount_ok {
+            Ok(())
+        } else {
+            Err(sp16_model::StorageLeaseError::BackendIo(
+                "umount".to_string(),
+            ))
+        }
+    }
+    fn bind_usb_lun(
+        &mut self,
+        _target: &sp16_model::StorageExportTarget,
+    ) -> Result<(), sp16_model::StorageLeaseError> {
+        self.bind_calls += 1;
+        if self.bind_ok {
+            Ok(())
+        } else {
+            Err(sp16_model::StorageLeaseError::BackendIo("bind".to_string()))
+        }
+    }
+    fn unbind_usb_lun(&mut self) -> Result<(), sp16_model::StorageLeaseError> {
+        self.disable_calls += 1;
+        if self.disable_ok {
+            Ok(())
+        } else {
+            Err(sp16_model::StorageLeaseError::BackendIo(
+                "unbind".to_string(),
+            ))
+        }
+    }
+}
+
+fn fake_backend(ok: bool, usb_host: bool) -> FakeStorageBackend {
+    FakeStorageBackend {
+        usb_host,
+        sync_ok: ok,
+        remount_ro_ok: ok,
+        remount_rw_ok: ok,
+        unmount_ok: ok,
+        bind_ok: ok,
+        disable_ok: ok,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn map_fx_descriptor_covers_stock_studio_plugin_and_unknown() {
+    use FxDescriptorId as D;
+    let stock = [
+        (D::STOCK_FILTER, StockFxKind::Filter),
+        (D::STOCK_FORMANT_FILTER, StockFxKind::Filter),
+        (D::STOCK_DELAY, StockFxKind::Delay),
+        (D::STOCK_TAPE_ECHO, StockFxKind::Delay),
+        (D::STOCK_REVERB, StockFxKind::Reverb),
+        (D::STOCK_SHIMMER_REVERB, StockFxKind::Reverb),
+        (D::STOCK_DRIVE, StockFxKind::Drive),
+        (D::STOCK_BITCRUSHER, StockFxKind::Bitcrusher),
+        (D::STOCK_LOFI_VINYL, StockFxKind::Bitcrusher),
+        (D::STOCK_CHORUS, StockFxKind::Chorus),
+        (D::STOCK_STEREO_WIDTH, StockFxKind::StereoWidth),
+        (D::STOCK_MID_SIDE_EQ, StockFxKind::StereoWidth),
+        (D::STOCK_PHASER, StockFxKind::Phaser),
+        (D::STOCK_FLANGER, StockFxKind::Flanger),
+        (D::STOCK_RING_MOD, StockFxKind::VintagePitch),
+        (D::STOCK_TREMOLO, StockFxKind::AutoFilter),
+        (D::STOCK_ISOLATOR, StockFxKind::Utility),
+        (D::STOCK_LIMITER, StockFxKind::MasterLimiter),
+        (D::STOCK_TRANSIENT_SHAPER, StockFxKind::MasterLimiter),
+        (D::STOCK_MULTIBAND_COMP, StockFxKind::MasterLimiter),
+    ];
+    for (id, kind) in stock {
+        assert_eq!(map_fx_descriptor(id), Some(MappedFxKind::Stock(kind)));
+    }
+    let studio = [
+        (D::STUDIO_EQ, StudioFxKind::Eq),
+        (D::STUDIO_MID_SIDE_EQ, StudioFxKind::Eq),
+        (D::STUDIO_COMP, StudioFxKind::Compressor),
+        (D::STUDIO_TRANSIENT_SHAPER, StudioFxKind::Compressor),
+        (D::STUDIO_MULTIBAND_COMP, StudioFxKind::Compressor),
+        (D::STUDIO_DUCKER, StudioFxKind::Ducker),
+        (D::STUDIO_MULTI_DELAY, StudioFxKind::MultiDelay),
+        (D::STUDIO_TAPE_ECHO, StudioFxKind::MultiDelay),
+        (D::STUDIO_REVERB, StudioFxKind::MultiReverb),
+        (D::STUDIO_SHIMMER_REVERB, StudioFxKind::MultiReverb),
+        (D::STUDIO_SATURATOR, StudioFxKind::Saturator),
+        (D::STUDIO_FORMANT_FILTER, StudioFxKind::Saturator),
+    ];
+    for (id, kind) in studio {
+        assert_eq!(map_fx_descriptor(id), Some(MappedFxKind::Studio(kind)));
+    }
+    assert_eq!(
+        map_fx_descriptor(D::STUDIO_LIMITER),
+        Some(MappedFxKind::Stock(StockFxKind::MasterLimiter))
+    );
+    let plugin = D(D::PLUGIN_ID_BASE);
+    assert_eq!(
+        map_fx_descriptor(plugin),
+        Some(MappedFxKind::Plugin(plugin))
+    );
+    assert_eq!(map_fx_descriptor(D(0x0FFF)), None);
+}
+
+#[test]
+fn converters_cover_all_enum_variants() {
+    assert_eq!(
+        convert_output_route(ModelOutputRoute::Main),
+        AudioOutputRoute::Main
+    );
+    assert_eq!(
+        convert_output_route(ModelOutputRoute::Out12),
+        AudioOutputRoute::Out12
+    );
+    assert_eq!(
+        convert_output_route(ModelOutputRoute::Out34),
+        AudioOutputRoute::Out34
+    );
+    assert_eq!(
+        convert_output_route(ModelOutputRoute::Out56),
+        AudioOutputRoute::Out56
+    );
+    assert_eq!(
+        convert_output_route(ModelOutputRoute::Out78),
+        AudioOutputRoute::Out78
+    );
+    assert_eq!(
+        convert_output_route(ModelOutputRoute::Cue),
+        AudioOutputRoute::Cue
+    );
+
+    assert_eq!(
+        convert_prophet6_owner(ModelProphet6Owner::None),
+        AudioProphet6Owner::None
+    );
+    assert_eq!(
+        convert_prophet6_owner(ModelProphet6Owner::Master),
+        AudioProphet6Owner::Master
+    );
+    assert_eq!(
+        convert_prophet6_owner(ModelProphet6Owner::Rack(RackId::from_const(1))),
+        AudioProphet6Owner::Rack(RackId::from_const(1))
+    );
+    let tr = (RackId::from_const(0), TrackId::from_const(2));
+    assert_eq!(
+        convert_prophet6_owner(ModelProphet6Owner::Track(tr.0, tr.1)),
+        AudioProphet6Owner::Track(tr.0, tr.1)
+    );
+
+    assert_eq!(convert_lfo_shape(ModelLfoShape::Sine), DspLfoShape::Sine);
+    assert_eq!(
+        convert_lfo_shape(ModelLfoShape::Triangle),
+        DspLfoShape::Triangle
+    );
+    assert_eq!(convert_lfo_shape(ModelLfoShape::SawUp), DspLfoShape::Saw);
+    assert_eq!(
+        convert_lfo_shape(ModelLfoShape::SawDown),
+        DspLfoShape::SawDown
+    );
+    assert_eq!(
+        convert_lfo_shape(ModelLfoShape::Square),
+        DspLfoShape::Square
+    );
+    assert_eq!(
+        convert_lfo_shape(ModelLfoShape::SampleAndHold),
+        DspLfoShape::SampleHold
+    );
+    assert_eq!(
+        convert_lfo_shape(ModelLfoShape::RandomSmooth),
+        DspLfoShape::SampleHold
+    );
+    assert_eq!(
+        convert_lfo_shape(ModelLfoShape::Exponential),
+        DspLfoShape::Pulse25
+    );
+
+    assert_eq!(convert_lfo_mode(ModelLfoMode::Free), DspLfoMode::Free);
+    assert_eq!(convert_lfo_mode(ModelLfoMode::Sync), DspLfoMode::Free);
+    assert_eq!(convert_lfo_mode(ModelLfoMode::Trigger), DspLfoMode::Trigger);
+    assert_eq!(convert_lfo_mode(ModelLfoMode::OneShot), DspLfoMode::OneShot);
+
+    assert_eq!(convert_mod_source(ModelModSource::Lfo1), DspModSource::Lfo1);
+    assert_eq!(
+        convert_mod_source(ModelModSource::Env1),
+        DspModSource::Ahdsr
+    );
+    assert_eq!(
+        convert_mod_source(ModelModSource::Velocity),
+        DspModSource::Velocity
+    );
+    assert_eq!(
+        convert_mod_source(ModelModSource::TouchStrip),
+        DspModSource::TouchStrip
+    );
+    assert_eq!(
+        convert_mod_source(ModelModSource::Aftertouch),
+        DspModSource::Macro1
+    );
+    assert_eq!(
+        convert_mod_source(ModelModSource::ModWheel),
+        DspModSource::Macro1
+    );
+    assert_eq!(
+        convert_mod_source(ModelModSource::KeyTrack),
+        DspModSource::Macro2
+    );
+    assert_eq!(
+        convert_mod_source(ModelModSource::Random),
+        DspModSource::Macro2
+    );
+
+    assert_eq!(convert_mod_dest(LfoDest::None), None);
+    assert_eq!(convert_mod_dest(LfoDest::Pitch), Some(ModDest::Pitch));
+    assert_eq!(convert_mod_dest(LfoDest::Cutoff), Some(ModDest::Cutoff));
+    assert_eq!(
+        convert_mod_dest(LfoDest::Resonance),
+        Some(ModDest::Resonance)
+    );
+    assert_eq!(convert_mod_dest(LfoDest::Volume), Some(ModDest::Level));
+    assert_eq!(convert_mod_dest(LfoDest::Pan), Some(ModDest::Pan));
+    assert_eq!(convert_mod_dest(LfoDest::SendA), Some(ModDest::SendA));
+    assert_eq!(convert_mod_dest(LfoDest::SendB), Some(ModDest::SendB));
+    assert_eq!(
+        convert_mod_dest(LfoDest::SampleStart),
+        Some(ModDest::FxParam(0))
+    );
+    assert_eq!(
+        convert_mod_dest(LfoDest::Fx1Param1),
+        Some(ModDest::FxParam(0))
+    );
+
+    assert_eq!(
+        convert_stretch_mode(ModelStretchMode::Off),
+        AudioStretchMode::Off
+    );
+    assert_eq!(
+        convert_stretch_mode(ModelStretchMode::Wsola),
+        AudioStretchMode::Wsola
+    );
+    assert_eq!(
+        convert_stretch_mode(ModelStretchMode::Pvoc),
+        AudioStretchMode::Pvoc
+    );
+    assert_eq!(
+        convert_stretch_mode(ModelStretchMode::MasterTempo),
+        AudioStretchMode::MasterTempo
+    );
+
+    assert_eq!(
+        convert_scale_kind(ScaleType::Chromatic),
+        ScaleKind::Chromatic
+    );
+    assert_eq!(convert_scale_kind(ScaleType::Major), ScaleKind::Major);
+    assert_eq!(
+        convert_scale_kind(ScaleType::Minor),
+        ScaleKind::NaturalMinor
+    );
+    assert_eq!(
+        convert_scale_kind(ScaleType::HarmonicMinor),
+        ScaleKind::HarmonicMinor
+    );
+    assert_eq!(
+        convert_scale_kind(ScaleType::MelodicMinor),
+        ScaleKind::MelodicMinor
+    );
+    assert_eq!(convert_scale_kind(ScaleType::Dorian), ScaleKind::Dorian);
+    assert_eq!(convert_scale_kind(ScaleType::Phrygian), ScaleKind::Phrygian);
+    assert_eq!(convert_scale_kind(ScaleType::Lydian), ScaleKind::Lydian);
+    assert_eq!(
+        convert_scale_kind(ScaleType::Mixolydian),
+        ScaleKind::Mixolydian
+    );
+    assert_eq!(convert_scale_kind(ScaleType::Locrian), ScaleKind::Locrian);
+    assert_eq!(
+        convert_scale_kind(ScaleType::PentatonicMajor),
+        ScaleKind::PentatonicMajor
+    );
+    assert_eq!(
+        convert_scale_kind(ScaleType::PentatonicMinor),
+        ScaleKind::PentatonicMinor
+    );
+    assert_eq!(convert_scale_kind(ScaleType::Blues), ScaleKind::Blues);
+    assert_eq!(
+        convert_scale_kind(ScaleType::WholeTone),
+        ScaleKind::WholeTone
+    );
+    assert_eq!(
+        convert_scale_kind(ScaleType::Diminished),
+        ScaleKind::PhrygianDominant
+    );
+    assert_eq!(
+        convert_scale_kind(ScaleType::Hirajoshi),
+        ScaleKind::Hirajoshi
+    );
+
+    assert_eq!(convert_chord_type(ChordMode::Off), ChordType::Off);
+    assert_eq!(convert_chord_type(ChordMode::Triad), ChordType::Triad);
+    assert_eq!(convert_chord_type(ChordMode::Seventh), ChordType::Seventh);
+    assert_eq!(convert_chord_type(ChordMode::Ninth), ChordType::Ninth);
+    assert_eq!(convert_chord_type(ChordMode::Sus2), ChordType::Sus2);
+    assert_eq!(convert_chord_type(ChordMode::Sus4), ChordType::Sus4);
+    assert_eq!(convert_chord_type(ChordMode::Power), ChordType::Power);
+    assert_eq!(convert_chord_type(ChordMode::Octave), ChordType::Octave);
+}
+
+#[test]
+fn convert_step_data_and_hash_helpers_cover_branches() {
+    let mut step = sp16_model::StepData {
+        active: true,
+        kind: sp16_model::StepKind::Accent,
+        velocity: 90,
+        probability: 120,
+        micro_offset: 12,
+        ratchet: 9,
+        pitch: 40,
+        gate_ticks: 0,
+        condition: sp16_model::TrigCondition::Ratio { num: 9, den: 0 },
+        ..Default::default()
+    };
+    step.p_locks[0] = Some(0.25);
+    let ev = convert_step_data(&step);
+    assert!(ev.active);
+    assert_eq!(ev.kind, sp16_seq::StepKind::Full);
+    assert_eq!(ev.velocity, 114);
+    assert_eq!(ev.probability, 100);
+    assert_eq!(ev.ratchet, 8);
+    assert_eq!(ev.pitch_semitones, 24);
+    assert_eq!(ev.gate_ticks, 1);
+    assert_eq!(ev.condition, sp16_seq::TrigCondition::Ratio(1, 1));
+    assert!(ev.has_plock(0));
+    assert!((ev.plock_values[0] - 0.25).abs() < 1e-6);
+
+    step.kind = sp16_model::StepKind::Tie;
+    step.condition = sp16_model::TrigCondition::Pre;
+    assert_eq!(convert_step_data(&step).kind, sp16_seq::StepKind::Tie);
+    step.condition = sp16_model::TrigCondition::NotNei;
+    assert_eq!(
+        convert_step_data(&step).condition,
+        sp16_seq::TrigCondition::NotPre
+    );
+    step.active = false;
+    step.kind = sp16_model::StepKind::Trigger;
+    let off = convert_step_data(&step);
+    assert!(!off.active);
+    assert_eq!(off.kind, sp16_seq::StepKind::Off);
+
+    assert_eq!(sync_div_to_beats(0), 0.25);
+    assert_eq!(sync_div_to_beats(7), 32.0);
+    assert_eq!(sync_div_to_beats(99), 2.0); // default fallback
+
+    let mut pat = sp16_model::TrackPatternData::default();
+    pat.steps[0].active = true;
+    pat.steps[0].velocity = 77;
+    let h1 = hash_track_pattern(&pat);
+    pat.motion_lanes[0][0] = 5;
+    let h2 = hash_track_pattern(&pat);
+    assert_ne!(h1, h2);
+
+    let mut arr = sp16_model::ArrangerState::default();
+    let h0 = hash_arranger(&arr);
+    arr.sections.push(sp16_model::ArrangerSection {
+        bars: 8,
+        repeat_count: 1,
+        rack_mask: 0xA5,
+        rack_patterns: [1; RACK_COUNT],
+        tempo_override_x100: Some(12_345),
+        name: "INTRO".to_string(),
+    });
+    let h3 = hash_arranger(&arr);
+    assert_ne!(h0, h3);
+}
+
+#[test]
+fn dither_and_packers_cover_finite_nan_and_ranges() {
+    let mut d = TpdfDither::seeded(0);
+    let a = d.next_lsb();
+    let b = d.next_lsb();
+    assert!(a.abs() <= 1.0 && b.abs() <= 1.0);
+    assert_ne!(a, b);
+    let mut d2 = TpdfDither::seeded(123);
+    let s0 = d2.state_snapshot();
+    let _ = d2.next_lsb();
+    assert_ne!(s0, d2.state_snapshot());
+
+    let mut out = sp16_audio::BlockOutput::default();
+    out.tdm[0][0] = 0.5;
+    out.tdm[1][0] = -0.5;
+    out.tdm[2][0] = f32::NAN;
+    out.tdm[3][0] = f32::INFINITY;
+    out.main_l[0] = 1.0;
+    out.main_r[0] = -1.0;
+    out.cue_l[0] = 0.25;
+    out.cue_r[0] = f32::NAN;
+    let mut d3 = TpdfDither::seeded(42);
+    let mut tdm = [0i16; AUDIO_BLOCK_FRAMES * TDM_CHANNELS];
+    pack_tdm16_s16le(&out, &mut tdm, &mut d3);
+    assert_ne!(tdm[0], 0);
+    assert_ne!(tdm[1], 0);
+    assert!(tdm[2].abs() <= 1); // NaN scrubbed (0 ± 1 LSB TPDF dither)
+    assert!(tdm[3].abs() <= 1); // Inf scrubbed (0 ± 1 LSB TPDF dither)
+
+    let mut d4 = TpdfDither::seeded(42);
+    let mut master = [0i32; AUDIO_BLOCK_FRAMES * 2];
+    let mut cue = [0i32; AUDIO_BLOCK_FRAMES * 2];
+    pack_stereo_s24_le(&out.main_l, &out.main_r, &mut master, &mut d4);
+    pack_stereo_s24_le(&out.cue_l, &out.cue_r, &mut cue, &mut d4);
+    assert_ne!(master[0], 0);
+    assert_ne!(master[1], 0);
+    assert!(cue[1].abs() <= 1); // NaN scrubbed (0 ± 1 LSB TPDF dither)
+
+    let mut src = [0i32; AUDIO_BLOCK_FRAMES * 2];
+    src[0] = 123456;
+    src[1] = -654321;
+    let mut dst_l = [0.0f32; AUDIO_BLOCK_FRAMES];
+    let mut dst_r = [0.0f32; AUDIO_BLOCK_FRAMES];
+    let peak = unpack_stereo_s24_le(&src, &mut dst_l, &mut dst_r);
+    assert!(peak > 0.0);
+    assert!(dst_l[0] > 0.0 && dst_l[0] < 0.02);
+    assert!(dst_r[0] < 0.0 && dst_r[0] > -0.1);
+}
+
+#[test]
+fn midi_helpers_cover_encode_filter_pack_order_and_pacing() {
+    let (b, n) = encode_midi_out_event(MidiOutEvent::NoteOn {
+        channel: 1,
+        note: 64,
+        velocity: 100,
+        sample_offset: 3,
+    });
+    assert_eq!((n, b[0], b[1], b[2]), (3, 0x91, 64, 100));
+    let (b, n) = encode_midi_out_event(MidiOutEvent::NoteOff {
+        channel: 2,
+        note: 65,
+        sample_offset: 0,
+    });
+    assert_eq!((n, b[0], b[1], b[2]), (3, 0x82, 65, 0));
+    let (b, n) = encode_midi_out_event(MidiOutEvent::ControlChange {
+        channel: 0,
+        cc: 74,
+        value: 10,
+        sample_offset: 0,
+    });
+    assert_eq!((n, b[0], b[1], b[2]), (3, 0xB0, 74, 10));
+    let (b, n) = encode_midi_out_event(MidiOutEvent::Clock { sample_offset: 1 });
+    assert_eq!((n, b[0]), (1, 0xF8));
+    assert_eq!(encode_midi_out_event(MidiOutEvent::Start).1, 1);
+    assert_eq!(encode_midi_out_event(MidiOutEvent::Continue).1, 1);
+    assert_eq!(encode_midi_out_event(MidiOutEvent::Stop).1, 1);
+    let (b, n) = encode_midi_out_event(MidiOutEvent::SongPositionPointer { beats_16th: 0x1234 });
+    assert_eq!((n, b[0], b[1], b[2]), (3, 0xF2, 0x34, 0x24));
+    let (b, n) = encode_midi_out_event(MidiOutEvent::SongPosition { beats16: 1 });
+    assert_eq!((n, b[0]), (3, 0xF2));
+    let (b, n) = encode_midi_out_event(MidiOutEvent::Nrpn {
+        channel: 3,
+        param: 0x1234,
+        value: 0x2000,
+    });
+    assert_eq!(n, 12);
+    assert_eq!(b[0], 0xB3);
+    let (b, n) = encode_midi_out_event(MidiOutEvent::BankProgram {
+        channel: 2,
+        bank_msb: 1,
+        bank_lsb: 2,
+        program: 3,
+    });
+    assert_eq!((n, b[6], b[7]), (8, 0xC2, 3));
+
+    assert_eq!(midi_card_index_from_dev_name("midiC2D0"), Some(2));
+    assert_eq!(midi_card_index_from_dev_name("bad"), None);
+    assert!(midi_card_id_is_din("imxaudiomidi"));
+    assert!(midi_card_id_is_din("IMX7D"));
+    assert!(midi_card_id_is_din("sp16midi"));
+    assert!(!midi_card_id_is_din("usb-midi"));
+
+    let mut evs = [
+        MidiOutEvent::Clock { sample_offset: 20 },
+        MidiOutEvent::NoteOn {
+            channel: 0,
+            note: 1,
+            velocity: 1,
+            sample_offset: 2,
+        },
+        MidiOutEvent::Stop,
+    ];
+    order_midi_out_events_by_offset(&mut evs);
+    assert_eq!(midi_out_event_sample_offset(&evs[0]), 0);
+    assert_eq!(midi_out_event_sample_offset(&evs[1]), 2);
+
+    assert_eq!(midi_out_sample_delta_us(10), 227);
+    assert_eq!(midi_out_pacing_wait_us(0, 10, 0), 227);
+    assert_eq!(midi_out_pacing_wait_us(0, 10, 10_000), 0);
+
+    let cfg_off = MidiConfig {
+        din_in: false,
+        din_out: false,
+        usb_b_in: false,
+        usb_b_out: false,
+        clock_tx: false,
+        clock_rx: false,
+        transport_rx: false,
+        transport_tx: false,
+    };
+    let cfg_on = MidiConfig {
+        clock_tx: true,
+        transport_tx: true,
+        ..cfg_off
+    };
+    assert!(!midi_out_event_allowed(
+        &MidiOutEvent::Clock { sample_offset: 0 },
+        &cfg_off
+    ));
+    assert!(midi_out_event_allowed(
+        &MidiOutEvent::Clock { sample_offset: 0 },
+        &cfg_on
+    ));
+    assert!(!midi_out_event_allowed(&MidiOutEvent::Start, &cfg_off));
+    assert!(midi_out_event_allowed(&MidiOutEvent::Start, &cfg_on));
+    assert!(!midi_out_event_allowed(
+        &MidiOutEvent::SongPositionPointer { beats_16th: 0 },
+        &cfg_off
+    ));
+    assert!(midi_out_event_allowed(
+        &MidiOutEvent::NoteOn {
+            channel: 0,
+            note: 1,
+            velocity: 1,
+            sample_offset: 0,
+        },
+        &cfg_off
+    ));
+
+    let flags = MidiConfig {
+        din_in: true,
+        din_out: true,
+        usb_b_in: true,
+        usb_b_out: true,
+        clock_tx: true,
+        clock_rx: true,
+        transport_rx: true,
+        transport_tx: true,
+    };
+    assert_eq!(pack_midi_flags(&flags), 0xFF);
+}
+
+#[test]
+fn panel_gesture_state_and_dispatch_helpers() {
+    let mut g = PanelGestureState::new();
+    assert!(!g.is_down(ControlId::TransportPlay));
+    // immediate press control (TransportPlay not combo modifier) => Tap on press
+    let e = g.on_edge(
+        ButtonEdge {
+            control: ControlId::TransportPlay,
+            pressed: true,
+        },
+        10,
+    );
+    assert_eq!(e, Some(PanelGestureEvent::Tap(ControlId::TransportPlay)));
+    assert!(g.is_down(ControlId::TransportPlay));
+    let _ = g.on_edge(
+        ButtonEdge {
+            control: ControlId::TransportPlay,
+            pressed: false,
+        },
+        20,
+    );
+    assert!(!g.is_down(ControlId::TransportPlay));
+    // double tap
+    let e2 = g.on_edge(
+        ButtonEdge {
+            control: ControlId::TransportPlay,
+            pressed: true,
+        },
+        100,
+    );
+    assert_eq!(
+        e2,
+        Some(PanelGestureEvent::DoubleTap(ControlId::TransportPlay))
+    );
+    let _ = g.on_edge(
+        ButtonEdge {
+            control: ControlId::TransportPlay,
+            pressed: false,
+        },
+        120,
+    );
+
+    // combo modifier (SceneBtn) fires on release, and can be consumed
+    let e3 = g.on_edge(
+        ButtonEdge {
+            control: ControlId::SceneBtn,
+            pressed: true,
+        },
+        200,
+    );
+    assert_eq!(e3, None);
+    assert!(g.is_held_modifier(ControlId::SceneBtn));
+    g.consume_modifier(ControlId::SceneBtn);
+    let e4 = g.on_edge(
+        ButtonEdge {
+            control: ControlId::SceneBtn,
+            pressed: false,
+        },
+        250,
+    );
+    assert_eq!(e4, None); // consumed
+
+    // held step + long press poll
+    let _ = g.on_edge(
+        ButtonEdge {
+            control: ControlId::StepBtn(3),
+            pressed: true,
+        },
+        1000,
+    );
+    assert_eq!(g.held_step(), Some(3));
+    let mut out = [None; 4];
+    let n = g.poll_long_presses(1700, &mut out); // >= 600ms
+    assert_eq!(n, 1);
+    assert_eq!(
+        out[0],
+        Some(PanelGestureEvent::LongPress(ControlId::StepBtn(3)))
+    );
+    assert_eq!(g.held_duration_ms(ControlId::StepBtn(3), 1800), 800);
+    let _ = g.on_edge(
+        ButtonEdge {
+            control: ControlId::StepBtn(3),
+            pressed: false,
+        },
+        1810,
+    );
+    assert_eq!(g.held_step(), None);
+
+    // HomeBtn immediate tap on press, no long press
+    let h = g.on_edge(
+        ButtonEdge {
+            control: ControlId::HomeBtn,
+            pressed: true,
+        },
+        10,
+    );
+    assert_eq!(h, Some(PanelGestureEvent::Tap(ControlId::HomeBtn)));
+    let mut out2 = [None; 4];
+    let _ = g.on_edge(
+        ButtonEdge {
+            control: ControlId::HomeBtn,
+            pressed: false,
+        },
+        20,
+    );
+    let n2 = g.poll_long_presses(5000, &mut out2);
+    assert_eq!(n2, 0);
+
+    // dispatch helpers
+    let (tx, rx) = mpsc::sync_channel::<Core2Event>(8);
+    dispatch_hold_mute_pad(true, 2, &tx);
+    dispatch_hold_mute_pad(false, 3, &tx);
+    dispatch_bar_button(1, false, &tx);
+    dispatch_bar_button(2, true, &tx);
+    let mut msgs = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        msgs.push(ev);
+    }
+    assert_eq!(msgs.len(), 4);
+    match &msgs[0] {
+        Core2Event::Ui(UiMsg::ToggleRackSolo(r)) => assert_eq!(r.index(), 2),
+        _ => panic!("wrong"),
+    }
+    match &msgs[1] {
+        Core2Event::Ui(UiMsg::ToggleTrackSolo(t)) => assert_eq!(t.index(), 3),
+        _ => panic!("wrong"),
+    }
+    match &msgs[2] {
+        Core2Event::Ui(UiMsg::SetSequencerPage(p)) => assert_eq!(*p, 1),
+        _ => panic!("wrong"),
+    }
+    match &msgs[3] {
+        Core2Event::Ui(UiMsg::SetTrackPatternLength(l)) => assert_eq!(*l, 48),
+        _ => panic!("wrong"),
+    }
+
+    assert!(is_generic_long_press_excluded_control(ControlId::SceneBtn));
+    assert!(!is_generic_long_press_excluded_control(
+        ControlId::TransportPlay
+    ));
+    assert!(!pad_noteon_allowed(true, false));
+    assert!(pad_noteon_allowed(true, true));
+    assert!(pad_noteon_allowed(false, false));
+    assert!(dac7811_should_transmit(None, 10));
+    assert!(!dac7811_should_transmit(Some(10), 10));
+    assert!(dac7811_should_transmit(Some(10), 11));
+}
+
+#[test]
+fn touch_strip_target_command_and_dispatch_cover_modes() {
+    let rack = RackId::from_const(0);
+    let track = TrackId::from_const(1);
+    let mut t = sp16_model::TouchStripTarget {
+        enabled: true,
+        dest: LfoDest::None,
+        rack,
+        track,
+        min: 0.0,
+        max: 1.0,
+        label: String::new(),
+    };
+    assert!(touch_strip_target_command(&t, 0.5, (0.2, 0.3)).is_none());
+    t.dest = LfoDest::Pitch;
+    assert!(matches!(
+        touch_strip_target_command(&t, 0.5, (0.2, 0.3)),
+        Some(RtCommand::SetTrackPitch { .. })
+    ));
+    t.dest = LfoDest::Cutoff;
+    assert!(matches!(
+        touch_strip_target_command(&t, 1.0, (0.2, 0.3)),
+        Some(RtCommand::SetTrackFilter { .. })
+    ));
+    t.dest = LfoDest::Resonance;
+    assert!(matches!(
+        touch_strip_target_command(&t, 0.7, (0.2, 0.3)),
+        Some(RtCommand::SetTrackFilter { .. })
+    ));
+    t.dest = LfoDest::Volume;
+    assert!(matches!(
+        touch_strip_target_command(&t, 0.8, (0.2, 0.3)),
+        Some(RtCommand::SetTrackGain { .. })
+    ));
+    t.dest = LfoDest::Pan;
+    assert!(matches!(
+        touch_strip_target_command(&t, 0.0, (0.2, 0.3)),
+        Some(RtCommand::SetTrackPan { .. })
+    ));
+    t.dest = LfoDest::SendA;
+    assert!(
+        matches!(touch_strip_target_command(&t, 0.9, (0.2, 0.3)), Some(RtCommand::SetTrackSends { send_a, .. }) if (send_a - 0.9).abs() < 1e-6)
+    );
+    t.dest = LfoDest::SendB;
+    assert!(
+        matches!(touch_strip_target_command(&t, 0.9, (0.2, 0.3)), Some(RtCommand::SetTrackSends { send_b, .. }) if (send_b - 0.9).abs() < 1e-6)
+    );
+    t.dest = LfoDest::SampleStart;
+    assert!(matches!(
+        touch_strip_target_command(&t, 0.4, (0.2, 0.3)),
+        Some(RtCommand::SetTrackTouchStrip { .. })
+    ));
+    t.dest = LfoDest::Fx1Param1;
+    assert!(matches!(
+        touch_strip_target_command(&t, 0.4, (0.2, 0.3)),
+        Some(RtCommand::SetTrackTouchStrip { .. })
+    ));
+    t.enabled = false;
+    assert!(touch_strip_target_command(&t, 0.4, (0.2, 0.3)).is_none());
+
+    let model = AppModel::new();
+    let ring = RtRing::<RtCommand, 256>::new();
+    let mut ts = model.touch_strip().clone();
+    ts.mode = TouchStripMode::Pitch;
+    ts.position = 0.75;
+    dispatch_ui_touch_strip(&model, &ts, &ring);
+    ts.mode = TouchStripMode::Repeat;
+    dispatch_ui_touch_strip(&model, &ts, &ring);
+    ts.mode = TouchStripMode::Scratch;
+    dispatch_ui_touch_strip(&model, &ts, &ring);
+    ts.mode = TouchStripMode::User1;
+    ts.user_targets[0] = sp16_model::TouchStripTarget {
+        enabled: true,
+        dest: LfoDest::Volume,
+        rack,
+        track,
+        min: 0.0,
+        max: 1.0,
+        label: "VOL".to_string(),
+    };
+    dispatch_ui_touch_strip(&model, &ts, &ring);
+    let mut n = 0;
+    while ring.try_pop().is_some() {
+        n += 1;
+        if n > 10 {
+            break;
+        }
+    }
+    assert!(n >= 4);
+}
+
+#[test]
+fn apply_core2_event_covers_ui_dsf_and_plock() {
+    let mut model = AppModel::new();
+    let mut ui = UiState::default();
+    let fx = apply_core2_event(
+        Core2Event::Ui(UiMsg::SetBpmX100(12_345)),
+        &mut model,
+        &mut ui,
+    );
+    let _ = fx;
+    assert_eq!(model.bpm_x100(), 12_345);
+
+    // DSF drive clamp + nan
+    let _ = apply_core2_event(Core2Event::SetDsfDrive(2.0), &mut model, &mut ui);
+    assert!((model.prophet6().drive - 1.0).abs() < 1e-6);
+    let _ = apply_core2_event(Core2Event::SetDsfDrive(f32::NAN), &mut model, &mut ui);
+    assert!((model.prophet6().drive - 0.0).abs() < 1e-6);
+
+    // AdjustStepPLock
+    let focused_rack = model.focus().focused_rack;
+    let selected_track = model.focus().selected_track;
+    let rack_idx = focused_rack.index();
+    let active = model.racks()[rack_idx].active_pattern;
+    let ev = Core2Event::AdjustStepPLock {
+        step: 0,
+        param_idx: 0,
+        delta: 4,
+        fine: false,
+    };
+    let _ = apply_core2_event(ev, &mut model, &mut ui);
+    let v = model
+        .track(focused_rack, selected_track)
+        .pattern_or_default(active)
+        .steps[0]
+        .p_locks[0];
+    assert!(v.is_some());
+    // fine delta
+    let ev2 = Core2Event::AdjustStepPLock {
+        step: 0,
+        param_idx: 0,
+        delta: -1,
+        fine: true,
+    };
+    let _ = apply_core2_event(ev2, &mut model, &mut ui);
+}
+
+#[test]
+fn sync_storage_lease_phase_transitions() {
+    let mount = tmp_dir("lease").to_string_lossy().to_string();
+
+    // LiveMounted -> Quiescing
+    let mut model = AppModel::new();
+    let mut lease = StorageLease::new();
+    model.dispatch(Command::StorageLeaseBegin);
+    let mut backend = fake_backend(true, true);
+    sync_storage_lease_phase(&model, &mount, &mut lease, &mut backend);
+
+    // Quiescing -> Synced
+    let mut lease3 = StorageLease::new();
+    let _ = lease3.begin_quiesce();
+    let mut m3 = AppModel::new();
+    m3.dispatch(Command::StorageLeaseBegin);
+    m3.dispatch(Command::StorageLeaseAdvance);
+    let mut b2 = fake_backend(true, false);
+    sync_storage_lease_phase(&m3, &mount, &mut lease3, &mut b2);
+    assert!(b2.ro_calls >= 1 || lease3.phase() != StorageLeasePhase::Quiescing);
+
+    // Synced -> Unmounted
+    let mut lease4 = StorageLease::new();
+    let _ = lease4.begin_quiesce();
+    let _ = lease4.mark_synced();
+    let mut m4 = AppModel::new();
+    m4.dispatch(Command::StorageLeaseBegin);
+    m4.dispatch(Command::StorageLeaseAdvance);
+    m4.dispatch(Command::StorageLeaseAdvance);
+    let mut b4 = fake_backend(true, false);
+    sync_storage_lease_phase(&m4, &mount, &mut lease4, &mut b4);
+    assert!(
+        b4.unmount_calls >= 1
+            || lease4.phase() == StorageLeasePhase::Unmounted
+            || lease4.phase() == StorageLeasePhase::Faulted
+    );
+
+    // LiveMounted -> Unmounted (direct safe eject)
+    let mut lease5 = StorageLease::new();
+    let mut b5 = fake_backend(true, false);
+    sync_storage_lease_phase(&m4, &mount, &mut lease5, &mut b5);
+
+    // Faulted -> LiveMounted recover
+    let mut lease6 = StorageLease::new();
+    lease6.fail_closed("boom");
+    let m6 = AppModel::new();
+    let mut b6 = fake_backend(true, false);
+    sync_storage_lease_phase(&m6, &mount, &mut lease6, &mut b6);
+    assert!(b6.rw_calls >= 1);
+
+    // cancel quiesce: Quiescing -> LiveMounted
+    let mut lease7 = StorageLease::new();
+    let _ = lease7.begin_quiesce();
+    let m7 = AppModel::new();
+    let mut b7 = fake_backend(true, false);
+    sync_storage_lease_phase(&m7, &mount, &mut lease7, &mut b7);
+    assert!(b7.rw_calls >= 1);
+}
+
+#[test]
+fn audio_control_channel_and_bridge_sync_smoke() {
+    let mut engine = AudioEngine::new();
+    let chan = AudioControlChannel::new();
+    let buf = sp16_audio::SampleBuffer::from_mono(&[0.0, 0.1, -0.1, 0.2]);
+    chan.push(AudioControlMsg::InsertSample {
+        slot: 1,
+        buffer: buf,
+        assign_to: Some((RackId::from_const(0), TrackId::from_const(0))),
+        trigger_preview: false,
+    });
+    let steps = Box::new([sp16_seq::StepEvent::empty(); 64]);
+    chan.push(AudioControlMsg::SyncTrackPattern {
+        rack: RackId::from_const(0),
+        track: TrackId::from_const(0),
+        length_steps: 16,
+        swing_pct: 10,
+        steps,
+    });
+    chan.push(AudioControlMsg::SyncArrangerSections {
+        sections: Vec::new(),
+    });
+    chan.push(AudioControlMsg::RemoveClapFx {
+        target: sp16_core::FxSlotTarget::Master {
+            slot: FxSlotId::clamped(0),
+        },
+    });
+    chan.drain_into(&mut engine);
+
+    let mut model2 = AppModel::new();
+    model2.dispatch(Command::TrackVolume {
+        rack: RackId::from_const(0),
+        track: TrackId::from_const(0),
+        volume: 0.7,
+    });
+    model2.dispatch(Command::TrackPan {
+        rack: RackId::from_const(0),
+        track: TrackId::from_const(0),
+        pan: -0.2,
+    });
+    model2.dispatch(Command::TrackSendA {
+        rack: RackId::from_const(0),
+        track: TrackId::from_const(0),
+        send_a: 0.3,
+    });
+    model2.dispatch(Command::TrackSendB {
+        rack: RackId::from_const(0),
+        track: TrackId::from_const(0),
+        send_b: 0.4,
+    });
+    model2.dispatch(Command::TrackMute {
+        rack: RackId::from_const(0),
+        track: TrackId::from_const(0),
+        muted: true,
+    });
+    model2.dispatch(Command::TrackSolo {
+        rack: RackId::from_const(0),
+        track: TrackId::from_const(0),
+        solo: true,
+    });
+    let mut engine2 = AudioEngine::new();
+    sync_full_model_to_engine(&model2, &mut engine2);
+
+    // incremental bridge diff
+    let mut bridge = ModelAudioBridge::from_model(&model2);
+    let ring = RtRing::<RtCommand, 256>::new();
+    let ctrl = AudioControlChannel::new();
+    let reg: BTreeMap<FxDescriptorId, DiscoveredClapPlugin> = BTreeMap::new();
+    let dac = AtomicU32::new(0);
+    model2.dispatch(Command::TogglePlay);
+    model2.dispatch(Command::SetBpmX100(14_000));
+    model2.dispatch(Command::TrackVolume {
+        rack: RackId::from_const(0),
+        track: TrackId::from_const(0),
+        volume: 0.5,
+    });
+    model2.dispatch(Command::TrackPan {
+        rack: RackId::from_const(0),
+        track: TrackId::from_const(0),
+        pan: 0.5,
+    });
+    model2.dispatch(Command::TrackMute {
+        rack: RackId::from_const(0),
+        track: TrackId::from_const(0),
+        muted: false,
+    });
+    bridge.sync_diff(&model2, &ring, &ctrl, &reg, &dac, true);
+    let mut c = 0;
+    while ring.try_pop().is_some() {
+        c += 1;
+        if c > 500 {
+            break;
+        }
+    }
+    assert!(c > 0);
+}
+
+#[test]
+fn apply_and_sync_fx_slots_cover_stock_studio_and_bypass_paths() {
+    let mut engine = AudioEngine::new();
+    let target = sp16_core::FxSlotTarget::Master {
+        slot: FxSlotId::clamped(0),
+    };
+    let mut fx = FxSlotState::empty();
+    fx.descriptor = Some(FxDescriptorId::STOCK_DELAY);
+    fx.params = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+    fx.bypassed = true;
+    fx.tempo_sync = true;
+    fx.tape_mode = true;
+    apply_fx_slot_direct(&mut engine, target, FxDescriptorId::STOCK_DELAY, &fx);
+
+    let mut fx2 = fx;
+    fx2.descriptor = Some(FxDescriptorId::STUDIO_EQ);
+    fx2.bypassed = false;
+    fx2.tape_mode = false;
+    apply_fx_slot_direct(&mut engine, target, FxDescriptorId::STUDIO_EQ, &fx2);
+
+    // plugin/none should return early safely
+    apply_fx_slot_direct(&mut engine, target, FxDescriptorId(9000), &fx2);
+
+    // sync_fx_slot_diff: assign stock then change to studio then remove
+    let ring = RtRing::<RtCommand, 256>::new();
+    let ctrl = AudioControlChannel::new();
+    let reg: BTreeMap<FxDescriptorId, DiscoveredClapPlugin> = BTreeMap::new();
+    let mut cached = FxSlotState::empty();
+    let mut current = FxSlotState::empty();
+    current.descriptor = Some(FxDescriptorId::STOCK_REVERB);
+    current.params = [0.5; 6];
+    current.bypassed = false;
+    current.tempo_sync = true;
+    current.tape_mode = false;
+    sync_fx_slot_diff(target, &mut cached, &current, &ring, &ctrl, &reg);
+    assert_eq!(cached.descriptor, current.descriptor);
+
+    // change params/bypass/tempo/tape only
+    let mut current2 = current;
+    current2.params[0] = 0.9;
+    current2.bypassed = true;
+    current2.tempo_sync = false;
+    current2.tape_mode = true;
+    sync_fx_slot_diff(target, &mut cached, &current2, &ring, &ctrl, &reg);
+
+    // switch to studio
+    let mut current3 = current2;
+    current3.descriptor = Some(FxDescriptorId::STUDIO_COMP);
+    sync_fx_slot_diff(target, &mut cached, &current3, &ring, &ctrl, &reg);
+
+    // remove
+    let current4 = FxSlotState::empty();
+    sync_fx_slot_diff(target, &mut cached, &current4, &ring, &ctrl, &reg);
+
+    // plugin descriptor path (no registry entry) - should not panic
+    let mut cached_p = FxSlotState::empty();
+    let mut cur_p = FxSlotState::empty();
+    cur_p.descriptor = Some(FxDescriptorId(9001));
+    sync_fx_slot_diff(target, &mut cached_p, &cur_p, &ring, &ctrl, &reg);
+
+    // drain ring/ctrl for side effects
+    let mut engine2 = AudioEngine::new();
+    while ring.try_pop().is_some() {}
+    ctrl.drain_into(&mut engine2);
+}
+
+#[test]
+fn telemetry_and_net_helpers() {
+    let mut rt = sp16_audio::RtTelemetry::default();
+    rt.master_vu.peak_l = 0.5;
+    rt.master_vu.peak_r = 0.25;
+    rt.detected_input_bpm = Some(120.0);
+    let ui = rt_to_ui_telemetry(&rt);
+    assert!(ui.master_vu > 0);
+    assert!(ui.ram_budget_mib == 832);
+
+    let step = rt_playhead_abs_step(&rt, false);
+    assert_eq!(step, 0);
+    let rt2 = sp16_audio::RtTelemetry {
+        global_tick: 960,
+        ..Default::default()
+    };
+    assert_eq!(rt_playhead_abs_step(&rt2, true), 4);
+
+    assert_eq!(thermal_c_to_millicelsius(f32::NAN), 0);
+    assert_eq!(thermal_c_to_millicelsius(25.5), 25_500);
+    assert_eq!(thermal_c_to_millicelsius(-1.0), 0);
+
+    let mut model = AppModel::new();
+    model.dispatch(Command::QueuePattern {
+        rack: RackId::from_const(0),
+        pattern: 1,
+    });
+    let mut last = 0u32;
+    let tel = sp16_audio::RtTelemetry {
+        pattern_launches_committed: 1,
+        global_tick: 0,
+        ..Default::default()
+    };
+    commit_rt_pattern_launches_into_model(&mut model, 0, &tel, &mut last);
+    assert_eq!(last, 1);
+
+    // net helpers
+    let bcast = directed_broadcast_ipv4([169, 254, 16, 16], [255, 255, 0, 0]);
+    assert_eq!(bcast, [169, 254, 255, 255]);
+    let bcast2 = directed_broadcast_ipv4([10, 0, 0, 1], [0, 0, 0, 0]);
+    assert_eq!(bcast2, [255, 255, 255, 255]);
+
+    let route = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\neth0\t0000FEA9\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
+    let mask = parse_proc_net_route_netmask(route, "eth0", [169, 254, 16, 16]);
+    let _ = mask;
+
+    let mut agg = TelemetryAggregator::default();
+    let ui2 = agg.build(&rt2, &model);
+    assert_eq!(ui2.bar, 1);
+}
