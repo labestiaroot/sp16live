@@ -92,6 +92,12 @@ pub(crate) fn render_extra_popups(b: &mut PlanBuilder, ui: &UiState) {
         render_input_sources_popup(b, ui);
     } else if ui.midi_channels_popup.open {
         render_midi_channels_popup(b, ui);
+    } else if ui.adsr_setting_popup.open {
+        render_adsr_setting_popup(b, ui);
+    } else if ui.lfo_setting_popup.open {
+        render_lfo_setting_popup(b, ui);
+    } else if ui.lfo_shape_popup.open {
+        render_lfo_shape_popup(b, ui);
     }
 }
 
@@ -205,6 +211,134 @@ fn render_midi_channels_popup(b: &mut PlanBuilder, ui: &UiState) {
     }
 }
 
+fn render_adsr_setting_popup(b: &mut PlanBuilder, ui: &UiState) {
+    clear_modal_surfaces(b);
+    let modal = RectI16::new(180, 100, 440, 280);
+    render_modal_chrome(
+        b,
+        modal,
+        "ADSR SETTING",
+        "Attack / release curves · retrigger · BACK closes",
+    );
+
+    b.styled_text(
+        RectI16::new(modal.x + 16, modal.y + 52, 140, 16),
+        "ATTACK CURVE",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+    let attack_labels: [(u8, &str); 3] = [(0, "LIN"), (1, "LOG"), (2, "EXP")];
+    for (i, (val, label)) in attack_labels.iter().enumerate() {
+        let rect = RectI16::new(modal.x + 16 + (i as i16) * 104, modal.y + 70, 96, 40);
+        render_option_row(b, rect, label, ui.adsr_setting_popup.attack_curve == *val);
+    }
+
+    b.styled_text(
+        RectI16::new(modal.x + 16, modal.y + 124, 140, 16),
+        "RELEASE CURVE",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+    let release_labels: [(u8, &str); 3] = [(0, "LIN"), (1, "LOG"), (2, "EXP")];
+    for (i, (val, label)) in release_labels.iter().enumerate() {
+        let rect = RectI16::new(modal.x + 16 + (i as i16) * 104, modal.y + 142, 96, 40);
+        render_option_row(b, rect, label, ui.adsr_setting_popup.release_curve == *val);
+    }
+
+    b.styled_text(
+        RectI16::new(modal.x + 16, modal.y + 196, 140, 16),
+        "RETRIGGER",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+    let retrigger_labels: [(bool, &str); 2] = [(true, "ON"), (false, "OFF")];
+    for (i, (val, label)) in retrigger_labels.iter().enumerate() {
+        let rect = RectI16::new(modal.x + 16 + (i as i16) * 104, modal.y + 214, 96, 40);
+        render_option_row(b, rect, label, ui.adsr_setting_popup.retrigger == *val);
+    }
+}
+
+fn render_lfo_setting_popup(b: &mut PlanBuilder, ui: &UiState) {
+    clear_modal_surfaces(b);
+    let modal = RectI16::new(180, 100, 440, 300);
+    render_modal_chrome(
+        b,
+        modal,
+        "LFO SETTING",
+        "Trigger mode · trigger on · random start · BACK closes",
+    );
+
+    b.styled_text(
+        RectI16::new(modal.x + 16, modal.y + 52, 140, 16),
+        "TRIGGER MODE",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+    let mode_labels: [(u8, &str); 3] = [(0, "FREE"), (1, "SYNC"), (2, "1-SHOT")];
+    for (i, (val, label)) in mode_labels.iter().enumerate() {
+        let rect = RectI16::new(modal.x + 16 + (i as i16) * 104, modal.y + 70, 96, 40);
+        render_option_row(b, rect, label, ui.lfo_setting_popup.trigger_mode == *val);
+    }
+
+    b.styled_text(
+        RectI16::new(modal.x + 16, modal.y + 124, 140, 16),
+        "TRIGGER ON",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+    let on_labels: [(bool, &str); 2] = [(true, "ON"), (false, "OFF")];
+    for (i, (val, label)) in on_labels.iter().enumerate() {
+        let rect = RectI16::new(modal.x + 16 + (i as i16) * 104, modal.y + 142, 96, 40);
+        render_option_row(b, rect, label, ui.lfo_setting_popup.trigger_on == *val);
+    }
+
+    b.styled_text(
+        RectI16::new(modal.x + 16, modal.y + 196, 140, 16),
+        "RANDOM START",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+    let rs_labels: [(bool, &str); 2] = [(true, "ON"), (false, "OFF")];
+    for (i, (val, label)) in rs_labels.iter().enumerate() {
+        let rect = RectI16::new(modal.x + 16 + (i as i16) * 104, modal.y + 214, 96, 40);
+        render_option_row(b, rect, label, ui.lfo_setting_popup.random_start == *val);
+    }
+}
+
+fn render_lfo_shape_popup(b: &mut PlanBuilder, ui: &UiState) {
+    clear_modal_surfaces(b);
+    let modal = RectI16::new(160, 90, 480, 300);
+    render_modal_chrome(
+        b,
+        modal,
+        "LFO SHAPE",
+        "Select one of 8 LFO shapes · BACK closes",
+    );
+
+    let shapes: [(u8, &str); 8] = [
+        (0, "SINE"),
+        (1, "TRI"),
+        (2, "SAW UP"),
+        (3, "SAW DN"),
+        (4, "SQUARE"),
+        (5, "S&H"),
+        (6, "EXP"),
+        (7, "STEP"),
+    ];
+    for (i, (val, label)) in shapes.iter().enumerate() {
+        let col = (i % 4) as i16;
+        let row = (i / 4) as i16;
+        let rect = RectI16::new(modal.x + 16 + col * 112, modal.y + 60 + row * 60, 100, 48);
+        render_option_row(b, rect, label, ui.lfo_shape_popup.selected_shape == *val);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,6 +401,58 @@ mod tests {
         assert!(!b.touch_targets.is_empty());
         bounds_ok(&b);
         ui.close_midi_channels_popup();
+        let mut b2 = PlanBuilder::new();
+        render_extra_popups(&mut b2, &ui);
+        assert!(b2.touch_targets.is_empty());
+    }
+
+    #[test]
+    fn adsr_setting_popup_renders_cleanly() {
+        let mut ui = UiState::new();
+        ui.open_adsr_setting_popup();
+        ui.adsr_setting_popup.attack_curve = 1;
+        ui.adsr_setting_popup.release_curve = 2;
+        ui.adsr_setting_popup.retrigger = true;
+        let mut b = PlanBuilder::new();
+        render_extra_popups(&mut b, &ui);
+        assert!(!b.commands.is_empty());
+        assert!(!b.touch_targets.is_empty());
+        bounds_ok(&b);
+        ui.close_adsr_setting_popup();
+        let mut b2 = PlanBuilder::new();
+        render_extra_popups(&mut b2, &ui);
+        assert!(b2.touch_targets.is_empty());
+    }
+
+    #[test]
+    fn lfo_setting_popup_renders_cleanly() {
+        let mut ui = UiState::new();
+        ui.open_lfo_setting_popup();
+        ui.lfo_setting_popup.trigger_mode = 2;
+        ui.lfo_setting_popup.trigger_on = true;
+        ui.lfo_setting_popup.random_start = true;
+        let mut b = PlanBuilder::new();
+        render_extra_popups(&mut b, &ui);
+        assert!(!b.commands.is_empty());
+        assert!(!b.touch_targets.is_empty());
+        bounds_ok(&b);
+        ui.close_lfo_setting_popup();
+        let mut b2 = PlanBuilder::new();
+        render_extra_popups(&mut b2, &ui);
+        assert!(b2.touch_targets.is_empty());
+    }
+
+    #[test]
+    fn lfo_shape_popup_renders_cleanly() {
+        let mut ui = UiState::new();
+        ui.open_lfo_shape_popup();
+        ui.lfo_shape_popup.selected_shape = 5;
+        let mut b = PlanBuilder::new();
+        render_extra_popups(&mut b, &ui);
+        assert!(!b.commands.is_empty());
+        assert!(!b.touch_targets.is_empty());
+        bounds_ok(&b);
+        ui.close_lfo_shape_popup();
         let mut b2 = PlanBuilder::new();
         render_extra_popups(&mut b2, &ui);
         assert!(b2.touch_targets.is_empty());
