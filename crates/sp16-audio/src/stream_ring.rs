@@ -176,6 +176,18 @@ impl StreamRing {
         n
     }
 
+    /// Producer-side flush discarding all currently buffered unread frames under the
+    /// `DiskStreamer` seek-generation handshake (consumer pauses reads until acked; zero alloc).
+    #[inline]
+    pub fn discard_producer(&self) -> usize {
+        let w = self.write_pos.load(Ordering::Acquire);
+        let ack = self.read_ack.load(Ordering::Acquire);
+        let discarded = w.wrapping_sub(ack);
+        self.read_pos.store(w, Ordering::Release);
+        self.read_ack.store(w, Ordering::Release);
+        discarded
+    }
+
     /// Consumer-side SPSC flush discarding all currently buffered unread frames (zero alloc).
     #[inline]
     pub fn discard_available(&self) -> usize {

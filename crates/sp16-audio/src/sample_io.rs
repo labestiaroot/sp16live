@@ -433,6 +433,7 @@ fn decode_wav_raw(bytes: &[u8]) -> Result<RawDecodedPcm, SampleIoError> {
     let mut channels: u16 = 0;
     let mut sample_rate: u32 = 0;
     let mut bits_per_sample: u16 = 0;
+    let mut block_align: u16 = 0;
     let mut data_slice: Option<&[u8]> = None;
 
     let mut pos = 12usize;
@@ -450,6 +451,7 @@ fn decode_wav_raw(bytes: &[u8]) -> Result<RawDecodedPcm, SampleIoError> {
             let mut tag = rd_u16_le(payload, 0).ok_or(SampleIoError::TruncatedData)?;
             channels = rd_u16_le(payload, 2).ok_or(SampleIoError::TruncatedData)?;
             sample_rate = rd_u32_le(payload, 4).ok_or(SampleIoError::TruncatedData)?;
+            block_align = rd_u16_le(payload, 12).ok_or(SampleIoError::TruncatedData)?;
             bits_per_sample = rd_u16_le(payload, 14).ok_or(SampleIoError::TruncatedData)?;
 
             // WAVE_FORMAT_EXTENSIBLE (0xFFFE): read SubFormat GUID's first u16 tag at offset 24.
@@ -495,14 +497,25 @@ fn decode_wav_raw(bytes: &[u8]) -> Result<RawDecodedPcm, SampleIoError> {
 
     let ch = usize::from(channels);
     let frame_bytes = bytes_per_sample * ch;
-    let total_frames = (data.len() / frame_bytes).min(MAX_DECODE_FRAMES);
+    let frame_stride = if block_align != 0 {
+        let align = usize::from(block_align);
+        if align < frame_bytes {
+            return Err(SampleIoError::InvalidHeader(
+                "WAV fmt block_align smaller than frame size",
+            ));
+        }
+        align
+    } else {
+        frame_bytes
+    };
+    let total_frames = (data.len() / frame_stride).min(MAX_DECODE_FRAMES);
 
     let mut left = Vec::with_capacity(total_frames);
     let mut right = Vec::with_capacity(total_frames);
     let mut frame_buf = [0.0f32; MAX_DECODE_CHANNELS];
 
     for f in 0..total_frames {
-        let f_off = f * frame_bytes;
+        let f_off = f * frame_stride;
         for (c, out_slot) in frame_buf.iter_mut().enumerate().take(ch) {
             let s_off = f_off + c * bytes_per_sample;
             let sample = match (tag, bits_per_sample) {

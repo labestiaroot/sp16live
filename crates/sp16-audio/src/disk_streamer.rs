@@ -78,6 +78,9 @@ struct WavFileStream {
     resample_buf_l: Box<[f32]>,
     resample_buf_r: Box<[f32]>,
     src_frame_pos: usize,
+    buf_start_src: usize,
+    buf_valid: usize,
+    out_frame_pos: usize,
 }
 
 impl WavFileStream {
@@ -209,6 +212,9 @@ impl WavFileStream {
             resample_buf_l: vec![0.0f32; STREAM_REFILL_CHUNK_FRAMES].into_boxed_slice(),
             resample_buf_r: vec![0.0f32; STREAM_REFILL_CHUNK_FRAMES].into_boxed_slice(),
             src_frame_pos: 0,
+            buf_start_src: 0,
+            buf_valid: 0,
+            out_frame_pos: 0,
         }))
     }
 
@@ -231,7 +237,27 @@ impl WavFileStream {
             .saturating_add((src_frame as u64).saturating_mul(self.hdr.block_align as u64));
         if self.file.seek(SeekFrom::Start(byte_off)).is_ok() {
             self.src_frame_pos = src_frame;
+            self.buf_start_src = src_frame;
+            self.buf_valid = 0;
+            self.out_frame_pos = clamped_out;
         }
+    }
+
+    fn refill_src_from(&mut self, start_frame: usize) -> usize {
+        let start = start_frame.min(self.hdr.total_src_frames);
+        let byte_off = self
+            .hdr
+            .data_offset
+            .saturating_add((start as u64).saturating_mul(self.hdr.block_align as u64));
+        if self.file.seek(SeekFrom::Start(byte_off)).is_err() {
+            self.buf_valid = 0;
+            return 0;
+        }
+        self.src_frame_pos = start;
+        let got = self.read_src_frames_chunk(self.chunk_l.len());
+        self.buf_start_src = start;
+        self.buf_valid = got;
+        got
     }
 
     #[inline]
@@ -338,33 +364,48 @@ impl WavFileStream {
         }
         if self.hdr.sample_rate == SAMPLE_RATE_HZ {
             let got = self.read_src_frames_chunk(cap);
+            self.out_frame_pos = self.out_frame_pos.saturating_add(got);
             return (&self.chunk_l[..got], &self.chunk_r[..got]);
         }
 
-        // Chunked linear resampling for non-44.1 kHz WAV streams (bounded constant RAM).
+        // Chunked linear resampling for non-44.1 kHz WAV streams (bounded constant RAM),
+        // carrying the exact absolute output-frame fractional phase across chunk boundaries.
         let ratio = f64::from(self.hdr.sample_rate) / f64::from(SAMPLE_RATE_HZ);
-        let want_src = (((cap as f64) * ratio).ceil() as usize).saturating_add(2);
-        let got_src = self.read_src_frames_chunk(want_src);
-        if got_src == 0 {
+        let mut out_n = 0usize;
+        while out_n < cap && self.out_frame_pos < self.hdr.total_out_frames {
+            let pos = (self.out_frame_pos as f64) * ratio;
+            let i0 = pos.floor() as usize;
+            if i0 >= self.hdr.total_src_frames {
+                break;
+            }
+            let i1 = (i0 + 1).min(self.hdr.total_src_frames - 1);
+            let buf_end = self.buf_start_src.saturating_add(self.buf_valid);
+            if self.buf_valid == 0 || i0 < self.buf_start_src || i1 >= buf_end {
+                let got = self.refill_src_from(i0);
+                if got == 0 {
+                    break;
+                }
+            }
+            if i0 < self.buf_start_src {
+                break;
+            }
+            let idx0 = i0 - self.buf_start_src;
+            let idx1 = i1.saturating_sub(self.buf_start_src);
+            if idx0 >= self.buf_valid || idx1 >= self.buf_valid {
+                break;
+            }
+            let frac = (pos - (i0 as f64)) as f32;
+            self.resample_buf_l[out_n] =
+                scrub_f32(self.chunk_l[idx0] + (self.chunk_l[idx1] - self.chunk_l[idx0]) * frac);
+            self.resample_buf_r[out_n] =
+                scrub_f32(self.chunk_r[idx0] + (self.chunk_r[idx1] - self.chunk_r[idx0]) * frac);
+            out_n += 1;
+            self.out_frame_pos = self.out_frame_pos.saturating_add(1);
+        }
+        if out_n == 0 {
             return (&[], &[]);
         }
-        let max_out = (((got_src as f64) / ratio).floor() as usize)
-            .max(1)
-            .min(cap);
-        for o in 0..max_out {
-            let pos = (o as f64) * ratio;
-            let i0 = (pos.floor() as usize).min(got_src - 1);
-            let i1 = (i0 + 1).min(got_src - 1);
-            let frac = (pos - (i0 as f64)) as f32;
-            self.resample_buf_l[o] =
-                scrub_f32(self.chunk_l[i0] + (self.chunk_l[i1] - self.chunk_l[i0]) * frac);
-            self.resample_buf_r[o] =
-                scrub_f32(self.chunk_r[i0] + (self.chunk_r[i1] - self.chunk_r[i0]) * frac);
-        }
-        (
-            &self.resample_buf_l[..max_out],
-            &self.resample_buf_r[..max_out],
-        )
+        (&self.resample_buf_l[..out_n], &self.resample_buf_r[..out_n])
     }
 }
 
@@ -421,12 +462,12 @@ impl StreamBackend {
             Self::FileWav(wav) => {
                 let (sl, sr) = wav.read_out_chunk(max_frames);
                 if sl.is_empty() {
-                    return (0, true);
+                    return (0, wav.out_frame_pos >= wav.hdr.total_out_frames);
                 }
                 let pl = shared.ring_l.push(sl);
                 let pr = shared.ring_r.push(sr);
                 let pushed = pl.min(pr);
-                let at_eof = wav.src_frame_pos >= wav.hdr.total_src_frames;
+                let at_eof = wav.out_frame_pos >= wav.hdr.total_out_frames;
                 (pushed, at_eof)
             }
         }
@@ -444,6 +485,8 @@ struct StreamerShared {
     shutdown: AtomicBool,
     seek_requested: AtomicBool,
     seek_target_frame: AtomicUsize,
+    seek_gen: AtomicU64,
+    seek_ack_gen: AtomicU64,
     total_frames: AtomicUsize,
     streamed_frames: AtomicU64,
     underrun_count: AtomicU64,
@@ -463,6 +506,8 @@ impl StreamerShared {
             shutdown: AtomicBool::new(false),
             seek_requested: AtomicBool::new(false),
             seek_target_frame: AtomicUsize::new(0),
+            seek_gen: AtomicU64::new(0),
+            seek_ack_gen: AtomicU64::new(0),
             total_frames: AtomicUsize::new(0),
             streamed_frames: AtomicU64::new(0),
             underrun_count: AtomicU64::new(0),
@@ -635,6 +680,7 @@ impl DiskStreamer {
         self.shared
             .seek_target_frame
             .store(frame, Ordering::Release);
+        self.shared.seek_gen.fetch_add(1, Ordering::AcqRel);
         self.shared.eof.store(false, Ordering::Release);
         self.shared.seek_requested.store(true, Ordering::Release);
         self.shared.wake_worker();
@@ -651,6 +697,7 @@ impl DiskStreamer {
         self.shared
             .seek_target_frame
             .store(start_frame, Ordering::Release);
+        self.shared.seek_gen.fetch_add(1, Ordering::AcqRel);
         self.shared.eof.store(false, Ordering::Release);
         self.shared.seek_requested.store(true, Ordering::Release);
         self.shared.playing.store(true, Ordering::Release);
@@ -662,6 +709,21 @@ impl DiskStreamer {
     /// Zero syscalls on fast path; wakes Core 1 streamer via futex when ring drops below 50%.
     pub fn read_stereo_block(&self, out_l: &mut [f32], out_r: &mut [f32]) -> usize {
         let want = out_l.len().min(out_r.len());
+        if want == 0 {
+            return 0;
+        }
+        let req_gen = self.shared.seek_gen.load(Ordering::Acquire);
+        if req_gen != self.shared.seek_ack_gen.load(Ordering::Acquire) {
+            let _ = self.shared.ring_l.discard_available();
+            let _ = self.shared.ring_r.discard_available();
+            for s in &mut out_l[..want] {
+                *s = 0.0;
+            }
+            for s in &mut out_r[..want] {
+                *s = 0.0;
+            }
+            return 0;
+        }
         let avail = self
             .shared
             .ring_l
@@ -700,6 +762,11 @@ impl DiskStreamer {
 
     #[inline]
     pub fn available_frames(&self) -> usize {
+        if self.shared.seek_gen.load(Ordering::Acquire)
+            != self.shared.seek_ack_gen.load(Ordering::Acquire)
+        {
+            return 0;
+        }
         self.shared
             .ring_l
             .available_to_read()
@@ -758,8 +825,12 @@ fn disk_streamer_loop(shared: &StreamerShared, mut backend: StreamBackend) {
 
         if shared.seek_requested.swap(false, Ordering::AcqRel) {
             let target = shared.seek_target_frame.load(Ordering::Acquire).min(len);
+            let gen = shared.seek_gen.load(Ordering::Acquire);
             backend.seek_frame(target);
+            let _ = shared.ring_l.discard_producer();
+            let _ = shared.ring_r.discard_producer();
             shared.eof.store(false, Ordering::Release);
+            shared.seek_ack_gen.store(gen, Ordering::Release);
         }
 
         let playing = shared.playing.load(Ordering::Acquire);

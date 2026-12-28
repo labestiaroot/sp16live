@@ -7,9 +7,9 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
 use sp16_core::{RackId, TrackId};
+use sp16_dsp::SAMPLE_RATE_HZ;
 use sp16_seq::SequencerGrid;
 
-use crate::commands::RtCommand;
 use crate::engine::AudioEngine;
 use crate::sample_io::{WavBitDepth as SampleWavBitDepth, WavFileWriter};
 
@@ -85,16 +85,29 @@ pub fn render_offline<F>(
 where
     F: FnMut(f32),
 {
-    let sample_rate = if config.sample_rate == 0 {
-        44_100
+    let target_sample_rate = if config.sample_rate == 0 {
+        SAMPLE_RATE_HZ
     } else {
         config.sample_rate
     };
+    if !(4_000..=384_000).contains(&target_sample_rate) {
+        return Err(format!(
+            "invalid OfflineRenderConfig.sample_rate {target_sample_rate} (valid 4000..=384000 or 0)"
+        ));
+    }
+    // The engine always runs at its fixed 44.1 kHz DSP rate; non-44.1 requests are rendered
+    // at 44.1 kHz and cleanly resampled before writing so duration/pitch remain accurate.
+    let sample_rate = SAMPLE_RATE_HZ;
     let bars = config.bars.max(1);
     let frames_per_bar = frames_per_bar(engine, sample_rate);
     let base_frames = (bars as usize).saturating_mul(frames_per_bar).max(1);
-
-    fs::create_dir_all(&config.output_dir).map_err(|e| format!("{e:?}"))?;
+    let target_base_frames = if target_sample_rate == sample_rate {
+        base_frames
+    } else {
+        (((base_frames as f64) * f64::from(target_sample_rate) / f64::from(sample_rate)).round()
+            as usize)
+            .max(1)
+    };
 
     let sample_depth = match config.bit_depth {
         WavBitDepth::Pcm16Tpdf => SampleWavBitDepth::Pcm16,
@@ -103,156 +116,193 @@ where
     };
 
     let saved_seq: SequencerGrid = engine.seq.clone();
-
-    let mut outputs: Vec<PathBuf> = Vec::new();
-    let mut global_peak: f32 = 0.0;
-    let mut frames_rendered_last: usize = base_frames;
-
-    let reset_seq = |engine: &mut AudioEngine, saved: &SequencerGrid| {
-        engine.seq = saved.clone();
-        engine.seq.playing = true;
-        engine.seq.global_tick = 0;
-    };
-
-    match config.mode {
-        OfflineRenderMode::MasterMix => {
-            reset_seq(engine, &saved_seq);
-            let path = config
-                .output_dir
-                .join(format!("{}-master.wav", config.base_name));
-            let (frames, peak) = render_one_pass(
-                engine,
-                &path,
-                config,
-                sample_rate,
-                base_frames,
-                sample_depth,
-                &mut progress_cb,
-            )?;
-            outputs.push(path);
-            global_peak = global_peak.max(peak);
-            frames_rendered_last = frames;
-        }
-        OfflineRenderMode::PerRackStems(mask) => {
-            let mut any = false;
-            for r in 0u8..16 {
-                if (mask & (1u16 << r)) == 0 {
-                    continue;
-                }
-                any = true;
-                reset_seq(engine, &saved_seq);
-                for rr in 0u8..16 {
-                    let muted = rr != r;
-                    engine.apply_command(RtCommand::SetRackMute {
-                        rack: RackId::clamped(rr),
-                        muted,
-                    });
-                }
-                let path =
-                    config
-                        .output_dir
-                        .join(format!("{}-rack-{:02}.wav", config.base_name, r + 1));
-                let (frames, peak) = render_one_pass(
-                    engine,
-                    &path,
-                    config,
-                    sample_rate,
-                    base_frames,
-                    sample_depth,
-                    &mut progress_cb,
-                )?;
-                outputs.push(path);
-                global_peak = global_peak.max(peak);
-                frames_rendered_last = frames;
-            }
-            if !any {
-                reset_seq(engine, &saved_seq);
-                let path = config
-                    .output_dir
-                    .join(format!("{}-master.wav", config.base_name));
-                let (frames, peak) = render_one_pass(
-                    engine,
-                    &path,
-                    config,
-                    sample_rate,
-                    base_frames,
-                    sample_depth,
-                    &mut progress_cb,
-                )?;
-                outputs.push(path);
-                global_peak = global_peak.max(peak);
-                frames_rendered_last = frames;
-            }
-        }
-        OfflineRenderMode::PerTrackStems { rack, track_mask } => {
-            let r = rack;
-            let mut any = false;
-            for t in 0u8..16 {
-                if (track_mask & (1u16 << t)) == 0 {
-                    continue;
-                }
-                any = true;
-                reset_seq(engine, &saved_seq);
-                for rr in 0u8..16 {
-                    engine.apply_command(RtCommand::SetRackMute {
-                        rack: RackId::clamped(rr),
-                        muted: rr != r,
-                    });
-                }
-                for tt in 0u8..16 {
-                    let selected = tt == t;
-                    engine.apply_command(RtCommand::SetTrackMute {
-                        rack: RackId::clamped(r),
-                        track: TrackId::clamped(tt),
-                        muted: !selected,
-                    });
-                    engine.apply_command(RtCommand::SetTrackSolo {
-                        rack: RackId::clamped(r),
-                        track: TrackId::clamped(tt),
-                        solo: selected,
-                    });
-                }
-                let path = config.output_dir.join(format!(
-                    "{}-rack-{:02}-track-{:02}.wav",
-                    config.base_name,
-                    r + 1,
-                    t + 1
-                ));
-                let (frames, peak) = render_one_pass(
-                    engine,
-                    &path,
-                    config,
-                    sample_rate,
-                    base_frames,
-                    sample_depth,
-                    &mut progress_cb,
-                )?;
-                outputs.push(path);
-                global_peak = global_peak.max(peak);
-                frames_rendered_last = frames;
-            }
-            if !any {
-                reset_seq(engine, &saved_seq);
-                let path = config
-                    .output_dir
-                    .join(format!("{}-master.wav", config.base_name));
-                let (frames, peak) = render_one_pass(
-                    engine,
-                    &path,
-                    config,
-                    sample_rate,
-                    base_frames,
-                    sample_depth,
-                    &mut progress_cb,
-                )?;
-                outputs.push(path);
-                global_peak = global_peak.max(peak);
-                frames_rendered_last = frames;
-            }
+    let saved_rack_muted = engine.seq.rack_muted_mask;
+    let saved_rack_solo = engine.seq.rack_solo_mask;
+    let mut saved_track_muted = [[false; 16]; 16];
+    let mut saved_track_solo = [[false; 16]; 16];
+    for r in 0u8..16 {
+        let rack = RackId::clamped(r);
+        for t in 0u8..16 {
+            let track = TrackId::clamped(t);
+            let st = engine.seq.track(rack, track);
+            saved_track_muted[usize::from(r)][usize::from(t)] = st.muted;
+            saved_track_solo[usize::from(r)][usize::from(t)] = st.solo;
         }
     }
 
+    let render_result = (|| -> Result<(Vec<PathBuf>, f32, usize), String> {
+        fs::create_dir_all(&config.output_dir).map_err(|e| format!("{e:?}"))?;
+
+        let mut outputs: Vec<PathBuf> = Vec::new();
+        let mut global_peak: f32 = 0.0;
+        let mut frames_rendered_last: usize = target_base_frames;
+
+        let reset_seq = |engine: &mut AudioEngine, saved: &SequencerGrid| {
+            engine.seq = saved.clone();
+            engine.seq.reset_transport();
+            engine.seq.playing = true;
+            engine.seq.global_tick = 0;
+            engine.reset_offline_render_state();
+        };
+
+        match config.mode {
+            OfflineRenderMode::MasterMix => {
+                reset_seq(engine, &saved_seq);
+                let path = config
+                    .output_dir
+                    .join(format!("{}-master.wav", config.base_name));
+                let (frames, peak) = render_one_pass(
+                    engine,
+                    &path,
+                    config,
+                    sample_rate,
+                    target_sample_rate,
+                    base_frames,
+                    sample_depth,
+                    &mut progress_cb,
+                )?;
+                outputs.push(path);
+                global_peak = global_peak.max(peak);
+                frames_rendered_last = frames;
+            }
+            OfflineRenderMode::PerRackStems(mask) => {
+                let mut any = false;
+                for r in 0u8..16 {
+                    if (mask & (1u16 << r)) == 0 {
+                        continue;
+                    }
+                    any = true;
+                    reset_seq(engine, &saved_seq);
+                    engine.seq.rack_solo_mask = 0;
+                    for rr in 0u8..16 {
+                        let muted = rr != r;
+                        engine.seq.set_rack_muted(RackId::clamped(rr), muted);
+                    }
+                    let path = config.output_dir.join(format!(
+                        "{}-rack-{:02}.wav",
+                        config.base_name,
+                        r + 1
+                    ));
+                    let (frames, peak) = render_one_pass(
+                        engine,
+                        &path,
+                        config,
+                        sample_rate,
+                        target_sample_rate,
+                        base_frames,
+                        sample_depth,
+                        &mut progress_cb,
+                    )?;
+                    outputs.push(path);
+                    global_peak = global_peak.max(peak);
+                    frames_rendered_last = frames;
+                }
+                if !any {
+                    reset_seq(engine, &saved_seq);
+                    let path = config
+                        .output_dir
+                        .join(format!("{}-master.wav", config.base_name));
+                    let (frames, peak) = render_one_pass(
+                        engine,
+                        &path,
+                        config,
+                        sample_rate,
+                        target_sample_rate,
+                        base_frames,
+                        sample_depth,
+                        &mut progress_cb,
+                    )?;
+                    outputs.push(path);
+                    global_peak = global_peak.max(peak);
+                    frames_rendered_last = frames;
+                }
+            }
+            OfflineRenderMode::PerTrackStems { rack, track_mask } => {
+                let r = rack;
+                let mut any = false;
+                for t in 0u8..16 {
+                    if (track_mask & (1u16 << t)) == 0 {
+                        continue;
+                    }
+                    any = true;
+                    reset_seq(engine, &saved_seq);
+                    engine.seq.rack_solo_mask = 0;
+                    for rr in 0u8..16 {
+                        engine.seq.set_rack_muted(RackId::clamped(rr), rr != r);
+                    }
+                    for tt in 0u8..16 {
+                        let selected = tt == t;
+                        engine.seq.set_track_muted(
+                            RackId::clamped(r),
+                            TrackId::clamped(tt),
+                            !selected,
+                        );
+                        engine.seq.set_track_solo(
+                            RackId::clamped(r),
+                            TrackId::clamped(tt),
+                            selected,
+                        );
+                    }
+                    let path = config.output_dir.join(format!(
+                        "{}-rack-{:02}-track-{:02}.wav",
+                        config.base_name,
+                        r + 1,
+                        t + 1
+                    ));
+                    let (frames, peak) = render_one_pass(
+                        engine,
+                        &path,
+                        config,
+                        sample_rate,
+                        target_sample_rate,
+                        base_frames,
+                        sample_depth,
+                        &mut progress_cb,
+                    )?;
+                    outputs.push(path);
+                    global_peak = global_peak.max(peak);
+                    frames_rendered_last = frames;
+                }
+                if !any {
+                    reset_seq(engine, &saved_seq);
+                    let path = config
+                        .output_dir
+                        .join(format!("{}-master.wav", config.base_name));
+                    let (frames, peak) = render_one_pass(
+                        engine,
+                        &path,
+                        config,
+                        sample_rate,
+                        target_sample_rate,
+                        base_frames,
+                        sample_depth,
+                        &mut progress_cb,
+                    )?;
+                    outputs.push(path);
+                    global_peak = global_peak.max(peak);
+                    frames_rendered_last = frames;
+                }
+            }
+        }
+
+        Ok((outputs, global_peak, frames_rendered_last))
+    })();
+
+    // Always restore the live sequencer mute/solo/transport state, including on early Err.
     engine.seq = saved_seq;
+    engine.seq.rack_muted_mask = saved_rack_muted;
+    engine.seq.rack_solo_mask = saved_rack_solo;
+    for r in 0u8..16 {
+        let rack = RackId::clamped(r);
+        for t in 0u8..16 {
+            let track = TrackId::clamped(t);
+            let st = engine.seq.track_mut(rack, track);
+            st.muted = saved_track_muted[usize::from(r)][usize::from(t)];
+            st.solo = saved_track_solo[usize::from(r)][usize::from(t)];
+        }
+    }
+
+    let (outputs, global_peak, frames_rendered_last) = render_result?;
 
     let peak_dbfs = if global_peak > 1e-12 {
         20.0 * global_peak.log10()
@@ -264,7 +314,7 @@ where
         output_paths: outputs.clone(),
         files: outputs,
         frames_rendered: frames_rendered_last,
-        total_frames: base_frames,
+        total_frames: target_base_frames,
         peak_dbfs,
         master_peak: global_peak,
         master_peak_dbfs: peak_dbfs,
@@ -285,11 +335,38 @@ fn frames_per_bar(engine: &AudioEngine, sample_rate: u32) -> usize {
     }
 }
 
+fn resample_stereo_linear(
+    left: &[f32],
+    right: &[f32],
+    src_rate: u32,
+    dst_rate: u32,
+) -> (Vec<f32>, Vec<f32>) {
+    if src_rate == dst_rate || left.is_empty() {
+        return (left.to_vec(), right.to_vec());
+    }
+    let ratio = f64::from(src_rate) / f64::from(dst_rate);
+    let out_len =
+        (((left.len() as f64) * f64::from(dst_rate) / f64::from(src_rate)).round() as usize).max(1);
+    let mut out_l = vec![0.0f32; out_len];
+    let mut out_r = vec![0.0f32; out_len];
+    for i in 0..out_len {
+        let pos = (i as f64) * ratio;
+        let i0 = (pos.floor() as usize).min(left.len() - 1);
+        let i1 = (i0 + 1).min(left.len() - 1);
+        let frac = (pos - (i0 as f64)) as f32;
+        out_l[i] = left[i0] + (left[i1] - left[i0]) * frac;
+        out_r[i] = right[i0] + (right[i1] - right[i0]) * frac;
+    }
+    (out_l, out_r)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_one_pass<F>(
     engine: &mut AudioEngine,
     output_path: &Path,
     config: &OfflineRenderConfig,
     sample_rate: u32,
+    target_sample_rate: u32,
     base_frames: usize,
     sample_depth: SampleWavBitDepth,
     progress_cb: &mut F,
@@ -306,7 +383,7 @@ where
     let mut pos = 0usize;
     while pos < base_frames {
         let take = (base_frames - pos).min(BLOCK_FRAMES);
-        let out = engine.process_block();
+        let out = engine.process_block_with_elapsed_us(0.0);
         base_l[pos..pos + take].copy_from_slice(&out.main_l[..take]);
         base_r[pos..pos + take].copy_from_slice(&out.main_r[..take]);
         pos += take;
@@ -327,7 +404,7 @@ where
             let mut tpos = 0usize;
             while tpos < tail_frames {
                 let take = (tail_frames - tpos).min(BLOCK_FRAMES);
-                let out = engine.process_block();
+                let out = engine.process_block_with_elapsed_us(0.0);
                 tail_l[tpos..tpos + take].copy_from_slice(&out.main_l[..take]);
                 tail_r[tpos..tpos + take].copy_from_slice(&out.main_r[..take]);
                 tpos += take;
@@ -355,7 +432,7 @@ where
                 if take == 0 {
                     break;
                 }
-                let out = engine.process_block();
+                let out = engine.process_block_with_elapsed_us(0.0);
                 let mut block_peak = 0.0f32;
                 for i in 0..take {
                     tail_l.push(out.main_l[i]);
@@ -382,6 +459,12 @@ where
         }
     }
 
+    if target_sample_rate != sample_rate {
+        let (rl, rr) = resample_stereo_linear(&final_l, &final_r, sample_rate, target_sample_rate);
+        final_l = rl;
+        final_r = rr;
+    }
+
     let mut peak = 0.0f32;
     for i in 0..final_l.len() {
         let p = final_l[i].abs().max(final_r[i].abs());
@@ -402,7 +485,7 @@ where
 
     let tpdf = matches!(config.bit_depth, WavBitDepth::Pcm16Tpdf);
 
-    let mut writer = WavFileWriter::create(&tmp_path, sample_rate, sample_depth)
+    let mut writer = WavFileWriter::create(&tmp_path, target_sample_rate, sample_depth)
         .map_err(|e| format!("{e:?}"))?;
 
     let total = final_l.len();
