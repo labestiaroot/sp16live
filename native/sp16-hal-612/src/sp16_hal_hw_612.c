@@ -2019,7 +2019,9 @@ sp16_hal_status_t sp16_hw_strip_read_pos(
         return SP16_HAL_ERR_SYS;
     }
 
-    const uint16_t touched_mask = (uint16_t)(high_int & 0x0FFFu);
+    const uint16_t init_stage_mask =
+        (uint16_t)((1u << SP16_HW_AD7147_INIT_STAGES) - 1u);
+    const uint16_t touched_mask = (uint16_t)(high_int & init_stage_mask);
     if (touched_mask == 0u) {
         strip->in_contact = false;
         strip->pending_edge = false;
@@ -2028,7 +2030,7 @@ sp16_hal_status_t sp16_hw_strip_read_pos(
         return SP16_HAL_OK;
     }
 
-    const uint32_t max_stage = ((touched_mask & 0x0F00u) != 0u) ? 11u : 7u;
+    const uint32_t max_stage = SP16_HW_AD7147_INIT_STAGES - 1u;
     uint16_t cdc_results[SP16_HW_AD7147_MAX_STAGES];
     uint16_t ambient[SP16_HW_AD7147_MAX_STAGES];
     memset(cdc_results, 0, sizeof(cdc_results));
@@ -2061,7 +2063,7 @@ sp16_hal_status_t sp16_hw_strip_read_pos(
     uint8_t raw_pos = 0u;
     bool contact = false;
     const sp16_hal_status_t c_rc =
-        sp16_hal_ad7147_compute_centroid(high_int, cdc_results, ambient, &raw_pos, &contact);
+        sp16_hal_ad7147_compute_centroid(touched_mask, cdc_results, ambient, &raw_pos, &contact);
     if (c_rc != SP16_HAL_OK || !contact) {
         strip->in_contact = false;
         strip->pending_edge = false;
@@ -3147,6 +3149,9 @@ static sp16_hal_status_t sp16_alsa_stream_read_mmap_sc(
             appl_ptr -= s->boundary;
         }
         avail = max_lag;
+        atomic_thread_fence(memory_order_release);
+        s->mmap_control->appl_ptr = (snd_pcm_uframes_t)appl_ptr;
+        s->appl_ptr = appl_ptr;
     }
 
     if (avail < (unsigned long)frames) {
@@ -3457,6 +3462,11 @@ sp16_hal_status_t sp16_hw_alsa_open_ak4452_streams(
         return SP16_HAL_ERR_SYS;
     }
 
+    bool opened_0p = false;
+    bool opened_0c = false;
+    bool opened_1p = false;
+    bool opened_1c = false;
+
     /* All 4 unlinked ak4452 streams open O_NONBLOCK so Core 3 never stalls on phase drift. */
     if (open_master_0p && alsa->ak4452_0p.fd < 0) {
         if (!sp16_alsa_open_and_configure_stream(
@@ -3472,8 +3482,9 @@ sp16_hal_status_t sp16_hw_alsa_open_ak4452_streams(
                 alsa->period_frames,
                 alsa->periods,
                 &alsa->ak4452_0p)) {
-            return SP16_HAL_ERR_SYS;
+            goto rollback_ak4452;
         }
+        opened_0p = true;
     }
 
     if (open_master_0c && alsa->ak4452_0c.fd < 0) {
@@ -3490,8 +3501,9 @@ sp16_hal_status_t sp16_hw_alsa_open_ak4452_streams(
                 alsa->period_frames,
                 alsa->periods,
                 &alsa->ak4452_0c)) {
-            return SP16_HAL_ERR_SYS;
+            goto rollback_ak4452;
         }
+        opened_0c = true;
     }
 
     if (open_slave_1p && alsa->ak4452_1p.fd < 0) {
@@ -3508,8 +3520,9 @@ sp16_hal_status_t sp16_hw_alsa_open_ak4452_streams(
                 alsa->period_frames,
                 alsa->periods,
                 &alsa->ak4452_1p)) {
-            return SP16_HAL_ERR_SYS;
+            goto rollback_ak4452;
         }
+        opened_1p = true;
     }
 
     if (open_slave_1c && alsa->ak4452_1c.fd < 0) {
@@ -3526,11 +3539,29 @@ sp16_hal_status_t sp16_hw_alsa_open_ak4452_streams(
                 alsa->period_frames,
                 alsa->periods,
                 &alsa->ak4452_1c)) {
-            return SP16_HAL_ERR_SYS;
+            goto rollback_ak4452;
         }
+        opened_1c = true;
     }
 
     return SP16_HAL_OK;
+
+rollback_ak4452:
+    /* RED-09 slave-first teardown of only the streams opened by this call. */
+    if (opened_1c) {
+        sp16_alsa_drop_and_close_stream(&alsa->ak4452_1c);
+    }
+    if (opened_1p) {
+        sp16_alsa_drop_and_close_stream(&alsa->ak4452_1p);
+    }
+    if (opened_0c) {
+        sp16_alsa_drop_and_close_stream(&alsa->ak4452_0c);
+    }
+    if (opened_0p) {
+        sp16_alsa_drop_and_close_stream(&alsa->ak4452_0p);
+    }
+    alsa->streams_started = false;
+    return SP16_HAL_ERR_SYS;
 #else
     (void)open_master_0p;
     (void)open_master_0c;
