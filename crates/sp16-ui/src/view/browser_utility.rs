@@ -2304,29 +2304,29 @@ const PRESET_MODAL_SCRIM: ColorRgba8 = ColorRgba8::rgba(0, 0, 0, 175);
 pub(crate) fn render_preset_browser_popup(b: &mut PlanBuilder, snap: &AppSnapshot, ui: &UiState) {
     b.fill(RectI16::FULL_SCREEN, PRESET_MODAL_SCRIM);
 
-    // Centered floating modal (x = 28..772, y = 28..444)
-    let modal = RectI16::new(28, 28, 744, 416);
+    // Centered floating modal (x = 28..772, y = 32..446)
+    let modal = RectI16::new(28, 32, 744, 414);
     b.shadow(modal, 5, 10, SHADOW_MODAL);
     b.fill_rounded(modal, 5, BG_MODAL);
-    b.fill(RectI16::new(29, 28, 742, 2), OVERLAY_PRIMARY_BLUE);
-    b.fill(RectI16::new(29, 96, 742, 1), KB_HEADER_DIVIDER);
+    b.fill(RectI16::new(29, 32, 742, 2), OVERLAY_PRIMARY_BLUE);
+    b.fill(RectI16::new(29, 78, 742, 1), KB_HEADER_DIVIDER);
     b.stroke_rounded(modal, 5, 1, BORDER_STRONG);
 
     b.styled_text(
-        RectI16::new(44, 54, 320, 24),
+        RectI16::new(44, 46, 360, 22),
         "PRESETS",
         UiTextStyle::BodyStrong,
         UiTextAlign::Left,
         TEXT_PRIMARY,
     );
-    let close_rect = RectI16::new(720, BODY_Y, 44, 40);
     b.styled_text(
-        close_rect,
-        "X",
+        RectI16::new(734, 44, 24, 22),
+        "×",
         UiTextStyle::BodyStrong,
         UiTextAlign::Center,
         TEXT_SECONDARY,
     );
+    let close_rect = RectI16::new(720, BODY_Y, 44, 40);
     b.add_target(close_rect, UiMsg::ClosePresetPopup);
 
     // Left preset list pane (x = 42..508, y = 104..402)
@@ -2966,61 +2966,188 @@ pub(crate) fn render_copy_target_popup(b: &mut PlanBuilder, ui: &UiState) {
     let Some(kind) = ui.copy_popup else {
         return;
     };
-    clear_modal_surfaces(b);
+    b.fill(RectI16::FULL_SCREEN, PRESET_MODAL_SCRIM);
 
-    // Centered floating modal (x=140..660, y=72..408).
-    let modal = RectI16::new(140, 72, 520, 336);
-    b.shadow(modal, 5, 10, SHADOW_MODAL);
-    b.fill_rounded(modal, 5, BG_MODAL);
-    b.fill(RectI16::new(141, 74, 518, 40), SURFACE_2);
-    b.fill(RectI16::new(141, 72, 518, 2), ACCENT_BLUE);
-    b.fill(RectI16::new(140, 114, 520, 1), BORDER_HAIRLINE);
-    b.stroke_rounded(modal, 5, 1, BORDER_STRONG);
+    // Centered full-height livesp16 Copy modal (x=54..746, y=42..442, w=692, h=400).
+    let modal = RectI16::new(54, 42, 692, 400);
+    b.shadow(modal, 4, 10, SHADOW_MODAL);
+    b.fill_rounded(modal, 4, BG_MODAL);
+    b.fill(RectI16::new(55, 42, 690, 2), OVERLAY_PRIMARY_BLUE);
+    b.fill(RectI16::new(55, 76, 690, 1), BORDER_HAIRLINE);
+    b.stroke_rounded(modal, 4, 1, BORDER_STRONG);
 
     b.styled_text(
-        RectI16::new(160, 84, 320, 20),
+        RectI16::new(68, 50, 360, 20),
         kind.title(),
         UiTextStyle::BodyStrong,
         UiTextAlign::Left,
         TEXT_PRIMARY,
     );
-    let close_rect = RectI16::new(604, 76, 44, 40);
     b.styled_text(
-        close_rect,
-        "X",
+        RectI16::new(718, 48, 20, 20),
+        "×",
         UiTextStyle::BodyStrong,
         UiTextAlign::Center,
         TEXT_SECONDARY,
     );
-    b.add_target(close_rect, UiMsg::CloseCopyPopup);
+    b.add_target(RectI16::new(698, BODY_Y, 44, 40), UiMsg::CloseCopyPopup);
 
-    for idx in 0..16usize {
-        let col = idx % 4;
-        let row = idx / 4;
-        let pad = RectI16::new(152 + (col as i16) * 128, 124 + (row as i16) * 68, 112, 54);
-        b.fill_rounded(pad, 4, SURFACE_2);
-        b.stroke_rounded(pad, 4, 1, BORDER_HAIRLINE);
-        b.fill_rounded(
-            RectI16::new(pad.x + 1, pad.y + 1, pad.w.saturating_sub(2), 5),
-            2,
-            rack_color(idx),
-        );
-        b.styled_text(
-            RectI16::new(pad.x + 4, pad.y + 22, pad.w.saturating_sub(8), 20),
-            format!("{}{:02}", kind.prefix(), idx + 1),
-            UiTextStyle::BodyStrong,
-            UiTextAlign::Center,
-            TEXT_PRIMARY,
-        );
-        b.add_target(pad, UiMsg::SelectCopyDestination(idx as u8));
-    }
-
+    // Subtitle row: SOURCE left, TARGET blue right
     b.styled_text(
-        RectI16::new(160, 388, 480, 14),
-        "Tap a destination slot · BACK closes",
+        RectI16::new(68, 84, 240, 16),
+        "SOURCE: R01 > T01",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_SECONDARY,
+    );
+    b.styled_text(
+        RectI16::new(510, 84, 222, 16),
+        format!("TARGET: {}02", kind.prefix()),
+        UiTextStyle::Caption,
+        UiTextAlign::Right,
+        ACCENT_BLUE,
+    );
+
+    // Column captions + vertical hairline divider
+    b.styled_text(
+        RectI16::new(68, 104, 180, 14),
+        "RACK (R01-R16)",
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_MUTED,
+    );
+    b.styled_text(
+        RectI16::new(416, 104, 180, 14),
+        "TRACK (T01-T16)",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+    b.fill(RectI16::new(400, 106, 1, 256), BORDER_HAIRLINE);
+
+    // Dual 4x4 grids in hardware bottom-to-top pad order (row 0 = 13..16, row 3 = 1..4)
+    let tile_w: u16 = 74;
+    let tile_h: u16 = 54;
+    let gap_x: i16 = 6;
+    let gap_y: i16 = 6;
+    for grid_side in 0..2usize {
+        let x0: i16 = if grid_side == 0 { 68 } else { 416 };
+        let prefix = if grid_side == 0 { "R" } else { "T" };
+        let is_target_grid = match kind {
+            crate::CopyTargetKind::Rack => grid_side == 0,
+            _ => grid_side == 1,
+        };
+        for row in 0..4usize {
+            let hw_row = 3 - row;
+            for col in 0..4usize {
+                let idx = hw_row * 4 + col;
+                let tx = x0 + (col as i16) * (tile_w as i16 + gap_x);
+                let ty = 122 + (row as i16) * (tile_h as i16 + gap_y);
+                let tile = RectI16::new(tx, ty, tile_w, tile_h);
+                let is_src = idx == 0;
+                let is_sel = is_target_grid && idx == 1;
+                b.fill_rounded(
+                    tile,
+                    3,
+                    if is_sel {
+                        BG_CARD_SEL
+                    } else if is_src {
+                        SURFACE_3
+                    } else {
+                        SURFACE_2
+                    },
+                );
+                b.stroke_rounded(
+                    tile,
+                    3,
+                    1,
+                    if is_sel || is_src {
+                        ACCENT_BLUE
+                    } else {
+                        BORDER_HAIRLINE
+                    },
+                );
+                // Small colored corner pill (R01..R16 / T01..T16)
+                let pill = RectI16::new(tx + 5, ty + 5, 26, 14);
+                b.fill_rounded(pill, 2, rack_color(idx));
+                b.styled_text(
+                    pill,
+                    format!("{prefix}{:02}", idx + 1),
+                    UiTextStyle::Caption,
+                    UiTextAlign::Center,
+                    BG_CANVAS,
+                );
+                if is_src {
+                    b.styled_text(
+                        RectI16::new(tx + 36, ty + 5, 32, 14),
+                        "SRC",
+                        UiTextStyle::Caption,
+                        UiTextAlign::Right,
+                        TEXT_SECONDARY,
+                    );
+                }
+                b.styled_text(
+                    RectI16::new(tx + 5, ty + 26, tile_w - 10, 18),
+                    format!(
+                        "{} {:02}",
+                        if grid_side == 0 { "RACK" } else { "TRK" },
+                        idx + 1
+                    ),
+                    UiTextStyle::Caption,
+                    UiTextAlign::Left,
+                    if idx < 6 { TEXT_PRIMARY } else { TEXT_MUTED },
+                );
+                if is_target_grid {
+                    b.add_target(tile, UiMsg::SelectCopyDestination(idx as u8));
+                }
+            }
+        }
+    }
+
+    // Bottom action bar: INCLUDE SEQ toggle left, CANCEL & solid blue COPY right
+    b.fill(RectI16::new(68, 370, 664, 1), BORDER_HAIRLINE);
+    let inc_rect = RectI16::new(68, 380, 164, 44);
+    b.fill_rounded(inc_rect, 3, SURFACE_2);
+    b.stroke_rounded(inc_rect, 3, 1, BORDER_HAIRLINE);
+    b.fill(
+        RectI16::new(inc_rect.x + 10, inc_rect.y + 6, inc_rect.w - 20, 2),
+        ACCENT_BLUE,
+    );
+    b.styled_text(
+        RectI16::new(inc_rect.x + 6, inc_rect.y + 14, inc_rect.w - 12, 20),
+        "INCLUDE SEQ: ON",
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        TEXT_PRIMARY,
+    );
+
+    let cancel_rect = RectI16::new(502, 380, 110, 44);
+    b.fill_rounded(cancel_rect, 3, SURFACE_2);
+    b.stroke_rounded(cancel_rect, 3, 1, BORDER_HAIRLINE);
+    b.styled_text(
+        cancel_rect,
+        "CANCEL",
+        UiTextStyle::Badge,
+        UiTextAlign::Center,
+        TEXT_PRIMARY,
+    );
+    b.add_target(
+        RectI16::new(cancel_rect.x, 376, cancel_rect.w, 40),
+        UiMsg::CloseCopyPopup,
+    );
+
+    let copy_rect = RectI16::new(620, 380, 112, 44);
+    b.fill_rounded(copy_rect, 3, OVERLAY_PRIMARY_BLUE);
+    b.styled_text(
+        copy_rect,
+        "COPY",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Center,
+        BG_CANVAS,
+    );
+    b.add_target(
+        RectI16::new(copy_rect.x, 376, copy_rect.w, 40),
+        UiMsg::SelectCopyDestination(1),
     );
 }
 
