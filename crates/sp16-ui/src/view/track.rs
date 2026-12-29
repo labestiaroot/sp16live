@@ -2710,7 +2710,7 @@ fn render_eq_bode_and_fft(
 ) {
     let title = crate::view::fx_descriptor_name(desc);
     b.styled_text(
-        RectI16::new(canvas.x + 12, canvas.y + 5, 420, 16),
+        RectI16::new(canvas.x + 280, canvas.y + 24, 220, 16),
         format!("{title} · RESPONSE"),
         UiTextStyle::Caption,
         UiTextAlign::Left,
@@ -2732,22 +2732,54 @@ fn render_eq_bode_and_fft(
         TEXT_MUTED,
     );
 
-    mode_chip(
-        b,
-        canvas.x + 12,
-        canvas.y + 22,
-        196,
-        "CH MODE: STEREO | MID/SIDE",
-        true,
+    let draw_seg =
+        |b: &mut PlanBuilder, x: i16, y: i16, w: u16, h: u16, label: &str, active: bool| {
+            let rect = RectI16::new(x, y, w, h);
+            b.fill_rounded(rect, 3, if active { SURFACE_2 } else { BG_PANEL });
+            b.stroke_rounded(
+                rect,
+                3,
+                1,
+                if active {
+                    BORDER_STRONG
+                } else {
+                    BORDER_HAIRLINE
+                },
+            );
+            if active {
+                b.fill(RectI16::new(x + 2, y, w.saturating_sub(4), 2), ACCENT_BLUE);
+            }
+            b.styled_text(
+                rect,
+                label,
+                UiTextStyle::Caption,
+                UiTextAlign::Center,
+                if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+            );
+        };
+
+    b.styled_text(
+        RectI16::new(canvas.x + 12, canvas.y + 6, 60, 14),
+        "CH MODE",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
     );
-    mode_chip(
-        b,
-        canvas.x + 216,
-        canvas.y + 22,
-        208,
-        "LOW CUT: OFF | 12 dB | 24 dB",
-        false,
+    let ch_y = canvas.y + 22;
+    draw_seg(b, canvas.x + 12, ch_y, 56, 18, "STEREO", true);
+    draw_seg(b, canvas.x + 70, ch_y, 60, 18, "MID/SIDE", false);
+
+    b.styled_text(
+        RectI16::new(canvas.x + 140, canvas.y + 6, 52, 14),
+        "LOW CUT",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
     );
+    let lc_y = canvas.y + 22;
+    draw_seg(b, canvas.x + 140, lc_y, 38, 18, "OFF", true);
+    draw_seg(b, canvas.x + 180, lc_y, 42, 18, "12 dB", false);
+    draw_seg(b, canvas.x + 224, lc_y, 42, 18, "24 dB", false);
 
     // Plot cavity: bottom <= 390 (strictly <= HEADER_H + 340 = 392)
     let plot = RectI16::new(
@@ -3484,21 +3516,115 @@ fn render_filter_visualizer(
 ) {
     let title = crate::view::fx_descriptor_name(desc);
     b.styled_text(
-        RectI16::new(canvas.x + 12, canvas.y + 6, 520, 16),
+        RectI16::new(canvas.x + 382, canvas.y + 8, 380, 16),
         format!("{title} · 24 dB/OCT RESONANT RESPONSE"),
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
     );
-    let plot = RectI16::new(canvas.x + 16, canvas.y + 30, canvas.w - 32, canvas.h - 48);
+
+    let draw_seg =
+        |b: &mut PlanBuilder, x: i16, y: i16, w: u16, h: u16, label: &str, active: bool| {
+            let rect = RectI16::new(x, y, w, h);
+            b.fill_rounded(rect, 3, if active { SURFACE_2 } else { BG_PANEL });
+            b.stroke_rounded(
+                rect,
+                3,
+                1,
+                if active {
+                    BORDER_STRONG
+                } else {
+                    BORDER_HAIRLINE
+                },
+            );
+            if active {
+                b.fill(RectI16::new(x + 2, y, w.saturating_sub(4), 2), ACCENT_BLUE);
+            }
+            b.styled_text(
+                rect,
+                label,
+                UiTextStyle::Caption,
+                UiTextAlign::Center,
+                if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+            );
+        };
+
+    let row_y = canvas.y + 8;
+    b.styled_text(
+        RectI16::new(canvas.x + 12, row_y, 34, 14),
+        "TYPE",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+    let mut tx = canvas.x + 50;
+    for (label, w, active) in [
+        ("LPF", 34u16, true),
+        ("HPF", 34, false),
+        ("BPF", 34, false),
+        ("OFF", 34, false),
+    ] {
+        draw_seg(b, tx, row_y, w, 20, label, active);
+        tx += w as i16 + 2;
+    }
+    b.styled_text(
+        RectI16::new(canvas.x + 206, row_y, 42, 14),
+        "SLOPE",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
+    draw_seg(b, canvas.x + 252, row_y, 56, 20, "12 dB/Oct", true);
+    draw_seg(b, canvas.x + 310, row_y, 56, 20, "24 dB/Oct", false);
+
+    let plot = RectI16::new(
+        canvas.x + 34,
+        canvas.y + 32,
+        canvas.w.saturating_sub(46),
+        canvas.h.saturating_sub(54),
+    );
     b.fill_rounded(plot, 3, BG_GRAPH);
     b.stroke_rounded(plot, 3, 1, GRID_LINE);
+
+    const DB_ROWS: [(f32, &str, bool); 5] = [
+        (0.10, "+12", false),
+        (0.30, "+6", false),
+        (0.50, "0", true),
+        (0.70, "-6", false),
+        (0.90, "-12", false),
+    ];
+    for (frac, lbl, is_zero) in DB_ROWS {
+        let gy = plot.y + (f32::from(plot.h) * frac).round() as i16;
+        b.fill(
+            RectI16::new(plot.x, gy, plot.w, 1),
+            if is_zero { GRID_ZERO } else { GRID_LINE },
+        );
+        b.styled_text(
+            RectI16::new(canvas.x + 4, gy - 7, 26, 14),
+            lbl,
+            UiTextStyle::Caption,
+            UiTextAlign::Right,
+            TEXT_MUTED,
+        );
+    }
+    const FREQ_TICKS: [&str; 8] = ["50", "100", "200", "500", "1K", "2K", "5K", "10K"];
+    let col_w = plot.w / 8;
+    for (idx, lbl) in FREQ_TICKS.iter().enumerate() {
+        let gx = plot.x + (idx as i16) * (col_w as i16);
+        b.fill(RectI16::new(gx, plot.y, 1, plot.h), GRID_LINE);
+        b.styled_text(
+            RectI16::new(gx, plot.bottom() as i16 + 3, col_w, 14),
+            *lbl,
+            UiTextStyle::Caption,
+            UiTextAlign::Center,
+            TEXT_MUTED,
+        );
+    }
 
     let cutoff_u = slot.params[0].clamp(0.08, 0.92);
     let reso = slot.params[1].clamp(0.0, 1.0);
     let base_y = plot.bottom() as i16 - 10;
-    let pass_y = plot.y + (plot.h as i16 / 2);
-
+    let pass_y = plot.y + (f32::from(plot.h) * 0.55).round() as i16;
     let mut pts: Vec<(i16, i16)> = Vec::with_capacity(64);
     for i in 0..64 {
         let u = (i as f32) / 63.0;
@@ -3509,13 +3635,39 @@ fn render_filter_visualizer(
         };
         let d = (u - cutoff_u) / 0.055;
         let bump = reso * 0.42 * (-0.5 * d * d).exp();
-        let px = plot.x + 4 + (u * f32::from(plot.w - 8)).round() as i16;
+        let px = plot.x + 4 + (u * f32::from(plot.w.saturating_sub(8))).round() as i16;
         let py = (f32::from(pass_y) + slope * f32::from(base_y - pass_y) - bump * f32::from(plot.h))
             .clamp(f32::from(plot.y + 8), f32::from(base_y))
             .round() as i16;
         pts.push((px, py));
     }
+    let cutoff_x = plot.x + 4 + (cutoff_u * f32::from(plot.w.saturating_sub(8))).round() as i16;
+    let cutoff_y = pts
+        .iter()
+        .min_by_key(|p| (p.0 - cutoff_x).abs())
+        .map(|p| p.1)
+        .unwrap_or(pass_y);
+    b.fill(
+        RectI16::new(cutoff_x, plot.y + 4, 1, plot.h.saturating_sub(8)),
+        with_alpha(TEXT_SECONDARY, 120),
+    );
     b.polyline(plot, pts, 2, DSP_COPPER, Some(DSP_COPPER_FILL));
+    b.fill_rounded(
+        RectI16::new(cutoff_x - 3, cutoff_y - 3, 6, 6),
+        3,
+        DSP_COPPER,
+    );
+
+    let pill = RectI16::new(plot.right() as i16 - 56, plot.y + 6, 48, 18);
+    b.fill_rounded(pill, 3, SURFACE_2);
+    b.stroke_rounded(pill, 3, 1, DSP_COPPER);
+    b.styled_text(
+        pill,
+        "LPF 12",
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        TEXT_PRIMARY,
+    );
 }
 
 /// Chorus / Flanger / Phaser / Tremolo / RingMod: Warm copper dual phase-shifted LFO sweep.
