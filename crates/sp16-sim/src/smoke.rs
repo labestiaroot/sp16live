@@ -743,10 +743,18 @@ pub fn render_parity_suite(out_dir: &Path) -> Result<ParitySuiteReport, String> 
     let _ = update_ui(&mut model, &mut ui, UiMsg::StartTouchCal);
     let p_tcal = view_ui(&model.snapshot(), &tel, &ui);
     verify_plan_invariants(&p_tcal, false)?;
-    png_files.push(render_parity_png("utility-touch-cal.png", &p_tcal, out_dir)?);
-    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Utility));
-
-    // POPUPS (additional)
+    png_files.push(render_parity_png(
+        "utility-touch-cal.png",
+        &p_tcal,
+        out_dir,
+    )?);
+    // POPUPS (additional) — capture over TrackView (matching livesp16 modal backdrops)
+    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::TrackView));
+    let _ = update_ui(
+        &mut model,
+        &mut ui,
+        UiMsg::SelectTrackChainNode(sp16_ui::TrackChainNode::Src),
+    );
     let _ = update_ui(
         &mut model,
         &mut ui,
