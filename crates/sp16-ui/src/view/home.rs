@@ -201,9 +201,9 @@ fn render_dual_split_panes(
     let rack_model = &snap.racks[focused_r];
 
     let (frame_y, frame_h, header_y, grid_y0, tile_h): (i16, u16, i16, i16, u16) = if armed {
-        (BODY_Y + 42, 320, BODY_Y + 46, BODY_Y + 62, 72)
+        (BODY_Y + 42, 296, BODY_Y + 46, BODY_Y + 62, 68)
     } else {
-        (BODY_Y + 4, 356, BODY_Y + 9, BODY_Y + 30, 79)
+        (BODY_Y + 4, 338, BODY_Y + 9, BODY_Y + 30, 72)
     };
     let gap: i16 = 4;
 
@@ -604,7 +604,7 @@ fn render_zoomed_home_grid(
     rack_model: &sp16_model::RackModel,
 ) {
     let tile_w: u16 = 195;
-    let tile_h: u16 = 76;
+    let tile_h: u16 = 72;
     let gap: i16 = 4;
     let start_y = BODY_Y + 44; // 96
 

@@ -2,10 +2,10 @@
 //! for the native `800 x 480` `CWX4352` LVDS display (`PRD §6.1`).
 //!
 //! Strict visual restraint:
-//! - Matte charcoal surfaces (`#0B0D10` -> `#13161B` -> `#1A1E25` -> `#232833`)
-//! - Uniform `1 px` `#2A303B` hairlines on resting controls (zero rainbow neon outlines!)
-//! - Semantic color strictly reserved for active focus (`#569DFF`), play/LED (`#4ADD8C`),
-//!   P-Lock/mod (`#FE6270`), caution/arm-mute (`#F7B83D`), REC/clip (`#F53C41`), and
+//! - Matte charcoal surfaces (`#090B0E` -> `#13161B` -> `#1A1E25` -> `#242A35`)
+//! - Uniform `1 px` `#2A313D` hairlines on resting controls (zero rainbow neon outlines!)
+//! - Semantic color strictly reserved for active focus (`#2E8BFF`), play/LED (`#38DF82`),
+//!   P-Lock/mod (`#FF5C70`), caution/arm-mute (`#F7B83D`), REC/clip (`#FF5C70`), and
 //!   warm copper DSP curves (`#E68A3E`).
 
 use sp16_core::SPI_LED_RGB_MAX;
@@ -15,10 +15,10 @@ use crate::ColorRgba8;
 // ---------------------------------------------------------------------------
 // Core `sixteen-ui` Matte Charcoal Surfaces
 // ---------------------------------------------------------------------------
-pub const BG_CANVAS: ColorRgba8 = ColorRgba8::rgb(11, 13, 16); // #0B0D10
+pub const BG_CANVAS: ColorRgba8 = ColorRgba8::rgb(9, 11, 14); // #090B0E
 pub const SURFACE_1: ColorRgba8 = ColorRgba8::rgb(19, 22, 27); // #13161B
 pub const SURFACE_2: ColorRgba8 = ColorRgba8::rgb(26, 30, 37); // #1A1E25
-pub const SURFACE_3: ColorRgba8 = ColorRgba8::rgb(35, 40, 51); // #232833
+pub const SURFACE_3: ColorRgba8 = ColorRgba8::rgb(36, 42, 53); // #242A35
 
 pub const BG_HEADER: ColorRgba8 = SURFACE_1;
 pub const BG_HEADER_TOP: ColorRgba8 = SURFACE_1;
@@ -35,14 +35,14 @@ pub const BG_CARD_BOT: ColorRgba8 = SURFACE_2;
 pub const BG_CARD_ACTIVE: ColorRgba8 = SURFACE_3;
 pub const BG_CARD_ACTIVE_TOP: ColorRgba8 = SURFACE_3;
 pub const BG_CARD_ACTIVE_BOT: ColorRgba8 = SURFACE_3;
-/// Matte `#1A1E25` + `16%` `#569DFF29` selection fill (pre-blended opaque for crisp contrast).
-pub const BG_CARD_SEL: ColorRgba8 = ColorRgba8::rgb(35, 50, 72);
+/// Matte `#1A1E25` + `16%` `#2E8BFF29` selection fill (pre-blended opaque for crisp contrast).
+pub const BG_CARD_SEL: ColorRgba8 = ColorRgba8::rgb(29, 47, 71); // #1D2F47
 
 pub const BG_FOOTER: ColorRgba8 = SURFACE_1;
 pub const BG_FOOTER_TOP: ColorRgba8 = SURFACE_1;
 pub const BG_FOOTER_BOT: ColorRgba8 = SURFACE_1;
 
-pub const BG_MODAL_SCRIM: ColorRgba8 = ColorRgba8::rgba(11, 13, 16, 184); // #0B0D10B8
+pub const BG_MODAL_SCRIM: ColorRgba8 = ColorRgba8::rgba(9, 11, 14, 184); // #090B0EB8
 pub const BG_MODAL: ColorRgba8 = SURFACE_1;
 pub const BG_MODAL_TOP: ColorRgba8 = SURFACE_2;
 pub const BG_MODAL_BOT: ColorRgba8 = SURFACE_1;
@@ -65,22 +65,22 @@ pub const TILE_EMPTY_BG: ColorRgba8 = ColorRgba8::rgb(19, 22, 27); // #13161B
 // ---------------------------------------------------------------------------
 // Hairlines & Plot Grids
 // ---------------------------------------------------------------------------
-pub const BORDER_HAIRLINE: ColorRgba8 = ColorRgba8::rgb(42, 48, 59); // #2A303B
-pub const BORDER_SUBTLE: ColorRgba8 = ColorRgba8::rgb(42, 48, 59); // #2A303B
-pub const BORDER_STRONG: ColorRgba8 = ColorRgba8::rgb(58, 66, 80); // #3A4250
+pub const BORDER_HAIRLINE: ColorRgba8 = ColorRgba8::rgb(42, 49, 61); // #2A313D
+pub const BORDER_SUBTLE: ColorRgba8 = ColorRgba8::rgb(42, 49, 61); // #2A313D
+pub const BORDER_STRONG: ColorRgba8 = ColorRgba8::rgb(66, 76, 94); // #424C5E
 pub const GRID_LINE: ColorRgba8 = ColorRgba8::rgb(30, 35, 44); // #1E232C
 pub const GRID_ZERO: ColorRgba8 = ColorRgba8::rgb(46, 54, 69); // #2E3645
 
 // ---------------------------------------------------------------------------
 // Semantic Accents & DSP Plot Colors
 // ---------------------------------------------------------------------------
-pub const ACCENT_BLUE: ColorRgba8 = ColorRgba8::rgb(86, 157, 255); // #569DFF focus / selection
-pub const ACCENT_WEAK: ColorRgba8 = ColorRgba8::rgba(86, 157, 255, 41); // #569DFF29 (16% tint)
-pub const ACCENT_MOD: ColorRgba8 = ColorRgba8::rgb(254, 98, 112); // #FE6270 coral dot / P-Lock
-pub const ACCENT_GREEN: ColorRgba8 = ColorRgba8::rgb(74, 221, 140); // #4ADD8C emerald play / LED
+pub const ACCENT_BLUE: ColorRgba8 = ColorRgba8::rgb(46, 139, 255); // #2E8BFF focus / selection
+pub const ACCENT_WEAK: ColorRgba8 = ColorRgba8::rgba(46, 139, 255, 41); // #2E8BFF29 (16% tint)
+pub const ACCENT_MOD: ColorRgba8 = ColorRgba8::rgb(255, 92, 112); // #FF5C70 coral dot / P-Lock
+pub const ACCENT_GREEN: ColorRgba8 = ColorRgba8::rgb(56, 223, 130); // #38DF82 emerald play / LED
 pub const ACCENT_AMBER: ColorRgba8 = ColorRgba8::rgb(247, 184, 61); // #F7B83D warn / arm-mute / -6dB
-pub const ACCENT_RED: ColorRgba8 = ColorRgba8::rgb(245, 60, 65); // #F53C41 REC / clip / danger
-pub const ACCENT_CYAN: ColorRgba8 = ColorRgba8::rgb(86, 157, 255); // Unified calm studio blue
+pub const ACCENT_RED: ColorRgba8 = ColorRgba8::rgb(255, 92, 112); // #FF5C70 REC / clip / danger
+pub const ACCENT_CYAN: ColorRgba8 = ColorRgba8::rgb(46, 139, 255); // Unified calm studio blue
 pub const ACCENT_VIOLET: ColorRgba8 = ColorRgba8::rgb(148, 142, 232); // Muted studio slate-violet
 pub const ACCENT_MAGENTA: ColorRgba8 = ACCENT_MOD; // Coral mod accent
 pub const DSP_COPPER: ColorRgba8 = ColorRgba8::rgb(230, 138, 62); // #E68A3E signature DSP curve

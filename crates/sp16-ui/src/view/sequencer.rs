@@ -418,14 +418,14 @@ pub(crate) fn render_sequencer_body(
     // -----------------------------------------------------------------------
     // Lower Lane (y=240..410, h=170)
     // -----------------------------------------------------------------------
-    let lane = RectI16::new(8, BODY_Y + 188, 784, 170);
+    let lane = RectI16::new(8, BODY_Y + 188, 784, 160);
     b.fill_rounded(lane, 4, BG_PANEL);
     b.stroke_rounded(lane, 4, 1, BORDER_HAIRLINE);
 
     match ui.seq_submode {
         SeqSubmode::Steps | SeqSubmode::PLocks => {
             render_step_lane(b, pat_data, page, ui.seq_selected_step, lane);
-            let insp_y = lane.y + 104;
+            let insp_y = lane.y + 90;
             b.fill(
                 RectI16::new(lane.x + 6, insp_y - 4, lane.w - 12, 1),
                 BORDER_HAIRLINE,

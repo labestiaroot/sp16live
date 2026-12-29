@@ -133,9 +133,9 @@ def main() -> int:
             rms_rgb_delta = sum(stat.rms) / 3.0
             rgb_mae_pct = mean_rgb_delta / 255.0 * 100.0
             px_gt_16_pct = px_gt_thresh_pct(diff, (0, 0, 800, 480), 16)
-            top_mae_pct = zone_mae_pct(diff, (0, 0, 800, 52))
-            body_mae_pct = zone_mae_pct(diff, (0, 52, 800, 416))
-            foot_mae_pct = zone_mae_pct(diff, (0, 416, 800, 480))
+            top_mae_pct = zone_mae_pct(diff, (0, 0, 800, 70))
+            body_mae_pct = zone_mae_pct(diff, (0, 70, 800, 420))
+            foot_mae_pct = zone_mae_pct(diff, (0, 420, 800, 480))
             l_thumb = l_img.resize((cell_w, cell_h), Image.Resampling.LANCZOS)
             h_thumb = build_heatmap(diff, (cell_w, cell_h))
         else:
