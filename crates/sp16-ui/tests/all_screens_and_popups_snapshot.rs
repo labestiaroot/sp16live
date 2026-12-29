@@ -363,9 +363,13 @@ fn all_mixer_modes_render_valid_clean_plans() {
             !plan.compact_hit_targets.is_empty(),
             "mixer_{mode:?}: expected non-empty compact_hit_targets"
         );
-        assert!(plan_has_text(&plan, "SND A") || plan_has_text(&plan, "S-A"));
-        assert!(plan_has_text(&plan, "SND B") || plan_has_text(&plan, "S-B"));
-        assert!(plan_has_text(&plan, "MST"));
+        if matches!(mode, MixerViewMode::Afs | MixerViewMode::AFS) {
+            assert!(plan_has_text(&plan, "PROPHET-6 ANALOG FILTER"));
+        } else {
+            assert!(plan_has_text(&plan, "SND A") || plan_has_text(&plan, "S-A"));
+            assert!(plan_has_text(&plan, "SND B") || plan_has_text(&plan, "S-B"));
+            assert!(plan_has_text(&plan, "MST"));
+        }
     }
 }
 
