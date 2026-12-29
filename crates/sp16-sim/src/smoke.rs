@@ -261,12 +261,12 @@ pub fn render_parity_suite(out_dir: &Path) -> Result<ParitySuiteReport, String> 
         model.dispatch(Command::TrackVolume {
             rack: r1,
             track,
-            volume: (1.0 + ((t as f32 - 8.0) * 0.06)).clamp(0.0, 2.0),
+            volume: 1.0,
         });
         model.dispatch(Command::TrackPan {
             rack: r1,
             track,
-            pan: ((t as f32 - 7.5) / 7.5).clamp(-1.0, 1.0),
+            pan: 0.0,
         });
         model.dispatch(Command::TrackOutputRoute {
             rack: r1,

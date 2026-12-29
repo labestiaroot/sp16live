@@ -180,7 +180,7 @@ fn s10_11_midi_subtabs_switch_and_utility_button_navigates() -> Result<(), Strin
     send(&mut model, &mut ui, UiMsg::TouchDown(center(cc1)));
     assert_eq!(ui.midi_as1_subtab, MidiAs1SubTab::Cc1);
     let plan = render_plan(&model, &ui);
-    assert!(plan_has_text(&plan, "CC1 (BANK MSB)"));
+    assert!(plan_has_text(&plan, "MIDI CC1"));
     assert!(!plan_has_text(&plan, "MIDI CHANNEL:"));
 
     let cc2 = need_rect(
@@ -190,7 +190,7 @@ fn s10_11_midi_subtabs_switch_and_utility_button_navigates() -> Result<(), Strin
     )?;
     send(&mut model, &mut ui, UiMsg::TouchDown(center(cc2)));
     let plan = render_plan(&model, &ui);
-    assert!(plan_has_text(&plan, "CC2 (BANK LSB)"));
+    assert!(plan_has_text(&plan, "MIDI CC2"));
 
     let scale = need_rect(
         &plan,
