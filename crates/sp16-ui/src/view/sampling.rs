@@ -12,7 +12,7 @@ use crate::theme::{
     TEXT_PRIMARY, TEXT_SECONDARY, WAVE_ROSE, WAVE_ROSE_FILL,
 };
 use crate::view::{fx_slot_label, lfo_dest_label, PlanBuilder, TelemetrySnapshot, BODY_Y};
-use crate::{RectI16, UiIcon, UiMsg, UiTextAlign, UiTextStyle, SCREEN_W};
+use crate::{RectI16, UiIcon, UiMsg, UiTextAlign, UiTextStyle, BODY_H, SCREEN_W};
 
 // ===========================================================================
 // 1. Live Sampling & 64-Slice Wave Edit (WF-15 — REAL PCM Waveform)
@@ -28,7 +28,7 @@ pub(crate) fn render_sampling_body(
 
     // Left Compact Action Rail (x=4, y=52, w=116, h=362) mirroring sampling-edit.png:
     // REC -> SOFT LIMITER -> EDIT -> SAVE CHANGES with live status readouts below.
-    let rail = RectI16::new(4, BODY_Y, 116, 362);
+    let rail = RectI16::new(4, BODY_Y, 116, BODY_H);
     b.fill_rounded(rail, 4, BG_PANEL);
     b.stroke_rounded(rail, 4, 1, BORDER_HAIRLINE);
     b.styled_text(
@@ -142,7 +142,7 @@ pub(crate) fn render_sampling_body(
     );
 
     // Vertical Input Meter Column (x=124, y=52, w=38, h=362)
-    let meter_col = RectI16::new(124, BODY_Y, 38, 362);
+    let meter_col = RectI16::new(124, BODY_Y, 38, BODY_H);
     b.fill_rounded(meter_col, 4, BG_PANEL);
     b.stroke_rounded(meter_col, 4, 1, BORDER_HAIRLINE);
     b.styled_text(
@@ -375,14 +375,14 @@ pub(crate) fn render_sampling_body(
     );
 
     // Compact Bottom Wave-Edit Tool Row (x=166, y=330, w=628, h=86)
-    let tool = RectI16::new(166, BODY_Y + 278, 628, 86);
+    let tool = RectI16::new(166, BODY_Y + 260, 628, 86);
     b.fill_rounded(tool, 4, BG_PANEL);
     b.stroke_rounded(tool, 4, 1, BORDER_HAIRLINE);
 
     let trim_start = total / 10;
     let trim_end = total.saturating_sub(total / 10);
     let fade_len = we.active_frames().max(16) / 16;
-    let y1 = BODY_Y + 282;
+    let y1 = BODY_Y + 260;
     let btn_h: u16 = 40;
     let gap: i16 = 4;
     let mut x = 172i16;
@@ -465,7 +465,7 @@ pub(crate) fn render_sampling_body(
     let _ = x;
 
     // Secondary compact controls + overview zoom bar.
-    let y2 = BODY_Y + 324;
+    let y2 = BODY_Y + 308;
     b.matte_button(
         RectI16::new(172, y2, 52, 40),
         "CNT +",
@@ -1688,7 +1688,7 @@ pub(crate) fn render_touch_strip_body(b: &mut PlanBuilder, snap: &AppSnapshot, u
 
     // Bottom Calm Matte Scale & Chord Row (y = 356..404)
     let sc = &snap.scale_chord;
-    let y_sc = BODY_Y + 304;
+    let y_sc = BODY_Y + 290;
     b.matte_button(
         RectI16::new(12, y_sc, 160, 48),
         if sc.enabled {

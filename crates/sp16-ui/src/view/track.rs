@@ -578,7 +578,7 @@ fn render_src_pane(
     }
 
     // Band 3 left: SEQUENCE · P01 (x=6,y=336,w=560,h=76)
-    let seq = RectI16::new(6, BODY_Y + 284, 560, 76);
+    let seq = RectI16::new(6, BODY_Y + 274, 560, 76);
     b.fill_rounded(seq, 4, BG_PANEL);
     b.stroke_rounded(seq, 4, 1, BORDER_HAIRLINE);
     b.styled_text(
@@ -636,7 +636,7 @@ fn render_src_pane(
     b.add_target(seq, UiMsg::NavScreen(ScreenId::Sequencer));
 
     // Band 3 right: MOTION (x=572,y=336,w=222,h=76)
-    let motion = RectI16::new(572, BODY_Y + 284, 222, 76);
+    let motion = RectI16::new(572, BODY_Y + 274, 222, 76);
     b.fill_rounded(motion, 4, BG_PANEL);
     b.stroke_rounded(motion, 4, 1, BORDER_HAIRLINE);
     b.styled_text(

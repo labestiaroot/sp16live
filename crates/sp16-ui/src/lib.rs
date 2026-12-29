@@ -22,9 +22,9 @@ pub use view::{view, view_ui, view_with_telemetry, FxVisualSnapshot, TelemetrySn
 
 pub const SCREEN_W: u16 = 800;
 pub const SCREEN_H: u16 = 480;
-pub const HEADER_H: u16 = 52;
-pub const BODY_H: u16 = 364;
-pub const FOOTER_H: u16 = 64;
+pub const HEADER_H: u16 = 70;
+pub const BODY_H: u16 = 350;
+pub const FOOTER_H: u16 = 60;
 pub const MIN_TOUCH_W: u16 = 44;
 pub const MIN_TOUCH_H: u16 = 40;
 pub const MIN_FONT_PX: u8 = 13;
@@ -574,11 +574,11 @@ mod tests {
 
             // Header nav pills must exist on every non-TouchCal screen (INV-V3-05).
             assert_eq!(
-                plan_a.hit_test(TouchPoint::new_clamped(520, 24)),
+                plan_a.hit_test(TouchPoint::new_clamped(420, 40)),
                 Some(UiMsg::NavScreen(ScreenId::FxBuses))
             );
             assert_eq!(
-                plan_a.hit_test(TouchPoint::new_clamped(770, 24)),
+                plan_a.hit_test(TouchPoint::new_clamped(770, 40)),
                 Some(UiMsg::NavScreen(ScreenId::Utility))
             );
             // Footer K1 column must exist on every non-TouchCal screen.
@@ -3035,7 +3035,7 @@ mod tests {
         assert!(plan.full_redraw);
         assert!(plan_contains_text(&plan, "TRACK COPIED"));
         assert_eq!(
-            plan.hit_test(TouchPoint::new_clamped(520, 24)),
+            plan.hit_test(TouchPoint::new_clamped(420, 40)),
             Some(UiMsg::NavScreen(ScreenId::FxBuses))
         );
         let _ = update_ui(&mut model, &mut ui, UiMsg::DismissToast);
@@ -3574,7 +3574,7 @@ mod tests {
             let found = plan.hit_targets.iter().find(|t| t.action == action);
             assert!(found.is_some(), "missing toolbar pill target {action:?}");
             if let Some(target) = found {
-                assert_eq!(target.rect.y, 54, "toolbar pill {action:?} not aligned");
+                assert_eq!(target.rect.y, 72, "toolbar pill {action:?} not aligned");
                 assert_eq!(target.rect.h, 40, "toolbar pill {action:?} height != 40");
                 assert!(target.rect.w >= 44, "toolbar pill {action:?} too narrow");
                 rects.push(target.rect);
@@ -3640,7 +3640,7 @@ mod tests {
                 if let DrawCmd::StyledText { rect, text, .. }
                 | DrawCmd::TextLabel { rect, text, .. } = cmd
                 {
-                    if rect.y >= 52 && rect.bottom() <= 416 {
+                    if rect.y >= 70 && rect.bottom() <= 420 {
                         texts.push((*rect, text.clone()));
                     }
                 }
@@ -3679,7 +3679,7 @@ mod tests {
                 if let DrawCmd::StyledText { rect, text, .. }
                 | DrawCmd::TextLabel { rect, text, .. } = cmd
                 {
-                    if rect.y >= 52 && rect.bottom() <= 416 {
+                    if rect.y >= 70 && rect.bottom() <= 420 {
                         texts.push((*rect, text.clone()));
                     }
                 }

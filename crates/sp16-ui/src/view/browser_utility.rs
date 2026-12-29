@@ -59,7 +59,7 @@ pub(crate) fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot
         format!("{}:/{}", sb.root.label(), sb.current_path)
     };
     b.styled_text(
-        RectI16::new(40, 80, 200, 14),
+        RectI16::new(40, BODY_Y + 10, 200, 14),
         path_str,
         UiTextStyle::Caption,
         UiTextAlign::Left,
@@ -68,19 +68,19 @@ pub(crate) fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot
 
     // Header controls (all >= 44x40, y = 57..97, zero overlap)
     b.matte_button(
-        RectI16::new(246, 57, 56, 40),
+        RectI16::new(246, BODY_Y, 56, 40),
         "INT",
         sb.root == BrowserStorageRoot::Emmc,
         UiMsg::SetBrowserStorageRoot(BrowserStorageRoot::Emmc),
     );
     b.matte_button(
-        RectI16::new(306, 57, 54, 40),
+        RectI16::new(306, BODY_Y, 54, 40),
         "USB",
         sb.root == BrowserStorageRoot::Usb,
         UiMsg::SetBrowserStorageRoot(BrowserStorageRoot::Usb),
     );
     b.matte_button(
-        RectI16::new(364, 57, 58, 40),
+        RectI16::new(364, BODY_Y, 58, 40),
         ".. UP",
         false,
         UiMsg::BrowserNavigateUp,
@@ -93,14 +93,14 @@ pub(crate) fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot
         BrowserSortOrder::DurationDesc => "LONG",
     };
     b.matte_button(
-        RectI16::new(426, 57, 72, 40),
+        RectI16::new(426, BODY_Y, 72, 40),
         sort_lbl,
         false,
         UiMsg::CycleBrowserSortOrder,
     );
 
     // Live Kit-Build Target Badge (preserves exact "TARGET: R{:02} · T{:02}" contract)
-    let tgt_rect = RectI16::new(504, 57, 186, 40);
+    let tgt_rect = RectI16::new(504, BODY_Y, 186, 40);
     b.fill_rounded(tgt_rect, 4, SURFACE_2);
     b.stroke_rounded(tgt_rect, 4, 1, BORDER_HAIRLINE);
     b.fill_rounded(RectI16::new(506, 60, 3, 34), 1, rc);
@@ -124,7 +124,7 @@ pub(crate) fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot
     );
 
     b.matte_button(
-        RectI16::new(696, 57, 68, 40),
+        RectI16::new(696, BODY_Y, 68, 40),
         "X CLOSE",
         false,
         UiMsg::NavigateBack,
@@ -394,23 +394,23 @@ pub(crate) fn render_utility_body(
     );
 
     // Floating dark console window (x=14..786, y=54..414, w=772, h=360)
-    let win = RectI16::new(14, 54, 772, 360);
+    let win = RectI16::new(14, BODY_Y + 2, 772, BODY_H - 4);
     b.shadow(win, 5, 10, SHADOW_MODAL);
     b.fill_rounded(win, 5, OVERLAY_CARD_BG);
-    b.fill(RectI16::new(15, 56, 770, 40), SURFACE_2);
-    b.fill(RectI16::new(15, 54, 770, 2), OVERLAY_PRIMARY_BLUE);
-    b.fill(RectI16::new(15, 96, 770, 1), BORDER_HAIRLINE);
+    b.fill(RectI16::new(15, BODY_Y + 4, 770, 40), SURFACE_2);
+    b.fill(RectI16::new(15, BODY_Y + 2, 770, 2), OVERLAY_PRIMARY_BLUE);
+    b.fill(RectI16::new(15, BODY_Y + 44, 770, 1), BORDER_HAIRLINE);
     b.stroke_rounded(win, 5, 1, BORDER_STRONG);
 
     // Unified top bar: "UTILITY" title on left + "X" close button (44x40) on right
     b.styled_text(
-        RectI16::new(28, 66, 260, 20),
+        RectI16::new(28, BODY_Y + 14, 260, 12),
         "UTILITY",
         UiTextStyle::BodyStrong,
         UiTextAlign::Left,
         TEXT_PRIMARY,
     );
-    let close_rect = RectI16::new(736, 56, 44, 40);
+    let close_rect = RectI16::new(736, BODY_Y + 4, 44, 40);
     b.styled_text(
         close_rect,
         "X",
@@ -489,7 +489,7 @@ pub(crate) fn render_utility_body(
         TEXT_PRIMARY,
     );
     b.styled_text(
-        RectI16::new(hdr.x + 360, hdr.y + 5, hdr.w - 370, 16),
+        RectI16::new(hdr.x + 360, hdr.y + 15, hdr.w - 370, 16),
         format!("{settings_count} settings"),
         UiTextStyle::Caption,
         UiTextAlign::Right,
@@ -1921,7 +1921,7 @@ pub(crate) fn render_context_sheet_modal(b: &mut PlanBuilder, snap: &AppSnapshot
 }
 
 pub(crate) fn render_toast_banner(b: &mut PlanBuilder, message: &str) {
-    let rect = RectI16::new(120, BODY_Y + 312, 560, 44);
+    let rect = RectI16::new(120, BODY_Y + 306, 560, 44);
     b.shadow(rect, 4, 8, SHADOW_MODAL);
     b.fill_rounded(rect, 4, BG_MODAL);
     b.stroke_rounded(rect, 4, 1, ACCENT_AMBER);
@@ -2311,7 +2311,7 @@ pub(crate) fn render_preset_browser_popup(b: &mut PlanBuilder, snap: &AppSnapsho
         UiTextAlign::Left,
         TEXT_PRIMARY,
     );
-    let close_rect = RectI16::new(720, 52, 44, 40);
+    let close_rect = RectI16::new(720, BODY_Y, 44, 40);
     b.styled_text(
         close_rect,
         "X",
@@ -2544,19 +2544,19 @@ pub(crate) fn render_project_modal_popup(b: &mut PlanBuilder, snap: &AppSnapshot
         let prev = if cur == 0 { proj_count - 1 } else { cur - 1 };
         let next = (cur + 1) % proj_count;
         b.matte_button(
-            RectI16::new(552, 52, 44, 40),
+            RectI16::new(552, BODY_Y, 44, 40),
             "<",
             false,
             UiMsg::ProjectSelectCursor(prev),
         );
         b.matte_button(
-            RectI16::new(600, 52, 44, 40),
+            RectI16::new(600, BODY_Y, 44, 40),
             ">",
             false,
             UiMsg::ProjectSelectCursor(next),
         );
     }
-    let close_rect = RectI16::new(706, 52, 44, 40);
+    let close_rect = RectI16::new(706, BODY_Y, 44, 40);
     b.styled_text(
         close_rect,
         "X",
@@ -2793,7 +2793,7 @@ pub(crate) fn render_sidechain_source_popup(b: &mut PlanBuilder, ui: &UiState) {
         UiTextAlign::Left,
         TEXT_PRIMARY,
     );
-    let close_rect = RectI16::new(596, 64, 44, 40);
+    let close_rect = RectI16::new(596, BODY_Y, 44, 40);
     b.styled_text(
         close_rect,
         "X",
@@ -2855,7 +2855,7 @@ pub(crate) fn render_strip_param_popup(b: &mut PlanBuilder, ui: &UiState) {
         UiTextAlign::Left,
         TEXT_PRIMARY,
     );
-    let close_rect = RectI16::new(552, 64, 44, 40);
+    let close_rect = RectI16::new(552, BODY_Y, 44, 40);
     b.styled_text(
         close_rect,
         "X",
@@ -3062,7 +3062,7 @@ pub(crate) fn render_slice_grid_popup(b: &mut PlanBuilder, ui: &UiState) {
     clear_modal_surfaces(b);
 
     // Centered floating vertical picker (x=200..600, y=64..408).
-    let modal = RectI16::new(200, 64, 400, 344);
+    let modal = RectI16::new(200, BODY_Y, 400, 344);
     b.shadow(modal, 5, 10, SHADOW_MODAL);
     b.fill_rounded(modal, 4, BG_MODAL);
     b.fill(RectI16::new(201, 66, 398, 40), SURFACE_2);
@@ -3139,7 +3139,7 @@ pub(crate) fn render_motion_param_popup(b: &mut PlanBuilder, ui: &UiState) {
         UiTextAlign::Left,
         TEXT_PRIMARY,
     );
-    let close_rect = RectI16::new(548, 64, 44, 40);
+    let close_rect = RectI16::new(548, BODY_Y, 44, 40);
     b.styled_text(
         close_rect,
         "X",

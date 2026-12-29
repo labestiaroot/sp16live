@@ -470,7 +470,7 @@ pub(crate) fn render_xy_fx_body(
     }
 
     // Bottom mode switch (y=366, h=42)
-    let sw_y = col_y + 308;
+    let sw_y = col_y + 290;
     b.matte_button(
         RectI16::new(col_x, sw_y, 192, 42),
         "PERFORM",

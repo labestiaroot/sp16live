@@ -39,9 +39,9 @@ fn render_plan(model: &AppModel) -> RenderPlan {
 
 fn assert_plan_geometry_and_safety(plan: &RenderPlan, label: &str) {
     assert_eq!(HEADER_H + BODY_H + FOOTER_H, SCREEN_H);
-    assert_eq!(HEADER_H, 52);
-    assert_eq!(BODY_H, 364);
-    assert_eq!(FOOTER_H, 64);
+    assert_eq!(HEADER_H, 70);
+    assert_eq!(BODY_H, 350);
+    assert_eq!(FOOTER_H, 60);
     assert_eq!(SCREEN_W, 800);
     assert_eq!(SCREEN_H, 480);
 
