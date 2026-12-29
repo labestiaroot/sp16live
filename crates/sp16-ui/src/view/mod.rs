@@ -2150,6 +2150,69 @@ fn dynamic_footer_knobs(snap: &AppSnapshot, ui: &UiState) -> [KnobDisplay; KNOB_
                 },
             ]
         }
+        (ScreenId::Home, _) => {
+            let trk = &snap.racks[snap.focus.focused_rack.index()].tracks
+                [snap.focus.selected_track.index()];
+            let loop_on = trk.loop_end > trk.loop_start;
+            [
+                KnobDisplay {
+                    label: "VOLUME".to_owned(),
+                    value_text: format!("{}", (trk.volume * 100.0).round() as u16),
+                    norm_01: (trk.volume / 1.27).clamp(0.0, 1.0),
+                    bipolar: false,
+                    stepped_enum: false,
+                    lockable: true,
+                },
+                KnobDisplay {
+                    label: "PAN".to_owned(),
+                    value_text: format_pan(trk.pan),
+                    norm_01: ((trk.pan + 1.0) * 0.5).clamp(0.0, 1.0),
+                    bipolar: true,
+                    stepped_enum: false,
+                    lockable: true,
+                },
+                KnobDisplay {
+                    label: "PITCH".to_owned(),
+                    value_text: format!("{:+.1}", trk.seq_settings.transpose as f32),
+                    norm_01: ((trk.seq_settings.transpose as f32 + 24.0) / 48.0).clamp(0.0, 1.0),
+                    bipolar: true,
+                    stepped_enum: false,
+                    lockable: true,
+                },
+                KnobDisplay {
+                    label: "TIME STRETCH".to_owned(),
+                    value_text: if trk.stretch_mode == sp16_model::StretchMode::Off {
+                        "OFF".to_owned()
+                    } else {
+                        trk.stretch_mode.label().to_owned()
+                    },
+                    norm_01: if trk.stretch_mode == sp16_model::StretchMode::Off {
+                        0.0
+                    } else {
+                        0.5
+                    },
+                    bipolar: false,
+                    stepped_enum: true,
+                    lockable: true,
+                },
+                KnobDisplay {
+                    label: "LOOP".to_owned(),
+                    value_text: if loop_on { "ON" } else { "OFF" }.to_owned(),
+                    norm_01: if loop_on { 1.0 } else { 0.0 },
+                    bipolar: false,
+                    stepped_enum: true,
+                    lockable: true,
+                },
+                KnobDisplay {
+                    label: "TRIGGER MODE".to_owned(),
+                    value_text: "ONE SHOT".to_owned(),
+                    norm_01: 0.0,
+                    bipolar: false,
+                    stepped_enum: true,
+                    lockable: true,
+                },
+            ]
+        }
         _ => core::array::from_fn(|i| knob_from_model(&snap.knobs[i])),
     }
 }
@@ -2176,9 +2239,14 @@ pub(crate) fn fx_param_labels(snap: &AppSnapshot, desc: Option<FxDescriptorId>) 
             ],
             FxDescriptorId::STUDIO_COMP
             | FxDescriptorId::STOCK_MULTIBAND_COMP
-            | FxDescriptorId::STUDIO_MULTIBAND_COMP => {
-                ["THRESH", "RATIO", "ATTACK", "RELEASE", "MAKEUP", "MIX"]
-            }
+            | FxDescriptorId::STUDIO_MULTIBAND_COMP => [
+                "THRESHOLD",
+                "RATIO",
+                "ATTACK",
+                "RELEASE",
+                "MAKEUP",
+                "MIX RATIO",
+            ],
             FxDescriptorId::STOCK_LIMITER | FxDescriptorId::STUDIO_LIMITER => {
                 ["DRIVE", "CEILING", "RELEASE", "LOOKAHEAD", "SAT", "MIX"]
             }
@@ -2186,17 +2254,24 @@ pub(crate) fn fx_param_labels(snap: &AppSnapshot, desc: Option<FxDescriptorId>) 
             FxDescriptorId::STOCK_DELAY
             | FxDescriptorId::STUDIO_MULTI_DELAY
             | FxDescriptorId::STOCK_TAPE_ECHO
-            | FxDescriptorId::STUDIO_TAPE_ECHO => ["TIME", "FEEDBACK", "HPF", "LPF", "MOD", "MIX"],
+            | FxDescriptorId::STUDIO_TAPE_ECHO => {
+                ["TIME", "FEEDBACK", "HI CUT", "", "", "MIX RATIO"]
+            }
             FxDescriptorId::STOCK_REVERB
             | FxDescriptorId::STUDIO_REVERB
             | FxDescriptorId::STOCK_SHIMMER_REVERB
-            | FxDescriptorId::STUDIO_SHIMMER_REVERB => {
-                ["DECAY", "PRE-DELAY", "DAMP", "SIZE", "MOD", "MIX"]
-            }
+            | FxDescriptorId::STUDIO_SHIMMER_REVERB => [
+                "PRE DELAY",
+                "ROOM SIZE",
+                "TIME",
+                "DAMPING",
+                "SPREAD",
+                "MIX RATIO",
+            ],
             FxDescriptorId::STOCK_FILTER
             | FxDescriptorId::STOCK_FORMANT_FILTER
             | FxDescriptorId::STUDIO_FORMANT_FILTER => {
-                ["CUTOFF", "RESO", "DRIVE", "ENV", "LFO", "MIX"]
+                ["CUT OFF", "GAIN", "RESONANCE", "GLIDE", "", "MIX RATIO"]
             }
             FxDescriptorId::STOCK_CHORUS
             | FxDescriptorId::STOCK_FLANGER
@@ -2317,6 +2392,9 @@ fn render_encoder_footer(b: &mut PlanBuilder, snap: &AppSnapshot, ui: &UiState) 
     let start_x: i16 = 10;
 
     for (idx, kd) in knobs.iter().enumerate() {
+        if kd.label.is_empty() || kd.label == "---" {
+            continue;
+        }
         let x = start_x + (idx as i16) * 130;
 
         let title = if snap.shift_held {
@@ -2327,14 +2405,16 @@ fn render_encoder_footer(b: &mut PlanBuilder, snap: &AppSnapshot, ui: &UiState) 
 
         let approx_w = ((title.len() as i16) * 6).min(col_w as i16 - 24);
         let dot_x = x + (col_w as i16 - approx_w) / 2 - 8;
-        b.fill(
-            RectI16::new(dot_x.max(x + 4), 439, 4, 4),
-            if snap.shift_held {
-                ACCENT_AMBER
-            } else {
-                ACCENT_MOD
-            },
-        );
+        if kd.lockable || snap.shift_held {
+            b.fill(
+                RectI16::new(dot_x.max(x + 4), 439, 3, 3),
+                if snap.shift_held {
+                    ACCENT_AMBER
+                } else {
+                    ACCENT_MOD
+                },
+            );
+        }
         b.styled_text(
             RectI16::new(x + 8, 435, col_w - 16, 12),
             title,
@@ -2360,7 +2440,7 @@ fn render_encoder_footer(b: &mut PlanBuilder, snap: &AppSnapshot, ui: &UiState) 
         );
 
         let track_x = x + 25;
-        let track_y: i16 = FOOTER_Y + 52;
+        let track_y: i16 = FOOTER_Y + 50;
         let track_w: u16 = 80;
         let track_h: u16 = 2;
         let norm = if kd.norm_01.is_finite() {
@@ -2368,9 +2448,7 @@ fn render_encoder_footer(b: &mut PlanBuilder, snap: &AppSnapshot, ui: &UiState) 
         } else {
             0.0
         };
-        let active_color = if !kd.lockable {
-            ACCENT_MOD
-        } else if snap.shift_held {
+        let active_color = if snap.shift_held {
             ACCENT_AMBER
         } else {
             TEXT_SECONDARY
