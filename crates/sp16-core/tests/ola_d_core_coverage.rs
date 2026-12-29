@@ -1572,3 +1572,284 @@ fn ola_f_core_surface_midi_panel_deep_mutant_killers() {
         PowerKeyEvent::DebouncedPress
     );
 }
+
+#[test]
+fn ola_f_core_midi_nrpn_focus_and_txgen_mutant_killers() {
+    use sp16_core::focus::{
+        PadMode, RackLayer, RtFocusSnapshot, EPOCH_MASK, EPOCH_MAX, PADS_CAPTURED_BIT,
+        PADS_SILENT_BIT, PAD_MODE_MASK, RACK_LAYER_MASK, RACK_MASK, TRACK_MASK,
+    };
+    use sp16_core::ids::{RackId, TrackId};
+    use sp16_core::midi::{
+        MidiMessage, MidiSynthProfile, MidiTrackTxGen, NrpnAssembler, NrpnMessage, RawMidiParser,
+    };
+
+    // (1) RtFocusSnapshot pack/unpack with non-zero high bits in every field.
+    let snap = RtFocusSnapshot {
+        focused_rack: RackId::from_const(15),
+        selected_track: TrackId::from_const(15),
+        pad_mode: PadMode::from_bits(7),
+        rack_layer: RackLayer::from_bits(3),
+        pads_captured: true,
+        pads_silent: true,
+        epoch: EPOCH_MAX,
+    };
+    let packed = snap.pack();
+    assert_eq!(packed, u32::MAX);
+    assert_ne!(packed & RACK_MASK, 0);
+    assert_ne!(packed & TRACK_MASK, 0);
+    assert_ne!(packed & PAD_MODE_MASK, 0);
+    assert_ne!(packed & RACK_LAYER_MASK, 0);
+    assert_ne!(packed & PADS_CAPTURED_BIT, 0);
+    assert_ne!(packed & PADS_SILENT_BIT, 0);
+    assert_ne!(packed & EPOCH_MASK, 0);
+    let unpacked = RtFocusSnapshot::unpack(packed);
+    assert_eq!(unpacked.focused_rack.get(), 15);
+    assert_eq!(unpacked.selected_track.get(), 15);
+    assert_eq!(unpacked.pad_mode.as_u8(), 7);
+    assert_eq!(unpacked.rack_layer.as_u8(), 3);
+    assert!(unpacked.pads_captured);
+    assert!(unpacked.pads_silent);
+    assert_eq!(unpacked.epoch, EPOCH_MAX);
+    assert_eq!(unpacked.pack(), packed);
+
+    // (2) RawMidiParser::feed Channel Pressure 0xD0..=0xDF: 1 data byte, multiple channels, running status.
+    for ch in 0u8..16u8 {
+        let mut p = RawMidiParser::new();
+        let status = 0xD0 | ch;
+        assert_eq!(p.feed(status), None);
+        assert_eq!(p.running_status(), Some(status));
+        assert_eq!(p.feed(0x55), None);
+        assert_eq!(p.running_status(), Some(status));
+        assert_eq!(p.feed(0x2A), None);
+        assert_eq!(p.running_status(), Some(status));
+    }
+
+    // (3) NrpnAssembler non-zero channel, param/value Some vs None, assembled + to_bytes.
+    let mut asm = NrpnAssembler::new();
+    assert_eq!(asm.channel(), 0);
+    assert_eq!(asm.param(), None);
+    assert_eq!(asm.value(), None);
+    assert_eq!(asm.assembled(), None);
+    assert_eq!(asm.feed_cc(5, 99, 0x55), None);
+    assert_eq!(asm.channel(), 5);
+    assert_eq!(asm.param(), None); // incomplete (MSB only)
+    assert_eq!(asm.feed_cc(5, 98, 0x2A), None);
+    assert_eq!(asm.param(), Some((0x55u16 << 7) | 0x2A));
+    assert_eq!(asm.value(), None);
+    assert_eq!(asm.feed_cc(5, 6, 0x3C), None);
+    assert_eq!(asm.value(), Some(0x3Cu16 << 7)); // MSB-only
+                                                 // MSB+LSB value with distinct bits via a separate incomplete-param path.
+    let mut asm2 = NrpnAssembler::new();
+    assert_eq!(asm2.feed_cc(5, 6, 0x3C), None);
+    assert_eq!(asm2.feed_cc(5, 38, 0x1E), None);
+    assert_eq!(asm2.value(), Some((0x3Cu16 << 7) | 0x1E));
+    assert_eq!(asm2.param(), None);
+    // full assembly
+    let mut asm3 = NrpnAssembler::new();
+    assert_eq!(asm3.feed_cc(5, 99, 0x55), None);
+    assert_eq!(asm3.feed_cc(5, 98, 0x2A), None);
+    assert_eq!(asm3.feed_cc(5, 6, 0x3C), None);
+    let got = asm3.feed_cc(5, 38, 0x1E);
+    let expected = NrpnMessage {
+        channel: 5,
+        param: (0x55u16 << 7) | 0x2A,
+        value: (0x3Cu16 << 7) | 0x1E,
+    };
+    assert_eq!(got, Some(expected));
+    assert_eq!(asm3.assembled(), Some(expected));
+    if let Some(m) = asm3.assembled() {
+        assert_eq!(
+            m.to_bytes(),
+            [0xB5, 99, 0x55, 0xB5, 98, 0x2A, 0xB5, 6, 0x3C, 0xB5, 38, 0x1E]
+        );
+    } else {
+        panic!("expected assembled nrpn");
+    }
+
+    // (4) MidiSynthProfile::default_channel.
+    assert_eq!(MidiSynthProfile::Generic.default_channel(), 0);
+    assert_eq!(MidiSynthProfile::Prophet6.default_channel(), 0);
+
+    // (5) MidiTrackTxGen::encode_performance exact counts/bytes/truncation boundaries.
+    let gen = MidiTrackTxGen::new(MidiSynthProfile::Generic, 3);
+    let mut out = [MidiMessage::Clock; MidiTrackTxGen::MAX_MSGS];
+
+    // 0 messages
+    let n0 = gen.encode_performance(
+        &[0, 0, 0, 0],
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        None,
+        None,
+        None,
+        &mut out,
+    );
+    assert_eq!(n0, 0);
+
+    // 1 message (program only)
+    let n1 = gen.encode_performance(
+        &[0, 0, 0, 0],
+        0,
+        0,
+        0,
+        0,
+        Some(5),
+        None,
+        None,
+        None,
+        None,
+        &mut out,
+    );
+    assert_eq!(n1, 1);
+    assert_eq!(out[0], MidiMessage::ProgramChange { ch: 3, program: 5 });
+
+    // 2 messages (program + bank1)
+    let n2 = gen.encode_performance(
+        &[0, 0, 0, 0],
+        0,
+        0,
+        0,
+        0,
+        Some(5),
+        Some(10),
+        None,
+        None,
+        None,
+        &mut out,
+    );
+    assert_eq!(n2, 2);
+
+    // 3 messages (program + bank1 + bank2)
+    let n3 = gen.encode_performance(
+        &[0, 0, 0, 0],
+        0,
+        0,
+        0,
+        0,
+        Some(5),
+        Some(10),
+        Some(20),
+        None,
+        None,
+        &mut out,
+    );
+    assert_eq!(n3, 3);
+
+    // 5 messages (program + bank1 + bank2 + pitch bend + aftertouch)
+    let n5 = gen.encode_performance(
+        &[0, 0, 0, 0],
+        0,
+        0,
+        0,
+        0,
+        Some(5),
+        Some(10),
+        Some(20),
+        Some(100),
+        Some((60, 90)),
+        &mut out,
+    );
+    assert_eq!(n5, 5);
+
+    // 6 messages (+ one note)
+    let n6 = gen.encode_performance(
+        &[60, 0, 0, 0],
+        1,
+        100,
+        0,
+        0,
+        Some(5),
+        Some(10),
+        Some(20),
+        Some(100),
+        Some((60, 90)),
+        &mut out,
+    );
+    assert_eq!(n6, 6);
+
+    // full feature set
+    let nfull = gen.encode_performance(
+        &[60, 64, 67, 71],
+        4,
+        100,
+        0,
+        1,
+        Some(5),
+        Some(10),
+        Some(20),
+        Some(100),
+        Some((60, 90)),
+        &mut out,
+    );
+    assert_eq!(nfull, 9);
+    assert_eq!(out[0], MidiMessage::ProgramChange { ch: 3, program: 5 });
+    assert_eq!(
+        out[1],
+        MidiMessage::ControlChange {
+            ch: 3,
+            cc: 74,
+            val: 10
+        }
+    );
+    assert_eq!(
+        out[2],
+        MidiMessage::ControlChange {
+            ch: 3,
+            cc: 71,
+            val: 20
+        }
+    );
+    assert_eq!(
+        out[3],
+        MidiMessage::PitchBend {
+            channel: 3,
+            value: 100
+        }
+    );
+    assert_eq!(
+        out[4],
+        MidiMessage::PolyAftertouch {
+            channel: 3,
+            note: 60,
+            pressure: 90
+        }
+    );
+    assert_eq!(
+        out[5],
+        MidiMessage::NoteOn {
+            ch: 3,
+            note: 60,
+            vel: 100
+        }
+    );
+    assert_eq!(
+        out[6],
+        MidiMessage::NoteOn {
+            ch: 3,
+            note: 64,
+            vel: 100
+        }
+    );
+    assert_eq!(
+        out[7],
+        MidiMessage::NoteOn {
+            ch: 3,
+            note: 67,
+            vel: 100
+        }
+    );
+    assert_eq!(
+        out[8],
+        MidiMessage::NoteOn {
+            ch: 3,
+            note: 71,
+            vel: 100
+        }
+    );
+    assert_eq!(out[9], MidiMessage::Clock);
+}

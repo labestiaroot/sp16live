@@ -962,3 +962,401 @@ fn ola_f_pattern_and_grid_mutant_killers() {
     assert_eq!(tbuf[1].velocity, 0);
     assert_eq!(tbuf[1].gate_ticks, DEFAULT_STEP_DIV_PPQ as u16);
 }
+
+#[test]
+fn ola_f_seq_grid_and_arranger_deep_mutant_killers() {
+    use sp16_core::{RackId, StepIdx, TrackId, RACK_COUNT, TRACK_COUNT};
+    use sp16_seq::{
+        ArrangerAdvanceEvent, ArrangerRtSection, ArrangerRtState, PatternData, RecPhase,
+        RecordHitInput, RecordQuantize, SeqTrigger, SequencerGrid, StepEvent, StepKind,
+        TrackSeqState, DEFAULT_BAR_LENGTH_TICKS, DEFAULT_STEP_DIV_PPQ,
+    };
+
+    // --- ArrangerRtState: replace_sections (multiple) ---
+    let mut arr = ArrangerRtState::new();
+    let mut a = ArrangerRtSection::new();
+    a.bars = 2;
+    a.repeat_count = 2;
+    a.bpm_override = Some(13_000);
+    let mut b = ArrangerRtSection::new();
+    b.bars = 3;
+    b.repeat_count = 3;
+    b.active_racks_mask = 0x00F0;
+    assert_eq!(arr.push_section(a), Some(0));
+    assert_eq!(arr.push_section(b), Some(1));
+    assert!(arr.start_from_section(1, 0xAAAA, 12_500).is_some());
+    let _ = arr.advance_bar();
+    let _ = arr.advance_bar();
+    let _ = arr.advance_bar();
+    let mut c = ArrangerRtSection::new();
+    c.bars = 4;
+    let mut d = ArrangerRtSection::new();
+    d.bars = 5;
+    d.bpm_override = Some(14_000);
+    assert!(arr.replace_sections(&[c, d]));
+    assert!(arr.playing);
+    assert_eq!(arr.section_count, 2);
+    assert_eq!(arr.current_section, 1);
+    assert_eq!(arr.current_bar, 0);
+    assert_eq!(arr.current_repeat, 0);
+
+    // --- remove_section: before / at / after cursor ---
+    let mut arr = ArrangerRtState::new();
+    for &bars in &[10u8, 20, 30] {
+        let mut s = ArrangerRtSection::new();
+        s.bars = bars;
+        assert!(arr.push_section(s).is_some());
+    }
+    assert!(arr.start_from_section(2, 0xFFFF, 12_000).is_some());
+    assert!(arr.remove_section(0));
+    assert_eq!(arr.current_section, 1);
+    assert_eq!(arr.section(0).unwrap().bars, 20);
+    assert_eq!(arr.section(1).unwrap().bars, 30);
+
+    let mut arr = ArrangerRtState::new();
+    for &bars in &[10u8, 20, 30] {
+        let mut s = ArrangerRtSection::new();
+        s.bars = bars;
+        assert!(arr.push_section(s).is_some());
+    }
+    assert!(arr.start_from_section(1, 0xFFFF, 12_000).is_some());
+    let _ = arr.advance_bar();
+    assert!(arr.remove_section(1));
+    assert_eq!(arr.current_section, 1);
+    assert_eq!(arr.current_bar, 0);
+    assert_eq!(arr.current_repeat, 0);
+    assert_eq!(arr.section(0).unwrap().bars, 10);
+    assert_eq!(arr.section(1).unwrap().bars, 30);
+
+    let mut arr = ArrangerRtState::new();
+    for &bars in &[10u8, 20, 30] {
+        let mut s = ArrangerRtSection::new();
+        s.bars = bars;
+        assert!(arr.push_section(s).is_some());
+    }
+    assert!(arr.start_from_section(0, 0xFFFF, 12_000).is_some());
+    assert!(arr.remove_section(2));
+    assert_eq!(arr.current_section, 0);
+    assert_eq!(arr.section(0).unwrap().bars, 10);
+    assert_eq!(arr.section(1).unwrap().bars, 20);
+    assert!(arr.section(2).is_none());
+
+    // remove at last section clamps cursor down
+    let mut arr = ArrangerRtState::new();
+    for &bars in &[10u8, 20, 30] {
+        let mut s = ArrangerRtSection::new();
+        s.bars = bars;
+        assert!(arr.push_section(s).is_some());
+    }
+    assert!(arr.start_from_section(2, 0xFFFF, 12_000).is_some());
+    assert!(arr.remove_section(2));
+    assert_eq!(arr.current_section, 1);
+    assert_eq!(arr.current_bar, 0);
+    assert_eq!(arr.current_repeat, 0);
+
+    // --- active_section Some vs None ---
+    let mut arr = ArrangerRtState::new();
+    assert!(arr.active_section().is_none());
+    let s = ArrangerRtSection::new();
+    assert!(arr.push_section(s).is_some());
+    assert!(arr.active_section().is_none());
+    assert!(arr.start_from_section(0, 0xFFFF, 12_000).is_some());
+    assert!(arr.active_section().is_some());
+    assert_eq!(arr.active_section().unwrap().bars, 4);
+    arr.stop();
+    assert!(arr.active_section().is_none());
+
+    // --- start_from_section valid vs out-of-range ---
+    let mut arr = ArrangerRtState::new();
+    let s = ArrangerRtSection::new();
+    assert!(arr.push_section(s).is_some());
+    assert!(arr.start_from_section(0, 0x1234, 12_345).is_some());
+    assert!(arr.playing);
+    assert_eq!(arr.current_section, 0);
+    assert_eq!(arr.pre_song_racks_mask, 0x1234);
+    assert_eq!(arr.pre_song_bpm_x100, 12_345);
+    let mut empty = ArrangerRtState::new();
+    assert!(empty.start_from_section(0, 0, 12_000).is_none());
+    let mut arr2 = ArrangerRtState::new();
+    let s2 = ArrangerRtSection::new();
+    assert!(arr2.push_section(s2).is_some());
+    assert!(arr2.start_from_section(5, 0, 12_000).is_none());
+    assert!(!arr2.playing);
+
+    // --- advance_bar transitions + loop wrap ---
+    let mut arr = ArrangerRtState::new();
+    let mut s0 = ArrangerRtSection::new();
+    s0.bars = 2;
+    s0.repeat_count = 2;
+    let mut s1 = ArrangerRtSection::new();
+    s1.bars = 1;
+    s1.repeat_count = 1;
+    assert!(arr.push_section(s0).is_some());
+    assert!(arr.push_section(s1).is_some());
+    assert!(arr.start_from_section(0, 0xFFFF, 12_000).is_some());
+    let ev = arr.advance_bar();
+    assert!(matches!(
+        ev,
+        ArrangerAdvanceEvent::BarAdvanced {
+            section_index: 0,
+            repeat_index: 0,
+            bar_in_section: 1
+        }
+    ));
+    let ev = arr.advance_bar();
+    assert!(matches!(
+        ev,
+        ArrangerAdvanceEvent::RepeatAdvanced {
+            section_index: 0,
+            repeat_index: 1
+        }
+    ));
+    let ev = arr.advance_bar();
+    assert!(matches!(
+        ev,
+        ArrangerAdvanceEvent::BarAdvanced {
+            section_index: 0,
+            repeat_index: 1,
+            bar_in_section: 1
+        }
+    ));
+    let ev = arr.advance_bar();
+    assert!(matches!(
+        ev,
+        ArrangerAdvanceEvent::SectionChanged {
+            section_index: 1,
+            ..
+        }
+    ));
+    assert_eq!(arr.current_section, 1);
+    let ev = arr.advance_bar();
+    assert!(matches!(ev, ArrangerAdvanceEvent::SongEnded { .. }));
+    assert!(!arr.playing);
+
+    let mut arr = ArrangerRtState::new();
+    let mut s0 = ArrangerRtSection::new();
+    s0.bars = 1;
+    s0.repeat_count = 1;
+    let mut s1 = ArrangerRtSection::new();
+    s1.bars = 1;
+    s1.repeat_count = 1;
+    assert!(arr.push_section(s0).is_some());
+    assert!(arr.push_section(s1).is_some());
+    arr.set_loop_song(true);
+    assert!(arr.start_from_section(0, 0xFFFF, 12_000).is_some());
+    let ev = arr.advance_bar();
+    assert!(matches!(
+        ev,
+        ArrangerAdvanceEvent::SectionChanged {
+            section_index: 1,
+            ..
+        }
+    ));
+    let ev = arr.advance_bar();
+    assert!(matches!(
+        ev,
+        ArrangerAdvanceEvent::SectionChanged {
+            section_index: 0,
+            ..
+        }
+    ));
+    assert_eq!(arr.current_section, 0);
+
+    // --- effective_bpm_x100 override vs fallback ---
+    let mut arr = ArrangerRtState::new();
+    let mut s = ArrangerRtSection::new();
+    s.bpm_override = Some(13_200);
+    assert!(arr.push_section(s).is_some());
+    assert!(arr.start_from_section(0, 0xFFFF, 12_500).is_some());
+    assert_eq!(arr.effective_bpm_x100(), 13_200);
+    arr.stop();
+    assert_eq!(arr.effective_bpm_x100(), 12_500);
+    let mut arr = ArrangerRtState::new();
+    let s = ArrangerRtSection::new();
+    assert!(arr.push_section(s).is_some());
+    assert!(arr.start_from_section(0, 0xFFFF, 14_000).is_some());
+    assert_eq!(arr.effective_bpm_x100(), 14_000);
+    arr.stop();
+    assert_eq!(arr.effective_bpm_x100(), 14_000);
+
+    // --- SequencerGrid: reset_transport ---
+    let mut grid = SequencerGrid::new();
+    grid.play();
+    grid.global_tick = 999;
+    let r5 = RackId::from_const(5);
+    let t7 = TrackId::from_const(7);
+    grid.track_mut(r5, t7).pattern_start_ppq = 50;
+    grid.track_mut(r5, t7).step_cursor = 3;
+    grid.track_mut(r5, t7).tick_in_step = 9;
+    grid.track_mut(r5, t7).total_ticks = 42;
+    grid.track_mut(r5, t7).queued_pattern = Some(2);
+    grid.arm_mute.arm();
+    grid.arm_mute.stage_rack_toggle(RackId::from_const(0));
+    assert!(grid.commit_arm_mute_now().is_some());
+    assert!(grid.last_commit_report().is_some());
+    grid.reset_transport();
+    assert_eq!(grid.global_tick, 0);
+    assert!(grid.last_commit_report().is_none());
+    for rr in 0..RACK_COUNT {
+        for tt in 0..TRACK_COUNT {
+            let st = grid.track(RackId::from_const(rr as u8), TrackId::from_const(tt as u8));
+            assert_eq!(st.pattern_start_ppq, 0);
+            assert_eq!(st.step_cursor, 0);
+            assert_eq!(st.tick_in_step, 0);
+            assert_eq!(st.total_ticks, 0);
+            assert!(st.queued_pattern.is_none());
+        }
+    }
+
+    // --- set_bar_length_ticks & effective ---
+    let mut grid = SequencerGrid::new();
+    grid.set_bar_length_ticks(0);
+    assert_eq!(grid.bar_length_ticks, DEFAULT_BAR_LENGTH_TICKS);
+    assert_eq!(
+        grid.effective_bar_length_ticks(),
+        DEFAULT_BAR_LENGTH_TICKS as u64
+    );
+    grid.set_bar_length_ticks(1234);
+    assert_eq!(grid.bar_length_ticks, 1234);
+    assert_eq!(grid.effective_bar_length_ticks(), 1234);
+    grid.bar_length_ticks = 0;
+    assert_eq!(
+        grid.effective_bar_length_ticks(),
+        DEFAULT_BAR_LENGTH_TICKS as u64
+    );
+
+    // --- last_commit_report Some after commit ---
+    let mut grid = SequencerGrid::new();
+    assert!(grid.last_commit_report().is_none());
+    grid.arm_mute.arm();
+    grid.arm_mute.stage_rack_toggle(RackId::from_const(5));
+    let rep = grid.commit_arm_mute_now();
+    assert!(rep.is_some());
+    assert!(grid.last_commit_report().is_some());
+    assert_eq!(grid.last_commit_report().unwrap().racks_toggled, 1 << 5);
+
+    // --- toggle_rack_mute on/off (rack 5) ---
+    let mut grid = SequencerGrid::new();
+    let r5 = RackId::from_const(5);
+    assert!(!grid.is_rack_muted(r5));
+    grid.toggle_rack_mute(r5);
+    assert!(grid.is_rack_muted(r5));
+    grid.toggle_rack_mute(r5);
+    assert!(!grid.is_rack_muted(r5));
+
+    // --- toggle_rack_solo & is_rack_solo (rack 5), others unaffected ---
+    let mut grid = SequencerGrid::new();
+    let r5 = RackId::from_const(5);
+    let r0 = RackId::from_const(0);
+    assert!(!grid.is_rack_solo(r5));
+    grid.toggle_rack_solo(r5);
+    assert!(grid.is_rack_solo(r5));
+    assert!(!grid.is_rack_solo(r0));
+    grid.toggle_rack_solo(r5);
+    assert!(!grid.is_rack_solo(r5));
+
+    // --- rack_has_track_solo true/false (non-zero track) ---
+    let mut grid = SequencerGrid::new();
+    let r = RackId::from_const(3);
+    let t5 = TrackId::from_const(5);
+    assert!(!grid.rack_has_track_solo(r));
+    grid.set_track_solo(r, t5, true);
+    assert!(grid.rack_has_track_solo(r));
+    grid.set_track_solo(r, t5, false);
+    assert!(!grid.rack_has_track_solo(r));
+
+    // --- is_fill_active ---
+    let mut grid = SequencerGrid::new();
+    assert!(!grid.is_fill_active());
+    grid.set_fill_active(true);
+    assert!(grid.is_fill_active());
+    grid.set_fill_active(false);
+    assert!(!grid.is_fill_active());
+
+    // --- record_pad_hit: transport-stopped vs running ---
+    let mut grid = SequencerGrid::new();
+    let r = RackId::from_const(0);
+    let t = TrackId::from_const(0);
+    grid.live_rec.set_pad_starts_seq(true);
+    grid.live_rec.set_quantize(RecordQuantize::Sixteenth);
+    assert!(!grid.playing);
+    let hit = RecordHitInput::with_pitch_and_gate(100, 0, 240);
+    let out = grid.record_pad_hit(r, t, hit, None);
+    assert!(out.started_sequencer);
+    assert!(grid.playing);
+    assert!(out.wrote_step.is_none());
+
+    let mut grid = SequencerGrid::new();
+    let r = RackId::from_const(0);
+    let t = TrackId::from_const(0);
+    grid.global_tick = 255;
+    grid.play();
+    grid.live_rec.arm();
+    grid.live_rec.phase = RecPhase::Recording;
+    grid.live_rec.set_quantize(RecordQuantize::Off);
+    let hit = RecordHitInput::with_pitch_and_gate(100, 0, 240);
+    let out = grid.record_pad_hit(r, t, hit, None);
+    assert!(!out.started_sequencer);
+    assert_eq!(out.wrote_step, Some(StepIdx::from_const(1)));
+    assert_eq!(out.micro_offset_ticks, 15);
+
+    // --- TrackSeqState::clear_steps & sync_cursor_to_tick ---
+    let mut st = TrackSeqState::new();
+    st.set_length_steps(8);
+    st.toggle_step(StepIdx::from_const(2));
+    st.toggle_step(StepIdx::from_const(5));
+    assert!(st.is_step_active(StepIdx::from_const(2)));
+    st.clear_steps();
+    assert!(!st.is_step_active(StepIdx::from_const(2)));
+    assert!(!st.is_step_active(StepIdx::from_const(5)));
+    assert_eq!(st.steps_mask, 0);
+
+    let mut st = TrackSeqState::new();
+    st.set_length_steps(4);
+    st.step_div_ppq = DEFAULT_STEP_DIV_PPQ;
+    st.pattern_start_ppq = 0;
+    assert_eq!(st.step_cursor, 0);
+    assert_eq!(st.tick_in_step, 0);
+
+    // --- SeqTrigger::is_param_only / is_tie ---
+    let mut trig = SeqTrigger::empty();
+    assert!(!trig.is_param_only());
+    assert!(!trig.is_tie());
+    trig.step_kind = StepKind::ParamOnly;
+    assert!(trig.is_param_only());
+    let mut trig = SeqTrigger::empty();
+    trig.step_kind = StepKind::Tie;
+    assert!(trig.is_tie());
+
+    // --- advance_block_with_patterns exact tick/step/swing timing ---
+    let mut sp = PatternData::new();
+    sp.set_length_steps(2);
+    sp.set_step(StepIdx::from_const(0), StepEvent::trigger(100));
+    sp.set_step(StepIdx::from_const(1), StepEvent::trigger(90));
+    sp.set_swing_pct(75);
+    let mut g = SequencerGrid::new();
+    let rr = RackId::from_const(0);
+    let tt = TrackId::from_const(0);
+    g.set_bpm_x100(12_000);
+    g.play();
+    let mut buf = [SeqTrigger::empty(); 16];
+    let rep = g.advance_block_with_patterns(
+        44_100 / 2,
+        44_100,
+        |r, t, _| {
+            if r == rr && t == tt {
+                Some(&sp)
+            } else {
+                None
+            }
+        },
+        &mut buf,
+    );
+    assert!(rep.triggers_emitted >= 2);
+    assert_eq!(buf[0].tick, 0);
+    assert_eq!(buf[0].step.get(), 0);
+    assert_eq!(buf[1].tick, 360);
+    assert_eq!(buf[1].step.get(), 1);
+    assert_eq!(g.track(rr, tt).step_cursor, 0);
+    assert_eq!(g.track(rr, tt).tick_in_step, 0);
+}
