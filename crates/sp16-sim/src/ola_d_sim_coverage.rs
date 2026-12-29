@@ -633,3 +633,158 @@ fn ola_d_sim_m1_m2_m3_w3_and_smoke_error_edges_coverage() -> Result<(), String> 
 
     Ok(())
 }
+
+#[test]
+fn ola_d_sim_m1_m2_m3_w3_full_runner_coverage() -> Result<(), String> {
+    let dir_m1 = temp_dir("full_m1");
+    let dir_m2 = temp_dir("full_m2");
+    let dir_m3 = temp_dir("full_m3");
+    let dir_w3 = temp_dir("full_w3");
+    for d in [&dir_m1, &dir_m2, &dir_m3, &dir_w3] {
+        fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+
+    let (j1, j2, j3, j4) = std::thread::scope(|s| {
+        let h1 = s.spawn(|| {
+            let mut captured = Vec::new();
+            let res = run_m1_workflows(&dir_m1, &mut captured);
+            (res, captured)
+        });
+        let h2 = s.spawn(|| {
+            let mut captured = Vec::new();
+            let res = run_m2_workflows(&dir_m2, &mut captured);
+            (res, captured)
+        });
+        let h3 = s.spawn(|| {
+            let mut captured = Vec::new();
+            let res = run_m3_workflows(&dir_m3, 1, &mut captured);
+            (res, captured)
+        });
+        let h4 = s.spawn(|| {
+            let mut captured = Vec::new();
+            let res = run_w3_workflows(&dir_w3, &mut captured);
+            (res, captured)
+        });
+        (h1.join(), h2.join(), h3.join(), h4.join())
+    });
+
+    let (r1, captured1) = j1.map_err(|_| "m1 thread panicked".to_owned())?;
+    let m1 = r1?;
+    let (r2, captured2) = j2.map_err(|_| "m2 thread panicked".to_owned())?;
+    let m2 = r2?;
+    let (r3, captured3) = j3.map_err(|_| "m3 thread panicked".to_owned())?;
+    let m3 = r3?;
+    let (r4, captured4) = j4.map_err(|_| "w3 thread panicked".to_owned())?;
+    let w3 = r4?;
+
+    if m1.workflows.len() != 9 {
+        return Err(format!("M1 workflow count {}", m1.workflows.len()));
+    }
+    if m1.wav_artifacts.len() != REQUIRED_M1_WAVS.len()
+        || !m1.bundle_path.is_dir()
+        || captured1.len() < REQUIRED_M1_PNGS.len()
+    {
+        return Err("M1 runner assertions".to_owned());
+    }
+    if m2.workflows.len() != 5
+        || m2.wav_artifacts.len() != REQUIRED_M2_WAVS.len()
+        || captured2.len() < REQUIRED_M2_PNGS.len()
+    {
+        return Err("M2 runner assertions".to_owned());
+    }
+    if m3.workflows.len() != 1
+        || m3.wav_artifacts.len() != REQUIRED_M3_WAVS.len()
+        || m3.soak_blocks != 1
+        || m3.rss_bytes == 0
+        || !m3.prj_dir.is_dir()
+        || captured3.len() < REQUIRED_M3_PNGS.len()
+    {
+        return Err("M3 runner assertions".to_owned());
+    }
+    if w3.workflows.len() != 4
+        || w3.wav_artifacts.len() != REQUIRED_W3_WAVS.len()
+        || captured4.len() < REQUIRED_W3_PNGS.len()
+    {
+        return Err("W3 runner assertions".to_owned());
+    }
+
+    // Report writer branches.
+    let png_names1: Vec<String> = captured1.iter().map(|(n, _)| n.clone()).collect();
+    let report1 = write_w2g_report_json(
+        &dir_m1,
+        WorkflowScope::M1,
+        &m1.workflows,
+        &png_names1,
+        &m1.wav_artifacts,
+        None,
+        Some(&m1.bundle_path),
+    )?;
+    if !report1.is_file() {
+        return Err("M1 report missing".to_owned());
+    }
+    let cfg_path = dir_m1.join("cfg.json");
+    fs::write(&cfg_path, b"{}").map_err(|e| e.to_string())?;
+    let _ = write_w2g_report_json(
+        &dir_m1,
+        WorkflowScope::M2,
+        &m1.workflows,
+        &png_names1,
+        &m1.wav_artifacts,
+        Some(&cfg_path),
+        None,
+    )?;
+    if !dir_m1.join("w2g-m2-report.json").is_file() {
+        return Err("M1->M2 report missing".to_owned());
+    }
+    let _ = fs::remove_file(&cfg_path);
+
+    let png_names4: Vec<String> = captured4.iter().map(|(n, _)| n.clone()).collect();
+    let _ = write_w2g_report_json(
+        &dir_w3,
+        WorkflowScope::W3,
+        &w3.workflows,
+        &png_names4,
+        &w3.wav_artifacts,
+        None,
+        None,
+    )?;
+    let _ = write_w2g_report_json(
+        &dir_w3,
+        WorkflowScope::M3,
+        &w3.workflows,
+        &png_names4,
+        &w3.wav_artifacts,
+        None,
+        None,
+    )?;
+    if !dir_w3.join("w2g-v1-report.json").is_file() {
+        return Err("W3->M3 report missing".to_owned());
+    }
+
+    // Helper branches.
+    let missing_parent = temp_dir("missing_parent").join("child");
+    crate::m1::cleanup_bundle_artifacts(&missing_parent, "x");
+    if crate::m1::is_strictly_clean_f32(f32::NAN)
+        || crate::m1::is_strictly_clean_f32(f32::INFINITY)
+        || crate::m1::is_strictly_clean_f32(f32::from_bits(0x0000_0001))
+    {
+        return Err("is_strictly_clean_f32 reject branch".to_owned());
+    }
+    if !crate::m1::is_strictly_clean_f32(1.0) {
+        return Err("is_strictly_clean_f32 accept branch".to_owned());
+    }
+
+    let bad_dir = temp_dir("bad_dir");
+    fs::write(&bad_dir, b"x").map_err(|e| e.to_string())?;
+    let bad_report = write_w2g_report_json(&bad_dir, WorkflowScope::M1, &[], &[], &[], None, None);
+    if bad_report.is_ok() {
+        return Err("expected report write error".to_owned());
+    }
+    let _ = fs::remove_file(&bad_dir);
+
+    for d in [&dir_m1, &dir_m2, &dir_m3, &dir_w3] {
+        let _ = fs::remove_dir_all(d);
+    }
+
+    Ok(())
+}
