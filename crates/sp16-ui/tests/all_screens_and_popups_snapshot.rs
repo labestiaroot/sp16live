@@ -472,8 +472,8 @@ fn all_track_subviews_render_valid_clean_plans() {
     let device_fx = render_plan(&model, &ui);
     assert_plan_valid(&device_fx, "track_device_fx", Some(ScreenId::TrackView));
     assert!(plan_has_text(&device_fx, "FX1 SLOT EMPTY"));
-    assert!(plan_has_text(&device_fx, "FX2"));
-    assert!(plan_has_text(&device_fx, "FX3"));
+    assert!(plan_has_text(&device_fx, "+ EMPTY"));
+    assert!(plan_has_text(&device_fx, "TRK"));
 
     let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Sampling));
     let sampling = render_plan(&model, &ui);
