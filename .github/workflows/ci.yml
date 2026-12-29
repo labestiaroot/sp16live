@@ -145,6 +145,14 @@ jobs:
           ./target/debug/sp16-sim --headless-smoke --wf all --out-dir dist/sim-artifacts
           ls -la dist/sim-artifacts
 
+      - name: Run sp16-sim --render-parity-suite & Visual Parity Gate (49/50 pairs)
+        run: |
+          ulimit -c 0
+          python3 -c "import PIL" 2>/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq python3-pil)
+          mkdir -p dist/sim-parity
+          ./target/debug/sp16-sim --render-parity-suite --out-dir dist/sim-parity
+          python3 scripts/visual_parity_diff.py dist/sim-parity docs/reference/visual-gallery/screens --fail-above 9.5
+
       - name: Upload LCOV coverage artifact
         uses: actions/upload-artifact@v4
         with:
