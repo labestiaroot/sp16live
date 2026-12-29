@@ -11,9 +11,9 @@ use sp16_model::AppSnapshot;
 
 use crate::msg::{HomeViewMode, UiState};
 use crate::theme::{
-    rack_color, rack_color_dim, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED, BG_CANVAS,
-    BG_GRAPH, BG_PANEL, BORDER_HAIRLINE, RACK_ACTIVE_TINT, SURFACE_2, SURFACE_3, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY, TILE_EMPTY_BG, TRACK_LOADED_TINT,
+    blend_over, rack_color, rack_color_dim, with_alpha, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN,
+    ACCENT_RED, BG_CANVAS, BG_GRAPH, BG_PANEL, BORDER_HAIRLINE, RACK_ACTIVE_TINT, SURFACE_2,
+    SURFACE_3, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TILE_EMPTY_BG, TRACK_LOADED_TINT,
 };
 use crate::view::{compact_sample_name, PlanBuilder, TelemetrySnapshot, BODY_Y};
 use crate::{RectI16, UiIcon, UiMsg, UiTextAlign, UiTextStyle, SCREEN_W};
@@ -272,7 +272,7 @@ fn render_dual_split_panes(
             let rect = RectI16::new(x, y, tile_w, tile_h);
 
             let has_content = loaded_tracks > 0 || fx_count > 0;
-            let fill = if !rack.mute && has_content {
+            let fill = if !rack.mute {
                 RACK_ACTIVE_TINT
             } else {
                 TILE_EMPTY_BG
@@ -288,7 +288,7 @@ fn render_dual_split_panes(
             b.stroke_rounded(rect, 3, 1, border);
 
             let badge_rect = RectI16::new(x + 4, y + 4, 34, 16);
-            let badge_active = !rack.mute && has_content;
+            let badge_active = !rack.mute;
             b.fill_rounded(badge_rect, 2, if badge_active { rc } else { rc_dim });
             let rack_tag = if snap.arm_mute_latch.armed && snap.arm_mute_latch.is_rack_staged(r_id)
             {
@@ -306,7 +306,7 @@ fn render_dual_split_panes(
                 if badge_active { BG_CANVAS } else { TEXT_MUTED },
             );
 
-            let show_play = !staged && !rack.mute && has_content && snap.playing;
+            let show_play = !staged && !rack.mute && snap.playing;
             if staged {
                 let stg = RectI16::new(x + 50, y + 4, 36, 15);
                 b.fill_rounded(stg, 2, SURFACE_3);
@@ -319,7 +319,6 @@ fn render_dual_split_panes(
                 );
             } else if show_play {
                 let play = RectI16::new(x + 48, y + 4, 38, 15);
-                b.fill_rounded(play, 2, SURFACE_3);
                 b.styled_text(
                     play,
                     "PLAY",
@@ -342,11 +341,7 @@ fn render_dual_split_panes(
                 rack.name.clone(),
                 UiTextStyle::BodyStrong,
                 UiTextAlign::Left,
-                if !rack.mute && has_content {
-                    TEXT_PRIMARY
-                } else {
-                    TEXT_MUTED
-                },
+                if !rack.mute { TEXT_PRIMARY } else { TEXT_MUTED },
             );
 
             if has_content {
@@ -469,8 +464,11 @@ fn render_dual_split_panes(
             let y = grid_y0 + (row as i16) * (tile_h as i16 + gap);
             let rect = RectI16::new(x, y, t_tile_w, tile_h);
 
-            let fill = if loaded && !trk.mute {
-                TRACK_LOADED_TINT
+            let tc = rack_color(idx);
+            let fill = if staged {
+                SURFACE_3
+            } else if loaded && !trk.mute {
+                blend_over(TILE_EMPTY_BG, with_alpha(tc, 18))
             } else {
                 TILE_EMPTY_BG
             };

@@ -12,8 +12,8 @@ use sp16_model::{AppSnapshot, MixerLevel, OutputRoute, Prophet6Owner};
 use crate::msg::{DragKind, GlobalBusId, MixerViewMode, UiState};
 use crate::theme::{
     rack_color, rack_color_dim, with_alpha, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED,
-    BG_CANVAS, BG_GRAPH, BORDER_HAIRLINE, BORDER_STRONG, DSP_COPPER, GRID_LINE, SURFACE_1,
-    SURFACE_2, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    BG_CANVAS, BORDER_HAIRLINE, BORDER_STRONG, DSP_COPPER, GRID_LINE, SURFACE_1, SURFACE_2,
+    SURFACE_3, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::view::{PlanBuilder, TelemetrySnapshot, BODY_Y};
 use crate::{RectI16, UiMsg, UiTextAlign, UiTextStyle, SCREEN_W};
@@ -328,7 +328,7 @@ fn mixer_toolbar_pill(
 }
 
 fn render_strip_frame(b: &mut PlanBuilder, rect: RectI16, selected: bool, staged: bool) {
-    b.fill_rounded(rect, 2, if selected { sel_strip_bg() } else { BG_GRAPH });
+    b.fill_rounded(rect, 2, if selected { SURFACE_3 } else { SURFACE_2 });
     let border = if staged {
         ACCENT_AMBER
     } else if selected {
@@ -338,12 +338,6 @@ fn render_strip_frame(b: &mut PlanBuilder, rect: RectI16, selected: bool, staged
     };
     let stroke = if staged { 2 } else { 1 };
     b.stroke_rounded(rect, 2, stroke, border);
-}
-
-#[inline]
-const fn sel_strip_bg() -> crate::ColorRgba8 {
-    // Stronger matte charcoal + cobalt focus wash for unmistakable selected strip contrast
-    crate::ColorRgba8::rgb(27, 43, 66)
 }
 
 fn db_text_color(vol: f32, active: bool, selected: bool) -> crate::ColorRgba8 {
@@ -832,7 +826,7 @@ fn render_global_bus_strip(
     bus_id: GlobalBusId,
 ) {
     let rect = RectI16::new(x, y, w, h);
-    b.fill_rounded(rect, 2, BG_GRAPH);
+    b.fill_rounded(rect, 2, SURFACE_2);
     b.stroke_rounded(rect, 2, 1, GRID_LINE);
 
     let clamped = vol_u8.min(sp16_model::MAX_BUS_VOL);
