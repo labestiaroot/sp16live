@@ -4580,3 +4580,426 @@ const clap_plugin_entry_t clap_entry = { { 1, 2, 2 }, entry_init, entry_deinit, 
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ola_d_audio_surgical_llvm_cov_gaps() {
+    use sp16_audio::clap_abi::CLAP_EXT_LOG;
+    use sp16_audio::disk_streamer::{DiskStreamSource, DiskStreamer};
+    use sp16_audio::voice::{VoiceRegionTriggerParams, VoiceTriggerParams};
+    use sp16_audio::ClapProcessor;
+    use sp16_audio::{
+        AudioEngine, GlobalVoicePool, Prophet6Owner, RtCommand, SampleBank, SampleBuffer,
+        SliceRegion, StretchMode,
+    };
+    use sp16_core::{RackId, TrackId};
+    use sp16_dsp::{
+        AhdsrParams, ModDest, ModSource, ModSourcesInput, PlaybackMode, SamplerQuality, SvfMode,
+        BLOCK_FRAMES,
+    };
+    use std::fs;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let r0 = RackId::ZERO;
+    let t0 = TrackId::ZERO;
+
+    // ---- voice.rs: StretchMode::from_u8 (55-62) ----
+    assert_eq!(StretchMode::from_u8(1), StretchMode::Wsola);
+    assert_eq!(StretchMode::from_u8(2), StretchMode::Pvoc);
+    assert_eq!(StretchMode::from_u8(3), StretchMode::MasterTempo);
+    assert_eq!(StretchMode::from_u8(0), StretchMode::Off);
+    assert_eq!(StretchMode::from_u8(9), StretchMode::Off);
+
+    // ---- voice.rs: track_envelope_level (1364-1375) ----
+    // ---- voice.rs: release_voice_index (1760-1766) ----
+    let mut pool = GlobalVoicePool::new();
+    let src: Vec<f32> = (0..256).map(|i| (i as f32 * 0.1).sin() * 0.5).collect();
+    let mut bank = SampleBank::new();
+    let _ = bank.insert(0, SampleBuffer::from_mono(&src));
+    let base = VoiceTriggerParams {
+        rack: r0,
+        track: t0,
+        sample_slot: 0,
+        sample_len: src.len(),
+        playback_mode: PlaybackMode::OneShot,
+        velocity: 0.8,
+        pitch_semitones: 2.0,
+        fine_cents: 50.0,
+        choke_group: 0,
+        env_params: AhdsrParams::default(),
+        filter_mode: SvfMode::LowPass,
+        filter_cutoff_hz: 1_000.0,
+        filter_resonance: 0.4,
+        sample_offset: 4,
+    };
+    let _ = pool.trigger_voice(base, |_, _| false);
+    let _ = pool.track_envelope_level(r0, t0);
+    pool.release_voice_index(0);
+
+    // ---- voice.rs: park_stolen_voice stretched path (1412-1426) + displaced owner (1666-1673) ----
+    // trigger 8 Wsola voices, render, then steal one
+    let vrp = VoiceRegionTriggerParams {
+        base,
+        region: SliceRegion::new(0, src.len(), 0),
+        quality: SamplerQuality::Hermite4,
+        stretch_mode: StretchMode::Wsola,
+        time_stretch_ratio: 1.0,
+        midi_note: 60,
+    };
+    for _ in 0..8 {
+        let _ = pool.trigger_voice_region(vrp, |_, _| false);
+    }
+    let mut l = [0.0f32; BLOCK_FRAMES];
+    let mut rr = [0.0f32; BLOCK_FRAMES];
+    let _ = pool.render_track_voices(r0, t0, &bank, (&mut l, &mut rr), (1.0, 1.0));
+    let _ = pool.trigger_voice_region(vrp, |_, _| false); // steals -> park_stolen
+
+    // ---- voice.rs: pvoc steal path (714-723) ----
+    let mut pp = GlobalVoicePool::new();
+    let pvoc_vrp = VoiceRegionTriggerParams {
+        base,
+        region: SliceRegion::new(0, src.len(), 0),
+        quality: SamplerQuality::Hermite4,
+        stretch_mode: StretchMode::Pvoc,
+        time_stretch_ratio: 1.0,
+        midi_note: 62,
+    };
+    for _ in 0..9 {
+        let _ = pp.trigger_voice_region(pvoc_vrp, |_, _| false);
+    }
+
+    // ---- voice.rs: disk-streamed render paths (1103-1113, 1145-1168) ----
+    let stream_total = 4096usize;
+    let s_l: Arc<[f32]> = vec![0.75f32; stream_total].into();
+    let s_r: Arc<[f32]> = vec![0.75f32; stream_total].into();
+    let ds = DiskStreamer::spawn(
+        DiskStreamSource::MemoryStereo {
+            left: s_l,
+            right: s_r,
+        },
+        512,
+    )
+    .unwrap();
+    let head = vec![0.5f32; 128];
+    let streamed_buf = SampleBuffer::from_mono(&head).with_disk_streamer(Arc::new(ds));
+    let mut dbank = SampleBank::new();
+    let _ = dbank.insert(0, streamed_buf);
+    let mut dpool = GlobalVoicePool::new();
+    let p_head = VoiceTriggerParams {
+        sample_slot: 0,
+        sample_len: stream_total,
+        ..base
+    };
+    let a_head = dpool.trigger_voice_with_sample(
+        VoiceRegionTriggerParams {
+            base: p_head,
+            region: SliceRegion::FULL,
+            quality: SamplerQuality::Hermite4,
+            stretch_mode: StretchMode::Off,
+            time_stretch_ratio: 1.0,
+            midi_note: 60,
+        },
+        dbank.get(0).unwrap(),
+        |_, _| false,
+    );
+    // render until voice finishes to hit streaming tail branch
+    for _ in 0..200 {
+        let mut dl = [0.0f32; BLOCK_FRAMES];
+        let mut dr = [0.0f32; BLOCK_FRAMES];
+        let _ = dpool.render_track_voices(r0, t0, &dbank, (&mut dl, &mut dr), (1.0, 1.0));
+        if dpool
+            .voice(a_head.voice_index)
+            .map(|v| !v.active)
+            .unwrap_or(true)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    if let Some(h) = dbank.get(0).and_then(SampleBuffer::disk_streamer) {
+        h.stop();
+    }
+
+    // ---- disk_streamer.rs: multi-channel WAV path (330-342) ----
+    let dir = temp_dir("surg");
+    let channels: u16 = 4;
+    let bps = 2usize;
+    let sr = 44100u32;
+    let nframes = 1024usize;
+    let block_align = (channels as usize * bps) as u16;
+    let byte_rate = sr * u32::from(block_align);
+    let data_bytes = (nframes * channels as usize * bps) as u32;
+    let mut wav4 = Vec::new();
+    wav4.extend_from_slice(b"RIFF");
+    wav4.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav4.extend_from_slice(b"WAVE");
+    wav4.extend_from_slice(b"fmt ");
+    wav4.extend_from_slice(&16u32.to_le_bytes());
+    wav4.extend_from_slice(&1u16.to_le_bytes());
+    wav4.extend_from_slice(&channels.to_le_bytes());
+    wav4.extend_from_slice(&sr.to_le_bytes());
+    wav4.extend_from_slice(&byte_rate.to_le_bytes());
+    wav4.extend_from_slice(&block_align.to_le_bytes());
+    wav4.extend_from_slice(&16u16.to_le_bytes());
+    wav4.extend_from_slice(b"data");
+    wav4.extend_from_slice(&data_bytes.to_le_bytes());
+    for _ in 0..nframes {
+        for _ in 0..channels {
+            wav4.extend_from_slice(&1000i16.to_le_bytes());
+        }
+    }
+    let wav4_path = dir.join("four.wav");
+    fs::write(&wav4_path, &wav4).unwrap();
+    let buf4 = DiskStreamer::open_wav_with_head(wav4_path, 64, 512).unwrap();
+    if let Some(h) = buf4.disk_streamer() {
+        let start = Instant::now();
+        while h.streamed_frames() == 0 && start.elapsed().as_millis() < 500 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        h.stop();
+    }
+
+    // ---- disk_streamer.rs: non-WAV fallback path (582-591) ----
+    let frames = 512usize;
+    let mut aiff = Vec::new();
+    let ssnd_size = 8 + frames * 2;
+    let form_size = 4 + (8 + 18) + (8 + ssnd_size);
+    aiff.extend_from_slice(b"FORM");
+    aiff.extend_from_slice(&(form_size as u32).to_be_bytes());
+    aiff.extend_from_slice(b"AIFF");
+    aiff.extend_from_slice(b"COMM");
+    aiff.extend_from_slice(&18u32.to_be_bytes());
+    aiff.extend_from_slice(&1u16.to_be_bytes());
+    aiff.extend_from_slice(&(frames as u32).to_be_bytes());
+    aiff.extend_from_slice(&16u16.to_be_bytes());
+    aiff.extend_from_slice(&sp16_audio::encode_extended_80(44100.0));
+    aiff.extend_from_slice(b"SSND");
+    aiff.extend_from_slice(&(ssnd_size as u32).to_be_bytes());
+    aiff.extend_from_slice(&0u32.to_be_bytes());
+    aiff.extend_from_slice(&0u32.to_be_bytes());
+    for _ in 0..frames {
+        aiff.extend_from_slice(&0i16.to_be_bytes());
+    }
+    let aiff_path = dir.join("t.aiff");
+    fs::write(&aiff_path, &aiff).unwrap();
+    if let Ok(ds2) = DiskStreamer::spawn(DiskStreamSource::FilePath(aiff_path), 512) {
+        let start = Instant::now();
+        while ds2.streamed_frames() == 0 && start.elapsed().as_millis() < 500 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        ds2.stop();
+    }
+
+    // ---- disk_streamer.rs: seek_gen mismatch path (717-725) ----
+    let ds3 = DiskStreamer::spawn(
+        DiskStreamSource::MemoryStereo {
+            left: Arc::from(vec![0.0f32; 1024].into_boxed_slice()),
+            right: Arc::from(vec![0.0f32; 1024].into_boxed_slice()),
+        },
+        512,
+    )
+    .unwrap();
+    ds3.rearm_for_voice_rt(0, false);
+    let mut ol = [0.0f32; BLOCK_FRAMES];
+    let mut orr = [0.0f32; BLOCK_FRAMES];
+    let got = ds3.read_stereo_block(&mut ol, &mut orr);
+    assert_eq!(got, 0);
+    ds3.stop();
+
+    // ---- engine.rs: full block covering stretch pitch, scratch, sends pre, dying tail, live rec, prophet6 ----
+    let mut engine = AudioEngine::new();
+    let src2: Vec<f32> = (0..256).map(|i| (i as f32 * 0.1).sin() * 0.5).collect();
+    engine.load_sample_mono(0, &src2).unwrap();
+    {
+        let cfg = engine.track_config_mut(r0, t0);
+        cfg.sample_slot = Some(0);
+        cfg.send_a = 0.5;
+        cfg.send_b = 0.5;
+        cfg.gain = 0.8;
+    }
+    engine.set_mod_slot(r0, t0, 0, ModSource::Velocity, ModDest::Pitch, 1.0, true);
+    engine.set_track_mod_sources(
+        r0,
+        t0,
+        ModSourcesInput {
+            velocity: 1.0,
+            ..ModSourcesInput::ZERO
+        },
+    );
+    engine.apply_command(RtCommand::SetSendPrePost {
+        send_a_post: false,
+        send_b_post: false,
+    });
+    engine.apply_command(RtCommand::ScratchTouchDown {
+        rack: r0,
+        track: t0,
+        norm_pos: 0.5,
+    });
+    engine.apply_command(RtCommand::SetLiveRecPreCount(1));
+    engine.apply_command(RtCommand::SetLiveRecArmed(true));
+
+    // claim prophet6 track owner for 4178 + p6-track-deferred sends 1067/1094
+    engine.claim_prophet6(Prophet6Owner::Track(r0, t0));
+    let vrp2 = VoiceRegionTriggerParams {
+        base: VoiceTriggerParams {
+            sample_slot: 0,
+            sample_len: src2.len(),
+            playback_mode: PlaybackMode::Loop,
+            velocity: 0.8,
+            pitch_semitones: 2.0,
+            fine_cents: 50.0,
+            choke_group: 0,
+            env_params: AhdsrParams::default(),
+            filter_mode: SvfMode::LowPass,
+            filter_cutoff_hz: 1_000.0,
+            filter_resonance: 0.4,
+            sample_offset: 4,
+            rack: r0,
+            track: t0,
+        },
+        region: SliceRegion::new(0, src2.len(), 0),
+        quality: SamplerQuality::Hermite4,
+        stretch_mode: StretchMode::Wsola,
+        time_stretch_ratio: 1.0,
+        midi_note: 60,
+    };
+    for _ in 0..8 {
+        let _ = engine.voices.trigger_voice_region(vrp2, |_, _| false);
+    }
+    let _ = engine.process_block();
+    let _ = engine.voices.trigger_voice_region(vrp2, |_, _| false); // steal -> dying tail
+
+    // process with p6 track owner + hw io to hit 4178
+    let pl = [0.1f32; BLOCK_FRAMES];
+    let pr = [0.1f32; BLOCK_FRAMES];
+    let _ = engine.process_block_io(&pl, &pr, &pl, &pr);
+
+    // claim prophet6 rack owner for 4309
+    engine.release_prophet6();
+    engine.claim_prophet6(Prophet6Owner::Rack(r0));
+    let _ = engine.process_block_io(&pl, &pr, &pl, &pr);
+
+    // normal send_b pre path (1194) via another block
+    let _ = engine.process_block();
+
+    // ---- clap_abi.rs: destroy_plugin_on_err (1469-1479) ----
+    let cdir = temp_dir("clap_init_fail");
+    let c_path = cdir.join("bad.c");
+    let clap_path = cdir.join("bad.clap");
+    let csrc = r#"
+#include <string.h>
+typedef struct { int x; } clap_plugin_t;
+typedef struct { int x; } clap_host_t;
+typedef struct { int a,b,c; } clap_version_t;
+typedef struct { clap_version_t clap_version; const char *id,*name,*vendor,*url,*manual_url,*support_url,*version,*description; const char *const *features; } clap_plugin_descriptor_t;
+typedef struct { uint32_t (*get_plugin_count)(const void*); const clap_plugin_descriptor_t*(*get_plugin_descriptor)(const void*,uint32_t); const clap_plugin_t*(*create_plugin)(const void*,const clap_host_t*,const char*); } clap_plugin_factory_t;
+typedef struct { clap_version_t clap_version; int (*init)(const char*); void (*deinit)(void); const void*(*get_factory)(const char*); } clap_plugin_entry_t;
+static clap_plugin_descriptor_t d = { {1,2,2}, "x","x","v","u","","","1.0","d",0 };
+static uint32_t gc(const void*f){return 1;}
+static const clap_plugin_descriptor_t* gd(const void*f,uint32_t i){return &d;}
+static const clap_plugin_t* cp(const void*f,const clap_host_t*h,const char*id){ (void)f;(void)h;(void)id; return (const clap_plugin_t*)1; }
+static const clap_plugin_factory_t fac = { gc, gd, cp };
+static int ei(const char*p){ (void)p; return 0; }
+static void ed(void){}
+static const void* egf(const char*id){ (void)id; return &fac; }
+__attribute__((visibility("default"))) const clap_plugin_entry_t clap_entry = { {1,2,2}, ei, ed, egf };
+"#;
+    fs::write(&c_path, csrc).unwrap();
+    let st = std::process::Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&clap_path)
+        .arg(&c_path)
+        .status()
+        .unwrap();
+    if st.success() {
+        let _ = sp16_audio::DynClapPlugin::open(&clap_path, 0);
+    }
+
+    // ---- clap_abi.rs: no-remote params mapping (1583-1590) + flush (1789-1805) ----
+    let cdir2 = temp_dir("clap_noremote");
+    let c_path2 = cdir2.join("nr.c");
+    let clap_path2 = cdir2.join("nr.clap");
+    let csrc2 = r#"
+#include <string.h>
+#include <stdio.h>
+typedef struct { uint32_t major,minor,revision; } clap_version_t;
+struct clap_host;
+typedef struct clap_host clap_host_t;
+typedef struct { uint32_t id; uint32_t flags; void*cookie; char name[256]; char module[1024]; double min_value,max_value,default_value; } clap_param_info_t;
+typedef struct { uint32_t (*count)(const void*); int (*get_info)(const void*,uint32_t,clap_param_info_t*); int (*get_value)(const void*,uint32_t,double*); int (*value_to_text)(const void*,uint32_t,double,char*,uint32_t); int (*text_to_value)(const void*,uint32_t,const char*,double*); void (*flush)(const void*,const void*,const void*); } clap_plugin_params_t;
+typedef struct clap_plugin clap_plugin_t;
+struct clap_plugin { const void*desc; void*plugin_data; int (*init)(const clap_plugin_t*); void (*destroy)(const clap_plugin_t*); int (*activate)(const clap_plugin_t*,double,uint32_t,uint32_t); void (*deactivate)(const clap_plugin_t*); int (*start_processing)(const clap_plugin_t*); void (*stop_processing)(const clap_plugin_t*); void (*reset)(const clap_plugin_t*); int (*process)(const clap_plugin_t*,const void*); const void*(*get_extension)(const clap_plugin_t*,const char*); void (*on_main_thread)(const clap_plugin_t*); };
+typedef struct { clap_version_t clap_version; void*host_data; const char*name,*vendor,*url,*version; const void*(*get_extension)(const clap_host_t*,const char*); void (*request_restart)(const clap_host_t*); void (*request_process)(const clap_host_t*); void (*request_callback)(const clap_host_t*); } clap_host_t_full;
+typedef clap_host_t_full clap_host_t;
+typedef struct { void (*request_flush)(const clap_host_t*); } clap_host_params_t;
+typedef struct { uint32_t (*get_plugin_count)(const void*); const void*(*get_plugin_descriptor)(const void*,uint32_t); const clap_plugin_t*(*create_plugin)(const void*,const clap_host_t*,const char*); } clap_plugin_factory_t;
+typedef struct { clap_version_t clap_version; int (*init)(const char*); void (*deinit)(void); const void*(*get_factory)(const char*); } clap_plugin_entry_t;
+static clap_version_t cv = {1,2,2};
+static const char* feats[] = { "audio-effect", 0 };
+typedef struct { clap_version_t clap_version; const char*id,*name,*vendor,*url,*manual_url,*support_url,*version,*description; const char*const*features; } desc_t;
+static desc_t desc = { {1,2,2}, "org.t","T","v","u","","","1.0","d", feats };
+static uint32_t pc(const void*p){ (void)p; return 1; }
+static int gi(const void*p,uint32_t i,clap_param_info_t*o){ (void)p;(void)i; if(!o) return 0; memset(o,0,sizeof(*o)); o->id=1; o->min_value=0; o->max_value=1; o->default_value=0.5; strcpy(o->name,"g"); return 1; }
+static int gv(const void*p,uint32_t id,double*o){ (void)p;(void)id; if(o)*o=0.5; return 1; }
+static int vt(const void*p,uint32_t id,double v,char*b,uint32_t c){ (void)p;(void)v;(void)id; if(b&&c){b[0]='0';b[1]=0;} return 1; }
+static int tv(const void*p,uint32_t id,const char*t,double*o){ (void)p;(void)t;(void)id; if(o)*o=0.25; return 1; }
+static void fl(const void*p,const void*i,const void*o){ (void)p;(void)i;(void)o; }
+static clap_plugin_params_t params = { pc, gi, gv, vt, tv, fl };
+static const void* ge(const clap_plugin_t*p,const char*id){ (void)p; if(id && strcmp(id,"clap.params")==0) return &params; return 0; }
+static int fx_init(const clap_plugin_t*p){ (void)p; return 1; }
+static void fx_destroy(const clap_plugin_t*p){ (void)p; }
+static int fx_act(const clap_plugin_t*p,double sr,uint32_t mn,uint32_t mx){ (void)p;(void)sr;(void)mn;(void)mx; return 1; }
+static void fx_deact(const clap_plugin_t*p){ (void)p; }
+static int fx_start(const clap_plugin_t*p){ (void)p; return 1; }
+static void fx_stop(const clap_plugin_t*p){ (void)p; }
+static void fx_reset(const clap_plugin_t*p){ (void)p; }
+static int fx_proc(const clap_plugin_t*p,const void*pr){ (void)p;(void)pr; return 1; }
+static void fx_main(const clap_plugin_t*p){ (void)p; }
+static clap_plugin_t inst;
+static const clap_host_t* gh = 0;
+static uint32_t fgc(const void*f){ (void)f; return 1; }
+static const void* fgd(const void*f,uint32_t i){ (void)f;(void)i; return &desc; }
+static const clap_plugin_t* fcp(const void*f,const clap_host_t*h,const char*id){
+  (void)f;(void)id;
+  memset(&inst,0,sizeof(inst));
+  inst.desc=&desc; inst.plugin_data=&inst;
+  inst.init=fx_init; inst.destroy=fx_destroy; inst.activate=fx_act; inst.deactivate=fx_deact;
+  inst.start_processing=fx_start; inst.stop_processing=fx_stop; inst.reset=fx_reset;
+  inst.process=fx_proc; inst.get_extension=ge; inst.on_main_thread=fx_main;
+  gh=h;
+  if(h && h->get_extension){
+    const clap_host_params_t* hp = (const clap_host_params_t*)h->get_extension(h,"clap.params");
+    if(hp && hp->request_flush) hp->request_flush(h);
+  }
+  if(h && h->request_callback) h->request_callback(h);
+  return &inst;
+}
+static const clap_plugin_factory_t fac = { fgc, fgd, fcp };
+static int ei(const char*p){ (void)p; return 1; }
+static void ed(void){}
+static const void* egf(const char*id){ if(id && strcmp(id,"clap.plugin-factory")==0) return &fac; return 0; }
+__attribute__((visibility("default"))) const clap_plugin_entry_t clap_entry = { {1,2,2}, ei, ed, egf };
+"#;
+    fs::write(&c_path2, csrc2).unwrap();
+    let st2 = std::process::Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&clap_path2)
+        .arg(&c_path2)
+        .status()
+        .unwrap();
+    if st2.success() {
+        let mut plugin = sp16_audio::DynClapPlugin::open(&clap_path2, 0).unwrap();
+        assert!(plugin.pump_main_thread_callbacks());
+        let mut left = [0.5f32; BLOCK_FRAMES];
+        let mut right = [-0.5f32; BLOCK_FRAMES];
+        sp16_audio::ClapProcessor::process(&mut plugin, &mut left, &mut right, &[0.25; 6]);
+        let mut state = Vec::new();
+        plugin.save_state(&mut state);
+        drop(plugin);
+    }
+
+    let _ = CLAP_EXT_LOG;
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cdir);
+    let _ = std::fs::remove_dir_all(&cdir2);
+}
