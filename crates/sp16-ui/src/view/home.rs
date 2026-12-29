@@ -16,7 +16,7 @@ use crate::theme::{
     SURFACE_3, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TILE_EMPTY_BG, TRACK_LOADED_TINT,
 };
 use crate::view::{compact_sample_name, PlanBuilder, TelemetrySnapshot, BODY_Y};
-use crate::{RectI16, UiIcon, UiMsg, UiTextAlign, UiTextStyle, SCREEN_W};
+use crate::{ColorRgba8, RectI16, UiIcon, UiMsg, UiTextAlign, UiTextStyle, SCREEN_W};
 
 const NOTE_NAMES: [&str; 12] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
@@ -273,7 +273,11 @@ fn render_dual_split_panes(
 
             let has_content = loaded_tracks > 0 || fx_count > 0;
             let fill = if !rack.mute {
-                RACK_ACTIVE_TINT
+                if left_focused {
+                    RACK_ACTIVE_TINT
+                } else {
+                    ColorRgba8::rgb(23, 40, 38)
+                }
             } else {
                 TILE_EMPTY_BG
             };
@@ -465,12 +469,20 @@ fn render_dual_split_panes(
             let rect = RectI16::new(x, y, t_tile_w, tile_h);
 
             let tc = rack_color(idx);
+            let empty_trk_bg = if left_focused {
+                TILE_EMPTY_BG
+            } else {
+                SURFACE_2
+            };
             let fill = if staged {
                 SURFACE_3
             } else if loaded && !trk.mute {
-                blend_over(TILE_EMPTY_BG, with_alpha(tc, 18))
+                blend_over(
+                    empty_trk_bg,
+                    with_alpha(tc, if left_focused { 18 } else { 42 }),
+                )
             } else {
-                TILE_EMPTY_BG
+                empty_trk_bg
             };
             b.fill_rounded(rect, 3, fill);
             let border = if staged {

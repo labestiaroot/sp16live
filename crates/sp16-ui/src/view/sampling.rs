@@ -12,7 +12,7 @@ use crate::theme::{
     WAVE_ROSE, WAVE_ROSE_FILL,
 };
 use crate::view::{fx_slot_label, lfo_dest_label, PlanBuilder, TelemetrySnapshot, BODY_Y};
-use crate::{RectI16, UiIcon, UiMsg, UiTextAlign, UiTextStyle, SCREEN_W};
+use crate::{ColorRgba8, RectI16, UiIcon, UiMsg, UiTextAlign, UiTextStyle, SCREEN_W};
 
 // ===========================================================================
 // 1. Live Sampling & 64-Slice Wave Edit (WF-15 — REAL PCM Waveform)
@@ -55,7 +55,7 @@ pub(crate) fn render_sampling_body(
             rail_w,
             rail_h,
         );
-        b.fill_rounded(r, 4, if active { SURFACE_2 } else { SURFACE_1 });
+        b.fill_rounded(r, 4, SURFACE_2);
         b.stroke_rounded(
             r,
             4,
@@ -141,7 +141,7 @@ pub(crate) fn render_sampling_body(
 
     // 3. Main Full-Height Dark Waveform Viewport (x=184..754, y=BODY_Y+10..BODY_Y+290, h=280).
     let wave_box = RectI16::new(184, BODY_Y + 10, 570, 280);
-    b.fill_rounded(wave_box, 3, BG_GRAPH);
+    b.fill_rounded(wave_box, 3, BG_PANEL);
     b.stroke_rounded(wave_box, 3, 1, BORDER_HAIRLINE);
 
     // Top-right subtle overlay pills inside viewport (SOURCE + AUTO TRIM / NORMALIZE / Z-CROSS).
@@ -299,7 +299,7 @@ pub(crate) fn render_sampling_body(
 
     // 4. Bottom Waveform Overview Minimap Strip (x=184..754, y=BODY_Y+298..BODY_Y+334, h=36).
     let mini = RectI16::new(184, BODY_Y + 298, 570, 36);
-    b.fill_rounded(mini, 3, BG_GRAPH);
+    b.fill_rounded(mini, 3, BG_PANEL);
     b.stroke_rounded(mini, 3, 1, BORDER_HAIRLINE);
     b.styled_text(
         RectI16::new(mini.x + 2, mini.y + 10, 12, 16),
@@ -320,14 +320,14 @@ pub(crate) fn render_sampling_body(
     if !peaks.is_empty() {
         b.waveform(
             RectI16::new(
-                mini_inner.x + 2,
-                mini_inner.y + 2,
-                mini_inner.w - 4,
-                mini_inner.h - 4,
+                mini.x + 16,
+                mini.y + 4,
+                mini.w.saturating_sub(32),
+                mini.h.saturating_sub(8),
             ),
             peaks.to_vec(),
-            WAVE_ROSE_FILL,
-            WAVE_ROSE,
+            ColorRgba8::rgba(180, 97, 148, 95),
+            ColorRgba8::rgba(180, 97, 148, 160),
             GRID_ZERO,
         );
     }
