@@ -2338,8 +2338,8 @@ mod tests {
         let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Mixer));
         let mix_snap = model.snapshot();
         let mix_plan = view_ui(&mix_snap, &TelemetrySnapshot::from_snapshot(&mix_snap), &ui);
-        assert!(plan_contains_text(&mix_plan, "S-A"));
-        assert!(plan_contains_text(&mix_plan, "S-B"));
+        assert!(plan_contains_text(&mix_plan, "SND A"));
+        assert!(plan_contains_text(&mix_plan, "SND B"));
         assert!(plan_contains_text(&mix_plan, "MST"));
         assert!(plan_contains_text(&mix_plan, "SND A: POST"));
         assert!(plan_contains_text(&mix_plan, "SND B: POST"));
