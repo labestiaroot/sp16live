@@ -151,8 +151,8 @@ fn wave3_split_mixer_19_simultaneous_strips_zero_paging_and_all_fader_drags() ->
         assert_plan_safe(&plan, &format!("mixer_{mode:?}"));
         assert!(!plan_has_text(&plan, "1-8"), "8-ch paging forbidden");
         assert!(!plan_has_text(&plan, "9-16"), "8-ch paging forbidden");
-        assert!(plan_has_text(&plan, "S-A"));
-        assert!(plan_has_text(&plan, "S-B"));
+        assert!(plan_has_text(&plan, "SND A") || plan_has_text(&plan, "S-A"));
+        assert!(plan_has_text(&plan, "SND B") || plan_has_text(&plan, "S-B"));
         assert!(plan_has_text(&plan, "MST"));
         assert!(plan_has_text(&plan, "SND A: POST"));
         assert!(plan_has_text(&plan, "SND B: POST"));
