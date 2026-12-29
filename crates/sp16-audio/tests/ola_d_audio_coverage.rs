@@ -3229,3 +3229,164 @@ fn voice_fx_pool_clap_and_engine_remaining_api_coverage() {
     drop(head_buf);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ola_d_engine_voice_and_bus_matrix_coverage() {
+    use sp16_audio::{send_fx_target, track_fx_target, AudioEngine, RtCommand, StretchMode};
+    use sp16_core::{FxSlotTarget, RackId, SendBusId, TrackId, XyFxParams, XyFxTarget};
+    use sp16_dsp::{
+        PlaybackMode, SidechainNode, SidechainTapPoint as ScTap, StockFxKind, StudioFxKind,
+    };
+
+    let mut engine = AudioEngine::new();
+    let sample: Vec<f32> = (0..2048)
+        .map(|i| (2.0 * std::f32::consts::PI * 220.0 * (i as f32) / 44_100.0).sin() * 0.35)
+        .collect();
+
+    for r in 0..3u8 {
+        for t in 0..2u8 {
+            engine
+                .load_track_sample_mono(RackId::from_const(r), TrackId::from_const(t), &sample)
+                .expect("load sample");
+        }
+    }
+
+    let r0 = RackId::from_const(0);
+    let r1 = RackId::from_const(1);
+    let r2 = RackId::from_const(2);
+    let t0 = TrackId::from_const(0);
+    let t1 = TrackId::from_const(1);
+
+    for r in 0..3u8 {
+        let rr = RackId::from_const(r);
+        for t in 0..2u8 {
+            let tt = TrackId::from_const(t);
+            let cfg = engine.track_config_mut(rr, tt);
+            cfg.gain = 0.9;
+            cfg.pan = 0.1;
+            cfg.send_a = 0.4;
+            cfg.send_b = 0.3;
+        }
+        let rcfg = engine.rack_config_mut(rr);
+        rcfg.gain = 0.95;
+        rcfg.send_a = 0.35;
+        rcfg.send_b = 0.25;
+    }
+
+    // Loop enabled, choke group stealing, reverse playback.
+    engine.track_config_mut(r0, t0).playback_mode = PlaybackMode::Loop;
+    engine.track_config_mut(r0, t0).choke_group = 1;
+    engine.track_config_mut(r0, t1).playback_mode = PlaybackMode::Reverse;
+    engine.track_config_mut(r0, t1).choke_group = 1;
+
+    // Pitch semitones handled at trigger (+7 / -5).
+    // Stretch / MasterTempo mode.
+    engine.track_config_mut(r2, t0).stretch_mode = StretchMode::MasterTempo;
+    engine.track_config_mut(r2, t0).time_stretch_ratio = 1.1;
+
+    // FX assignments: track, rack bus, send A/B, master.
+    let track0_fx = track_fx_target(r0, t0, 0).expect("track0 fx");
+    let track1_fx = track_fx_target(r0, t1, 0).expect("track1 fx");
+    let rack_fx = FxSlotTarget::RackBus {
+        rack: r0,
+        slot: sp16_core::FxSlotId::new(0).expect("rack slot"),
+    };
+    let send_a_fx = send_fx_target(0, 0).expect("send a fx");
+    let send_b_fx = send_fx_target(1, 0).expect("send b fx");
+    let master_fx = FxSlotTarget::Master {
+        slot: sp16_core::FxSlotId::new(0).expect("master slot"),
+    };
+
+    engine
+        .assign_fx(track0_fx, StockFxKind::Delay)
+        .expect("track0 fx");
+    engine
+        .assign_studio_fx(track1_fx, StudioFxKind::Compressor)
+        .expect("track1 comp");
+    engine
+        .assign_studio_fx(rack_fx, StudioFxKind::Compressor)
+        .expect("rack comp");
+    engine
+        .assign_fx(send_a_fx, StockFxKind::Delay)
+        .expect("send a fx");
+    engine
+        .assign_fx(send_b_fx, StockFxKind::Delay)
+        .expect("send b fx");
+    engine
+        .assign_fx(master_fx, StockFxKind::Delay)
+        .expect("master fx");
+
+    // Sidechain edges with PreFader and PostFader tap points.
+    let src_track = SidechainNode::Track {
+        rack: r0,
+        track: t0,
+    };
+    let dst_track = SidechainNode::Track {
+        rack: r0,
+        track: t1,
+    };
+    let _ = engine
+        .sidechain
+        .connect_tap(src_track, dst_track, ScTap::PreFader);
+    let _ = engine
+        .sidechain
+        .connect_tap(src_track, SidechainNode::Rack(r0), ScTap::PostFader);
+    let _ = engine
+        .sidechain
+        .connect(SidechainNode::Rack(r0), SidechainNode::Master);
+
+    // Prophet-6 DSF send/return active.
+    engine.apply_command(RtCommand::ClaimProphet6(sp16_audio::Prophet6Owner::Master));
+    engine.apply_command(RtCommand::SetProphet6Bypass(false));
+    engine.apply_command(RtCommand::SetProphet6Drive(0.4));
+    engine.apply_command(RtCommand::SetSendReturnGain {
+        bus: SendBusId::new(0).expect("bus0"),
+        gain: 1.5,
+    });
+    engine.apply_command(RtCommand::SetSendReturnGain {
+        bus: SendBusId::new(1).expect("bus1"),
+        gain: 1.2,
+    });
+
+    // XY FX enabled.
+    let xy = XyFxParams {
+        touch: true,
+        target: XyFxTarget::Rack(0),
+        track_mask: 0xFFFF,
+        ..XyFxParams::default()
+    };
+    engine.apply_command(RtCommand::SetXyFx(xy));
+
+    // Trigger voices across multiple racks.
+    engine.trigger_track_voice(r0, t0, 100, 0, 0);
+    engine.trigger_track_voice(r0, t1, 95, 0, 0);
+    engine.trigger_track_voice(r1, t0, 100, 7, 0);
+    engine.trigger_track_voice(r1, t1, 100, -5, 0);
+    engine.trigger_track_voice(r2, t0, 100, 0, 0);
+
+    for _ in 0..6 {
+        let out = engine.process_block();
+        assert!(out.main_l.iter().all(|s| s.is_finite()));
+        assert!(out.main_r.iter().all(|s| s.is_finite()));
+    }
+    assert!(engine.voices.active_voice_count() > 0);
+
+    // Mute rack 0 -> silence -> idle sleep.
+    engine.apply_command(RtCommand::SetRackMute {
+        rack: r0,
+        muted: true,
+    });
+    engine.voices.reset_all_voices();
+    for _ in 0..16 {
+        let _ = engine.process_block();
+    }
+    assert!(engine.silent_blocks()[0] >= 4);
+    assert_eq!(engine.active_racks_mask() & 1, 0);
+
+    // Wake transition.
+    engine.trigger_track_voice(r0, t0, 100, 0, 0);
+    assert_ne!(engine.active_racks_mask() & 1, 0);
+    assert_eq!(engine.silent_blocks()[0], 0);
+
+    let _ = engine.drain_retired();
+}
