@@ -170,8 +170,7 @@ pub fn render_parity_suite(out_dir: &Path) -> Result<ParitySuiteReport, String> 
         UtilityTab,
     };
     use sp16_ui::{
-        update_ui, view_ui, BusesTab, HomeViewMode, KeyboardTarget, MixerViewMode, SeqSubmode,
-        UiMsg, UiState,
+        update_ui, view_ui, BusesTab, HomeViewMode, KeyboardTarget, MixerViewMode, UiMsg, UiState,
     };
     use std::time::Instant;
 
@@ -502,13 +501,18 @@ pub fn render_parity_suite(out_dir: &Path) -> Result<ParitySuiteReport, String> 
         track: t1,
         pattern: 0,
         lane: 0,
-        enabled: true,
+        enabled: false,
     });
-    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Sequencer));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::TrackView));
     let _ = update_ui(
         &mut model,
         &mut ui,
-        UiMsg::SetSeqSubmode(SeqSubmode::Motion),
+        UiMsg::SelectTrackChainNode(sp16_ui::TrackChainNode::Lfo),
+    );
+    let _ = update_ui(
+        &mut model,
+        &mut ui,
+        UiMsg::SetModSubTab(sp16_ui::msg::ModSubTab::Motion),
     );
     let p = view_ui(&model.snapshot(), &tel, &ui);
     verify_plan_invariants(&p, true)?;

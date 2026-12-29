@@ -1479,27 +1479,122 @@ fn render_midi_as1_pane(
 fn render_motion_mod_pane(
     b: &mut PlanBuilder,
     snap: &AppSnapshot,
-    telemetry: &TelemetrySnapshot,
+    _telemetry: &TelemetrySnapshot,
     ui: &UiState,
     trk: &TrackModel,
 ) {
     let rack = &snap.racks[snap.focus.focused_rack.index()];
     let pat = trk.pattern_or_default(rack.active_pattern);
     let page = snap.focus.rack_layer.as_u8() & 0x03;
+    let rack_no = snap.focus.focused_rack.index() + 1;
+    let track_no = snap.focus.selected_track.index() + 1;
+    let any_enabled = pat.motion_enabled.iter().any(|&e| e);
+    let lane_idx = (ui.seq_motion_lane as usize).min(pat.motion_lanes.len().saturating_sub(1));
+    let lane_label = if any_enabled {
+        format!("L{}", lane_idx + 1)
+    } else {
+        "NO LANES".to_owned()
+    };
+
+    let ty = BODY_Y + 4;
+    let th: u16 = 28;
+    b.fill_rounded(RectI16::new(8, ty, 54, th), 4, ACCENT_MOD);
     b.styled_text(
-        RectI16::new(8, BODY_Y + 86, 780, 16),
-        "MOTION · 16-STEP LANE · TOUCH-DRAW AUTOMATION",
+        RectI16::new(8, ty, 54, th),
+        format!("R{rack_no:02} T{track_no:02}"),
         UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
+        UiTextAlign::Center,
+        BG_CANVAS,
     );
-    let panel = RectI16::new(4, BODY_Y + 104, 792, 252);
-    b.fill_rounded(panel, 4, BG_PANEL);
-    b.stroke_rounded(panel, 4, 1, BORDER_HAIRLINE);
-    // reuse sequencer motion renderer by drawing into a synthetic panel
-    // render_motion_lane_editor expects panel; call directly.
-    super::sequencer::render_motion_lane_editor_pub(b, pat, page, ui.seq_motion_lane, panel);
-    let _ = telemetry;
+
+    b.matte_button(RectI16::new(66, ty, 34, th), "TRK", true, UiMsg::NoOp);
+    b.matte_button(RectI16::new(103, ty, 34, th), "RCK", false, UiMsg::NoOp);
+    b.matte_button(RectI16::new(140, ty, 34, th), "SND", false, UiMsg::NoOp);
+    b.matte_button(RectI16::new(178, ty, 58, th), "BAR 1/1", false, UiMsg::NoOp);
+
+    let lane_prev = lane_idx.saturating_sub(1) as u8;
+    let lane_next = (lane_idx + 1).min(pat.motion_lanes.len().saturating_sub(1)) as u8;
+    b.matte_button(
+        RectI16::new(240, ty, 24, th),
+        "<",
+        false,
+        UiMsg::SelectMotionLane(lane_prev),
+    );
+    b.fill_rounded(RectI16::new(267, ty, 74, th), 4, SURFACE_2);
+    b.stroke_rounded(RectI16::new(267, ty, 74, th), 4, 1, BORDER_HAIRLINE);
+    b.styled_text(
+        RectI16::new(267, ty, 74, th),
+        lane_label,
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        if any_enabled {
+            TEXT_PRIMARY
+        } else {
+            TEXT_MUTED
+        },
+    );
+    b.matte_button(
+        RectI16::new(344, ty, 24, th),
+        ">",
+        false,
+        UiMsg::SelectMotionLane(lane_next),
+    );
+
+    let add_rect = RectI16::new(370, ty, 92, th);
+    b.fill_rounded(add_rect, 4, SURFACE_2);
+    b.stroke_rounded(add_rect, 4, 1, ACCENT_BLUE);
+    b.styled_text(
+        RectI16::new(
+            add_rect.x + 4,
+            add_rect.y + 2,
+            add_rect.w - 8,
+            add_rect.h - 4,
+        ),
+        "ADD PARAM",
+        UiTextStyle::Badge,
+        UiTextAlign::Center,
+        TEXT_PRIMARY,
+    );
+    b.add_target(add_rect, UiMsg::OpenMotionParamPopup);
+
+    b.matte_button(
+        RectI16::new(466, ty, 78, th),
+        "CLR STEP",
+        false,
+        UiMsg::NoOp,
+    );
+    b.matte_button(RectI16::new(548, ty, 70, th), "CLEAR", false, UiMsg::NoOp);
+    b.matte_button(RectI16::new(622, ty, 74, th), "CLR ALL", false, UiMsg::NoOp);
+
+    b.semantic_button(
+        RectI16::new(700, ty, 92, th),
+        "● REC",
+        snap.motion_rec_armed,
+        ACCENT_RED,
+        UiMsg::ToggleMotionRecord,
+    );
+
+    let panel = RectI16::new(8, BODY_Y + 38, 784, 304);
+    b.fill(panel, BG_CANVAS);
+    b.stroke_rounded(panel, 0, 1, BORDER_HAIRLINE);
+    if !any_enabled {
+        b.styled_text(
+            RectI16::new(panel.x, panel.y + 124, panel.w, 20),
+            "NO MOTION ON THIS TRACK",
+            UiTextStyle::BodyStrong,
+            UiTextAlign::Center,
+            TEXT_SECONDARY,
+        );
+        b.styled_text(
+            RectI16::new(panel.x, panel.y + 148, panel.w, 16),
+            "Enable REC and turn a knob while playing, or tap ADD PARAM to draw",
+            UiTextStyle::Caption,
+            UiTextAlign::Center,
+            TEXT_MUTED,
+        );
+    } else {
+        super::sequencer::render_motion_lane_editor_pub(b, pat, page, ui.seq_motion_lane, panel);
+    }
 }
 
 fn render_sequence_mod_pane(
