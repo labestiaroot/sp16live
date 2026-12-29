@@ -8,7 +8,7 @@ use crate::msg::{BusesTab, DragKind, UiState};
 use crate::theme::{
     format_freq_hz, rack_color, rack_color_dim, with_alpha, ACCENT_AMBER, ACCENT_BLUE,
     ACCENT_GREEN, ACCENT_RED, BG_CANVAS, BG_CARD_SEL, BG_GRAPH, BG_PANEL, BORDER_HAIRLINE,
-    DSP_COPPER, DSP_COPPER_FILL, GRID_LINE, GRID_ZERO, SURFACE_2, SURFACE_3, TEXT_MUTED,
+    DSP_COPPER, DSP_COPPER_FILL, GRID_LINE, GRID_ZERO, SURFACE_1, SURFACE_2, SURFACE_3, TEXT_MUTED,
     TEXT_PRIMARY, TEXT_SECONDARY, WAVE_ROSE, WAVE_ROSE_FILL,
 };
 use crate::view::{fx_slot_label, lfo_dest_label, PlanBuilder, TelemetrySnapshot, BODY_Y};
@@ -962,7 +962,7 @@ pub(crate) fn render_arranger_body(
 pub(crate) fn render_fx_buses_body(
     b: &mut PlanBuilder,
     snap: &AppSnapshot,
-    _telemetry: &TelemetrySnapshot,
+    telemetry: &TelemetrySnapshot,
     ui: &UiState,
 ) {
     let r_id = snap.focus.focused_rack;
@@ -1029,7 +1029,7 @@ pub(crate) fn render_fx_buses_body(
         BusesTab::Tracks => render_buses_tracks_matrix(b, snap, r_id, t_id),
         BusesTab::Racks => render_buses_racks_matrix(b, snap, r_id),
         BusesTab::GlobalBuses => render_buses_global_and_afs(b, snap, r_id, t_id),
-        BusesTab::Outputs => render_buses_outputs(b, snap, r_id, t_id),
+        BusesTab::Outputs => render_buses_outputs(b, snap, telemetry, r_id, t_id),
     }
 }
 
@@ -1475,80 +1475,170 @@ fn render_buses_global_and_afs(
 fn render_buses_outputs(
     b: &mut PlanBuilder,
     snap: &AppSnapshot,
-    r_id: RackId,
-    t_id: sp16_core::TrackId,
+    telemetry: &TelemetrySnapshot,
+    _r_id: RackId,
+    _t_id: sp16_core::TrackId,
 ) {
-    let pairs = [
-        ("MAIN OUT 1-2", "MASTER BUS · BALANCED TRS", ACCENT_GREEN),
-        ("OUT 3-4", "ASSIGNABLE STEREO PAIR A", ACCENT_BLUE),
-        ("OUT 5-6", "ASSIGNABLE STEREO PAIR B", ACCENT_BLUE),
-        ("OUT 7-8 / CUE", "HEADPHONES & CUE MONITOR", ACCENT_AMBER),
+    let toolbar_y = BODY_Y + 42;
+    let pill_h: u16 = 26;
+    b.fill_rounded(RectI16::new(14, toolbar_y, 126, pill_h), 4, SURFACE_1);
+    b.stroke_rounded(
+        RectI16::new(14, toolbar_y, 126, pill_h),
+        4,
+        1,
+        BORDER_HAIRLINE,
+    );
+    b.styled_text(
+        RectI16::new(14, toolbar_y, 126, pill_h),
+        "ASSIGN: M+6CH",
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        TEXT_PRIMARY,
+    );
+    b.fill_rounded(RectI16::new(144, toolbar_y, 142, pill_h), 4, SURFACE_1);
+    b.stroke_rounded(
+        RectI16::new(144, toolbar_y, 142, pill_h),
+        4,
+        1,
+        BORDER_HAIRLINE,
+    );
+    b.styled_text(
+        RectI16::new(144, toolbar_y, 142, pill_h),
+        "HP CUE: MASTER",
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        TEXT_PRIMARY,
+    );
+
+    let scopes = [
+        ("RACKS", 292i16, true),
+        ("TRACKS", 370i16, false),
+        ("BUSES", 448i16, false),
     ];
-    for (idx, (title, desc, color)) in pairs.iter().enumerate() {
-        let y = BODY_Y + 48 + (idx as i16) * 58;
-        let row = RectI16::new(6, y, 788, 50);
-        b.fill_rounded(row, 4, BG_PANEL);
-        b.stroke_rounded(row, 4, 1, BORDER_HAIRLINE);
-        b.fill(RectI16::new(row.x + 2, row.y + 8, 4, 34), *color);
-        b.styled_text(
-            RectI16::new(row.x + 16, row.y + 8, 220, 18),
-            *title,
-            UiTextStyle::BodyStrong,
-            UiTextAlign::Left,
-            TEXT_PRIMARY,
+    for (label, x, active) in scopes {
+        let rect = RectI16::new(x, toolbar_y, 74, pill_h);
+        b.fill_rounded(rect, 4, if active { ACCENT_BLUE } else { SURFACE_1 });
+        b.stroke_rounded(
+            rect,
+            4,
+            1,
+            if active { ACCENT_BLUE } else { BORDER_HAIRLINE },
         );
         b.styled_text(
-            RectI16::new(row.x + 16, row.y + 28, 360, 14),
-            *desc,
+            rect,
+            label,
+            UiTextStyle::Caption,
+            UiTextAlign::Center,
+            if active { BG_CANVAS } else { TEXT_SECONDARY },
+        );
+    }
+
+    let hdr_y = BODY_Y + 72;
+    for (label, x) in [
+        ("RACK", 14i16),
+        ("LEVEL", 185i16),
+        ("MST", 320i16),
+        ("3-4", 455i16),
+        ("5-6", 590i16),
+        ("7-8", 725i16),
+    ] {
+        b.styled_text(
+            RectI16::new(x, hdr_y, 80, 14),
+            label,
+            UiTextStyle::Caption,
+            UiTextAlign::Left,
+            TEXT_MUTED,
+        );
+    }
+
+    let rack_names = [
+        "KICK", "PERC", "BASS", "ACID", "PADS", "FX VOX", "R07", "R08", "R09", "R10", "R11", "R12",
+        "R13", "R14", "R15", "R16",
+    ];
+    let focused = snap.focus.focused_rack;
+    for (r, rack_name) in rack_names.iter().enumerate() {
+        let y = BODY_Y + 88 + (r as i16) * 16;
+        let row_h: u16 = 14;
+        let is_focused = r == focused.index();
+        let rid = RackId::new(r as u8).unwrap_or(focused);
+        let color = rack_color(r);
+
+        let rack_rect = RectI16::new(14, y, 124, row_h);
+        b.fill_rounded(rack_rect, 2, SURFACE_1);
+        b.stroke_rounded(
+            rack_rect,
+            2,
+            1,
+            if is_focused {
+                ACCENT_BLUE
+            } else {
+                BORDER_HAIRLINE
+            },
+        );
+        b.fill(
+            RectI16::new(rack_rect.x + 1, rack_rect.y + 1, 3, row_h.saturating_sub(2)),
+            color,
+        );
+        b.styled_text(
+            RectI16::new(rack_rect.x + 8, rack_rect.y, 30, row_h),
+            format!("R{:02}", r + 1),
+            UiTextStyle::Caption,
+            UiTextAlign::Left,
+            if is_focused {
+                ACCENT_BLUE
+            } else {
+                TEXT_PRIMARY
+            },
+        );
+        b.styled_text(
+            RectI16::new(rack_rect.x + 36, rack_rect.y, 84, row_h),
+            *rack_name,
             UiTextStyle::Caption,
             UiTextAlign::Left,
             TEXT_SECONDARY,
         );
-        b.styled_text(
-            RectI16::new(row.x + 560, row.y + 16, 212, 18),
-            "44.1 kHz · ACTIVE",
-            UiTextStyle::Caption,
-            UiTextAlign::Right,
-            *color,
-        );
-    }
+        b.add_compact_target(rack_rect, UiMsg::SelectMiniRack(rid));
 
-    // Compact Prophet-6 AFS summary bar at bottom of Outputs tab
-    let p6 = &snap.prophet6;
-    let p6_row = RectI16::new(6, BODY_Y + 286, 788, 68);
-    b.fill_rounded(p6_row, 4, BG_PANEL);
-    b.stroke_rounded(p6_row, 4, 1, BORDER_HAIRLINE);
-    let owner_txt = match p6.owner {
-        Prophet6Owner::None => "UNASSIGNED".to_owned(),
-        Prophet6Owner::Master => "MASTER".to_owned(),
-        Prophet6Owner::Rack(r) => format!("R{:02}", r.get() + 1),
-        Prophet6Owner::Track(r, t) => format!("R{:02}·T{:02}", r.get() + 1, t.get() + 1),
-    };
-    b.styled_text(
-        RectI16::new(p6_row.x + 14, p6_row.y + 12, 320, 18),
-        format!("ANALOG FILTER INSERT · {owner_txt}"),
-        UiTextStyle::BodyStrong,
-        UiTextAlign::Left,
-        DSP_COPPER,
-    );
-    b.matte_button(
-        RectI16::new(p6_row.x + 360, p6_row.y + 14, 134, 40),
-        "CLAIM MST",
-        p6.owner == Prophet6Owner::Master,
-        UiMsg::Prophet6Claim(Prophet6Owner::Master),
-    );
-    b.matte_button(
-        RectI16::new(p6_row.x + 500, p6_row.y + 14, 144, 40),
-        format!("CLAIM R{:02}·T{:02}", r_id.get() + 1, t_id.get() + 1),
-        p6.owner == Prophet6Owner::Track(r_id, t_id),
-        UiMsg::Prophet6Claim(Prophet6Owner::Track(r_id, t_id)),
-    );
-    b.matte_button(
-        RectI16::new(p6_row.x + 650, p6_row.y + 14, 124, 40),
-        "RELEASE",
-        false,
-        UiMsg::Prophet6Release,
-    );
+        let meter = RectI16::new(142, y, 116, row_h);
+        b.fill_rounded(meter, 2, SURFACE_1);
+        b.stroke_rounded(meter, 2, 1, BORDER_HAIRLINE);
+        let vu = telemetry.rack_vu.get(r).copied().unwrap_or(0).min(100);
+        if vu > 0 {
+            let fill_w = ((u32::from(meter.w.saturating_sub(2)) * u32::from(vu)) / 100) as u16;
+            let fill_w = fill_w.max(1).min(meter.w.saturating_sub(2));
+            let fill_color = if vu >= 85 { ACCENT_AMBER } else { ACCENT_GREEN };
+            b.fill(
+                RectI16::new(meter.x + 1, meter.y + 2, fill_w, meter.h.saturating_sub(4)),
+                fill_color,
+            );
+        }
+
+        let route_cols = [
+            ("MST", 264i16),
+            ("3-4", 394i16),
+            ("5-6", 524i16),
+            ("7-8", 654i16),
+        ];
+        for (label, x) in route_cols {
+            let cell = RectI16::new(x, y, 126, row_h);
+            let active = label == "MST";
+            b.fill_rounded(cell, 2, if active { ACCENT_BLUE } else { SURFACE_1 });
+            b.stroke_rounded(
+                cell,
+                2,
+                1,
+                if active { ACCENT_BLUE } else { BORDER_HAIRLINE },
+            );
+            b.styled_text(
+                cell,
+                label,
+                UiTextStyle::Caption,
+                UiTextAlign::Center,
+                if active { BG_CANVAS } else { TEXT_MUTED },
+            );
+            b.add_compact_target(cell, UiMsg::SelectMiniRack(rid));
+        }
+    }
 }
 
 // ===========================================================================
