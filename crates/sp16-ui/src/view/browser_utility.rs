@@ -14,8 +14,8 @@ use crate::msg::{
 };
 use crate::theme::{
     rack_color, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED, BG_CANVAS, BG_CARD_SEL,
-    BG_GRAPH, BG_MODAL, BG_MODAL_SCRIM, BORDER_HAIRLINE, BORDER_STRONG, SHADOW_MODAL, SURFACE_2,
-    SURFACE_3, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    BG_GRAPH, BG_MODAL, BG_MODAL_SCRIM, BG_PANEL, BORDER_HAIRLINE, BORDER_STRONG, SHADOW_MODAL,
+    SURFACE_1, SURFACE_2, SURFACE_3, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::view::{PlanBuilder, TelemetrySnapshot, BODY_Y};
 use crate::{ColorRgba8, RectI16, UiIcon, UiMsg, UiTextAlign, UiTextStyle, BODY_H, SCREEN_W};
@@ -387,30 +387,31 @@ pub(crate) fn render_utility_body(
     telemetry: &TelemetrySnapshot,
     ui: &UiState,
 ) {
-    // Subtle dimmed backdrop inside the body band so the floating console window stands out.
+    // Full-screen dim scrim over the whole 800x480 frame (dims header like util-hub.png).
+    b.fill(RectI16::new(0, 0, SCREEN_W, 480), SHADOW_MODAL);
+
+    // Centered UTILITY modal card (x=54, y=42, w=692, h=400).
+    let win = RectI16::new(54, 42, 692, 400);
+    b.shadow(win, 4, 10, SHADOW_MODAL);
+    b.fill_rounded(win, 4, BG_PANEL);
+    b.stroke_rounded(win, 4, 1, BORDER_STRONG);
+    // 2px ACCENT_BLUE top accent bar across top edge of card.
     b.fill(
-        RectI16::new(0, BODY_Y, SCREEN_W, BODY_H),
-        ColorRgba8::rgba(0, 0, 0, 96),
+        RectI16::new(win.x + 1, win.y + 1, win.w.saturating_sub(2), 2),
+        ACCENT_BLUE,
     );
 
-    // Floating dark console window (x=14..786, y=54..414, w=772, h=360)
-    let win = RectI16::new(14, BODY_Y + 2, 772, BODY_H - 4);
-    b.shadow(win, 5, 10, SHADOW_MODAL);
-    b.fill_rounded(win, 5, OVERLAY_CARD_BG);
-    b.fill(RectI16::new(15, BODY_Y + 4, 770, 40), SURFACE_2);
-    b.fill(RectI16::new(15, BODY_Y + 2, 770, 2), OVERLAY_PRIMARY_BLUE);
-    b.fill(RectI16::new(15, BODY_Y + 44, 770, 1), BORDER_HAIRLINE);
-    b.stroke_rounded(win, 5, 1, BORDER_STRONG);
-
-    // Unified top bar: "UTILITY" title on left + "X" close button (44x40) on right
+    // Modal header (y=44..78, h=34): 'UTILITY' title left + 'X' close + divider below.
     b.styled_text(
-        RectI16::new(28, BODY_Y + 14, 260, 12),
+        RectI16::new(70, 48, 260, 20),
         "UTILITY",
         UiTextStyle::BodyStrong,
         UiTextAlign::Left,
         TEXT_PRIMARY,
     );
-    let close_rect = RectI16::new(736, BODY_Y + 4, 44, 40);
+    let close_rect = RectI16::new(698, 44, 44, 32);
+    b.fill_rounded(close_rect, 3, SURFACE_2);
+    b.stroke_rounded(close_rect, 3, 1, BORDER_HAIRLINE);
     b.styled_text(
         close_rect,
         "X",
@@ -418,42 +419,45 @@ pub(crate) fn render_utility_body(
         UiTextAlign::Center,
         TEXT_SECONDARY,
     );
-    b.add_target(close_rect, UiMsg::NavScreen(ScreenId::Home));
+    b.add_target(
+        RectI16::new(698, 70, 44, 40),
+        UiMsg::NavScreen(ScreenId::Home),
+    );
+    b.fill(
+        RectI16::new(win.x + 1, 78, win.w.saturating_sub(2), 1),
+        BORDER_HAIRLINE,
+    );
 
-    // Left Category Rail (x=22..184, y=100..404) + vertical divider
-    b.fill(RectI16::new(191, 100, 1, 306), BORDER_HAIRLINE);
+    // Left category sidebar (x=62..212, w=150, y=86..432).
     for (idx, tab) in UtilityTab::ALL.iter().enumerate() {
-        let y = 100 + (idx as i16) * 44;
-        let tab_rect = RectI16::new(22, y, 162, 40);
+        let y = 86 + (idx as i16) * 48;
+        let tab_rect = RectI16::new(62, y, 150, 42);
         let active = snap.utility_tab == *tab;
-        b.fill_rounded(tab_rect, 3, if active { BG_CARD_SEL } else { SURFACE_2 });
+        b.fill_rounded(tab_rect, 3, if active { BG_CARD_SEL } else { SURFACE_1 });
         b.stroke_rounded(
             tab_rect,
             3,
             1,
-            if active {
-                OVERLAY_PRIMARY_BLUE
-            } else {
-                BORDER_HAIRLINE
-            },
+            if active { ACCENT_BLUE } else { BORDER_HAIRLINE },
         );
         if active {
             b.fill(
-                RectI16::new(tab_rect.x, tab_rect.y + 1, 3, tab_rect.h - 2),
-                OVERLAY_PRIMARY_BLUE,
+                RectI16::new(
+                    tab_rect.x + 1,
+                    tab_rect.y + 2,
+                    3,
+                    tab_rect.h.saturating_sub(4),
+                ),
+                ACCENT_BLUE,
             );
         }
         b.icon(
             utility_tab_icon(*tab),
-            RectI16::new(tab_rect.x + 12, tab_rect.y + 13, 14, 14),
-            if active {
-                OVERLAY_PRIMARY_BLUE
-            } else {
-                TEXT_SECONDARY
-            },
+            RectI16::new(tab_rect.x + 10, tab_rect.y + 14, 14, 14),
+            if active { ACCENT_BLUE } else { TEXT_SECONDARY },
         );
         b.styled_text(
-            RectI16::new(tab_rect.x + 32, tab_rect.y + 2, tab_rect.w - 38, 36),
+            RectI16::new(tab_rect.x + 30, tab_rect.y + 2, tab_rect.w - 36, 38),
             tab.label(),
             if active {
                 UiTextStyle::BodyStrong
@@ -465,10 +469,11 @@ pub(crate) fn render_utility_body(
         );
         b.add_target(tab_rect, UiMsg::SelectUtilityTab(*tab));
     }
+    b.fill(RectI16::new(218, 86, 1, 346), BORDER_HAIRLINE);
 
-    // Right Content Pane (x=196..778, y=100..408, w=582, h=308)
-    let pane = RectI16::new(196, 100, 582, 308);
-    let hdr = RectI16::new(pane.x + 8, pane.y, pane.w - 16, 26);
+    // Right settings content panel (x=222..736, w=514, y=86..432).
+    let pane = RectI16::new(222, 86, 514, 346);
+    let hdr = RectI16::new(pane.x + 6, pane.y, pane.w - 12, 28);
     b.fill_rounded(hdr, 3, SURFACE_2);
     b.stroke_rounded(hdr, 3, 1, BORDER_HAIRLINE);
 
@@ -482,14 +487,14 @@ pub(crate) fn render_utility_body(
         UtilityTab::SystemPower => ("SYSTEM / POWER", 4u8),
     };
     b.styled_text(
-        RectI16::new(hdr.x + 10, hdr.y + 4, 340, 18),
+        RectI16::new(hdr.x + 10, hdr.y + 5, 300, 18),
         title,
         UiTextStyle::BodyStrong,
         UiTextAlign::Left,
         TEXT_PRIMARY,
     );
     b.styled_text(
-        RectI16::new(hdr.x + 360, hdr.y + 15, hdr.w - 370, 16),
+        RectI16::new(hdr.x + 320, hdr.y + 6, hdr.w - 332, 16),
         format!("{settings_count} settings"),
         UiTextStyle::Caption,
         UiTextAlign::Right,
@@ -513,12 +518,14 @@ fn util_row_frame_with_label_w(
     _h: u16,
     label_w: u16,
 ) -> (RectI16, RectI16, RectI16, i16) {
-    let y = pane.y + 30 + row * 42;
+    let y = pane.y + 32 + row * 42;
     let row_h: u16 = 40;
-    let row_rect = RectI16::new(pane.x + 8, y, pane.w - 16, row_h);
-    let label = RectI16::new(pane.x + 14, y + 10, label_w, 18);
-    let divider_x = pane.x + 240;
-    let value = RectI16::new(pane.x + 248, y, 320, row_h);
+    let row_rect = RectI16::new(pane.x + 6, y, pane.w.saturating_sub(12), row_h);
+    let label = RectI16::new(pane.x + 12, y + 10, label_w, 18);
+    let divider_x = pane.x + 210;
+    let value_x = pane.x + 218;
+    let value_w = (row_rect.x + row_rect.w as i16 - value_x).max(0) as u16;
+    let value = RectI16::new(value_x, y, value_w, row_h);
     (row_rect, label, value, divider_x)
 }
 
@@ -529,7 +536,7 @@ fn draw_util_row_shell(
     h: u16,
     label: &str,
 ) -> RectI16 {
-    draw_util_row_shell_with_label_w(b, pane, row, h, label, 222)
+    draw_util_row_shell_with_label_w(b, pane, row, h, label, 196)
 }
 
 fn draw_util_row_shell_with_label_w(
@@ -542,7 +549,8 @@ fn draw_util_row_shell_with_label_w(
 ) -> RectI16 {
     let (row_rect, label_rect, value_rect, divider_x) =
         util_row_frame_with_label_w(pane, row, h, label_w);
-    b.fill_rounded(row_rect, 3, SURFACE_2);
+    let bg = if row % 2 == 0 { SURFACE_2 } else { SURFACE_1 };
+    b.fill_rounded(row_rect, 3, bg);
     b.stroke_rounded(row_rect, 3, 1, BORDER_HAIRLINE);
     b.fill(
         RectI16::new(divider_x, row_rect.y + 6, 1, row_rect.h.saturating_sub(12)),
@@ -698,9 +706,9 @@ fn render_util_touch_cal(b: &mut PlanBuilder, _snap: &AppSnapshot, pane: RectI16
     );
 
     // Row 1 (y=172..212): covers (300, 200) for WF-02 TouchCal tests.
-    let v1 = draw_util_row_shell_with_label_w(b, pane, 1, 52, "CALIBRATION", 80);
+    let v1 = draw_util_row_shell_with_label_w(b, pane, 1, 52, "CAL", 56);
     b.matte_button(
-        RectI16::new(pane.x + 100, v1.y, 360, 40),
+        RectI16::new(pane.x + 70, v1.y.max(166), 380, 40),
         "START 5-POINT CALIBRATION",
         true,
         UiMsg::StartTouchCal,
@@ -708,7 +716,7 @@ fn render_util_touch_cal(b: &mut PlanBuilder, _snap: &AppSnapshot, pane: RectI16
 
     let v2 = draw_util_row_shell_with_label_w(b, pane, 2, 52, "RESET", 80);
     b.matte_button(
-        RectI16::new(pane.x + 100, v2.y, 360, 40),
+        RectI16::new(pane.x + 100, v2.y.max(210), 360, 40),
         "RESET TO DEFAULT",
         false,
         UiMsg::ResetTouchCalDefault,

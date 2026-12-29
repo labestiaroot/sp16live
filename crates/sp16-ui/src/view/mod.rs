@@ -1037,6 +1037,29 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
     }
 
     render_encoder_footer(&mut b, snap, ui);
+    let popup_or_modal_open = ui.keyboard.open
+        || ui.preset_popup_open
+        || ui.project_popup_open
+        || ui.bpm_popup_open
+        || ui.scale_popup_open
+        || ui.sidechain_popup_open
+        || ui.strip_param_popup_open
+        || ui.copy_popup.is_some()
+        || ui.track_type_popup_open
+        || ui.slice_grid_popup_open
+        || ui.motion_param_popup_open
+        || ui.pitch_range_popup.open
+        || ui.input_sources_popup.open
+        || ui.midi_channels_popup.open
+        || ui.adsr_setting_popup.open
+        || ui.lfo_setting_popup.open
+        || ui.lfo_shape_popup.open
+        || ui.progress_modal.is_some()
+        || ui.confirm_dialog.is_some()
+        || snap.active_modal().is_some();
+    if snap.active_screen == ScreenId::Utility && !popup_or_modal_open {
+        b.fill(RectI16::new(0, FOOTER_Y, SCREEN_W, 60), BG_CANVAS);
+    }
 
     // Modals render inside body band y: 52..416 preserving header/footer (INV-V3-05).
     if let Some(dismiss) = active_modal_dismiss(snap, ui) {
