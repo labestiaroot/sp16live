@@ -340,3 +340,104 @@ fn ola_f_live_rec_and_scale_mutant_killers() {
     eng.set_octave_shift(-4);
     assert_eq!(eng.pad_midi_note(0), 0);
 }
+
+#[test]
+fn ola_f_note_off_and_arranger_rt_mutant_killers() {
+    use sp16_core::{PatternId, RackId, TrackId};
+    use sp16_seq::{ArrangerRtSection, ArrangerRtState, NoteOffEvent, NoteOffScheduler};
+
+    // 1. NoteOffScheduler: is_empty, is_full, capacity, peek, tie-break ordering (due_sample, rack, track, note, voice_tag)
+    let mut sched = NoteOffScheduler::new();
+    assert!(sched.is_empty());
+    assert!(!sched.is_full());
+    assert_eq!(sched.capacity(), 256);
+    assert!(sched.peek().is_none());
+
+    let r0 = RackId::from_const(0);
+    let r1 = RackId::from_const(1);
+    let t0 = TrackId::from_const(0);
+    let t1 = TrackId::from_const(1);
+
+    // Insert out-of-order events with identical due_sample to test every tie-breaker field in order_lt
+    let evs = [
+        NoteOffEvent::new(100, r1, t0, 60, 5),
+        NoteOffEvent::new(100, r0, t1, 60, 5),
+        NoteOffEvent::new(100, r0, t0, 64, 5),
+        NoteOffEvent::new(100, r0, t0, 60, 6),
+        NoteOffEvent::new(100, r0, t0, 60, 5),
+        NoteOffEvent::new(50, r1, t1, 72, 9),
+    ];
+    for ev in evs {
+        assert!(sched.schedule(ev).is_none());
+    }
+    assert!(!sched.is_empty());
+    assert!(!sched.is_full());
+    assert_eq!(sched.peek().map(|e| e.due_sample), Some(50));
+
+    // pop_due(50) is exclusive (< 50 => 0), pop_due_inclusive(50) pops due_sample == 50
+    let mut popped = [NoteOffEvent::empty(); 8];
+    assert_eq!(sched.pop_due(50, &mut popped), 0);
+    assert_eq!(sched.pop_due_inclusive(50, &mut popped), 1);
+    assert_eq!(popped[0].due_sample, 50);
+
+    // pop_due(101) pops remaining 5 in exact deterministic tie-break order
+    assert_eq!(sched.pop_due(101, &mut popped), 5);
+    assert_eq!(popped[0], NoteOffEvent::new(100, r0, t0, 60, 5));
+    assert_eq!(popped[1], NoteOffEvent::new(100, r0, t0, 60, 6));
+    assert_eq!(popped[2], NoteOffEvent::new(100, r0, t0, 64, 5));
+    assert_eq!(popped[3], NoteOffEvent::new(100, r0, t1, 60, 5));
+    assert_eq!(popped[4], NoteOffEvent::new(100, r1, t0, 60, 5));
+    assert!(sched.is_empty());
+
+    // cancel_voice precision: must match rack AND track AND voice_tag, not OR
+    let _ = sched.schedule(NoteOffEvent::new(200, r0, t0, 60, 1));
+    let _ = sched.schedule(NoteOffEvent::new(200, r0, t1, 62, 1));
+    let _ = sched.schedule(NoteOffEvent::new(200, r1, t0, 64, 1));
+    assert!(sched.cancel_voice(r0, t0, 1).is_some());
+    assert_eq!(sched.len(), 2);
+
+    // 2. ArrangerRtSection: clamp_section_bars, clamp_section_repeats, with_config, is_rack_active
+    let mut pats_oob = [0u8; 16];
+    pats_oob[0] = 99;
+    pats_oob[1] = PatternId::MAX;
+    let s_zero = ArrangerRtSection::with_config(0, 0, 0b0000_0000_0000_1001, pats_oob, None);
+    assert_eq!(s_zero.bars, 1);
+    assert_eq!(s_zero.repeat_count, 1);
+    assert_eq!(s_zero.bpm_override, None);
+    assert_eq!(s_zero.rack_patterns[0], PatternId::MAX);
+    assert_eq!(s_zero.rack_patterns[1], PatternId::MAX);
+    assert!(s_zero.is_rack_active(RackId::from_const(0)));
+    assert!(!s_zero.is_rack_active(RackId::from_const(1)));
+    assert!(s_zero.is_rack_active(RackId::from_const(3)));
+    assert!(!s_zero.is_rack_active(RackId::from_const(15)));
+
+    let s_high = ArrangerRtSection::with_config(200, 200, 0x8000, [1u8; 16], Some(40_000));
+    assert_eq!(s_high.bars, 99);
+    assert_eq!(s_high.repeat_count, 99);
+    assert!(s_high.bpm_override.unwrap_or(0) <= 30_000);
+    assert!(s_high.is_rack_active(RackId::from_const(15)));
+    assert!(!s_high.is_rack_active(RackId::from_const(0)));
+
+    let s_mid = ArrangerRtSection::with_config(4, 2, 0xFFFF, [2u8; 16], Some(12_800));
+    assert_eq!(s_mid.bars, 4);
+    assert_eq!(s_mid.repeat_count, 2);
+    assert_eq!(s_mid.bpm_override, Some(12_800));
+
+    // 3. ArrangerRtState: len, is_empty, replace_sections, remove_section shift & bounds
+    let mut arr = ArrangerRtState::new();
+    assert!(arr.is_empty());
+    assert_eq!(arr.len(), 0);
+    arr.replace_sections(&[s_zero, s_high, s_mid]);
+    assert!(!arr.is_empty());
+    assert_eq!(arr.len(), 3);
+    assert_eq!(arr.section(0).map(|s| s.bars), Some(1));
+    assert_eq!(arr.section(1).map(|s| s.bars), Some(99));
+    assert_eq!(arr.section(2).map(|s| s.bars), Some(4));
+
+    assert!(arr.remove_section(0));
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr.section(0).map(|s| s.bars), Some(99));
+    assert_eq!(arr.section(1).map(|s| s.bars), Some(4));
+    assert!(arr.section(2).is_none());
+    assert!(!arr.remove_section(99));
+}

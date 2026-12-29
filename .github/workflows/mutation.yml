@@ -38,15 +38,30 @@ jobs:
           - label: sp16-seq
             crate: sp16-seq
             shard: ""
-          - label: sp16-model-0of3
+          - label: sp16-model-0of8
             crate: sp16-model
-            shard: "0/3"
-          - label: sp16-model-1of3
+            shard: "0/8"
+          - label: sp16-model-1of8
             crate: sp16-model
-            shard: "1/3"
-          - label: sp16-model-2of3
+            shard: "1/8"
+          - label: sp16-model-2of8
             crate: sp16-model
-            shard: "2/3"
+            shard: "2/8"
+          - label: sp16-model-3of8
+            crate: sp16-model
+            shard: "3/8"
+          - label: sp16-model-4of8
+            crate: sp16-model
+            shard: "4/8"
+          - label: sp16-model-5of8
+            crate: sp16-model
+            shard: "5/8"
+          - label: sp16-model-6of8
+            crate: sp16-model
+            shard: "6/8"
+          - label: sp16-model-7of8
+            crate: sp16-model
+            shard: "7/8"
     steps:
       - name: Skip unselected crate shard
         if: ${{ inputs.crate_filter != '' && inputs.crate_filter != matrix.crate }}
@@ -88,7 +103,7 @@ jobs:
           ARGS=(
             mutants
             --no-shuffle
-            --jobs 2
+            --jobs 4
             -p "${TARGET_CRATE}"
             --output mutants.out
           )

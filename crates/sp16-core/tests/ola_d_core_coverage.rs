@@ -1228,3 +1228,85 @@ fn ola_f_touch_is_plausible_mutant_killers() {
         TouchCalibration::from_matrix([1.2, 1.6, 610.0, -1.6, 1.2, 370.0]).unwrap();
     assert!(scaled_shift_ok.is_plausible_against(&unit));
 }
+
+#[test]
+fn ola_f_surface_panel_midi_mutant_killers() {
+    use sp16_core::panel::MonoLed;
+    use sp16_core::{MidiMessage, MidiTrackTxGen, PanelTxFrame, RawMidiParser, TimedHoldGuard};
+
+    // 1. TimedHoldGuard: is_pressed, watchdog_tripped, threshold_ms exact boundaries (dt_ms deltas)
+    let mut guard = TimedHoldGuard::new(250, 2_000);
+    assert_eq!(guard.threshold_ms(), 250);
+    assert!(!guard.is_pressed());
+    assert!(!guard.watchdog_tripped());
+    assert!(!guard.update(true, 100));
+    assert!(guard.is_pressed());
+    assert!(!guard.watchdog_tripped());
+    // 100 + 149 = 249ms elapsed -> not yet fired
+    assert!(!guard.update(true, 149));
+    // +1ms = 250ms elapsed -> fires!
+    assert!(guard.update(true, 1));
+    // +1800ms = 2050ms elapsed -> watchdog trips
+    assert!(!guard.update(true, 1_800));
+    assert!(guard.watchdog_tripped());
+    // Release clears pressed & watchdog
+    assert!(!guard.update(false, 10));
+    assert!(!guard.is_pressed());
+    assert!(!guard.watchdog_tripped());
+
+    // 2. PanelTxFrame::set_mono_led ON+dim then OFF (kills && -> ||, &= -> |= and delete !)
+    let mut tx = PanelTxFrame::new_hard_mute();
+    tx.set_mono_led(MonoLed::Play, true, true);
+    let (byte_idx, bit_idx, dim_byte) = MonoLed::Play.wire_location();
+    let bit_mask = 1u8 << bit_idx;
+    let sealed_on = tx.seal();
+    assert_ne!(sealed_on[byte_idx] & bit_mask, 0);
+    if let Some(db) = dim_byte {
+        assert_ne!(sealed_on[db] & bit_mask, 0);
+    }
+    tx.set_mono_led(MonoLed::Play, false, true);
+    let sealed_off = tx.seal();
+    assert_eq!(sealed_off[byte_idx] & bit_mask, 0);
+    if let Some(db) = dim_byte {
+        assert_eq!(sealed_off[db] & bit_mask, 0);
+    }
+
+    // 3. RawMidiParser::feed: Channel Pressure (0xD0) consumes 1 data byte without clobbering next status,
+    //    and 14-bit PitchBend (0xE0) with non-zero LSB & MSB kills | -> ^
+    let mut parser = RawMidiParser::new();
+    assert_eq!(parser.feed(0xD2), None);
+    assert_eq!(parser.feed(0x55), None);
+    assert_eq!(parser.feed(0xE1), None);
+    assert_eq!(parser.feed(0x7F), None);
+    assert_eq!(
+        parser.feed(0x40),
+        Some(MidiMessage::PitchBend {
+            channel: 1,
+            value: ((0x40u16 << 7) | 0x7Fu16) as i16 - 8192
+        })
+    );
+
+    // 4. MidiTrackTxGen::encode_chord_note_off: 7-bit note masking (& 0x7F), velocity clamp (127), and exact note count
+    let tx_gen = MidiTrackTxGen::new(sp16_core::MidiSynthProfile::Generic, 0x13);
+    let mut out = [MidiMessage::Clock; 32];
+    let len0 = tx_gen.encode_chord_note_off(&[0xBC, 0xC0, 67, 72], 0, 0x93, &mut out);
+    assert_eq!(len0, 0);
+    let len2 = tx_gen.encode_chord_note_off(&[0xBC, 0xC0, 67, 72], 2, 0x93, &mut out);
+    assert_eq!(len2, 2);
+    assert_eq!(
+        out[0],
+        MidiMessage::NoteOff {
+            ch: 3,
+            note: 60,
+            vel: 127
+        }
+    );
+    assert_eq!(
+        out[1],
+        MidiMessage::NoteOff {
+            ch: 3,
+            note: 64,
+            vel: 127
+        }
+    );
+}
