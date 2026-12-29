@@ -470,7 +470,7 @@ fn all_track_subviews_render_valid_clean_plans() {
         UiMsg::SetModSubTab(ModSubTab::Sequence),
     );
     let sequence = render_plan(&model, &ui);
-    assert!(plan_has_text(&sequence, "SEQUENCE · 16-STEP"));
+    assert!(plan_has_text(&sequence, "CLEAR TRIGGERS"));
 
     let _ = update_ui(&mut model, &mut ui, UiMsg::SelectTrackFxSlot(0));
     let device_fx = render_plan(&model, &ui);

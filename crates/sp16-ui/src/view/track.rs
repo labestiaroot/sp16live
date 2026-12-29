@@ -1511,69 +1511,112 @@ fn render_sequence_mod_pane(
 ) {
     let rack = &snap.racks[snap.focus.focused_rack.index()];
     let pat = trk.pattern_or_default(rack.active_pattern);
-    b.styled_text(
-        RectI16::new(8, BODY_Y + 86, 780, 16),
-        "SEQUENCE · 16-STEP P-LOCK BARS / MOTION VALUES",
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
-    );
-    let panel = RectI16::new(4, BODY_Y + 104, 792, 252);
-    b.fill_rounded(panel, 4, BG_GRAPH);
-    b.stroke_rounded(panel, 4, 1, BORDER_HAIRLINE);
-    let step_w = 46i16;
+    let panel = RectI16::new(10, BODY_Y + 8, 780, 286);
+    b.fill(panel, BG_PANEL);
+    b.stroke_rounded(panel, 0, 1, BORDER_HAIRLINE);
+
+    let page_base = (ui.seq_selected_step / 16) * 16;
     for i in 0..16u8 {
-        let abs = (ui.seq_selected_step / 16) * 16 + i;
+        let abs = page_base + i;
         let step = &pat.steps[usize::from(abs.min(63))];
-        let x = panel.x + 10 + (i as i16) * step_w;
-        let has_plock = step.p_locks.iter().any(Option::is_some);
-        let h = if has_plock { 120u16 } else { 40u16 };
-        let y = panel.bottom() as i16 - 20 - h as i16;
-        let col = if has_plock {
-            ACCENT_MOD
-        } else if step.active {
-            ACCENT_BLUE
-        } else {
-            SURFACE_2
-        };
-        b.fill_rounded(RectI16::new(x, y, 38, h), 3, with_alpha(col, 170));
-        b.stroke_rounded(
-            RectI16::new(x, y, 38, h),
-            3,
-            1,
-            if has_plock {
-                ACCENT_MOD
+        let x = 44 + (i as i16) * 44;
+        let caption = RectI16::new(x, BODY_Y + 20, 34, 16);
+        let step_no = i + 1;
+        if matches!(step_no, 1 | 5 | 9 | 13) {
+            b.stroke_rounded(caption, 0, 1, BORDER_STRONG);
+        }
+        b.styled_text(
+            caption,
+            format!("{step_no}"),
+            UiTextStyle::Caption,
+            UiTextAlign::Center,
+            if step.active {
+                TEXT_PRIMARY
             } else {
-                BORDER_HAIRLINE
+                TEXT_SECONDARY
             },
         );
+
+        let bar = RectI16::new(x, BODY_Y + 44, 34, 78);
+        let fill = if step.active { ACCENT_MOD } else { SURFACE_2 };
+        b.fill_rounded(bar, 3, fill);
+        b.stroke_rounded(bar, 3, 1, BORDER_HAIRLINE);
+        b.add_compact_target(
+            bar,
+            UiMsg::Surface(sp16_core::SurfaceAction::ToggleStep {
+                step: sp16_core::StepIdx::clamped(i),
+            }),
+        );
+    }
+
+    let timeline_y = BODY_Y + 258;
+    b.fill(
+        RectI16::new(panel.x + 8, timeline_y, panel.w - 16, 1),
+        BORDER_HAIRLINE,
+    );
+    for beat in 0..4i16 {
+        let x = 44 + beat * (44 * 4);
+        let label = format!("1.{}", beat + 1);
         b.styled_text(
-            RectI16::new(x, panel.bottom() as i16 - 18, 38, 14),
-            format!("{:02}", abs + 1),
+            RectI16::new(x, BODY_Y + 264, 34, 12),
+            label,
             UiTextStyle::Caption,
             UiTextAlign::Center,
             TEXT_MUTED,
         );
     }
-    b.matte_button(
-        RectI16::new(panel.x + 10, panel.y + 8, 120, 34),
-        "OPEN SEQ",
-        false,
-        UiMsg::NavScreen(ScreenId::Sequencer),
+    for i in 0..16u8 {
+        let abs = page_base + i;
+        let step = &pat.steps[usize::from(abs.min(63))];
+        if step.active {
+            let x = 44 + (i as i16) * 44 + 16;
+            b.fill(RectI16::new(x, timeline_y - 40, 2, 40), ACCENT_MOD);
+        }
+    }
+
+    let row_y = BODY_Y + 298;
+    let row_h = 42u16;
+
+    let full = RectI16::new(10, row_y, 88, row_h);
+    b.fill_rounded(full, 2, crate::theme::BG_CARD_ACTIVE);
+    b.stroke_rounded(full, 2, 1, BORDER_HAIRLINE);
+    b.fill(RectI16::new(full.x, full.y, full.w, 2), ACCENT_BLUE);
+    b.styled_text(
+        full,
+        "FULL",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Center,
+        TEXT_PRIMARY,
     );
-    b.matte_button(
-        RectI16::new(panel.x + 136, panel.y + 8, 120, 34),
-        "P-LOCKS",
-        ui.seq_submode == crate::msg::SeqSubmode::PLocks,
-        UiMsg::SetSeqSubmode(crate::msg::SeqSubmode::PLocks),
+    b.add_compact_target(full, UiMsg::NavScreen(ScreenId::Sequencer));
+
+    let half = RectI16::new(100, row_y, 88, row_h);
+    b.matte_button(half, "HALF", false, UiMsg::NavScreen(ScreenId::Sequencer));
+
+    let param = RectI16::new(190, row_y, 88, row_h);
+    b.matte_button(param, "PARAM", false, UiMsg::NavScreen(ScreenId::Sequencer));
+
+    let rand = RectI16::new(284, row_y, 86, row_h);
+    b.fill_rounded(rand, 2, ACCENT_BLUE);
+    b.stroke_rounded(rand, 2, 1, ACCENT_BLUE);
+    b.styled_text(
+        rand,
+        "RAND SLICES",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Center,
+        BG_CANVAS,
     );
-    b.matte_button(
-        RectI16::new(panel.x + 262, panel.y + 8, 120, 34),
-        "MOTION",
-        ui.seq_submode == crate::msg::SeqSubmode::Motion,
-        UiMsg::SetSeqSubmode(crate::msg::SeqSubmode::Motion),
-    );
-    let _ = (snap, telemetry, trk);
+    b.add_compact_target(rand, UiMsg::NoOp);
+
+    let bar = RectI16::new(376, row_y, 84, row_h);
+    b.matte_button(bar, "BAR 1/1", false, UiMsg::NoOp);
+
+    let clear = RectI16::new(466, row_y, 160, row_h);
+    b.matte_button(clear, "CLEAR TRIGGERS", false, UiMsg::ClearTrackPattern);
+
+    let quant = RectI16::new(632, row_y, 158, row_h);
+    b.matte_button(quant, "QUANTIZE", false, UiMsg::NoOp);
+    let _ = telemetry;
 }
 
 fn render_browse_mod_pane(
@@ -1583,59 +1626,167 @@ fn render_browse_mod_pane(
     r_id: RackId,
     t_id: TrackId,
 ) {
-    let panel = RectI16::new(6, BODY_Y + 90, 788, 268);
-    b.fill_rounded(panel, 4, BG_PANEL);
-    b.stroke_rounded(panel, 4, 1, BORDER_HAIRLINE);
+    let win = RectI16::new(54, BODY_Y + 4, 692, 340);
+    b.fill_rounded(win, 4, BG_PANEL);
+    b.stroke_rounded(win, 4, 1, BORDER_HAIRLINE);
+    b.fill(RectI16::new(win.x + 1, win.y, win.w - 2, 2), ACCENT_BLUE);
+
+    let header = RectI16::new(win.x, BODY_Y + 6, win.w, 28);
     b.styled_text(
-        RectI16::new(16, BODY_Y + 100, 500, 20),
-        "HIERARCHICAL SAMPLE BROWSER",
+        RectI16::new(header.x + 12, header.y + 6, 120, 16),
+        "BROWSE",
         UiTextStyle::BodyStrong,
         UiTextAlign::Left,
         TEXT_PRIMARY,
     );
+    let close = RectI16::new(win.right() as i16 - 36, header.y + 2, 24, 24);
     b.styled_text(
-        RectI16::new(16, BODY_Y + 126, 760, 18),
-        format!(
-            "CURRENT: {} · R{:02} T{:02}",
-            compact_sample_name(&trk.sample_id, 40),
-            r_id.get() + 1,
-            t_id.get() + 1
-        ),
+        close,
+        "X",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Center,
+        TEXT_SECONDARY,
+    );
+    b.add_target(close, UiMsg::SelectTrackChainNode(TrackChainNode::Src));
+    b.fill(
+        RectI16::new(win.x + 1, header.bottom() as i16, win.w - 2, 1),
+        BORDER_HAIRLINE,
+    );
+
+    let sidebar_x = 64i16;
+    let sidebar_w = 102u16;
+    let btn_h = 44u16;
+    let gap = 4i16;
+    let start_y = BODY_Y + 42;
+    let labels = [
+        "FOLDER",
+        "PREVIEW",
+        "SETTING",
+        "ASSIGNED SAMPLE",
+        "UNLOAD",
+        "DELETE",
+    ];
+    for (i, label) in labels.iter().enumerate() {
+        let y = start_y + (i as i16) * (btn_h as i16 + gap);
+        let r = RectI16::new(sidebar_x, y, sidebar_w, btn_h);
+        let preview = *label == "PREVIEW";
+        b.fill_rounded(r, 3, if preview { BG_CARD_SEL } else { SURFACE_2 });
+        b.stroke_rounded(
+            r,
+            3,
+            1,
+            if preview {
+                ACCENT_BLUE
+            } else {
+                BORDER_HAIRLINE
+            },
+        );
+        if preview {
+            b.fill(RectI16::new(r.x + 1, r.y, r.w - 2, 2), ACCENT_BLUE);
+        }
+        let text_color = if *label == "DELETE" {
+            ACCENT_RED
+        } else {
+            TEXT_PRIMARY
+        };
+        b.styled_text(
+            r,
+            *label,
+            UiTextStyle::Caption,
+            UiTextAlign::Center,
+            text_color,
+        );
+        let msg = match *label {
+            "FOLDER" => UiMsg::OpenSampleBrowser,
+            "PREVIEW" => UiMsg::ToggleBrowserPreview,
+            "SETTING" => UiMsg::NoOp,
+            "ASSIGNED SAMPLE" => UiMsg::NoOp,
+            "UNLOAD" => UiMsg::NoOp,
+            "DELETE" => UiMsg::NoOp,
+            _ => UiMsg::NoOp,
+        };
+        b.add_target(r, msg);
+    }
+
+    let list = RectI16::new(176, BODY_Y + 42, 560, 292);
+    b.fill_rounded(list, 3, BG_CANVAS);
+    b.stroke_rounded(list, 3, 1, BORDER_HAIRLINE);
+    let list_header = RectI16::new(list.x, list.y, list.w, 24);
+    b.fill_rounded(list_header, 3, BG_PANEL);
+    b.fill(
+        RectI16::new(list.x, list_header.bottom() as i16 - 1, list.w, 1),
+        BORDER_HAIRLINE,
+    );
+    b.styled_text(
+        RectI16::new(list.x + 10, list.y + 5, 120, 14),
+        "FOLDER",
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
     );
-    let folders = [
-        "KICKS", "SNARES", "HATS", "BASS", "LEADS", "FX", "VOCALS", "USER",
-    ];
-    for (i, name) in folders.iter().enumerate() {
-        let row = i / 4;
-        let col = i % 4;
-        let x = 16 + (col as i16) * 190;
-        let y = BODY_Y + 160 + (row as i16) * 56;
-        b.icon_button(
-            RectI16::new(x, y, 182, 48),
-            UiIcon::Folder,
-            *name,
-            false,
-            ACCENT_BLUE,
-            UiMsg::OpenSampleBrowser,
-        );
+    b.styled_text(
+        RectI16::new(list.right() as i16 - 52, list.y + 5, 40, 14),
+        "A-Z",
+        UiTextStyle::Caption,
+        UiTextAlign::Right,
+        TEXT_SECONDARY,
+    );
+
+    let row_h = 28i16;
+    let rows_y = list.y + 28;
+    let max_rows = 8usize;
+    let entries = &snap.sample_browser.entries;
+    let selected = snap.sample_browser.cursor;
+    for i in 0..max_rows {
+        let y = rows_y + (i as i16) * row_h;
+        let row = RectI16::new(list.x + 4, y, list.w - 8, row_h as u16 - 2);
+        let is_sel = i < entries.len() && i == selected;
+        let fill = if is_sel {
+            with_alpha(ACCENT_BLUE, 48)
+        } else if i % 2 == 0 {
+            BG_PANEL
+        } else {
+            SURFACE_2
+        };
+        b.fill_rounded(row, 2, fill);
+        if is_sel {
+            b.stroke_rounded(row, 2, 1, ACCENT_BLUE);
+        }
+        let (name, is_dir) = if i < entries.len() {
+            (entries[i].name.clone(), entries[i].is_dir)
+        } else if i == 0 && entries.is_empty() {
+            (
+                format!(
+                    "{}  (R{:02} T{:02})",
+                    compact_sample_name(&trk.sample_id, 34),
+                    r_id.get() + 1,
+                    t_id.get() + 1
+                ),
+                false,
+            )
+        } else {
+            (String::new(), false)
+        };
+        if is_dir || (entries.is_empty() && i < 8) {
+            b.icon(
+                UiIcon::Folder,
+                RectI16::new(row.x + 8, row.y + 6, 14, 14),
+                if is_sel { ACCENT_BLUE } else { TEXT_SECONDARY },
+            );
+        }
+        if !name.is_empty() {
+            b.styled_text(
+                RectI16::new(row.x + 28, row.y + 6, row.w - 36, 14),
+                name,
+                UiTextStyle::Caption,
+                UiTextAlign::Left,
+                if is_sel { TEXT_PRIMARY } else { TEXT_SECONDARY },
+            );
+        }
+        if i < entries.len() {
+            b.add_target(row, UiMsg::SelectBrowserCursor(i));
+        }
     }
-    b.semantic_button(
-        RectI16::new(16, BODY_Y + 286, 180, 56),
-        "OPEN BROWSER",
-        true,
-        ACCENT_BLUE,
-        UiMsg::OpenSampleBrowser,
-    );
-    b.matte_button(
-        RectI16::new(204, BODY_Y + 286, 180, 56),
-        "WAVE EDIT",
-        false,
-        UiMsg::NavScreen(ScreenId::Sampling),
-    );
-    let _ = snap;
 }
 
 /// Renders Interactive 8-Shape LFO Waveform Graph + Left Controls Rail + 4-Slot Mod Matrix
