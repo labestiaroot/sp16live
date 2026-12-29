@@ -7,7 +7,7 @@
 //!   with crisp white peak-hold ticks), and `DrawCmd::MiniRingKnob` (`S` / `P` circular dials).
 
 use sp16_core::{RackId, ScreenId, TrackId, RACK_COUNT, TRACK_COUNT};
-use sp16_model::{AppSnapshot, MixerLevel, Prophet6Owner};
+use sp16_model::{AppSnapshot, MixerLevel, OutputRoute, Prophet6Owner};
 
 use crate::msg::{DragKind, GlobalBusId, MixerViewMode, UiState};
 use crate::theme::{
@@ -453,6 +453,25 @@ fn render_rack_strip_compact(
     b.add_compact_target(pill_rect, UiMsg::SelectMiniRack(r_id));
 }
 
+fn draw_route_badge(b: &mut PlanBuilder, x: i16, y: i16, h: u16, route: OutputRoute) {
+    let (label, color) = match route {
+        OutputRoute::Out34 => ("3-4", ACCENT_BLUE),
+        OutputRoute::Out56 => ("5-6", ACCENT_BLUE),
+        OutputRoute::Out78 => ("7-8", ACCENT_BLUE),
+        OutputRoute::Cue => ("CUE", ACCENT_AMBER),
+        OutputRoute::Main | OutputRoute::Out12 => return,
+    };
+    let pill = RectI16::new(x + 4, y + h as i16 - 35, STRIP_W - 8, 12);
+    b.fill_rounded(pill, 2, SURFACE_2);
+    b.styled_text(
+        pill,
+        label,
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        color,
+    );
+}
+
 /// Renders one half-height Track strip inside the Top Half of Split Mixer (`40 x 155 px`).
 #[allow(clippy::too_many_arguments)]
 fn render_track_strip_compact(
@@ -531,6 +550,7 @@ fn render_track_strip_compact(
         RectI16::new(x + 2, y + h as i16 - 38, STRIP_W - 4, 18),
         UiMsg::CycleTrackOutputRoute(t_id),
     );
+    draw_route_badge(b, x, y, h, trk.output_route);
     // Bottom solid colored Track badge (1..16)
     let pill_rect = RectI16::new(x + 2, y + h as i16 - 19, STRIP_W - 4, 17);
     let lit = !trk.mute && (trk.sample_id.is_some() || is_sel || telemetry.track_vu[t_idx] > 0);
@@ -723,6 +743,7 @@ fn render_track_strip_full(
         RectI16::new(x + 2, y + h as i16 - 38, STRIP_W - 4, 18),
         UiMsg::CycleTrackOutputRoute(t_id),
     );
+    draw_route_badge(b, x, y, h, trk.output_route);
     // Bottom solid colored number badge (h=20)
     let pill_rect = RectI16::new(x + 2, y + h as i16 - 20, STRIP_W - 4, 20);
     let lit = !trk.mute && (trk.sample_id.is_some() || is_sel || telemetry.track_vu[t_idx] > 0);
