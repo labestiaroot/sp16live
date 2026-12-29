@@ -918,17 +918,6 @@ fn render_adsr_editor(b: &mut PlanBuilder, trk: &TrackModel, top_y: i16, height:
     b.add_drag_target(graph, DragKind::AdsrGraph);
 }
 
-fn mod_tab_label(tab: ModSubTab) -> &'static str {
-    match tab {
-        ModSubTab::AmpEnvelope => "AMP ENV",
-        ModSubTab::Lfo => "LFO",
-        ModSubTab::MidiAs1 => "MIDI / AS-1",
-        ModSubTab::Motion => "MOTION",
-        ModSubTab::Sequence => "SEQUENCE",
-        ModSubTab::Browse => "BROWSE",
-    }
-}
-
 fn render_mod_pane(
     b: &mut PlanBuilder,
     snap: &AppSnapshot,
@@ -947,24 +936,12 @@ fn render_mod_pane(
         ModSubTab::Browse,
     ];
     let tab_w: u16 = 128;
-    let hide_tab_bar = matches!(ui.mod_subtab, ModSubTab::AmpEnvelope | ModSubTab::Lfo);
     for (i, tab) in tabs.iter().enumerate() {
         let x = 6 + (i as i16) * (tab_w as i16 + 4);
-        if hide_tab_bar {
-            b.add_compact_target(
-                RectI16::new(x, BODY_Y + 332, tab_w, 16),
-                UiMsg::SetModSubTab(*tab),
-            );
-        } else {
-            let tab_rect = RectI16::new(x, BODY_Y + 4, tab_w, 28);
-            b.matte_button(
-                tab_rect,
-                mod_tab_label(*tab),
-                ui.mod_subtab == *tab,
-                UiMsg::SetModSubTab(*tab),
-            );
-            b.add_compact_target(tab_rect, UiMsg::SetModSubTab(*tab));
-        }
+        b.add_compact_target(
+            RectI16::new(x, BODY_Y + 332, tab_w, 16),
+            UiMsg::SetModSubTab(*tab),
+        );
     }
     match ui.mod_subtab {
         ModSubTab::AmpEnvelope => render_adsr_mod_pane(b, trk),
@@ -1049,96 +1026,139 @@ fn midi_cc_slot_label(bank: &str, index: usize, cc: u8) -> String {
 
 fn render_midi_cc_bank_grid(
     b: &mut PlanBuilder,
-    rect: RectI16,
+    _rect: RectI16,
     bank: &str,
-    ccs: &[u8; 6],
+    ccs: &[u8],
     active_cc: u8,
 ) {
-    let cols = 3i16;
-    let rows = 2i16;
+    let panel = RectI16::new(44, BODY_Y + 4, 712, 334);
+    b.fill_rounded(panel, 4, SURFACE_1);
+    b.stroke_rounded(panel, 4, 1, BORDER_HAIRLINE);
+    b.fill(RectI16::new(panel.x, panel.y, panel.w, 2), ACCENT_BLUE);
+
+    let header = if bank == "CC1" {
+        "MIDI CC1"
+    } else {
+        "MIDI CC2"
+    };
+    b.styled_text(
+        RectI16::new(60, BODY_Y + 14, 120, 18),
+        header,
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Left,
+        TEXT_PRIMARY,
+    );
+    let close = RectI16::new(728, BODY_Y + 10, 20, 20);
+    b.fill_rounded(close, 3, SURFACE_2);
+    b.stroke_rounded(close, 3, 1, BORDER_HAIRLINE);
+    b.styled_text(
+        close,
+        "×",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Center,
+        TEXT_SECONDARY,
+    );
+
+    let cols: i16 = 6;
     let gap: i16 = 6;
-    let card_w = ((i32::from(rect.w) - i32::from(gap) * i32::from(cols - 1)) / i32::from(cols))
-        .clamp(120, 260) as u16;
-    let card_h = ((i32::from(rect.h) - i32::from(gap) * i32::from(rows - 1)) / i32::from(rows))
-        .clamp(44, 60) as u16;
-    for row in 0..rows {
-        for col in 0..cols {
-            let idx = (row * cols + col) as usize;
-            let Some(&cc) = ccs.get(idx) else {
-                continue;
-            };
-            let x = rect.x + col * (card_w as i16 + gap);
-            let y = rect.y + row * (card_h as i16 + gap);
-            let card = RectI16::new(x, y, card_w, card_h);
-            let is_active = cc == active_cc;
-            b.fill_rounded(card, 4, if is_active { BG_CARD_SEL } else { SURFACE_2 });
-            b.stroke_rounded(
-                card,
-                4,
-                1,
-                if is_active {
-                    ACCENT_MOD
-                } else {
-                    BORDER_HAIRLINE
-                },
-            );
-            b.styled_text(
-                RectI16::new(x + 8, y + 6, 44, 14),
-                format!("CC{}", cc),
-                UiTextStyle::Caption,
-                UiTextAlign::Left,
-                if is_active { ACCENT_MOD } else { TEXT_MUTED },
-            );
-            let pill = RectI16::new(x + card_w as i16 - 36, y + 5, 28, 16);
-            b.fill_rounded(
-                pill,
-                8,
-                if is_active {
-                    with_alpha(ACCENT_GREEN, 36)
-                } else {
-                    SURFACE_3
-                },
-            );
-            b.stroke_rounded(
-                pill,
-                8,
-                1,
-                if is_active {
-                    ACCENT_GREEN
-                } else {
-                    BORDER_HAIRLINE
-                },
-            );
-            b.styled_text(
-                pill,
-                if is_active { "ON" } else { "RDY" },
-                UiTextStyle::Caption,
-                UiTextAlign::Center,
-                if is_active {
-                    ACCENT_GREEN
-                } else {
-                    TEXT_SECONDARY
-                },
-            );
-            b.styled_text(
-                RectI16::new(x + 8, y + 22, card_w.saturating_sub(16), 16),
-                midi_cc_slot_label(bank, idx, cc),
-                UiTextStyle::Badge,
-                UiTextAlign::Left,
-                TEXT_PRIMARY,
-            );
-            let bar_bg = RectI16::new(x + 8, y + card_h as i16 - 10, card_w.saturating_sub(16), 4);
-            b.fill_rounded(bar_bg, 2, BG_GRAPH);
-            let norm = (f32::from(cc.min(127)) / 127.0).clamp(0.0, 1.0);
-            let fill_w = ((f32::from(bar_bg.w) * norm).round() as u16)
-                .max(2)
-                .min(bar_bg.w);
-            b.fill_rounded(
-                RectI16::new(bar_bg.x, bar_bg.y, fill_w, 4),
-                2,
-                if is_active { ACCENT_MOD } else { DSP_COPPER },
-            );
-        }
+    let col_w: u16 = 110;
+    let x0: i16 = 54;
+    let y: i16 = BODY_Y + 46;
+    let h: u16 = 280;
+    for col in 0..cols {
+        let idx = col as usize;
+        let Some(&cc) = ccs.get(idx) else {
+            continue;
+        };
+        let x = x0 + col * (col_w as i16 + gap);
+        let card = RectI16::new(x, y, col_w, h);
+        let is_active = cc == active_cc;
+        b.fill_rounded(card, 4, if is_active { BG_CARD_SEL } else { SURFACE_2 });
+        b.stroke_rounded(
+            card,
+            4,
+            1,
+            if is_active {
+                ACCENT_MOD
+            } else {
+                BORDER_HAIRLINE
+            },
+        );
+        b.styled_text(
+            RectI16::new(x + 8, y + 10, 54, 16),
+            format!("CC{}", cc),
+            UiTextStyle::Caption,
+            UiTextAlign::Left,
+            if is_active { ACCENT_MOD } else { TEXT_MUTED },
+        );
+        let pill = RectI16::new(x + col_w as i16 - 40, y + 8, 32, 18);
+        b.fill_rounded(
+            pill,
+            8,
+            if is_active {
+                with_alpha(ACCENT_GREEN, 36)
+            } else {
+                SURFACE_3
+            },
+        );
+        b.stroke_rounded(
+            pill,
+            8,
+            1,
+            if is_active {
+                ACCENT_GREEN
+            } else {
+                BORDER_HAIRLINE
+            },
+        );
+        b.styled_text(
+            pill,
+            if is_active { "ON" } else { "RDY" },
+            UiTextStyle::Caption,
+            UiTextAlign::Center,
+            if is_active {
+                ACCENT_GREEN
+            } else {
+                TEXT_SECONDARY
+            },
+        );
+        b.styled_text(
+            RectI16::new(x + 8, y + 40, col_w.saturating_sub(16), 18),
+            midi_cc_slot_label(bank, idx, cc),
+            UiTextStyle::Badge,
+            UiTextAlign::Left,
+            TEXT_PRIMARY,
+        );
+        b.styled_text(
+            RectI16::new(x + 8, y + 62, col_w.saturating_sub(16), 16),
+            if is_active { "ACTIVE" } else { "READY" },
+            UiTextStyle::Caption,
+            UiTextAlign::Left,
+            if is_active {
+                ACCENT_GREEN
+            } else {
+                TEXT_SECONDARY
+            },
+        );
+        let value = format!("{}", cc.min(127));
+        b.styled_text(
+            RectI16::new(x + 8, y + 100, col_w.saturating_sub(16), 28),
+            value,
+            UiTextStyle::Value,
+            UiTextAlign::Center,
+            TEXT_PRIMARY,
+        );
+        let bar_bg = RectI16::new(x + 10, y + h as i16 - 24, col_w.saturating_sub(20), 8);
+        b.fill_rounded(bar_bg, 3, BG_GRAPH);
+        let norm = (f32::from(cc.min(127)) / 127.0).clamp(0.0, 1.0);
+        let fill_w = ((f32::from(bar_bg.w) * norm).round() as u16)
+            .max(2)
+            .min(bar_bg.w);
+        b.fill_rounded(
+            RectI16::new(bar_bg.x, bar_bg.y, fill_w, 8),
+            3,
+            if is_active { ACCENT_MOD } else { DSP_COPPER },
+        );
     }
 }
 
@@ -1302,86 +1322,29 @@ fn render_midi_as1_pane(
             let _ = (snap, trk, r_id, t_id);
         }
         MidiAs1SubTab::Cc1 => {
-            let box_rect = RectI16::new(6, BODY_Y + 90, 788, 268);
-            b.fill_rounded(box_rect, 4, BG_PANEL);
-            b.stroke_rounded(box_rect, 4, 1, BORDER_HAIRLINE);
-            for (i, tab) in MidiAs1SubTab::ALL.iter().enumerate() {
-                let active = ui.midi_as1_subtab == *tab;
-                let tab_rect = RectI16::new(16 + (i as i16) * 150, BODY_Y + 100, 142, 34);
-                b.matte_button(tab_rect, tab.label(), active, UiMsg::SetMidiAs1SubTab(*tab));
-                b.add_compact_target(tab_rect, UiMsg::SetMidiAs1SubTab(*tab));
-            }
-            let status_y = BODY_Y + 140;
-            let status_rect = RectI16::new(16, status_y, 768, 22);
-            b.fill_rounded(status_rect, 3, SURFACE_2);
-            b.stroke_rounded(status_rect, 3, 1, BORDER_HAIRLINE);
-            b.styled_text(
-                RectI16::new(24, status_y + 3, 752, 16),
-                format!(
-                    "NOTE {} · VEL {} · CHORD {} · CH {}",
-                    m.program_change.unwrap_or(0),
-                    100u8,
-                    snap.scale_chord.chord_mode.label(),
-                    m.midi_channel
-                ),
-                UiTextStyle::Caption,
-                UiTextAlign::Left,
-                TEXT_SECONDARY,
-            );
-            b.styled_text(
-                RectI16::new(20, BODY_Y + 166, 360, 18),
-                format!("CC1 (BANK MSB): {}", m.bank_msb.unwrap_or(0)),
-                UiTextStyle::BodyStrong,
-                UiTextAlign::Left,
-                TEXT_PRIMARY,
-            );
-            b.styled_text(
-                RectI16::new(392, BODY_Y + 166, 220, 18),
-                format!("CC1 CONTROL: {}", m.midi_channel),
-                UiTextStyle::Body,
-                UiTextAlign::Left,
-                TEXT_SECONDARY,
-            );
             render_midi_cc_bank_grid(
                 b,
-                RectI16::new(16, BODY_Y + 188, 768, 104),
+                RectI16::new(44, BODY_Y + 4, 712, 334),
                 "CC1",
                 &m.cc_map,
                 m.cc_bank2.first().copied().unwrap_or(0),
             );
-            b.matte_button(
-                RectI16::new(20, BODY_Y + 304, 170, 40),
-                "OPEN UTILITY MIDI",
-                false,
-                UiMsg::OpenUtilityTab(sp16_model::UtilityTab::MidiSync),
-            );
-            b.matte_button(
-                RectI16::new(196, BODY_Y + 304, 170, 40),
-                format!("R{:02} T{:02}", r_id.get() + 1, t_id.get() + 1),
-                false,
-                UiMsg::NavScreen(ScreenId::TrackView),
-            );
-        }
-        MidiAs1SubTab::Cc2 => {
-            let box_rect = RectI16::new(6, BODY_Y + 90, 788, 268);
-            b.fill_rounded(box_rect, 4, BG_PANEL);
-            b.stroke_rounded(box_rect, 4, 1, BORDER_HAIRLINE);
             for (i, tab) in MidiAs1SubTab::ALL.iter().enumerate() {
                 let active = ui.midi_as1_subtab == *tab;
-                let tab_rect = RectI16::new(16 + (i as i16) * 150, BODY_Y + 100, 142, 34);
-                b.matte_button(tab_rect, tab.label(), active, UiMsg::SetMidiAs1SubTab(*tab));
+                let tab_rect = RectI16::new(56 + (i as i16) * 96, BODY_Y + 322, 92, 14);
                 b.add_compact_target(tab_rect, UiMsg::SetMidiAs1SubTab(*tab));
+                let _ = active;
             }
-            let status_y = BODY_Y + 140;
-            let status_rect = RectI16::new(16, status_y, 768, 22);
-            b.fill_rounded(status_rect, 3, SURFACE_2);
-            b.stroke_rounded(status_rect, 3, 1, BORDER_HAIRLINE);
+            b.add_compact_target(
+                RectI16::new(560, BODY_Y + 12, 160, 20),
+                UiMsg::OpenUtilityTab(sp16_model::UtilityTab::MidiSync),
+            );
             b.styled_text(
-                RectI16::new(24, status_y + 3, 752, 16),
+                RectI16::new(180, BODY_Y + 14, 360, 18),
                 format!(
-                    "NOTE {} · VEL {} · CHORD {} · CH {}",
+                    "CC1 (BANK MSB): {} · NOTE {} · VEL 100 · CHORD {} · CH {}",
+                    m.bank_msb.unwrap_or(0),
                     m.program_change.unwrap_or(0),
-                    100u8,
                     snap.scale_chord.chord_mode.label(),
                     m.midi_channel
                 ),
@@ -1389,38 +1352,37 @@ fn render_midi_as1_pane(
                 UiTextAlign::Left,
                 TEXT_SECONDARY,
             );
-            b.styled_text(
-                RectI16::new(20, BODY_Y + 166, 360, 18),
-                format!("CC2 (BANK LSB): {}", m.bank_lsb.unwrap_or(0)),
-                UiTextStyle::BodyStrong,
-                UiTextAlign::Left,
-                TEXT_PRIMARY,
-            );
-            b.styled_text(
-                RectI16::new(392, BODY_Y + 166, 220, 18),
-                format!("CC2 CONTROL: {}", m.midi_channel),
-                UiTextStyle::Body,
-                UiTextAlign::Left,
-                TEXT_SECONDARY,
-            );
+        }
+        MidiAs1SubTab::Cc2 => {
             render_midi_cc_bank_grid(
                 b,
-                RectI16::new(16, BODY_Y + 188, 768, 104),
+                RectI16::new(44, BODY_Y + 4, 712, 334),
                 "CC2",
                 &m.cc_bank2,
                 m.cc_map.first().copied().unwrap_or(0),
             );
-            b.matte_button(
-                RectI16::new(20, BODY_Y + 304, 170, 40),
-                "OPEN UTILITY MIDI",
-                false,
+            for (i, tab) in MidiAs1SubTab::ALL.iter().enumerate() {
+                let active = ui.midi_as1_subtab == *tab;
+                let tab_rect = RectI16::new(56 + (i as i16) * 96, BODY_Y + 322, 92, 14);
+                b.add_compact_target(tab_rect, UiMsg::SetMidiAs1SubTab(*tab));
+                let _ = active;
+            }
+            b.add_compact_target(
+                RectI16::new(560, BODY_Y + 12, 160, 20),
                 UiMsg::OpenUtilityTab(sp16_model::UtilityTab::MidiSync),
             );
-            b.matte_button(
-                RectI16::new(196, BODY_Y + 304, 170, 40),
-                format!("R{:02} T{:02}", r_id.get() + 1, t_id.get() + 1),
-                false,
-                UiMsg::NavScreen(ScreenId::TrackView),
+            b.styled_text(
+                RectI16::new(180, BODY_Y + 14, 360, 18),
+                format!(
+                    "CC2 (BANK LSB): {} · NOTE {} · VEL 100 · CHORD {} · CH {}",
+                    m.bank_lsb.unwrap_or(0),
+                    m.program_change.unwrap_or(0),
+                    snap.scale_chord.chord_mode.label(),
+                    m.midi_channel
+                ),
+                UiTextStyle::Caption,
+                UiTextAlign::Left,
+                TEXT_SECONDARY,
             );
         }
         MidiAs1SubTab::SetScale => {
