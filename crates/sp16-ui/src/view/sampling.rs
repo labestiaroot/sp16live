@@ -6,10 +6,10 @@ use sp16_model::{AppSnapshot, FxSlotTarget, Prophet6Owner, TouchStripMode};
 
 use crate::msg::{BusesTab, DragKind, UiState};
 use crate::theme::{
-    format_freq_hz, rack_color, rack_color_dim, with_alpha, ACCENT_AMBER, ACCENT_BLUE,
-    ACCENT_GREEN, ACCENT_RED, BG_CANVAS, BG_CARD_SEL, BG_GRAPH, BG_PANEL, BORDER_HAIRLINE,
-    BORDER_STRONG, DSP_COPPER, DSP_COPPER_FILL, GRID_LINE, GRID_ZERO, SURFACE_1, SURFACE_2,
-    SURFACE_3, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WAVE_ROSE, WAVE_ROSE_FILL,
+    rack_color, rack_color_dim, with_alpha, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED,
+    BG_CANVAS, BG_CARD_SEL, BG_GRAPH, BG_PANEL, BORDER_HAIRLINE, BORDER_STRONG, DSP_COPPER,
+    GRID_ZERO, SURFACE_1, SURFACE_2, SURFACE_3, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    WAVE_ROSE, WAVE_ROSE_FILL,
 };
 use crate::view::{fx_slot_label, lfo_dest_label, PlanBuilder, TelemetrySnapshot, BODY_Y};
 use crate::{RectI16, UiIcon, UiMsg, UiTextAlign, UiTextStyle, SCREEN_W};
@@ -909,20 +909,22 @@ pub(crate) fn render_fx_buses_body(
     }
 
     // Active rack pill + chain counter on right of sub-tab bar
-    let rack_pill = RectI16::new(536, BODY_Y + 4, 136, 32);
-    b.fill_rounded(rack_pill, 3, SURFACE_2);
-    b.stroke_rounded(rack_pill, 3, 1, BORDER_HAIRLINE);
-    b.fill(
-        RectI16::new(rack_pill.x + 1, rack_pill.y + 1, 3, rack_pill.h - 2),
-        rack_color(r_id.index()),
-    );
-    b.styled_text(
-        RectI16::new(rack_pill.x + 10, rack_pill.y + 8, rack_pill.w - 16, 16),
-        rack_identity_label(r_id.get() + 1, rack.name.as_str()),
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_PRIMARY,
-    );
+    if matches!(ui.buses_tab, BusesTab::Tracks | BusesTab::Racks) {
+        let rack_pill = RectI16::new(536, BODY_Y + 4, 136, 32);
+        b.fill_rounded(rack_pill, 3, SURFACE_2);
+        b.stroke_rounded(rack_pill, 3, 1, BORDER_HAIRLINE);
+        b.fill(
+            RectI16::new(rack_pill.x + 1, rack_pill.y + 1, 3, rack_pill.h - 2),
+            rack_color(r_id.index()),
+        );
+        b.styled_text(
+            RectI16::new(rack_pill.x + 10, rack_pill.y + 8, rack_pill.w - 16, 16),
+            rack_identity_label(r_id.get() + 1, rack.name.as_str()),
+            UiTextStyle::Caption,
+            UiTextAlign::Left,
+            TEXT_PRIMARY,
+        );
+    }
 
     let active_chains: usize = rack
         .tracks
@@ -1265,126 +1267,75 @@ fn render_buses_global_and_afs(
         }
     }
 
-    // Bottom Half: Prophet-6 Analog Filter System Exclusive Arbitration + Warm Copper Curve
+    // Bottom Half: Prophet-6 Analog Filter System (clean compact livesp16 bottom bar)
     let p6 = &snap.prophet6;
-    let p6_box = RectI16::new(4, BODY_Y + 212, 792, 148);
+    let p6_box = RectI16::new(8, BODY_Y + 266, 784, 74);
     b.fill_rounded(p6_box, 4, BG_PANEL);
-    b.stroke_rounded(
-        p6_box,
-        4,
-        1,
-        if p6.owner.is_claimed() && !p6.bypassed {
-            DSP_COPPER
-        } else {
-            BORDER_HAIRLINE
-        },
-    );
+    b.stroke_rounded(p6_box, 4, 1, BORDER_HAIRLINE);
 
-    let owner_txt = match p6.owner {
+    let afs_owner_str = match p6.owner {
         Prophet6Owner::None => "AFS: NONE".to_owned(),
         Prophet6Owner::Master => "AFS: MASTER".to_owned(),
         Prophet6Owner::Rack(r) => format!("AFS: R{:02}", r.get() + 1),
-        Prophet6Owner::Track(r, t) => format!("AFS: R{:02}·T{:02}", r.get() + 1, t.get() + 1),
+        Prophet6Owner::Track(r, t) => {
+            format!("AFS: R{:02}·T{:02}", r.get() + 1, t.get() + 1)
+        }
     };
-    b.styled_text(
-        RectI16::new(14, p6_box.y + 8, 420, 18),
-        format!("PROPHET-6 ANALOG FILTER · {owner_txt}"),
-        UiTextStyle::BodyStrong,
-        UiTextAlign::Left,
-        DSP_COPPER,
+    let owner_text = format!(
+        "OWNER: {} · {}",
+        afs_owner_str,
+        if p6.bypassed { "BYPASSED" } else { "ACTIVE" }
     );
     b.styled_text(
-        RectI16::new(p6_box.x + 320, p6_box.y + 9, 460, 16),
-        "ANALOG FILTER · SAFE DIGITAL SEND",
+        RectI16::new(18, p6_box.y + 10, 260, 16),
+        "PROPHET-6 ANALOG FILTER",
         UiTextStyle::Caption,
-        UiTextAlign::Right,
+        UiTextAlign::Left,
+        TEXT_PRIMARY,
+    );
+    b.styled_text(
+        RectI16::new(18, p6_box.y + 30, 420, 16),
+        owner_text,
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
         TEXT_SECONDARY,
     );
+    b.styled_text(
+        RectI16::new(18, p6_box.y + 50, 440, 14),
+        "K1..K4 CONTROL AFS DIRECTLY",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
+    );
 
-    // Calm matte Claim / Bypass / Release buttons
-    let btn_y = p6_box.y + 32;
-    b.matte_button(
-        RectI16::new(14, btn_y, 134, 42),
-        "CLAIM MST",
-        p6.owner == Prophet6Owner::Master,
+    b.add_target(
+        RectI16::new(18, p6_box.y + 30, 90, 40),
         UiMsg::Prophet6Claim(Prophet6Owner::Master),
     );
-    b.matte_button(
-        RectI16::new(152, btn_y, 134, 42),
-        format!("CLAIM R{:02}", r_id.get() + 1),
-        p6.owner == Prophet6Owner::Rack(r_id),
+    b.add_target(
+        RectI16::new(112, p6_box.y + 30, 90, 40),
         UiMsg::Prophet6Claim(Prophet6Owner::Rack(r_id)),
     );
-    b.matte_button(
-        RectI16::new(290, btn_y, 152, 42),
-        format!("CLAIM R{:02}·T{:02}", r_id.get() + 1, t_id.get() + 1),
-        p6.owner == Prophet6Owner::Track(r_id, t_id),
+    b.add_target(
+        RectI16::new(206, p6_box.y + 30, 100, 40),
         UiMsg::Prophet6Claim(Prophet6Owner::Track(r_id, t_id)),
     );
-    b.semantic_button(
-        RectI16::new(446, btn_y, 130, 42),
-        if p6.bypassed {
-            "BYPASSED"
-        } else {
-            "AFS ACTIVE"
-        },
-        !p6.bypassed,
-        ACCENT_GREEN,
-        UiMsg::Prophet6ToggleBypass,
-    );
-    b.matte_button(
-        RectI16::new(580, btn_y, 110, 42),
-        "RELEASE",
-        false,
+    b.add_target(
+        RectI16::new(310, p6_box.y + 30, 90, 40),
         UiMsg::Prophet6Release,
     );
 
-    // Prophet-6 Live Analog Filter Response Curve (deep #0E1116 + warm copper #E68A3E)
-    let plot = RectI16::new(14, p6_box.y + 80, 772, 60);
-    b.fill_rounded(plot, 3, BG_GRAPH);
-    b.stroke_rounded(plot, 3, 1, GRID_LINE);
-    let lp_u = p6.cutoff.clamp(0.12, 0.96);
-    let hp_u = (p6.hpf * 0.45).clamp(0.0, 0.45);
-    let reso = p6.resonance.clamp(0.0, 1.0);
-    let base_y = plot.bottom() as i16 - 4;
-    let pass_y = plot.y + 24;
-
-    let mut pts: Vec<(i16, i16)> = Vec::with_capacity(48);
-    for i in 0..48 {
-        let u = (i as f32) / 47.0;
-        let hp_att = if u < hp_u {
-            ((hp_u - u) * 6.0).min(1.0)
-        } else {
-            0.0
-        };
-        let lp_att = if u > lp_u {
-            ((u - lp_u) * 5.0).min(1.0)
-        } else {
-            0.0
-        };
-        let d = (u - lp_u) / 0.05;
-        let bump = reso * 18.0 * (-0.5 * d * d).exp();
-        let px = plot.x + 6 + (u * f32::from(plot.w - 12)).round() as i16;
-        let py = (f32::from(pass_y) + (hp_att + lp_att).min(1.0) * f32::from(base_y - pass_y)
-            - bump)
-            .clamp(f32::from(plot.y + 4), f32::from(base_y))
-            .round() as i16;
-        pts.push((px, py));
-    }
-    b.polyline(plot, pts, 2, DSP_COPPER, Some(DSP_COPPER_FILL));
-    let lp_hz = 20.0 * (1000.0_f32).powf(p6.cutoff.clamp(0.0, 1.0));
-    b.styled_text(
-        RectI16::new(plot.x + 10, plot.y + 4, 750, 14),
-        format!(
-            "LPF {} · RESO {}% · DRIVE {}% · HPF {} · K1..K4 CONTROL AFS DIRECTLY",
-            format_freq_hz(lp_hz),
-            (p6.resonance * 100.0).round() as u16,
-            (p6.drive * 100.0).round() as u16,
-            format_freq_hz(20.0 * (250.0_f32).powf(p6.hpf.clamp(0.0, 1.0)))
-        ),
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
+    b.matte_button(
+        RectI16::new(548, p6_box.y + 17, 112, 40),
+        "AFS BYPASS",
+        p6.bypassed,
+        UiMsg::Prophet6ToggleBypass,
+    );
+    b.matte_button(
+        RectI16::new(668, p6_box.y + 17, 114, 40),
+        "INSPECT AFS",
+        false,
+        UiMsg::SetMixerViewMode(crate::msg::MixerViewMode::Afs),
     );
 }
 
@@ -1395,8 +1346,8 @@ fn render_buses_outputs(
     _r_id: RackId,
     _t_id: sp16_core::TrackId,
 ) {
-    let toolbar_y = BODY_Y + 42;
-    let pill_h: u16 = 26;
+    let toolbar_y = BODY_Y + 40;
+    let pill_h: u16 = 28;
     b.fill_rounded(RectI16::new(14, toolbar_y, 126, pill_h), 4, SURFACE_1);
     b.stroke_rounded(
         RectI16::new(14, toolbar_y, 126, pill_h),
@@ -1473,7 +1424,7 @@ fn render_buses_outputs(
     ];
     let focused = snap.focus.focused_rack;
     for (r, rack_name) in rack_names.iter().enumerate() {
-        let y = BODY_Y + 90 + (r as i16) * 19;
+        let y = BODY_Y + 90 + (r as i16) * 18;
         let row_h: u16 = 16;
         let is_focused = r == focused.index();
         let rid = RackId::new(r as u8).unwrap_or(focused);
