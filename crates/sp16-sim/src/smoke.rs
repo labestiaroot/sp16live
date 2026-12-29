@@ -582,6 +582,186 @@ pub fn render_parity_suite(out_dir: &Path) -> Result<ParitySuiteReport, String> 
     png_files.push(render_parity_png("popup-slice-grid.png", &p, out_dir)?);
     let _ = update_ui(&mut model, &mut ui, UiMsg::CloseSliceGridPopup);
 
+    // BUSES (additional tabs)
+    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::FxBuses));
+    for (tab, name) in [
+        (BusesTab::GlobalBuses, "buses-global.png"),
+        (BusesTab::Racks, "buses-racks.png"),
+        (BusesTab::Outputs, "buses-outputs.png"),
+    ] {
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SetBusesTab(tab));
+        let p = view_ui(&model.snapshot(), &tel, &ui);
+        verify_plan_invariants(&p, true)?;
+        png_files.push(render_parity_png(name, &p, out_dir)?);
+    }
+
+    // TRACK MENU variants
+    model.dispatch(Command::TrackOutputRoute {
+        rack: r1,
+        track: t1,
+        route: OutputRoute::Cue,
+    });
+    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::TrackView));
+    let _ = update_ui(
+        &mut model,
+        &mut ui,
+        UiMsg::SelectTrackChainNode(sp16_ui::TrackChainNode::Src),
+    );
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("track-menu-thru.png", &p, out_dir)?);
+
+    model.dispatch(Command::SetTrackMute {
+        rack: r1,
+        track: t1,
+        muted: true,
+    });
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("track-menu-bypass.png", &p, out_dir)?);
+
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SetShift(true));
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("track-menu-shift.png", &p, out_dir)?);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SetShift(false));
+    model.dispatch(Command::SetTrackMute {
+        rack: r1,
+        track: t1,
+        muted: false,
+    });
+    model.dispatch(Command::TrackOutputRoute {
+        rack: r1,
+        track: t1,
+        route: OutputRoute::Out12,
+    });
+
+    // MOD views (MIDI / AS-1 sub-tabs + sequence + browse)
+    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::TrackView));
+    let _ = update_ui(
+        &mut model,
+        &mut ui,
+        UiMsg::SelectTrackChainNode(sp16_ui::TrackChainNode::Lfo),
+    );
+    let _ = update_ui(
+        &mut model,
+        &mut ui,
+        UiMsg::SetModSubTab(sp16_ui::msg::ModSubTab::MidiAs1),
+    );
+    for (sub, name) in [
+        (sp16_ui::MidiAs1SubTab::MidiNote, "mod-midi-note.png"),
+        (sp16_ui::MidiAs1SubTab::Cc1, "mod-midi-cc1.png"),
+        (sp16_ui::MidiAs1SubTab::Cc2, "mod-midi-cc2.png"),
+        (sp16_ui::MidiAs1SubTab::SetScale, "mod-midi-set-scale.png"),
+    ] {
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SetMidiAs1SubTab(sub));
+        let p = view_ui(&model.snapshot(), &tel, &ui);
+        verify_plan_invariants(&p, true)?;
+        png_files.push(render_parity_png(name, &p, out_dir)?);
+    }
+    let _ = update_ui(
+        &mut model,
+        &mut ui,
+        UiMsg::SetModSubTab(sp16_ui::msg::ModSubTab::Sequence),
+    );
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("mod-sequence.png", &p, out_dir)?);
+
+    let _ = update_ui(
+        &mut model,
+        &mut ui,
+        UiMsg::SetModSubTab(sp16_ui::msg::ModSubTab::Browse),
+    );
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("mod-browse.png", &p, out_dir)?);
+
+    // UTILITY additional pages
+    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Utility));
+    for (tab, name) in [
+        (UtilityTab::Audio, "utility-audio.png"),
+        (UtilityTab::TouchCal, "utility-touch-cal.png"),
+        (UtilityTab::MidiSync, "utility-midi-sync.png"),
+    ] {
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectUtilityTab(tab));
+        let p = view_ui(&model.snapshot(), &tel, &ui);
+        verify_plan_invariants(&p, true)?;
+        png_files.push(render_parity_png(name, &p, out_dir)?);
+    }
+
+    // POPUPS (additional)
+    let _ = update_ui(
+        &mut model,
+        &mut ui,
+        UiMsg::OpenCopyPopup(sp16_ui::CopyTargetKind::Rack),
+    );
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("popup-copy-rack.png", &p, out_dir)?);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::CloseCopyPopup);
+
+    let _ = update_ui(
+        &mut model,
+        &mut ui,
+        UiMsg::OpenConfirmDialog(sp16_ui::ConfirmDialogKind::DeleteTrack),
+    );
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png(
+        "popup-confirm-delete-track.png",
+        &p,
+        out_dir,
+    )?);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::CancelConfirmDialog);
+
+    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenMotionParamPopup);
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("popup-motion-param.png", &p, out_dir)?);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::CloseMotionParamPopup);
+
+    // DEVICE FX (filter / reverb)
+    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::TrackView));
+    model.dispatch(Command::AssignFxSlot {
+        target: ModelFxSlotTarget::Track {
+            rack: r1,
+            track: t1,
+            slot: 0,
+        },
+        descriptor: FxDescriptorId::STOCK_FILTER,
+    });
+    let _ = update_ui(
+        &mut model,
+        &mut ui,
+        UiMsg::SelectTrackChainNode(sp16_ui::TrackChainNode::Fx1),
+    );
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("device-fx-filter.png", &p, out_dir)?);
+
+    model.dispatch(Command::AssignFxSlot {
+        target: ModelFxSlotTarget::Track {
+            rack: r1,
+            track: t1,
+            slot: 0,
+        },
+        descriptor: FxDescriptorId::STOCK_REVERB,
+    });
+    let p = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p, true)?;
+    png_files.push(render_parity_png("device-fx-reverb.png", &p, out_dir)?);
+
+    // restore slot 0
+    model.dispatch(Command::AssignFxSlot {
+        target: ModelFxSlotTarget::Track {
+            rack: r1,
+            track: t1,
+            slot: 0,
+        },
+        descriptor: FxDescriptorId::STUDIO_EQ,
+    });
+
     let elapsed = started.elapsed();
     let render_ms =
         (elapsed.as_secs() as f64) * 1000.0 + (elapsed.subsec_nanos() as f64) / 1_000_000.0;
