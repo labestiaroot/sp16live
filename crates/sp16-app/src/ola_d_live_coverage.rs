@@ -2082,3 +2082,385 @@ fn ola_d_sync_diff_and_wave_edit_coverage() {
         assert_eq!(dec.left[63], 0.0);
     }
 }
+
+#[test]
+fn ola_d_live_effects_gestures_and_core2_events_coverage() {
+    let base = tmp_dir("ola_d_live_effects_gestures_and_core2_events_coverage");
+    let data_dir = base.join("data");
+    let config_dir = data_dir.join("config");
+    let projects_dir = data_dir.join("projects");
+    let plugins_dir = data_dir.join("plugins");
+    let samples_dir = data_dir.join("samples");
+    assert!(std::fs::create_dir_all(&config_dir).is_ok());
+    assert!(std::fs::create_dir_all(&projects_dir).is_ok());
+    assert!(std::fs::create_dir_all(&plugins_dir).is_ok());
+    assert!(std::fs::create_dir_all(&samples_dir).is_ok());
+    let config_path = config_dir.join("sp16live.cbor");
+
+    let mut model = AppModel::new();
+    model.dispatch(Command::SetBpmX100(30_000));
+    model.dispatch(Command::SetOfflineRenderConfig(offline_cfg(
+        RenderMode::MasterMix,
+        RenderBitDepth::Pcm16,
+        RenderTailMode::CutAtEnd,
+    )));
+    let slot_target = FxSlotTarget::Master { slot: 0 };
+    model.dispatch(Command::AssignFxSlot {
+        target: slot_target,
+        descriptor: FxDescriptorId::STOCK_DELAY,
+    });
+    model.dispatch(Command::SetFxSlotParam {
+        target: slot_target,
+        param_idx: 0,
+        value: 0.5,
+    });
+
+    let mut ui_state = UiState::new();
+    let atomic_fs = AtomicFs::new();
+    let budget = Arc::new(MemoryBudget::new());
+    let ring = RtRing::<RtCommand, 256>::new();
+    let touch = Mutex::new(TouchCalibration::factory_default());
+    let mut registry: BTreeMap<FxDescriptorId, DiscoveredClapPlugin> = BTreeMap::new();
+    let mut ledger = ClapQuarantineLedger::new();
+    let mut pending_exit: Option<&'static str> = None;
+
+    ui_state.keyboard.open = true;
+    ui_state.keyboard.target = Some(KeyboardTarget::PresetRename);
+    ui_state.keyboard.buffer = "Renamed Preset".to_owned();
+    ui_state.preset_selected_idx = 1;
+    model.dispatch(Command::LoadProject {
+        project_name: "demo.sixteen".to_owned(),
+    });
+
+    let ui_msgs = [
+        UiMsg::PowerReturnToBootmenu,
+        UiMsg::PowerSafeOff,
+        UiMsg::PowerCancel,
+        UiMsg::ProjectSaveCurrent,
+        UiMsg::ProjectDeleteSelected,
+        UiMsg::RequestPrjImport,
+        UiMsg::RequestPrjExport,
+        UiMsg::StartOfflineRender,
+        UiMsg::RescanClapPlugins,
+        UiMsg::RunProphet6PingCal,
+        UiMsg::RunProphet6Calibration {
+            lag_samples: 36,
+            signed_corr: 0.5,
+            polarity_ok: true,
+        },
+        UiMsg::StartTouchCal,
+        UiMsg::SaveTouchCal,
+        UiMsg::ResetTouchCalDefault,
+        UiMsg::AbortTouchCal,
+        UiMsg::DeleteSelectedPreset,
+        UiMsg::RenameSelectedPreset,
+        UiMsg::ApplyFxPresetIndex(0),
+        UiMsg::LoadSelectedPreset,
+        UiMsg::SaveSelectedPreset,
+        UiMsg::StorageLeaseBegin,
+        UiMsg::StorageLeaseAdvance,
+        UiMsg::StorageLeaseReturnLive,
+        UiMsg::SetHeaderTelemetry(sp16_model::HeaderTelemetryMode::Off),
+        UiMsg::SetHeaderTelemetry(sp16_model::HeaderTelemetryMode::Cpu),
+        UiMsg::SetHeaderTelemetry(sp16_model::HeaderTelemetryMode::Dsp),
+        UiMsg::ToggleBrowserPreview,
+        UiMsg::BrowserLoadSelected,
+        UiMsg::SelectSidechainSource(0),
+        UiMsg::SelectSidechainSource(2),
+        UiMsg::Surface(sp16_core::SurfaceAction::UsbSafeEject),
+        UiMsg::Surface(sp16_core::SurfaceAction::RequestStandby),
+        UiMsg::Surface(sp16_core::SurfaceAction::RequestPowerSheet),
+        UiMsg::Surface(sp16_core::SurfaceAction::OpenStripAssignSheet),
+        UiMsg::Surface(sp16_core::SurfaceAction::CycleStripMode),
+        UiMsg::Surface(sp16_core::SurfaceAction::SaveProject),
+        UiMsg::Surface(sp16_core::SurfaceAction::OpenScreen(ScreenId::Utility)),
+        UiMsg::NavScreen(ScreenId::Home),
+        UiMsg::TogglePlay,
+        UiMsg::SetShift(true),
+        UiMsg::SetShift(false),
+        UiMsg::KeyboardSubmit,
+    ];
+    for msg in ui_msgs {
+        let fx = apply_core2_event(Core2Event::Ui(msg), &mut model, &mut ui_state);
+        handle_ui_effects(
+            fx,
+            &data_dir,
+            &config_path,
+            &projects_dir,
+            &plugins_dir,
+            &mut model,
+            &mut ui_state,
+            &atomic_fs,
+            &budget,
+            &ring,
+            &touch,
+            &mut registry,
+            &mut ledger,
+            &mut pending_exit,
+            false,
+        );
+    }
+
+    let combined = UiEffects {
+        write_next_target: Some("poweroff"),
+        save_config: true,
+        request_panic: true,
+        request_browser_refresh: true,
+        request_usb_rescan: true,
+        request_project_save: true,
+        request_prj_import: true,
+        request_prj_export: true,
+        request_offline_render: true,
+        request_prophet6_ping_cal: true,
+        request_clap_rescan: true,
+        ..UiEffects::default()
+    };
+    handle_ui_effects(
+        combined,
+        &data_dir,
+        &config_path,
+        &projects_dir,
+        &plugins_dir,
+        &mut model,
+        &mut ui_state,
+        &atomic_fs,
+        &budget,
+        &ring,
+        &touch,
+        &mut registry,
+        &mut ledger,
+        &mut pending_exit,
+        true,
+    );
+    assert_eq!(pending_exit, Some("poweroff"));
+
+    let mut model2 = AppModel::new();
+    let mut ui2 = UiState::default();
+    let core2_msgs = [
+        UiMsg::SetShift(true),
+        UiMsg::SetShift(false),
+        UiMsg::TapKnobCol(0),
+        UiMsg::TurnKnob { col: 0, delta: 3 },
+        UiMsg::TurnKnob { col: 1, delta: -2 },
+        UiMsg::TouchDown(TouchPoint { x: 10, y: 20 }),
+        UiMsg::TouchMove(TouchPoint { x: 12, y: 24 }),
+        UiMsg::TouchUp(TouchPoint { x: 14, y: 26 }),
+        UiMsg::Surface(sp16_core::SurfaceAction::TriggerPad {
+            index: 0,
+            velocity: 100,
+        }),
+        UiMsg::Surface(sp16_core::SurfaceAction::SetPadMode(PadMode::TrackTrigger)),
+        UiMsg::Surface(sp16_core::SurfaceAction::TransportToggle),
+        UiMsg::Surface(sp16_core::SurfaceAction::TransportRestart),
+        UiMsg::Surface(sp16_core::SurfaceAction::TransportStop),
+        UiMsg::TogglePlay,
+        UiMsg::NavScreen(ScreenId::Sequencer),
+        UiMsg::OpenPowerSheet,
+        UiMsg::PowerCancel,
+        UiMsg::SetMidiDinIn(true),
+        UiMsg::SetMidiDinOut(true),
+        UiMsg::SetMidiUsbBIn(true),
+        UiMsg::SetMidiUsbBOut(true),
+        UiMsg::SetMidiClockTx(true),
+        UiMsg::SetMidiClockRx(true),
+        UiMsg::SetMidiTransportTx(true),
+        UiMsg::SetMidiTransportRx(true),
+        UiMsg::SetBpmX100(12_000),
+        UiMsg::AdjustBpm(100),
+        UiMsg::TapTempo,
+        UiMsg::StorageLeaseBegin,
+        UiMsg::StorageLeaseAdvance,
+        UiMsg::SelectSidechainSource(1),
+        UiMsg::Surface(sp16_core::SurfaceAction::OpenStripAssignSheet),
+    ];
+    for msg in core2_msgs {
+        let _ = apply_core2_event(Core2Event::Ui(msg), &mut model2, &mut ui2);
+    }
+    let _ = apply_core2_event(Core2Event::SetDsfDrive(0.75), &mut model2, &mut ui2);
+    let _ = apply_core2_event(Core2Event::SetDsfDrive(f32::NAN), &mut model2, &mut ui2);
+    let _ = apply_core2_event(
+        Core2Event::AdjustStepPLock {
+            step: 1,
+            param_idx: 2,
+            delta: -3,
+            fine: false,
+        },
+        &mut model2,
+        &mut ui2,
+    );
+    let _ = apply_core2_event(
+        Core2Event::AdjustStepPLock {
+            step: 2,
+            param_idx: 0,
+            delta: 1,
+            fine: true,
+        },
+        &mut model2,
+        &mut ui2,
+    );
+
+    let mut power = PowerKeyDebouncer::new();
+    power.on_invalid_frame();
+    let mut tracker = PadVelocityTracker::new();
+    let _ = tracker.update_pad(0, 1000, 1000);
+    let _ = tracker.update_pad(0, 0, 0);
+    let _ = PadVelocityTracker::pressure_to_velocity(500);
+    let _ = PadVelocityTracker::pressure_to_aftertouch(500);
+
+    let mut accel = EncoderAccel::new();
+    let a1 = accel.accelerate(1, 10, 64);
+    let a2 = accel.accelerate(1, 20, 64);
+    assert!(a1.abs() <= 64 && a2.abs() <= 64);
+    assert_eq!(EncoderAccel::max_multiplier_for_steps(8), 1);
+    assert_eq!(EncoderAccel::max_multiplier_for_steps(1000), 8);
+
+    let mut g = PanelGestureState::new();
+    assert!(!g.is_down(ControlId::TransportPlay));
+    let e = g.on_edge(
+        ButtonEdge {
+            control: ControlId::TransportPlay,
+            pressed: true,
+        },
+        5,
+    );
+    assert!(matches!(e, Some(PanelGestureEvent::Tap(_))));
+    let _ = g.on_edge(
+        ButtonEdge {
+            control: ControlId::TransportPlay,
+            pressed: false,
+        },
+        10,
+    );
+    let _ = g.on_edge(
+        ButtonEdge {
+            control: ControlId::SceneBtn,
+            pressed: true,
+        },
+        20,
+    );
+    assert!(g.is_held_modifier(ControlId::SceneBtn));
+    g.consume_modifier(ControlId::SceneBtn);
+    let _ = g.on_edge(
+        ButtonEdge {
+            control: ControlId::SceneBtn,
+            pressed: false,
+        },
+        30,
+    );
+    let _ = g.on_edge(
+        ButtonEdge {
+            control: ControlId::StepBtn(4),
+            pressed: true,
+        },
+        100,
+    );
+    assert_eq!(g.held_step(), Some(4));
+    let mut out = [None; 4];
+    let n = g.poll_long_presses(800, &mut out);
+    assert!(n <= 4);
+    assert_eq!(g.held_duration_ms(ControlId::StepBtn(4), 900), 800);
+    let _ = g.on_edge(
+        ButtonEdge {
+            control: ControlId::StepBtn(4),
+            pressed: false,
+        },
+        910,
+    );
+    assert_eq!(g.held_step(), None);
+    let _ = g.on_edge(
+        ButtonEdge {
+            control: ControlId::PatternBtn,
+            pressed: true,
+        },
+        1000,
+    );
+    let _ = g.on_edge(
+        ButtonEdge {
+            control: ControlId::PatternBtn,
+            pressed: false,
+        },
+        1010,
+    );
+    let dt = g.on_edge(
+        ButtonEdge {
+            control: ControlId::PatternBtn,
+            pressed: true,
+        },
+        1050,
+    );
+    assert!(matches!(dt, Some(PanelGestureEvent::DoubleTap(_)) | None));
+    let _ = g.on_edge(
+        ButtonEdge {
+            control: ControlId::PatternBtn,
+            pressed: false,
+        },
+        1060,
+    );
+    let h = g.on_edge(
+        ButtonEdge {
+            control: ControlId::HomeBtn,
+            pressed: true,
+        },
+        1100,
+    );
+    assert!(matches!(
+        h,
+        Some(PanelGestureEvent::Tap(ControlId::HomeBtn))
+    ));
+    let _ = g.on_edge(
+        ButtonEdge {
+            control: ControlId::HomeBtn,
+            pressed: false,
+        },
+        1110,
+    );
+
+    let mut sync_model = AppModel::new();
+    sync_model.dispatch(Command::SetBpmX100(14_000));
+    sync_model.dispatch(Command::TogglePlay);
+    let mut sync_engine = AudioEngine::new();
+    sync_full_model_to_engine(&sync_model, &mut sync_engine);
+    assert_eq!(sync_engine.seq.effective_bpm_x100(), 14_000);
+
+    let sync_target = sp16_core::FxSlotTarget::Master {
+        slot: FxSlotId::clamped(0),
+    };
+    let ring2 = RtRing::<RtCommand, 256>::new();
+    let ctrl = AudioControlChannel::new();
+    let reg: BTreeMap<FxDescriptorId, DiscoveredClapPlugin> = BTreeMap::new();
+
+    let mut cached = FxSlotState::empty();
+    let mut current = FxSlotState::empty();
+    current.descriptor = Some(FxDescriptorId::STOCK_REVERB);
+    current.params = [0.5; 6];
+    current.bypassed = false;
+    current.tempo_sync = true;
+    current.tape_mode = false;
+    sync_fx_slot_diff(sync_target, &mut cached, &current, &ring2, &ctrl, &reg);
+    assert_eq!(cached.descriptor, current.descriptor);
+
+    let mut current2 = current;
+    current2.params[0] = 0.9;
+    current2.bypassed = true;
+    current2.tempo_sync = false;
+    current2.tape_mode = true;
+    sync_fx_slot_diff(sync_target, &mut cached, &current2, &ring2, &ctrl, &reg);
+
+    let mut current3 = current2;
+    current3.descriptor = Some(FxDescriptorId::STUDIO_COMP);
+    sync_fx_slot_diff(sync_target, &mut cached, &current3, &ring2, &ctrl, &reg);
+
+    let mut cached_p = FxSlotState::empty();
+    let mut cur_p = FxSlotState::empty();
+    cur_p.descriptor = Some(FxDescriptorId(9001));
+    sync_fx_slot_diff(sync_target, &mut cached_p, &cur_p, &ring2, &ctrl, &reg);
+
+    let empty = FxSlotState::empty();
+    sync_fx_slot_diff(sync_target, &mut cached, &empty, &ring2, &ctrl, &reg);
+
+    let mut engine2 = AudioEngine::new();
+    while ring2.try_pop().is_some() {}
+    ctrl.drain_into(&mut engine2);
+
+    let _ = std::fs::remove_dir_all(&base);
+}

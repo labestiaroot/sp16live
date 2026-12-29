@@ -1,15 +1,15 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-use sp16_core::{PadMode, RackId, ScreenId, SurfaceAction, TrackId};
+use sp16_core::{PadMode, RackId, ScreenId, SurfaceAction, TouchPoint, TrackId};
 use sp16_model::{
     clap_descriptor_id, AppModel, BrowserEntry, ClapPluginDescriptor, ClapPluginKind, Command,
-    FxDescriptorId, FxSlotTarget, LaunchMode, MixerLevel, PatternLaunchScope,
-    CLAP_REMOTE_CONTROL_COUNT,
+    FxCategoryChip, FxDescriptorId, FxPickerTab, FxSlotTarget, LaunchMode, MixerLevel,
+    PatternLaunchScope, ScaleType, CLAP_REMOTE_CONTROL_COUNT,
 };
 use sp16_ui::{
-    update_ui, view_ui, BusesSubTab, HomeViewMode, RenderPlan, TelemetrySnapshot, UiMsg, UiState,
-    UtilityPage,
+    update_ui, view_ui, BusesSubTab, ConfirmDialogKind, CopyTargetKind, DragKind, HomeViewMode,
+    KeyboardTarget, RenderPlan, TelemetrySnapshot, UiMsg, UiState, UtilityPage,
 };
 
 fn render_plan(model: &AppModel, ui: &UiState) -> RenderPlan {
@@ -334,4 +334,230 @@ fn surface_actions_and_populated_buses_plugins_home_views_render_cleanly() {
     ui.home_mode = HomeViewMode::DualSplit;
     let p_h = render_plan(&model, &ui);
     assert!(!p_h.commands.is_empty());
+}
+
+#[test]
+fn ola_d_ui_msg_popups_and_gestures_coverage() {
+    let mut model = AppModel::new();
+    let mut ui = UiState::default();
+    let r0 = RackId::ZERO;
+    let t0 = TrackId::ZERO;
+
+    // Project modal open / render-audio / dismiss.
+    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenProjectPopup);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::ProjectRenderAudio);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::CloseProjectPopup);
+
+    // Preset browser open / select / load / save / rename / delete / close.
+    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenPresetPopup);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SelectPresetIndex(1));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::LoadSelectedPreset);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenPresetPopup);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SaveSelectedPreset);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenPresetPopup);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::RenameSelectedPreset);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::KeyboardChar('R'));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::KeyboardBackspace);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::KeyboardQuickTag(2));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::KeyboardSubmit);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenPresetPopup);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::DeleteSelectedPreset);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::ClosePresetPopup);
+
+    // BPM quantize popup.
+    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenBpmPopup);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SetBpmX100(12_000));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::AdjustBpm(100));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::TapTempo);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SetRecordQuantize(2));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SetRackLaunchQuantize(3));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::CloseBpmPopup);
+
+    // Scale picker popup.
+    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenScalePopup);
+    let _ = update_ui(
+        &mut model,
+        &mut ui,
+        UiMsg::SelectScaleType(ScaleType::ALL[0]),
+    );
+    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenScalePopup);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::CloseScalePopup);
+
+    // Sidechain source popup.
+    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenSidechainPopup);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SelectSidechainSource(1));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenSidechainPopup);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::CloseSidechainPopup);
+
+    // Touch-strip param popup.
+    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenStripParamPopup);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SelectStripParam(2));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenStripParamPopup);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::CloseStripParamPopup);
+
+    // Confirm dialog accept/cancel across all kinds.
+    for kind in ConfirmDialogKind::ALL {
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenConfirmDialog(kind));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::CancelConfirmDialog);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenConfirmDialog(kind));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::AcceptConfirmDialog);
+    }
+
+    // Copy target popup.
+    for kind in [
+        CopyTargetKind::Track,
+        CopyTargetKind::Rack,
+        CopyTargetKind::Scene,
+    ] {
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenCopyPopup(kind));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectCopyDestination(1));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenCopyPopup(kind));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::CloseCopyPopup);
+    }
+
+    // Track type popup all five kinds.
+    for idx in 0..5u8 {
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenTrackTypePopup);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectTrackType(idx));
+    }
+    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenTrackTypePopup);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::CloseTrackTypePopup);
+
+    // Slice grid popup all counts + transient.
+    for idx in 0..6u8 {
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenSliceGridPopup);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectSliceGridCount(idx));
+    }
+    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenSliceGridPopup);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::CloseSliceGridPopup);
+
+    // UiState-only floating popups.
+    ui.open_pitch_range_popup();
+    ui.select_pitch_range(7);
+    ui.open_pitch_range_popup();
+    ui.close_pitch_range_popup();
+    ui.open_input_sources_popup();
+    ui.select_input_source(2);
+    ui.open_input_sources_popup();
+    ui.close_input_sources_popup();
+    ui.open_midi_channels_popup();
+    ui.set_midi_in_channel(3);
+    ui.set_midi_out_channel(4);
+    ui.close_midi_channels_popup();
+    ui.open_adsr_setting_popup();
+    ui.close_adsr_setting_popup();
+    ui.open_lfo_setting_popup();
+    ui.close_lfo_setting_popup();
+    ui.open_lfo_shape_popup();
+    ui.close_lfo_shape_popup();
+
+    // Software keyboard typing / backspace / quick-tags / shift / symbols / cancel.
+    for target in [
+        KeyboardTarget::BrowserSearch,
+        KeyboardTarget::ProjectSaveAs,
+        KeyboardTarget::ProjectNew,
+        KeyboardTarget::RenameTrack,
+        KeyboardTarget::RenameRack,
+        KeyboardTarget::PresetRename,
+        KeyboardTarget::PresetSaveAs,
+    ] {
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenKeyboard(target));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::KeyboardChar('a'));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::KeyboardToggleShift);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::KeyboardToggleSymbols);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::KeyboardQuickTag(1));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::KeyboardBackspace);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::KeyboardClear);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::KeyboardCancel);
+    }
+    let _ = update_ui(
+        &mut model,
+        &mut ui,
+        UiMsg::OpenKeyboard(KeyboardTarget::RenameTrack),
+    );
+    let _ = update_ui(&mut model, &mut ui, UiMsg::KeyboardChar('X'));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::KeyboardSubmit);
+
+    // FxPickerSheet tab switching / category / index / scroll / assign / close.
+    model.dispatch(Command::OpenFxPicker(FxSlotTarget::Track {
+        rack: r0,
+        track: t0,
+        slot: 0,
+    }));
+    for tab in FxPickerTab::ALL {
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SetFxPickerTab(tab));
+    }
+    for cat in FxCategoryChip::ALL {
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SetFxPickerCategory(cat));
+    }
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SelectFxPickerIndex(0));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::ScrollFxPicker(1));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::AssignSelectedFxFromPicker);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::CloseFxPicker);
+
+    // Touch-strip drag/release.
+    ui.home_mode = HomeViewMode::PerfStrip;
+    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Home));
+    let plan = render_plan(&model, &ui);
+    if let Some(dt) = plan
+        .drag_targets
+        .iter()
+        .find(|d| d.kind == DragKind::TouchStripBar)
+    {
+        let x = dt.rect.x as u16 + dt.rect.w / 2;
+        let y = dt.rect.y as u16 + dt.rect.h / 2;
+        let pt = TouchPoint::new_clamped(x, y);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(pt));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchMove(pt));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchUp(pt));
+    }
+
+    // XY-pad drag/release.
+    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::FxBuses));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::OpenXyFx);
+    let plan = render_plan(&model, &ui);
+    if let Some(dt) = plan
+        .drag_targets
+        .iter()
+        .find(|d| d.kind == DragKind::XyFxPad)
+    {
+        let x0 = (dt.rect.x + 2) as u16;
+        let y0 = (dt.rect.y + 2) as u16;
+        let x1 = (dt.rect.x + (dt.rect.w as i16 / 2)) as u16;
+        let y1 = (dt.rect.y + (dt.rect.h as i16 / 2)) as u16;
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::TouchDown(TouchPoint::new_clamped(x0, y0)),
+        );
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::TouchMove(TouchPoint::new_clamped(x1, y1)),
+        );
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::TouchUp(TouchPoint::new_clamped(x1, y1)),
+        );
+    }
+
+    // K1-K6 encoder deltas across Home, Mixer, Track, Sequencer, Arranger, Utility.
+    for screen in [
+        ScreenId::Home,
+        ScreenId::Mixer,
+        ScreenId::TrackView,
+        ScreenId::Sequencer,
+        ScreenId::Arranger,
+        ScreenId::Utility,
+    ] {
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(screen));
+        for col in 0..6u8 {
+            let _ = update_ui(&mut model, &mut ui, UiMsg::TurnKnob { col, delta: 1 });
+            let _ = update_ui(&mut model, &mut ui, UiMsg::TurnKnob { col, delta: -1 });
+            let _ = update_ui(&mut model, &mut ui, UiMsg::TapKnobCol(col));
+        }
+    }
+
+    let _ = render_plan(&model, &ui);
 }
