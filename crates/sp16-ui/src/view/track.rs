@@ -850,8 +850,9 @@ fn render_adsr_editor(b: &mut PlanBuilder, trk: &TrackModel, top_y: i16, height:
     let x_a = x0 + (atk_n * usable_w).round() as i16;
     let x_h = x_a + (hold_n * usable_w).round() as i16;
     let x_d = x_h + (dec_n * usable_w).round() as i16;
-    let x_s = (x_d + (0.20 * usable_w).round() as i16).min(graph.right() as i16 - pad_x - 42);
-    let x_r = (x_s + (rel_n * usable_w).round() as i16).min(graph.right() as i16 - pad_x);
+    let rel_w = (rel_n * usable_w).round() as i16;
+    let x_s = (graph.right() as i16 - pad_x - rel_w).max(x_d + 40);
+    let x_r = (x_s + rel_w).min(graph.right() as i16 - pad_x);
     let y_s = base_y - (a.sustain.clamp(0.0, 1.0) * usable_h).round() as i16;
 
     let mut pts: Vec<(i16, i16)> = Vec::with_capacity(48);
@@ -885,7 +886,7 @@ fn render_adsr_editor(b: &mut PlanBuilder, trk: &TrackModel, top_y: i16, height:
         pts,
         2,
         WAVE_ROSE,
-        Some(with_alpha(WAVE_ROSE, 38)),
+        Some(with_alpha(WAVE_ROSE, 52)),
     );
 
     // Clean A / H / D / S / R node handles (strictly >= graph.y + 30)
