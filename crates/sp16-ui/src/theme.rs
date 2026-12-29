@@ -56,11 +56,11 @@ pub const FADER_CAP_TOP: ColorRgba8 = ColorRgba8::rgb(232, 236, 242);
 pub const FADER_CAP_BOT: ColorRgba8 = ColorRgba8::rgb(198, 204, 214);
 
 /// Subtle dark-emerald active rack surface tint (`core-home-global.png`).
-pub const RACK_ACTIVE_TINT: ColorRgba8 = ColorRgba8::rgb(19, 36, 30); // #13241E
+pub const RACK_ACTIVE_TINT: ColorRgba8 = ColorRgba8::rgb(30, 57, 50); // #1E3932
 /// Subtle warm charcoal surface tint for loaded tracks (`core-home-global.png`).
 pub const TRACK_LOADED_TINT: ColorRgba8 = ColorRgba8::rgb(33, 27, 25); // #211B19
 /// Subtle inactive/empty card fill inside recessed panes (`core-home-global.png`).
-pub const TILE_EMPTY_BG: ColorRgba8 = ColorRgba8::rgb(19, 22, 27); // #13161B
+pub const TILE_EMPTY_BG: ColorRgba8 = ColorRgba8::rgb(16, 19, 24); // #101318
 
 // ---------------------------------------------------------------------------
 // Hairlines & Plot Grids
@@ -85,8 +85,8 @@ pub const ACCENT_VIOLET: ColorRgba8 = ColorRgba8::rgb(148, 142, 232); // Muted s
 pub const ACCENT_MAGENTA: ColorRgba8 = ACCENT_MOD; // Coral mod accent
 pub const DSP_COPPER: ColorRgba8 = ColorRgba8::rgb(230, 138, 62); // #E68A3E signature DSP curve
 pub const DSP_COPPER_FILL: ColorRgba8 = ColorRgba8::rgba(230, 138, 62, 36); // 14% copper fill
-pub const WAVE_ROSE: ColorRgba8 = ColorRgba8::rgb(216, 108, 142); // Warm rose waveform crest
-pub const WAVE_ROSE_FILL: ColorRgba8 = ColorRgba8::rgba(216, 108, 142, 132);
+pub const WAVE_ROSE: ColorRgba8 = ColorRgba8::rgb(180, 97, 148); // #B46194
+pub const WAVE_ROSE_FILL: ColorRgba8 = ColorRgba8::rgba(180, 97, 148, 160);
 pub const KNOB_TRACK_BG: ColorRgba8 = BORDER_HAIRLINE;
 
 // ---------------------------------------------------------------------------
@@ -173,6 +173,17 @@ pub const fn rack_color_dim(index: usize) -> ColorRgba8 {
 #[inline]
 pub const fn with_alpha(c: ColorRgba8, a: u8) -> ColorRgba8 {
     ColorRgba8::rgba(c.r, c.g, c.b, a)
+}
+
+/// Alpha-blends `fg` over opaque `bg` and returns an opaque color.
+#[inline]
+pub const fn blend_over(bg: ColorRgba8, fg: ColorRgba8) -> ColorRgba8 {
+    let a = fg.a as u16;
+    let inv = 255u16 - a;
+    let r = ((fg.r as u16 * a) + (bg.r as u16 * inv) + 127) / 255;
+    let g = ((fg.g as u16 * a) + (bg.g as u16 * inv) + 127) / 255;
+    let b = ((fg.b as u16 * a) + (bg.b as u16 * inv) + 127) / 255;
+    ColorRgba8::rgb(r as u8, g as u8, b as u8)
 }
 
 /// Formats linear gain (`0.0..=2.0`, where `1.0 == 0.0 dB`) into a compact tabular dB label.
