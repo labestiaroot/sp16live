@@ -562,6 +562,7 @@ impl PlanBuilder {
         });
     }
 
+    #[allow(dead_code)]
     pub(crate) fn footer_slider(
         &mut self,
         rect: RectI16,
@@ -1219,7 +1220,7 @@ fn render_global_header(
     telemetry: &TelemetrySnapshot,
     ui: &UiState,
 ) {
-    // Base FillRect preserves contract check (0, 0, 800, 52) on matte #0B0D10.
+    // Base FillRect preserves contract check (0, 0, 800, 52) on matte #090B0E.
     b.fill(RectI16::new(0, HEADER_Y, SCREEN_W, HEADER_H), BG_CANVAS);
 
     let r_idx = snap.focus.focused_rack.index();
@@ -1227,17 +1228,21 @@ fn render_global_header(
     let trk = &snap.racks[r_idx].tracks[t_idx];
 
     // -----------------------------------------------------------------------
-    // Row 1 (y = 0..16, h = 16 px): Status & Breadcrumb Bar on #0B0D10
+    // Row 1 (y = 0..16, h = 16 px): Status & Breadcrumb Bar on #090B0E
     // -----------------------------------------------------------------------
+    b.fill(
+        RectI16::new(0, 15, SCREEN_W, 1),
+        ColorRgba8::rgb(19, 22, 28),
+    ); // #13161C hairline
     b.styled_text(
-        RectI16::new(8, 1, 410, 14),
+        RectI16::new(10, 1, 420, 14),
         header_breadcrumb(snap, ui),
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_PRIMARY,
     );
 
-    // Right status cluster: mode chip + PIT/STR chip + telemetry + IN/OUT + play dot & triangle
+    // Right indicators right-aligned x=790 pitch 30 (slots: 790,760,730,700,670,640,...)
     let (mode_txt, mode_bg, mode_fg) = if snap.wave_edit.recording {
         ("REC", ACCENT_RED, BG_CANVAS)
     } else if snap.shift_held {
@@ -1245,11 +1250,69 @@ fn render_global_header(
     } else if snap.arm_mute_latch.armed {
         ("MUTE", ACCENT_AMBER, BG_CANVAS)
     } else if snap.playing {
-        ("R·PLAY", SURFACE_2, TEXT_PRIMARY)
+        ("PLAY", SURFACE_2, TEXT_PRIMARY)
     } else {
-        ("PLAY", SURFACE_2, TEXT_SECONDARY)
+        ("STOP", SURFACE_2, TEXT_SECONDARY)
     };
-    let mode_pill = RectI16::new(506, 2, 46, 12);
+    let play_x = 790i16 - 18;
+    b.icon(
+        UiIcon::Play,
+        RectI16::new(play_x, 3, 10, 10),
+        if snap.playing {
+            ACCENT_GREEN
+        } else {
+            TEXT_MUTED
+        },
+    );
+    let dot_x = play_x - 30;
+    b.fill_rounded(
+        RectI16::new(dot_x + 12, 5, 6, 6),
+        3,
+        if snap.wave_edit.recording {
+            ACCENT_RED
+        } else {
+            TEXT_MUTED
+        },
+    );
+    let out_x = dot_x - 30;
+    b.styled_text(
+        RectI16::new(out_x, 1, 26, 14),
+        "OUT",
+        UiTextStyle::Caption,
+        UiTextAlign::Right,
+        if telemetry.master_vu > 4 {
+            TEXT_SECONDARY
+        } else {
+            TEXT_MUTED
+        },
+    );
+    let in_x = out_x - 30;
+    b.styled_text(
+        RectI16::new(in_x, 1, 18, 14),
+        "IN",
+        UiTextStyle::Caption,
+        UiTextAlign::Right,
+        if snap.wave_edit.recording {
+            ACCENT_RED
+        } else {
+            TEXT_MUTED
+        },
+    );
+    let pit_txt = if trk.stretch_mode == sp16_model::StretchMode::Off {
+        "PIT"
+    } else {
+        "STR"
+    };
+    let pit_x = in_x - 30;
+    b.styled_text(
+        RectI16::new(pit_x, 1, 26, 14),
+        pit_txt,
+        UiTextStyle::Caption,
+        UiTextAlign::Right,
+        TEXT_SECONDARY,
+    );
+    let mode_x = pit_x - 48;
+    let mode_pill = RectI16::new(mode_x, 2, 44, 12);
     b.fill_rounded(mode_pill, 2, mode_bg);
     if mode_bg == SURFACE_2 {
         b.stroke_rounded(mode_pill, 2, 1, BORDER_HAIRLINE);
@@ -1261,37 +1324,16 @@ fn render_global_header(
         UiTextAlign::Center,
         mode_fg,
     );
-
-    let pit_txt = if trk.stretch_mode == sp16_model::StretchMode::Off {
-        "PIT"
-    } else {
-        "STR"
-    };
-    let pit_pill = RectI16::new(556, 2, 26, 12);
-    b.fill_rounded(pit_pill, 2, SURFACE_2);
-    b.stroke_rounded(pit_pill, 2, 1, BORDER_HAIRLINE);
-    b.styled_text(
-        pit_pill,
-        pit_txt,
-        UiTextStyle::Caption,
-        UiTextAlign::Center,
-        TEXT_SECONDARY,
-    );
-
     let tel_str = match snap.config.header_telemetry {
-        HeaderTelemetryMode::Dsp => {
-            format!(
-                "DSP {:>2}% · {:.0}°C",
-                telemetry.dsp_load_pct, telemetry.thermal_c
-            )
-        }
-        HeaderTelemetryMode::Cpu => {
-            format!(
-                "RAM {}/{}M · {:.0}°C",
-                telemetry.ram_used_mib, telemetry.ram_budget_mib, telemetry.thermal_c
-            )
-        }
-        HeaderTelemetryMode::Off => format!("{:.0}°C", telemetry.thermal_c),
+        HeaderTelemetryMode::Dsp => format!(
+            "DSP {:>2}% {:.0}C",
+            telemetry.dsp_load_pct, telemetry.thermal_c
+        ),
+        HeaderTelemetryMode::Cpu => format!(
+            "RAM {}/{}M {:.0}C",
+            telemetry.ram_used_mib, telemetry.ram_budget_mib, telemetry.thermal_c
+        ),
+        HeaderTelemetryMode::Off => format!("{:.0}C", telemetry.thermal_c),
     };
     let tel_col = if telemetry.thermal_c >= 75.0 || telemetry.dsp_load_pct >= 80 {
         ACCENT_AMBER
@@ -1299,214 +1341,157 @@ fn render_global_header(
         TEXT_SECONDARY
     };
     b.styled_text(
-        RectI16::new(586, 1, 118, 14),
+        RectI16::new(430, 1, (mode_x - 436).max(0) as u16, 14),
         tel_str,
         UiTextStyle::Caption,
         UiTextAlign::Right,
         tel_col,
     );
 
-    b.styled_text(
-        RectI16::new(710, 1, 18, 14),
-        "IN",
-        UiTextStyle::Caption,
-        UiTextAlign::Center,
-        if snap.wave_edit.recording {
-            ACCENT_RED
-        } else {
-            TEXT_MUTED
-        },
-    );
-    b.styled_text(
-        RectI16::new(730, 1, 26, 14),
-        "OUT",
-        UiTextStyle::Caption,
-        UiTextAlign::Center,
-        if telemetry.master_vu > 4 {
-            TEXT_SECONDARY
-        } else {
-            TEXT_MUTED
-        },
-    );
-
-    // Tiny status dot + emerald play triangle
-    b.fill_rounded(
-        RectI16::new(764, 5, 6, 6),
-        3,
-        if snap.wave_edit.recording {
-            ACCENT_RED
-        } else {
-            TEXT_MUTED
-        },
-    );
-    b.icon(
-        UiIcon::Play,
-        RectI16::new(778, 3, 10, 10),
-        if snap.playing {
-            ACCENT_GREEN
-        } else {
-            TEXT_MUTED
-        },
-    );
-
     // -----------------------------------------------------------------------
-    // Row 2 (y = 16..52, h = 36 px): Matte Nav Bar on #13161B
+    // Row 2 (y = 16..52, h = 36 px): Context Bar on #13161B
     // -----------------------------------------------------------------------
     b.fill(RectI16::new(0, 16, SCREEN_W, 36), BG_HEADER);
-    b.fill(RectI16::new(0, 16, SCREEN_W, 1), BORDER_HAIRLINE);
     b.fill(
         RectI16::new(0, HEADER_H as i16 - 1, SCREEN_W, 1),
-        BORDER_HAIRLINE,
+        BORDER_STRONG,
     );
 
-    // Helper closure for Row 2 visual card (y=19..49, h=30) + compliant 40 px hit target (y=12..52)
     let card_y: i16 = 19;
     let card_h: u16 = 30;
     let hit_y: i16 = 12;
     let hit_h: u16 = 40;
+    let draw_ctx_card =
+        |b: &mut PlanBuilder, vis: RectI16, hit: RectI16, active: bool, action: UiMsg| {
+            let fill = if active { BG_CARD_SEL } else { SURFACE_2 };
+            let border = if active { ACCENT_BLUE } else { BORDER_HAIRLINE };
+            b.fill_rounded(vis, 2, fill);
+            b.stroke_rounded(vis, 2, 1, border);
+            if active {
+                b.fill(
+                    RectI16::new(vis.x + 1, vis.y, vis.w.saturating_sub(2), 2),
+                    ACCENT_BLUE,
+                );
+            }
+            b.add_target(hit, action);
+        };
 
-    // 1. Project Document Icon Card (x = 4..48) -> opens floating PROJECT modal
-    let doc_vis = RectI16::new(4, card_y, 44, card_h);
+    // 1. Project card
+    let doc_vis = RectI16::new(8, card_y, 44, card_h);
     let doc_active = ui.project_popup_open || snap.context_sheet.open;
-    b.fill_rounded(doc_vis, 4, if doc_active { BG_CARD_SEL } else { SURFACE_2 });
-    b.stroke_rounded(
+    draw_ctx_card(
+        b,
         doc_vis,
-        4,
-        1,
-        if doc_active {
-            ACCENT_BLUE
-        } else {
-            BORDER_HAIRLINE
-        },
+        RectI16::new(8, hit_y, 44, hit_h),
+        doc_active,
+        UiMsg::OpenProjectPopup,
     );
     b.icon(
         UiIcon::Document,
-        RectI16::new(17, card_y + 6, 18, 18),
+        RectI16::new(21, card_y + 6, 18, 18),
         if doc_active {
             ACCENT_BLUE
         } else {
             TEXT_PRIMARY
         },
     );
-    b.add_target(RectI16::new(4, hit_y, 44, hit_h), UiMsg::OpenProjectPopup);
 
-    // 2. BPM Card (x = 52..152) -> opens floating BPM / QUANTIZE popup
-    let bpm_vis = RectI16::new(52, card_y, 100, card_h);
-    b.fill_rounded(
+    // 2. BPM card
+    let bpm_vis = RectI16::new(56, card_y, 96, card_h);
+    draw_ctx_card(
+        b,
         bpm_vis,
-        4,
-        if ui.bpm_popup_open {
-            BG_CARD_SEL
-        } else {
-            SURFACE_2
-        },
-    );
-    b.stroke_rounded(
-        bpm_vis,
-        4,
-        1,
-        if ui.bpm_popup_open {
-            ACCENT_BLUE
-        } else {
-            BORDER_HAIRLINE
-        },
+        RectI16::new(56, hit_y, 96, hit_h),
+        ui.bpm_popup_open,
+        UiMsg::OpenBpmPopup,
     );
     b.styled_text(
-        RectI16::new(54, card_y + 1, 96, 11),
+        RectI16::new(58, card_y + 1, 92, 11),
         "BPM",
         UiTextStyle::Caption,
         UiTextAlign::Center,
-        TEXT_MUTED,
+        TEXT_SECONDARY,
     );
     let bpm_whole = snap.bpm_x100 / 100;
     let bpm_frac = (snap.bpm_x100 % 100) / 10;
     b.styled_text(
-        RectI16::new(54, card_y + 11, 96, 18),
+        RectI16::new(58, card_y + 11, 92, 18),
         format!("{bpm_whole}.{bpm_frac}"),
         UiTextStyle::Value,
         UiTextAlign::Center,
         TEXT_PRIMARY,
     );
-    b.add_target(RectI16::new(52, hit_y, 100, hit_h), UiMsg::OpenBpmPopup);
 
-    // 3. BAR:BEAT:STEP Transport Card (x = 156..348) -> TogglePlay
-    let bbs_vis = RectI16::new(156, card_y, 192, card_h);
-    b.fill_rounded(bbs_vis, 4, SURFACE_2);
-    b.stroke_rounded(
+    // 3. BAR:BEAT:STEP transport card
+    let bbs_vis = RectI16::new(156, card_y, 184, card_h);
+    draw_ctx_card(
+        b,
         bbs_vis,
-        4,
-        1,
-        if snap.playing {
-            BORDER_STRONG
-        } else {
-            BORDER_HAIRLINE
-        },
+        RectI16::new(156, hit_y, 184, hit_h),
+        snap.playing,
+        UiMsg::TogglePlay,
     );
     b.styled_text(
-        RectI16::new(160, card_y + 1, 184, 11),
+        RectI16::new(160, card_y + 1, 176, 11),
         "BAR:BEAT:STEP",
         UiTextStyle::Caption,
         UiTextAlign::Center,
-        TEXT_MUTED,
+        TEXT_SECONDARY,
     );
     b.styled_text(
-        RectI16::new(160, card_y + 11, 184, 18),
+        RectI16::new(160, card_y + 11, 176, 18),
         format!(
             "{:03}:{:02}:{:02}",
             telemetry.bar, telemetry.beat, telemetry.step
         ),
         UiTextStyle::Value,
         UiTextAlign::Center,
-        ACCENT_GREEN,
+        if snap.playing {
+            ACCENT_GREEN
+        } else {
+            TEXT_PRIMARY
+        },
     );
-    b.add_target(RectI16::new(156, hit_y, 192, hit_h), UiMsg::TogglePlay);
 
-    // 4. Five primary navigation/status cards (MIXER, BUSES (19), XY FX, SONG, UTILITY)
+    // 4. Five nav/status cards (clean 8-card spacing)
     let xy_open =
         ui.xy_fx_open || ui.show_xy_fx || ui.xy_fx_view || ui.xy_fx_active || ui.xy_fx_screen;
     let nav_items: [(ScreenId, UiIcon, &str, u16); 5] = [
-        (ScreenId::Mixer, UiIcon::Mixer, "MIXER", 74),
-        (ScreenId::FxBuses, UiIcon::Fx, "BUSES (19)", 86),
-        (ScreenId::FxBuses, UiIcon::Fx, "XY FX", 72),
-        (ScreenId::Arranger, UiIcon::Song, "SONG", 72),
-        (ScreenId::Utility, UiIcon::Utility, "UTILITY", 80),
+        (ScreenId::Mixer, UiIcon::Mixer, "MIXER", 84),
+        (ScreenId::FxBuses, UiIcon::Fx, "BUSES (19)", 92),
+        (ScreenId::FxBuses, UiIcon::Fx, "XY FX", 78),
+        (ScreenId::Arranger, UiIcon::Song, "SONG", 78),
+        (ScreenId::Utility, UiIcon::Utility, "UTILITY", 86),
     ];
-    let nav_start: i16 = 352;
-    for (idx, (screen, icon, label, w)) in nav_items.iter().enumerate() {
-        let x = nav_start + (idx as i16) * 90;
-        let vis = RectI16::new(x, card_y, *w, card_h);
-        let active = if *label == "BUSES (19)" {
+    let mut x: i16 = 348;
+    for (screen, icon, label, w) in nav_items {
+        let vis = RectI16::new(x, card_y, w, card_h);
+        let active = if label == "BUSES (19)" {
             snap.active_screen == ScreenId::FxBuses && !xy_open
-        } else if *label == "XY FX" {
+        } else if label == "XY FX" {
             xy_open
         } else {
-            snap.active_screen == *screen
+            snap.active_screen == screen
         };
-        b.fill_rounded(vis, 4, if active { BG_CARD_SEL } else { SURFACE_2 });
-        b.stroke_rounded(
-            vis,
-            4,
-            1,
-            if active { ACCENT_BLUE } else { BORDER_HAIRLINE },
-        );
+        let target = if label == "XY FX" {
+            UiMsg::OpenXyFx
+        } else {
+            UiMsg::NavScreen(screen)
+        };
+        draw_ctx_card(b, vis, RectI16::new(x, hit_y, w, hit_h), active, target);
         b.icon(
-            *icon,
-            RectI16::new(x + (*w as i16 - 13) / 2, card_y + 3, 13, 13),
+            icon,
+            RectI16::new(x + (w as i16 - 13) / 2, card_y + 3, 13, 13),
             if active { ACCENT_BLUE } else { TEXT_PRIMARY },
         );
         b.styled_text(
             RectI16::new(x + 1, card_y + 17, w.saturating_sub(2), 12),
-            *label,
+            label,
             UiTextStyle::Caption,
             UiTextAlign::Center,
             if active { ACCENT_BLUE } else { TEXT_SECONDARY },
         );
-        let target = if *label == "XY FX" {
-            UiMsg::OpenXyFx
-        } else {
-            UiMsg::NavScreen(*screen)
-        };
-        b.add_target(RectI16::new(x, hit_y, *w, hit_h), target);
+        x += w as i16 + 4;
     }
 }
 
@@ -1516,6 +1501,7 @@ struct KnobDisplay {
     value_text: String,
     norm_01: f32,
     bipolar: bool,
+    #[allow(dead_code)]
     stepped_enum: bool,
     lockable: bool,
 }
@@ -2325,15 +2311,26 @@ fn footer_context_label(snap: &AppSnapshot, ui: &UiState) -> (String, ColorRgba8
 ///   big centered `Inter-Medium 18 px` `Value`, and sleek `2 px` `FooterSlider`!
 fn render_encoder_footer(b: &mut PlanBuilder, snap: &AppSnapshot, ui: &UiState) {
     // Top 14 px context rail (y = 416..430)
-    b.fill(RectI16::new(0, FOOTER_Y, SCREEN_W, 14), BG_CANVAS);
-    b.fill(RectI16::new(0, FOOTER_Y, SCREEN_W, 1), BORDER_HAIRLINE);
-    b.fill(RectI16::new(0, FOOTER_Y + 13, SCREEN_W, 1), SURFACE_3);
+    b.fill(RectI16::new(0, FOOTER_Y, SCREEN_W, 14), BG_FOOTER);
+    b.fill(RectI16::new(0, FOOTER_Y, SCREEN_W, 1), BORDER_STRONG);
+    b.fill(RectI16::new(0, FOOTER_Y + 13, SCREEN_W, 1), BORDER_HAIRLINE);
 
-    let (_ctx_label, rail_accent) = footer_context_label(snap, ui);
-    b.fill(RectI16::new(0, FOOTER_Y + 1, 3, 12), rail_accent);
+    let (_ctx_label, _rail_accent) = footer_context_label(snap, ui);
+    let owner_pill = RectI16::new(4, FOOTER_Y + 2, 118, 10);
+    b.fill_rounded(owner_pill, 2, SURFACE_2);
+    b.stroke_rounded(owner_pill, 2, 1, BORDER_HAIRLINE);
+    b.fill(
+        RectI16::new(owner_pill.x, owner_pill.y, 3, owner_pill.h),
+        ACCENT_BLUE,
+    );
     b.styled_text(
-        RectI16::new(10, FOOTER_Y + 1, 520, 12),
-        format!("{}  ·  K1–K6", ui.footer_breadcrumb()),
+        RectI16::new(
+            owner_pill.x + 7,
+            FOOTER_Y + 1,
+            owner_pill.w.saturating_sub(10),
+            12,
+        ),
+        ui.footer_breadcrumb(),
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_PRIMARY,
@@ -2343,20 +2340,20 @@ fn render_encoder_footer(b: &mut PlanBuilder, snap: &AppSnapshot, ui: &UiState) 
     } else {
         let r_idx = snap.focus.focused_rack.index();
         format!(
-            "R{:02} · P{:02}",
+            "R{:02} · P{:02} · K1–K6",
             r_idx + 1,
             snap.racks[r_idx].active_pattern + 1
         )
     };
     b.styled_text(
-        RectI16::new(540, FOOTER_Y + 1, 252, 12),
+        RectI16::new(130, FOOTER_Y + 1, 662, 12),
         right_hint,
         UiTextStyle::Caption,
         UiTextAlign::Right,
         if snap.shift_held {
             ACCENT_AMBER
         } else {
-            TEXT_MUTED
+            TEXT_SECONDARY
         },
     );
 
@@ -2366,14 +2363,24 @@ fn render_encoder_footer(b: &mut PlanBuilder, snap: &AppSnapshot, ui: &UiState) 
     b.fill(RectI16::new(0, strip_y, SCREEN_W, strip_h), BG_FOOTER);
 
     let knobs = dynamic_footer_knobs(snap, ui);
-    let col_w: u16 = 132;
-    let pitch: i16 = 133;
-    let start_x: i16 = 2;
+    let col_w: u16 = 130;
+    let start_x: i16 = 10;
 
     for (idx, kd) in knobs.iter().enumerate() {
-        let x = start_x + (idx as i16) * pitch;
-        if idx > 0 {
-            b.fill(RectI16::new(x - 1, strip_y + 5, 1, strip_h - 10), SURFACE_3);
+        let x = start_x + (idx as i16) * 130;
+        let sep_x = match idx {
+            1 => 140,
+            2 => 270,
+            3 => 400,
+            4 => 530,
+            5 => 660,
+            _ => -1,
+        };
+        if sep_x >= 0 {
+            b.fill(
+                RectI16::new(sep_x, strip_y + 4, 1, strip_h - 8),
+                BORDER_STRONG,
+            );
         }
 
         let title = if snap.shift_held {
@@ -2382,62 +2389,53 @@ fn render_encoder_footer(b: &mut PlanBuilder, snap: &AppSnapshot, ui: &UiState) 
             kd.label.clone()
         };
 
-        // Row 1 (y = 432..443): tiny 4 px coral #FE6270 dot (when lockable) + centered Caption
-        let has_dot = kd.lockable && !snap.shift_held;
-        let label_rect = if has_dot {
-            RectI16::new(x + 10, strip_y + 2, col_w - 14, 12)
-        } else {
-            RectI16::new(x + 6, strip_y + 2, col_w - 12, 12)
-        };
-        if has_dot {
-            let est_w: i16 = title
-                .chars()
-                .map(|c| match c {
-                    ' ' | '.' | ':' | 'I' | '1' => 4i16,
-                    'M' | 'W' => 9i16,
-                    _ => 7i16,
-                })
-                .sum::<i16>()
-                .min((label_rect.w as i16).saturating_sub(2));
-            let text_left = label_rect.x + (label_rect.w as i16 - est_w) / 2;
-            let dot_x = (text_left - 8).max(x + 4);
-            b.fill_rounded(RectI16::new(dot_x, strip_y + 6, 4, 4), 2, ACCENT_MOD);
-        }
         b.styled_text(
-            label_rect,
+            RectI16::new(x + 4, strip_y + 2, col_w - 8, 12),
             title,
             UiTextStyle::Caption,
             UiTextAlign::Center,
             if snap.shift_held {
                 ACCENT_AMBER
             } else {
-                TEXT_SECONDARY
+                TEXT_PRIMARY
             },
         );
 
-        // Row 2 (y = 444..466): big crisp centered Value (Inter-Medium 18 px #E8ECF2)
         b.styled_text(
-            RectI16::new(x + 4, strip_y + 13, col_w - 8, 22),
+            RectI16::new(x + 4, strip_y + 14, col_w - 8, 20),
             kd.value_text.clone(),
             UiTextStyle::Value,
             UiTextAlign::Center,
-            TEXT_PRIMARY,
+            if snap.shift_held {
+                ACCENT_AMBER
+            } else {
+                TEXT_PRIMARY
+            },
         );
 
-        // Row 3 (y = 468..476): sleek 2 px FooterSlider (bipolar tick or < ── > enum chevrons)
-        let slider_rect = RectI16::new(x + 16, strip_y + 38, col_w - 32, 8);
-        let active_col = if snap.shift_held {
+        let track_x = x + 25;
+        let track_y = strip_y + 38;
+        let track_w: u16 = 80;
+        let track_h: u16 = 2;
+        let norm = if kd.norm_01.is_finite() {
+            kd.norm_01.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let active_color = if !kd.lockable {
+            ACCENT_MOD
+        } else if snap.shift_held {
             ACCENT_AMBER
         } else {
             TEXT_SECONDARY
         };
         b.footer_slider(
-            slider_rect,
-            kd.norm_01,
+            RectI16::new(track_x, track_y, track_w, track_h),
+            norm,
             kd.bipolar,
             kd.stepped_enum,
-            active_col,
-            BORDER_HAIRLINE,
+            active_color,
+            BORDER_STRONG,
         );
 
         b.add_target(
@@ -2446,7 +2444,6 @@ fn render_encoder_footer(b: &mut PlanBuilder, snap: &AppSnapshot, ui: &UiState) 
         );
     }
 }
-
 fn build_lamp_frame(snap: &AppSnapshot) -> LampFrame {
     let mut frame = LampFrame::new();
     frame.dimmer = snap.config.led_dimmer.clamp(1, 4);
