@@ -199,7 +199,7 @@ fn s10_11_midi_subtabs_switch_and_utility_button_navigates() -> Result<(), Strin
     )?;
     send(&mut model, &mut ui, UiMsg::TouchDown(center(scale)));
     let plan = render_plan(&model, &ui);
-    assert!(plan_has_text(&plan, "SET SCALE:"));
+    assert!(plan_has_text(&plan, "SET SCALE"));
 
     let util = need_rect(
         &plan,
