@@ -1451,7 +1451,7 @@ fn render_global_header(
         b,
         bbs_vis,
         RectI16::new(155, hit_y, 130, hit_h),
-        snap.playing,
+        false,
         UiMsg::TogglePlay,
     );
     b.styled_text(
@@ -2267,27 +2267,15 @@ fn render_encoder_footer(b: &mut PlanBuilder, snap: &AppSnapshot, ui: &UiState) 
     );
 
     // right hint
-    let right_hint = if snap.shift_held {
-        "TAP COLUMN TO RESET".to_owned()
-    } else {
-        let r_idx = snap.focus.focused_rack.index();
-        format!(
-            "R{:02} · P{:02} · K1–K6",
-            r_idx + 1,
-            snap.racks[r_idx].active_pattern + 1
-        )
-    };
-    b.styled_text(
-        RectI16::new(155, FOOTER_Y + 1, 637, 10),
-        right_hint,
-        UiTextStyle::Caption,
-        UiTextAlign::Right,
-        if snap.shift_held {
-            ACCENT_AMBER
-        } else {
-            TEXT_SECONDARY
-        },
-    );
+    if snap.shift_held {
+        b.styled_text(
+            RectI16::new(155, FOOTER_Y + 1, 637, 10),
+            "TAP COLUMN TO RESET",
+            UiTextStyle::Caption,
+            UiTextAlign::Right,
+            ACCENT_AMBER,
+        );
+    }
 
     // hline y=432 #2A313D
     b.fill(RectI16::new(0, FOOTER_Y + 12, SCREEN_W, 1), BORDER_HAIRLINE);
@@ -2303,17 +2291,6 @@ fn render_encoder_footer(b: &mut PlanBuilder, snap: &AppSnapshot, ui: &UiState) 
 
     for (idx, kd) in knobs.iter().enumerate() {
         let x = start_x + (idx as i16) * 130;
-        let sep_x = match idx {
-            1 => 140,
-            2 => 270,
-            3 => 400,
-            4 => 530,
-            5 => 660,
-            _ => -1,
-        };
-        if sep_x >= 0 {
-            b.fill(RectI16::new(sep_x, 435, 1, 43), BORDER_STRONG);
-        }
 
         let title = if snap.shift_held {
             format!("RST {}", kd.label)
@@ -2321,22 +2298,32 @@ fn render_encoder_footer(b: &mut PlanBuilder, snap: &AppSnapshot, ui: &UiState) 
             kd.label.clone()
         };
 
+        let approx_w = ((title.len() as i16) * 6).min(col_w as i16 - 24);
+        let dot_x = x + (col_w as i16 - approx_w) / 2 - 8;
+        b.fill(
+            RectI16::new(dot_x.max(x + 4), 439, 4, 4),
+            if snap.shift_held {
+                ACCENT_AMBER
+            } else {
+                ACCENT_MOD
+            },
+        );
         b.styled_text(
-            RectI16::new(x + 4, 435, col_w - 8, 12),
+            RectI16::new(x + 8, 435, col_w - 16, 12),
             title,
             UiTextStyle::Caption,
             UiTextAlign::Center,
             if snap.shift_held {
                 ACCENT_AMBER
             } else {
-                TEXT_PRIMARY
+                TEXT_SECONDARY
             },
         );
 
         b.styled_text(
-            RectI16::new(x + 4, 447, col_w - 8, 20),
+            RectI16::new(x + 4, 446, col_w - 8, 22),
             kd.value_text.clone(),
-            UiTextStyle::Value,
+            UiTextStyle::Display,
             UiTextAlign::Center,
             if snap.shift_held {
                 ACCENT_AMBER
@@ -2346,7 +2333,7 @@ fn render_encoder_footer(b: &mut PlanBuilder, snap: &AppSnapshot, ui: &UiState) 
         );
 
         let track_x = x + 25;
-        let track_y: i16 = 467;
+        let track_y: i16 = FOOTER_Y + 52;
         let track_w: u16 = 80;
         let track_h: u16 = 2;
         let norm = if kd.norm_01.is_finite() {
