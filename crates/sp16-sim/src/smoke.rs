@@ -328,6 +328,7 @@ pub fn render_parity_suite(out_dir: &Path) -> Result<ParitySuiteReport, String> 
         &mut ui,
         UiMsg::SetHomeViewMode(HomeViewMode::DualSplit),
     );
+    model.dispatch(Command::SetPadMode(PadMode::RackSelect));
     let p = view_ui(&model.snapshot(), &tel, &ui);
     verify_plan_invariants(&p, true)?;
     png_files.push(render_parity_png("home-global.png", &p, out_dir)?);
@@ -337,6 +338,7 @@ pub fn render_parity_suite(out_dir: &Path) -> Result<ParitySuiteReport, String> 
         &mut ui,
         UiMsg::SelectMiniRack(RackId::from_const(3)),
     );
+    model.dispatch(Command::SetPadMode(PadMode::TrackTrigger));
     let p = view_ui(&model.snapshot(), &tel, &ui);
     verify_plan_invariants(&p, true)?;
     png_files.push(render_parity_png("home-rack-focused.png", &p, out_dir)?);
