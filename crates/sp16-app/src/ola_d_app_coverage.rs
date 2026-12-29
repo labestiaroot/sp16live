@@ -807,3 +807,54 @@ fn telemetry_snapshot_defaults_and_status_default() {
     assert!(std::hint::black_box(DEFAULT_MAX_FILE_BYTES) >= 1024);
     assert!(std::hint::black_box(DEFAULT_MAX_FILES) >= 1);
 }
+
+#[test]
+fn ola_d_app_wav_usb_lifecycle_and_telemetry_edges() {
+    let dir = temp_dir("app_edges");
+
+    // 1. parse_wav_header malformed edge cases
+    assert!(parse_wav_header(&[]).is_err());
+    assert!(parse_wav_header(b"NOTARIFFHEADER_AT_ALL_012345678901234567890123456789").is_err());
+    let mut bad_wave = [0u8; 44];
+    bad_wave[0..4].copy_from_slice(b"RIFF");
+    bad_wave[8..12].copy_from_slice(b"XXXX");
+    assert!(parse_wav_header(&bad_wave).is_err());
+
+    // Valid WAV header with 0 channels / 0 sample rate rejected
+    let mut bad_fmt = [0u8; 44];
+    bad_fmt[0..4].copy_from_slice(b"RIFF");
+    bad_fmt[4..8].copy_from_slice(&36u32.to_le_bytes());
+    bad_fmt[8..12].copy_from_slice(b"WAVE");
+    bad_fmt[12..16].copy_from_slice(b"fmt ");
+    bad_fmt[16..20].copy_from_slice(&16u32.to_le_bytes());
+    bad_fmt[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    bad_fmt[22..24].copy_from_slice(&0u16.to_le_bytes()); // 0 channels
+    bad_fmt[36..40].copy_from_slice(b"data");
+    assert!(parse_wav_header(&bad_fmt).is_err());
+
+    // 2. probe_audio_header_file missing & malformed files
+    let missing = dir.join("missing.wav");
+    assert!(probe_audio_header_file(&missing).is_none());
+    let corrupt = dir.join("corrupt.wav");
+    fs::write(&corrupt, b"junk").unwrap();
+    assert!(probe_audio_header_file(&corrupt).is_none());
+    let valid_wav = dir.join("ok.wav");
+    write_wav_pcm16(&valid_wav, 44_100, 2, &[100, -100, 200, -200, 300, -300]);
+    let hdr = probe_audio_header_file(&valid_wav).expect("valid wav probe");
+    assert_eq!(hdr.sample_rate_hz, 44_100);
+    assert_eq!(hdr.channels, 2);
+
+    // 3. StandbyHandoff::from_receipt_path
+    let receipt = dir.join("standby.receipt");
+    let handoff = StandbyHandoff::from_receipt_path(receipt.clone());
+    assert_eq!(handoff.receipt_path, Some(receipt));
+
+    // 4. TelemetrySnapshot forbidden path rejection
+    let snap = TelemetrySnapshot::default();
+    let forbidden_mtd = PathBuf::from(concat!("/dev/", "mtdblock0"));
+    assert!(snap.write_snapshot_atomic(&forbidden_mtd).is_err());
+    let forbidden_mmc = PathBuf::from(concat!("/dev/", "mmcblk0"));
+    assert!(snap.write_snapshot_atomic(&forbidden_mmc).is_err());
+
+    let _ = fs::remove_dir_all(dir);
+}

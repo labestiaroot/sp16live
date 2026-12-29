@@ -1791,3 +1791,54 @@ fn handle_ui_effects_covers_offline_render_success_export_failure_and_exit() {
     let _ = std::fs::remove_dir_all(&base);
     let _ = std::fs::remove_dir_all(&fail_base);
 }
+
+#[test]
+fn ola_d_live_helpers_net_midi_backlight_and_capture_coverage() {
+    // 1. rawmidi_port_is_din classification (no-filename, non-midi name, missing /proc/asound)
+    assert!(!rawmidi_port_is_din(Path::new("/")));
+    assert!(!rawmidi_port_is_din(Path::new("/dev/snd/notmidi")));
+    assert!(!rawmidi_port_is_din(Path::new("/dev/snd/midiC99D0")));
+
+    // 2. parse_proc_net_route_netmask: exact match, subnet match, non-matching iface, malformed lines
+    let route_table = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+eth0\t0000FEA9\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
+wlan0\t00000000\t0100000A\t0003\t0\t0\t0\t00000000\t0\t0\t0
+eth0\tBADHEX\t00000000\t0001\t0\t0\t0\t0000FFFF
+";
+    let mask = parse_proc_net_route_netmask(route_table, "eth0", [169, 254, 16, 16]);
+    assert_eq!(mask, Some([255, 255, 0, 0]));
+    assert_eq!(
+        parse_proc_net_route_netmask(route_table, "eth9", [169, 254, 16, 16]),
+        None
+    );
+
+    // 3. discover_eth0_netmask fallback & resolve_default_data_dir
+    let netmask = discover_eth0_netmask([169, 254, 16, 16]);
+    assert_ne!(netmask, [0, 0, 0, 0]);
+    let data_dir = resolve_default_data_dir();
+    assert!(!data_dir.as_os_str().is_empty());
+
+    // 4. apply_backlight_gracefully (safe no-op on host without /sys/class/backlight/pwm-backlight*)
+    apply_backlight_gracefully(2);
+
+    // 5. save_capture_png: valid 800x480 RGBA frame + invalid buffer length error
+    let dir = std::env::temp_dir().join(format!("sp16_live_capture_png_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let rgba = vec![0x22u8; 800 * 480 * 4];
+    let saved = save_capture_png(&dir, "test_frame.png", &rgba).expect("save 800x480 png");
+    assert!(saved.exists());
+    assert!(std::fs::metadata(&saved).expect("meta").len() > 64);
+    assert!(save_capture_png(&dir, "bad.png", &[0u8; 16]).is_err());
+
+    // 6. rescan_rawmidi_ports on host (safe empty/non-crashing scan)
+    let mut ports = Vec::new();
+    rescan_rawmidi_ports(&mut ports);
+
+    // 7. telemetry_log::read_proc_rss_kb & TelemetryChannel::default
+    let rss = crate::telemetry_log::read_proc_rss_kb();
+    assert!(rss > 0);
+    let _ch = crate::telemetry_log::TelemetryChannel::default();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

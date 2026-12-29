@@ -1476,3 +1476,158 @@ fn neon_ffi_wrappers_cover_empty_odd_parity_and_dirty_buffers() {
     assert_eq!(w0, 1);
     assert!(approx(single[0], ramp5[2], 2e-3));
 }
+
+#[test]
+fn flagship_fx_and_mod_matrix_remaining_api_coverage() {
+    use sp16_core::{RackId, TrackId};
+    use sp16_dsp::{
+        AutoFilterFx, BeatRepeatFx, DelayBuffer, DelayMode, FlangerFx, FxParams, FxProcessor,
+        ModDest, ModMatrixGrid, ModSlot, ModSlotKind, ModSource, PhaserFx, StockDelayFx,
+        TempoDivision, TrackModMatrix, UtilityFx,
+    };
+
+    // 1. BeatRepeatFx: process_block + process_block_with_buffer + set_repeat_active + visual_snapshot
+    let mut br = BeatRepeatFx::default();
+    br.set_params(FxParams([0.95, 0.5, 0.6, 0.4, 0.3, 0.8]));
+    br.set_repeat_active(true);
+    let mut l = [0.0f32; BLOCK_FRAMES];
+    let mut r = [0.0f32; BLOCK_FRAMES];
+    for i in 0..BLOCK_FRAMES {
+        l[i] = ((i as f32) * 0.25).sin() * 0.6;
+        r[i] = ((i as f32) * 0.25).cos() * 0.5;
+    }
+    for _ in 0..24 {
+        let mut bl = l;
+        let mut br_buf = r;
+        br.process_block(&mut bl, &mut br_buf);
+        assert_clean(&bl);
+        assert_clean(&br_buf);
+    }
+    let spawned = std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let mut br_ext = BeatRepeatFx::default();
+            br_ext.set_params(FxParams([0.95, 0.5, 0.6, 0.4, 0.3, 0.8]));
+            br_ext.set_repeat_active(true);
+            let mut ext_buf = Box::new(DelayBuffer::new());
+            for _ in 0..16 {
+                let mut bl = l;
+                let mut br_buf = r;
+                br_ext.process_block_with_buffer(&mut bl, &mut br_buf, &mut ext_buf);
+                assert_clean(&bl);
+                assert_clean(&br_buf);
+            }
+        });
+    assert!(spawned.is_ok());
+    if let Ok(handle) = spawned {
+        assert!(handle.join().is_ok());
+    }
+    br.set_repeat_active(false);
+    // Tail decay to sleeping
+    for _ in 0..40 {
+        let mut zl = [0.0f32; BLOCK_FRAMES];
+        let mut zr = [0.0f32; BLOCK_FRAMES];
+        br.process_block(&mut zl, &mut zr);
+    }
+    let _ = br.visual_snapshot();
+
+    // 2. AutoFilterFx: set_envelope_times_ms, set_tempo_sync, visual_snapshot
+    let mut af = AutoFilterFx::default();
+    af.set_envelope_times_ms(5.0, 120.0);
+    af.set_tempo_sync(false, 120.0, TempoDivision::Quarter);
+    assert!(!af.is_tempo_sync());
+    af.set_tempo_sync(true, 132.0, TempoDivision::EighthDotted);
+    assert!(af.is_tempo_sync());
+    af.set_tempo_sync(false, 132.0, TempoDivision::Quarter);
+    assert!(!af.is_tempo_sync());
+    let mut afl = l;
+    let mut afr = r;
+    af.process_block(&mut afl, &mut afr);
+    assert_clean(&afl);
+    let _ = af.visual_snapshot();
+
+    // 3. FlangerFx, PhaserFx, UtilityFx defaults + visual_snapshot
+    let mut fl = FlangerFx::default();
+    fl.set_knee_gain(0.5);
+    let mut fll = l;
+    let mut flr = r;
+    fl.process_block(&mut fll, &mut flr);
+    assert_clean(&fll);
+    let _ = fl.visual_snapshot();
+
+    let mut ph = PhaserFx::default();
+    let mut phl = l;
+    let mut phr = r;
+    ph.process_block(&mut phl, &mut phr);
+    assert_clean(&phl);
+    let _ = ph.visual_snapshot();
+
+    let mut ut = UtilityFx::default();
+    let mut utl = l;
+    let mut utr = r;
+    ut.process_block(&mut utl, &mut utr);
+    assert_clean(&utl);
+    let _ = ut.visual_snapshot();
+
+    // 4. StockDelayFx::set_delay_mode across modes
+    let mut sd = StockDelayFx::default();
+    for mode in [DelayMode::Digital, DelayMode::Tape] {
+        sd.set_delay_mode(mode);
+        let mut dl = l;
+        let mut dr = r;
+        sd.process_block(&mut dl, &mut dr);
+        assert_clean(&dl);
+        assert_clean(&dr);
+    }
+
+    // 5. ModMatrixGrid, TrackModMatrix::evaluate_array, Offset + Override across all ModDest variants
+    let mut grid = ModMatrixGrid::default();
+    let r0 = RackId::from_const(0);
+    let t0 = TrackId::from_const(0);
+    assert!(grid.set_slot_with_kind(
+        r0,
+        t0,
+        0,
+        ModSource::Lfo1,
+        ModDest::Cutoff,
+        0.5,
+        true,
+        ModSlotKind::Offset,
+    ));
+    let slot_desc = ModSlot {
+        source: ModSource::Velocity,
+        dest: ModDest::Pan,
+        depth: -0.25,
+        enabled: true,
+        kind: ModSlotKind::Offset,
+    };
+    assert!(grid.set_slot_entry(r0, t0, 1, slot_desc));
+    grid.clear_slot(r0, t0, 1);
+
+    let all_dests = [
+        ModDest::Pitch,
+        ModDest::Cutoff,
+        ModDest::Resonance,
+        ModDest::Level,
+        ModDest::Pan,
+        ModDest::SendA,
+        ModDest::SendB,
+        ModDest::FxParam(0),
+        ModDest::FxParam(5),
+    ];
+    let src_vals = [0.5f32; ModSource::COUNT];
+    for &dest in &all_dests {
+        let mut tm = TrackModMatrix::default();
+        assert!(tm.set_slot_with_kind(0, ModSource::Lfo1, dest, 0.4, true, ModSlotKind::Offset));
+        assert!(tm.set_slot_with_kind(
+            1,
+            ModSource::Velocity,
+            dest,
+            0.5,
+            true,
+            ModSlotKind::Override,
+        ));
+        let eval = tm.evaluate_array(&src_vals);
+        assert!(eval.get(dest).is_finite());
+    }
+}
