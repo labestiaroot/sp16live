@@ -1310,3 +1310,265 @@ fn ola_f_surface_panel_midi_mutant_killers() {
         }
     );
 }
+
+#[test]
+fn ola_f_core_surface_midi_panel_deep_mutant_killers() {
+    use sp16_core::focus::PadMode;
+    use sp16_core::hardware::DimLevel;
+    use sp16_core::lamp_rules::LampSchedule;
+    use sp16_core::midi::{
+        elapsed_us_wrap_safe, DinBudget, MidiMessage, MidiSynthProfile, MidiTrackTxGen,
+        NrpnAssembler, StaleMidiFilter, MIDI_STALE_DROP_US,
+    };
+    use sp16_core::panel::{
+        crc16_x25, PadEvent, PadVelocityTracker, PanelRxFrame, PanelTxFrame, PowerKeyDebouncer,
+        PowerKeyEvent, PAD_CONTACT_ON_THRESHOLD, PAD_HIT_THRESHOLD, PAD_RELEASE_THRESHOLD,
+        PAD_VELOCITY_CEILING, PAD_VELOCITY_FLOOR,
+    };
+    use sp16_core::surface::{EncoderAccel, PadModeHoldState, StepDebounce, TrackLengthAnchor};
+
+    // --- surface.rs: StepDebounce exact debounce boundary ---
+    let mut sd = StepDebounce::new();
+    assert_eq!(sd.feed(1, 5), 1);
+    assert_eq!(sd.stable_pressed_mask(), 1);
+    assert_eq!(sd.feed(0, 14), 0);
+    assert_eq!(sd.stable_pressed_mask(), 1);
+    assert_eq!(sd.feed(0, 15), 1);
+    assert_eq!(sd.stable_pressed_mask(), 0);
+
+    // --- surface.rs: TrackLengthAnchor anchor/bar math ---
+    let mut a = TrackLengthAnchor::new(2, 5);
+    assert_eq!(a.len(), 4);
+    assert!(!a.is_empty());
+    a.set_start(10);
+    assert_eq!(a.start, 5);
+    assert_eq!(a.end, 5);
+    a.set_end(3, 10);
+    assert_eq!(a.end, 5);
+    a.set_end(7, 6);
+    assert_eq!(a.end, 6);
+    assert!(TrackLengthAnchor::new(5, 2).is_empty());
+
+    // --- surface.rs: PadModeHoldState press/hold/release transitions ---
+    let mut pm = PadModeHoldState::new(PadMode::TrackTrigger);
+    assert_eq!(pm.active(), PadMode::TrackTrigger);
+    assert_eq!(pm.previous(), PadMode::TrackTrigger);
+    assert!(!pm.is_engaged());
+    pm.press(PadMode::Mute);
+    assert_eq!(pm.active(), PadMode::TrackTrigger);
+    pm.tick(299);
+    assert!(!pm.is_engaged());
+    assert_eq!(pm.active(), PadMode::TrackTrigger);
+    pm.tick(1);
+    assert!(pm.is_engaged());
+    assert_eq!(pm.active(), PadMode::Mute);
+    assert_eq!(pm.release(PadMode::Mute), PadMode::TrackTrigger);
+    assert_eq!(pm.active(), PadMode::TrackTrigger);
+
+    let mut pm2 = PadModeHoldState::new(PadMode::TrackTrigger);
+    pm2.press(PadMode::Mute);
+    pm2.tick(100);
+    assert!(!pm2.is_engaged());
+    assert_eq!(pm2.release(PadMode::Mute), PadMode::Mute);
+    assert_eq!(pm2.active(), PadMode::Mute);
+
+    // --- surface.rs: EncoderAccel exact step acceleration + reversal reset ---
+    let mut enc = EncoderAccel::new();
+    assert_eq!(enc.accelerate(1, 100, 64), 1);
+    assert_eq!(enc.accelerate(1, 110, 64), 1);
+    assert_eq!(enc.accelerate(1, 120, 64), 2);
+    assert_eq!(enc.accelerate(-1, 125, 64), -1);
+    assert_eq!(EncoderAccel::max_multiplier_for_steps(8), 1);
+    assert_eq!(EncoderAccel::max_multiplier_for_steps(32), 2);
+    assert_eq!(EncoderAccel::max_multiplier_for_steps(128), 4);
+    assert_eq!(EncoderAccel::max_multiplier_for_steps(512), 8);
+
+    // --- lamp_rules.rs: LampSchedule min_gap / heartbeat / standby resend ---
+    let mut lamp = LampSchedule::with_timings(10, 250);
+    assert!(lamp.should_send(0));
+    lamp.record_sent(0);
+    lamp.mark_dirty();
+    assert!(!lamp.should_send(9));
+    assert!(lamp.should_send(10));
+    lamp.record_sent(10);
+    assert!(!lamp.should_send(259));
+    assert!(lamp.should_send(260));
+    lamp.record_sent(260);
+    lamp.standby_resend();
+    assert!(lamp.should_send(260));
+
+    // --- midi.rs: StaleMidiFilter exact 50_000us boundary + wrap-safe ordering ---
+    assert_eq!(MIDI_STALE_DROP_US, 50_000);
+    let msg_cc = MidiMessage::ControlChange {
+        ch: 0,
+        cc: 1,
+        val: 2,
+    };
+    let mut f1 = StaleMidiFilter::new();
+    assert!(f1.filter_timestamped(msg_cc, 0, 50_000).is_some());
+    let mut f2 = StaleMidiFilter::new();
+    assert!(f2.filter_timestamped(msg_cc, 0, 50_001).is_none());
+    assert_eq!(f2.dropped_count(), 1);
+    let mut f3 = StaleMidiFilter::new();
+    assert!(f3.filter(MidiMessage::Clock, 0, 100_000).is_some());
+    // monotonic ts clamp
+    let mut f4 = StaleMidiFilter::new();
+    assert_eq!(f4.filter_timestamped(msg_cc, 100, 100).unwrap().1, 100);
+    assert_eq!(f4.filter_timestamped(msg_cc, 50, 100).unwrap().1, 100);
+    // wrap-safe helpers
+    assert_eq!(elapsed_us_wrap_safe(u64::MAX - 5, 4), 10);
+    assert_eq!(elapsed_us_wrap_safe(5, 0), 0);
+
+    // --- midi.rs: DinBudget byte pacing math ---
+    let mut b = DinBudget::new(96);
+    b.reset(1000);
+    assert!(b.try_consume(1000, 10));
+    assert_eq!(b.debt_bytes(), 10);
+    assert_eq!(b.pre_roll_us(100), 4480);
+    b.tick(1320);
+    assert_eq!(b.debt_bytes(), 9);
+    let mut b2 = DinBudget::default();
+    b2.reset(0);
+    assert!(b2.try_consume(0, 96));
+    assert!(!b2.try_consume(0, 1));
+
+    // --- midi.rs: NrpnAssembler 14-bit MSB/LSB assembly + stale drop ---
+    let mut asm = NrpnAssembler::new();
+    assert_eq!(asm.feed_cc(0, 99, 0x7F), None);
+    assert_eq!(asm.feed_cc(0, 98, 0x7F), None);
+    assert_eq!(asm.feed_cc(0, 6, 0x7F), None);
+    let got = asm.feed_cc(0, 38, 0x7F).unwrap();
+    assert_eq!(got.param, 0x3FFF);
+    assert_eq!(got.value, 0x3FFF);
+    // stale value drop
+    assert_eq!(asm.feed_cc(0, 38, 5), None);
+    assert_eq!(asm.feed_cc(0, 99, 5), None);
+    assert_eq!(asm.feed_cc(0, 98, 6), None);
+    assert_eq!(asm.feed_cc(0, 38, 7), None);
+
+    // --- midi.rs: MidiTrackTxGen note-on/cc/program/pitchbend clamping ---
+    let gen = MidiTrackTxGen::new(MidiSynthProfile::Generic, 3);
+    let mut out = [MidiMessage::Clock; MidiTrackTxGen::MAX_MSGS];
+    let n0 = gen.encode_chord_note_on(&[0xBC, 0xC0, 67, 72], 2, 0x93, &mut out);
+    assert_eq!(n0, 2);
+    assert_eq!(
+        out[0],
+        MidiMessage::NoteOn {
+            ch: 3,
+            note: 60,
+            vel: 127
+        }
+    );
+    assert_eq!(
+        out[1],
+        MidiMessage::NoteOn {
+            ch: 3,
+            note: 64,
+            vel: 127
+        }
+    );
+    let ncc = gen.encode_bank_cc(1, 0x93, &mut out);
+    assert_eq!(ncc, 1);
+    assert_eq!(
+        out[0],
+        MidiMessage::ControlChange {
+            ch: 3,
+            cc: 74,
+            val: 0x13
+        }
+    );
+    let np = gen.encode_program_preamble(0x90, 0x91, 0x92, &mut out);
+    assert_eq!(np, 1);
+    assert_eq!(
+        out[0],
+        MidiMessage::ProgramChange {
+            ch: 3,
+            program: 0x12
+        }
+    );
+    let npb = gen.encode_pitch_bend(9000, &mut out);
+    assert_eq!(npb, 1);
+    assert_eq!(
+        out[0],
+        MidiMessage::PitchBend {
+            channel: 3,
+            value: 8191
+        }
+    );
+    let npb2 = gen.encode_pitch_bend(-9000, &mut out);
+    assert_eq!(npb2, 1);
+    assert_eq!(
+        out[0],
+        MidiMessage::PitchBend {
+            channel: 3,
+            value: -8192
+        }
+    );
+
+    // --- panel.rs: PanelTxFrame brightness/dim/CRC-16/X-25 ---
+    let mut tx = PanelTxFrame::new_hard_mute();
+    tx.set_pad_rgb(0, [200, 10, 20]);
+    tx.set_dimmer(DimLevel::clamped(0));
+    let sealed = tx.seal();
+    assert_eq!(sealed[49], 74);
+    assert_eq!(sealed[50], 10);
+    assert_eq!(sealed[51], 20);
+    assert_eq!(sealed[110], 1);
+    assert_eq!(sealed[119], 0xAA);
+    let crc = crc16_x25(&sealed[..124]);
+    assert_eq!(sealed[124], (crc & 0xFF) as u8);
+    assert_eq!(sealed[125], (crc >> 8) as u8);
+
+    // --- panel.rs: PadVelocityTracker hysteresis & 3ms spike rejection ---
+    let mut trk = PadVelocityTracker::new();
+    // spike rejection: hit then immediate release within peak-hold window
+    assert!(trk
+        .update_pad(0, PAD_HIT_THRESHOLD, PAD_CONTACT_ON_THRESHOLD)
+        .is_none());
+    assert!(trk.update_pad(0, 0, 0).is_none());
+    assert!(!trk.is_held(0));
+    // sustained hit emits NoteOn
+    trk.reset();
+    assert!(trk.update_pad(0, 500, 200).is_none());
+    let ev = trk.update_pad(0, 500, 200).unwrap();
+    assert!(matches!(ev, PadEvent::NoteOn { .. }));
+    // drain blanking
+    for _ in 0..6 {
+        trk.update_pad(0, 500, 200);
+    }
+    // small aftertouch change (< hysteresis) -> no event
+    assert!(trk.update_pad(0, 505, 200).is_none());
+    // large change -> aftertouch event
+    let at = trk.update_pad(0, 600, 200).unwrap();
+    assert!(matches!(at, PadEvent::Aftertouch { pressure: 83, .. }));
+    // velocity mapping boundaries
+    assert_eq!(
+        PadVelocityTracker::pressure_to_velocity(PAD_VELOCITY_FLOOR),
+        16
+    );
+    assert_eq!(
+        PadVelocityTracker::pressure_to_velocity(PAD_VELOCITY_CEILING),
+        127
+    );
+    assert_eq!(
+        PadVelocityTracker::pressure_to_aftertouch(PAD_RELEASE_THRESHOLD),
+        0
+    );
+    assert_eq!(
+        PadVelocityTracker::pressure_to_aftertouch(PAD_VELOCITY_CEILING),
+        127
+    );
+
+    // --- panel.rs: PowerKey debounce exact 50ms boundary (17 frames) ---
+    let mut pk = PowerKeyDebouncer::new();
+    let rx_idle = PanelRxFrame::parse(&make_rx(false)).unwrap();
+    pk.update(&rx_idle, PANEL_TICK_MS);
+    let rx_press = PanelRxFrame::parse(&make_rx(true)).unwrap();
+    for _ in 0..16 {
+        assert_eq!(pk.update(&rx_press, PANEL_TICK_MS), PowerKeyEvent::None);
+    }
+    assert_eq!(
+        pk.update(&rx_press, PANEL_TICK_MS),
+        PowerKeyEvent::DebouncedPress
+    );
+}
