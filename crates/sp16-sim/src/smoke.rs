@@ -97,18 +97,46 @@ fn render_parity_png(filename: &str, plan: &RenderPlan, out_dir: &Path) -> Resul
 }
 
 fn sample_parity_telemetry(model: &AppModel) -> sp16_ui::TelemetrySnapshot {
-    let mut tel = sp16_ui::TelemetrySnapshot::from_snapshot(&model.snapshot());
+    let snap = model.snapshot();
+    let focused_rack = &snap.racks[snap.focus.focused_rack.index()];
+    let mut tel = sp16_ui::TelemetrySnapshot::from_snapshot(&snap);
     for (i, v) in tel.rack_vu.iter_mut().enumerate() {
-        *v = (28 + ((i * 17 + 9) % 56)) as u8;
+        if i < 6 {
+            *v = (28 + ((i * 17 + 9) % 56)) as u8;
+        } else {
+            *v = 0;
+        }
     }
     for (i, v) in tel.rack_vu_r.iter_mut().enumerate() {
-        *v = (22 + ((i * 13 + 5) % 52)) as u8;
+        if i < 6 {
+            *v = (22 + ((i * 13 + 5) % 52)) as u8;
+        } else {
+            *v = 0;
+        }
     }
     for (i, v) in tel.track_vu.iter_mut().enumerate() {
-        *v = (24 + ((i * 19 + 7) % 64)) as u8;
+        if focused_rack
+            .tracks
+            .get(i)
+            .map(|t| t.sample_id.is_some())
+            .unwrap_or(false)
+        {
+            *v = (24 + ((i * 19 + 7) % 64)) as u8;
+        } else {
+            *v = 0;
+        }
     }
     for (i, v) in tel.track_vu_r.iter_mut().enumerate() {
-        *v = (18 + ((i * 11 + 3) % 58)) as u8;
+        if focused_rack
+            .tracks
+            .get(i)
+            .map(|t| t.sample_id.is_some())
+            .unwrap_or(false)
+        {
+            *v = (18 + ((i * 11 + 3) % 58)) as u8;
+        } else {
+            *v = 0;
+        }
     }
     tel.master_vu = 74;
     tel.master_vu_r = 69;
@@ -122,8 +150,8 @@ fn sample_parity_telemetry(model: &AppModel) -> sp16_ui::TelemetrySnapshot {
     tel.ram_used_mib = 412;
     tel.ram_budget_mib = 832;
     tel.bar = 1;
-    tel.beat = 2;
-    tel.step = 3;
+    tel.beat = 4;
+    tel.step = 4;
     tel.playhead_step = 6;
     for (i, s) in tel.eq_spectrum.iter_mut().enumerate() {
         let v = (i as f32 * 0.19).sin() * 0.35 + 0.45;
@@ -159,53 +187,77 @@ pub fn render_parity_suite(out_dir: &Path) -> Result<ParitySuiteReport, String> 
     let t1 = TrackId::from_const(0);
 
     // Seed a realistic project state for representative renders.
-    model.dispatch(Command::SetBpmX100(12_600));
+    model.dispatch(Command::SetBpmX100(12_800));
     model.dispatch(Command::TogglePlay);
-    let names = [
-        "KICK 909",
-        "SNARE 808",
-        "CLAP",
-        "HAT C",
-        "HAT O",
-        "RIM",
-        "TOM",
-        "PERC",
-        "BASS",
-        "LEAD",
-        "PAD",
-        "VOX",
-        "FX",
-        "STAB",
-        "CHORD",
-        "DRONE",
-    ];
-    for (idx, name) in names.iter().enumerate() {
+    // Rename the six active racks; R07..R16 stay default empty racks.
+    let rack_names = ["KICK", "PERC", "BASS", "ACID", "PADS", "FX VOX"];
+    for (idx, name) in rack_names.iter().enumerate() {
         let rack = RackId::clamped(idx as u8);
-        let track = TrackId::from_const(0);
-        model.dispatch(Command::SetTrackSample {
+        model.dispatch(Command::SetRackName {
             rack,
-            track,
-            sample_id: Some(format!(
-                "kits/{}.wav",
-                name.to_ascii_lowercase().replace(' ', "_")
-            )),
-        });
-        model.dispatch(Command::SelectRack(rack));
-        model.dispatch(Command::TrackVolume {
-            rack,
-            track,
-            volume: (1.0 - (idx as f32) * 0.08).clamp(0.0, 2.0),
+            name: (*name).to_owned(),
         });
     }
+
+    // R01 (KICK): load samples only on tracks 0..3 (3 tracks + 13 empty).
+    let r1_tracks = [
+        "kits/Kick Main.wav",
+        "kits/Kick Rumble.wav",
+        "kits/Sub Thump.wav",
+    ];
+    for (t, sample) in r1_tracks.iter().enumerate() {
+        let track = TrackId::clamped(t as u8);
+        model.dispatch(Command::SetTrackSample {
+            rack: r1,
+            track,
+            sample_id: Some((*sample).to_owned()),
+        });
+        model.dispatch(Command::TrackVolume {
+            rack: r1,
+            track,
+            volume: 1.0,
+        });
+    }
+
+    // R02..R06: load 2-4 tracks each.
+    let rack_samples: [&[&str]; 5] = [
+        &[
+            "kits/Snare 808.wav",
+            "kits/Clap.wav",
+            "kits/Rim.wav",
+            "kits/Tom.wav",
+        ],
+        &["kits/Hat C.wav", "kits/Hat O.wav", "kits/Perc.wav"],
+        &[
+            "kits/Bass.wav",
+            "kits/Lead.wav",
+            "kits/Stab.wav",
+            "kits/Chord.wav",
+        ],
+        &["kits/Pad.wav", "kits/Vox.wav"],
+        &["kits/Fx.wav", "kits/Stab.wav", "kits/Drone.wav"],
+    ];
+    for (ri, samples) in rack_samples.iter().enumerate() {
+        let rack = RackId::clamped((ri + 1) as u8);
+        for (t, sample) in samples.iter().enumerate() {
+            let track = TrackId::clamped(t as u8);
+            model.dispatch(Command::SetTrackSample {
+                rack,
+                track,
+                sample_id: Some((*sample).to_owned()),
+            });
+            model.dispatch(Command::TrackVolume {
+                rack,
+                track,
+                volume: 1.0,
+            });
+        }
+    }
+
     model.dispatch(Command::SelectRack(r1));
     model.dispatch(Command::SelectTrack(t1));
     for t in 0..16u8 {
         let track = TrackId::clamped(t);
-        model.dispatch(Command::SetTrackSample {
-            rack: r1,
-            track,
-            sample_id: Some(format!("drums/track_{:02}.wav", t + 1)),
-        });
         model.dispatch(Command::TrackVolume {
             rack: r1,
             track,
