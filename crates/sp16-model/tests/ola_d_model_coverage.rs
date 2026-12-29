@@ -8784,3 +8784,185 @@ fn ola_d_store_dispatch_undo_redo_exhaustive_variants() {
 
     let _ = (r0, r1, t0, t1, m);
 }
+
+#[test]
+fn ola_d_bundle_and_pioneer_prj_edge_coverage() {
+    let root = temp_dir("ola_d_edge");
+    fs::create_dir_all(&root).unwrap();
+
+    // --- bundle: invalid project names / missing source ---
+    let base_bundle = root.join("Base.sixteen");
+    fs_1g()
+        .save_bundle(&populated_model(), &base_bundle)
+        .unwrap();
+    assert!(rename_project_bundle(&root, "Base", "../evil").is_err());
+    assert!(rename_project_bundle(&root, "Base", "Base").is_err());
+    assert!(rename_project_bundle(&root, "nope", "New").is_err());
+    assert!(duplicate_project_bundle(&root, "Base", "Base").is_err());
+    assert!(duplicate_project_bundle(&root, "nope", "X").is_err());
+    let dup = duplicate_project_bundle(&root, "Base", "Dup").unwrap();
+    assert!(dup.is_dir());
+    assert!(duplicate_project_bundle(&root, "Base", "Dup").is_err());
+    assert!(delete_project_bundle(&root, "nope").is_err());
+    let trashed = delete_project_bundle(&root, "Dup").unwrap();
+    assert!(trashed.starts_with(root.join(".trash")));
+    assert!(!root.join("Dup.sixteen").exists());
+
+    // --- bundle: corrupted / missing manifest / scene ---
+    let corr = root.join("Corr.sixteen");
+    fs_1g().save_bundle(&populated_model(), &corr).unwrap();
+    fs::write(corr.join("manifest.cbor"), b"\xff\xff\xff").unwrap();
+    assert!(AtomicFs::load_bundle(&corr).is_err());
+
+    let miss = root.join("Miss.sixteen");
+    fs_1g().save_bundle(&populated_model(), &miss).unwrap();
+    fs::remove_file(miss.join("scene-02.cbor")).unwrap();
+    assert!(matches!(
+        AtomicFs::load_bundle(&miss),
+        Err(BundleError::MissingFile(_))
+    ));
+
+    // --- bundle: checksum mismatch ---
+    let chk = root.join("Chk.sixteen");
+    fs_1g().save_bundle(&populated_model(), &chk).unwrap();
+    fs::write(chk.join("scene-01.cbor"), b"tampered").unwrap();
+    assert!(AtomicFs::load_bundle(&chk).is_err());
+
+    // --- bundle: unsupported schema version ---
+    let uns = root.join("Unsup.sixteen");
+    fs_1g().save_bundle(&populated_model(), &uns).unwrap();
+    let manifest_path = uns.join("manifest.cbor");
+    let raw = fs::read(&manifest_path).unwrap();
+    let mut val = decode_cbor(&raw).unwrap();
+    if let CborValue::Map(entries) = &mut val {
+        for (k, v) in entries.iter_mut() {
+            if k.as_text() == Some("format_version") {
+                *v = CborValue::Unsigned(99);
+            }
+        }
+    }
+    fs::write(&manifest_path, encode_cbor(&val).unwrap()).unwrap();
+    assert!(matches!(
+        AtomicFs::load_bundle(&uns),
+        Err(BundleError::UnsupportedFormatVersion(99))
+    ));
+
+    // --- bundle: orphan WAL cleanup ---
+    let wal = root.join("Wal.sixteen");
+    fs_1g().save_bundle(&populated_model(), &wal).unwrap();
+    fs::create_dir_all(root.join("Wal.sixteen.staging")).unwrap();
+    let rep = AtomicFs::recover(&wal).unwrap();
+    assert!(!rep.orphan_paths.is_empty() || rep.outcome != RecoveryOutcome::NoAction);
+
+    // --- bundle: carry-over of existing samples/plugins/source dirs ---
+    let carry = root.join("Carry.sixteen");
+    fs_1g().save_bundle(&populated_model(), &carry).unwrap();
+    fs::create_dir_all(carry.join("samples")).unwrap();
+    fs::write(carry.join("samples/a.wav"), b"RIFF").unwrap();
+    fs::create_dir_all(carry.join("plugins")).unwrap();
+    fs::write(carry.join("plugins/s.bin"), b"\x01").unwrap();
+    fs::create_dir_all(carry.join("source")).unwrap();
+    fs::write(carry.join("source/n.txt"), b"note").unwrap();
+    fs_1g().save_bundle(&populated_model(), &carry).unwrap();
+    assert!(carry.join("samples/a.wav").exists());
+    assert!(carry.join("plugins/s.bin").exists());
+    assert!(carry.join("source/n.txt").exists());
+
+    let listed = list_project_bundles(&root).unwrap();
+    assert!(!listed.is_empty());
+
+    // --- pioneer_prj: malformed bytes / inflate cap ---
+    assert!(decode_pioneer_binary_prj(b"garbage", PRJ_MAX_INFLATE_BYTES).is_err());
+    let big = vec![0u8; PRJ_MAX_INFLATE_BYTES + 1];
+    assert!(matches!(
+        decode_pioneer_binary_prj(&big, PRJ_MAX_INFLATE_BYTES),
+        Err(sp16_model::PrjError::InflateCapExceeded { .. })
+    ));
+    assert!(sp16_model::decode_pioneer_package_bytes(b"not-a-zip", PRJ_MAX_INFLATE_BYTES).is_err());
+    assert!(sp16_model::decode_pioneer_sp16_zip_bytes(b"\x00\x00", PRJ_MAX_INFLATE_BYTES).is_err());
+
+    // --- pioneer_prj: out-of-range clamping via ValueTree ---
+    let mut node = ValueTreeNode::new("ProjectData");
+    node.set_prop("versionNo", VtVar::Int(3));
+    node.set_prop("name", VtVar::String("EdgePRJ".to_owned()));
+    node.set_prop("projectBpm", VtVar::Double(999.0));
+    node.set_prop("swingRate", VtVar::Int(200));
+    let mut step = ValueTreeNode::new("Step");
+    step.set_prop("index", VtVar::Int(0));
+    step.set_prop("active", VtVar::Bool(true));
+    step.set_prop("velocity", VtVar::Int(500));
+    step.set_prop("pitch", VtVar::Int(100));
+    let mut pat = ValueTreeNode::new("PatternData0");
+    pat.set_prop("length", VtVar::Int(24));
+    pat.add_child(step);
+    let mut trk = ValueTreeNode::new("TrackData0");
+    trk.set_prop("name", VtVar::String("T".to_owned()));
+    trk.set_prop("volume", VtVar::Int(200));
+    trk.set_prop("pan", VtVar::Int(200));
+    trk.set_prop("patternLength", VtVar::Int(100));
+    trk.add_child(pat);
+    let mut scene = ValueTreeNode::new("SceneData0");
+    scene.set_prop("name", VtVar::String("S".to_owned()));
+    scene.set_prop("volume", VtVar::Double(5.0));
+    scene.add_child(trk);
+    node.add_child(scene);
+    let raw = encode_value_tree(&node).unwrap();
+    let model = decode_pioneer_binary_prj(&raw, PRJ_MAX_INFLATE_BYTES).unwrap();
+    assert_eq!(model.project_name(), "EdgePRJ");
+    assert_eq!(model.bpm_x100(), sp16_model::MAX_BPM_X100);
+    assert_eq!(model.swing_pct(), sp16_model::MAX_SWING_PCT);
+    let st = model
+        .track(RackId::ZERO, TrackId::ZERO)
+        .pattern(0)
+        .unwrap()
+        .steps[0];
+    assert!(st.velocity <= 127);
+    assert!(st.pitch >= -24 && st.pitch <= 24);
+
+    // --- pioneer_prj: compat warning generation ---
+    let mut m2 = model;
+    m2.dispatch(Command::SetLaunchMode(sp16_model::LaunchMode::Concurrent));
+    m2.dispatch(Command::AssignFxSlot {
+        target: sp16_model::FxSlotTarget::Master { slot: 0 },
+        descriptor: FxDescriptorId::STUDIO_EQ,
+    });
+    let (bytes, report) = sp16_model::encode_pioneer_binary_prj(&m2).unwrap();
+    assert!(!report.warnings.is_empty());
+    assert!(!report.is_lossless());
+    let _ = bytes;
+
+    // --- pioneer_prj: stage lock blocks export ---
+    m2.dispatch(Command::SetStageLock(true));
+    assert!(sp16_model::export_pioneer_binary_prj(&m2, &root.join("out.prj")).is_err());
+
+    // --- pioneer_prj: unknown tags/attrs ignored ---
+    let mut node2 = ValueTreeNode::new("ProjectData");
+    node2.set_prop("versionNo", VtVar::Int(3));
+    node2.set_prop("unknownAttr", VtVar::Int(42));
+    let mut unknown_child = ValueTreeNode::new("UnknownTag");
+    unknown_child.set_prop("foo", VtVar::Int(1));
+    node2.add_child(unknown_child);
+    let raw2 = encode_value_tree(&node2).unwrap();
+    let m3 = decode_pioneer_binary_prj(&raw2, PRJ_MAX_INFLATE_BYTES).unwrap();
+    assert_eq!(m3.project_name(), sp16_model::DEFAULT_PROJECT_NAME);
+
+    // --- pioneer_prj: missing track/scene entries -> defaults, no panic ---
+    let mut empty = ValueTreeNode::new("ProjectData");
+    empty.set_prop("versionNo", VtVar::Int(3));
+    let raw_empty = encode_value_tree(&empty).unwrap();
+    let m4 = decode_pioneer_binary_prj(&raw_empty, PRJ_MAX_INFLATE_BYTES).unwrap();
+    assert_eq!(m4.racks().len(), RACK_COUNT);
+
+    // --- pioneer_prj: unsupported version number ---
+    let mut badv = ValueTreeNode::new("ProjectData");
+    badv.set_prop("versionNo", VtVar::Int(99));
+    let raw_bad = encode_value_tree(&badv).unwrap();
+    assert!(decode_pioneer_binary_prj(&raw_bad, PRJ_MAX_INFLATE_BYTES).is_err());
+
+    // --- pioneer_prj: invalid root tag ---
+    let badtag = ValueTreeNode::new("NotAProject");
+    let raw_tag = encode_value_tree(&badtag).unwrap();
+    assert!(decode_pioneer_binary_prj(&raw_tag, PRJ_MAX_INFLATE_BYTES).is_err());
+
+    let _ = fs::remove_dir_all(&root);
+}

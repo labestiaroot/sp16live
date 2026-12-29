@@ -502,3 +502,134 @@ fn ola_d_sim_invariants_and_nav_coverage() {
     assert_eq!(rep3.soak_blocks, Some(4));
     let _ = fs::remove_dir_all(&dir2);
 }
+
+#[test]
+fn ola_d_sim_m1_m2_m3_w3_and_smoke_error_edges_coverage() -> Result<(), String> {
+    use sp16_audio::commands::RtTelemetry;
+    use sp16_audio::router::BlockOutput;
+    use sp16_core::ScreenId;
+    use sp16_model::AppModel;
+    use sp16_ui::{view, UiMsg};
+
+    assert!(crate::m1::is_strictly_clean_f32(0.0));
+    assert!(crate::m1::is_strictly_clean_f32(1.0));
+    assert!(!crate::m1::is_strictly_clean_f32(f32::NAN));
+    assert!(!crate::m1::is_strictly_clean_f32(f32::INFINITY));
+    assert!(!crate::m1::is_strictly_clean_f32(f32::from_bits(1)));
+
+    let mut block = BlockOutput::silent();
+    assert!(crate::m1::check_block_output_clean(&block, "silent").is_ok());
+    block.main_l[0] = f32::NAN;
+    assert!(crate::m1::check_block_output_clean(&block, "nan").is_err());
+
+    let sine = crate::m1::make_sine_sample(440.0, 64, 0.5, 8);
+    assert_eq!(sine.len(), 64);
+    assert!(sine.iter().all(|v| v.is_finite()));
+
+    let mut dst = Vec::with_capacity(128);
+    let silent = BlockOutput::silent();
+    crate::m1::append_block_main_stereo(&silent, &mut dst);
+    assert_eq!(dst.len(), 128);
+
+    let model = AppModel::new();
+    let plan = view(&model.snapshot());
+    let _ = crate::m1::plan_contains_text(&plan, "SP16");
+    let _ = crate::m1::find_hit_center(&plan, UiMsg::NavScreen(ScreenId::Home), "home");
+
+    let rt = RtTelemetry::default();
+    let snap = crate::m1::telemetry_from_rt(&rt);
+    assert_eq!(snap.dsp_load_pct, 0);
+
+    let dir = temp_dir("m1helpers");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mono = crate::m1::make_sine_sample(440.0, 256, 0.5, 16);
+    let mut interleaved = Vec::with_capacity(mono.len() * 2);
+    for &s in &mono {
+        interleaved.push(s);
+        interleaved.push(s);
+    }
+    let art = crate::m1::write_and_verify_wav(&dir, "helper.wav", &interleaved, 0.1)?;
+    assert_eq!(art.filename, "helper.wav");
+    assert!(art.path.is_file());
+
+    let cdir = temp_dir("cleanup");
+    std::fs::create_dir_all(&cdir).map_err(|e| e.to_string())?;
+    std::fs::write(cdir.join("bundle"), b"x").map_err(|e| e.to_string())?;
+    std::fs::write(cdir.join("bundle.wav"), b"x").map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(cdir.join("bundle.dir")).map_err(|e| e.to_string())?;
+    crate::m1::cleanup_bundle_artifacts(&cdir, "bundle");
+    assert!(!cdir.join("bundle").exists());
+    assert!(!cdir.join("bundle.wav").exists());
+    assert!(!cdir.join("bundle.dir").exists());
+
+    let workflows: Vec<crate::WorkflowRecord> = Vec::new();
+    let pngs: Vec<String> = Vec::new();
+    let wavs: Vec<crate::WavArtifactReport> = Vec::new();
+    let report = crate::m1::write_w2g_report_json(
+        &dir,
+        crate::WorkflowScope::M1,
+        &workflows,
+        &pngs,
+        &wavs,
+        None,
+        None,
+    )?;
+    assert!(report.is_file());
+    let text = std::fs::read_to_string(&report).map_err(|e| e.to_string())?;
+    assert!(text.contains("\"status\": \"PASS\""));
+
+    let _ = std::fs::remove_dir_all(&cdir);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(crate::encode_wav_stereo_f32(0, &[0.0, 0.0]).is_err());
+    assert!(crate::encode_wav_stereo_f32(44_100, &[]).is_err());
+    assert!(crate::encode_wav_stereo_f32(44_100, &[0.0]).is_err());
+    assert!(crate::encode_wav_stereo_f32(u32::MAX, &[0.0, 0.0]).is_err());
+    assert!(crate::verify_wav_stereo_pcm16(&[0u8; 10], 44_100, 1).is_err());
+
+    let bad_parent = temp_dir("wavbad");
+    std::fs::write(&bad_parent, b"x").map_err(|e| e.to_string())?;
+    let bad_path = bad_parent.join("out.wav");
+    assert!(crate::write_wav_stereo_f32(&bad_path, 44_100, &[0.0, 0.0]).is_err());
+    let _ = std::fs::remove_file(&bad_parent);
+
+    assert!(crate::smoke::verify_png_bytes(b"short", "short").is_err());
+    let mut bad_sig = vec![0u8; 64];
+    bad_sig[0..8].copy_from_slice(b"NOTAPNG!");
+    assert!(crate::smoke::verify_png_bytes(&bad_sig, "bad_sig").is_err());
+
+    let mut plan2 = plan.clone();
+    plan2.hit_targets.clear();
+    assert!(crate::smoke::verify_plan_invariants(&plan2, true).is_err());
+    let mut plan3 = plan.clone();
+    plan3.lamp_frame.dimmer = 0;
+    assert!(crate::smoke::verify_plan_invariants(&plan3, true).is_err());
+    assert!(crate::smoke::verify_plan_invariants(&plan, false).is_err());
+
+    assert!(!crate::smoke::default_out_dir().as_os_str().is_empty());
+
+    assert!(crate::parse_cli_args(vec!["--nope".to_owned()]).is_err());
+    assert!(
+        crate::parse_cli_args(vec!["--headless-smoke".to_owned(), "--wf=bad".to_owned()]).is_err()
+    );
+    assert!(crate::parse_cli_args(vec!["--out-dir".to_owned()]).is_err());
+    assert!(crate::parse_cli_args(vec!["--render-parity-suite".to_owned()]).is_err());
+    assert!(crate::parse_soak_blocks("0").is_err());
+    assert!(crate::parse_soak_blocks("abc").is_err());
+    crate::print_usage();
+
+    assert_eq!(crate::REQUIRED_M2_PNGS.len(), 7);
+    assert_eq!(crate::REQUIRED_M2_WAVS.len(), 3);
+    assert_eq!(crate::REQUIRED_M3_PNGS.len(), 2);
+    assert_eq!(crate::REQUIRED_M3_WAVS.len(), 1);
+    assert_eq!(crate::REQUIRED_W3_PNGS.len(), 8);
+    assert_eq!(crate::REQUIRED_W3_WAVS.len(), 2);
+    assert_eq!(crate::WorkflowScope::M2.as_str(), "m2");
+    assert_eq!(crate::WorkflowScope::M3.as_str(), "m3");
+    assert_eq!(crate::WorkflowScope::W3.as_str(), "w3");
+    assert!(crate::WorkflowScope::M2.includes_m2());
+    assert!(crate::WorkflowScope::M3.includes_m3());
+    assert!(crate::WorkflowScope::W3.includes_w3());
+
+    Ok(())
+}

@@ -3390,3 +3390,383 @@ fn ola_d_engine_voice_and_bus_matrix_coverage() {
 
     let _ = engine.drain_retired();
 }
+
+#[test]
+fn ola_d_audio_engine_clap_abi_and_voice_edge_coverage() {
+    use sp16_audio::{
+        scan_clap_directory, ClapFaultMode, ClapFaultyPlugin, ClapGainFx, ClapHostPool,
+        ClapParamInfo, ClapProcessor, ClapRemoteControlsPage, ClapSlotRuntime, ClapSynthOsc,
+        ClapVersion, GlobalVoicePool, RtCommand, SampleBank, SampleBuffer, SliceRegion,
+        StretchMode, VoiceRegionTriggerParams, VoiceTriggerParams,
+    };
+    use sp16_core::{PatternId, RackId, SendBusId, StepIdx, TrackId, XyFxParams, XyFxTarget};
+    use sp16_dsp::{AhdsrParams, PlaybackMode, SamplerQuality, SvfMode, BLOCK_FRAMES};
+    use sp16_seq::{ChordType, LaunchQuantize, PatternLaunchScope, ScaleKind};
+
+    // ---- Engine: broad RtCommand variant sweep ----
+    let mut engine = sp16_audio::AudioEngine::new();
+    let rack = RackId::from_const(0);
+    let track = TrackId::from_const(0);
+    let sample: Vec<f32> = (0..512)
+        .map(|i| (2.0 * std::f32::consts::PI * 220.0 * (i as f32) / 44_100.0).sin() * 0.35)
+        .collect();
+    engine
+        .load_track_sample_mono(rack, track, &sample)
+        .expect("load sample");
+
+    engine.apply_command(RtCommand::SetBpmX100(12_800));
+    engine.apply_command(RtCommand::Play);
+    engine.apply_command(RtCommand::SetMasterGain { gain: 0.8 });
+    engine.apply_command(RtCommand::SetCueGain { gain: 0.7 });
+    engine.apply_command(RtCommand::SetCueMixGain { gain: 0.5 });
+    engine.apply_command(RtCommand::SetTrackSolo {
+        rack,
+        track,
+        solo: true,
+    });
+    engine.apply_command(RtCommand::SetTrackMute {
+        rack,
+        track,
+        muted: false,
+    });
+    engine.apply_command(RtCommand::SetTrackChokeGroup {
+        rack,
+        track,
+        group: 2,
+    });
+    engine.apply_command(RtCommand::SetTrackOutputRoute {
+        rack,
+        track,
+        route: sp16_audio::OutputRoute::Out34,
+    });
+    engine.apply_command(RtCommand::SetTrackEnv {
+        rack,
+        track,
+        params: AhdsrParams::new(1, 2, 3, 0.5, 4),
+    });
+    engine.apply_command(RtCommand::SetTrackFilter {
+        rack,
+        track,
+        mode: SvfMode::LowPass,
+        cutoff_hz: 1_200.0,
+        resonance: 0.3,
+    });
+    engine.apply_command(RtCommand::SetTrackPlaybackMode {
+        rack,
+        track,
+        mode: PlaybackMode::Loop,
+    });
+    engine.apply_command(RtCommand::SetTrackPitch {
+        rack,
+        track,
+        semitones: 2.0,
+        fine_cents: 10.0,
+    });
+    engine.apply_command(RtCommand::SetTrackSampleSlot {
+        rack,
+        track,
+        sample_slot: Some(0),
+    });
+    engine.apply_command(RtCommand::SetTrackRegion {
+        rack,
+        track,
+        region: SliceRegion::new(0, 256, 0),
+    });
+    engine.apply_command(RtCommand::SetTrackSamplerQuality {
+        rack,
+        track,
+        quality: SamplerQuality::Sinc16,
+    });
+    engine.apply_command(RtCommand::SetTrackStretch {
+        rack,
+        track,
+        mode: StretchMode::Wsola,
+        ratio: 1.25,
+    });
+    engine.apply_command(RtCommand::SetTrackTouchStrip {
+        rack,
+        track,
+        value: 0.5,
+    });
+    engine.apply_command(RtCommand::SetTrackAftertouch {
+        rack,
+        track,
+        pressure: 0.75,
+    });
+    engine.apply_command(RtCommand::SetXyFx(XyFxParams {
+        touch: true,
+        target: XyFxTarget::Rack(0),
+        track_mask: 1,
+        ..XyFxParams::default()
+    }));
+    engine.apply_command(RtCommand::TriggerTrack {
+        rack,
+        track,
+        velocity: 100,
+        pitch_semitones: 5,
+        sample_offset: 2,
+    });
+    engine.apply_command(RtCommand::ReleaseTrack { rack, track });
+
+    // Arranger transport / BPM / swing / quantize
+    engine.apply_command(RtCommand::SetArrangerLoop(true));
+    engine.apply_command(RtCommand::SetScale {
+        kind: ScaleKind::Major,
+        root: 0,
+        octave_shift: 0,
+        chord: ChordType::Triad,
+        inversion: 0,
+    });
+    engine.apply_command(RtCommand::SetPatternLength {
+        rack,
+        track,
+        length_steps: 16,
+    });
+    engine.apply_command(RtCommand::SetPatternSwing {
+        rack,
+        track,
+        swing_pct: 60,
+    });
+    engine.apply_command(RtCommand::ToggleStep {
+        rack,
+        track,
+        step: StepIdx::from_const(0),
+    });
+    engine.apply_command(RtCommand::QueuePatternLaunch {
+        scope: PatternLaunchScope::Track(rack, track),
+        pattern: PatternId::from_const(0),
+        quantize: LaunchQuantize::Beat,
+    });
+    engine.apply_command(RtCommand::SetSongPosition { beats_16th: 4 });
+    engine.apply_command(RtCommand::Continue);
+
+    // Live sampler record/arm/commit
+    engine.apply_command(RtCommand::SetLiveSamplerSource(
+        sp16_audio::LiveSamplerSource::MasterResample,
+    ));
+    engine.apply_command(RtCommand::ArmLiveSamplerQuantized {
+        target_frames: Some(128),
+    });
+    engine.apply_command(RtCommand::StartLiveSamplerNow {
+        target_frames: Some(64),
+    });
+    engine.apply_command(RtCommand::StartLiveSamplerOverdub);
+    engine.apply_command(RtCommand::StopLiveSampler);
+
+    // Prophet-6 calibration ping/toggle
+    engine.apply_command(RtCommand::ClaimProphet6(sp16_audio::Prophet6Owner::Master));
+    engine.apply_command(RtCommand::SetProphet6Bypass(false));
+    engine.apply_command(RtCommand::SetProphet6Drive(0.4));
+    engine.apply_command(RtCommand::StartProphet6PingCal);
+    let _ = engine.calibrate_prophet6_ping(&[0.1f32; 64], &[0.1f32; 64], 4);
+    engine.apply_command(RtCommand::ReleaseProphet6);
+
+    // Rack mix & master mute via zero gain
+    engine.apply_command(RtCommand::SetRackGain { rack, gain: 0.9 });
+    engine.apply_command(RtCommand::SetRackPan { rack, pan: 0.1 });
+    engine.apply_command(RtCommand::SetRackSends {
+        rack,
+        send_a: 0.2,
+        send_b: 0.1,
+    });
+    engine.apply_command(RtCommand::SetSendPrePost {
+        send_a_post: false,
+        send_b_post: true,
+    });
+    engine.apply_command(RtCommand::SetSendReturnGain {
+        bus: SendBusId::new(0).expect("bus0"),
+        gain: 1.1,
+    });
+    engine.apply_command(RtCommand::SetRackSolo { rack, solo: false });
+    engine.apply_command(RtCommand::SetRackMute { rack, muted: true });
+    engine.apply_command(RtCommand::SetRackMute { rack, muted: false });
+    engine.apply_command(RtCommand::SetMasterGain { gain: 0.0 });
+
+    let out = engine.process_block();
+    assert!(out.main_l.iter().all(|s| s.is_finite()));
+    assert!(out.main_r.iter().all(|s| s.is_finite()));
+
+    // ---- clap_abi: constants, structs, query/modulation/flush/process edges ----
+    assert!(ClapVersion {
+        major: 1,
+        minor: 2,
+        revision: 2
+    }
+    .is_compatible());
+    let transport = sp16_audio::ClapEventTransport::default_120bpm();
+    assert_eq!(transport.tempo, 120.0);
+    let param_info = ClapParamInfo::zeroed();
+    assert_eq!(param_info.id, sp16_audio::clap_abi::CLAP_INVALID_ID);
+    let remote_page = ClapRemoteControlsPage::zeroed();
+    assert_eq!(
+        remote_page.param_ids[0],
+        sp16_audio::clap_abi::CLAP_INVALID_ID
+    );
+
+    let mut gain_fx = ClapGainFx::default();
+    gain_fx.set_trim_gain(1.25);
+    let mut state_bytes = Vec::new();
+    gain_fx.save_state(&mut state_bytes);
+    assert!(gain_fx.load_state(&state_bytes));
+    assert!(!gain_fx.load_state(&[]));
+
+    let mut rt_slot = ClapSlotRuntime::new(Box::new(ClapGainFx::default()));
+    let mut left = [0.25f32; BLOCK_FRAMES];
+    let mut right = [-0.25f32; BLOCK_FRAMES];
+    let outcome = rt_slot.process_block(&mut left, &mut right);
+    assert!(outcome.processed || outcome.dry_passthrough);
+    rt_slot.set_bypass(true);
+    let bypassed = rt_slot.process_block(&mut left, &mut right);
+    assert!(bypassed.dry_passthrough);
+    rt_slot.set_overrun_threshold_us(1);
+    let _ = rt_slot.process_block_with_elapsed_us(&mut left, &mut right, 100_000);
+
+    // state save/load edge via ClapSynthOsc
+    let mut synth = ClapSynthOsc::default();
+    synth.note_on(60, 0.8);
+    let mut synth_state = Vec::new();
+    synth.save_state(&mut synth_state);
+    synth.reset();
+    assert!(synth.load_state(&synth_state));
+    assert!(!synth.load_state(&[0u8; 3]));
+
+    // faulty plugin quarantine path
+    let mut faulty_slot = ClapSlotRuntime::new(Box::new(ClapFaultyPlugin::new(
+        "org.sp16.test.faulty",
+        ClapFaultMode::EmitNanEveryBlock,
+    )));
+    faulty_slot.process_block(&mut left, &mut right);
+
+    // scan empty dir
+    let dir = temp_dir("clap_abi_edge");
+    let scanned = scan_clap_directory(&dir);
+    let _ = scanned.len();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // ClapHostPool basic
+    let host_pool = ClapHostPool::new();
+    host_pool.reset_all();
+    assert_eq!(host_pool.pump_all_main_thread_callbacks(), 0);
+
+    // ---- voice: stealing, choke, slice/loop/reverse, NaN/zero guards ----
+    let mut voice_pool = GlobalVoicePool::new();
+    let vrack = RackId::ZERO;
+    let vtrack = TrackId::ZERO;
+    let params = VoiceTriggerParams {
+        rack: vrack,
+        track: vtrack,
+        sample_slot: 0,
+        sample_len: 64,
+        playback_mode: PlaybackMode::OneShot,
+        velocity: 0.8,
+        pitch_semitones: 0.0,
+        fine_cents: 0.0,
+        choke_group: 1,
+        env_params: AhdsrParams::new(0, 0, 0, 1.0, 8),
+        filter_mode: SvfMode::LowPass,
+        filter_cutoff_hz: 20_000.0,
+        filter_resonance: 0.0,
+        sample_offset: 0,
+    };
+
+    // choke group crossfade: second trigger chokes first
+    let a = voice_pool.trigger_voice(params, |_, _| false);
+    let b = voice_pool.trigger_voice(
+        VoiceTriggerParams {
+            choke_group: 1,
+            ..params
+        },
+        |_, _| false,
+    );
+    assert_eq!(b.choked_count, 1);
+    let _ = (a, b);
+
+    // loop / reverse / slice boundaries
+    let loop_params = VoiceRegionTriggerParams {
+        base: VoiceTriggerParams {
+            playback_mode: PlaybackMode::Loop,
+            ..params
+        },
+        region: SliceRegion::new(4, 32, 10),
+        quality: SamplerQuality::Hermite4,
+        stretch_mode: StretchMode::Off,
+        time_stretch_ratio: 1.0,
+        midi_note: 60,
+    };
+    let _ = voice_pool.trigger_voice_region(loop_params, |_, _| false);
+
+    let rev_params = VoiceRegionTriggerParams {
+        base: VoiceTriggerParams {
+            playback_mode: PlaybackMode::Reverse,
+            ..params
+        },
+        region: SliceRegion::new(0, 64, 0),
+        quality: SamplerQuality::Sinc16,
+        stretch_mode: StretchMode::Off,
+        time_stretch_ratio: 1.0,
+        midi_note: 62,
+    };
+    let _ = voice_pool.trigger_voice_region(rev_params, |_, _| false);
+
+    // pitch envelope variation
+    let pitch_params = VoiceTriggerParams {
+        pitch_semitones: 7.0,
+        fine_cents: 25.0,
+        env_params: AhdsrParams::new(4, 8, 16, 0.7, 12),
+        ..params
+    };
+    let _ = voice_pool.trigger_voice(pitch_params, |_, _| false);
+
+    // stealing priority: fill remaining voices then steal
+    for _ in 0..70 {
+        let _ = voice_pool.trigger_voice(params, |_, _| false);
+    }
+    assert!(voice_pool.steal_count() >= 1);
+
+    // zero-length sample guard
+    let mut bank = SampleBank::new();
+    bank.insert(0, SampleBuffer::from_mono(&[]));
+    let zv = VoiceTriggerParams {
+        sample_slot: 0,
+        sample_len: 0,
+        ..params
+    };
+    let zalloc = voice_pool.trigger_voice(zv, |_, _| false);
+    let mut l = [0.0f32; BLOCK_FRAMES];
+    let mut r = [0.0f32; BLOCK_FRAMES];
+    let rendered =
+        voice_pool.render_track_voices(vrack, vtrack, &bank, (&mut l, &mut r), (1.0, 1.0));
+    let _ = (zalloc, rendered);
+    assert!(l.iter().chain(r.iter()).all(|s| s.is_finite()));
+
+    // NaN sample guard (scrubbed to finite zeros)
+    bank.insert(
+        1,
+        SampleBuffer::from_mono(&[f32::NAN, f32::INFINITY, -0.5, 0.25]),
+    );
+    let nv = VoiceTriggerParams {
+        sample_slot: 1,
+        sample_len: 4,
+        ..params
+    };
+    let _ = voice_pool.trigger_voice(nv, |_, _| false);
+    let mut l2 = [0.0f32; BLOCK_FRAMES];
+    let mut r2 = [0.0f32; BLOCK_FRAMES];
+    let _ = voice_pool.render_track_voices(vrack, vtrack, &bank, (&mut l2, &mut r2), (1.0, 1.0));
+    assert!(l2.iter().chain(r2.iter()).all(|s| s.is_finite()));
+
+    // mono/legato retrigger proxy: release track then trigger
+    voice_pool.release_track(vrack, vtrack);
+    let _ = voice_pool.trigger_voice(params, |_, _| false);
+
+    // reset
+    voice_pool.reset_all_voices();
+    assert_eq!(voice_pool.active_voice_count(), 0);
+
+    // pack/unpack voice tag edge
+    let tag = sp16_audio::pack_voice_tag(63, 0x03FF_FFFF);
+    assert_eq!(sp16_audio::unpack_voice_tag(tag), Some((63, 0x03FF_FFFF)));
+    assert_eq!(sp16_audio::unpack_voice_tag(u32::MAX), None);
+
+    let _ = engine;
+}
