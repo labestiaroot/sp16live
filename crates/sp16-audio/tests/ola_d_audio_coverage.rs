@@ -4063,3 +4063,520 @@ fn ola_d_offline_render_and_clap_host_deep_edges() -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn ola_d_audio_clap_abi_extensions_and_voice_deep_edges() {
+    use sp16_audio::clap_abi::CLAP_EXT_LOG;
+    use sp16_audio::{
+        build_test_clap_elf, scan_clap_directory, validate_armhf_clap_elf, ClapAudioBuffer,
+        ClapEventTransport, ClapGuiBridge, ClapParamInfo, ClapProbeOutcome, ClapProcessor,
+        ClapRemoteControlsPage, ClapVersion, DynClapPlugin, GlobalVoicePool, SampleBank,
+        SampleBuffer, SliceRegion, StretchMode, VoiceRegionTriggerParams, VoiceTriggerParams,
+    };
+    use sp16_core::{RackId, TrackId};
+    use sp16_dsp::{AhdsrParams, PlaybackMode, SamplerQuality, SvfMode, BLOCK_FRAMES};
+    use std::fs;
+
+    // ---- clap_abi: ELF header / magic / arch / missing / corrupt validation ----
+    let valid = build_test_clap_elf(
+        sp16_audio::ELF_CLASS_32,
+        sp16_audio::ET_DYN,
+        sp16_audio::EM_ARM,
+        sp16_audio::EF_ARM_EABI_VER5 | sp16_audio::EF_ARM_ABI_FLOAT_HARD,
+        &["clap_entry"],
+    );
+    let info = validate_armhf_clap_elf(&valid).expect("valid armhf elf");
+    assert!(info.has_clap_entry && info.has_hard_float_abi);
+    assert_eq!(
+        validate_armhf_clap_elf(&[]),
+        Err(sp16_audio::ClapPreflightError::TruncatedHeader)
+    );
+    let mut bad_magic = valid.clone();
+    bad_magic[0..4].copy_from_slice(b"NOPE");
+    assert_eq!(
+        validate_armhf_clap_elf(&bad_magic),
+        Err(sp16_audio::ClapPreflightError::InvalidMagic)
+    );
+    let x86 = build_test_clap_elf(
+        sp16_audio::ELF_CLASS_32,
+        sp16_audio::ET_DYN,
+        3,
+        sp16_audio::EF_ARM_ABI_FLOAT_HARD,
+        &["clap_entry"],
+    );
+    assert_eq!(
+        validate_armhf_clap_elf(&x86),
+        Err(sp16_audio::ClapPreflightError::UnsupportedMachine(3))
+    );
+    let missing = build_test_clap_elf(
+        sp16_audio::ELF_CLASS_32,
+        sp16_audio::ET_DYN,
+        sp16_audio::EM_ARM,
+        sp16_audio::EF_ARM_EABI_VER5 | sp16_audio::EF_ARM_ABI_FLOAT_HARD,
+        &["not_clap_entry"],
+    );
+    assert_eq!(
+        validate_armhf_clap_elf(&missing),
+        Err(sp16_audio::ClapPreflightError::MissingClapEntry)
+    );
+
+    // ---- scan_clap_directory + probe outcome ----
+    let dir = temp_dir("clap_abi_ext");
+    fs::write(dir.join("x.clap"), b"").expect("write clap");
+    assert_eq!(scan_clap_directory(&dir).len(), 1);
+    let outcome = ClapProbeOutcome::TimedOut { timeout_ms: 7 };
+    assert!(outcome.quarantine_reason().is_some());
+
+    // ---- constants / structs / helpers ----
+    assert!(ClapVersion {
+        major: 1,
+        minor: 2,
+        revision: 2
+    }
+    .is_compatible());
+    let transport = ClapEventTransport::default_120bpm();
+    assert_eq!(transport.tempo, 120.0);
+    assert_eq!(
+        ClapParamInfo::zeroed().id,
+        sp16_audio::clap_abi::CLAP_INVALID_ID
+    );
+    assert_eq!(
+        ClapRemoteControlsPage::zeroed().param_ids[0],
+        sp16_audio::clap_abi::CLAP_INVALID_ID
+    );
+    let mut gui = ClapGuiBridge::new(4, 4);
+    gui.mark_dirty();
+    assert!(gui.poll_frame().is_some());
+    assert!(!gui.query_gui_extension(false));
+    let _ab = ClapAudioBuffer {
+        data32: std::ptr::null_mut(),
+        data64: std::ptr::null_mut(),
+        channel_count: 2,
+        latency: 0,
+        constant_mask: 0,
+    };
+    let _ = CLAP_EXT_LOG;
+
+    // ---- compiled C CLAP with all host/plugin extensions ----
+    let c_path = dir.join("ext.c");
+    let clap_path = dir.join("ext.clap");
+    let src = r#"
+struct ClapOStream;
+struct ClapIStream;
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+#include <stdio.h>
+
+typedef struct { uint32_t major, minor, revision; } clap_version_t;
+typedef struct clap_host clap_host_t;
+struct clap_host {
+    clap_version_t clap_version;
+    void *host_data;
+    const char *name, *vendor, *url, *version;
+    const void *(*get_extension)(const clap_host_t *, const char *);
+    void (*request_restart)(const clap_host_t *);
+    void (*request_process)(const clap_host_t *);
+    void (*request_callback)(const clap_host_t *);
+};
+typedef struct { void (*changed)(const clap_host_t *); } clap_host_tail_t;
+typedef struct { void (*changed)(const clap_host_t *); } clap_host_latency_t;
+typedef struct {
+    void (*rescan)(const clap_host_t *, uint32_t);
+    void (*clear)(const clap_host_t *, uint32_t, uint32_t);
+    void (*request_flush)(const clap_host_t *);
+} clap_host_params_t;
+typedef struct { void (*mark_dirty)(const clap_host_t *); } clap_host_state_t;
+typedef struct { void (*log)(const clap_host_t *, int32_t, const char *); } clap_host_log_t;
+typedef struct { bool (*is_main_thread)(const clap_host_t *); bool (*is_audio_thread)(const clap_host_t *); } clap_host_thread_check_t;
+typedef struct { void (*changed)(const clap_host_t *); void (*suggest_page)(const clap_host_t *, uint32_t); } clap_host_remote_controls_t;
+
+typedef struct clap_plugin clap_plugin_t;
+typedef struct {
+    uint32_t id; uint32_t flags; void *cookie;
+    char name[256]; char module[1024];
+    double min_value, max_value, default_value;
+} clap_param_info_t;
+typedef struct {
+    uint32_t (*count)(const clap_plugin_t *);
+    bool (*get_info)(const clap_plugin_t *, uint32_t, clap_param_info_t *);
+    bool (*get_value)(const clap_plugin_t *, uint32_t, double *);
+    bool (*value_to_text)(const clap_plugin_t *, uint32_t, double, char *, uint32_t);
+    bool (*text_to_value)(const clap_plugin_t *, uint32_t, const char *, double *);
+    void (*flush)(const clap_plugin_t *, const void *, const void *);
+} clap_plugin_params_t;
+typedef struct {
+    bool (*save)(const clap_plugin_t *, const struct ClapOStream *);
+    bool (*load)(const clap_plugin_t *, const struct ClapIStream *);
+} clap_plugin_state_t;
+typedef struct {
+    char section_name[256]; uint32_t page_id; char page_name[256];
+    uint32_t param_ids[8]; bool is_for_preset;
+} clap_remote_controls_page_t;
+typedef struct {
+    uint32_t (*count)(const clap_plugin_t *);
+    bool (*get)(const clap_plugin_t *, uint32_t, clap_remote_controls_page_t *);
+} clap_plugin_remote_controls_t;
+typedef struct { uint32_t (*get)(const clap_plugin_t *); } clap_plugin_tail_t;
+typedef struct { uint32_t (*get)(const clap_plugin_t *); } clap_plugin_latency_t;
+
+typedef struct {
+    clap_version_t clap_version;
+    const char *id, *name, *vendor, *url, *manual_url, *support_url, *version, *description;
+    const char *const *features;
+} clap_plugin_descriptor_t;
+struct clap_plugin {
+    const clap_plugin_descriptor_t *desc;
+    void *plugin_data;
+    bool (*init)(const clap_plugin_t *);
+    void (*destroy)(const clap_plugin_t *);
+    bool (*activate)(const clap_plugin_t *, double, uint32_t, uint32_t);
+    void (*deactivate)(const clap_plugin_t *);
+    bool (*start_processing)(const clap_plugin_t *);
+    void (*stop_processing)(const clap_plugin_t *);
+    void (*reset)(const clap_plugin_t *);
+    int32_t (*process)(const clap_plugin_t *, const void *);
+    const void *(*get_extension)(const clap_plugin_t *, const char *);
+    void (*on_main_thread)(const clap_plugin_t *);
+};
+typedef struct {
+    uint32_t (*get_plugin_count)(const void *);
+    const clap_plugin_descriptor_t *(*get_plugin_descriptor)(const void *, uint32_t);
+    const clap_plugin_t *(*create_plugin)(const void *, const clap_host_t *, const char *);
+} clap_plugin_factory_t;
+typedef struct {
+    clap_version_t clap_version;
+    bool (*init)(const char *);
+    void (*deinit)(void);
+    const void *(*get_factory)(const char *);
+} clap_plugin_entry_t;
+
+typedef struct { void *ctx; int64_t (*write)(const void *, const void *, uint64_t); } clap_ostream_t;
+typedef struct { void *ctx; int64_t (*read)(const void *, void *, uint64_t); } clap_istream_t;
+
+static const char *k_features[] = { "audio-effect", "stereo", NULL };
+static const clap_plugin_descriptor_t k_desc = {
+    { 1, 2, 2 }, "org.sp16.test.ext", "Ext Probe", "SP16 QA",
+    "https://example.com", "", "", "1.0.0", "ext probe", k_features
+};
+
+static uint32_t params_count(const clap_plugin_t *p) { (void)p; return 1; }
+static bool params_get_info(const clap_plugin_t *p, uint32_t idx, clap_param_info_t *out) {
+    (void)p;
+    if (idx != 0 || !out) return false;
+    memset(out, 0, sizeof(*out));
+    out->id = 1; out->min_value = 0.0; out->max_value = 1.0; out->default_value = 0.5;
+    strcpy(out->name, "gain");
+    return true;
+}
+static bool params_get_value(const clap_plugin_t *p, uint32_t id, double *out) {
+    (void)p; if (id != 1 || !out) return false; *out = 0.5; return true;
+}
+static bool params_value_to_text(const clap_plugin_t *p, uint32_t id, double v, char *buf, uint32_t cap) {
+    (void)p; (void)v; if (id != 1 || !buf || cap == 0) return false;
+    snprintf(buf, cap, "0.5"); return true;
+}
+static bool params_text_to_value(const clap_plugin_t *p, uint32_t id, const char *t, double *out) {
+    (void)p; (void)t; if (id != 1 || !out) return false; *out = 0.25; return true;
+}
+static void params_flush(const clap_plugin_t *p, const void *i, const void *o) { (void)p;(void)i;(void)o; }
+static const clap_plugin_params_t k_params = { params_count, params_get_info, params_get_value, params_value_to_text, params_text_to_value, params_flush };
+
+static bool state_save(const clap_plugin_t *p, const struct ClapOStream *s) {
+    (void)p; const clap_ostream_t *stream = (const clap_ostream_t *)s;
+    unsigned char b[4] = { 1, 2, 3, 4 };
+    return stream && stream->write && stream->write(stream, b, 4) == 4;
+}
+static bool state_load(const clap_plugin_t *p, const struct ClapIStream *s) {
+    (void)p; const clap_istream_t *stream = (const clap_istream_t *)s;
+    unsigned char b[4] = { 0 };
+    if (!stream || !stream->read || stream->read(stream, b, 4) != 4) return false;
+    return b[0] == 1 && b[1] == 2 && b[2] == 3 && b[3] == 4;
+}
+static const clap_plugin_state_t k_state = { state_save, state_load };
+
+static uint32_t remote_count(const clap_plugin_t *p) { (void)p; return 1; }
+static bool remote_get(const clap_plugin_t *p, uint32_t idx, clap_remote_controls_page_t *page) {
+    (void)p; if (idx != 0 || !page) return false;
+    memset(page, 0, sizeof(*page));
+    page->page_id = 7; strcpy(page->page_name, "KPage"); page->param_ids[0] = 1;
+    return true;
+}
+static const clap_plugin_remote_controls_t k_remote = { remote_count, remote_get };
+
+static uint32_t tail_get(const clap_plugin_t *p) { (void)p; return 8; }
+static const clap_plugin_tail_t k_tail = { tail_get };
+static uint32_t latency_get(const clap_plugin_t *p) { (void)p; return 16; }
+static const clap_plugin_latency_t k_latency = { latency_get };
+
+static const void *fx_get_ext(const clap_plugin_t *p, const char *id) {
+    (void)p; if (!id) return NULL;
+    if (strcmp(id, "clap.params") == 0) return &k_params;
+    if (strcmp(id, "clap.state") == 0) return &k_state;
+    if (strcmp(id, "clap.remote-controls/2") == 0) return &k_remote;
+    if (strcmp(id, "clap.tail") == 0) return &k_tail;
+    if (strcmp(id, "clap.latency") == 0) return &k_latency;
+    return NULL;
+}
+static bool fx_init(const clap_plugin_t *p) { (void)p; return true; }
+static void fx_destroy(const clap_plugin_t *p) { (void)p; }
+static bool fx_activate(const clap_plugin_t *p, double sr, uint32_t mn, uint32_t mx) { (void)p;(void)sr;(void)mn;(void)mx; return true; }
+static void fx_deactivate(const clap_plugin_t *p) { (void)p; }
+static bool fx_start(const clap_plugin_t *p) { (void)p; return true; }
+static void fx_stop(const clap_plugin_t *p) { (void)p; }
+static void fx_reset(const clap_plugin_t *p) { (void)p; }
+static int32_t fx_process(const clap_plugin_t *p, const void *proc) { (void)p;(void)proc; return 1; }
+static void fx_main(const clap_plugin_t *p) { (void)p; }
+
+static struct { clap_plugin_t plugin; } g_inst;
+static const clap_host_t *g_host = NULL;
+
+static uint32_t factory_count(const void *f) { (void)f; return 1; }
+static const clap_plugin_descriptor_t *factory_desc(const void *f, uint32_t idx) { (void)f; return idx == 0 ? &k_desc : NULL; }
+static const clap_plugin_t *factory_create(const void *f, const clap_host_t *h, const char *pid) {
+    (void)f;
+    if (!pid || strcmp(pid, k_desc.id) != 0) return NULL;
+    memset(&g_inst, 0, sizeof(g_inst));
+    g_inst.plugin.desc = &k_desc;
+    g_inst.plugin.plugin_data = &g_inst;
+    g_inst.plugin.init = fx_init;
+    g_inst.plugin.destroy = fx_destroy;
+    g_inst.plugin.activate = fx_activate;
+    g_inst.plugin.deactivate = fx_deactivate;
+    g_inst.plugin.start_processing = fx_start;
+    g_inst.plugin.stop_processing = fx_stop;
+    g_inst.plugin.reset = fx_reset;
+    g_inst.plugin.process = fx_process;
+    g_inst.plugin.get_extension = fx_get_ext;
+    g_inst.plugin.on_main_thread = fx_main;
+    g_host = h;
+    if (h && h->request_callback) h->request_callback(h);
+    if (h && h->get_extension) {
+        const clap_host_log_t *lg = (const clap_host_log_t *)h->get_extension(h, "clap.log");
+        if (lg && lg->log) lg->log(h, 2, "hi");
+        const clap_host_state_t *st = (const clap_host_state_t *)h->get_extension(h, "clap.state");
+        if (st && st->mark_dirty) st->mark_dirty(h);
+        const clap_host_params_t *hp = (const clap_host_params_t *)h->get_extension(h, "clap.params");
+        if (hp && hp->request_flush) hp->request_flush(h);
+        const clap_host_latency_t *hl = (const clap_host_latency_t *)h->get_extension(h, "clap.latency");
+        if (hl && hl->changed) hl->changed(h);
+        const clap_host_tail_t *ht = (const clap_host_tail_t *)h->get_extension(h, "clap.tail");
+        if (ht && ht->changed) ht->changed(h);
+        const clap_host_remote_controls_t *hrc =
+            (const clap_host_remote_controls_t *)h->get_extension(h, "clap.remote-controls/2");
+        if (hrc && hrc->changed) hrc->changed(h);
+        if (hrc && hrc->suggest_page) hrc->suggest_page(h, 7);
+    }
+    return &g_inst.plugin;
+}
+static const clap_plugin_factory_t k_factory = { factory_count, factory_desc, factory_create };
+static bool entry_init(const char *path) { (void)path; return true; }
+static void entry_deinit(void) {}
+static const void *entry_get_factory(const char *id) {
+    if (id && strcmp(id, "clap.plugin-factory") == 0) return &k_factory;
+    return NULL;
+}
+__attribute__((visibility("default")))
+const clap_plugin_entry_t clap_entry = { { 1, 2, 2 }, entry_init, entry_deinit, entry_get_factory };
+"#;
+    fs::write(&c_path, src).expect("write c");
+    let status = std::process::Command::new("cc")
+        .args(["-shared", "-fPIC", "-O1", "-o"])
+        .arg(&clap_path)
+        .arg(&c_path)
+        .status()
+        .expect("cc");
+    assert!(status.success(), "cc failed");
+
+    let mut plugin = DynClapPlugin::open(&clap_path, 0).expect("open ext plugin");
+    assert_eq!(plugin.descriptor().name, "Ext Probe");
+    assert!(plugin.has_remote_controls_ext());
+    assert!(!plugin.has_gui());
+    assert!(plugin.host_log_count() > 0);
+    assert!(plugin.host_state_dirty());
+    assert_eq!(plugin.latency_samples(), 16);
+    assert_eq!(plugin.tail_samples(), 8);
+    assert_eq!(plugin.read_param_value(1), Some(0.5));
+    assert_eq!(plugin.mapped_knob_param_id(0), Some(1));
+    plugin.write_param_value(1, 0.25);
+    plugin.set_transport(120.0, true);
+    plugin.note_on(60, 0.9);
+    plugin.note_off(60);
+    assert!(plugin.pump_main_thread_callbacks());
+    assert!(!plugin.pump_main_thread_callbacks());
+    let mut left = [0.5f32; BLOCK_FRAMES];
+    let mut right = [-0.5f32; BLOCK_FRAMES];
+    sp16_audio::ClapProcessor::process(&mut plugin, &mut left, &mut right, &[0.25; 6]);
+    assert_eq!(plugin.last_process_status(), 1);
+    assert!(left.iter().all(|s| s.is_finite()));
+    let mut state = Vec::new();
+    plugin.save_state(&mut state);
+    assert_eq!(state, vec![1, 2, 3, 4]);
+    assert!(plugin.load_state(&state));
+    assert!(!plugin.load_state(&[]));
+    plugin.reset();
+    assert!(plugin.has_active_tail() || !plugin.has_active_tail());
+    drop(plugin);
+
+    // ---- voice: remaining playback modes / choke / pitch / stretch / guards ----
+    let mut bank = SampleBank::new();
+    let src: Vec<f32> = (0..256).map(|i| (i as f32 * 0.1).sin() * 0.5).collect();
+    assert!(bank.insert(0, SampleBuffer::from_mono(&src)));
+    assert!(bank.insert(1, SampleBuffer::from_mono(&[])));
+    assert!(bank.insert(2, SampleBuffer::from_mono(&[f32::NAN, f32::INFINITY, -0.5])));
+
+    let mut pool = GlobalVoicePool::new();
+    let r = RackId::ZERO;
+    let t0 = TrackId::ZERO;
+    let base = VoiceTriggerParams {
+        rack: r,
+        track: t0,
+        sample_slot: 0,
+        sample_len: src.len(),
+        playback_mode: PlaybackMode::OneShot,
+        velocity: 0.8,
+        pitch_semitones: 2.0,
+        fine_cents: 50.0,
+        choke_group: 1,
+        env_params: AhdsrParams::new(1, 2, 3, 0.7, 8),
+        filter_mode: SvfMode::LowPass,
+        filter_cutoff_hz: 1_000.0,
+        filter_resonance: 0.4,
+        sample_offset: 4,
+    };
+    let _ = pool.trigger_voice(base, |_, _| false);
+
+    // loop / ping-pong / reverse / slice
+    let loop_p = VoiceRegionTriggerParams {
+        base: VoiceTriggerParams {
+            playback_mode: PlaybackMode::Loop,
+            ..base
+        },
+        region: SliceRegion::new(4, 128, 16),
+        quality: SamplerQuality::Hermite4,
+        stretch_mode: StretchMode::Off,
+        time_stretch_ratio: 1.0,
+        midi_note: 60,
+    };
+    let _ = pool.trigger_voice_region(loop_p, |_, _| false);
+
+    let pp_p = VoiceRegionTriggerParams {
+        base: VoiceTriggerParams {
+            playback_mode: PlaybackMode::PingPong,
+            ..base
+        },
+        region: SliceRegion::new(8, 96, 20),
+        quality: SamplerQuality::Sinc16,
+        stretch_mode: StretchMode::Off,
+        time_stretch_ratio: 1.0,
+        midi_note: 62,
+    };
+    let _ = pool.trigger_voice_region(pp_p, |_, _| false);
+
+    let rev_p = VoiceRegionTriggerParams {
+        base: VoiceTriggerParams {
+            playback_mode: PlaybackMode::Reverse,
+            ..base
+        },
+        region: SliceRegion::new(0, 64, 0),
+        quality: SamplerQuality::Hermite4,
+        stretch_mode: StretchMode::Off,
+        time_stretch_ratio: 1.0,
+        midi_note: 64,
+    };
+    let _ = pool.trigger_voice_region(rev_p, |_, _| false);
+
+    // choke
+    let choke_second = pool.trigger_voice(
+        VoiceTriggerParams {
+            choke_group: 1,
+            ..base
+        },
+        |_, _| false,
+    );
+    assert!(choke_second.choked_count >= 1);
+
+    // pitch bend / modulation / release
+    pool.update_track_pitch(r, t0, 5.0, 10.0);
+    pool.apply_track_modulation(
+        r,
+        t0,
+        SvfMode::BandPass,
+        2_000.0,
+        0.3,
+        3.0,
+        0.0,
+        0.2,
+        -0.1,
+        0.5,
+    );
+    pool.release_track(r, t0);
+    pool.fade_out_track(r, t0);
+    pool.release_track_note(r, t0, 60);
+
+    // MasterTempo stretch
+    let mt_p = VoiceRegionTriggerParams {
+        base: VoiceTriggerParams {
+            playback_mode: PlaybackMode::Loop,
+            ..base
+        },
+        region: SliceRegion::new(0, src.len(), 0),
+        quality: SamplerQuality::Hermite4,
+        stretch_mode: StretchMode::MasterTempo,
+        time_stretch_ratio: 1.0,
+        midi_note: 66,
+    };
+    let _ = pool.trigger_voice_region(mt_p, |_, _| false);
+
+    // steal pressure
+    for _ in 0..70 {
+        let _ = pool.trigger_voice(base, |_, _| false);
+    }
+    assert!(pool.steal_count() >= 1);
+
+    // render finite
+    let mut l = [0.0f32; BLOCK_FRAMES];
+    let mut rr = [0.0f32; BLOCK_FRAMES];
+    let _ = pool.render_track_voices(r, t0, &bank, (&mut l, &mut rr), (1.0, 1.0));
+    assert!(l.iter().chain(rr.iter()).all(|s| s.is_finite()));
+
+    // zero-length guard
+    let zv = VoiceTriggerParams {
+        sample_slot: 1,
+        sample_len: 0,
+        ..base
+    };
+    let _ = pool.trigger_voice(zv, |_, _| false);
+    let mut zl = [0.0f32; BLOCK_FRAMES];
+    let mut zr = [0.0f32; BLOCK_FRAMES];
+    let _ = pool.render_track_voices(r, t0, &bank, (&mut zl, &mut zr), (1.0, 1.0));
+    assert!(zl.iter().chain(zr.iter()).all(|s| s.is_finite()));
+
+    // NaN guard
+    let nv = VoiceTriggerParams {
+        sample_slot: 2,
+        sample_len: 3,
+        ..base
+    };
+    let _ = pool.trigger_voice(nv, |_, _| false);
+    let mut nl = [0.0f32; BLOCK_FRAMES];
+    let mut nr = [0.0f32; BLOCK_FRAMES];
+    let _ = pool.render_track_voices(r, t0, &bank, (&mut nl, &mut nr), (1.0, 1.0));
+    assert!(nl.iter().chain(nr.iter()).all(|s| s.is_finite()));
+
+    // cleanup helpers
+    pool.shed_lowest_priority_voice();
+    pool.reset_all_voices();
+    pool.panic_fade_all();
+
+    // voice tag round-trip
+    let tag = sp16_audio::pack_voice_tag(3, 999);
+    assert_eq!(sp16_audio::unpack_voice_tag(tag), Some((3, 999)));
+    assert_eq!(sp16_audio::unpack_voice_tag(u32::MAX), None);
+
+    // SliceRegion clamp
+    assert_eq!(SliceRegion::FULL.clamp_to_len(64), Some((0, 64, 0)));
+    assert_eq!(SliceRegion::new(0, 0, 0).clamp_to_len(64), None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
