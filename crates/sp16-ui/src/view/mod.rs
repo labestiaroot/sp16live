@@ -1057,7 +1057,20 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
         || ui.progress_modal.is_some()
         || ui.confirm_dialog.is_some()
         || snap.active_modal().is_some();
-    if snap.active_screen == ScreenId::Utility && !popup_or_modal_open {
+    let r_idx = snap.focus.focused_rack.index();
+    let t_idx = snap.focus.selected_track.index();
+    let trk = &snap.racks[r_idx].tracks[t_idx];
+    let node = TrackChainNode::from_focus(snap.focus.rack_layer, trk.selected_fx_slot);
+    let xy_open =
+        ui.xy_fx_open || ui.show_xy_fx || ui.xy_fx_view || ui.xy_fx_active || ui.xy_fx_screen;
+    let is_track_menu = snap.active_screen == ScreenId::TrackView && node == TrackChainNode::Src;
+    if !popup_or_modal_open
+        && (snap.active_screen == ScreenId::Utility
+            || (snap.active_screen == ScreenId::FxBuses
+                && !xy_open
+                && ui.buses_tab == crate::BusesTab::Outputs)
+            || is_track_menu)
+    {
         b.fill(RectI16::new(0, FOOTER_Y, SCREEN_W, 60), BG_CANVAS);
     }
 
@@ -1476,9 +1489,14 @@ fn render_global_header(
         },
     );
 
-    // 4. Five nav/status cards
+    // 4. Five nav/status cards (Global ContextBar is always visible & immutable across all screens).
     let xy_open =
         ui.xy_fx_open || ui.show_xy_fx || ui.xy_fx_view || ui.xy_fx_active || ui.xy_fx_screen;
+    let is_device_fx = snap.active_screen == ScreenId::TrackView
+        && matches!(
+            TrackChainNode::from_focus(snap.focus.rack_layer, trk.selected_fx_slot),
+            TrackChainNode::Fx1 | TrackChainNode::Fx2 | TrackChainNode::Fx3
+        );
     let nav_items: [(ScreenId, UiIcon, &str, i16, u16); 5] = [
         (ScreenId::Mixer, UiIcon::Mixer, "MIXER", 290, 90),
         (ScreenId::FxBuses, UiIcon::Fx, "BUSES (19)", 385, 100),
@@ -1489,7 +1507,7 @@ fn render_global_header(
     for (screen, icon, label, x, w) in nav_items {
         let vis = RectI16::new(x, card_y, w, card_h);
         let active = if label == "BUSES (19)" {
-            snap.active_screen == ScreenId::FxBuses && !xy_open
+            (snap.active_screen == ScreenId::FxBuses && !xy_open) || is_device_fx
         } else if label == "XY FX" {
             xy_open
         } else {

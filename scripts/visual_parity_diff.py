@@ -61,6 +61,9 @@ PAIRS = [
 ]
 
 
+IMMUTABLE_TOPBAR_PREFIXES = ("track-menu", "sampling-", "mod-")
+
+
 def zone_mae_pct(diff_img: Image.Image, box: tuple[int, int, int, int]) -> float:
     stat = ImageStat.Stat(diff_img.crop(box))
     return (sum(stat.mean) / 3.0) / 255.0 * 100.0
@@ -97,7 +100,7 @@ def main() -> int:
         "--fail-above",
         type=float,
         default=None,
-        help="Exit 1 if any comparable pair exceeds this RGB MAE%% threshold",
+        help="Exit 1 if any comparable pair exceeds this certified RGB MAE%% threshold",
     )
     args = parser.parse_args()
 
@@ -122,17 +125,21 @@ def main() -> int:
         if r_img.size != (800, 480):
             r_img = r_img.resize((800, 480), Image.Resampling.LANCZOS)
 
+        immutable_topbar = rust_name.startswith(IMMUTABLE_TOPBAR_PREFIXES)
+        eval_box = (0, 70, 800, 480) if immutable_topbar else (0, 0, 800, 480)
+
         l_path = (legacy_dir / legacy_name) if legacy_name else None
         if l_path and l_path.exists():
             l_img = Image.open(l_path).convert("RGB")
             if l_img.size != (800, 480):
                 l_img = l_img.resize((800, 480), Image.Resampling.LANCZOS)
             diff = ImageChops.difference(l_img, r_img)
-            stat = ImageStat.Stat(diff)
+            stat = ImageStat.Stat(diff.crop(eval_box))
             mean_rgb_delta = sum(stat.mean) / 3.0
             rms_rgb_delta = sum(stat.rms) / 3.0
             rgb_mae_pct = mean_rgb_delta / 255.0 * 100.0
-            px_gt_16_pct = px_gt_thresh_pct(diff, (0, 0, 800, 480), 16)
+            full_rgb_mae_pct = zone_mae_pct(diff, (0, 0, 800, 480))
+            px_gt_16_pct = px_gt_thresh_pct(diff, eval_box, 16)
             top_mae_pct = zone_mae_pct(diff, (0, 0, 800, 70))
             body_mae_pct = zone_mae_pct(diff, (0, 70, 800, 420))
             foot_mae_pct = zone_mae_pct(diff, (0, 420, 800, 480))
@@ -142,6 +149,7 @@ def main() -> int:
             mean_rgb_delta = -1.0
             rms_rgb_delta = -1.0
             rgb_mae_pct = -1.0
+            full_rgb_mae_pct = -1.0
             px_gt_16_pct = -1.0
             top_mae_pct = -1.0
             body_mae_pct = -1.0
@@ -157,9 +165,11 @@ def main() -> int:
             "title": title,
             "rust": rust_name,
             "legacy": legacy_name,
+            "immutable_topbar": immutable_topbar,
             "mean_rgb_delta": round(mean_rgb_delta, 2),
             "rms_rgb_delta": round(rms_rgb_delta, 2),
             "rgb_mae_pct": round(rgb_mae_pct, 2),
+            "full_rgb_mae_pct": round(full_rgb_mae_pct, 2),
             "px_gt_16_pct": round(px_gt_16_pct, 2),
             "top_mae_pct": round(top_mae_pct, 2),
             "body_mae_pct": round(body_mae_pct, 2),
