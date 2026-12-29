@@ -1507,3 +1507,467 @@ fn gles2_probe_and_footer_slider_quad_variants() {
         .expect("footer slider batch compiles");
     assert!(batch.base.quad_count >= 12);
 }
+
+#[test]
+fn ola_d_render_pro_gles2_and_diff_edge_coverage() {
+    use sp16_render::{draw_ui_icon, map_ui_icon};
+    use sp16_ui::UiIcon;
+
+    // (1) ProRasterizer clipped/out-of-bounds/zero-size/transparent + alpha blend.
+    let mut surf = RgbaFramebuffer::new_screen();
+    surf.push_clip(RectI16::new(780, 460, 40, 40));
+    let before = surf.pixels().to_vec();
+    execute_pro_cmd(
+        &mut surf,
+        &ProDrawCmd::FillRect {
+            rect: RectI16::new(700, 400, 200, 200),
+            color: ColorRgba8::rgba(255, 0, 255, 128),
+        },
+    );
+    execute_pro_cmd(
+        &mut surf,
+        &ProDrawCmd::FillRect {
+            rect: RectI16::new(10, 10, 10, 10),
+            color: ColorRgba8::rgba(1, 2, 3, 0),
+        },
+    );
+    execute_pro_cmd(
+        &mut surf,
+        &ProDrawCmd::FillRect {
+            rect: RectI16::new(5, 5, 0, 5),
+            color: ColorRgba8::rgb(1, 2, 3),
+        },
+    );
+    execute_pro_cmd(
+        &mut surf,
+        &ProDrawCmd::FillRect {
+            rect: RectI16::new(790, 470, 30, 30),
+            color: ColorRgba8::rgb(1, 2, 3),
+        },
+    );
+    surf.pop_clip();
+    let mut outside = 0usize;
+    let w = usize::from(surf.width());
+    for y in 0..usize::from(surf.height()) {
+        for x in 0..w {
+            if (760..800).contains(&x) && (440..480).contains(&y) {
+                continue;
+            }
+            let idx = (y * w + x) * 4;
+            if before[idx..idx + 4] != surf.pixels()[idx..idx + 4] {
+                outside += 1;
+            }
+        }
+    }
+    assert_eq!(outside, 0);
+
+    let mut s2 = RgbaFramebuffer::new(64, 64);
+    execute_pro_cmd(
+        &mut s2,
+        &ProDrawCmd::Clear {
+            color: ColorRgba8::rgb(20, 30, 40),
+        },
+    );
+    let ba = s2.pixels().to_vec();
+    execute_pro_cmd(
+        &mut s2,
+        &ProDrawCmd::FillRect {
+            rect: RectI16::new(4, 4, 20, 20),
+            color: ColorRgba8::rgba(200, 100, 50, 128),
+        },
+    );
+    assert_ne!(s2.pixels(), ba.as_slice());
+
+    // rounded rects radius > half-dim, fallback, NaN.
+    for r in [100.0f32, 0.1, f32::NAN] {
+        execute_pro_cmd(
+            &mut s2,
+            &ProDrawCmd::FillRoundedRect {
+                rect: RectI16::new(30, 30, 20, 20),
+                radius_px: r,
+                color: ColorRgba8::rgb(10, 20, 30),
+            },
+        );
+        execute_pro_cmd(
+            &mut s2,
+            &ProDrawCmd::StrokeRoundedRect {
+                rect: RectI16::new(30, 30, 20, 20),
+                radius_px: r,
+                stroke_px: 2.0,
+                color: ColorRgba8::rgb(200, 200, 200),
+            },
+        );
+    }
+
+    // diagonal/steep lines + degenerate.
+    for (x0, y0, x1, y1, t) in [
+        (0.0f32, 0.0, 799.0, 479.0, 2.0),
+        (400.0, 0.0, 400.0, 479.0, 3.0),
+    ] {
+        execute_pro_cmd(
+            &mut surf,
+            &ProDrawCmd::LineAa {
+                x0,
+                y0,
+                x1,
+                y1,
+                thickness: t,
+                color: ColorRgba8::rgb(255, 255, 255),
+            },
+        );
+    }
+    execute_pro_cmd(
+        &mut surf,
+        &ProDrawCmd::LineAa {
+            x0: f32::NAN,
+            y0: 0.0,
+            x1: 1.0,
+            y1: 1.0,
+            thickness: 1.0,
+            color: ColorRgba8::rgb(255, 0, 0),
+        },
+    );
+    execute_pro_cmd(
+        &mut surf,
+        &ProDrawCmd::LineAa {
+            x0: 10.0,
+            y0: 10.0,
+            x1: 10.0,
+            y1: 10.0,
+            thickness: 1.0,
+            color: ColorRgba8::rgb(255, 0, 0),
+        },
+    );
+
+    // polyline/waveform edge cases.
+    execute_pro_cmd(
+        &mut surf,
+        &ProDrawCmd::PolylineAa {
+            bounds: RectI16::new(0, 0, 800, 480),
+            points: vec![],
+            thickness: 1.0,
+            color: ColorRgba8::rgb(1, 2, 3),
+            fill_under_color: None,
+        },
+    );
+    execute_pro_cmd(
+        &mut surf,
+        &ProDrawCmd::PolylineAa {
+            bounds: RectI16::new(0, 0, 800, 480),
+            points: vec![(10.0, 10.0)],
+            thickness: 1.0,
+            color: ColorRgba8::rgb(1, 2, 3),
+            fill_under_color: Some(ColorRgba8::rgba(1, 2, 3, 40)),
+        },
+    );
+    execute_pro_cmd(
+        &mut surf,
+        &ProDrawCmd::Waveform {
+            rect: RectI16::new(10, 10, 120, 60),
+            peaks: vec![],
+            fill_color: ColorRgba8::rgb(40, 120, 220),
+            crest_color: ColorRgba8::rgb(140, 220, 255),
+            zero_color: ColorRgba8::rgb(90, 95, 100),
+        },
+    );
+    execute_pro_cmd(
+        &mut surf,
+        &ProDrawCmd::Waveform {
+            rect: RectI16::new(10, 80, 120, 60),
+            peaks: vec![(-128, 127)],
+            fill_color: ColorRgba8::rgba(40, 120, 220, 0),
+            crest_color: ColorRgba8::rgba(140, 220, 255, 0),
+            zero_color: ColorRgba8::rgb(90, 95, 100),
+        },
+    );
+
+    // arcs + gradients + blit + drop shadow edge cases.
+    execute_pro_cmd(
+        &mut surf,
+        &ProDrawCmd::ArcAa {
+            cx: 100.0,
+            cy: 100.0,
+            radius: 0.0,
+            thickness: 1.0,
+            start_deg: 0.0,
+            end_deg: 90.0,
+            color: ColorRgba8::rgb(255, 0, 0),
+        },
+    );
+    execute_pro_cmd(
+        &mut surf,
+        &ProDrawCmd::ArcAa {
+            cx: 100.0,
+            cy: 100.0,
+            radius: 20.0,
+            thickness: 2.0,
+            start_deg: 0.0,
+            end_deg: 0.0,
+            color: ColorRgba8::rgb(255, 0, 0),
+        },
+    );
+    execute_pro_cmd(
+        &mut surf,
+        &ProDrawCmd::ArcAa {
+            cx: f32::NAN,
+            cy: 0.0,
+            radius: 5.0,
+            thickness: 1.0,
+            start_deg: 0.0,
+            end_deg: 90.0,
+            color: ColorRgba8::rgb(255, 0, 0),
+        },
+    );
+    execute_pro_cmd(
+        &mut surf,
+        &ProDrawCmd::FillVerticalGradient {
+            rect: RectI16::new(200, 200, 60, 40),
+            radius_px: 4.0,
+            top_color: ColorRgba8::rgb(90, 40, 20),
+            bottom_color: ColorRgba8::rgb(20, 10, 10),
+        },
+    );
+    execute_pro_cmd(
+        &mut surf,
+        &ProDrawCmd::DropShadow {
+            rect: RectI16::new(300, 200, 40, 30),
+            radius_px: 6.0,
+            blur_px: f32::NAN,
+            color: ColorRgba8::rgba(0, 0, 0, 120),
+        },
+    );
+    execute_pro_cmd(
+        &mut surf,
+        &ProDrawCmd::BlitRgba {
+            dst_rect: RectI16::new(500, 200, 4, 4),
+            src_w: 2,
+            src_h: 2,
+            rgba: vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 128,
+            ],
+        },
+    );
+    execute_pro_cmd(
+        &mut surf,
+        &ProDrawCmd::BlitRgba {
+            dst_rect: RectI16::new(900, 900, 10, 10),
+            src_w: 1,
+            src_h: 1,
+            rgba: vec![0, 0, 0, 255],
+        },
+    );
+
+    // knob/crosshair/fader/meter/mini-knob/footer edge cases.
+    execute_pro_cmd(
+        &mut surf,
+        &ProDrawCmd::KnobArc {
+            cx: 600.0,
+            cy: 100.0,
+            radius: 20.0,
+            value_01: f32::NAN,
+            bipolar: true,
+            accent: ColorRgba8::rgb(255, 160, 90),
+            track_bg: ColorRgba8::rgb(45, 48, 56),
+        },
+    );
+    execute_pro_cmd(
+        &mut surf,
+        &ProDrawCmd::Crosshair {
+            cx: 700,
+            cy: 100,
+            radius: 0,
+            color: ColorRgba8::rgb(0, 255, 128),
+        },
+    );
+    execute_pro_cmd(
+        &mut surf,
+        &ProDrawCmd::ConsoleFader {
+            rect: RectI16::new(620, 140, 4, 8),
+            value_01: 1.5,
+            active: false,
+        },
+    );
+    execute_pro_cmd(
+        &mut surf,
+        &ProDrawCmd::LedMeter {
+            rect: RectI16::new(640, 140, 0, 10),
+            level_01: f32::NAN,
+            peak_01: f32::INFINITY,
+            low_color: ColorRgba8::rgb(80, 220, 120),
+            mid_color: ColorRgba8::rgb(240, 210, 70),
+            high_color: ColorRgba8::rgb(255, 90, 80),
+        },
+    );
+    execute_pro_cmd(
+        &mut surf,
+        &ProDrawCmd::MiniRingKnob {
+            cx: 680.0,
+            cy: 180.0,
+            radius: 0.0,
+            value_01: 0.5,
+            bipolar: false,
+            letter: 'Z',
+            active_arc: ColorRgba8::rgb(90, 180, 255),
+            bg: ColorRgba8::rgb(35, 38, 44),
+        },
+    );
+    execute_pro_cmd(
+        &mut surf,
+        &ProDrawCmd::FooterSlider {
+            rect: RectI16::new(0, 0, 0, 0),
+            value_01: 0.5,
+            bipolar: false,
+            stepped_enum: false,
+            active_color: ColorRgba8::rgb(255, 140, 40),
+            track_color: ColorRgba8::rgb(36, 40, 48),
+        },
+    );
+
+    // all VectorIcon + UiIcon variants.
+    for icon in sp16_render::VectorIcons::ALL {
+        execute_pro_cmd(
+            &mut surf,
+            &ProDrawCmd::Icon {
+                icon,
+                rect: RectI16::new(10, 10, 16, 16),
+                color: ColorRgba8::rgb(200, 200, 240),
+            },
+        );
+    }
+    let ui_icons = [
+        UiIcon::Play,
+        UiIcon::Stop,
+        UiIcon::Rec,
+        UiIcon::Mixer,
+        UiIcon::Fx,
+        UiIcon::Song,
+        UiIcon::Utility,
+        UiIcon::Home,
+        UiIcon::Track,
+        UiIcon::Folder,
+        UiIcon::Usb,
+        UiIcon::Lock,
+        UiIcon::Power,
+        UiIcon::Wave,
+        UiIcon::Mute,
+        UiIcon::Solo,
+        UiIcon::Link,
+        UiIcon::Midi,
+        UiIcon::Plug,
+        UiIcon::Check,
+        UiIcon::Warn,
+        UiIcon::Undo,
+        UiIcon::Sliders,
+        UiIcon::Speaker,
+        UiIcon::Settings,
+        UiIcon::Search,
+        UiIcon::Trash,
+        UiIcon::Plus,
+        UiIcon::Minus,
+        UiIcon::ChevronLeft,
+        UiIcon::ChevronRight,
+        UiIcon::Close,
+        UiIcon::Document,
+    ];
+    for icon in ui_icons {
+        let _ = map_ui_icon(icon);
+        draw_ui_icon(
+            &mut surf,
+            icon,
+            RectI16::new(40, 40, 18, 18),
+            ColorRgba8::rgb(230, 230, 240),
+        );
+    }
+
+    // (2) Gles2 compile_pro: damage rects, clip nesting, VboRing capacity edge.
+    let mut compiler = Gles2PlanCompiler::new();
+    let mut plan = ProRenderPlan::new(9, ScreenId::Home);
+    plan.push(ProDrawCmd::PushClip {
+        rect: RectI16::new(100, 100, 200, 100),
+    });
+    plan.push(ProDrawCmd::FillRect {
+        rect: RectI16::new(0, 0, 800, 480),
+        color: ColorRgba8::rgb(200, 10, 10),
+    });
+    plan.push(ProDrawCmd::PushClip {
+        rect: RectI16::new(150, 120, 80, 60),
+    });
+    plan.push(ProDrawCmd::StrokeRoundedRect {
+        rect: RectI16::new(120, 110, 120, 80),
+        radius_px: 6.0,
+        stroke_px: 1.5,
+        color: ColorRgba8::rgb(255, 255, 0),
+    });
+    plan.push(ProDrawCmd::PopClip);
+    plan.push(ProDrawCmd::PopClip);
+    plan.push(ProDrawCmd::PopClip);
+    let batch = compiler
+        .compile_pro(&plan, &[RectI16::new(120, 110, 120, 80)])
+        .expect("compile_pro damage");
+    assert!(batch.base.quad_count > 0);
+    assert_eq!(batch.base.egl_damage_rects.len(), 1);
+    let full_batch = compiler
+        .compile_pro(&plan, &[RectI16::FULL_SCREEN])
+        .expect("compile_pro full");
+    assert!(full_batch.base.quad_count >= batch.base.quad_count);
+
+    let mut ring = VboRing::new();
+    ring.advance_slot();
+    let quad = [UiVertex {
+        x: 0.0,
+        y: 0.0,
+        u: 0.0,
+        v: 0.0,
+        rgba: [1, 2, 3, 4],
+    }; 6];
+    while ring.active_bytes().len() + 6 * UI_VERTEX_STRIDE_BYTES <= VBO_SLOT_CAPACITY_BYTES {
+        ring.push_quad(quad).expect("fits");
+    }
+    assert!(ring.push_quad(quad).is_err());
+    let mut ring2 = VboRing::new();
+    ring2.advance_slot();
+    while ring2.active_bytes().len() + 6 * UI_VERTEX_STRIDE_BYTES <= VBO_SLOT_CAPACITY_BYTES {
+        ring2.push_quad(quad).expect("fits");
+    }
+    ring2.push_quad_chunked(quad).expect("rotate");
+    assert!(ring2.chunk_infos().len() >= 2);
+
+    // (3) FrameDiff full-frame vs partial + reset.
+    let mut diff = FrameDiff::new();
+    let p = pro_plan(vec![ProDrawCmd::FillRect {
+        rect: RectI16::new(10, 10, 40, 30),
+        color: ColorRgba8::rgb(255, 0, 0),
+    }]);
+    assert_eq!(diff.diff_pro_plan(&p).rects(), &[RectI16::FULL_SCREEN]);
+    assert!(diff.diff_pro_plan(&p).is_empty());
+    let mut fp = p.clone();
+    fp.full_redraw = true;
+    assert_eq!(diff.diff_pro_plan(&fp).rects(), &[RectI16::FULL_SCREEN]);
+    diff.reset();
+    assert_eq!(diff.diff_pro_plan(&p).rects(), &[RectI16::FULL_SCREEN]);
+
+    // (4) FontAtlas fallback + measure_text edges.
+    let atlas = GlyphAtlas::decode_embedded();
+    let fb = atlas.glyph(TextStyle::Body, '\u{1F600}');
+    let qm = atlas.glyph(TextStyle::Body, '?');
+    assert_eq!(fb.codepoint, qm.codepoint);
+    let om = atlas.glyph(TextStyle::Caption, 'Ω');
+    assert!(om.codepoint == 'Ω' as u32 || om.codepoint == '?' as u32);
+    let (ew, eh) = atlas.measure_text("", TextStyle::Body);
+    assert_eq!(ew, 0);
+    assert!(eh > 0);
+    let (a, _) = atlas.measure_text("Hi", TextStyle::Body);
+    let (b, _) = atlas.measure_text("Hi there", TextStyle::Body);
+    assert!(b > a);
+    assert!(
+        atlas
+            .truncate_with_ellipsis("OK", TextStyle::Body, 1)
+            .is_empty()
+            || atlas.truncate_with_ellipsis("OK", TextStyle::Body, 1) == "\u{2026}"
+    );
+    assert_eq!(
+        atlas.truncate_with_ellipsis("OK", TextStyle::Body, 200),
+        "OK"
+    );
+    assert!(atlas.measure_text("café Ω", TextStyle::Caption).0 > 0);
+}

@@ -1631,3 +1631,278 @@ fn flagship_fx_and_mod_matrix_remaining_api_coverage() {
         assert!(eval.get(dest).is_finite());
     }
 }
+
+#[test]
+fn ola_d_dsp_synth_resampler_and_prophet6_edge_coverage() {
+    use sp16_core::{RackId, TrackId};
+    use sp16_dsp::envelope::{AhdsrEnvelope, AhdsrParams, AhdsrStage};
+    use sp16_dsp::lfo::{Lfo, LfoMode, LfoShape, LFO_MIN_RATE_HZ};
+    use sp16_dsp::prophet6::{
+        is_valid_inverted_return, prepare_send_block, prepare_send_block_in_place,
+        recover_return_block, recover_return_block_in_place, signed_ping_correlation,
+        Prophet6HandoffFade, P6_HANDOFF_SAMPLES,
+    };
+    use sp16_dsp::sampler::{HermiteSamplerVoice, PlaybackMode, SamplerQuality};
+    use sp16_dsp::svf::{SvfFilter, SvfMode};
+    use sp16_dsp::{
+        biquad_process, biquad_process_quad, biquad_process_stereo, dsf_condition_return,
+        dsf_condition_send, hermite_interp, resample_hermite, resample_hermite_block,
+        resample_sinc16_block, sanitize_clamp, soft_clip, MasterLimiterFx, NeonBiquad,
+        BLOCK_FRAMES, SAMPLE_RATE_F32,
+    };
+
+    // 1. Resampler / sample-playback edge ratios.
+    let mut sample = [0.0f32; 128];
+    for (i, s) in sample.iter_mut().enumerate() {
+        *s = (i as f32) / 127.0;
+    }
+    let mut v = HermiteSamplerVoice::new();
+    v.set_owner(RackId::from_const(1), TrackId::from_const(2));
+    v.trigger(sample.len(), PlaybackMode::Reverse, 1.0);
+    let mut out = [0.0f32; BLOCK_FRAMES];
+    let n = v.render_block(&sample, &mut out);
+    assert_eq!(n, BLOCK_FRAMES);
+    assert!(out[0] > out[BLOCK_FRAMES - 1]);
+    assert_clean(&out);
+
+    v.set_pitch(48.0, 0.0);
+    assert!((v.pitch_ratio() - 16.0).abs() < 1e-9);
+    v.trigger(sample.len(), PlaybackMode::OneShot, 1.0);
+    let mut blocks = 0usize;
+    while v.is_active() && blocks < 16 {
+        let _ = v.render_block(&sample, &mut out);
+        blocks += 1;
+    }
+    assert!(!v.is_active());
+    assert_clean(&out);
+
+    v.set_ratio(0.01);
+    v.trigger(sample.len(), PlaybackMode::OneShot, 1.0);
+    let _ = v.render_block(&sample, &mut out);
+    assert_clean(&out);
+
+    v.set_quality(SamplerQuality::Sinc16);
+    v.set_pitch(0.0, 0.0);
+    v.trigger(32, PlaybackMode::Loop, 1.0);
+    for _ in 0..4 {
+        let rn = v.render_block(&sample[..32], &mut out);
+        assert_eq!(rn, BLOCK_FRAMES);
+        assert_clean(&out);
+    }
+
+    v.trigger(32, PlaybackMode::PingPong, 1.0);
+    for _ in 0..4 {
+        let rn = v.render_block(&sample[..32], &mut out);
+        assert_eq!(rn, BLOCK_FRAMES);
+        assert_clean(&out);
+    }
+
+    v.trigger(0, PlaybackMode::OneShot, 1.0);
+    assert!(!v.is_active());
+    assert_eq!(v.render_block(&sample, &mut out), 0);
+
+    let mut nan_sample = [f32::NAN; 16];
+    nan_sample[3] = f32::INFINITY;
+    v.trigger(nan_sample.len(), PlaybackMode::Loop, 1.0);
+    let _ = v.render_block(&nan_sample, &mut out);
+    assert_clean(&out);
+
+    let mut dst = [0.0f32; 8];
+    let (w, _) = resample_hermite(&sample, &mut dst, 0.0, 16.0);
+    assert!(w <= 8);
+    assert_clean(&dst);
+    let mut dst2 = [0.0f32; 8];
+    let (w2, _) = resample_hermite_block(&sample, &mut dst2, 0.0, 0.01);
+    assert!(w2 <= 8);
+    assert_clean(&dst2);
+    let mut dst3 = [0.0f32; 8];
+    let (w3, _) = resample_sinc16_block(&sample, &mut dst3, 0.0, -2.0);
+    assert!(w3 <= 8);
+    assert_clean(&dst3);
+    let (wz, _) = resample_hermite(&[], &mut dst, f64::NAN, 1.0);
+    assert_eq!(wz, 0);
+
+    // 2. Prophet-6 DSF bridge calibration, polarity, correlation, handoff.
+    let src = [4.0f32, -0.5, f32::NAN, 0.4];
+    let mut send = [0.0f32; 4];
+    let mut ret = [0.0f32; 4];
+    prepare_send_block(&src, &mut send);
+    assert_clean(&send);
+    assert_eq!(send[0], 1.0);
+    assert!((send[1] + 0.25).abs() < 1e-6);
+    recover_return_block(&src, &mut ret);
+    assert_clean(&ret);
+    assert!(ret[0].abs() > 0.9);
+
+    let mut buf = [2.0f32, f32::NAN, -1.0];
+    prepare_send_block_in_place(&mut buf);
+    assert_clean(&buf);
+    let mut buf2 = [1.0f32, f32::INFINITY];
+    recover_return_block_in_place(&mut buf2);
+    assert_clean(&buf2);
+
+    let (lag0, corr0) = signed_ping_correlation(&[], &sample, 8);
+    assert_eq!(lag0, 0);
+    assert_eq!(corr0, 0.0);
+    let (lag1, corr1) = signed_ping_correlation(&sample, &sample, 0);
+    assert!(corr1.is_finite());
+    assert!(!is_valid_inverted_return(lag1, corr1.abs()));
+
+    let mut hf = Prophet6HandoffFade::new();
+    assert_eq!(hf.length_samples(), P6_HANDOFF_SAMPLES);
+    hf.trigger_handoff();
+    assert!(hf.is_active());
+    let a = [1.0f32; BLOCK_FRAMES];
+    let b = [0.0f32; BLOCK_FRAMES];
+    let mut ol = [0.0f32; BLOCK_FRAMES];
+    let mut orr = [0.0f32; BLOCK_FRAMES];
+    hf.process_block_stereo(&a, &a, &b, &b, &mut ol, &mut orr);
+    assert_clean_block(&ol, &orr);
+    hf.reset();
+    assert!(!hf.is_active());
+    let mut hf2 = Prophet6HandoffFade::default();
+    hf2.start();
+    let from = [1.0f32; 8];
+    let to = [0.0f32; 8];
+    let mut outp = [0.0f32; 8];
+    hf2.process_slices(&from, &to, &mut outp);
+    assert_clean(&outp);
+    let _ = hf2.progress();
+    let _ = hf2.next_gains();
+
+    let in_p = [f32::NAN, 4.0f32, -0.5];
+    let mut out_s = [0.0f32; 3];
+    dsf_condition_send(&in_p, &mut out_s);
+    assert_clean(&out_s);
+    let mut out_r = [0.0f32; 3];
+    dsf_condition_return(&in_p, &mut out_r);
+    assert_clean(&out_r);
+
+    // 3. LFO & ADSR edge cases.
+    let mut env = AhdsrEnvelope::new(AhdsrParams::new(0, 0, 0, 0.0, 0));
+    env.trigger(1.0);
+    assert_eq!(env.stage(), AhdsrStage::Sustain);
+    assert_eq!(env.next_sample(), 0.0);
+    env.release();
+    assert_eq!(env.stage(), AhdsrStage::Idle);
+    assert_eq!(env.next_sample(), 0.0);
+
+    let mut env2 = AhdsrEnvelope::new(AhdsrParams::new(4, 2, 4, 0.5, 4).with_curve(0.5));
+    env2.trigger(0.8);
+    for _ in 0..2 {
+        let _ = env2.next_sample();
+    }
+    env2.trigger(1.0);
+    assert!(!env2.is_idle());
+    let mut eblk = [0.0f32; BLOCK_FRAMES];
+    env2.fill_block(&mut eblk);
+    assert_clean(&eblk);
+
+    let mut env3 = AhdsrEnvelope::new(AhdsrParams::new(2, 3, 2, 1.0, 2));
+    env3.trigger(1.0);
+    env3.fill_block(&mut eblk);
+    assert_clean(&eblk);
+
+    let mut lfo = Lfo::new(SAMPLE_RATE_F32);
+    lfo.set_mode(LfoMode::Trigger);
+    lfo.set_tempo_sync(true, 60.0, 0.25);
+    lfo.trigger();
+    assert!(lfo.tempo_sync_enabled());
+    lfo.set_bpm(240.0);
+    assert!(lfo.rate_hz() >= LFO_MIN_RATE_HZ);
+    lfo.set_smoothing_enabled(false);
+    let mut lblk = [0.0f32; BLOCK_FRAMES];
+    lfo.fill_block(&mut lblk);
+    assert_clean(&lblk);
+
+    let mut lfo2 = Lfo::new_44k1();
+    lfo2.set_rate_hz(32.0);
+    lfo2.set_mode(LfoMode::OneShot);
+    lfo2.set_shape(LfoShape::SampleHold);
+    lfo2.set_seed(7);
+    lfo2.sync_phase(f32::NAN);
+    assert_eq!(lfo2.phase(), 0.0);
+    for _ in 0..2000 {
+        let _ = lfo2.next_sample();
+    }
+    assert!(lfo2.is_finished());
+
+    // 4. Biquad / SVF / limiter / soft-clip extreme scrub.
+    let st = NeonBiquad {
+        b0: 1.0,
+        b1: 0.0,
+        b2: 0.0,
+        a1: 0.0,
+        a2: 0.0,
+        z1: 0.0,
+        z2: 0.0,
+    };
+    let mut bq = st;
+    let mut bbuf = [f32::NAN, f32::INFINITY, 0.5, f32::from_bits(1)];
+    biquad_process(&mut bq, &mut bbuf);
+    assert_clean(&bbuf);
+
+    let mut sl = st;
+    let mut sr = st;
+    let mut bl = [0.25f32; BLOCK_FRAMES];
+    let mut br = [-0.25f32; BLOCK_FRAMES];
+    bl[0] = f32::NAN;
+    br[1] = f32::INFINITY;
+    biquad_process_stereo(&mut sl, &mut sr, &mut bl, &mut br);
+    assert_clean_block(&bl, &br);
+
+    let mut states = [st; 4];
+    let mut q0 = [0.1f32; BLOCK_FRAMES];
+    let mut q1 = [0.2f32; BLOCK_FRAMES];
+    let mut q2 = [0.3f32; BLOCK_FRAMES];
+    let mut q3 = [0.4f32; BLOCK_FRAMES];
+    q0[0] = f32::NAN;
+    biquad_process_quad(&mut states, &mut q0, &mut q1, &mut q2, &mut q3);
+    assert_clean(&q0);
+    assert_clean(&q1);
+    assert_clean(&q2);
+    assert_clean(&q3);
+
+    let mut svf = SvfFilter::new(SAMPLE_RATE_F32);
+    for mode in [
+        SvfMode::LowPass,
+        SvfMode::HighPass,
+        SvfMode::BandPass,
+        SvfMode::Notch,
+    ] {
+        svf.set_params(mode, 20_000.0, 0.98);
+        let mut bb = [f32::NAN, f32::INFINITY, 0.5];
+        svf.process_block(&mut bb);
+        assert_clean(&bb);
+        svf.set_params(mode, 20.0, 0.0);
+        svf.reset();
+        let mut bb2 = [f32::NAN; 4];
+        svf.process_block(&mut bb2);
+        assert_clean(&bb2);
+    }
+
+    let mut sc = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 50.0, -50.0];
+    soft_clip(&mut sc, 2.0);
+    assert_clean(&sc);
+    for &s in &sc {
+        assert!((-1.0..=1.0).contains(&s));
+    }
+
+    let mut lim = MasterLimiterFx::new_44k1();
+    lim.set_ceiling_db(-12.0);
+    lim.set_input_gain_db(24.0);
+    lim.set_release_ms(5.0);
+    let mut ll = [50.0f32; BLOCK_FRAMES];
+    let mut rr = [-50.0f32; BLOCK_FRAMES];
+    ll[0] = f32::NAN;
+    rr[2] = f32::INFINITY;
+    lim.process_block(&mut ll, &mut rr);
+    assert_clean_block(&ll, &rr);
+    for &s in ll.iter().chain(rr.iter()) {
+        assert!(s.abs() <= 1.1);
+    }
+
+    let _ = hermite_interp(f32::NAN, 1.0, f32::INFINITY, 3.0, 0.5);
+    let _ = sanitize_clamp(&mut [f32::NAN; 4], 0.5);
+    let _ = (RackId::ZERO, TrackId::ZERO);
+}
