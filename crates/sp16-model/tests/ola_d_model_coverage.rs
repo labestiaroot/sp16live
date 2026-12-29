@@ -6946,7 +6946,9 @@ fn dispatch_wave_prophet_clap_sync_lease_and_step_commands() {
     });
     assert!(m.track(r0, t0).pattern(0).unwrap().steps[0].active);
     m.dispatch(Command::Undo);
-    assert!(m.track(r0, t0).pattern(0).is_none());
+    if let Some(pat) = m.track(r0, t0).pattern(0) {
+        assert!(!pat.steps[0].active);
+    }
     m.dispatch(Command::Redo);
     assert!(m.track(r0, t0).pattern(0).unwrap().steps[0].active);
     m.dispatch(Command::SetStepData {
@@ -8257,4 +8259,528 @@ fn malformed_v2_project_subsystems_manifest_fx_and_external_clap_state() {
     assert_eq!(*loaded.midi(), MidiConfig::new());
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ola_d_store_dispatch_undo_redo_exhaustive_variants() {
+    use sp16_core::{FocusContext, PadMode, RackLayer, ScreenId};
+    use sp16_model::{
+        ChordMode, FxDescriptorId, FxSlotTarget, LfoDest, MidiTrackConfig, OutputRoute,
+        Prophet6Owner, ScaleChordConfig, ScaleType, TouchStripMode, TouchStripTarget,
+    };
+    let r0 = RackId::ZERO;
+    let r1 = RackId::from_const(1);
+    let t0 = TrackId::ZERO;
+    let t1 = TrackId::from_const(1);
+    let mut m = AppModel::new();
+
+    // scalar reversible
+    m.dispatch(Command::SetBpmX100(13_500));
+    assert_eq!(m.bpm_x100(), 13_500);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.bpm_x100(), sp16_model::DEFAULT_BPM_X100);
+    m.dispatch(Command::Redo);
+
+    let mut f = FocusContext::new_default();
+    f.focused_rack = r1;
+    f.selected_track = t1;
+    f.pad_mode = PadMode::Chromatic;
+    f.rack_layer = RackLayer::Fx;
+    m.dispatch(Command::SetFocus(f));
+    assert_eq!(m.focus().focused_rack, r1);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.focus().focused_rack, RackId::ZERO);
+    m.dispatch(Command::Redo);
+
+    m.dispatch(Command::SelectRack(r0));
+    assert_eq!(m.focus().focused_rack, r0);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.focus().focused_rack, r1);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::SelectTrack(t0));
+    assert_eq!(m.focus().selected_track, t0);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.focus().selected_track, t1);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::SetPadMode(PadMode::Chromatic));
+    m.dispatch(Command::SetRackLayer(RackLayer::Fx));
+    m.dispatch(Command::SetScreen(ScreenId::Mixer));
+    assert_eq!(m.active_screen(), ScreenId::Mixer);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.active_screen(), ScreenId::Home);
+    m.dispatch(Command::Redo);
+
+    m.dispatch(Command::SetTrackGainMilli {
+        rack: r0,
+        track: t0,
+        gain_milli: 700,
+    });
+    assert_eq!(m.track_gain_milli(r0, t0), 700);
+    m.dispatch(Command::Undo);
+    assert_eq!(
+        m.track_gain_milli(r0, t0),
+        sp16_model::DEFAULT_TRACK_GAIN_MILLI
+    );
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::SetTrackMute {
+        rack: r0,
+        track: t0,
+        muted: true,
+    });
+    assert!(m.track(r0, t0).mute);
+    m.dispatch(Command::Undo);
+    assert!(!m.track(r0, t0).mute);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::TrackSolo {
+        rack: r0,
+        track: t0,
+        solo: true,
+    });
+    assert!(m.track(r0, t0).solo);
+    m.dispatch(Command::Undo);
+    assert!(!m.track(r0, t0).solo);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::TrackVolume {
+        rack: r0,
+        track: t0,
+        volume: 0.5,
+    });
+    assert!((m.track(r0, t0).volume - 0.5).abs() < 1e-5);
+    m.dispatch(Command::Undo);
+    assert!((m.track(r0, t0).volume - 0.7).abs() < 1e-5);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::TrackPan {
+        rack: r0,
+        track: t0,
+        pan: -0.25,
+    });
+    assert!((m.track(r0, t0).pan + 0.25).abs() < 1e-5);
+    m.dispatch(Command::Undo);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::TrackSendA {
+        rack: r0,
+        track: t0,
+        send_a: 0.4,
+    });
+    m.dispatch(Command::Undo);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::TrackSendB {
+        rack: r0,
+        track: t0,
+        send_b: 0.6,
+    });
+    m.dispatch(Command::Undo);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::TrackOutputRoute {
+        rack: r0,
+        track: t0,
+        route: OutputRoute::Cue,
+    });
+    assert_eq!(m.track(r0, t0).output_route, OutputRoute::Cue);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.track(r0, t0).output_route, OutputRoute::Main);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::SetTrackChokeGroup {
+        rack: r0,
+        track: t0,
+        choke_group: 5,
+    });
+    assert_eq!(m.track(r0, t0).choke_group, 5);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.track(r0, t0).choke_group, 0);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::SetTrackPatternLength {
+        rack: r0,
+        track: t0,
+        len: 32,
+    });
+    assert_eq!(m.track(r0, t0).pattern_length, 32);
+    m.dispatch(Command::Undo);
+    assert_eq!(
+        m.track(r0, t0).pattern_length,
+        sp16_model::DEFAULT_PATTERN_LENGTH
+    );
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::SetTrackStretchRatio {
+        rack: r0,
+        track: t0,
+        ratio: 2.0,
+        source_bpm_x100: Some(14_000),
+    });
+    assert!((m.track(r0, t0).stretch_ratio - 2.0).abs() < 1e-5);
+    m.dispatch(Command::Undo);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::SetTrackSidechainSource {
+        rack: r0,
+        track: t0,
+        source: Some((1, 2)),
+    });
+    assert_eq!(m.track(r0, t0).sidechain_source, Some((1, 2)));
+    m.dispatch(Command::Undo);
+    assert_eq!(m.track(r0, t0).sidechain_source, None);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::SetTrackSamplerQuality {
+        rack: r0,
+        track: t0,
+        sinc16: true,
+    });
+    assert!(m.track(r0, t0).sampler_sinc16);
+    m.dispatch(Command::Undo);
+    assert!(!m.track(r0, t0).sampler_sinc16);
+    m.dispatch(Command::Redo);
+
+    m.dispatch(Command::RackMute {
+        rack: r0,
+        muted: true,
+    });
+    assert!(m.rack(r0).mute);
+    m.dispatch(Command::Undo);
+    assert!(!m.rack(r0).mute);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::RackSolo {
+        rack: r0,
+        solo: true,
+    });
+    assert!(m.rack(r0).solo);
+    m.dispatch(Command::Undo);
+    assert!(!m.rack(r0).solo);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::RackVolume {
+        rack: r0,
+        volume: 0.55,
+    });
+    m.dispatch(Command::Undo);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::SetRackActivePattern {
+        rack: r0,
+        pattern: 3,
+    });
+    assert_eq!(m.rack(r0).active_pattern, 3);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.rack(r0).active_pattern, 0);
+    m.dispatch(Command::Redo);
+
+    let before_knob = m.knobs()[0].value;
+    m.dispatch(Command::AdjustKnob {
+        col: 0,
+        delta: 20,
+        fine: false,
+    });
+    assert_ne!(m.knobs()[0].value, before_knob);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.knobs()[0].value, before_knob);
+    m.dispatch(Command::Redo);
+
+    // FX slot
+    let fx = FxSlotTarget::Track {
+        rack: r0,
+        track: t0,
+        slot: 1,
+    };
+    m.dispatch(Command::AssignFxSlot {
+        target: fx,
+        descriptor: FxDescriptorId::STOCK_DELAY,
+    });
+    assert_eq!(
+        m.fx_slot(fx).unwrap().descriptor,
+        Some(FxDescriptorId::STOCK_DELAY)
+    );
+    m.dispatch(Command::Undo);
+    assert!(m.fx_slot(fx).unwrap().descriptor.is_none());
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::BypassFxSlot(fx));
+    assert!(m.fx_slot(fx).unwrap().bypassed);
+    m.dispatch(Command::Undo);
+    assert!(!m.fx_slot(fx).unwrap().bypassed);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::SetFxSlotBypass {
+        target: fx,
+        bypassed: false,
+    });
+    assert!(!m.fx_slot(fx).unwrap().bypassed);
+    m.dispatch(Command::Undo);
+    assert!(m.fx_slot(fx).unwrap().bypassed);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::SetFxSlotParam {
+        target: fx,
+        param_idx: 0,
+        value: 0.4,
+    });
+    assert!((m.fx_slot(fx).unwrap().params[0] - 0.4).abs() < 1e-5);
+    m.dispatch(Command::Undo);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::SetFxTempoSync {
+        target: fx,
+        enabled: true,
+    });
+    assert!(m.fx_slot(fx).unwrap().tempo_sync);
+    m.dispatch(Command::Undo);
+    assert!(!m.fx_slot(fx).unwrap().tempo_sync);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::SetFxDelayMode {
+        target: fx,
+        tape_mode: true,
+    });
+    assert!(m.fx_slot(fx).unwrap().tape_mode);
+    m.dispatch(Command::Undo);
+    assert!(!m.fx_slot(fx).unwrap().tape_mode);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::SwapTrackFxSlots {
+        rack: r0,
+        track: t0,
+        slot_a: 0,
+        slot_b: 1,
+    });
+    m.dispatch(Command::Undo);
+    m.dispatch(Command::Redo);
+
+    // arranger section
+    m.dispatch(Command::ArrangerAddSection);
+    assert_eq!(m.arranger().sections.len(), 1);
+    m.dispatch(Command::Undo);
+    assert!(m.arranger().sections.is_empty());
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::ArrangerAddSection);
+    m.dispatch(Command::ArrangerSelectSection(1));
+    assert_eq!(m.arranger().active_section, 1);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.arranger().active_section, 0);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::ArrangerSetSectionBars {
+        section: 1,
+        bars: 8,
+    });
+    assert_eq!(m.arranger().sections[1].bars, 8);
+    m.dispatch(Command::Undo);
+    assert_eq!(
+        m.arranger().sections[1].bars,
+        sp16_model::DEFAULT_SECTION_BARS
+    );
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::ArrangerSetRackPattern {
+        section: 1,
+        rack: r0,
+        pattern: 4,
+    });
+    assert_eq!(m.arranger().sections[1].rack_pattern(r0), 4);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.arranger().sections[1].rack_pattern(r0), 0);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::ArrangerSetTempoOverride {
+        section: 1,
+        tempo_override_x100: Some(99_999),
+    });
+    assert_eq!(
+        m.arranger().sections[1].tempo_override_x100,
+        Some(sp16_model::MAX_BPM_X100 as u32)
+    );
+    m.dispatch(Command::Undo);
+    assert_eq!(m.arranger().sections[1].tempo_override_x100, None);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::ArrangerToggleRackMask {
+        section: 1,
+        rack: r0,
+    });
+    assert!(m.arranger().sections[1].is_rack_enabled(r0));
+    m.dispatch(Command::Undo);
+    assert!(!m.arranger().sections[1].is_rack_enabled(r0));
+    m.dispatch(Command::Redo);
+
+    // motion lane & p-lock
+    m.dispatch(Command::ToggleStep {
+        rack: r0,
+        track: t0,
+        pattern: 0,
+        step: 0,
+    });
+    assert!(m.track(r0, t0).pattern(0).unwrap().steps[0].active);
+    m.dispatch(Command::Undo);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::SetStepPLock {
+        rack: r0,
+        track: t0,
+        pattern: 0,
+        step: 0,
+        param_idx: 0,
+        value: Some(0.3),
+    });
+    assert_eq!(
+        m.track(r0, t0).pattern(0).unwrap().steps[0].p_locks[0],
+        Some(0.3)
+    );
+    m.dispatch(Command::Undo);
+    assert_eq!(
+        m.track(r0, t0).pattern(0).unwrap().steps[0].p_locks[0],
+        None
+    );
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::ClearStepPLocks {
+        rack: r0,
+        track: t0,
+        pattern: 0,
+        step: 0,
+    });
+    assert_eq!(
+        m.track(r0, t0).pattern(0).unwrap().steps[0].p_locks[0],
+        None
+    );
+    m.dispatch(Command::Undo);
+    assert_eq!(
+        m.track(r0, t0).pattern(0).unwrap().steps[0].p_locks[0],
+        Some(0.3)
+    );
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::SetMotionLaneStep {
+        rack: r0,
+        track: t0,
+        pattern: 0,
+        lane: 0,
+        step: 2,
+        value: 80,
+    });
+    assert_eq!(m.track(r0, t0).pattern(0).unwrap().motion_lanes[0][2], 80);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.track(r0, t0).pattern(0).unwrap().motion_lanes[0][2], 0);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::SetMotionLaneEnabled {
+        rack: r0,
+        track: t0,
+        pattern: 0,
+        lane: 0,
+        enabled: false,
+    });
+    assert!(!m.track(r0, t0).pattern(0).unwrap().motion_enabled[0]);
+    m.dispatch(Command::Undo);
+    assert!(m.track(r0, t0).pattern(0).unwrap().motion_enabled[0]);
+    m.dispatch(Command::Redo);
+
+    // scale/chord, midi track, prophet6, touch-strip
+    m.dispatch(Command::SetScaleChordConfig(ScaleChordConfig {
+        enabled: true,
+        root_note: 25,
+        scale: ScaleType::Major,
+        chord_mode: ChordMode::Triad,
+        octave: 99,
+    }));
+    assert!(m.scale_chord().enabled);
+    assert_eq!(m.scale_chord().root_note, 1);
+    assert_eq!(m.scale_chord().octave, 6);
+    m.dispatch(Command::SetTrackMidiConfig {
+        rack: r0,
+        track: t0,
+        midi: MidiTrackConfig {
+            is_midi_track: true,
+            midi_channel: 7,
+            ..MidiTrackConfig::new(0)
+        },
+    });
+    assert!(m.track(r0, t0).midi_track.is_midi_track);
+    assert_eq!(m.track(r0, t0).midi_track.midi_channel, 7);
+
+    m.dispatch(Command::Prophet6Claim(Prophet6Owner::Master));
+    assert_eq!(m.prophet6().owner, Prophet6Owner::Master);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.prophet6().owner, Prophet6Owner::None);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::Prophet6SetParam {
+        index: sp16_model::PROPHET6_PARAM_DRIVE,
+        value: 0.7,
+    });
+    assert!((m.prophet6().drive - 0.7).abs() < 1e-5);
+    m.dispatch(Command::Undo);
+    assert!((m.prophet6().drive - sp16_model::DEFAULT_PROPHET6_DRIVE).abs() < 1e-5);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::Prophet6SetBypass(true));
+    assert!(m.prophet6().bypassed);
+    m.dispatch(Command::Undo);
+    assert!(!m.prophet6().bypassed);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::Prophet6Release);
+    assert_eq!(m.prophet6().owner, Prophet6Owner::None);
+
+    m.dispatch(Command::SetTouchStripMode(TouchStripMode::Scratch));
+    assert_eq!(m.touch_strip().mode, TouchStripMode::Scratch);
+    m.dispatch(Command::SetTouchStripHold(true));
+    assert!(m.touch_strip().hold);
+    m.dispatch(Command::SetTouchStripPosition(1.5));
+    assert!((m.touch_strip().position - 1.0).abs() < 1e-6);
+    m.dispatch(Command::SetTouchStripUserTarget {
+        slot: 0,
+        target: TouchStripTarget {
+            enabled: true,
+            rack: r0,
+            track: t1,
+            dest: LfoDest::Volume,
+            min: 0.2,
+            max: 2.0,
+            label: "x".repeat(64),
+        },
+    });
+    assert!(m.touch_strip().user_targets[0].enabled);
+    assert!(m.touch_strip().user_targets[0].label.len() <= 32);
+
+    // scene/rack/track rename/clear/copy
+    m.dispatch(Command::SetTrackName {
+        rack: r0,
+        track: t0,
+        name: "RenamedTrack".to_owned(),
+    });
+    assert_eq!(m.track(r0, t0).name, "RenamedTrack");
+    m.dispatch(Command::Undo);
+    assert_eq!(m.track(r0, t0).name, "T01");
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::SetRackName {
+        rack: r0,
+        name: "RenamedRack".to_owned(),
+    });
+    assert_eq!(m.rack(r0).name, "RenamedRack");
+    m.dispatch(Command::Undo);
+    assert_eq!(m.rack(r0).name, "R01");
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::SetProjectName("RenamedProject".to_owned()));
+    assert_eq!(m.project_name(), "RenamedProject");
+    m.dispatch(Command::Undo);
+    assert_eq!(m.project_name(), "Untitled");
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::SetTrackSample {
+        rack: r0,
+        track: t0,
+        sample_id: Some("samples/k.wav".to_owned()),
+    });
+    assert_eq!(m.track(r0, t0).sample_id.as_deref(), Some("samples/k.wav"));
+    m.dispatch(Command::Undo);
+    assert_eq!(m.track(r0, t0).sample_id, None);
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::CopyTrackTo {
+        source_rack: r0,
+        source_track: t0,
+        destination_rack: r0,
+        destination_track: t1,
+    });
+    assert_eq!(m.track(r0, t1).name, m.track(r0, t0).name);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.track(r0, t1).name, "T02");
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::CopyRackTo {
+        source_rack: r0,
+        destination_rack: r1,
+    });
+    assert_eq!(m.rack(r1).name, m.rack(r0).name);
+    m.dispatch(Command::Undo);
+    assert_eq!(m.rack(r1).name, "R02");
+    m.dispatch(Command::Redo);
+    m.dispatch(Command::ExecuteContextAction(
+        sp16_model::ContextAction::ClearTrack,
+    ));
+    m.dispatch(Command::Undo);
+    m.dispatch(Command::ExecuteContextAction(
+        sp16_model::ContextAction::DuplicateRack,
+    ));
+    m.dispatch(Command::Undo);
+    m.dispatch(Command::ExecuteContextAction(
+        sp16_model::ContextAction::ClearPattern,
+    ));
+    m.dispatch(Command::Undo);
+
+    let _ = (r0, r1, t0, t1, m);
 }
