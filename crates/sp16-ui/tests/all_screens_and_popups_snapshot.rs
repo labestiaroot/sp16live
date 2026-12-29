@@ -463,7 +463,7 @@ fn all_track_subviews_render_valid_clean_plans() {
 
     let _ = update_ui(&mut model, &mut ui, UiMsg::SetModSubTab(ModSubTab::Motion));
     let motion = render_plan(&model, &ui);
-    assert!(plan_has_text(&motion, "MOTION · 16-STEP LANE"));
+    assert!(plan_has_text(&motion, "ADD PARAM"));
     let _ = update_ui(
         &mut model,
         &mut ui,
