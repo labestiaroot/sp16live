@@ -12,10 +12,10 @@ use sp16_model::{AppSnapshot, MixerLevel, OutputRoute, Prophet6Owner};
 use crate::msg::{DragKind, GlobalBusId, MixerViewMode, UiState};
 use crate::theme::{
     rack_color, rack_color_dim, with_alpha, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED,
-    BG_CANVAS, BG_GRAPH, BORDER_HAIRLINE, BORDER_STRONG, DSP_COPPER, DSP_COPPER_FILL, GRID_LINE,
-    SURFACE_1, SURFACE_2, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    BG_CANVAS, BG_GRAPH, BORDER_HAIRLINE, BORDER_STRONG, DSP_COPPER, GRID_LINE, SURFACE_1,
+    SURFACE_2, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
-use crate::view::{format_freq_hz, PlanBuilder, TelemetrySnapshot, BODY_Y};
+use crate::view::{PlanBuilder, TelemetrySnapshot, BODY_Y};
 use crate::{RectI16, UiMsg, UiTextAlign, UiTextStyle, SCREEN_W};
 
 const STRIP_W: u16 = 40;
@@ -592,9 +592,37 @@ fn render_rack_strip_full(
     render_strip_frame(b, rect, is_foc, staged);
     draw_strip_status_accent(b, x, y + 2, STRIP_W, rack.mute, rack.solo, staged);
 
-    // Compact M / S micro-buttons at top of strip (matching core-mixer-racks.png)
-    let m_rect = RectI16::new(x + 3, y + 6, 16, 16);
-    let s_rect = RectI16::new(x + 21, y + 6, 16, 16);
+    // Top dB readout (aligned to livesp16 core-mixer vertical rhythm).
+    let vu = telemetry.rack_vu[r_idx];
+    let db = if vu > 0 {
+        format!("{:.1}", -48.0 + f32::from(vu) * 0.48)
+    } else {
+        "-INF".to_owned()
+    };
+    b.styled_text(
+        RectI16::new(x + 1, y + 3, STRIP_W - 2, 12),
+        db,
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        if vu > 0 { ACCENT_AMBER } else { TEXT_MUTED },
+    );
+
+    // Subtle S / P status badges.
+    for (label, bx) in [("S", x + 5), ("P", x + 23)] {
+        let br = RectI16::new(bx, y + 17, 12, 12);
+        b.fill_rounded(br, 6, SURFACE_2);
+        b.styled_text(
+            br,
+            label,
+            UiTextStyle::Caption,
+            UiTextAlign::Center,
+            TEXT_MUTED,
+        );
+    }
+
+    // Compact M / S micro-buttons (moved down; hitboxes kept stable for s10_17).
+    let m_rect = RectI16::new(x + 3, y + 33, 16, 16);
+    let s_rect = RectI16::new(x + 21, y + 33, 16, 16);
     b.fill_rounded(m_rect, 2, if rack.mute { ACCENT_RED } else { SURFACE_2 });
     b.stroke_rounded(m_rect, 2, 1, BORDER_HAIRLINE);
     b.styled_text(
@@ -605,7 +633,7 @@ fn render_rack_strip_full(
         if rack.mute { BG_CANVAS } else { TEXT_SECONDARY },
     );
     b.add_compact_target(
-        RectI16::new(x + 1, y + 5, 19, 18),
+        RectI16::new(x + 1, y + 32, 19, 18),
         UiMsg::ToggleRackMute(r_id),
     );
     b.fill_rounded(s_rect, 2, if rack.solo { ACCENT_AMBER } else { SURFACE_2 });
@@ -618,13 +646,13 @@ fn render_rack_strip_full(
         if rack.solo { BG_CANVAS } else { TEXT_SECONDARY },
     );
     b.add_compact_target(
-        RectI16::new(x + 20, y + 5, 19, 18),
+        RectI16::new(x + 20, y + 32, 19, 18),
         UiMsg::ToggleRackSolo(r_id),
     );
 
     if is_zc {
         b.styled_text(
-            RectI16::new(x + 1, y + 23, STRIP_W - 2, 12),
+            RectI16::new(x + 1, y + 50, STRIP_W - 2, 12),
             "ZC",
             UiTextStyle::Caption,
             UiTextAlign::Center,
@@ -633,7 +661,7 @@ fn render_rack_strip_full(
     }
 
     // Tall vertical stereo LED meter bars + fader thumb cap (unity 1.0 -> ~79% height)
-    let fader_rect = RectI16::new(x + 2, y + 26, STRIP_W - 4, h.saturating_sub(48));
+    let fader_rect = RectI16::new(x + 2, y + 52, STRIP_W - 4, h.saturating_sub(74));
     draw_console_fader_and_meters(
         b,
         fader_rect,
@@ -688,9 +716,37 @@ fn render_track_strip_full(
     render_strip_frame(b, rect, is_sel, staged);
     draw_strip_status_accent(b, x, y + 2, STRIP_W, trk.mute, trk.solo, staged);
 
-    // Compact M / S micro-buttons at top of strip
-    let m_rect = RectI16::new(x + 3, y + 6, 16, 16);
-    let s_rect = RectI16::new(x + 21, y + 6, 16, 16);
+    // Top dB readout (aligned to livesp16 core-mixer vertical rhythm).
+    let vu = telemetry.track_vu[t_idx];
+    let db = if vu > 0 {
+        format!("{:.1}", -48.0 + f32::from(vu) * 0.48)
+    } else {
+        "-INF".to_owned()
+    };
+    b.styled_text(
+        RectI16::new(x + 1, y + 3, STRIP_W - 2, 12),
+        db,
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        if vu > 0 { ACCENT_AMBER } else { TEXT_MUTED },
+    );
+
+    // Subtle S / P status badges.
+    for (label, bx) in [("S", x + 5), ("P", x + 23)] {
+        let br = RectI16::new(bx, y + 17, 12, 12);
+        b.fill_rounded(br, 6, SURFACE_2);
+        b.styled_text(
+            br,
+            label,
+            UiTextStyle::Caption,
+            UiTextAlign::Center,
+            TEXT_MUTED,
+        );
+    }
+
+    // Compact M / S micro-buttons (moved down; hitboxes kept stable for s10_17).
+    let m_rect = RectI16::new(x + 3, y + 33, 16, 16);
+    let s_rect = RectI16::new(x + 21, y + 33, 16, 16);
     b.fill_rounded(m_rect, 2, if trk.mute { ACCENT_RED } else { SURFACE_2 });
     b.stroke_rounded(m_rect, 2, 1, BORDER_HAIRLINE);
     b.styled_text(
@@ -701,7 +757,7 @@ fn render_track_strip_full(
         if trk.mute { BG_CANVAS } else { TEXT_SECONDARY },
     );
     b.add_compact_target(
-        RectI16::new(x + 1, y + 5, 19, 18),
+        RectI16::new(x + 1, y + 32, 19, 18),
         UiMsg::ToggleTrackMute(t_id),
     );
     b.fill_rounded(s_rect, 2, if trk.solo { ACCENT_AMBER } else { SURFACE_2 });
@@ -714,12 +770,12 @@ fn render_track_strip_full(
         if trk.solo { BG_CANVAS } else { TEXT_SECONDARY },
     );
     b.add_compact_target(
-        RectI16::new(x + 20, y + 5, 19, 18),
+        RectI16::new(x + 20, y + 32, 19, 18),
         UiMsg::ToggleTrackSolo(t_id),
     );
 
     // Clean tall Studio Console Fader + Dual Stereo LED Meters (unity 1.0 -> ~79% height)
-    let fader_rect = RectI16::new(x + 2, y + 26, STRIP_W - 4, h.saturating_sub(48));
+    let fader_rect = RectI16::new(x + 2, y + 52, STRIP_W - 4, h.saturating_sub(74));
     draw_console_fader_and_meters(
         b,
         fader_rect,
@@ -1052,51 +1108,51 @@ fn render_mixer_afs_panel(
         b.add_compact_target(tr, UiMsg::Prophet6Claim(Prophet6Owner::Track(r_id, tid)));
     }
 
-    // Row 5: compact response curve (musician-facing, no raw calibration clutter)
-    let plot = RectI16::new(panel.x + 10, panel.y + 188, 646, h.saturating_sub(200));
-    b.fill_rounded(plot, 3, BG_GRAPH);
-    b.stroke_rounded(plot, 3, 1, GRID_LINE);
-    let lp_u = p6.cutoff.clamp(0.12, 0.96);
-    let hp_u = (p6.hpf * 0.45).clamp(0.0, 0.45);
-    let reso = p6.resonance.clamp(0.0, 1.0);
-    let base_y = plot.bottom() as i16 - 6;
-    let pass_y = plot.y + 24;
-    let mut pts: Vec<(i16, i16)> = Vec::with_capacity(64);
-    for i in 0..64 {
-        let u = (i as f32) / 63.0;
-        let hp_att = if u < hp_u {
-            ((hp_u - u) * 6.0).min(1.0)
-        } else {
-            0.0
-        };
-        let lp_att = if u > lp_u {
-            ((u - lp_u) * 5.0).min(1.0)
-        } else {
-            0.0
-        };
-        let d = (u - lp_u) / 0.05;
-        let bump = reso * 22.0 * (-0.5 * d * d).exp();
-        let px = plot.x + 8 + (u * f32::from(plot.w - 16)).round() as i16;
-        let py = (f32::from(pass_y) + (hp_att + lp_att).min(1.0) * f32::from(base_y - pass_y)
-            - bump)
-            .clamp(f32::from(plot.y + 6), f32::from(base_y))
-            .round() as i16;
-        pts.push((px, py));
-    }
-    b.polyline(plot, pts, 2, DSP_COPPER, Some(DSP_COPPER_FILL));
-    let lp_hz = 20.0 * (1000.0_f32).powf(p6.cutoff.clamp(0.0, 1.0));
-    let hp_hz = 20.0 * (250.0_f32).powf(p6.hpf.clamp(0.0, 1.0));
+    // Row 5: clean SEND/RETURN status row (livesp16 AFS panel craft).
+    let row5_y = panel.y + 190;
     b.styled_text(
-        RectI16::new(plot.x + 10, plot.y + 6, 620, 16),
-        format!(
-            "LPF {} · RESO {}% · DRIVE {}% · HPF {}",
-            format_freq_hz(lp_hz),
-            (p6.resonance * 100.0).round() as u16,
-            (p6.drive * 100.0).round() as u16,
-            format_freq_hz(hp_hz),
-        ),
+        RectI16::new(panel.x + 10, row5_y + 7, 90, 16),
+        "SEND/RETURN",
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
+    );
+    let (status, status_color) = match p6.owner {
+        Prophet6Owner::None => ("NOT CONNECTED · LOOP ---".to_owned(), ACCENT_AMBER),
+        _ => {
+            let owner_label = match p6.owner {
+                Prophet6Owner::Master => "MASTER".to_owned(),
+                Prophet6Owner::Track(_, t) => format!("TRACK {:02}", t.index() + 1),
+                Prophet6Owner::Rack(r) => format!("RACK {:02}", r.index() + 1),
+                Prophet6Owner::None => "MASTER".to_owned(),
+            };
+            (format!("CONNECTED · {}", owner_label), ACCENT_GREEN)
+        }
+    };
+    b.styled_text(
+        RectI16::new(panel.x + 104, row5_y + 7, 320, 16),
+        status,
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        status_color,
+    );
+    let release = RectI16::new(panel.x + 440, row5_y, 96, 28);
+    b.fill_rounded(release, 4, SURFACE_2);
+    b.stroke_rounded(release, 4, 1, BORDER_HAIRLINE);
+    b.styled_text(
+        release,
+        "RELEASE",
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        TEXT_PRIMARY,
+    );
+    b.add_compact_target(release, UiMsg::Prophet6Release);
+
+    b.styled_text(
+        RectI16::new(panel.x + 10, row5_y + 38, 520, 16),
+        "No loop set: configure AFS SEND and AFS RETURN in UTILITY.",
+        UiTextStyle::Caption,
+        UiTextAlign::Left,
+        TEXT_MUTED,
     );
 }
