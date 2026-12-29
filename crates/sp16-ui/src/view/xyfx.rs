@@ -6,8 +6,8 @@ use sp16_model::AppSnapshot;
 
 use crate::msg::{DragKind, UiState};
 use crate::theme::{
-    with_alpha, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, BG_PANEL, BORDER_HAIRLINE, GRID_LINE,
-    SURFACE_2, SURFACE_3, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    with_alpha, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, BG_CANVAS, BG_PANEL, BORDER_HAIRLINE,
+    GRID_LINE, SURFACE_2, SURFACE_3, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::view::{PlanBuilder, TelemetrySnapshot, BODY_Y};
 use crate::{ColorRgba8, RectI16, UiMsg, UiTextAlign, UiTextStyle};
@@ -108,7 +108,7 @@ pub(crate) fn render_xy_fx_body(
 
     // Left XY Pad (x=8, y=58, w=388, h=350)
     let pad_rect = RectI16::new(8, BODY_Y + 6, 388, 350);
-    b.fill_rounded(pad_rect, 6, BG_PANEL);
+    b.fill_rounded(pad_rect, 6, SURFACE_2);
     b.stroke_rounded(pad_rect, 6, 1, BORDER_HAIRLINE);
 
     // 4x4 interior grid
@@ -189,6 +189,8 @@ pub(crate) fn render_xy_fx_body(
     let col_x: i16 = 404;
     let col_y: i16 = BODY_Y + 6;
     let col_w: u16 = 388;
+    let col_rect = RectI16::new(col_x, col_y, col_w, 350);
+    b.fill_rounded(col_rect, 6, BG_CANVAS);
 
     let target_pill = RectI16::new(col_x + col_w as i16 - 150, col_y, 150, 28);
     b.fill_rounded(target_pill, 4, SURFACE_2);
@@ -362,7 +364,7 @@ pub(crate) fn render_xy_fx_body(
     ];
     for (idx, (axis_lbl, param_name, rx, accent)) in readouts.iter().enumerate() {
         let card = RectI16::new(*rx, read_y, read_w, read_h);
-        b.fill_rounded(card, 4, SURFACE_2);
+        b.fill_rounded(card, 4, BG_PANEL);
         b.stroke_rounded(card, 4, 1, with_alpha(*accent, 120));
         b.fill(RectI16::new(card.x + 1, card.y + 1, 3, card.h - 2), *accent);
         b.styled_text(
