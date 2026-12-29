@@ -858,3 +858,71 @@ fn ola_d_app_wav_usb_lifecycle_and_telemetry_edges() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn ola_d_app_clap_quarantine_and_telemetry_channel_coverage() {
+    let dir = temp_dir("app_clap_telem");
+
+    // 1. rescan_clap_plugins_with_quarantine with non-ELF/corrupt .clap files and nested dirs
+    let plugins_dir = dir.join("plugins");
+    let nested_dir = plugins_dir.join("vendor");
+    fs::create_dir_all(&nested_dir).unwrap();
+    fs::write(plugins_dir.join("bad_tiny.clap"), b"NOT_ELF").unwrap();
+    fs::write(plugins_dir.join("readme.txt"), b"hello").unwrap();
+    let mut bad_elf = [0u8; 64];
+    bad_elf[0..4].copy_from_slice(b"\x7FELF");
+    bad_elf[4] = 2; // ELF64 (wrong for armhf)
+    fs::write(nested_dir.join("x86_64.clap"), bad_elf).unwrap();
+
+    let budget = MemoryBudget::new();
+    let mut ledger = sp16_audio::ClapQuarantineLedger::new();
+    let (discovered, quarantined) = rescan_clap_plugins_with_quarantine(
+        std::slice::from_ref(&plugins_dir),
+        &budget,
+        &mut ledger,
+    );
+    assert!(discovered.is_empty());
+    let _ = quarantined;
+
+    // 2. SampleLibrary nested directories + non-audio files + corrupt wavs
+    let samples_dir = dir.join("samples");
+    let sub_a = samples_dir.join("kicks");
+    let sub_b = samples_dir.join("snares").join("acoustic");
+    fs::create_dir_all(&sub_a).unwrap();
+    fs::create_dir_all(&sub_b).unwrap();
+    write_wav_pcm16(
+        &sub_a.join("kick_909.wav"),
+        44_100,
+        1,
+        &[500, -500, 250, -250],
+    );
+    write_wav_pcm16(
+        &sub_b.join("snare_01.wav"),
+        48_000,
+        2,
+        &[100, -100, 200, -200],
+    );
+    fs::write(sub_a.join("notes.txt"), b"ignore").unwrap();
+    fs::write(sub_b.join("broken.wav"), b"bad").unwrap();
+    let lib = SampleLibrary::index_dir(&samples_dir);
+    assert!(lib.entries().len() >= 2);
+    assert!(!lib.find_by_name("kick").is_empty());
+    assert!(!lib.find_by_name("snare").is_empty());
+
+    // 3. TelemetryChannel::sender + TelemetryRecord::to_json_line + TelemetryWriter file write
+    let ch = TelemetryChannel::default();
+    let tx_extra = ch.sender();
+    let (_tx, rx) = ch.split();
+    let rec = TelemetryRecord::now(TelemetryKind::ThermalRam);
+    let json_line = rec.to_json_line();
+    assert!(json_line.contains("\"ThermalRam\""));
+    assert!(tx_extra.try_push(rec));
+
+    let log_dir = dir.join("logs");
+    let mut writer =
+        TelemetryWriter::new(rx, Some(log_dir.clone()), 4096, 3, false).expect("open writer");
+    assert_eq!(writer.drain(), 1);
+    assert!(writer.status().written_records >= 1);
+
+    let _ = fs::remove_dir_all(dir);
+}
