@@ -1387,8 +1387,10 @@ fn render_util_system_power(
         UiTextAlign::Left,
         cal_color,
     );
+    let cal_x = v1.x + 204;
+    let cal_w = 114u16.min((730i16 - cal_x).max(0) as u16);
     b.matte_button(
-        RectI16::new(v1.x + 204, v1.y, 114, 40),
+        RectI16::new(cal_x, v1.y, cal_w, 40),
         "CALIBRATE",
         cal.calibrated,
         UiMsg::RunProphet6PingCal,
@@ -1396,8 +1398,9 @@ fn render_util_system_power(
 
     // Row 2: POWER & EXIT
     let v2 = draw_util_row_shell(b, pane, 2, 40, "POWER & EXIT");
+    let pwr_w = 318u16.min((730i16 - v2.x).max(0) as u16);
     b.icon_button(
-        RectI16::new(v2.x, v2.y, 318, 40),
+        RectI16::new(v2.x, v2.y, pwr_w, 40),
         UiIcon::Power,
         "OPEN POWER & EXIT MENU",
         false,
