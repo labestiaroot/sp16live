@@ -542,6 +542,7 @@ impl PlanBuilder {
         }
     }
 
+    #[allow(dead_code)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mini_ring_knob(
         &mut self,
@@ -885,6 +886,7 @@ pub(crate) fn compact_sample_name(sample_id: &Option<String>, max_chars: usize) 
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn format_output_route(route: OutputRoute) -> &'static str {
     match route {
         OutputRoute::Main => "MAIN",

@@ -2524,7 +2524,7 @@ mod tests {
         assert!(!plan_contains_text(&home_plan, "R01 R01"));
 
         // 2. Split Mixer emits 35 ConsoleFader (16 Racks + 16 Tracks + 3 Global),
-        //    70 LedMeter (dual L/R per channel), 32 MiniRingKnob (16 S + 16 P), and 6 FooterSlider
+        //    70 LedMeter (dual L/R per channel), and 6 FooterSlider.
         let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Mixer));
         let mix_snap = model.snapshot();
         let mix_plan = view_ui(&mix_snap, &TelemetrySnapshot::from_snapshot(&mix_snap), &ui);
@@ -2549,18 +2549,39 @@ mod tests {
             mix_plan
                 .commands
                 .iter()
-                .filter(|c| matches!(c, DrawCmd::MiniRingKnob { .. }))
-                .count(),
-            32
-        );
-        assert_eq!(
-            mix_plan
-                .commands
-                .iter()
                 .filter(|c| matches!(c, DrawCmd::FooterSlider { .. }))
                 .count(),
             6
         );
+
+        // Mixer Tracks render plan contains >= 16 LedMeter commands and M/S buttons.
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::SetMixerViewMode(MixerViewMode::Tracks),
+        );
+        let tracks_snap = model.snapshot();
+        let tracks_plan = view_ui(
+            &tracks_snap,
+            &TelemetrySnapshot::from_snapshot(&tracks_snap),
+            &ui,
+        );
+        assert!(
+            tracks_plan
+                .commands
+                .iter()
+                .filter(|c| matches!(c, DrawCmd::LedMeter { .. }))
+                .count()
+                >= 16
+        );
+        assert!(tracks_plan.commands.iter().any(|c| matches!(
+            c,
+            DrawCmd::StyledText { text, .. } if text == "M"
+        )));
+        assert!(tracks_plan.commands.iter().any(|c| matches!(
+            c,
+            DrawCmd::StyledText { text, .. } if text == "S"
+        )));
     }
 
     #[test]
