@@ -82,14 +82,18 @@ where
             idx += 1;
         } else if arg == "--render-parity-suite" {
             render_parity_suite = true;
-            let Some(val) = items.get(idx + 1) else {
-                return Err("missing value for --render-parity-suite".to_owned());
-            };
-            if val.is_empty() {
-                return Err("--render-parity-suite out_dir cannot be empty".to_owned());
+            if let Some(val) = items.get(idx + 1) {
+                if !val.starts_with('-') {
+                    if val.is_empty() {
+                        return Err("--render-parity-suite out_dir cannot be empty".to_owned());
+                    }
+                    out_dir = Some(PathBuf::from(val));
+                    idx += 2;
+                    continue;
+                }
             }
-            out_dir = Some(PathBuf::from(val));
-            idx += 2;
+            idx += 1;
+            continue;
         } else if let Some(val) = arg.strip_prefix("--render-parity-suite=") {
             render_parity_suite = true;
             if val.is_empty() {
@@ -173,7 +177,7 @@ fn print_usage() {
     println!(
         "  sp16-sim --headless-smoke [--out-dir <dir>] [--wf all|m0|m1|m2|m3] [--soak-blocks <N>]"
     );
-    println!("  sp16-sim --render-parity-suite <out_dir>");
+    println!("  sp16-sim --render-parity-suite [--out-dir <dir>] [<out_dir>]");
     println!("  sp16-sim [--help | -h]");
 }
 
@@ -491,6 +495,44 @@ mod tests {
             assert!(rep.report_json_path.is_file());
         }
         let _ = fs::remove_dir_all(&dir_w3);
+    }
+
+    #[test]
+    fn cli_parser_supports_render_parity_suite_variants() {
+        assert_eq!(
+            parse_cli_args([
+                "--render-parity-suite".to_owned(),
+                "--out-dir".to_owned(),
+                "/tmp/rps-outdir".to_owned(),
+            ]),
+            Ok(CliAction::RenderParitySuite {
+                out_dir: PathBuf::from("/tmp/rps-outdir"),
+            })
+        );
+        assert_eq!(
+            parse_cli_args([
+                "--render-parity-suite".to_owned(),
+                "--out-dir=/tmp/rps-eq".to_owned(),
+            ]),
+            Ok(CliAction::RenderParitySuite {
+                out_dir: PathBuf::from("/tmp/rps-eq"),
+            })
+        );
+        assert_eq!(
+            parse_cli_args([
+                "--render-parity-suite".to_owned(),
+                "/tmp/rps-pos".to_owned(),
+            ]),
+            Ok(CliAction::RenderParitySuite {
+                out_dir: PathBuf::from("/tmp/rps-pos"),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(["--render-parity-suite=/tmp/rps-eq2".to_owned()]),
+            Ok(CliAction::RenderParitySuite {
+                out_dir: PathBuf::from("/tmp/rps-eq2"),
+            })
+        );
     }
 }
 
