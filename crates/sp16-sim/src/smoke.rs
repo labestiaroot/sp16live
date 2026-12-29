@@ -733,7 +733,6 @@ pub fn render_parity_suite(out_dir: &Path) -> Result<ParitySuiteReport, String> 
     let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Utility));
     for (tab, name) in [
         (UtilityTab::Audio, "utility-audio.png"),
-        (UtilityTab::TouchCal, "utility-touch-cal.png"),
         (UtilityTab::MidiSync, "utility-midi-sync.png"),
     ] {
         let _ = update_ui(&mut model, &mut ui, UiMsg::SelectUtilityTab(tab));
@@ -741,6 +740,11 @@ pub fn render_parity_suite(out_dir: &Path) -> Result<ParitySuiteReport, String> 
         verify_plan_invariants(&p, true)?;
         png_files.push(render_parity_png(name, &p, out_dir)?);
     }
+    let _ = update_ui(&mut model, &mut ui, UiMsg::StartTouchCal);
+    let p_tcal = view_ui(&model.snapshot(), &tel, &ui);
+    verify_plan_invariants(&p_tcal, false)?;
+    png_files.push(render_parity_png("utility-touch-cal.png", &p_tcal, out_dir)?);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Utility));
 
     // POPUPS (additional)
     let _ = update_ui(
