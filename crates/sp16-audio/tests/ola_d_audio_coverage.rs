@@ -3770,3 +3770,296 @@ fn ola_d_audio_engine_clap_abi_and_voice_edge_coverage() {
 
     let _ = engine;
 }
+
+#[test]
+fn ola_d_offline_render_and_clap_host_deep_edges() -> Result<(), String> {
+    use sp16_audio::offline_render::{
+        render_offline, OfflineRenderConfig, OfflineRenderMode, RenderTailMode, WavBitDepth,
+    };
+    use sp16_audio::{
+        AudioEngine, ClapFaultMode, ClapFaultyPlugin, ClapGainFx, ClapHostPool, ClapProcessor,
+        ClapQuarantineLedger, ClapSlotBinding, ClapSlotRuntime, ClapSynthOsc, RtCommand,
+    };
+    use sp16_core::{FxSlotId, FxSlotTarget, MemoryBudget, RackId, SendBusId, TrackId};
+    use sp16_dsp::BLOCK_FRAMES;
+
+    // ---- offline_render: engine + sample ----
+    let dir = temp_dir("ola_d_deep");
+    let mut engine = AudioEngine::new();
+    let r0 = RackId::from_const(0);
+    let t0 = TrackId::from_const(0);
+    let tone: Vec<f32> = (0..4410).map(|i| (i as f32 * 0.1).sin() * 0.5).collect();
+    engine
+        .load_track_sample_mono(r0, t0, &tone)
+        .map_err(|e| format!("{e:?}"))?;
+    engine.seq.bpm_x100 = 24000;
+    engine.seq.bar_length_ticks = 240;
+    engine.apply_command(RtCommand::TriggerTrack {
+        rack: r0,
+        track: t0,
+        velocity: 120,
+        pitch_semitones: 0,
+        sample_offset: 0,
+    });
+
+    // master bounce + progress completion
+    let mut last_progress = 0.0f32;
+    let cfg = OfflineRenderConfig {
+        mode: OfflineRenderMode::MasterMix,
+        bit_depth: WavBitDepth::Float32,
+        tail_mode: RenderTailMode::Cut,
+        normalize: false,
+        bars: 1,
+        sample_rate: 44100,
+        output_dir: dir.join("master"),
+        base_name: "mix".to_owned(),
+    };
+    let report = render_offline(&mut engine, &cfg, |p| last_progress = p)?;
+    assert_eq!(report.output_paths.len(), 1);
+    assert!(report.output_paths[0].exists());
+    assert!(report.frames_rendered > 0);
+    assert!((last_progress - 1.0).abs() < 1e-6);
+
+    // bit-depth (16/24/32f) + tail/normalize/dither + zero-bar edge
+    for (depth, tail) in [
+        (
+            WavBitDepth::Pcm16Tpdf,
+            RenderTailMode::Leave {
+                max_tail_seconds: 0.1,
+                silence_threshold_db: -60.0,
+            },
+        ),
+        (WavBitDepth::Pcm24, RenderTailMode::Cut),
+        (WavBitDepth::Float32, RenderTailMode::Cut),
+    ] {
+        let c = OfflineRenderConfig {
+            mode: OfflineRenderMode::MasterMix,
+            bit_depth: depth,
+            tail_mode: tail,
+            normalize: true,
+            bars: 0,
+            sample_rate: 0,
+            output_dir: dir.join("depths"),
+            base_name: "d".to_owned(),
+        };
+        let r = render_offline(&mut engine, &c, |_| {})?;
+        assert_eq!(r.files.len(), 1);
+        assert!(r.frames_rendered > 0);
+    }
+
+    // per-rack stems
+    let c = OfflineRenderConfig {
+        mode: OfflineRenderMode::PerRackStems(0b0000_0000_0000_0011),
+        bit_depth: WavBitDepth::Pcm16Tpdf,
+        tail_mode: RenderTailMode::Cut,
+        normalize: false,
+        bars: 1,
+        sample_rate: 44100,
+        output_dir: dir.join("racks"),
+        base_name: "rack".to_owned(),
+    };
+    let r = render_offline(&mut engine, &c, |_| {})?;
+    assert_eq!(r.files.len(), 2);
+    for f in &r.files {
+        assert!(f.exists());
+    }
+
+    // per-track stems
+    let c = OfflineRenderConfig {
+        mode: OfflineRenderMode::PerTrackStems {
+            rack: 0,
+            track_mask: 0b0011,
+        },
+        bit_depth: WavBitDepth::Pcm24,
+        tail_mode: RenderTailMode::Cut,
+        normalize: false,
+        bars: 1,
+        sample_rate: 44100,
+        output_dir: dir.join("tracks"),
+        base_name: "trk".to_owned(),
+    };
+    let r = render_offline(&mut engine, &c, |_| {})?;
+    assert_eq!(r.files.len(), 2);
+
+    // empty mask fallback
+    let c = OfflineRenderConfig {
+        mode: OfflineRenderMode::PerRackStems(0),
+        bit_depth: WavBitDepth::Float32,
+        tail_mode: RenderTailMode::Cut,
+        normalize: false,
+        bars: 1,
+        sample_rate: 44100,
+        output_dir: dir.join("empty"),
+        base_name: "empty".to_owned(),
+    };
+    let r = render_offline(&mut engine, &c, |_| {})?;
+    assert_eq!(r.files.len(), 1);
+
+    // invalid output directory error handling
+    let blocker = dir.join("blocker");
+    let _ = std::fs::write(&blocker, b"x");
+    let c = OfflineRenderConfig {
+        mode: OfflineRenderMode::MasterMix,
+        bit_depth: WavBitDepth::Float32,
+        tail_mode: RenderTailMode::Cut,
+        normalize: false,
+        bars: 1,
+        sample_rate: 44100,
+        output_dir: blocker,
+        base_name: "bad".to_owned(),
+    };
+    assert!(render_offline(&mut engine, &c, |_| {}).is_err());
+
+    // ---- clap: pool load/unload/replace + multi-slot routing ----
+    let pool = ClapHostPool::new();
+    let r0c = RackId::ZERO;
+    let t0c = TrackId::ZERO;
+    let b_inst = ClapSlotBinding::TrackInstrument {
+        rack: r0c,
+        track: t0c,
+    };
+    let b_trackfx = ClapSlotBinding::Fx(FxSlotTarget::Track {
+        rack: r0c,
+        track: t0c,
+        slot: FxSlotId::ZERO,
+    });
+    let b_rackfx = ClapSlotBinding::Fx(FxSlotTarget::RackBus {
+        rack: r0c,
+        slot: FxSlotId::ZERO,
+    });
+    let b_send = ClapSlotBinding::Fx(FxSlotTarget::SendBus {
+        bus: SendBusId::ZERO,
+        slot: FxSlotId::ZERO,
+    });
+    let b_master = ClapSlotBinding::Fx(FxSlotTarget::Master {
+        slot: FxSlotId::ZERO,
+    });
+
+    assert!(pool
+        .insert(
+            b_inst,
+            ClapSlotRuntime::new(Box::new(ClapGainFx::default()))
+        )
+        .is_some());
+    assert!(pool
+        .insert(
+            b_trackfx,
+            ClapSlotRuntime::new(Box::new(ClapSynthOsc::default()))
+        )
+        .is_some());
+    assert!(pool
+        .insert(
+            b_rackfx,
+            ClapSlotRuntime::new(Box::new(ClapGainFx::default()))
+        )
+        .is_some());
+    assert!(pool
+        .insert(
+            b_send,
+            ClapSlotRuntime::new(Box::new(ClapGainFx::default()))
+        )
+        .is_some());
+    assert!(pool
+        .insert(
+            b_master,
+            ClapSlotRuntime::new(Box::new(ClapFaultyPlugin::new("mp", ClapFaultMode::Clean,)))
+        )
+        .is_some());
+    assert_eq!(pool.active_count(), 5);
+    for b in [b_inst, b_trackfx, b_rackfx, b_send, b_master] {
+        assert!(pool.find_binding(b).is_some());
+    }
+
+    // replace
+    let replacement = ClapSlotRuntime::new(Box::new(ClapSynthOsc::default()));
+    assert!(matches!(
+        pool.insert_replacing(b_inst, replacement),
+        Ok((_, Some(_)))
+    ));
+
+    // unload
+    assert!(pool.remove(b_trackfx).is_some());
+    assert!(pool.remove(b_trackfx).is_none());
+
+    // parameter automation / modulation
+    assert!(pool.set_param(b_inst, 0, 0.25));
+    assert!(pool.set_params(b_send, [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]));
+    let param_ok = pool
+        .with_slot_lockfree(b_inst, |rt| (rt.remote_controls[0] - 0.25).abs() < 1e-6)
+        .unwrap_or(false);
+    assert!(param_ok);
+
+    // bypass toggle
+    assert!(pool.set_bypass(b_master, true));
+    let bypassed = pool
+        .with_slot_lockfree(b_master, |rt| rt.is_bypassed())
+        .unwrap_or(false);
+    assert!(bypassed);
+    assert!(pool.set_bypass(b_master, false));
+
+    // state save/restore round-trip + corrupt rejection (processor)
+    let mut synth = ClapSynthOsc::default();
+    synth.note_on(69, 0.9);
+    let mut synth_state = Vec::new();
+    synth.save_state(&mut synth_state);
+    let mut synth2 = ClapSynthOsc::default();
+    assert!(synth2.load_state(&synth_state));
+    assert!(!synth2.load_state(&[0u8; 4]));
+
+    // state round-trip via slot
+    let mut slot = ClapSlotRuntime::new(Box::new(ClapGainFx::default()));
+    let _ = slot.snapshot_state();
+    let saved = slot.state_bytes().to_vec();
+    assert!(slot.restore_state(&saved));
+    assert!(!slot.restore_state(&[0u8; 3]));
+
+    // quarantine / fault recovery
+    let mut faulty_slot = ClapSlotRuntime::new(Box::new(ClapFaultyPlugin::new(
+        "faulty",
+        ClapFaultMode::EmitNanEveryBlock,
+    )));
+    let mut l = [0.25f32; BLOCK_FRAMES];
+    let mut r = [-0.25f32; BLOCK_FRAMES];
+    for _ in 0..5 {
+        let _ = faulty_slot.process_block(&mut l, &mut r);
+    }
+    assert!(faulty_slot.is_quarantined());
+    let mut ledger = ClapQuarantineLedger::default();
+    let budget = MemoryBudget::new();
+    assert_eq!(
+        faulty_slot.transfer_to_quarantine(&mut ledger, &budget, 2048),
+        Ok(true)
+    );
+    assert!(ledger.is_quarantined("faulty"));
+
+    // pool sweep recovery
+    let pool2 = ClapHostPool::new();
+    let bf = ClapSlotBinding::TrackInstrument {
+        rack: RackId::from_const(1),
+        track: TrackId::ZERO,
+    };
+    assert!(pool2
+        .insert(
+            bf,
+            ClapSlotRuntime::new(Box::new(ClapFaultyPlugin::new(
+                "poolfault",
+                ClapFaultMode::EmitNanEveryBlock,
+            )))
+        )
+        .is_some());
+    for _ in 0..5 {
+        let _ = pool2.with_slot_lockfree(bf, |rt| {
+            let mut ll = [0.25f32; BLOCK_FRAMES];
+            let mut rr = [-0.25f32; BLOCK_FRAMES];
+            rt.process_block(&mut ll, &mut rr)
+        });
+    }
+    let mut ledger2 = ClapQuarantineLedger::default();
+    let budget2 = MemoryBudget::new();
+    let moved = pool2.sweep_quarantined(&mut ledger2, &budget2, 2048);
+    assert!(moved >= 1);
+    assert!(ledger2.is_quarantined("poolfault"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
