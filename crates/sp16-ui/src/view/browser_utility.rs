@@ -13,8 +13,8 @@ use crate::msg::{
     DragKind, KeyboardTarget, UiState, UtilityStorageSubView, WaveSliceMode, KEYBOARD_QUICK_TAGS,
 };
 use crate::theme::{
-    rack_color, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED, BG_CANVAS, BG_CARD_SEL,
-    BG_GRAPH, BG_MODAL, BG_MODAL_SCRIM, BG_PANEL, BORDER_HAIRLINE, BORDER_STRONG, SHADOW_MODAL,
+    rack_color, with_alpha, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED, BG_CANVAS,
+    BG_CARD_SEL, BG_GRAPH, BG_MODAL, BG_MODAL_SCRIM, BORDER_HAIRLINE, BORDER_STRONG, SHADOW_MODAL,
     SURFACE_1, SURFACE_2, SURFACE_3, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::view::{PlanBuilder, TelemetrySnapshot, BODY_Y};
@@ -388,12 +388,15 @@ pub(crate) fn render_utility_body(
     ui: &UiState,
 ) {
     // Full-screen dim scrim over the whole 800x480 frame (dims header like util-hub.png).
-    b.fill(RectI16::new(0, 0, SCREEN_W, 480), SHADOW_MODAL);
+    b.fill(
+        RectI16::new(0, 0, SCREEN_W, 480),
+        with_alpha(BG_CANVAS, 220),
+    );
 
     // Centered UTILITY modal card (x=54, y=42, w=692, h=400).
     let win = RectI16::new(54, 42, 692, 400);
     b.shadow(win, 4, 10, SHADOW_MODAL);
-    b.fill_rounded(win, 4, BG_PANEL);
+    b.fill_rounded(win, 4, SURFACE_2);
     b.stroke_rounded(win, 4, 1, BORDER_STRONG);
     // 2px ACCENT_BLUE top accent bar across top edge of card.
     b.fill(
