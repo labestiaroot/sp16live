@@ -926,3 +926,211 @@ fn ola_d_app_clap_quarantine_and_telemetry_channel_coverage() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn ola_d_app_self_check_hil_probe_and_wav_kit_edges() {
+    // self_check: aggregate run covering all 12 internal invariant checks.
+    assert_eq!(run_self_check(), Ok(()));
+    assert_eq!(SELF_CHECK_COUNT, 12);
+
+    // hil_probe: safe informational run (ZERO-FLASH, H-05, no hardware required).
+    assert!(run_hil_probe().is_ok());
+
+    let dir = temp_dir("self_hil_wav");
+    let budget = Arc::new(MemoryBudget::new());
+
+    // --- malformed / truncated WAV headers ---
+    assert!(parse_wav_header(&[]).is_err());
+    assert!(parse_wav_header(b"short").is_err());
+    let mut bad_riff = [0u8; 44];
+    bad_riff[0..4].copy_from_slice(b"RIFF");
+    bad_riff[8..12].copy_from_slice(b"NOPE");
+    assert!(parse_wav_header(&bad_riff).is_err());
+
+    let wav_path = dir.join("ok.wav");
+    write_wav_pcm16(&wav_path, 44_100, 1, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    let wav_bytes = fs::read(&wav_path).unwrap();
+
+    // zero sample rate
+    let mut zero_sr = wav_bytes.clone();
+    zero_sr[24..28].copy_from_slice(&0u32.to_le_bytes());
+    assert!(parse_wav_header(&zero_sr).is_err());
+    // zero channels
+    let mut zero_ch = wav_bytes.clone();
+    zero_ch[22..24].copy_from_slice(&0u16.to_le_bytes());
+    assert!(parse_wav_header(&zero_ch).is_err());
+    // 3 channels (unsupported)
+    let mut three_ch = wav_bytes.clone();
+    three_ch[22..24].copy_from_slice(&3u16.to_le_bytes());
+    assert!(parse_wav_header(&three_ch).is_err());
+    // unsupported format tag
+    let mut bad_fmt = wav_bytes.clone();
+    bad_fmt[20..22].copy_from_slice(&2u16.to_le_bytes());
+    assert!(parse_wav_header(&bad_fmt).is_err());
+    // missing data chunk: overwrite the "data" chunk id magic.
+    let mut no_data = wav_bytes.clone();
+    let pos = no_data.windows(4).position(|w| w == b"data").unwrap();
+    no_data[pos..pos + 4].copy_from_slice(b"junk");
+    assert!(parse_wav_header(&no_data).is_err());
+
+    // decode edges
+    assert!(crate::wav_kit::decode_wav_bytes(&wav_bytes, &MemoryBudget::new()).is_ok());
+    assert!(crate::wav_kit::decode_wav_bytes(b"short", &MemoryBudget::new()).is_err());
+    // budget exceeded
+    let reserve = sp16_core::BudgetPool::SamplePool.ceiling_bytes();
+    let held = budget
+        .try_reserve(sp16_core::BudgetPool::SamplePool, reserve)
+        .unwrap();
+    assert!(crate::wav_kit::decode_wav_bytes(&wav_bytes, &budget).is_err());
+    drop(held);
+    assert_eq!(budget.total_used(), 0);
+
+    // --- load_audio_file_budgeted edge handling ---
+    let missing = dir.join("missing.wav");
+    assert!(matches!(
+        load_audio_file_budgeted(&missing, Arc::clone(&budget)),
+        Err(WavError::Io)
+    ));
+    let corrupt = dir.join("corrupt.wav");
+    fs::write(&corrupt, b"not a wav").unwrap();
+    assert!(matches!(
+        load_audio_file_budgeted(&corrupt, Arc::clone(&budget)),
+        Err(WavError::InvalidHeader)
+    ));
+    let truncated = dir.join("trunc.wav");
+    fs::write(&truncated, &wav_bytes[..20]).unwrap();
+    assert!(load_audio_file_budgeted(&truncated, Arc::clone(&budget)).is_err());
+    #[cfg(unix)]
+    {
+        let link = dir.join("link.wav");
+        let _ = std::os::unix::fs::symlink(&wav_path, &link);
+        assert!(matches!(
+            load_audio_file_budgeted(&link, Arc::clone(&budget)),
+            Err(WavError::SymlinkNotAllowed)
+        ));
+    }
+    assert!(matches!(
+        load_audio_file_budgeted(&dir, Arc::clone(&budget)),
+        Err(WavError::Io)
+    ));
+
+    // --- empty / nested directories ---
+    let samples = dir.join("samples");
+    let nested = samples.join("a").join("b");
+    fs::create_dir_all(&nested).unwrap();
+    write_wav_pcm16(&nested.join("x.wav"), 48_000, 2, &[10, -10, 20, -20]);
+    write_wav_pcm16(&samples.join("y.WAV"), 44_100, 1, &[5, -5]);
+    fs::write(samples.join("readme.txt"), b"x").unwrap();
+
+    let scanned = scan_samples_dir(&samples);
+    assert!(!scanned.is_empty());
+    assert!(scanned.iter().any(|s| s.rel_id.ends_with("x.wav")));
+    assert!(scan_samples_dir(&dir.join("nope")).is_empty());
+    assert!(scan_samples_dir(&samples.join("y.WAV")).is_empty());
+
+    // --- sample kit indexing + metadata clamping ---
+    let lib = SampleLibrary::index_dir(&samples);
+    assert!(!lib.is_empty());
+    assert!(lib.len() >= 2);
+    assert!(!lib.find_by_name("x").is_empty() || !lib.find_by_name("y").is_empty());
+    if let Some(m) = lib.entries().iter().find(|m| m.name == "x.wav") {
+        assert_eq!(m.sample_rate, 48_000);
+        assert_eq!(m.channels, 2);
+        assert!(m.frames > 0);
+        assert_eq!(m.bpm_hint, None);
+        assert_eq!(m.sha256_prefix.len(), 8);
+        assert!(m.sha256_prefix.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+    // probe_audio_header_file edges
+    assert!(probe_audio_header_file(&missing).is_none());
+    let probe = probe_audio_header_file(&wav_path).unwrap();
+    assert_eq!(probe.sample_rate_hz, 44_100);
+    assert_eq!(probe.channels, 1);
+
+    // safe_join browser path edges
+    assert_eq!(safe_join_browser_path(&samples, ""), Some(samples.clone()));
+    assert!(safe_join_browser_path(&samples, "../etc").is_none());
+    assert!(safe_join_browser_path(&samples, "a//b").is_none());
+    assert!(safe_join_browser_path(&samples, "a/./b").is_none());
+
+    // browser directory scan (cover sort/search branches)
+    for order in [
+        BrowserSortOrder::DirsFirst,
+        BrowserSortOrder::NameAsc,
+        BrowserSortOrder::NameDesc,
+        BrowserSortOrder::DurationAsc,
+        BrowserSortOrder::DurationDesc,
+    ] {
+        let _ = scan_browser_directory(&dir, BrowserStorageRoot::Emmc, "", order, "", false);
+    }
+    let _ = scan_browser_directory(
+        &dir,
+        BrowserStorageRoot::Emmc,
+        "../escape",
+        BrowserSortOrder::NameAsc,
+        "",
+        false,
+    );
+
+    // projects dir edges
+    let projects = dir.join("projects");
+    fs::create_dir_all(projects.join("alpha.sixteen")).unwrap();
+    fs::write(projects.join("live.prj"), b"x").unwrap();
+    let listed = scan_projects_dir(&projects);
+    assert!(!listed.is_empty());
+    assert!(scan_projects_dir(&dir.join("no_projects")).is_empty());
+
+    // resolve browser root
+    assert_eq!(
+        resolve_browser_root(&dir, BrowserStorageRoot::Emmc),
+        dir.join("samples")
+    );
+
+    // waveform peaks + scrub edges
+    assert!(compute_waveform_peaks_i8(&[], &[], 256).is_empty());
+    let peaks = compute_waveform_peaks_i8(
+        &[0.5, -0.5, f32::NAN, 2.5],
+        &[-0.5, 0.5, f32::INFINITY, -2.5],
+        0,
+    );
+    assert_eq!(peaks.len(), 1);
+    let many = compute_waveform_peaks_i8(
+        &[0.5, -0.5, f32::NAN, 2.5],
+        &[-0.5, 0.5, f32::INFINITY, -2.5],
+        100_000,
+    );
+    assert_eq!(many.len(), 4);
+    assert_eq!(scrub_pcm_sample(f32::NAN), 0.0);
+    assert_eq!(scrub_pcm_sample(f32::NEG_INFINITY), 0.0);
+    assert_eq!(scrub_pcm_sample(f32::from_bits(1)), 0.0);
+    assert_eq!(scrub_pcm_sample(2.0), 1.0);
+    assert_eq!(scrub_pcm_sample(-2.0), -1.0);
+
+    // starter kit indexing + metadata clamping
+    let pad = synthesize_starter_pad(0);
+    assert!(pad.frame_count > 1_000);
+    let mut peak = 0.0f32;
+    for &s in pad.left.iter().chain(pad.right.iter()) {
+        assert!(s.is_finite());
+        assert!((-1.0..=1.0).contains(&s));
+        peak = peak.max(s.abs());
+    }
+    assert!(peak > 0.15);
+
+    let kit_root = dir.join("kit");
+    let kit_samples = kit_root.join("samples");
+    fs::create_dir_all(&kit_samples).unwrap();
+    let mut model = sp16_model::AppModel::new();
+    let mut engine = sp16_audio::AudioEngine::new();
+    let (report, _streamers) = load_starter_kit_and_samples(
+        &kit_root,
+        &mut model,
+        &mut engine,
+        &Arc::new(MemoryBudget::new()),
+        false,
+    );
+    assert_eq!(report.starter_pads_loaded, 16);
+    assert_eq!(report.disk_wavs_discovered, 0);
+
+    let _ = fs::remove_dir_all(dir);
+}
