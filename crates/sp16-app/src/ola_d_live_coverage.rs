@@ -1842,3 +1842,243 @@ eth0\tBADHEX\t00000000\t0001\t0\t0\t0\t0000FFFF
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ola_d_sync_diff_and_wave_edit_coverage() {
+    use sp16_model::StepData;
+    // (1) sync_diff coverage
+    let mut model = AppModel::new();
+    let mut bridge = ModelAudioBridge::from_model(&model);
+    let ring = RtRing::<RtCommand, 256>::new();
+    let ctrl = AudioControlChannel::new();
+    let reg: BTreeMap<FxDescriptorId, DiscoveredClapPlugin> = BTreeMap::new();
+    let dac = AtomicU32::new(0);
+
+    model.dispatch(Command::SetBpmX100(14_000));
+    model.dispatch(Command::SetGlobalBusVolume {
+        bus_idx: 2,
+        volume: 85,
+    });
+    model.dispatch(Command::RackMute {
+        rack: RackId::from_const(0),
+        muted: true,
+    });
+    model.dispatch(Command::TrackVolume {
+        rack: RackId::from_const(0),
+        track: TrackId::from_const(0),
+        volume: 0.5,
+    });
+    model.dispatch(Command::TrackPan {
+        rack: RackId::from_const(0),
+        track: TrackId::from_const(0),
+        pan: 0.5,
+    });
+    model.dispatch(Command::TrackMute {
+        rack: RackId::from_const(0),
+        track: TrackId::from_const(0),
+        muted: true,
+    });
+    model.dispatch(Command::TrackSolo {
+        rack: RackId::from_const(0),
+        track: TrackId::from_const(0),
+        solo: true,
+    });
+    model.dispatch(Command::TrackSendA {
+        rack: RackId::from_const(0),
+        track: TrackId::from_const(0),
+        send_a: 0.25,
+    });
+    model.dispatch(Command::TrackSendB {
+        rack: RackId::from_const(0),
+        track: TrackId::from_const(0),
+        send_b: 0.75,
+    });
+    let mut sd = StepData::empty();
+    sd.active = true;
+    sd.velocity = 90;
+    model.dispatch(Command::SetStepData {
+        rack: RackId::from_const(0),
+        track: TrackId::from_const(0),
+        pattern: 0,
+        step: 0,
+        data: sd,
+    });
+    model.dispatch(Command::Prophet6Claim(sp16_model::Prophet6Owner::Master));
+    model.dispatch(Command::Prophet6SetBypass(true));
+    model.dispatch(Command::Prophet6SetParam {
+        index: 0,
+        value: 0.5,
+    });
+    model.dispatch(Command::Prophet6SetParam {
+        index: 2,
+        value: 0.4,
+    });
+
+    bridge.sync_diff(&model, &ring, &ctrl, &reg, &dac, true);
+
+    let mut cmds = Vec::new();
+    let mut saw_master_gain = false;
+    while let Some(c) = ring.try_pop() {
+        if matches!(c, RtCommand::SetMasterGain { .. }) {
+            saw_master_gain = true;
+        }
+        cmds.push(c);
+    }
+    assert!(!cmds.is_empty());
+    assert!(saw_master_gain);
+
+    let mut engine = AudioEngine::new();
+    for c in cmds {
+        engine.apply_command(c);
+    }
+    ctrl.drain_into(&mut engine);
+
+    assert_eq!(engine.seq.effective_bpm_x100(), 14_000);
+    assert!(engine.seq.is_rack_muted(RackId::from_const(0)));
+    let tc = engine.track_config(RackId::from_const(0), TrackId::from_const(0));
+    assert!((tc.gain - 0.5).abs() < 1e-4);
+    assert!((tc.pan - 0.5).abs() < 1e-4);
+    assert!((tc.send_a - 0.25).abs() < 1e-4);
+    assert!((tc.send_b - 0.75).abs() < 1e-4);
+    assert!(
+        engine
+            .seq
+            .track(RackId::from_const(0), TrackId::from_const(0))
+            .muted
+    );
+    assert!(
+        engine
+            .seq
+            .track(RackId::from_const(0), TrackId::from_const(0))
+            .solo
+    );
+    assert!(
+        engine
+            .pattern_data(RackId::from_const(0), TrackId::from_const(0))
+            .steps[0]
+            .active
+    );
+    assert_eq!(
+        engine
+            .pattern_data(RackId::from_const(0), TrackId::from_const(0))
+            .steps[0]
+            .velocity,
+        90
+    );
+    assert_eq!(dac.load(std::sync::atomic::Ordering::Relaxed), 512);
+
+    // (2) destructive wave edits
+    let input: Vec<f32> = (0..64).map(|i| i as f32 / 64.0).collect();
+    let rack = RackId::from_const(0);
+    let track = TrackId::from_const(0);
+
+    // Reverse
+    {
+        let mut m = AppModel::new();
+        m.dispatch(Command::WaveEditLoadBuffer {
+            rack,
+            track,
+            total_frames: input.len(),
+        });
+        let dir = tmp_dir("wave_rev");
+        let rel = apply_destructive_wave_edit_to_track(
+            &mut m,
+            rack,
+            track,
+            DestructiveWaveEdit::Reverse,
+            &input,
+            &dir,
+        )
+        .expect("reverse");
+        let dec = sp16_audio::decode_wav_bytes(&std::fs::read(dir.join(&rel)).unwrap()).unwrap();
+        assert_eq!(dec.left.len(), input.len());
+        assert!((dec.left[0] - input[63]).abs() < 1e-5);
+    }
+    // Normalize
+    {
+        let mut m = AppModel::new();
+        m.dispatch(Command::WaveEditLoadBuffer {
+            rack,
+            track,
+            total_frames: input.len(),
+        });
+        let dir = tmp_dir("wave_norm");
+        let rel = apply_destructive_wave_edit_to_track(
+            &mut m,
+            rack,
+            track,
+            DestructiveWaveEdit::Normalize,
+            &input,
+            &dir,
+        )
+        .expect("normalize");
+        let dec = sp16_audio::decode_wav_bytes(&std::fs::read(dir.join(&rel)).unwrap()).unwrap();
+        let peak = dec.left.iter().fold(0.0f32, |a, b| a.max(b.abs()));
+        assert!((peak - 0.99).abs() < 1e-3);
+    }
+    // Trim
+    {
+        let mut m = AppModel::new();
+        m.dispatch(Command::WaveEditLoadBuffer {
+            rack,
+            track,
+            total_frames: input.len(),
+        });
+        m.dispatch(Command::WaveEditTrim { start: 10, end: 54 });
+        let dir = tmp_dir("wave_trim");
+        let rel = apply_destructive_wave_edit_to_track(
+            &mut m,
+            rack,
+            track,
+            DestructiveWaveEdit::Trim,
+            &input,
+            &dir,
+        )
+        .expect("trim");
+        let dec = sp16_audio::decode_wav_bytes(&std::fs::read(dir.join(&rel)).unwrap()).unwrap();
+        assert_eq!(dec.left.len(), 44);
+        assert!((dec.left[0] - input[10]).abs() < 1e-5);
+    }
+    // FadeIn
+    {
+        let mut m = AppModel::new();
+        m.dispatch(Command::WaveEditLoadBuffer {
+            rack,
+            track,
+            total_frames: input.len(),
+        });
+        let dir = tmp_dir("wave_fi");
+        let rel = apply_destructive_wave_edit_to_track(
+            &mut m,
+            rack,
+            track,
+            DestructiveWaveEdit::FadeIn,
+            &input,
+            &dir,
+        )
+        .expect("fadein");
+        let dec = sp16_audio::decode_wav_bytes(&std::fs::read(dir.join(&rel)).unwrap()).unwrap();
+        assert_eq!(dec.left[0], 0.0);
+    }
+    // FadeOut
+    {
+        let mut m = AppModel::new();
+        m.dispatch(Command::WaveEditLoadBuffer {
+            rack,
+            track,
+            total_frames: input.len(),
+        });
+        let dir = tmp_dir("wave_fo");
+        let rel = apply_destructive_wave_edit_to_track(
+            &mut m,
+            rack,
+            track,
+            DestructiveWaveEdit::FadeOut,
+            &input,
+            &dir,
+        )
+        .expect("fadeout");
+        let dec = sp16_audio::decode_wav_bytes(&std::fs::read(dir.join(&rel)).unwrap()).unwrap();
+        assert_eq!(dec.left[63], 0.0);
+    }
+}

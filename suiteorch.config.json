@@ -77,7 +77,6 @@
     "rotateFreeModels": true,
     "excludePatterns": [
       "nemotron",
-      "iceman-contributor-free",
       "mimo-v2.6-flash-free",
       "flint-v1.1-free",
       "hy4-flash-free"
