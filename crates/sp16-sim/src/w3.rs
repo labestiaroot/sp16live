@@ -155,8 +155,8 @@ fn run_wf19(
         "R1",
         "R16",
         "16",
-        "S-A",
-        "S-B",
+        "SND A",
+        "SND B",
         "MST",
     ] {
         if !plan_contains_text(&split_plan, needle) {

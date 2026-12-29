@@ -293,15 +293,7 @@ pub fn render_parity_suite(out_dir: &Path) -> Result<ParitySuiteReport, String> 
             track: t1,
             slot: 1,
         },
-        descriptor: FxDescriptorId::STUDIO_COMP,
-    });
-    model.dispatch(Command::AssignFxSlot {
-        target: ModelFxSlotTarget::Track {
-            rack: r1,
-            track: t1,
-            slot: 2,
-        },
-        descriptor: FxDescriptorId::STOCK_TAPE_DELAY,
+        descriptor: FxDescriptorId::STUDIO_DUCKER,
     });
 
     // Seed a realistic 44,100-frame PCM waveform so `sampling-edit.png` shows a real rose
@@ -413,25 +405,54 @@ pub fn render_parity_suite(out_dir: &Path) -> Result<ParitySuiteReport, String> 
     verify_plan_invariants(&p, true)?;
     png_files.push(render_parity_png("device-fx-eq.png", &p, out_dir)?);
 
+    model.dispatch(Command::AssignFxSlot {
+        target: ModelFxSlotTarget::Track {
+            rack: r1,
+            track: t1,
+            slot: 0,
+        },
+        descriptor: FxDescriptorId::STUDIO_COMP,
+    });
     let _ = update_ui(
         &mut model,
         &mut ui,
-        UiMsg::SelectTrackChainNode(sp16_ui::TrackChainNode::Fx2),
+        UiMsg::SelectTrackChainNode(sp16_ui::TrackChainNode::Fx1),
     );
     let p = view_ui(&model.snapshot(), &tel, &ui);
     verify_plan_invariants(&p, true)?;
     png_files.push(render_parity_png("device-fx-comp.png", &p, out_dir)?);
 
+    model.dispatch(Command::AssignFxSlot {
+        target: ModelFxSlotTarget::Track {
+            rack: r1,
+            track: t1,
+            slot: 0,
+        },
+        descriptor: FxDescriptorId::STOCK_DELAY,
+    });
     let _ = update_ui(
         &mut model,
         &mut ui,
-        UiMsg::SelectTrackChainNode(sp16_ui::TrackChainNode::Fx3),
+        UiMsg::SelectTrackChainNode(sp16_ui::TrackChainNode::Fx1),
     );
     let p = view_ui(&model.snapshot(), &tel, &ui);
     verify_plan_invariants(&p, true)?;
     png_files.push(render_parity_png("device-fx-delay.png", &p, out_dir)?);
 
     // TRACK MENU (clean TrackView on Source node, no ContextActions modal)
+    model.dispatch(Command::AssignFxSlot {
+        target: ModelFxSlotTarget::Track {
+            rack: r1,
+            track: t1,
+            slot: 0,
+        },
+        descriptor: FxDescriptorId::STUDIO_COMP,
+    });
+    model.dispatch(Command::RemoveFxSlot(ModelFxSlotTarget::Track {
+        rack: r1,
+        track: t1,
+        slot: 1,
+    }));
     let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::TrackView));
     let _ = update_ui(
         &mut model,
@@ -794,6 +815,14 @@ pub fn render_parity_suite(out_dir: &Path) -> Result<ParitySuiteReport, String> 
             slot: 0,
         },
         descriptor: FxDescriptorId::STOCK_FILTER,
+    });
+    model.dispatch(Command::AssignFxSlot {
+        target: ModelFxSlotTarget::Track {
+            rack: r1,
+            track: t1,
+            slot: 1,
+        },
+        descriptor: FxDescriptorId::STUDIO_DUCKER,
     });
     let _ = update_ui(
         &mut model,
