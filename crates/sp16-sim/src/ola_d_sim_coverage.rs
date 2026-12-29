@@ -436,3 +436,69 @@ fn smoke_helpers_and_cli_parsing_edge_cases() {
     assert!(crate::parse_cli_args(s(&["--wf", "invalid_scope"])).is_err());
     crate::print_usage();
 }
+
+#[test]
+fn ola_d_sim_invariants_and_nav_coverage() {
+    use sp16_core::{ScreenId, TouchPoint};
+    use sp16_model::AppModel;
+    use sp16_ui::{update, view, RenderPlan, UiMsg};
+
+    // verify_plan_invariants: ok case on a fresh Home plan.
+    let mut model = AppModel::new();
+    let plan = view(&model.snapshot());
+    assert!(crate::smoke::verify_plan_invariants(&plan, true).is_ok());
+
+    // error cases: empty hit targets, bad dimmer, header expectation mismatch.
+    let mut bad = plan.clone();
+    bad.hit_targets.clear();
+    assert!(crate::smoke::verify_plan_invariants(&bad, true).is_err());
+
+    let mut bad2 = plan.clone();
+    bad2.lamp_frame.dimmer = 0;
+    assert!(crate::smoke::verify_plan_invariants(&bad2, true).is_err());
+
+    let bad3 = plan.clone();
+    assert!(crate::smoke::verify_plan_invariants(&bad3, false).is_err());
+
+    // find_nav_target across all nav tabs (replica of smoke::run_wf03 helper).
+    fn find_nav_target(plan: &RenderPlan, screen: ScreenId) -> Option<TouchPoint> {
+        let expected = UiMsg::NavScreen(screen);
+        plan.hit_targets
+            .iter()
+            .chain(plan.compact_hit_targets.iter())
+            .find(|t| t.action == expected)
+            .map(|t| {
+                let cx = (t.rect.x + (t.rect.w as i16) / 2).max(0) as u16;
+                let cy = (t.rect.y + (t.rect.h as i16) / 2).max(0) as u16;
+                TouchPoint::new_clamped(cx, cy)
+            })
+    }
+    for screen in [
+        ScreenId::Home,
+        ScreenId::Mixer,
+        ScreenId::FxBuses,
+        ScreenId::Arranger,
+        ScreenId::Utility,
+        ScreenId::TrackView,
+        ScreenId::Sequencer,
+        ScreenId::Sampling,
+    ] {
+        let _ = update(&mut model, UiMsg::NavScreen(screen));
+        let p = view(&model.snapshot());
+        let _ = find_nav_target(&p, screen);
+    }
+
+    // Exercise run_wf02/run_wf03 edges via the M0 headless smoke scope.
+    let dir = temp_dir("ola_d_nav");
+    fs::create_dir_all(&dir).unwrap();
+    let rep = crate::run_headless_smoke_with_scope(&dir, crate::WorkflowScope::M0).unwrap();
+    assert!(!rep.png_files.is_empty());
+    let _ = fs::remove_dir_all(&dir);
+
+    // Exercise m3 verify_storage_lease_fsm + short 4-block run_16rack_soak.
+    let dir2 = temp_dir("ola_d_m3");
+    fs::create_dir_all(&dir2).unwrap();
+    let rep3 = crate::run_headless_smoke_with_options(&dir2, crate::WorkflowScope::M3, 4).unwrap();
+    assert_eq!(rep3.soak_blocks, Some(4));
+    let _ = fs::remove_dir_all(&dir2);
+}

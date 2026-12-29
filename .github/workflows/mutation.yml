@@ -117,11 +117,20 @@ jobs:
               ARGS+=(--in-diff "${DIFF_FILE}")
             fi
           fi
+          if [ "${TARGET_CRATE}" = "sp16-model" ]; then
+            ARGS+=(-- --lib)
+          fi
           tar --exclude=./target --exclude=./mutants.out -cf - . | tar -xf - -C "${SCRATCH_DIR}"
           cd "${SCRATCH_DIR}"
+          set +e
           cargo "${ARGS[@]}"
+          MUT_RC=$?
+          set -e
           rm -rf "${ORIG_DIR}/mutants.out"
-          cp -a "${SCRATCH_DIR}/mutants.out" "${ORIG_DIR}/mutants.out"
+          if [ -d "${SCRATCH_DIR}/mutants.out" ]; then
+            cp -a "${SCRATCH_DIR}/mutants.out" "${ORIG_DIR}/mutants.out"
+          fi
+          exit "${MUT_RC}"
 
       - name: Upload mutation testing report
         if: always()
