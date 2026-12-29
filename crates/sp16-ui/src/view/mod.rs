@@ -191,11 +191,15 @@ impl TelemetrySnapshot {
                     let vu = if has_content {
                         vol_pct.clamp(24, 96)
                     } else {
-                        (vol_pct / 2).clamp(12, 60)
+                        0
                     };
                     out.rack_vu[r_idx] = vu;
                     out.rack_vu_r[r_idx] = vu.saturating_sub(2);
-                    out.rack_peak_hold[r_idx] = vu.saturating_add(4).min(100);
+                    out.rack_peak_hold[r_idx] = if vu > 0 {
+                        vu.saturating_add(4).min(100)
+                    } else {
+                        0
+                    };
                     if vu > max_rack_vu {
                         max_rack_vu = vu;
                     }
@@ -234,14 +238,18 @@ impl TelemetrySnapshot {
                 let vu = if trk.sample_id.is_some() {
                     scaled.clamp(28, 96)
                 } else {
-                    (scaled / 2).clamp(10, 64)
+                    0
                 };
                 let pan = trk.pan.clamp(-1.0, 1.0);
                 let l_scale = (1.0 - pan.max(0.0) * 0.5).clamp(0.3, 1.0);
                 let r_scale = (1.0 - (-pan).max(0.0) * 0.5).clamp(0.3, 1.0);
                 out.track_vu[t_idx] = ((vu as f32) * l_scale).round() as u8;
                 out.track_vu_r[t_idx] = ((vu as f32) * r_scale).round() as u8;
-                out.track_peak_hold[t_idx] = vu.saturating_add(4).min(100);
+                out.track_peak_hold[t_idx] = if vu > 0 {
+                    vu.saturating_add(4).min(100)
+                } else {
+                    0
+                };
             }
         }
 
@@ -1036,7 +1044,6 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
         ScreenId::TouchCal => {}
     }
 
-    render_encoder_footer(&mut b, snap, ui);
     let popup_or_modal_open = ui.keyboard.open
         || ui.preset_popup_open
         || ui.project_popup_open
@@ -1063,14 +1070,14 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
     let node = TrackChainNode::from_focus(snap.focus.rack_layer, trk.selected_fx_slot);
     let xy_open =
         ui.xy_fx_open || ui.show_xy_fx || ui.xy_fx_view || ui.xy_fx_active || ui.xy_fx_screen;
+    let is_buses_outputs = snap.active_screen == ScreenId::FxBuses
+        && !xy_open
+        && ui.buses_tab == crate::BusesTab::Outputs;
     let is_track_menu = snap.active_screen == ScreenId::TrackView && node == TrackChainNode::Src;
-    if !popup_or_modal_open
-        && (snap.active_screen == ScreenId::Utility
-            || (snap.active_screen == ScreenId::FxBuses
-                && !xy_open
-                && ui.buses_tab == crate::BusesTab::Outputs)
-            || is_track_menu)
-    {
+    if !(is_buses_outputs && !popup_or_modal_open) {
+        render_encoder_footer(&mut b, snap, ui);
+    }
+    if !popup_or_modal_open && (snap.active_screen == ScreenId::Utility || is_track_menu) {
         b.fill(RectI16::new(0, FOOTER_Y, SCREEN_W, 60), BG_CANVAS);
     }
 

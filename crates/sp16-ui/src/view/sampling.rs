@@ -888,16 +888,24 @@ pub(crate) fn render_fx_buses_body(
         BusesTab::Outputs,
     ];
     let labels = ["TRACKS", "RACKS 1-16", "GLOBAL BUSES", "OUTPUTS"];
-    let tab_w: u16 = 128;
+    let tab_w: u16 = 112;
     for (idx, (tab, label)) in tabs.iter().zip(labels.iter()).enumerate() {
-        let x = 4 + (idx as i16) * (tab_w as i16 + 4);
+        let x = 10 + (idx as i16) * (tab_w as i16 + 2);
         let active = ui.buses_tab == *tab;
-        b.matte_button(
-            RectI16::new(x, BODY_Y, tab_w, 40),
+        let vis = RectI16::new(x, BODY_Y + 10, tab_w, 28);
+        b.fill_rounded(vis, 2, if active { SURFACE_2 } else { SURFACE_1 });
+        b.stroke_rounded(vis, 2, 1, BORDER_HAIRLINE);
+        if active {
+            b.fill(RectI16::new(vis.x + 1, vis.y, vis.w - 2, 2), ACCENT_BLUE);
+        }
+        b.styled_text(
+            vis,
             *label,
-            active,
-            UiMsg::SetBusesTab(*tab),
+            UiTextStyle::Caption,
+            UiTextAlign::Center,
+            if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
         );
+        b.add_target(RectI16::new(x, BODY_Y, tab_w, 40), UiMsg::SetBusesTab(*tab));
     }
 
     // Active rack pill + chain counter on right of sub-tab bar
@@ -1465,8 +1473,8 @@ fn render_buses_outputs(
     ];
     let focused = snap.focus.focused_rack;
     for (r, rack_name) in rack_names.iter().enumerate() {
-        let y = BODY_Y + 88 + (r as i16) * 16;
-        let row_h: u16 = 14;
+        let y = BODY_Y + 90 + (r as i16) * 19;
+        let row_h: u16 = 16;
         let is_focused = r == focused.index();
         let rid = RackId::new(r as u8).unwrap_or(focused);
         let color = rack_color(r);
