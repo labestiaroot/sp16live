@@ -265,7 +265,7 @@ fn render_src_pane(
 
     // PLAYBACK card (x=20, w=126).
     let play = RectI16::new(20, row_y, 126, row_h);
-    b.fill_rounded(play, 4, SURFACE_2);
+    b.fill_rounded(play, 4, BG_PANEL);
     b.stroke_rounded(play, 4, 1, BORDER_HAIRLINE);
     b.styled_text(
         RectI16::new(play.x + 8, play.y + 6, 100, 14),
@@ -275,7 +275,7 @@ fn render_src_pane(
         TEXT_SECONDARY,
     );
     let wave_rect = RectI16::new(play.x + 6, play.y + 24, play.w - 12, 132);
-    b.fill_rounded(wave_rect, 3, BG_GRAPH);
+    b.fill_rounded(wave_rect, 3, BG_CANVAS);
     b.stroke_rounded(wave_rect, 3, 1, BORDER_HAIRLINE);
     for frac in [0.25f32, 0.5, 0.75] {
         let gy = wave_rect.y + (f32::from(wave_rect.h) * frac).round() as i16;
@@ -381,7 +381,7 @@ fn render_src_pane(
 
     // AMP ENV card (x=160, w=106).
     let amp = RectI16::new(160, row_y, 106, row_h);
-    b.fill_rounded(amp, 4, SURFACE_2);
+    b.fill_rounded(amp, 4, BG_PANEL);
     b.stroke_rounded(amp, 4, 1, BORDER_HAIRLINE);
     b.styled_text(
         RectI16::new(amp.x + 8, amp.y + 6, amp.w - 16, 14),
@@ -391,7 +391,7 @@ fn render_src_pane(
         TEXT_SECONDARY,
     );
     let amp_graph = RectI16::new(amp.x + 6, amp.y + 24, amp.w - 12, 132);
-    b.fill_rounded(amp_graph, 3, BG_GRAPH);
+    b.fill_rounded(amp_graph, 3, BG_CANVAS);
     b.stroke_rounded(amp_graph, 3, 1, BORDER_HAIRLINE);
     render_mini_adsr(
         b,
@@ -414,7 +414,7 @@ fn render_src_pane(
 
     // LFO card (x=280, w=106).
     let lfo = RectI16::new(280, row_y, 106, row_h);
-    b.fill_rounded(lfo, 4, SURFACE_2);
+    b.fill_rounded(lfo, 4, BG_PANEL);
     b.stroke_rounded(lfo, 4, 1, BORDER_HAIRLINE);
     b.styled_text(
         RectI16::new(lfo.x + 8, lfo.y + 6, lfo.w - 16, 14),
@@ -424,7 +424,7 @@ fn render_src_pane(
         TEXT_SECONDARY,
     );
     let lfo_graph = RectI16::new(lfo.x + 6, lfo.y + 24, lfo.w - 12, 132);
-    b.fill_rounded(lfo_graph, 3, BG_GRAPH);
+    b.fill_rounded(lfo_graph, 3, BG_CANVAS);
     b.stroke_rounded(lfo_graph, 3, 1, BORDER_HAIRLINE);
     render_mini_lfo(
         b,
@@ -448,7 +448,7 @@ fn render_src_pane(
     // DEVICE CHAIN card (x=400, w=380).
     let chain = RectI16::new(400, row_y, 380, row_h);
     let active_fx = trk.fx_slots.iter().filter(|s| !s.is_empty()).count();
-    b.fill_rounded(chain, 4, SURFACE_2);
+    b.fill_rounded(chain, 4, BG_PANEL);
     b.stroke_rounded(chain, 4, 1, BORDER_HAIRLINE);
     b.styled_text(
         RectI16::new(chain.x + 10, chain.y + 6, 220, 14),
@@ -462,7 +462,15 @@ fn render_src_pane(
         let sr = RectI16::new(sx, chain.y + 24, 116, 162);
         let fx = &trk.fx_slots[usize::from(slot)];
         let selected = trk.selected_fx_slot == slot;
-        b.fill_rounded(sr, 4, if selected { BG_CARD_SEL } else { SURFACE_1 });
+        let empty = fx.is_empty();
+        let card_fill = if empty {
+            BG_CANVAS
+        } else if selected {
+            BG_CARD_SEL
+        } else {
+            BG_PANEL
+        };
+        b.fill_rounded(sr, 4, card_fill);
         b.stroke_rounded(
             sr,
             4,
@@ -484,74 +492,58 @@ fn render_src_pane(
                 TEXT_SECONDARY
             },
         );
-        let (name, badge, badge_col, status) = if fx.is_empty() {
-            ("EMPTY".to_owned(), "OFF".to_owned(), TEXT_MUTED, "EMPTY")
-        } else if fx.bypassed {
-            (
-                fx_slot_label(snap, fx),
-                "BYP".to_owned(),
-                ACCENT_AMBER,
-                "BYPASSED",
-            )
+
+        let name = if empty {
+            "EMPTY".to_owned()
         } else {
-            (
-                fx_slot_label(snap, fx),
-                "ON".to_owned(),
-                ACCENT_GREEN,
-                "ACTIVE",
-            )
+            fx_slot_label(snap, fx)
         };
-        let pill = RectI16::new(sx + 72, sr.y + 4, 36, 16);
-        b.fill_rounded(pill, 8, with_alpha(badge_col, 28));
-        b.stroke_rounded(pill, 8, 1, badge_col);
-        b.styled_text(
-            pill,
-            badge,
-            UiTextStyle::Caption,
-            UiTextAlign::Center,
-            badge_col,
-        );
+        let status = if fx.bypassed { "BYPASSED" } else { "ACTIVE" };
+
+        if !empty {
+            let (badge, badge_col) = if fx.bypassed {
+                ("BYP".to_owned(), ACCENT_AMBER)
+            } else {
+                ("ON".to_owned(), ACCENT_BLUE)
+            };
+            let pill = RectI16::new(sx + 72, sr.y + 4, 36, 16);
+            b.fill_rounded(pill, 8, BG_CANVAS);
+            b.stroke_rounded(pill, 8, 1, badge_col);
+            b.styled_text(
+                pill,
+                badge,
+                UiTextStyle::Caption,
+                UiTextAlign::Center,
+                badge_col,
+            );
+        }
 
         let icon_rect = RectI16::new(sx + 40, sr.y + 40, 36, 36);
-        b.fill_rounded(icon_rect, 6, BG_GRAPH);
+        b.fill_rounded(icon_rect, 6, SURFACE_2);
         b.stroke_rounded(icon_rect, 6, 1, BORDER_HAIRLINE);
-        let icon = if fx.is_empty() {
-            UiIcon::Plus
-        } else {
-            UiIcon::Plug
-        };
+        let icon = if empty { UiIcon::Plus } else { UiIcon::Plug };
         b.icon(
             icon,
             icon_rect,
-            if fx.is_empty() {
-                TEXT_MUTED
-            } else {
-                DSP_COPPER
-            },
+            if empty { TEXT_MUTED } else { ACCENT_BLUE },
         );
 
         b.styled_text(
-            RectI16::new(sx + 6, sr.y + 88, sr.w - 12, 18),
+            RectI16::new(sx + 6, sr.y + 96, sr.w - 12, 18),
             name,
             UiTextStyle::Badge,
             UiTextAlign::Center,
-            if fx.is_empty() {
-                TEXT_MUTED
-            } else {
-                TEXT_PRIMARY
-            },
+            if empty { TEXT_MUTED } else { TEXT_PRIMARY },
         );
-        b.styled_text(
-            RectI16::new(sx + 6, sr.y + 108, sr.w - 12, 14),
-            status,
-            UiTextStyle::Caption,
-            UiTextAlign::Center,
-            if fx.is_empty() {
-                TEXT_MUTED
-            } else {
-                TEXT_SECONDARY
-            },
-        );
+        if !empty {
+            b.styled_text(
+                RectI16::new(sx + 6, sr.y + 116, sr.w - 12, 14),
+                status,
+                UiTextStyle::Caption,
+                UiTextAlign::Center,
+                TEXT_SECONDARY,
+            );
+        }
         // Bottom green mini-meter.
         let meter = RectI16::new(sx + 10, sr.bottom() as i16 - 18, sr.w - 20, 8);
         b.fill_rounded(meter, 3, BG_METER_TRACK);
