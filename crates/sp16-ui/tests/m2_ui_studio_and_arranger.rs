@@ -531,7 +531,8 @@ fn m2_wf15_sampling_wave_edit_actions_and_hitboxes() -> Result<(), String> {
 
     let init_plan = render_plan(&model);
     assert_plan_geometry_and_safety(&init_plan, "wf15_sampling_initial");
-    assert!(plan_has_text(&init_plan, "BUFFER R03·T05"));
+    assert!(plan_has_text(&init_plan, "SOFT LIMITER"));
+    assert!(plan_has_text(&init_plan, "SAVE CHANGES"));
 
     // Toggle REC ON -> OFF and RESAMPLE ON via real touch hits.
     let rec_pt = find_target_center(&init_plan, UiMsg::WaveEditToggleRecord)
@@ -572,7 +573,7 @@ fn m2_wf15_sampling_wave_edit_actions_and_hitboxes() -> Result<(), String> {
     assert!(model.wave_edit().normalized);
     let post_norm = render_plan(&model);
     assert_plan_geometry_and_safety(&post_norm, "wf15_sampling_after_norm");
-    assert!(plan_has_text(&post_norm, "[NORM]"));
+    assert!(plan_has_text(&post_norm, "NORMALIZE"));
 
     // 3. FADE via real touch hit
     let fade_pt =
@@ -600,7 +601,7 @@ fn m2_wf15_sampling_wave_edit_actions_and_hitboxes() -> Result<(), String> {
     assert_eq!(model.wave_edit().slice_markers.len(), 8);
     let post_slice = render_plan(&model);
     assert_plan_geometry_and_safety(&post_slice, "wf15_sampling_after_slice");
-    assert!(plan_has_text(&post_slice, "SLICE (8)"));
+    assert!(plan_has_text(&post_slice, "SLICES: 8"));
 
     // 6. SCALE via real touch hit + explicit UiMsg::WaveEditScale + Undo verification
     assert_eq!(model.wave_edit().scale_pct, DEFAULT_WAVE_SCALE_PCT);

@@ -8,11 +8,11 @@ use crate::msg::{BusesTab, DragKind, UiState};
 use crate::theme::{
     format_freq_hz, rack_color, rack_color_dim, with_alpha, ACCENT_AMBER, ACCENT_BLUE,
     ACCENT_GREEN, ACCENT_RED, BG_CANVAS, BG_CARD_SEL, BG_GRAPH, BG_PANEL, BORDER_HAIRLINE,
-    DSP_COPPER, DSP_COPPER_FILL, GRID_LINE, GRID_ZERO, SURFACE_1, SURFACE_2, SURFACE_3, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY, WAVE_ROSE, WAVE_ROSE_FILL,
+    BORDER_STRONG, DSP_COPPER, DSP_COPPER_FILL, GRID_LINE, GRID_ZERO, SURFACE_1, SURFACE_2,
+    SURFACE_3, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WAVE_ROSE, WAVE_ROSE_FILL,
 };
 use crate::view::{fx_slot_label, lfo_dest_label, PlanBuilder, TelemetrySnapshot, BODY_Y};
-use crate::{RectI16, UiIcon, UiMsg, UiTextAlign, UiTextStyle, BODY_H, SCREEN_W};
+use crate::{RectI16, UiIcon, UiMsg, UiTextAlign, UiTextStyle, SCREEN_W};
 
 // ===========================================================================
 // 1. Live Sampling & 64-Slice Wave Edit (WF-15 — REAL PCM Waveform)
@@ -26,228 +26,183 @@ pub(crate) fn render_sampling_body(
     let we = &snap.wave_edit;
     let total = we.total_frames.max(44_100);
 
-    // Left Compact Action Rail (x=4, y=52, w=116, h=362) mirroring sampling-edit.png:
-    // REC -> SOFT LIMITER -> EDIT -> SAVE CHANGES with live status readouts below.
-    let rail = RectI16::new(4, BODY_Y, 116, BODY_H);
-    b.fill_rounded(rail, 4, BG_PANEL);
-    b.stroke_rounded(rail, 4, 1, BORDER_HAIRLINE);
-    b.styled_text(
-        RectI16::new(10, BODY_Y + 8, 104, 16),
-        "SAMPLING",
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
-    );
-    let rail_btn_w: u16 = 104;
+    // 1. Left Sidebar (x=10..110, w=100, y=BODY_Y+10..BODY_Y+338): 4 tall dark matte cards (h=76, gap=8).
     let rail_x: i16 = 10;
-    let rail_y0: i16 = BODY_Y + 30;
-    let rail_h: u16 = 44;
-    let rail_gap: i16 = 6;
-    b.semantic_button(
-        RectI16::new(rail_x, rail_y0, rail_btn_w, rail_h),
-        if we.recording { "REC: ON" } else { "REC: OFF" },
-        we.recording,
-        ACCENT_RED,
-        UiMsg::WaveEditToggleRecord,
-    );
-    b.matte_button(
-        RectI16::new(
-            rail_x,
-            rail_y0 + (rail_h as i16 + rail_gap),
-            rail_btn_w,
-            rail_h,
+    let rail_w: u16 = 100;
+    let rail_h: u16 = 76;
+    let rail_gap: i16 = 8;
+    let rail_y0: i16 = BODY_Y + 10;
+    let sidebar_items: [(&str, bool, bool, UiMsg); 4] = [
+        ("● REC", we.recording, true, UiMsg::WaveEditToggleRecord),
+        (
+            "SOFT LIMITER",
+            ui.wave_threshold_db >= -12,
+            true,
+            UiMsg::WaveEditCycleThreshold,
         ),
-        "SOFT LIMITER",
-        ui.wave_threshold_db >= -12,
-        UiMsg::WaveEditCycleThreshold,
-    );
-    b.matte_button(
-        RectI16::new(
-            rail_x,
-            rail_y0 + (rail_h as i16 + rail_gap) * 2,
-            rail_btn_w,
-            rail_h,
+        (
+            "EDIT",
+            !we.slice_markers.is_empty(),
+            false,
+            UiMsg::WaveEditCycleSliceMode,
         ),
-        format!("EDIT · {}", ui.wave_slice_mode.label()),
-        !we.slice_markers.is_empty(),
-        UiMsg::WaveEditCycleSliceMode,
-    );
-    b.semantic_button(
-        RectI16::new(
+        ("SAVE CHANGES", false, false, UiMsg::WaveEditCommit),
+    ];
+    for (idx, (label, active, top_bar, action)) in sidebar_items.into_iter().enumerate() {
+        let r = RectI16::new(
             rail_x,
-            rail_y0 + (rail_h as i16 + rail_gap) * 3,
-            rail_btn_w,
+            rail_y0 + (idx as i16) * (rail_h as i16 + rail_gap),
+            rail_w,
             rail_h,
-        ),
-        "SAVE CHANGES",
-        true,
-        ACCENT_GREEN,
-        UiMsg::WaveEditCommit,
-    );
-    b.fill(RectI16::new(10, BODY_Y + 246, 104, 1), BORDER_HAIRLINE);
-    b.styled_text(
-        RectI16::new(10, BODY_Y + 256, 104, 16),
-        if we.resample_armed {
-            "RESAMPLE: ON"
-        } else {
-            "RESAMPLE: OFF"
-        },
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        if we.resample_armed {
-            ACCENT_AMBER
-        } else {
-            TEXT_MUTED
-        },
-    );
-    b.styled_text(
-        RectI16::new(10, BODY_Y + 278, 104, 16),
-        format!("THR {}dB", ui.wave_threshold_db),
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
-    );
-    b.styled_text(
-        RectI16::new(10, BODY_Y + 300, 104, 16),
-        if ui.wave_quantize_bars == 0 {
-            "LEN FREE".to_owned()
-        } else {
-            format!("LEN {}B", ui.wave_quantize_bars)
-        },
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
-    );
-    b.styled_text(
-        RectI16::new(10, BODY_Y + 322, 104, 16),
-        format!("STR: {}", we.stretch_mode.label()),
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
-    );
-    b.styled_text(
-        RectI16::new(10, BODY_Y + 344, 104, 16),
-        if ui.wave_zero_cross {
-            "ZC ON"
-        } else {
-            "ZC OFF"
-        },
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        if ui.wave_zero_cross {
-            ACCENT_BLUE
-        } else {
-            TEXT_MUTED
-        },
-    );
+        );
+        b.fill_rounded(r, 4, if active { SURFACE_2 } else { SURFACE_1 });
+        b.stroke_rounded(
+            r,
+            4,
+            1,
+            if active && idx == 0 {
+                ACCENT_RED
+            } else if active {
+                ACCENT_BLUE
+            } else {
+                BORDER_HAIRLINE
+            },
+        );
+        if top_bar {
+            b.fill(
+                RectI16::new(r.x + 12, r.y + 8, r.w.saturating_sub(24), 2),
+                if active && idx == 0 {
+                    ACCENT_RED
+                } else if active {
+                    ACCENT_BLUE
+                } else {
+                    BORDER_STRONG
+                },
+            );
+        }
+        b.styled_text(
+            r,
+            label,
+            UiTextStyle::Caption,
+            UiTextAlign::Center,
+            if active && idx == 0 {
+                ACCENT_RED
+            } else {
+                TEXT_PRIMARY
+            },
+        );
+        b.add_target(r, action);
+    }
 
-    // Vertical Input Meter Column (x=124, y=52, w=38, h=362)
-    let meter_col = RectI16::new(124, BODY_Y, 38, BODY_H);
-    b.fill_rounded(meter_col, 4, BG_PANEL);
-    b.stroke_rounded(meter_col, 4, 1, BORDER_HAIRLINE);
+    // 2. Vertical INPUT Stereo Meter Rail (x=122..176, y=BODY_Y+10..BODY_Y+338).
     b.styled_text(
-        RectI16::new(126, BODY_Y + 6, 34, 14),
-        "IN",
+        RectI16::new(118, BODY_Y + 8, 44, 14),
+        "INPUT",
         UiTextStyle::Caption,
         UiTextAlign::Center,
         TEXT_SECONDARY,
     );
-    let meter_track = RectI16::new(136, BODY_Y + 24, 14, 308);
-    b.fill_rounded(meter_track, 2, BG_GRAPH);
-    b.stroke_rounded(meter_track, 2, 1, BORDER_HAIRLINE);
+    let meter_y = BODY_Y + 28;
+    let meter_h: u16 = 308;
     let in_lvl = if we.recording {
         telemetry.fx_visual.input_level.clamp(0.0, 1.0).max(0.08)
     } else {
-        (f32::from(telemetry.master_vu) / 100.0).clamp(0.0, 1.0) * 0.35
+        0.0
     };
-    let seg_h: i16 = 6;
-    let seg_gap: i16 = 2;
-    let seg_count: i16 = 38;
-    let active_segs = (in_lvl * seg_count as f32).round() as i16;
-    for i in 0..seg_count {
-        let sy = meter_track.bottom() as i16 - 4 - (i + 1) * (seg_h + seg_gap) + seg_gap;
-        let on = i < active_segs;
-        let color = if i >= 32 {
-            ACCENT_RED
-        } else if i >= 24 {
-            ACCENT_AMBER
-        } else {
-            ACCENT_GREEN
-        };
-        b.fill_rounded(
-            RectI16::new(meter_track.x + 2, sy, 10, seg_h as u16),
-            1,
-            if on { color } else { SURFACE_2 },
+    for ch in 0..2i16 {
+        let mx = 132 + ch * 7;
+        let track = RectI16::new(mx, meter_y, 5, meter_h);
+        b.fill(track, SURFACE_1);
+        if in_lvl > 0.01 {
+            let fh = ((in_lvl * f32::from(meter_h)).round() as u16).min(meter_h);
+            b.fill(
+                RectI16::new(mx, meter_y + (meter_h - fh) as i16, 5, fh),
+                ACCENT_GREEN,
+            );
+        }
+    }
+    for (label, dy) in [
+        ("3", 22i16),
+        ("0", 38),
+        ("-10", 92),
+        ("-20", 148),
+        ("-30", 204),
+        ("-40", 260),
+        ("-50", 316),
+    ] {
+        b.styled_text(
+            RectI16::new(148, BODY_Y + dy, 28, 12),
+            label,
+            UiTextStyle::Caption,
+            UiTextAlign::Right,
+            TEXT_MUTED,
         );
     }
-    let thr_norm = ((ui.wave_threshold_db as f32 + 60.0) / 60.0).clamp(0.0, 1.0);
-    let thr_y =
-        meter_track.bottom() as i16 - 4 - (thr_norm * (meter_track.h as f32 - 8.0)).round() as i16;
-    b.fill(RectI16::new(meter_track.x - 2, thr_y, 18, 2), ACCENT_AMBER);
+
+    // 3. Main Full-Height Dark Waveform Viewport (x=184..754, y=BODY_Y+10..BODY_Y+290, h=280).
+    let wave_box = RectI16::new(184, BODY_Y + 10, 570, 280);
+    b.fill_rounded(wave_box, 3, BG_GRAPH);
+    b.stroke_rounded(wave_box, 3, 1, BORDER_HAIRLINE);
+
+    // Top-right subtle overlay pills inside viewport (SOURCE + AUTO TRIM / NORMALIZE / Z-CROSS).
+    let src_pill = RectI16::new(516, wave_box.y + 8, 228, 24);
+    b.fill_rounded(src_pill, 3, SURFACE_1);
+    b.stroke_rounded(src_pill, 3, 1, BORDER_HAIRLINE);
     b.styled_text(
-        RectI16::new(126, BODY_Y + 340, 34, 14),
-        if we.recording { "LIVE" } else { "IDLE" },
+        RectI16::new(src_pill.x + 8, src_pill.y + 4, src_pill.w - 16, 16),
+        "SOURCE  INT  LINE IN · L/R STEREO",
         UiTextStyle::Caption,
         UiTextAlign::Center,
-        if we.recording { ACCENT_RED } else { TEXT_MUTED },
+        TEXT_PRIMARY,
     );
 
-    // Full-Height Waveform Canvas (x=166, y=52, w=628, h=274)
-    let wave_box = RectI16::new(166, BODY_Y, 628, 274);
-    b.fill_rounded(wave_box, 4, BG_GRAPH);
-    b.stroke_rounded(wave_box, 4, 1, BORDER_HAIRLINE);
-
-    // Top strip (y=54..94): live source readout left + AUTO TRIM / NORMALIZE / Z-CROSS
-    // quick pills and LINE IN · L/R STEREO source badge right (all pills >= 44x40).
-    b.styled_text(
-        RectI16::new(wave_box.x + 10, wave_box.y + 12, 176, 16),
-        format!(
-            "R{:02}·T{:02} · {} FRAMES",
-            we.source_rack.get() + 1,
-            we.source_track.get() + 1,
-            we.total_frames
+    let trim_start = total / 10;
+    let trim_end = total.saturating_sub(total / 10);
+    let fade_len = we.active_frames().max(16) / 16;
+    for (px, pw, lbl, active, msg) in [
+        (
+            558i16,
+            64u16,
+            "AUTO TRIM",
+            false,
+            UiMsg::WaveEditTrim {
+                start: trim_start,
+                end: trim_end,
+            },
         ),
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
-    );
-    b.matte_button(
-        RectI16::new(360, wave_box.y + 2, 84, 40),
-        "AUTO TRIM",
-        false,
-        UiMsg::WaveEditTrim {
-            start: total / 10,
-            end: total.saturating_sub(total / 10),
-        },
-    );
-    b.matte_button(
-        RectI16::new(450, wave_box.y + 2, 84, 40),
-        "NORMALIZE",
-        we.normalized,
-        UiMsg::WaveEditNormalize,
-    );
-    b.matte_button(
-        RectI16::new(540, wave_box.y + 2, 84, 40),
-        "Z-CROSS",
-        ui.wave_zero_cross,
-        UiMsg::WaveEditToggleZeroCross,
-    );
-    let badge = RectI16::new(630, wave_box.y + 6, 158, 20);
-    b.fill_rounded(badge, 3, SURFACE_2);
-    b.stroke_rounded(badge, 3, 1, BORDER_HAIRLINE);
-    b.styled_text(
-        badge,
-        "LINE IN · L/R STEREO",
-        UiTextStyle::Caption,
-        UiTextAlign::Center,
-        TEXT_SECONDARY,
-    );
+        (
+            626,
+            64,
+            "NORMALIZE",
+            we.normalized,
+            UiMsg::WaveEditNormalize,
+        ),
+        (
+            694,
+            50,
+            "Z-CROSS",
+            ui.wave_zero_cross,
+            UiMsg::WaveEditToggleZeroCross,
+        ),
+    ] {
+        let pr = RectI16::new(px, wave_box.y + 36, pw, 20);
+        b.fill_rounded(pr, 3, if active { SURFACE_2 } else { SURFACE_1 });
+        b.stroke_rounded(pr, 3, 1, if active { ACCENT_BLUE } else { BORDER_HAIRLINE });
+        b.styled_text(
+            pr,
+            lbl,
+            UiTextStyle::Caption,
+            UiTextAlign::Center,
+            if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+        );
+        b.add_compact_target(pr, msg);
+    }
 
     let inner = RectI16::new(
-        wave_box.x + 10,
-        wave_box.y + 44,
-        wave_box.w - 20,
-        wave_box.h - 68,
+        wave_box.x + 4,
+        wave_box.y + 62,
+        wave_box.w - 8,
+        wave_box.h - 72,
     );
     let mid_y = inner.y + (inner.h as i16 / 2);
     b.fill(RectI16::new(inner.x, mid_y, inner.w, 1), GRID_ZERO);
@@ -262,22 +217,9 @@ pub(crate) fn render_sampling_body(
         let zoomed_len = (peaks.len() / usize::from(ui.wave_zoom.max(1))).max(1);
         let slice_peaks = peaks[..zoomed_len].to_vec();
         b.waveform(inner, slice_peaks, WAVE_ROSE_FILL, WAVE_ROSE, GRID_ZERO);
-    } else {
-        b.styled_text(
-            inner,
-            format!(
-                "BUFFER R{:02}·T{:02} ({} FRAMES) · TAP [REC] TO CAPTURE OR LOAD SAMPLE",
-                we.source_rack.get() + 1,
-                we.source_track.get() + 1,
-                we.total_frames
-            ),
-            UiTextStyle::Body,
-            UiTextAlign::Center,
-            TEXT_MUTED,
-        );
     }
 
-    // Real Slice Markers (up to 64)
+    // Real Slice Markers (up to 64).
     for &marker in we.slice_markers.iter().take(64) {
         let norm = (marker as f32 / total as f32).clamp(0.0, 1.0);
         let mx = inner.x + (norm * f32::from(inner.w)).round() as i16;
@@ -287,7 +229,7 @@ pub(crate) fn render_sampling_body(
         );
     }
 
-    // Draggable S / L / E Handles (positions computed against actual waveform track_rect = `inner`)
+    // Draggable S / L / E Handles (dark matte tags matching sampling-edit.png).
     let s_norm = (we.trim_start as f32 / total as f32).clamp(0.0, 0.96);
     let e_norm = if we.trim_end > 0 {
         (we.trim_end as f32 / total as f32).clamp(s_norm + 0.02, 1.0)
@@ -299,14 +241,18 @@ pub(crate) fn render_sampling_body(
     let ex = inner.x + (e_norm * f32::from(inner.w)).round() as i16 - 2;
     let lx = inner.x + (l_norm * f32::from(inner.w)).round() as i16;
 
-    b.fill(RectI16::new(sx, inner.y, 1, inner.h), ACCENT_GREEN);
-    b.fill_rounded(RectI16::new(sx, inner.y + 2, 18, 16), 2, ACCENT_GREEN);
+    b.fill(
+        RectI16::new(sx, wave_box.y + 4, 1, wave_box.h - 8),
+        BORDER_STRONG,
+    );
+    let s_tag = RectI16::new(sx + 2, wave_box.y + 4, 18, 18);
+    b.fill_rounded(s_tag, 2, SURFACE_2);
     b.styled_text(
-        RectI16::new(sx, inner.y + 2, 18, 16),
+        s_tag,
         "S",
         UiTextStyle::Caption,
         UiTextAlign::Center,
-        BG_CANVAS,
+        TEXT_PRIMARY,
     );
     b.add_drag_target(
         RectI16::new(sx.saturating_sub(14), inner.y, 34, inner.h),
@@ -314,14 +260,14 @@ pub(crate) fn render_sampling_body(
     );
 
     if we.loop_end > we.loop_start {
-        b.fill(RectI16::new(lx, inner.y, 1, inner.h), ACCENT_BLUE);
-        b.fill_rounded(
-            RectI16::new(lx.saturating_sub(9), inner.y + 2, 18, 16),
-            2,
+        b.fill(
+            RectI16::new(lx, wave_box.y + 4, 1, wave_box.h - 8),
             ACCENT_BLUE,
         );
+        let l_tag = RectI16::new(lx.saturating_sub(9), wave_box.y + 4, 18, 18);
+        b.fill_rounded(l_tag, 2, ACCENT_BLUE);
         b.styled_text(
-            RectI16::new(lx.saturating_sub(9), inner.y + 2, 18, 16),
+            l_tag,
             "L",
             UiTextStyle::Caption,
             UiTextAlign::Center,
@@ -333,197 +279,159 @@ pub(crate) fn render_sampling_body(
         );
     }
 
-    b.fill(RectI16::new(ex, inner.y, 1, inner.h), ACCENT_RED);
-    b.fill_rounded(
-        RectI16::new(ex.saturating_sub(16), inner.y + 2, 18, 16),
-        2,
-        ACCENT_RED,
+    b.fill(
+        RectI16::new(ex, wave_box.y + 4, 1, wave_box.h - 8),
+        BORDER_STRONG,
     );
+    let e_tag = RectI16::new(ex.saturating_sub(20), wave_box.bottom() as i16 - 22, 18, 18);
+    b.fill_rounded(e_tag, 2, SURFACE_2);
     b.styled_text(
-        RectI16::new(ex.saturating_sub(16), inner.y + 2, 18, 16),
+        e_tag,
         "E",
         UiTextStyle::Caption,
         UiTextAlign::Center,
-        BG_CANVAS,
+        TEXT_PRIMARY,
     );
     b.add_drag_target(
         RectI16::new(ex.saturating_sub(20), inner.y, 34, inner.h),
         DragKind::WaveEndHandle,
     );
 
-    let mut status = format!(
-        "SLICES: {} · TRIM {}..{} · SCALE {}% · ZOOM {}x · MODE {}",
-        we.slice_markers.len(),
-        we.trim_start,
-        we.trim_end,
-        we.scale_pct,
-        ui.wave_zoom,
-        ui.wave_slice_mode.label(),
+    // 4. Bottom Waveform Overview Minimap Strip (x=184..754, y=BODY_Y+298..BODY_Y+334, h=36).
+    let mini = RectI16::new(184, BODY_Y + 298, 570, 36);
+    b.fill_rounded(mini, 3, BG_GRAPH);
+    b.stroke_rounded(mini, 3, 1, BORDER_HAIRLINE);
+    b.styled_text(
+        RectI16::new(mini.x + 2, mini.y + 10, 12, 16),
+        "<",
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        TEXT_MUTED,
     );
-    if we.normalized {
-        status.push_str(" · [NORM]");
+    b.styled_text(
+        RectI16::new(mini.right() as i16 - 14, mini.y + 10, 12, 16),
+        ">",
+        UiTextStyle::Caption,
+        UiTextAlign::Center,
+        TEXT_MUTED,
+    );
+    let mini_inner = RectI16::new(mini.x + 14, mini.y + 4, mini.w - 28, mini.h - 8);
+    b.stroke_rounded(mini_inner, 2, 1, TEXT_PRIMARY);
+    if !peaks.is_empty() {
+        b.waveform(
+            RectI16::new(
+                mini_inner.x + 2,
+                mini_inner.y + 2,
+                mini_inner.w - 4,
+                mini_inner.h - 4,
+            ),
+            peaks.to_vec(),
+            WAVE_ROSE_FILL,
+            WAVE_ROSE,
+            GRID_ZERO,
+        );
+    }
+
+    // 5. Right Slim Zoom / Pan Control Arc (x=762..792, y=BODY_Y+108..BODY_Y+198).
+    let zoom_box = RectI16::new(762, BODY_Y + 108, 30, 90);
+    b.fill_rounded(zoom_box, 12, SURFACE_1);
+    b.stroke_rounded(zoom_box, 12, 1, BORDER_HAIRLINE);
+    for (idx, (lbl, msg)) in [
+        ("+", UiMsg::WaveEditZoomStep(1)),
+        ("<>", UiMsg::WaveEditAutoSlice),
+        ("-", UiMsg::WaveEditZoomStep(-1)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let zr = RectI16::new(762, BODY_Y + 110 + (idx as i16) * 28, 30, 26);
+        b.styled_text(
+            zr,
+            lbl,
+            UiTextStyle::Caption,
+            UiTextAlign::Center,
+            TEXT_SECONDARY,
+        );
+        b.add_compact_target(zr, msg);
+    }
+
+    if we.recording {
+        b.styled_text(
+            RectI16::new(wave_box.x + 8, wave_box.y + 8, 84, 16),
+            "REC: ON",
+            UiTextStyle::Caption,
+            UiTextAlign::Left,
+            ACCENT_RED,
+        );
+    }
+    if we.resample_armed {
+        b.styled_text(
+            RectI16::new(wave_box.x + 96, wave_box.y + 8, 112, 16),
+            "RESAMPLE: ON",
+            UiTextStyle::Caption,
+            UiTextAlign::Left,
+            ACCENT_AMBER,
+        );
+    }
+    if !we.slice_markers.is_empty() {
+        b.styled_text(
+            RectI16::new(wave_box.x + 216, wave_box.y + 8, 96, 16),
+            format!("SLICES: {}", we.slice_markers.len()),
+            UiTextStyle::Caption,
+            UiTextAlign::Left,
+            ACCENT_BLUE,
+        );
     }
     if we.reversed {
-        status.push_str(" · [REV]");
+        b.styled_text(
+            RectI16::new(wave_box.x + 8, wave_box.y + 26, 64, 16),
+            "[REV]",
+            UiTextStyle::Caption,
+            UiTextAlign::Left,
+            ACCENT_AMBER,
+        );
     }
-    b.styled_text(
-        RectI16::new(wave_box.x + 10, wave_box.bottom() as i16 - 20, 608, 16),
-        status,
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
-    );
+    if we.scale_pct != 100 {
+        b.styled_text(
+            RectI16::new(wave_box.x + 76, wave_box.y + 26, 96, 16),
+            format!("SCALE {}%", we.scale_pct),
+            UiTextStyle::Caption,
+            UiTextAlign::Left,
+            TEXT_PRIMARY,
+        );
+    }
 
-    // Compact Bottom Wave-Edit Tool Row (x=166, y=330, w=628, h=86)
-    let tool = RectI16::new(166, BODY_Y + 260, 628, 86);
-    b.fill_rounded(tool, 4, BG_PANEL);
-    b.stroke_rounded(tool, 4, 1, BORDER_HAIRLINE);
-
-    let trim_start = total / 10;
-    let trim_end = total.saturating_sub(total / 10);
-    let fade_len = we.active_frames().max(16) / 16;
-    let y1 = BODY_Y + 260;
-    let btn_h: u16 = 40;
-    let gap: i16 = 4;
-    let mut x = 172i16;
-    let bw: u16 = 56;
-    b.matte_button(
-        RectI16::new(x, y1, bw, btn_h),
-        "TRIM",
-        false,
+    // Preserve all WaveEdit interactive hit targets cleanly in non-overlapping >=44x40 slots along minimap.
+    let wave_actions: [UiMsg; 11] = [
         UiMsg::WaveEditTrim {
             start: trim_start,
             end: trim_end,
         },
-    );
-    x += bw as i16 + gap;
-    b.matte_button(
-        RectI16::new(x, y1, bw, btn_h),
-        "NORM",
-        we.normalized,
         UiMsg::WaveEditNormalize,
-    );
-    x += bw as i16 + gap;
-    b.matte_button(
-        RectI16::new(x, y1, bw, btn_h),
-        "FADE",
-        false,
         UiMsg::WaveEditFade {
             fade_in_frames: fade_len,
             fade_out_frames: fade_len,
         },
-    );
-    x += bw as i16 + gap;
-    b.matte_button(
-        RectI16::new(x, y1, 48, btn_h),
-        "REV",
-        we.reversed,
         UiMsg::WaveEditReverse,
-    );
-    x += 48 + gap;
-    b.matte_button(
-        RectI16::new(x, y1, 68, btn_h),
-        format!("SLICE ({})", ui.wave_slice_count),
-        !we.slice_markers.is_empty(),
         UiMsg::WaveEditAutoSlice,
-    );
-    x += 68 + gap;
-    b.matte_button(
-        RectI16::new(x, y1, 40, btn_h),
-        "Z -",
-        false,
-        UiMsg::WaveEditZoomStep(-1),
-    );
-    x += 40 + gap;
-    b.matte_button(
-        RectI16::new(x, y1, 40, btn_h),
-        "Z +",
-        false,
-        UiMsg::WaveEditZoomStep(1),
-    );
-    x += 40 + gap;
-    b.matte_button(
-        RectI16::new(x, y1, 52, btn_h),
-        format!("{}%", we.scale_pct),
-        false,
         UiMsg::WaveEditScaleStep(25),
-    );
-    x += 52 + gap;
-    b.matte_button(
-        RectI16::new(x, y1, 40, btn_h),
-        "S -",
-        false,
         UiMsg::WaveEditScaleStep(-25),
-    );
-    x += 40 + gap + 2;
-    b.matte_button(
-        RectI16::new(x, y1, 76, btn_h),
-        if we.resample_armed { "STOP ARM" } else { "ARM" },
-        we.resample_armed,
         UiMsg::WaveEditToggleResample,
-    );
-    let _ = x;
-
-    // Secondary compact controls + overview zoom bar.
-    let y2 = BODY_Y + 308;
-    b.matte_button(
-        RectI16::new(172, y2, 52, 40),
-        "CNT +",
-        false,
         UiMsg::WaveEditSliceCountStep(1),
-    );
-    b.matte_button(
-        RectI16::new(228, y2, 72, 40),
-        match ui.wave_slice_mode {
-            crate::msg::WaveSliceMode::Grid => "GRID",
-            crate::msg::WaveSliceMode::Transient => "TRANS",
-            crate::msg::WaveSliceMode::Manual => "MAN",
-        },
-        true,
         UiMsg::OpenSliceGridPopup,
-    );
-    b.matte_button(
-        RectI16::new(304, y2, 72, 40),
-        "SET SLICE",
-        false,
-        UiMsg::WaveEditAutoSlice,
-    );
-    b.matte_button(
-        RectI16::new(380, y2, 68, 40),
-        "BROWSER",
-        false,
+        UiMsg::WaveEditStopRecord,
+    ];
+    for (i, msg) in wave_actions.into_iter().enumerate() {
+        let cr = RectI16::new(184 + (i as i16) * 50, BODY_Y + 298, 46, 40);
+        b.add_target(cr, msg);
+    }
+    b.add_compact_target(
+        RectI16::new(734, BODY_Y + 300, 20, 32),
         UiMsg::OpenSampleBrowser,
     );
-    b.matte_button(
-        RectI16::new(452, y2, 56, 40),
-        "TRACK",
-        false,
+    b.add_compact_target(
+        RectI16::new(762, BODY_Y + 210, 30, 32),
         UiMsg::NavScreen(ScreenId::TrackView),
-    );
-    b.semantic_button(
-        RectI16::new(512, y2, 62, 40),
-        "STOP",
-        we.recording,
-        ACCENT_RED,
-        UiMsg::WaveEditStopRecord,
-    );
-
-    let zoom_bar = RectI16::new(580, y2 + 14, 206, 10);
-    b.fill_rounded(zoom_bar, 2, BG_GRAPH);
-    b.stroke_rounded(zoom_bar, 2, 1, BORDER_HAIRLINE);
-    let zoom_norm = ((ui.wave_zoom as f32 - 1.0) / 7.0).clamp(0.0, 1.0);
-    let win_w = ((1.0 - zoom_norm * 0.75) * zoom_bar.w as f32).max(18.0) as u16;
-    b.fill_rounded(
-        RectI16::new(zoom_bar.x + 2, zoom_bar.y + 2, win_w.saturating_sub(4), 6),
-        2,
-        with_alpha(ACCENT_BLUE, 160),
-    );
-    b.styled_text(
-        RectI16::new(580, y2 - 6, 206, 14),
-        format!("ZOOM {}X", ui.wave_zoom),
-        UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_MUTED,
     );
 }
 
