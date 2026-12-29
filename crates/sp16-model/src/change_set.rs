@@ -169,4 +169,47 @@ mod change_set_tests {
         let dc = cs.dirty_chunks();
         assert!(dc.is_empty());
     }
+
+    #[test]
+    fn dirty_chunks_and_change_set_mutant_killers() {
+        let mut a = DirtyChunks::default();
+        assert!(a.is_empty());
+        assert!(!a.project);
+        assert_eq!(a.scene_mask, 0);
+
+        // Only project set => not empty (kills && -> || and constant true)
+        a.mark_project();
+        assert!(a.project);
+        assert!(!a.is_empty());
+
+        // Only scene set => not empty (kills && -> ||, << -> >>, |= -> &=)
+        let mut b = DirtyChunks::default();
+        b.mark_scene(3);
+        assert!(!b.project);
+        assert_eq!(b.scene_mask, 1u16 << 3);
+        assert!(!b.is_empty());
+
+        // Merge combines disjoint scene masks with bitwise OR (kills |= -> &=)
+        let mut c = DirtyChunks::default();
+        c.mark_scene(1);
+        c.merge(&mut b);
+        assert!(!c.project);
+        assert_eq!(c.scene_mask, (1u16 << 1) | (1u16 << 3));
+
+        // Merge propagates project=true from other
+        c.merge(&mut a);
+        assert!(c.project);
+        assert_eq!(c.scene_mask, (1u16 << 1) | (1u16 << 3));
+
+        // ChangeSet::merge also merges dirty_chunks scene_mask
+        let mut cs1 = ChangeSet::default();
+        cs1.dirty_chunks.mark_scene(2);
+        let mut cs2 = ChangeSet::default();
+        cs2.record_structural(ChangeKind::Track);
+        cs2.dirty_chunks.mark_scene(5);
+        cs1.merge(&mut cs2);
+        assert_eq!(cs1.kind, ChangeKind::Track);
+        assert!(cs1.dirty_chunks().project);
+        assert_eq!(cs1.dirty_chunks().scene_mask, (1u16 << 2) | (1u16 << 5));
+    }
 }

@@ -113,7 +113,7 @@ jobs:
           if summary_path:
               with open(summary_path, "a", encoding="utf-8") as out:
                   out.write(report)
-          floor = 88.0
+          floor = 92.0
           if tot_pct < floor:
               print(f"FAIL: workspace line coverage {tot_pct:.2f}% < floor {floor:.2f}%", file=sys.stderr)
               sys.exit(1)
