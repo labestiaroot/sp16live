@@ -8966,3 +8966,225 @@ fn ola_d_bundle_and_pioneer_prj_edge_coverage() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn ola_d_model_zlib_zip_and_lib_store_deep_edges() {
+    use sp16_model::zlib_zip::ZlibZipError;
+
+    // ---------- zlib_zip: stored vs deflate, multi-entry, empty archive ----------
+    let entries = vec![
+        sp16_model::ZipEntry {
+            name: "empty.bin".to_owned(),
+            data: Vec::new(),
+        },
+        sp16_model::ZipEntry {
+            name: "data/repeated.txt".to_owned(),
+            data: b"AB".repeat(200),
+        },
+        sp16_model::ZipEntry {
+            name: "data/noise.bin".to_owned(),
+            data: (0u8..=255).collect(),
+        },
+    ];
+    let archive = sp16_model::write_zip(&entries).unwrap();
+    assert!(sp16_model::looks_like_zip(&archive));
+    let decoded = sp16_model::read_zip(&archive, sp16_model::ZipLimits::default()).unwrap();
+    assert_eq!(decoded, entries);
+
+    // Empty archive round-trips.
+    let empty_zip = sp16_model::write_zip(&[]).unwrap();
+    assert!(
+        sp16_model::read_zip(&empty_zip, sp16_model::ZipLimits::default())
+            .unwrap()
+            .is_empty()
+    );
+
+    // Path-traversal / absolute / backslash / control rejection.
+    assert!(!sp16_model::is_safe_zip_entry_name("../escape.prj"));
+    assert!(!sp16_model::is_safe_zip_entry_name("/abs.prj"));
+    assert!(!sp16_model::is_safe_zip_entry_name("a\\b.prj"));
+    assert!(!sp16_model::is_safe_zip_entry_name("dir/../x"));
+    assert!(sp16_model::is_safe_zip_entry_name("dir/x.prj"));
+    assert!(matches!(
+        sp16_model::write_zip(&[sp16_model::ZipEntry {
+            name: "../escape.prj".to_owned(),
+            data: vec![1]
+        }]),
+        Err(ZlibZipError::UnsafeEntryName(_))
+    ));
+    assert!(matches!(
+        sp16_model::write_zip(&[sp16_model::ZipEntry {
+            name: "/abs.prj".to_owned(),
+            data: vec![1]
+        }]),
+        Err(ZlibZipError::UnsafeEntryName(_))
+    ));
+
+    // Out-of-range entry count.
+    assert!(matches!(
+        sp16_model::write_zip(&vec![
+            sp16_model::ZipEntry {
+                name: "a".to_owned(),
+                data: vec![1]
+            };
+            sp16_model::DEFAULT_MAX_ZIP_ENTRIES + 1
+        ]),
+        Err(ZlibZipError::TooManyZipEntries { .. })
+    ));
+
+    // Inflate size limit exceeded (zip bomb).
+    let bomb = sp16_model::write_zip(&[sp16_model::ZipEntry {
+        name: "bomb.bin".to_owned(),
+        data: vec![0u8; 100_000],
+    }])
+    .unwrap();
+    let capped = sp16_model::read_zip(
+        &bomb,
+        sp16_model::ZipLimits {
+            max_entries: 16,
+            max_total_uncompressed: 1024,
+        },
+    );
+    assert!(matches!(
+        capped,
+        Err(ZlibZipError::InflateCapExceeded { limit: 1024, .. })
+    ));
+
+    // Empty/truncated input errors.
+    assert!(matches!(
+        sp16_model::read_zip(&[0u8; 4], sp16_model::ZipLimits::default()),
+        Err(ZlibZipError::InvalidZipSignature)
+    ));
+    assert!(matches!(
+        sp16_model::read_zip(&[0u8; 30], sp16_model::ZipLimits::default()),
+        Err(ZlibZipError::InvalidZipSignature)
+    ));
+
+    // Corrupt EOCD signature.
+    let mut bad_eocd = archive.clone();
+    let eocd_pos = bad_eocd.len() - 22;
+    bad_eocd[eocd_pos] ^= 0xFF;
+    assert!(matches!(
+        sp16_model::read_zip(&bad_eocd, sp16_model::ZipLimits::default()),
+        Err(ZlibZipError::InvalidZipSignature)
+    ));
+
+    // Parse cd_offset to tamper central directory.
+    let cd_offset = u32::from_le_bytes([
+        archive[eocd_pos + 16],
+        archive[eocd_pos + 17],
+        archive[eocd_pos + 18],
+        archive[eocd_pos + 19],
+    ]) as usize;
+
+    // Corrupt central directory signature.
+    let mut bad_cd = archive.clone();
+    bad_cd[cd_offset] ^= 0xFF;
+    assert!(matches!(
+        sp16_model::read_zip(&bad_cd, sp16_model::ZipLimits::default()),
+        Err(ZlibZipError::InvalidZipSignature)
+    ));
+
+    // Corrupt expected CRC32 in central directory -> Crc32Mismatch.
+    let mut bad_crc = archive.clone();
+    bad_crc[cd_offset + 16] ^= 0xFF;
+    assert!(matches!(
+        sp16_model::read_zip(&bad_crc, sp16_model::ZipLimits::default()),
+        Err(ZlibZipError::Crc32Mismatch { .. })
+    ));
+
+    // zlib header errors.
+    assert_eq!(
+        sp16_model::zlib_decompress(&[0u8; 6], 1024),
+        Err(ZlibZipError::InvalidZlibHeader)
+    );
+    assert!(sp16_model::zlib_decompress_vltrgzip(b"badmagic", 1024).is_err());
+
+    // ---------- lib.rs: AppModel edge accessors / snapshot ----------
+    let mut model = sp16_model::AppModel::new();
+    assert_eq!(model.project_name(), "Untitled");
+    assert!(!model.is_playing());
+    assert_eq!(model.bpm_x100(), sp16_model::DEFAULT_BPM_X100);
+    assert_eq!(model.racks().len(), sp16_core::RACK_COUNT);
+    let r0 = sp16_core::RackId::ZERO;
+    let t0 = sp16_core::TrackId::ZERO;
+    let t1 = sp16_core::TrackId::from_const(1);
+    model.dispatch(sp16_model::Command::SetTrackSample {
+        rack: r0,
+        track: t0,
+        sample_id: Some("samples/kick.wav".to_owned()),
+    });
+    model.dispatch(sp16_model::Command::SetTrackPatternLength {
+        rack: r0,
+        track: t0,
+        len: 12,
+    });
+    let snap = model.snapshot();
+    assert_eq!(snap.active_screen, sp16_core::ScreenId::Home);
+    assert!(snap.revision > 0);
+
+    // scene/rack/track copy & clear boundaries via context sheet
+    model.dispatch(sp16_model::Command::OpenContextSheet);
+    model.dispatch(sp16_model::Command::ExecuteContextAction(
+        sp16_model::ContextAction::CopyTrack,
+    ));
+    model.dispatch(sp16_model::Command::SelectTrack(t1));
+    model.dispatch(sp16_model::Command::ExecuteContextAction(
+        sp16_model::ContextAction::PasteTrack,
+    ));
+    assert_eq!(
+        model.track(r0, t1).sample_id.as_deref(),
+        Some("samples/kick.wav")
+    );
+    assert_eq!(model.track(r0, t1).pattern_length, 12);
+    model.dispatch(sp16_model::Command::ExecuteContextAction(
+        sp16_model::ContextAction::ClearTrack,
+    ));
+    assert_eq!(model.track(r0, t1).sample_id, None);
+    model.dispatch(sp16_model::Command::Undo);
+    assert_eq!(
+        model.track(r0, t1).sample_id.as_deref(),
+        Some("samples/kick.wav")
+    );
+
+    // out-of-range index guards
+    assert!(sp16_core::RackId::new(16).is_none());
+    assert!(sp16_core::TrackId::new(16).is_none());
+    assert!(sp16_core::RackId::new(255).is_none());
+
+    // snapshot/diff helpers
+    let mut dc = sp16_model::DirtyChunks::default();
+    assert!(dc.is_empty());
+    dc.mark_project();
+    dc.mark_scene(3);
+    assert!(!dc.is_empty());
+    assert_eq!(dc.scene_mask, 1u16 << 3);
+    let mut dc2 = sp16_model::DirtyChunks::default();
+    dc2.mark_scene(5);
+    dc.merge(&mut dc2);
+    assert_eq!(dc.scene_mask, (1u16 << 3) | (1u16 << 5));
+    model.mark_saved();
+    assert!(!model.is_dirty());
+    assert_eq!(model.dirty_scenes_mask(), 0);
+
+    // serialization/validation error paths
+    assert!(sp16_model::validate_bundle_path(std::path::Path::new("")).is_err());
+    assert!(sp16_model::validate_bundle_path(std::path::Path::new("/dev/foo")).is_err());
+    assert!(sp16_model::decode_cbor(&[0xFF, 0xFF]).is_err());
+    let empty_dir = temp_dir("emptybundle");
+    assert!(sp16_model::AtomicFs::load_bundle(&empty_dir).is_err());
+    let _ = empty_dir;
+
+    // ModelError / BundleError display
+    assert!(sp16_model::ModelError::StageLockActive
+        .to_string()
+        .contains("stage_lock"));
+    assert!(sp16_model::BundleError::InvalidPath
+        .to_string()
+        .contains("invalid bundle path"));
+    assert!(sp16_model::CborError::UnexpectedEof
+        .to_string()
+        .contains("unexpected end"));
+
+    let _ = model;
+}
