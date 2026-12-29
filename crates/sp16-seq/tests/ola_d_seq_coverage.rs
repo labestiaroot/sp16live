@@ -441,3 +441,524 @@ fn ola_f_note_off_and_arranger_rt_mutant_killers() {
     assert!(arr.section(2).is_none());
     assert!(!arr.remove_section(99));
 }
+
+#[test]
+fn ola_f_pattern_and_grid_mutant_killers() {
+    use sp16_core::{LockSlot, PatternId, RackId, StepIdx, TrackId};
+    use sp16_seq::{
+        clamp_choke_group, clamp_micro_offset, clamp_pitch_semitones, clamp_probability,
+        clamp_ratchet, clamp_steps, clamp_swing_pct, clamp_velocity, euclidean_mask,
+        rotate_step_mask, swing_offset_ticks, LockChange, LockRuntimeState, PatternData,
+        RetriggerSpeed, SeqTrigger, SequencerGrid, StepClipboard, StepEvent, StepKind, StepLock,
+        StepLockBank, TrackSeqState, TrigCondition, DEFAULT_STEP_DIV_PPQ,
+    };
+
+    assert_eq!(clamp_steps(0), 1);
+    assert_eq!(clamp_steps(1), 1);
+    assert_eq!(clamp_steps(64), 64);
+    assert_eq!(clamp_steps(65), 64);
+    assert_eq!(clamp_velocity(0), 1);
+    assert_eq!(clamp_velocity(1), 1);
+    assert_eq!(clamp_velocity(127), 127);
+    assert_eq!(clamp_velocity(128), 127);
+    assert_eq!(clamp_probability(0), 0);
+    assert_eq!(clamp_probability(100), 100);
+    assert_eq!(clamp_probability(101), 100);
+    assert_eq!(clamp_probability(255), 100);
+    assert_eq!(clamp_micro_offset(-121), -120);
+    assert_eq!(clamp_micro_offset(-120), -120);
+    assert_eq!(clamp_micro_offset(119), 119);
+    assert_eq!(clamp_micro_offset(120), 119);
+    assert_eq!(clamp_ratchet(0), 1);
+    assert_eq!(clamp_ratchet(1), 1);
+    assert_eq!(clamp_ratchet(8), 8);
+    assert_eq!(clamp_ratchet(9), 8);
+    assert_eq!(clamp_pitch_semitones(-25), -24);
+    assert_eq!(clamp_pitch_semitones(-24), -24);
+    assert_eq!(clamp_pitch_semitones(24), 24);
+    assert_eq!(clamp_pitch_semitones(25), 24);
+    assert_eq!(clamp_swing_pct(49), 50);
+    assert_eq!(clamp_swing_pct(50), 50);
+    assert_eq!(clamp_swing_pct(75), 75);
+    assert_eq!(clamp_swing_pct(76), 75);
+    assert_eq!(clamp_choke_group(0), 0);
+    assert_eq!(clamp_choke_group(8), 8);
+    assert_eq!(clamp_choke_group(9), 8);
+
+    let mut pat = PatternData::new();
+    for &i in &[0u8, 15, 63] {
+        let si = StepIdx::clamped(i);
+        assert!(!pat.step(si).active);
+        pat.toggle_step(si);
+        assert!(pat.step(si).active);
+        pat.toggle_step(si);
+        assert!(!pat.step(si).active);
+    }
+    let oob = StepIdx::clamped(64);
+    assert_eq!(oob.get(), 63);
+    pat.toggle_step(oob);
+    assert!(pat.step(StepIdx::from_const(63)).active);
+
+    for (inp, exp) in [(0u8, 1u8), (1, 1), (64, 64), (65, 64), (255, 64)] {
+        pat.set_length_steps(inp);
+        assert_eq!(pat.length_steps, exp);
+        assert_eq!(pat.clamped_length(), exp);
+    }
+
+    for (inp, exp) in [
+        (0u8, 50u8),
+        (49, 50),
+        (50, 50),
+        (75, 75),
+        (76, 75),
+        (255, 75),
+    ] {
+        pat.set_swing_pct(inp);
+        assert_eq!(pat.swing_pct, exp);
+        assert_eq!(pat.clamped_swing_pct(), exp);
+    }
+
+    assert_eq!(swing_offset_ticks(0, 75, 240), 0);
+    assert_eq!(swing_offset_ticks(2, 75, 240), 0);
+    assert_eq!(swing_offset_ticks(1, 50, 240), 0);
+    assert_eq!(swing_offset_ticks(1, 75, 240), 120);
+    assert_eq!(swing_offset_ticks(1, 66, 240), 76);
+    assert_eq!(swing_offset_ticks(1, 75, 0), 0);
+    assert_eq!(swing_offset_ticks(1, 75, -10), 0);
+
+    assert_eq!(rotate_step_mask(0b0001, 4, 1), 0b0010);
+    assert_eq!(rotate_step_mask(0b0001, 4, -1), 0b1000);
+    assert_eq!(rotate_step_mask(0b0101, 4, 0), 0b0101);
+    assert_eq!(rotate_step_mask(0b0101, 4, 4), 0b0101);
+    assert_eq!(rotate_step_mask(0b0101, 4, -4), 0b0101);
+    let hm = rotate_step_mask((1u64 << 63) | 0b0001, 4, 1);
+    assert_eq!(hm, (1u64 << 63) | 0b0010);
+    assert_eq!(rotate_step_mask(1, 64, 63), 1u64 << 63);
+    assert_eq!(rotate_step_mask(1u64 << 63, 64, 1), 1);
+    assert_eq!(rotate_step_mask(0b1010, 1, 3), 0b1010);
+    assert_eq!(rotate_step_mask(0b1010, 0, 3), 0b1010);
+
+    let mut rp = PatternData::new();
+    rp.set_length_steps(4);
+    rp.set_step(StepIdx::from_const(0), StepEvent::trigger(10));
+    rp.set_motion(1, StepIdx::from_const(0), 77);
+    rp.rotate_steps(1);
+    assert!(rp.step(StepIdx::from_const(1)).active);
+    assert_eq!(rp.motion_at(1, StepIdx::from_const(1)), 77);
+    rp.rotate_steps(-1);
+    assert!(rp.step(StepIdx::from_const(0)).active);
+    assert_eq!(rp.motion_at(1, StepIdx::from_const(0)), 77);
+
+    let mut ev = StepEvent::empty();
+    ev.set_velocity(0);
+    assert_eq!(ev.velocity, 1);
+    ev.set_velocity(1);
+    assert_eq!(ev.velocity, 1);
+    ev.set_velocity(127);
+    assert_eq!(ev.velocity, 127);
+    ev.set_velocity(128);
+    assert_eq!(ev.velocity, 127);
+    ev.set_probability(0);
+    assert_eq!(ev.probability, 0);
+    ev.set_probability(100);
+    assert_eq!(ev.probability, 100);
+    ev.set_probability(101);
+    assert_eq!(ev.probability, 100);
+    ev.set_probability(255);
+    assert_eq!(ev.probability, 100);
+    ev.set_micro_offset(-121);
+    assert_eq!(ev.micro_offset_ticks, -120);
+    ev.set_micro_offset(-120);
+    assert_eq!(ev.micro_offset_ticks, -120);
+    ev.set_micro_offset(119);
+    assert_eq!(ev.micro_offset_ticks, 119);
+    ev.set_micro_offset(120);
+    assert_eq!(ev.micro_offset_ticks, 119);
+    ev.set_ratchet(0);
+    assert_eq!(ev.ratchet, 1);
+    ev.set_ratchet(1);
+    assert_eq!(ev.ratchet, 1);
+    ev.set_ratchet(8);
+    assert_eq!(ev.ratchet, 8);
+    ev.set_ratchet(9);
+    assert_eq!(ev.ratchet, 8);
+    ev.set_pitch_semitones(-25);
+    assert_eq!(ev.pitch_semitones, -24);
+    ev.set_pitch_semitones(-24);
+    assert_eq!(ev.pitch_semitones, -24);
+    ev.set_pitch_semitones(24);
+    assert_eq!(ev.pitch_semitones, 24);
+    ev.set_pitch_semitones(25);
+    assert_eq!(ev.pitch_semitones, 24);
+
+    assert_eq!(
+        TrigCondition::Ratio(0, 0).sanitized(),
+        TrigCondition::Ratio(1, 1)
+    );
+    assert_eq!(
+        TrigCondition::Ratio(9, 9).sanitized(),
+        TrigCondition::Ratio(8, 8)
+    );
+    assert_eq!(
+        TrigCondition::Ratio(2, 1).sanitized(),
+        TrigCondition::Ratio(1, 1)
+    );
+    assert_eq!(
+        TrigCondition::Ratio(3, 4).sanitized(),
+        TrigCondition::Ratio(3, 4)
+    );
+    assert!(!TrigCondition::Always.is_conditional());
+    assert!(TrigCondition::Fill.is_conditional());
+    assert!(TrigCondition::Pre.depends_on_prev());
+    assert!(!TrigCondition::Ratio(1, 2).depends_on_prev());
+    assert!(TrigCondition::Ratio(1, 2).evaluate(0, false, false));
+    assert!(!TrigCondition::Ratio(1, 2).evaluate(1, false, false));
+    assert!(TrigCondition::Ratio(2, 2).evaluate(1, false, false));
+    assert!(TrigCondition::Fill.evaluate(0, true, false));
+    assert!(!TrigCondition::Fill.evaluate(0, false, false));
+    assert!(TrigCondition::NotFill.evaluate(0, false, false));
+    assert!(!TrigCondition::NotFill.evaluate(0, true, false));
+    assert!(TrigCondition::First.evaluate(0, false, false));
+    assert!(!TrigCondition::First.evaluate(1, false, false));
+    assert!(TrigCondition::Pre.evaluate(0, false, true));
+    assert!(!TrigCondition::Pre.evaluate(0, false, false));
+    assert!(TrigCondition::NotPre.evaluate(0, false, false));
+    assert!(!TrigCondition::NotPre.evaluate(0, false, true));
+
+    let mut e2 = StepEvent::trigger(100);
+    e2.active = false;
+    assert_eq!(e2.effective_kind(), StepKind::Off);
+    let mut e3 = StepEvent::empty();
+    e3.active = true;
+    e3.kind = StepKind::Off;
+    assert_eq!(e3.effective_kind(), StepKind::Full);
+    assert_eq!(StepEvent::trigger(100).effective_velocity(), 100);
+    let mut half = StepEvent::half_trigger(100);
+    assert_eq!(half.effective_velocity(), 50);
+    half.velocity = 1;
+    assert_eq!(half.effective_velocity(), 1);
+    assert_eq!(StepEvent::param_only().effective_velocity(), 0);
+    assert_eq!(StepEvent::tie().effective_velocity(), 0);
+    let mut hp = StepEvent::trigger(100);
+    assert!(!hp.has_condition_or_prob());
+    hp.set_probability(50);
+    assert!(hp.has_condition_or_prob());
+    hp.set_probability(100);
+    hp.set_condition(TrigCondition::Fill);
+    assert!(hp.has_condition_or_prob());
+
+    let mut pe = StepEvent::trigger(100);
+    assert!(pe.set_plock(0, 0.5));
+    assert!(pe.set_plock(5, -2.0));
+    assert!(!pe.set_plock(6, 1.0));
+    assert!(!pe.set_plock(2, f32::NAN));
+    assert!(!pe.set_plock(2, f32::INFINITY));
+    assert!(pe.has_plock(0));
+    assert!(pe.has_plock(5));
+    assert!(!pe.has_plock(2));
+    assert_eq!(pe.plock_mask, 0b10_0001);
+    pe.clear_plock(0);
+    assert!(!pe.has_plock(0));
+    pe.clear_plock(99);
+    pe.plock_values[1] = f32::NAN;
+    pe.plock_mask = 0xFF;
+    let clean = pe.sanitized();
+    assert_eq!(clean.plock_mask, 63);
+    assert_eq!(clean.plock_values[1], 0.0);
+    pe.clear_all_plocks();
+    assert_eq!(pe.plock_mask, 0);
+    assert_eq!(pe.plock_values, [0.0; 6]);
+
+    let mut bank = StepLockBank::new();
+    assert!(bank.is_empty());
+    assert_eq!(bank.len(), 0);
+    let lock = StepLock::new(0, LockSlot::TrackVolume, 0.5, LockChange::Hold);
+    assert!(bank.insert(lock));
+    assert!(!bank.is_empty());
+    assert_eq!(bank.len(), 1);
+    assert_eq!(bank.get(0, LockSlot::TrackVolume).unwrap().value, 0.5);
+    assert!(bank.get(0, LockSlot::TrackPan).is_none());
+    let lock2 = StepLock::new(0, LockSlot::TrackVolume, 0.75, LockChange::Glide);
+    assert!(bank.insert(lock2));
+    assert_eq!(bank.len(), 1);
+    assert_eq!(bank.get(0, LockSlot::TrackVolume).unwrap().value, 0.75);
+    assert_eq!(
+        bank.get(0, LockSlot::TrackVolume).unwrap().change,
+        LockChange::Glide
+    );
+    assert!(bank.remove(0, LockSlot::TrackVolume));
+    assert!(!bank.remove(0, LockSlot::TrackVolume));
+    assert!(bank.is_empty());
+    bank.insert(StepLock::new(
+        1,
+        LockSlot::TrackVolume,
+        0.1,
+        LockChange::Revert,
+    ));
+    bank.insert(StepLock::new(
+        1,
+        LockSlot::TrackPan,
+        0.2,
+        LockChange::Revert,
+    ));
+    bank.insert(StepLock::new(
+        2,
+        LockSlot::TrackVolume,
+        0.3,
+        LockChange::Revert,
+    ));
+    bank.clear_step(1);
+    assert_eq!(bank.len(), 1);
+    assert!(bank.get(2, LockSlot::TrackVolume).is_some());
+    bank.clear();
+    assert!(bank.is_empty());
+    assert_eq!(LockChange::from_u8(0), LockChange::Revert);
+    assert_eq!(LockChange::from_u8(1), LockChange::Hold);
+    assert_eq!(LockChange::from_u8(2), LockChange::Glide);
+    assert_eq!(LockChange::from_u8(3), LockChange::Ring);
+    assert_eq!(LockChange::from_u8(4), LockChange::Revert);
+    assert_eq!(LockChange::from_u8(255), LockChange::Revert);
+
+    let mut lrs = LockRuntimeState::new();
+    assert_eq!(
+        lrs.evaluate(LockSlot::TrackVolume, None, 0.0),
+        sp16_seq::LockRenderValue::Base
+    );
+    let hl = StepLock::new(0, LockSlot::TrackVolume, 0.9, LockChange::Hold);
+    assert_eq!(
+        lrs.evaluate(LockSlot::TrackVolume, Some(hl), 0.0),
+        sp16_seq::LockRenderValue::Value(0.9)
+    );
+    assert_eq!(
+        lrs.evaluate(LockSlot::TrackVolume, None, 0.0),
+        sp16_seq::LockRenderValue::Value(0.9)
+    );
+    let rl = StepLock::new(0, LockSlot::TrackVolume, 0.4, LockChange::Revert);
+    assert_eq!(
+        lrs.evaluate(LockSlot::TrackVolume, Some(rl), 0.0),
+        sp16_seq::LockRenderValue::Value(0.4)
+    );
+    assert_eq!(
+        lrs.evaluate(LockSlot::TrackVolume, None, 0.0),
+        sp16_seq::LockRenderValue::Base
+    );
+    let mut lrs2 = LockRuntimeState::new();
+    let hold = StepLock::new(0, LockSlot::TrackVolume, 0.2, LockChange::Hold);
+    lrs2.evaluate(LockSlot::TrackVolume, Some(hold), 0.0);
+    let gl = StepLock::new(0, LockSlot::TrackVolume, 0.8, LockChange::Glide);
+    assert_eq!(
+        lrs2.evaluate(LockSlot::TrackVolume, Some(gl), 0.0),
+        sp16_seq::LockRenderValue::Glide { from: 0.2, to: 0.8 }
+    );
+    let mut lrs3 = LockRuntimeState::new();
+    let gl2 = StepLock::new(0, LockSlot::TrackVolume, 0.8, LockChange::Glide);
+    assert_eq!(
+        lrs3.evaluate(LockSlot::TrackVolume, Some(gl2), 0.5),
+        sp16_seq::LockRenderValue::Glide { from: 0.5, to: 0.8 }
+    );
+    let rl2 = StepLock::new(0, LockSlot::TrackVolume, 0.6, LockChange::Ring);
+    let mut lrs4 = LockRuntimeState::new();
+    assert_eq!(
+        lrs4.evaluate(LockSlot::TrackVolume, Some(rl2), 0.0),
+        sp16_seq::LockRenderValue::Value(0.6)
+    );
+
+    let mut pat2 = PatternData::new();
+    let si0 = StepIdx::from_const(0);
+    let si5 = StepIdx::from_const(5);
+    let mut evc = StepEvent::trigger(77);
+    evc.set_micro_offset(12);
+    pat2.paste_step(si0, evc);
+    pat2.set_motion(0, si0, 11);
+    pat2.set_motion(3, si0, 99);
+    let clip = pat2.copy_step_with_motion(si0);
+    assert_eq!(clip.event.velocity, 77);
+    assert_eq!(clip.motion[0], 11);
+    assert_eq!(clip.motion[3], 99);
+    pat2.paste_step_with_motion(si5, &clip);
+    assert!(pat2.step(si5).active);
+    assert_eq!(pat2.step(si5).micro_offset_ticks, 12);
+    assert_eq!(pat2.motion_at(0, si5), 11);
+    assert_eq!(pat2.motion_at(3, si5), 99);
+    let ec = StepClipboard::empty();
+    pat2.paste_step_with_motion(si5, &ec);
+    assert!(!pat2.step(si5).active);
+    pat2.paste_bar(99, &pat2.copy_bar(99));
+
+    assert!(StepKind::Full.is_active());
+    assert!(!StepKind::Off.is_active());
+    assert!(StepKind::Full.retriggers_voice());
+    assert!(!StepKind::ParamOnly.retriggers_voice());
+    assert!(StepKind::Tie.is_tie());
+    assert!(!StepKind::Full.is_tie());
+
+    assert_eq!(euclidean_mask(1, 1, 0), 1);
+    assert_eq!(euclidean_mask(1, 0, 0), 0);
+    assert_eq!(euclidean_mask(2, 2, 0), 3);
+    assert_eq!(euclidean_mask(64, 0, 5), 0);
+    assert_eq!(euclidean_mask(64, 64, 0), u64::MAX);
+
+    let mut grid = SequencerGrid::new();
+    let r = RackId::from_const(0);
+    let t = TrackId::from_const(0);
+    assert_eq!(grid.track(r, t).pattern, PatternId::ZERO);
+    assert_eq!(grid.track(r, t).pattern_index, 0);
+    grid.track_mut(r, t).set_pattern(PatternId::from_const(7));
+    assert_eq!(grid.track(r, t).pattern, PatternId::from_const(7));
+    assert_eq!(grid.track(r, t).pattern_index, 7);
+
+    grid.track_mut(r, t).set_length_steps(16);
+    grid.track_mut(r, t).toggle_step(StepIdx::from_const(0));
+    grid.set_bpm_x100(12_000);
+    grid.play();
+    let mut buf = [SeqTrigger::empty(); 16];
+    let n = grid.advance_block(64, 44_100, &mut buf);
+    assert!(n >= 1);
+    assert_eq!(buf[0].tick, 0);
+    assert_eq!(buf[0].step.get(), 0);
+    assert_eq!(buf[0].sample_offset, 0);
+
+    let mut st5 = TrackSeqState::new();
+    st5.set_length_steps(5);
+    st5.step_div_ppq = DEFAULT_STEP_DIV_PPQ;
+    st5.pattern_start_ppq = 0;
+    assert_eq!(st5.current_step_at(0).get(), 0);
+    assert_eq!(st5.current_step_at(4 * DEFAULT_STEP_DIV_PPQ).get(), 4);
+    assert_eq!(st5.current_step_at(5 * DEFAULT_STEP_DIV_PPQ).get(), 0);
+    assert_eq!(st5.current_step_at(7 * DEFAULT_STEP_DIV_PPQ).get(), 2);
+    let mut st16 = TrackSeqState::new();
+    st16.set_length_steps(16);
+    st16.step_div_ppq = DEFAULT_STEP_DIV_PPQ;
+    st16.pattern_start_ppq = 0;
+    assert_eq!(st16.current_step_at(5 * DEFAULT_STEP_DIV_PPQ).get(), 5);
+
+    let mut cpat = PatternData::new();
+    cpat.set_length_steps(2);
+    let mut s0 = StepEvent::trigger(100);
+    s0.set_condition(TrigCondition::Ratio(1, 2));
+    cpat.set_step(StepIdx::from_const(0), s0);
+    let mut s1 = StepEvent::half_trigger(80);
+    s1.set_condition(TrigCondition::Pre);
+    cpat.set_step(StepIdx::from_const(1), s1);
+    let mut g2 = SequencerGrid::new();
+    let r2 = RackId::from_const(0);
+    let t2 = TrackId::from_const(0);
+    g2.set_bpm_x100(12_000);
+    g2.play();
+    let mut evs = [SeqTrigger::empty(); 32];
+    let rep = g2.advance_block_with_patterns(
+        44_100,
+        44_100,
+        |r, t, _| {
+            if r == r2 && t == t2 {
+                Some(&cpat)
+            } else {
+                None
+            }
+        },
+        &mut evs,
+    );
+    assert_eq!(rep.triggers_emitted, 4);
+    assert_eq!(evs[0].step.get(), 0);
+    assert_eq!(evs[1].step.get(), 1);
+    assert_eq!(evs[1].velocity, 40);
+
+    let mut fpat = PatternData::new();
+    fpat.set_length_steps(1);
+    let mut sf = StepEvent::trigger(120);
+    sf.set_condition(TrigCondition::Fill);
+    fpat.set_step(StepIdx::from_const(0), sf);
+    let mut g3 = SequencerGrid::new();
+    let r3 = RackId::from_const(0);
+    let t3 = TrackId::from_const(0);
+    g3.set_bpm_x100(12_000);
+    g3.set_fill_active(true);
+    g3.play();
+    let mut fevs = [SeqTrigger::empty(); 32];
+    let repf = g3.advance_block_with_patterns(
+        44_100 / 2,
+        44_100,
+        |r, t, _| {
+            if r == r3 && t == t3 {
+                Some(&fpat)
+            } else {
+                None
+            }
+        },
+        &mut fevs,
+    );
+    assert_eq!(repf.triggers_emitted, 4);
+    assert!(fevs[..repf.triggers_emitted]
+        .iter()
+        .all(|e| e.velocity == 120));
+
+    let mut rpat = PatternData::new();
+    rpat.set_length_steps(2);
+    let mut rs = StepEvent::trigger(100);
+    rs.set_ratchet(4);
+    rpat.set_step(StepIdx::from_const(0), rs);
+    let mut rs2 = StepEvent::trigger(90);
+    rs2.set_ratchet(2);
+    rs2.retrigger_speed = RetriggerSpeed::Half;
+    rpat.set_step(StepIdx::from_const(1), rs2);
+    let mut gr = SequencerGrid::new();
+    let rr = RackId::from_const(0);
+    let tr = TrackId::from_const(0);
+    gr.set_bpm_x100(12_000);
+    gr.play();
+    let mut rbuf = [SeqTrigger::empty(); 32];
+    let repr = gr.advance_block_with_patterns(
+        44_100,
+        44_100,
+        |r, t, _| {
+            if r == rr && t == tr {
+                Some(&rpat)
+            } else {
+                None
+            }
+        },
+        &mut rbuf,
+    );
+    assert!(repr.triggers_emitted >= 6);
+    assert_eq!(rbuf[0].tick, 0);
+    assert_eq!(rbuf[1].tick, 60);
+    assert_eq!(rbuf[2].tick, 120);
+    assert_eq!(rbuf[3].tick, 180);
+    assert_eq!(rbuf[4].tick, 240);
+    assert_eq!(rbuf[5].tick, 300);
+    assert_eq!(rbuf[0].ratchet_count, 4);
+    assert_eq!(rbuf[4].ratchet_count, 2);
+
+    let mut tpat = PatternData::new();
+    tpat.set_length_steps(2);
+    let mut ts0 = StepEvent::trigger(100);
+    ts0.set_micro_offset(119);
+    tpat.set_step(StepIdx::from_const(0), ts0);
+    let mut ts1 = StepEvent::tie();
+    ts1.set_micro_offset(-20);
+    tpat.set_step(StepIdx::from_const(1), ts1);
+    let mut gt = SequencerGrid::new();
+    let rt = RackId::from_const(0);
+    let tt = TrackId::from_const(0);
+    gt.set_bpm_x100(12_000);
+    gt.play();
+    let mut tbuf = [SeqTrigger::empty(); 16];
+    let rept = gt.advance_block_with_patterns(
+        44_100 / 2,
+        44_100,
+        |r, t, _| {
+            if r == rt && t == tt {
+                Some(&tpat)
+            } else {
+                None
+            }
+        },
+        &mut tbuf,
+    );
+    assert!(rept.triggers_emitted >= 2);
+    assert_eq!(tbuf[0].tick, 119);
+    assert_eq!(tbuf[1].tick, 220);
+    assert!(tbuf[1].is_tie());
+    assert_eq!(tbuf[1].velocity, 0);
+    assert_eq!(tbuf[1].gate_ticks, DEFAULT_STEP_DIV_PPQ as u16);
+}
