@@ -271,10 +271,11 @@ fn render_dual_split_panes(
             let y = grid_y0 + (row as i16) * (tile_h as i16 + gap);
             let rect = RectI16::new(x, y, tile_w, tile_h);
 
-            let fill = if rack.mute {
-                TILE_EMPTY_BG
-            } else {
+            let has_content = loaded_tracks > 0 || fx_count > 0;
+            let fill = if !rack.mute && has_content {
                 RACK_ACTIVE_TINT
+            } else {
+                TILE_EMPTY_BG
             };
             b.fill_rounded(rect, 3, fill);
             let border = if staged {
@@ -287,7 +288,7 @@ fn render_dual_split_panes(
             b.stroke_rounded(rect, 3, 1, border);
 
             let badge_rect = RectI16::new(x + 4, y + 4, 34, 16);
-            let badge_active = !rack.mute || loaded_tracks > 0;
+            let badge_active = !rack.mute && has_content;
             b.fill_rounded(badge_rect, 2, if badge_active { rc } else { rc_dim });
             let rack_tag = if snap.arm_mute_latch.armed && snap.arm_mute_latch.is_rack_staged(r_id)
             {
@@ -305,8 +306,7 @@ fn render_dual_split_panes(
                 if badge_active { BG_CANVAS } else { TEXT_MUTED },
             );
 
-            let show_play =
-                !staged && !rack.mute && (snap.playing || loaded_tracks > 0 || is_focused);
+            let show_play = !staged && !rack.mute && has_content && snap.playing;
             if staged {
                 let stg = RectI16::new(x + 50, y + 4, 36, 15);
                 b.fill_rounded(stg, 2, SURFACE_3);
@@ -342,25 +342,26 @@ fn render_dual_split_panes(
                 rack.name.clone(),
                 UiTextStyle::BodyStrong,
                 UiTextAlign::Left,
-                if rack.mute { TEXT_MUTED } else { TEXT_PRIMARY },
-            );
-
-            let sub_info = if loaded_tracks > 0 || fx_count > 0 {
-                format!("{loaded_tracks}T · {fx_count}FX")
-            } else {
-                "--".to_owned()
-            };
-            b.styled_text(
-                RectI16::new(x + 5, y + 44, tile_w - 10, 14),
-                sub_info,
-                UiTextStyle::Caption,
-                UiTextAlign::Left,
-                if rack.mute {
-                    TEXT_MUTED
+                if !rack.mute && has_content {
+                    TEXT_PRIMARY
                 } else {
-                    TEXT_SECONDARY
+                    TEXT_MUTED
                 },
             );
+
+            if has_content {
+                b.styled_text(
+                    RectI16::new(x + 5, y + 44, tile_w - 10, 14),
+                    format!("{loaded_tracks}T · {fx_count}FX"),
+                    UiTextStyle::Caption,
+                    UiTextAlign::Left,
+                    if rack.mute {
+                        TEXT_MUTED
+                    } else {
+                        TEXT_SECONDARY
+                    },
+                );
+            }
 
             let vu_bar = RectI16::new(x + 6, y + tile_h as i16 - 11, tile_w - 12, 6);
             b.fill_rounded(vu_bar, 1, SURFACE_3);
@@ -501,51 +502,47 @@ fn render_dual_split_panes(
                     TEXT_SECONDARY
                 },
             );
-            let src_tag = if staged { "STG" } else { "SMPL" };
-            let src_color = if staged {
-                ACCENT_AMBER
-            } else if loaded && !trk.mute {
-                TEXT_SECONDARY
-            } else {
-                TEXT_MUTED
-            };
-            b.styled_text(
-                RectI16::new(x + 30, y + 4, 48, 14),
-                src_tag,
-                UiTextStyle::Caption,
-                UiTextAlign::Left,
-                src_color,
-            );
-
-            let sample_name = if loaded {
-                compact_sample_name(&trk.sample_id, 10)
-            } else {
-                "----".to_owned()
-            };
-            b.styled_text(
-                RectI16::new(x + 4, y + 25, t_tile_w - 28, 18),
-                sample_name,
-                UiTextStyle::Body,
-                UiTextAlign::Left,
-                if loaded && !trk.mute {
-                    TEXT_PRIMARY
-                } else {
-                    TEXT_MUTED
-                },
-            );
-
-            let meta_y = y + tile_h as i16 - 25;
-            b.styled_text(
-                RectI16::new(x + 5, meta_y, 30, 15),
-                format!("P{:02}", rack_model.active_pattern + 1),
-                UiTextStyle::Caption,
-                UiTextAlign::Left,
-                if loaded && !trk.mute {
+            if staged || loaded {
+                let src_tag = if staged { "STG" } else { "SMPL" };
+                let src_color = if staged {
+                    ACCENT_AMBER
+                } else if !trk.mute {
                     TEXT_SECONDARY
                 } else {
                     TEXT_MUTED
-                },
-            );
+                };
+                b.styled_text(
+                    RectI16::new(x + 30, y + 4, 48, 14),
+                    src_tag,
+                    UiTextStyle::Caption,
+                    UiTextAlign::Left,
+                    src_color,
+                );
+            }
+
+            if loaded {
+                b.styled_text(
+                    RectI16::new(x + 4, y + 25, t_tile_w - 28, 18),
+                    compact_sample_name(&trk.sample_id, 10),
+                    UiTextStyle::Body,
+                    UiTextAlign::Left,
+                    if !trk.mute { TEXT_PRIMARY } else { TEXT_MUTED },
+                );
+
+                let meta_y = y + tile_h as i16 - 25;
+                b.styled_text(
+                    RectI16::new(x + 5, meta_y, 30, 15),
+                    format!("P{:02}", rack_model.active_pattern + 1),
+                    UiTextStyle::Caption,
+                    UiTextAlign::Left,
+                    if !trk.mute {
+                        TEXT_SECONDARY
+                    } else {
+                        TEXT_MUTED
+                    },
+                );
+            }
+            let meta_y = y + tile_h as i16 - 25;
             if fx_cnt > 0 && loaded {
                 let pill = RectI16::new(x + 36, meta_y - 1, 28, 16);
                 b.fill_rounded(pill, 3, ACCENT_BLUE);
