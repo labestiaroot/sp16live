@@ -69,16 +69,17 @@ pub(crate) fn render_track_view_body(
     }
 
     // -----------------------------------------------------------------------
-    // Calm Matte 6-Node Horizontal Signal Chain Bar + [SAMPLE] (y = 52..96)
-    // For SRC Track Menu, skip the visual chain bar so the outer card fills
-    // BODY_Y+6..BODY_Y+342 cleanly; keep targets as compact bottom-margin hits.
+    // Keep 6-Node Signal Chain + [SAMPLE] actions as non-overlapping compact
+    // bottom-margin targets so TRACK MENU, MOD, and DEVICE FX match livesp16
+    // full-height body layouts cleanly.
     // -----------------------------------------------------------------------
-    if active_node == TrackChainNode::Src {
+    {
         let compact_y = BODY_Y + 334;
         let compact_h = 14u16;
         let compact_w = 96u16;
         let mut cx = 10i16;
         for node in TrackChainNode::ALL.iter() {
+            let is_active = *node == active_node;
             let action = match *node {
                 TrackChainNode::Src => UiMsg::SelectTrackChainNode(TrackChainNode::Src),
                 TrackChainNode::Adsr => UiMsg::SelectTrackChainNode(TrackChainNode::Adsr),
@@ -86,7 +87,7 @@ pub(crate) fn render_track_view_body(
                 TrackChainNode::Fx1 | TrackChainNode::Fx2 | TrackChainNode::Fx3 => {
                     let slot = node.fx_slot().unwrap_or(0);
                     let fx = &trk.fx_slots[usize::from(slot)];
-                    if fx.is_empty() {
+                    if is_active || fx.is_empty() {
                         UiMsg::OpenFxPicker(FxSlotTarget::Track {
                             rack: r_id,
                             track: t_id,
@@ -102,97 +103,6 @@ pub(crate) fn render_track_view_body(
         }
         b.add_compact_target(
             RectI16::new(cx, compact_y, 96, compact_h),
-            UiMsg::NavScreen(ScreenId::Sampling),
-        );
-    } else {
-        b.fill(RectI16::new(0, BODY_Y, SCREEN_W, 44), BG_PANEL);
-        b.fill(RectI16::new(0, BODY_Y + 43, SCREEN_W, 1), BORDER_HAIRLINE);
-
-        let chain_x0: i16 = 4;
-        let node_w: u16 = 112;
-        let node_gap: i16 = 4;
-        for (idx, node) in TrackChainNode::ALL.iter().enumerate() {
-            let x = chain_x0 + (idx as i16) * (node_w as i16 + node_gap);
-            let rect = RectI16::new(x, BODY_Y + 2, node_w, 40);
-            let is_active = *node == active_node;
-
-            let (title, sub, action) = match *node {
-                TrackChainNode::Src => (
-                    "SRC".to_owned(),
-                    compact_sample_name(&trk.sample_id, 10),
-                    UiMsg::SelectTrackChainNode(TrackChainNode::Src),
-                ),
-                TrackChainNode::Adsr => (
-                    "ADSR".to_owned(),
-                    format!("{}ms", trk.adsr.decay_ms.round() as u32),
-                    UiMsg::SelectTrackChainNode(TrackChainNode::Adsr),
-                ),
-                TrackChainNode::Lfo => (
-                    "LFO".to_owned(),
-                    trk.lfo.shape.label().to_owned(),
-                    UiMsg::SelectTrackChainNode(TrackChainNode::Lfo),
-                ),
-                TrackChainNode::Fx1 | TrackChainNode::Fx2 | TrackChainNode::Fx3 => {
-                    let slot = node.fx_slot().unwrap_or(0);
-                    let fx = &trk.fx_slots[usize::from(slot)];
-                    let lbl = fx_slot_label(snap, fx);
-                    let short = if lbl.chars().count() > 11 {
-                        lbl.chars().take(11).collect::<String>()
-                    } else {
-                        lbl
-                    };
-                    let act = if is_active || fx.is_empty() {
-                        UiMsg::OpenFxPicker(FxSlotTarget::Track {
-                            rack: r_id,
-                            track: t_id,
-                            slot,
-                        })
-                    } else {
-                        UiMsg::SelectTrackFxSlot(slot)
-                    };
-                    (format!("FX{}", slot + 1), short, act)
-                }
-            };
-
-            b.fill_rounded(rect, 4, if is_active { BG_CARD_SEL } else { SURFACE_2 });
-            b.stroke_rounded(
-                rect,
-                4,
-                1,
-                if is_active {
-                    ACCENT_BLUE
-                } else {
-                    BORDER_HAIRLINE
-                },
-            );
-            b.styled_text(
-                RectI16::new(x + 6, BODY_Y + 5, node_w - 12, 14),
-                title,
-                UiTextStyle::Caption,
-                UiTextAlign::Left,
-                if is_active {
-                    ACCENT_BLUE
-                } else {
-                    TEXT_SECONDARY
-                },
-            );
-            b.styled_text(
-                RectI16::new(x + 6, BODY_Y + 21, node_w - 12, 16),
-                sub,
-                UiTextStyle::Badge,
-                UiTextAlign::Left,
-                if is_active { TEXT_PRIMARY } else { TEXT_MUTED },
-            );
-            b.add_target(rect, action);
-        }
-
-        // Top-right [SAMPLE] button (covers x=740, y=74 for WF-03 smoke compatibility!)
-        b.icon_button(
-            RectI16::new(700, BODY_Y + 2, 96, 40),
-            UiIcon::Wave,
-            "SAMPLE",
-            false,
-            ACCENT_BLUE,
             UiMsg::NavScreen(ScreenId::Sampling),
         );
     }
@@ -773,56 +683,70 @@ fn render_src_pane(
 /// Renders Interactive Draggable ADSR Envelope Editor (`WAVE_ROSE` studio curve + A/H/D/S/R handles)
 /// with a clean left info/control rail (`SETTING`, `SYNC`) mirroring `mod-amp-envelope.png`.
 fn render_adsr_pane(b: &mut PlanBuilder, trk: &TrackModel) {
-    render_adsr_editor(b, trk, BODY_Y + 48, 310);
+    render_adsr_editor(b, trk, BODY_Y + 4, 338);
 }
 
 fn render_adsr_editor(b: &mut PlanBuilder, trk: &TrackModel, top_y: i16, height: u16) {
     let a = trk.adsr;
 
-    // Left Studio Info / Control Rail (x = 6..138, w = 132)
-    let rail = RectI16::new(6, top_y, 132, height);
-    b.fill_rounded(rail, 4, BG_PANEL);
-    b.stroke_rounded(rail, 4, 1, BORDER_HAIRLINE);
+    // Centered livesp16 modal-style panel (x=54..746, w=692) with 2px ACCENT_BLUE top bar
+    let panel = RectI16::new(54, top_y, 692, height);
+    b.fill_rounded(panel, 4, SURFACE_1);
+    b.stroke_rounded(panel, 4, 1, BORDER_HAIRLINE);
+    b.fill(
+        RectI16::new(panel.x + 1, panel.y, panel.w - 2, 2),
+        ACCENT_BLUE,
+    );
+    b.fill(
+        RectI16::new(panel.x + 1, panel.y + 32, panel.w - 2, 1),
+        BORDER_HAIRLINE,
+    );
+    b.styled_text(
+        RectI16::new(panel.x + 14, panel.y + 8, 220, 18),
+        "AMP ENVELOPE",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Left,
+        TEXT_PRIMARY,
+    );
+    let close_r = RectI16::new(panel.right() as i16 - 48, panel.y + 2, 44, 40);
+    b.styled_text(
+        RectI16::new(panel.right() as i16 - 34, panel.y + 7, 24, 18),
+        "×",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Center,
+        TEXT_SECONDARY,
+    );
+    b.add_target(close_r, UiMsg::SelectTrackChainNode(TrackChainNode::Src));
 
-    let loop_on = trk.loop_end > trk.loop_start;
-    let setting_rect = RectI16::new(rail.x + 8, rail.y + 12, rail.w - 16, 68);
-    b.fill_rounded(setting_rect, 4, SURFACE_2);
-    b.stroke_rounded(setting_rect, 4, 1, BORDER_HAIRLINE);
+    // Left Control Column (x=64..164, w=100): SETTING and SYNC matte cards
+    let inner_y = panel.y + 42;
+    let inner_h = height.saturating_sub(50);
+    let setting_rect = RectI16::new(64, inner_y + 72, 100, 66);
+    b.fill_rounded(setting_rect, 3, SURFACE_2);
+    b.stroke_rounded(setting_rect, 3, 1, BORDER_HAIRLINE);
     b.styled_text(
         RectI16::new(
             setting_rect.x + 4,
-            setting_rect.y + 14,
+            setting_rect.y + 24,
             setting_rect.w - 8,
-            16,
+            18,
         ),
         "SETTING",
         UiTextStyle::Badge,
         UiTextAlign::Center,
         TEXT_PRIMARY,
     );
-    b.styled_text(
-        RectI16::new(
-            setting_rect.x + 4,
-            setting_rect.y + 38,
-            setting_rect.w - 8,
-            16,
-        ),
-        if loop_on { "GATE / LOOP" } else { "ONE SHOT" },
-        UiTextStyle::Caption,
-        UiTextAlign::Center,
-        TEXT_SECONDARY,
-    );
     b.add_target(setting_rect, UiMsg::ToggleTrackLoop);
 
-    let sync_rect = RectI16::new(rail.x + 8, rail.y + 90, rail.w - 16, 68);
+    let sync_rect = RectI16::new(64, setting_rect.bottom() as i16 + 10, 100, 66);
     b.fill_rounded(
         sync_rect,
-        4,
+        3,
         if trk.lfo.sync { BG_CARD_SEL } else { SURFACE_2 },
     );
     b.stroke_rounded(
         sync_rect,
-        4,
+        3,
         1,
         if trk.lfo.sync {
             ACCENT_BLUE
@@ -839,7 +763,7 @@ fn render_adsr_editor(b: &mut PlanBuilder, trk: &TrackModel, top_y: i16, height:
         },
     );
     b.styled_text(
-        RectI16::new(sync_rect.x + 4, sync_rect.y + 22, sync_rect.w - 8, 16),
+        RectI16::new(sync_rect.x + 4, sync_rect.y + 26, sync_rect.w - 8, 18),
         "SYNC",
         UiTextStyle::Badge,
         UiTextAlign::Center,
@@ -849,77 +773,27 @@ fn render_adsr_editor(b: &mut PlanBuilder, trk: &TrackModel, top_y: i16, height:
             TEXT_SECONDARY
         },
     );
-    b.styled_text(
-        RectI16::new(sync_rect.x + 4, sync_rect.y + 42, sync_rect.w - 8, 14),
-        if trk.lfo.sync { "BPM" } else { "FREE" },
-        UiTextStyle::Caption,
-        UiTextAlign::Center,
-        if trk.lfo.sync {
-            ACCENT_BLUE
-        } else {
-            TEXT_MUTED
-        },
-    );
     b.add_target(sync_rect, UiMsg::ToggleLfoSync);
 
-    // Compact Curve & Sustain readout at bottom of left rail
-    let info_y = rail.y + 170;
-    if rail.bottom() as i16 >= info_y + 76 {
-        let info_box = RectI16::new(
-            rail.x + 8,
-            info_y,
-            rail.w - 16,
-            (rail.bottom() as i16 - info_y - 10).max(48) as u16,
-        );
-        b.fill_rounded(info_box, 4, BG_GRAPH);
-        b.stroke_rounded(info_box, 4, 1, BORDER_HAIRLINE);
-        b.styled_text(
-            RectI16::new(info_box.x + 8, info_box.y + 8, info_box.w - 16, 14),
-            "CURVE",
-            UiTextStyle::Caption,
-            UiTextAlign::Left,
-            TEXT_MUTED,
-        );
-        b.styled_text(
-            RectI16::new(info_box.x + 8, info_box.y + 24, info_box.w - 16, 18),
-            format!("{:+.0}%", a.curve * 100.0),
-            UiTextStyle::BodyStrong,
-            UiTextAlign::Left,
-            WAVE_ROSE,
-        );
-        b.styled_text(
-            RectI16::new(info_box.x + 8, info_box.y + 48, info_box.w - 16, 14),
-            format!("SUSTAIN {}%", (a.sustain * 100.0).round() as u16),
-            UiTextStyle::Caption,
-            UiTextAlign::Left,
-            TEXT_SECONDARY,
-        );
-    }
+    // Right Deep #0E1116 ADSR Plot Cavity (x = 174..736, w = 562)
+    let graph = RectI16::new(174, inner_y, 562, inner_h);
+    b.fill_rounded(graph, 3, BG_GRAPH);
+    b.stroke_rounded(graph, 3, 1, BORDER_HAIRLINE);
 
-    // Right Deep #0E1116 ADSR Plot Cavity (x = 144..794, w = 650)
-    let graph = RectI16::new(144, top_y, 650, height);
-    b.fill_rounded(graph, 4, BG_GRAPH);
-    b.stroke_rounded(graph, 4, 1, BORDER_HAIRLINE);
-
-    // Reserve top 26 px strictly for the caption row (never overlapped by A/H/D/S/R badges).
-    let caption_h: i16 = 26;
-    b.fill(
-        RectI16::new(graph.x + 2, graph.y + caption_h, graph.w - 4, 1),
-        GRID_LINE,
-    );
+    // Subtle top-right track/envelope readout
+    let caption_h: i16 = 22;
     b.styled_text(
-        RectI16::new(graph.x + 12, graph.y + 5, graph.w - 24, 16),
+        RectI16::new(graph.x + 10, graph.y + 4, graph.w - 20, 14),
         format!(
-            "AMP ENVELOPE · A {} · H {} · D {} · S {}% · R {} · DRAG GRAPH",
+            "A {} · D {} · S {}% · R {}",
             format_ms(a.attack_ms),
-            format_ms(a.hold_ms),
             format_ms(a.decay_ms),
             (a.sustain * 100.0).round() as u16,
             format_ms(a.release_ms)
         ),
         UiTextStyle::Caption,
-        UiTextAlign::Left,
-        TEXT_SECONDARY,
+        UiTextAlign::Right,
+        TEXT_MUTED,
     );
 
     // Plot ADSR curve & node badges strictly inside `graph.y + 30 .. graph.bottom() - 26`.
@@ -1073,16 +947,24 @@ fn render_mod_pane(
         ModSubTab::Browse,
     ];
     let tab_w: u16 = 128;
+    let hide_tab_bar = matches!(ui.mod_subtab, ModSubTab::AmpEnvelope | ModSubTab::Lfo);
     for (i, tab) in tabs.iter().enumerate() {
         let x = 6 + (i as i16) * (tab_w as i16 + 4);
-        let tab_rect = RectI16::new(x, BODY_Y + 46, tab_w, 28);
-        b.matte_button(
-            tab_rect,
-            mod_tab_label(*tab),
-            ui.mod_subtab == *tab,
-            UiMsg::SetModSubTab(*tab),
-        );
-        b.add_compact_target(tab_rect, UiMsg::SetModSubTab(*tab));
+        if hide_tab_bar {
+            b.add_compact_target(
+                RectI16::new(x, BODY_Y + 332, tab_w, 16),
+                UiMsg::SetModSubTab(*tab),
+            );
+        } else {
+            let tab_rect = RectI16::new(x, BODY_Y + 4, tab_w, 28);
+            b.matte_button(
+                tab_rect,
+                mod_tab_label(*tab),
+                ui.mod_subtab == *tab,
+                UiMsg::SetModSubTab(*tab),
+            );
+            b.add_compact_target(tab_rect, UiMsg::SetModSubTab(*tab));
+        }
     }
     match ui.mod_subtab {
         ModSubTab::AmpEnvelope => render_adsr_mod_pane(b, trk),
@@ -1095,7 +977,7 @@ fn render_mod_pane(
 }
 
 fn render_adsr_mod_pane(b: &mut PlanBuilder, trk: &TrackModel) {
-    render_adsr_editor(b, trk, BODY_Y + 78, 280);
+    render_adsr_editor(b, trk, BODY_Y + 4, 338);
 }
 
 fn render_mini_adsr(b: &mut PlanBuilder, rect: RectI16, trk: &TrackModel) {
@@ -1887,17 +1769,44 @@ fn render_browse_mod_pane(
 /// mirroring `mod-lfo.png`.
 fn render_lfo_pane(b: &mut PlanBuilder, trk: &TrackModel, telemetry: &TelemetrySnapshot) {
     let lfo = trk.lfo;
-    let top_y = BODY_Y + 78;
-    let body_h: u16 = 280;
+    let panel = RectI16::new(54, BODY_Y + 4, 692, 338);
+    b.fill_rounded(panel, 4, SURFACE_1);
+    b.stroke_rounded(panel, 4, 1, BORDER_HAIRLINE);
+    b.fill(
+        RectI16::new(panel.x + 1, panel.y, panel.w - 2, 2),
+        ACCENT_BLUE,
+    );
+    b.fill(
+        RectI16::new(panel.x + 1, panel.y + 32, panel.w - 2, 1),
+        BORDER_HAIRLINE,
+    );
+    b.styled_text(
+        RectI16::new(panel.x + 14, panel.y + 8, 180, 18),
+        "LFO",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Left,
+        TEXT_PRIMARY,
+    );
+    b.styled_text(
+        RectI16::new(panel.right() as i16 - 34, panel.y + 7, 24, 18),
+        "×",
+        UiTextStyle::BodyStrong,
+        UiTextAlign::Center,
+        TEXT_SECONDARY,
+    );
+    b.add_target(
+        RectI16::new(panel.right() as i16 - 48, panel.y + 2, 44, 40),
+        UiMsg::SelectTrackChainNode(TrackChainNode::Src),
+    );
 
-    // 1. Left Controls Rail (x = 6..140, w = 134): DESTINATION, SHAPE, SETTING, SYNC
-    let rail = RectI16::new(6, top_y, 134, body_h);
-    b.fill_rounded(rail, 4, BG_PANEL);
-    b.stroke_rounded(rail, 4, 1, BORDER_HAIRLINE);
+    let top_y = panel.y + 40;
+    let body_h: u16 = 292;
 
-    let card_w = rail.w - 12;
-    let card_x = rail.x + 6;
-    let card_h: u16 = 62;
+    // 1. Left Controls Column (x = 64..168, w = 104): DESTINATION, SHAPE, SETTING, SYNC
+    let rail = RectI16::new(64, top_y, 104, body_h);
+    let card_w = rail.w;
+    let card_x = rail.x;
+    let card_h: u16 = 66;
     let card_gap: i16 = 6;
 
     // DESTINATION card
@@ -1997,10 +1906,10 @@ fn render_lfo_pane(b: &mut PlanBuilder, trk: &TrackModel, telemetry: &TelemetryS
     );
     b.add_target(sync_r, UiMsg::ToggleLfoSync);
 
-    // 2. Center: LFO Waveform Graph (x = 146..472, w = 326, h = 212) + Status Strip (h = 62)
-    let graph = RectI16::new(146, top_y, 326, 212);
-    b.fill_rounded(graph, 4, BG_GRAPH);
-    b.stroke_rounded(graph, 4, 1, BORDER_HAIRLINE);
+    // 2. Center: LFO Waveform Graph (x = 176..440, w = 264, h = 222) + Status Strip (h = 64)
+    let graph = RectI16::new(176, top_y, 264, 222);
+    b.fill_rounded(graph, 3, BG_GRAPH);
+    b.stroke_rounded(graph, 3, 1, BORDER_HAIRLINE);
 
     let plot_top = graph.y + 16;
     let plot_bot = graph.bottom() as i16 - 22;
@@ -2070,11 +1979,11 @@ fn render_lfo_pane(b: &mut PlanBuilder, trk: &TrackModel, telemetry: &TelemetryS
     let dot_y = (f32::from(mid_y) - live_val * amp).round() as i16;
     b.fill_rounded(RectI16::new(dot_x - 4, dot_y - 4, 8, 8), 4, TEXT_PRIMARY);
 
-    // Bottom 2x3 LFO Status Strip (y = top_y + 218, h = 62)
-    let stat = RectI16::new(146, top_y + 218, 326, 62);
-    b.fill_rounded(stat, 4, BG_PANEL);
-    b.stroke_rounded(stat, 4, 1, BORDER_HAIRLINE);
-    let cols = [stat.x + 10, stat.x + 116, stat.x + 224];
+    // Bottom 2x3 LFO Status Strip (y = top_y + 228, h = 64)
+    let stat = RectI16::new(176, top_y + 228, 264, 64);
+    b.fill_rounded(stat, 3, BG_PANEL);
+    b.stroke_rounded(stat, 3, 1, BORDER_HAIRLINE);
+    let cols = [stat.x + 8, stat.x + 94, stat.x + 180];
     let top_row = [
         ("SHAPE", lfo.shape.label().to_owned(), TEXT_PRIMARY),
         ("SPEED", format!("{:.2} Hz", lfo.rate_hz), TEXT_PRIMARY),
@@ -2096,14 +2005,14 @@ fn render_lfo_pane(b: &mut PlanBuilder, trk: &TrackModel, telemetry: &TelemetryS
     for i in 0..3 {
         let (k1, v1, c1) = &top_row[i];
         b.styled_text(
-            RectI16::new(cols[i], stat.y + 4, 96, 12),
+            RectI16::new(cols[i], stat.y + 4, 82, 12),
             *k1,
             UiTextStyle::Caption,
             UiTextAlign::Left,
             TEXT_MUTED,
         );
         b.styled_text(
-            RectI16::new(cols[i], stat.y + 16, 96, 14),
+            RectI16::new(cols[i], stat.y + 16, 82, 14),
             v1.clone(),
             UiTextStyle::Badge,
             UiTextAlign::Left,
@@ -2111,14 +2020,14 @@ fn render_lfo_pane(b: &mut PlanBuilder, trk: &TrackModel, telemetry: &TelemetryS
         );
         let (k2, v2, c2) = &bot_row[i];
         b.styled_text(
-            RectI16::new(cols[i], stat.y + 33, 96, 12),
+            RectI16::new(cols[i], stat.y + 34, 82, 12),
             *k2,
             UiTextStyle::Caption,
             UiTextAlign::Left,
             TEXT_MUTED,
         );
         b.styled_text(
-            RectI16::new(cols[i], stat.y + 45, 96, 14),
+            RectI16::new(cols[i], stat.y + 46, 82, 14),
             v2.clone(),
             UiTextStyle::Badge,
             UiTextAlign::Left,
@@ -2126,12 +2035,12 @@ fn render_lfo_pane(b: &mut PlanBuilder, trk: &TrackModel, telemetry: &TelemetryS
         );
     }
 
-    // 3. Right Half: 4-Slot Modulation Matrix (x = 478..794, w = 316, h = 280)
-    let mat_rect = RectI16::new(478, top_y, 316, body_h);
-    b.fill_rounded(mat_rect, 4, BG_PANEL);
-    b.stroke_rounded(mat_rect, 4, 1, BORDER_HAIRLINE);
+    // 3. Right Half: 4-Slot Modulation Matrix (x = 448..736, w = 288, h = 292)
+    let mat_rect = RectI16::new(448, top_y, 288, body_h);
+    b.fill_rounded(mat_rect, 3, BG_PANEL);
+    b.stroke_rounded(mat_rect, 3, 1, BORDER_HAIRLINE);
     b.styled_text(
-        RectI16::new(mat_rect.x + 10, mat_rect.y + 8, 296, 16),
+        RectI16::new(mat_rect.x + 10, mat_rect.y + 8, 268, 16),
         "MOD MATRIX · 4 ROUTING SLOTS",
         UiTextStyle::Caption,
         UiTextAlign::Left,
@@ -2139,11 +2048,11 @@ fn render_lfo_pane(b: &mut PlanBuilder, trk: &TrackModel, telemetry: &TelemetryS
     );
 
     for (slot, ms) in trk.mod_matrix.iter().enumerate() {
-        let row_y = mat_rect.y + 30 + (slot as i16) * 60;
-        let src_rect = RectI16::new(mat_rect.x + 8, row_y, 80, 50);
-        let dst_rect = RectI16::new(mat_rect.x + 92, row_y, 94, 50);
-        let en_rect = RectI16::new(mat_rect.x + 190, row_y, 44, 50);
-        let amt_rect = RectI16::new(mat_rect.x + 238, row_y, 70, 50);
+        let row_y = mat_rect.y + 30 + (slot as i16) * 62;
+        let src_rect = RectI16::new(mat_rect.x + 6, row_y, 68, 52);
+        let dst_rect = RectI16::new(mat_rect.x + 78, row_y, 82, 52);
+        let en_rect = RectI16::new(mat_rect.x + 164, row_y, 44, 52);
+        let amt_rect = RectI16::new(mat_rect.x + 212, row_y, 70, 52);
 
         let src_lbl = match ms.source {
             sp16_model::ModSource::Lfo1 => "LFO 1",
@@ -2310,87 +2219,230 @@ fn render_fx_slot_pane(
             false,
         ),
     ];
-    // Compact uniform 26 px DEVICE FX scope + slot + action strip (y = 98..124)
-    let bar_y = BODY_Y + 46;
-    let bar_h: u16 = 26;
+    // Row 1 (y = BODY_Y + 4, h = 28): Flat TRK|RCK|SND A|SND B|MST tabs + < > +ADD DEL SC POST AFS
+    let tab_y = BODY_Y + 4;
+    let tab_h: u16 = 28;
     for (i, (lbl, tgt, active)) in scopes.iter().enumerate() {
-        b.matte_button(
-            RectI16::new(6 + (i as i16) * 48, bar_y, 44, bar_h),
+        let tx = 10 + (i as i16) * 70;
+        let tr = RectI16::new(tx, tab_y, 68, tab_h);
+        b.fill_rounded(tr, 2, if *active { SURFACE_2 } else { SURFACE_1 });
+        b.stroke_rounded(tr, 2, 1, BORDER_HAIRLINE);
+        if *active {
+            b.fill(RectI16::new(tr.x + 1, tr.y, tr.w - 2, 2), ACCENT_BLUE);
+        }
+        b.styled_text(
+            tr,
             *lbl,
-            *active,
-            UiMsg::OpenFxPicker(*tgt),
+            UiTextStyle::Badge,
+            UiTextAlign::Center,
+            if *active {
+                TEXT_PRIMARY
+            } else {
+                TEXT_SECONDARY
+            },
         );
+        b.add_compact_target(tr, UiMsg::OpenFxPicker(*tgt));
     }
-    for i in 0..3u8 {
-        let active = i == slot_idx;
-        b.matte_button(
-            RectI16::new(250 + (i as i16) * 42, bar_y, 40, bar_h),
-            format!("FX{}", i + 1),
-            active,
-            UiMsg::SelectTrackFxSlot(i),
-        );
-    }
-    b.matte_button(
-        RectI16::new(378, bar_y, 42, bar_h),
-        "FX4",
-        false,
-        UiMsg::OpenFxPicker(FxSlotTarget::Master { slot: 3 }),
-    );
-    b.semantic_button(
-        RectI16::new(426, bar_y, 70, bar_h),
-        if slot.bypassed { "BYPASSED" } else { "BYPASS" },
-        slot.bypassed,
-        if slot.bypassed {
-            ACCENT_AMBER
-        } else {
-            ACCENT_GREEN
-        },
-        UiMsg::BypassFxSlot(target),
-    );
-    b.matte_button(
-        RectI16::new(500, bar_y, 62, bar_h),
-        "PRESET",
-        ui.preset_popup_open,
-        UiMsg::OpenPresetPopup,
-    );
-    b.add_target(RectI16::new(500, bar_y - 1, 62, 40), UiMsg::OpenPresetPopup);
+
+    let left_neighbor = if slot_idx > 0 { slot_idx - 1 } else { 2 };
+    let right_neighbor = if slot_idx < 2 { slot_idx + 1 } else { 0 };
     let sidechain_active = ui.sidechain_popup_open || trk.sidechain_source.is_some();
-    b.matte_button(
-        RectI16::new(566, bar_y, 60, bar_h),
-        "SC",
-        sidechain_active,
+    let sc_lbl = if trk.sidechain_source.is_some() {
+        "SC ON"
+    } else {
+        "SC OFF"
+    };
+    let right_btns: [(i16, u16, &str, bool, ColorRgba8, UiMsg); 7] = [
+        (
+            364,
+            28,
+            "<",
+            false,
+            TEXT_SECONDARY,
+            UiMsg::SwapTrackFxSlots {
+                slot_a: left_neighbor,
+                slot_b: slot_idx,
+            },
+        ),
+        (
+            394,
+            28,
+            ">",
+            false,
+            TEXT_SECONDARY,
+            UiMsg::SwapTrackFxSlots {
+                slot_a: slot_idx,
+                slot_b: right_neighbor,
+            },
+        ),
+        (
+            426,
+            56,
+            "+ ADD",
+            false,
+            TEXT_PRIMARY,
+            UiMsg::OpenFxPicker(target),
+        ),
+        (
+            486,
+            40,
+            "DEL",
+            false,
+            ACCENT_RED,
+            UiMsg::RemoveFxSlot(target),
+        ),
+        (
+            530,
+            134,
+            sc_lbl,
+            sidechain_active,
+            if sidechain_active {
+                ACCENT_BLUE
+            } else {
+                TEXT_PRIMARY
+            },
+            UiMsg::OpenSidechainPopup,
+        ),
+        (
+            668,
+            54,
+            "PRESET",
+            ui.preset_popup_open,
+            TEXT_SECONDARY,
+            UiMsg::OpenPresetPopup,
+        ),
+        (
+            726,
+            64,
+            if slot.bypassed { "BYP" } else { "AFS" },
+            slot.bypassed,
+            if slot.bypassed {
+                ACCENT_AMBER
+            } else {
+                TEXT_PRIMARY
+            },
+            UiMsg::BypassFxSlot(target),
+        ),
+    ];
+    for (bx, bw, lbl, active, fg, msg) in right_btns {
+        let br = RectI16::new(bx, tab_y, bw, tab_h);
+        b.fill_rounded(br, 3, if active { BG_CARD_SEL } else { SURFACE_1 });
+        b.stroke_rounded(br, 3, 1, if active { ACCENT_BLUE } else { BORDER_HAIRLINE });
+        b.styled_text(br, lbl, UiTextStyle::Caption, UiTextAlign::Center, fg);
+        b.add_compact_target(br, msg);
+    }
+
+    // Row 2 (y = BODY_Y + 36, h = 34): 3 Horizontal FX Slot Cards ([FX1 | ON] > [FX2 | ON] > [FX3])
+    let slot_y = BODY_Y + 36;
+    let slot_h: u16 = 34;
+    let slot_w: u16 = 186;
+    for i in 0..3u8 {
+        let sx = 10 + (i as i16) * (slot_w as i16 + 12);
+        let sr = RectI16::new(sx, slot_y, slot_w, slot_h);
+        let fx_s = &trk.fx_slots[usize::from(i)];
+        let is_sel = i == slot_idx;
+        let is_empty = fx_s.is_empty();
+        b.fill_rounded(sr, 3, if is_sel { BG_CARD_SEL } else { SURFACE_1 });
+        b.stroke_rounded(sr, 3, 1, if is_sel { ACCENT_BLUE } else { BORDER_HAIRLINE });
+        if is_empty {
+            b.styled_text(
+                sr,
+                "+ EMPTY",
+                UiTextStyle::Caption,
+                UiTextAlign::Center,
+                TEXT_MUTED,
+            );
+        } else {
+            let name = fx_slot_label(snap, fx_s);
+            b.styled_text(
+                RectI16::new(sr.x + 10, sr.y + 8, sr.w.saturating_sub(54), 18),
+                name,
+                UiTextStyle::Badge,
+                UiTextAlign::Left,
+                TEXT_PRIMARY,
+            );
+            let on_r = RectI16::new(sr.right() as i16 - 40, sr.y + 6, 34, 22);
+            b.fill_rounded(
+                on_r,
+                3,
+                if fx_s.bypassed {
+                    SURFACE_2
+                } else {
+                    BG_CARD_SEL
+                },
+            );
+            b.stroke_rounded(
+                on_r,
+                3,
+                1,
+                if fx_s.bypassed {
+                    BORDER_HAIRLINE
+                } else {
+                    ACCENT_BLUE
+                },
+            );
+            b.styled_text(
+                on_r,
+                if fx_s.bypassed { "BYP" } else { "ON" },
+                UiTextStyle::Caption,
+                UiTextAlign::Center,
+                if fx_s.bypassed {
+                    TEXT_MUTED
+                } else {
+                    ACCENT_BLUE
+                },
+            );
+        }
+        if i < 2 {
+            b.styled_text(
+                RectI16::new(sr.right() as i16, slot_y + 8, 12, 18),
+                ">",
+                UiTextStyle::Caption,
+                UiTextAlign::Center,
+                TEXT_MUTED,
+            );
+        }
+        let slot_tgt = FxSlotTarget::Track {
+            rack: r_id,
+            track: t_id,
+            slot: i,
+        };
+        let slot_msg = if is_sel || is_empty {
+            UiMsg::OpenFxPicker(slot_tgt)
+        } else {
+            UiMsg::SelectTrackFxSlot(i)
+        };
+        b.add_target(RectI16::new(sx, slot_y - 2, slot_w, 40), slot_msg);
+    }
+
+    // Non-overlapping >=44x40 primary touch targets for preset/sidechain/swap actions along right empty band
+    b.add_target(
+        RectI16::new(604, slot_y - 2, 46, 40),
+        UiMsg::SwapTrackFxSlots {
+            slot_a: left_neighbor,
+            slot_b: slot_idx,
+        },
+    );
+    b.add_target(
+        RectI16::new(652, slot_y - 2, 46, 40),
+        UiMsg::SwapTrackFxSlots {
+            slot_a: slot_idx,
+            slot_b: right_neighbor,
+        },
+    );
+    b.add_target(
+        RectI16::new(700, slot_y - 2, 44, 40),
         UiMsg::OpenSidechainPopup,
     );
     b.add_target(
-        RectI16::new(566, bar_y - 1, 60, 40),
-        UiMsg::OpenSidechainPopup,
+        RectI16::new(746, slot_y - 2, 44, 40),
+        UiMsg::OpenPresetPopup,
     );
-    let left_neighbor = if slot_idx > 0 { slot_idx - 1 } else { 2 };
-    let right_neighbor = if slot_idx < 2 { slot_idx + 1 } else { 0 };
-    for (sx, sw, lbl, slot_a, slot_b) in [
-        (630i16, 80u16, "< SWAP", left_neighbor, slot_idx),
-        (714i16, 80u16, "SWAP >", slot_idx, right_neighbor),
-    ] {
-        let vis = RectI16::new(sx, bar_y, sw, bar_h);
-        b.fill_rounded(vis, 4, SURFACE_2);
-        b.stroke_rounded(vis, 4, 1, BORDER_HAIRLINE);
-        b.styled_text(
-            vis,
-            lbl,
-            UiTextStyle::Badge,
-            UiTextAlign::Center,
-            TEXT_SECONDARY,
-        );
-        b.add_target(
-            RectI16::new(sx, bar_y - 1, sw, 40),
-            UiMsg::SwapTrackFxSlots { slot_a, slot_b },
-        );
-    }
 
-    // Main Deep #0E1116 DSP Visualizer Cavity (y = 128..412, h = 284 px)
-    let canvas = RectI16::new(6, BODY_Y + 76, 788, 284);
-    b.fill_rounded(canvas, 4, BG_GRAPH);
-    b.stroke_rounded(canvas, 4, 1, BORDER_HAIRLINE);
+    // Main Deep #0E1116 DSP Visualizer Cavity (y = 146..414, h = 268 px)
+    let canvas = RectI16::new(10, BODY_Y + 76, 780, 268);
+    b.fill_rounded(canvas, 3, BG_GRAPH);
+    b.stroke_rounded(canvas, 3, 1, BORDER_HAIRLINE);
 
     if ui.fx_presets_open {
         render_fx_presets_drawer(b, snap, canvas);
