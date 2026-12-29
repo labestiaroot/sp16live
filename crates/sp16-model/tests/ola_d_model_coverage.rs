@@ -9188,3 +9188,212 @@ fn ola_d_model_zlib_zip_and_lib_store_deep_edges() {
 
     let _ = model;
 }
+
+#[test]
+fn ola_d_model_bundle_wal_v1_and_prj_compat_deep_edges() {
+    use sp16_model::ProDjLinkConfig;
+
+    // BundleError + PrjError Display & Debug coverage
+    let bundle_errors = [
+        BundleError::InvalidPath,
+        BundleError::ForbiddenPath,
+        BundleError::SymlinkNotAllowed,
+        BundleError::NotADirectory,
+        BundleError::NotARegularFile,
+        BundleError::SchemaConflict("rack-01.cbor".to_owned()),
+        BundleError::UnsupportedFormatVersion(1),
+        BundleError::InvalidMagic,
+        BundleError::MissingFile("scene-01.cbor".to_owned()),
+        BundleError::MissingField("track.name"),
+        BundleError::InvalidFieldType("track.volume"),
+        BundleError::InvalidFieldValue("track.pan"),
+        BundleError::TooManyUnknownFields,
+        BundleError::ChecksumMismatch {
+            path: "project.cbor".to_owned(),
+        },
+        BundleError::FileTooLarge("scene-01.cbor".to_owned()),
+        BundleError::InsufficientSpace {
+            available: 1,
+            required: 2,
+        },
+        BundleError::ReadOnlyFilesystem,
+        BundleError::StageLockActive,
+        BundleError::InvalidCommitMarker,
+        BundleError::InjectedFault(FaultHook::FailAfterPhase1Stage),
+        BundleError::Cbor(CborError::UnexpectedEof),
+        BundleError::Io(std::io::ErrorKind::NotFound),
+    ];
+    for err in bundle_errors {
+        assert!(!format!("{err:?}").is_empty());
+        assert!(!err.to_string().is_empty());
+    }
+    let prj_errors = [
+        sp16_model::PrjError::Io(std::io::ErrorKind::NotFound),
+        sp16_model::PrjError::InvalidHeader,
+        sp16_model::PrjError::InflateCapExceeded {
+            limit: 10,
+            actual: 20,
+        },
+        sp16_model::PrjError::PathTraversal,
+        sp16_model::PrjError::InvalidUtf8,
+        sp16_model::PrjError::StageLockActive,
+        sp16_model::PrjError::InvalidValueTree("bad"),
+        sp16_model::PrjError::Compression(sp16_model::ZlibZipError::InvalidZlibHeader),
+    ];
+    for err in prj_errors {
+        assert!(!format!("{err:?}").is_empty());
+        assert!(!err.to_string().is_empty());
+    }
+
+    // Partial WAL: stray staging gets quarantined, live survives
+    let root = temp_dir("wal_partial");
+    let bundle = root.join("P.sixteen");
+    fs_1g().save_bundle(&populated_model(), &bundle).unwrap();
+    let staging = root.join("P.sixteen.staging");
+    fs::create_dir_all(&staging).unwrap();
+    fs::write(staging.join("x.txt"), b"x").unwrap();
+    let rep = AtomicFs::recover(&bundle).unwrap();
+    assert!(matches!(rep.outcome, RecoveryOutcome::QuarantinedStaging));
+    assert!(bundle.is_dir());
+    assert!(!staging.exists());
+    let loaded = AtomicFs::load_bundle(&bundle).unwrap().model;
+    assert_eq!(loaded.project_name(), "OLA D");
+
+    // Dirty-scene selective write round-trip
+    let root = temp_dir("dirty_scene");
+    let bundle = root.join("D.sixteen");
+    let mut model = populated_model();
+    fs_1g().save_bundle_and_mark(&mut model, &bundle).unwrap();
+    model.mark_scene_dirty(RackId::from_const(0));
+    model.dispatch(Command::SetBpmX100(14_000));
+    fs_1g().save_bundle(&model, &bundle).unwrap();
+    let reloaded = AtomicFs::load_bundle(&bundle).unwrap().model;
+    assert_eq!(reloaded.bpm_x100(), 14_000);
+
+    // stage_lock blocks save + prj export
+    let root = temp_dir("stage_lock");
+    let mut locked = populated_model();
+    locked.dispatch(Command::SetProDjLinkConfig(ProDjLinkConfig {
+        stage_lock: true,
+        ..Default::default()
+    }));
+    assert!(matches!(
+        fs_1g().save_bundle(&locked, &root.join("L.sixteen")),
+        Err(BundleError::StageLockActive)
+    ));
+    assert!(sp16_model::export_pioneer_binary_prj(&locked, &root.join("L.prj")).is_err());
+    assert!(sp16_model::export_pioneer_prj(&locked, &root.join("Ldir")).is_err());
+
+    // list/rename/duplicate/delete with non-bundle files and hidden entries
+    let root = temp_dir("store_ops");
+    fs::create_dir_all(root.join("foo")).unwrap();
+    fs::write(root.join("bar.txt"), b"x").unwrap();
+    fs::create_dir_all(root.join(".secret.sixteen")).unwrap();
+    assert!(list_project_bundles(&root).unwrap().is_empty());
+    let bundle = root.join("Real.sixteen");
+    fs_1g().save_bundle(&populated_model(), &bundle).unwrap();
+    let listed = list_project_bundles(&root).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "Real");
+    assert!(rename_project_bundle(&root, "Real", "../evil").is_err());
+    assert!(duplicate_project_bundle(&root, "Real", "Real").is_err());
+    assert!(delete_project_bundle(&root, "Missing").is_err());
+    let dst = delete_project_bundle(&root, "Real").unwrap();
+    assert!(dst.starts_with(root.join(".trash")));
+    assert!(!bundle.exists());
+
+    // invalid CBOR field types in manifest/project/scene
+    let base = temp_dir("cbor_types");
+    let tmpl = base.join("t.sixteen");
+    let work = base.join("w.sixteen");
+    fs_1g().save_bundle(&populated_model(), &tmpl).unwrap();
+    fresh_bundle_copy(&tmpl, &work);
+    rewrite_cbor_file(&work.join("manifest.cbor"), |val| {
+        if let CborValue::Map(entries) = val {
+            for (k, v) in entries.iter_mut() {
+                if k.as_text() == Some("format_version") {
+                    *v = CborValue::Text("bad".to_owned());
+                }
+            }
+        }
+    });
+    assert!(AtomicFs::load_bundle(&work).is_err());
+
+    fresh_bundle_copy(&tmpl, &work);
+    assert_project_err(&work, |entries| {
+        map_set(entries, "bpm_x100", CborValue::Array(vec![]));
+    });
+
+    fresh_bundle_copy(&tmpl, &work);
+    assert_track_err(&work, |entries| {
+        map_set(entries, "volume", CborValue::Text("bad".to_owned()));
+    });
+
+    // pioneer_prj binary + text export/import round-trip with extreme attributes
+    let root = temp_dir("prj_rt");
+    let mut model = populated_model();
+    model.dispatch(Command::SetTrackName {
+        rack: RackId::ZERO,
+        track: TrackId::ZERO,
+        name: "Deep".to_owned(),
+    });
+    model.dispatch(Command::SetTrackChokeGroup {
+        rack: RackId::ZERO,
+        track: TrackId::ZERO,
+        choke_group: 7,
+    });
+    model.dispatch(Command::SetTrackPatternLength {
+        rack: RackId::ZERO,
+        track: TrackId::ZERO,
+        len: 64,
+    });
+    model.dispatch(Command::AssignFxSlot {
+        target: sp16_model::FxSlotTarget::Track {
+            rack: RackId::ZERO,
+            track: TrackId::ZERO,
+            slot: 0,
+        },
+        descriptor: FxDescriptorId::STOCK_FILTER,
+    });
+    {
+        let trk = model.track_mut(RackId::ZERO, TrackId::ZERO);
+        trk.adsr.attack_ms = 1.0;
+        trk.adsr.decay_ms = 999.0;
+        trk.adsr.sustain = 1.0;
+        trk.adsr.release_ms = 5000.0;
+        trk.lfo.rate_hz = 20.0;
+        trk.lfo.depth = 1.0;
+        trk.lfo.phase_deg = 359;
+        trk.slice_markers = vec![0, 512, 1023];
+        trk.midi_track.midi_channel = 16;
+        trk.fx_slots[0].params[0] = 1.0;
+        trk.fx_slots[0].bypassed = true;
+    }
+    model.dispatch(Command::SetBpmX100(9_999));
+
+    let prj = root.join("deep.prj");
+    let report = sp16_model::export_pioneer_binary_prj(&model, &prj).unwrap();
+    let bytes = fs::read(&prj).unwrap();
+    let imported = decode_pioneer_binary_prj(&bytes, PRJ_MAX_INFLATE_BYTES).unwrap();
+    assert_eq!(imported.project_name(), model.project_name());
+    assert_eq!(imported.bpm_x100(), model.bpm_x100());
+    assert_eq!(imported.swing_pct(), model.swing_pct());
+    let it = imported.track(RackId::ZERO, TrackId::ZERO);
+    assert_eq!(it.name, "Deep");
+    assert_eq!(it.choke_group, 7);
+    assert_eq!(it.pattern_length, 64);
+    assert_eq!(it.slice_markers, vec![0, 512, 1023]);
+    assert_eq!(it.midi_track.midi_channel, 16);
+    assert!((it.adsr.attack_ms - 1.0).abs() < 1e-3);
+    assert!((it.lfo.depth - 1.0).abs() < 1e-3);
+    assert!(it.fx_slots[0].bypassed);
+    assert!((it.fx_slots[0].params[0] - 1.0).abs() < 1e-4);
+
+    let out_dir = root.join("prjdir");
+    sp16_model::export_pioneer_prj(&model, &out_dir).unwrap();
+    assert!(out_dir.join("project.prj").is_file());
+    assert!(out_dir.join("compat_report.txt").is_file());
+    assert!(!report.format_text().is_empty());
+
+    let _ = fs::remove_dir_all(&root);
+}
