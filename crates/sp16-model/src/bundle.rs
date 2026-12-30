@@ -508,7 +508,7 @@ impl BundlePaths {
 }
 
 /// Validates a bundle path against traversal (`..`), NUL bytes, missing filenames,
-/// and `ZERO-FLASH` / system prefixes (`/dev`, `/sys`, `/proc`).
+/// symlinks, stock Pioneer directories, and `ZERO-FLASH` / system prefixes (`/dev`, `/sys`, `/proc`).
 pub fn validate_bundle_path(path: &Path) -> Result<(), BundleError> {
     if path.as_os_str().is_empty() {
         return Err(BundleError::InvalidPath);
@@ -522,10 +522,16 @@ pub fn validate_bundle_path(path: &Path) -> Result<(), BundleError> {
 
     let mut is_root = false;
     let mut first_normal_checked = false;
+    let mut prefix = PathBuf::new();
+    let mut deepest_existing: Option<PathBuf> = None;
+
     for comp in path.components() {
         match comp {
             Component::ParentDir => return Err(BundleError::InvalidPath),
-            Component::RootDir => is_root = true,
+            Component::RootDir => {
+                is_root = true;
+                prefix.push(comp.as_os_str());
+            }
             Component::Normal(seg) => {
                 if is_root && !first_normal_checked {
                     first_normal_checked = true;
@@ -533,10 +539,41 @@ pub fn validate_bundle_path(path: &Path) -> Result<(), BundleError> {
                         return Err(BundleError::ForbiddenPath);
                     }
                 }
+                let lower = seg.to_string_lossy().to_ascii_lowercase();
+                if lower == "pioneer dj sampler" || lower.starts_with("pione~") {
+                    return Err(BundleError::ForbiddenPath);
+                }
+                prefix.push(seg);
+                if let Ok(meta) = fs::symlink_metadata(&prefix) {
+                    if meta.file_type().is_symlink() {
+                        return Err(BundleError::SymlinkNotAllowed);
+                    }
+                    deepest_existing = Some(prefix.clone());
+                }
             }
-            Component::CurDir | Component::Prefix(_) => {}
+            Component::CurDir | Component::Prefix(_) => {
+                prefix.push(comp.as_os_str());
+            }
         }
     }
+
+    if let Some(ancestor) = deepest_existing {
+        if let Ok(canon) = fs::canonicalize(&ancestor) {
+            if canon.starts_with("/dev") || canon.starts_with("/sys") || canon.starts_with("/proc")
+            {
+                return Err(BundleError::ForbiddenPath);
+            }
+            for comp in canon.components() {
+                if let Component::Normal(seg) = comp {
+                    let lower = seg.to_string_lossy().to_ascii_lowercase();
+                    if lower == "pioneer dj sampler" || lower.starts_with("pione~") {
+                        return Err(BundleError::ForbiddenPath);
+                    }
+                }
+            }
+        }
+    }
+
     Ok(())
 }
 

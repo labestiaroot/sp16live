@@ -591,10 +591,11 @@ impl ClapQuarantineLedger {
         plugin_id: impl Into<String>,
         reason: ClapQuarantineReason,
         footprint_bytes: usize,
-        processor: Box<dyn ClapProcessor>,
+        mut processor: Box<dyn ClapProcessor>,
     ) -> Result<(), BudgetError> {
-        self.quarantine_plugin(budget, plugin_id, reason, footprint_bytes)?;
+        processor.on_quarantined();
         self.immortal_handles.push(ManuallyDrop::new(processor));
+        self.quarantine_plugin(budget, plugin_id, reason, footprint_bytes)?;
         Ok(())
     }
 

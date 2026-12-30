@@ -167,6 +167,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `C1-B-03` & `C1-B-04` (`crates/sp16-audio/src/clap_abi.rs`): Prevented 32-bit ARMv7 `u64 as usize` truncation in CLAP stream callbacks and blocked re-acquiring quarantined DSOs in `DsoHandle::acquire()`.
   - `C1-D-01` & `C1-D-02` (`scripts/baremetal-hil-runner.sh`, `scripts/analyze-telemetry.py`): Fixed inverted `TRACING_OK` exit-code check and enforced failure/downgrade on over-budget RT latency (`> 1451.25 us`), non-`PASS` phases (`SKIP_HOST`/`WARN`), and non-`H` `evidence_grade`.
   - `C1-D-04` (`crates/sp16-app/src/live.rs`): Wired real `alsa_xruns_counter` and derived `ThermalZoneStatus` into `/run/sp16-app-status.json`.
+- **Convergence Wave C2 Hardening (`C2-B-01`, `C2-B-03`, `C2-C-03`, `C2-D-01..02`):**
+  - `C2-B-01` (`crates/sp16-dsp/src/stretch.rs`): Passed clamped `(start, end)` into `WsolaStretcher::find_best_delta()`, eliminating a Core 3 RT OOB slice panic on shortened sample buffers.
+  - `C2-B-03` (`crates/sp16-dsp/src/mod_matrix.rs`): Mapped `pitch_bend`, `motion`, and `ribbon` (`values[7..=9]`) in `ModSourcesInput::from_array()`.
+  - `C2-C-03` (`crates/sp16-core/src/budget.rs`): Decremented `total_used` before `pool_used` in `MemoryBudget::release()` to eliminate spurious `GlobalCeilingExceeded` under contention.
+  - `C2-D-01` & `C2-D-02` (`scripts/analyze-telemetry.py`): Rejected non-empty `pstore.txt` (`pstore_oops_present`), corrupt/empty `evidence.jsonl`, and parsed `/bin/sp16-audio-snapshot` SDMA `cyclic_errors` and SSI FIFO faults.
 
 ### Security
 - **Red Team Pre-Bare-Metal Round 3 (`RT-01`, `RT-02`, `RT-04`):**
@@ -178,6 +183,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `RT5-03` & `RT5-04` (`crates/sp16-app/src/live.rs`): Hardened `ProjectBrowserAction::Rename` (`stage_lock` guard, non-symlink `src`, no clobbering existing `dst`) and `ProjectBrowserAction::Delete` (`symlink_metadata` rejecting symlinks and `target != root`).
 - **Convergence Wave C1 Hardening (`C1-D-03`):**
   - `C1-D-03` (`crates/sp16-app/src/{telemetry_log.rs,live.rs}`): Hardened `write_app_status_json()` and `copy_snapshot_to_stick_impl()` with `validate_snapshot_path`, symlink rejection, `create_new`, and arch-specific `O_NOFOLLOW`.
+- **Convergence Wave C2 Hardening (`C2-B-02`, `C2-C-01..02`, `C2-D-03`):**
+  - `C2-B-02` (`crates/sp16-audio/src/clap.rs`): Pushed `ManuallyDrop::new(processor)` into `immortal_handles` unconditionally before `MemoryBudget` charging in `ClapQuarantineLedger::quarantine_processor()` (`TM-V3-09`).
+  - `C2-C-01`, `C2-C-02` & `C2-D-03` (`crates/sp16-model/src/{bundle.rs,pioneer_prj.rs}`, `crates/sp16-app/src/baremetal_suite.rs`): Blocked ancestor symlinks, `..`, `PIONEER DJ SAMPLER`, and FAT32 8.3 `PIONE~1` across `.sixteen` saves, Pioneer exports, and bare-metal suite evidence (with `O_NOFOLLOW`), and enforced `stage_lock` on `export_pioneer_binary_prj` and `export_pioneer_sp16_zip`.
 
 ## [2.0.0] - 2026-12-27
 
