@@ -512,3 +512,72 @@ fn hw_wrappers_reject_forbidden_and_missing_devices_safely() {
     assert!(HwAlsa::open_tdm16(0, 64, 2).is_err());
     assert!(HwAlsa::open_tdm16(44_100, 0, 2).is_err());
 }
+
+#[test]
+fn wave_h1_h4_gc320_pu_stats_ctm_and_boot_hold_contracts() {
+    // gc320_validate_surface_geometry
+    assert!(gc320_validate_surface_geometry(800, 480, 1600, 2).is_ok());
+    assert!(gc320_validate_surface_geometry(800, 480, 3200, 4).is_ok());
+    // invalid width: not multiple of 8
+    assert!(gc320_validate_surface_geometry(801, 480, 1600, 2).is_err());
+    // invalid width: 0
+    assert!(gc320_validate_surface_geometry(0, 480, 1600, 2).is_err());
+    // invalid width: > 8192
+    assert!(gc320_validate_surface_geometry(8200, 480, 1600, 2).is_err());
+    // invalid bpp: 1, 3
+    assert!(gc320_validate_surface_geometry(800, 480, 1600, 1).is_err());
+    assert!(gc320_validate_surface_geometry(800, 480, 1600, 3).is_err());
+    // invalid stride
+    assert!(gc320_validate_surface_geometry(800, 480, 1601, 2).is_err());
+    assert!(gc320_validate_surface_geometry(800, 480, 0, 2).is_err());
+    assert!(gc320_validate_surface_geometry(800, 480, 1599, 2).is_err());
+
+    // Gc320Blitter::open
+    let opened = Gc320Blitter::open(0, 0);
+    let _ = opened;
+    if let Ok(b) = opened {
+        let _ = b;
+    }
+    assert!(Gc320Blitter::open(3, 0).is_err());
+
+    // read_pu_stats
+    let tmp = std::env::temp_dir().join(format!("sp16_pu_stats_{}", std::process::id()));
+    std::fs::write(
+        &tmp,
+        "state: off\non_count: 42\noff_count: 43\npdn_timeouts: 0\n",
+    )
+    .unwrap();
+    let stats = read_pu_stats(Some(tmp.to_str().unwrap())).unwrap();
+    assert_eq!(stats.on_count, 42);
+    assert_eq!(stats.off_count, 43);
+    assert_eq!(stats.pdn_timeouts, 0);
+    assert!(stats.available);
+    let _ = std::fs::remove_file(&tmp);
+    assert!(read_pu_stats(Some("/dev/mem")).is_err());
+
+    // color_preset_ctm_matrix all 5
+    for preset in [
+        DisplayColorPreset::Normal,
+        DisplayColorPreset::Dim,
+        DisplayColorPreset::Warm,
+        DisplayColorPreset::Night,
+        DisplayColorPreset::Grey,
+    ] {
+        let m = color_preset_ctm_matrix(preset).unwrap();
+        assert!(m[0] != 0);
+        assert!(m[4] != 0);
+        assert!(m[8] != 0);
+    }
+
+    // release_boot_display_hold
+    assert!(release_boot_display_hold().is_ok());
+
+    // is_forbidden_device_path
+    assert!(is_forbidden_device_path(
+        "/mnt/emmc/PIONEER DJ SAMPLER/test.wav"
+    ));
+    assert!(is_forbidden_device_path("/mnt/emmc/pioneer dj sampler/x"));
+    assert!(!is_forbidden_device_path(
+        "/mnt/emmc/sp16live/project.sixteen"
+    ));
+}

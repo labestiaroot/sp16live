@@ -1129,10 +1129,164 @@ pub fn sys_usb_gadget_set_lun(lun_file: &str, backing_partition: &str) -> Result
     .into_result()
 }
 
+/// GC320 2D blitter context (ETNA_PIPE_2D, DRM/etnaviv). RAII closes the DRM fd on drop.
+pub struct Gc320Blitter {
+    ctx: ffi::Sp16Gc320Ctx,
+    closed: bool,
+}
+
+impl Gc320Blitter {
+    /// Probe `/dev/dri/renderD128..129,card0..1` for an `etnaviv` GC320 (`0x320`).
+    /// Returns `Err(Unsupported)` when no GC320 is present.
+    pub fn open(mask_way: u8, whole_step: u8) -> Result<Self, HalStatus> {
+        let (rc, ctx) = ffi::gc320_open(mask_way, whole_step);
+        let st = HalStatus::from_raw(rc);
+        match st {
+            HalStatus::Ok => Ok(Self { ctx, closed: false }),
+            HalStatus::SysError => {
+                let _ = ctx;
+                Err(HalStatus::Unsupported)
+            }
+            other => Err(other),
+        }
+    }
+
+    /// Update calibration (`mask_way <= 2`, `whole_step <= 1`).
+    pub fn set_calibration(&mut self, mask_way: u8, whole_step: u8) -> Result<(), HalStatus> {
+        HalStatus::from_raw(ffi::gc320_set_calibration(
+            &mut self.ctx,
+            mask_way,
+            whole_step,
+        ))
+        .into_result()
+    }
+
+    /// Record a job proof (submitted vs observed seq). Returns `Err(SysError)` on hung mismatch.
+    pub fn record_job_proof(
+        &mut self,
+        submitted_seq: u32,
+        observed_seq: u32,
+    ) -> Result<(), HalStatus> {
+        HalStatus::from_raw(ffi::gc320_record_job_proof(
+            &mut self.ctx,
+            submitted_seq,
+            observed_seq,
+        ))
+        .into_result()
+    }
+
+    /// GPU model (`0x320` when available).
+    pub fn gpu_model(&self) -> u32 {
+        self.ctx.gpu_model
+    }
+
+    /// Whether a GC320 device was successfully probed.
+    pub fn is_available(&self) -> bool {
+        self.ctx.available
+    }
+
+    /// Jobs submitted counter.
+    pub fn jobs_submitted(&self) -> u32 {
+        self.ctx.jobs_submitted
+    }
+
+    /// Jobs proven counter (saturated to 1024).
+    pub fn jobs_proven(&self) -> u32 {
+        self.ctx.jobs_proven
+    }
+
+    /// Hung/error counter (saturated to 1024).
+    pub fn hung_errors(&self) -> u32 {
+        self.ctx.hung_errors
+    }
+
+    /// Explicit close.
+    pub fn close(mut self) {
+        self.close_inner();
+    }
+
+    fn close_inner(&mut self) {
+        if !self.closed {
+            ffi::gc320_close(&mut self.ctx);
+            self.closed = true;
+        }
+    }
+}
+
+impl Drop for Gc320Blitter {
+    fn drop(&mut self) {
+        self.close_inner();
+    }
+}
+
+/// Validate GC320 surface geometry (width/height <= 8192, width%8==0, bpp 2|4, stride aligned).
+pub fn gc320_validate_surface_geometry(
+    width: u32,
+    height: u32,
+    stride: u32,
+    bpp: u8,
+) -> Result<(), HalStatus> {
+    HalStatus::from_raw(ffi::gc320_validate_surface_geometry(
+        width, height, stride, bpp,
+    ))
+    .into_result()
+}
+
+/// Pioneer PU power stats snapshot from `/sys/kernel/debug/pioneer_PU_stats` (read-only).
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub struct PuPowerStats {
+    pub on_count: u64,
+    pub off_count: u64,
+    pub pdn_timeouts: u64,
+    pub is_on: bool,
+    pub available: bool,
+}
+
+/// Read Pioneer PU stats from the default debugfs path or a safe test override.
+pub fn read_pu_stats(path_override: Option<&str>) -> Result<PuPowerStats, HalStatus> {
+    let (rc, out) = match path_override {
+        None => ffi::read_pu_stats(None),
+        Some(p) => {
+            let mut buf = [0u8; MAX_STACK_PATH_LEN + 1];
+            let Some(len) = copy_cstr(p, &mut buf) else {
+                return Err(HalStatus::InvalidArg);
+            };
+            ffi::read_pu_stats(Some(&buf[..len]))
+        }
+    };
+    HalStatus::from_raw(rc).into_result()?;
+    Ok(PuPowerStats {
+        on_count: out.on_count,
+        off_count: out.off_count,
+        pdn_timeouts: out.pdn_timeouts,
+        is_on: out.is_on,
+        available: out.available,
+    })
+}
+
+/// Display color preset matching screen-color semantics (DRM CTM).
+#[repr(i32)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum DisplayColorPreset {
+    Normal = 0,
+    Dim = 1,
+    Warm = 2,
+    Night = 3,
+    Grey = 4,
+}
+
+/// Return fixed-point S31.32 DRM CTM 3x3 matrix (row-major) for a color preset.
+pub fn color_preset_ctm_matrix(preset: DisplayColorPreset) -> Result<[i64; 9], HalStatus> {
+    let (rc, m) = ffi::color_preset_ctm_matrix(preset as i32);
+    HalStatus::from_raw(rc).into_result()?;
+    Ok(m)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
 
+    use super::ffi;
     use super::*;
 
     #[test]
@@ -2037,157 +2191,88 @@ mod tests {
         }
         let _ = std::fs::remove_file(&lun_path);
     }
-}
 
-/// GC320 2D blitter context (ETNA_PIPE_2D, DRM/etnaviv). RAII closes the DRM fd on drop.
-pub struct Gc320Blitter {
-    ctx: ffi::Sp16Gc320Ctx,
-    closed: bool,
-}
+    #[test]
+    fn wave_h2_gc320_blitter_and_pu_stats_full_branch_coverage() {
+        // Synthetic context with drm_fd < 0 exercises the device-error branch.
+        let mut blitter = Gc320Blitter {
+            ctx: ffi::Sp16Gc320Ctx {
+                drm_fd: -1,
+                gpu_model: 0x320,
+                mask_way: 0,
+                whole_step: 0,
+                _pad: [0; 2],
+                jobs_submitted: 0,
+                jobs_proven: 0,
+                hung_errors: 0,
+                available: true,
+                _pad2: [0; 3],
+            },
+            closed: false,
+        };
 
-impl Gc320Blitter {
-    /// Probe `/dev/dri/renderD128..129,card0..1` for an `etnaviv` GC320 (`0x320`).
-    /// Returns `Err(Unsupported)` when no GC320 is present.
-    pub fn open(mask_way: u8, whole_step: u8) -> Result<Self, HalStatus> {
-        let (rc, ctx) = ffi::gc320_open(mask_way, whole_step);
-        let st = HalStatus::from_raw(rc);
-        match st {
-            HalStatus::Ok => Ok(Self { ctx, closed: false }),
-            HalStatus::SysError => {
-                let _ = ctx;
-                Err(HalStatus::Unsupported)
-            }
-            other => Err(other),
+        assert!(blitter.is_available());
+        assert_eq!(blitter.gpu_model(), 0x320);
+        assert_eq!(blitter.jobs_submitted(), 0);
+        assert_eq!(blitter.jobs_proven(), 0);
+        assert_eq!(blitter.hung_errors(), 0);
+
+        assert_eq!(blitter.set_calibration(1, 1), Ok(()));
+        assert!(blitter.set_calibration(3, 0).is_err());
+        assert!(blitter.set_calibration(0, 2).is_err());
+
+        // Device-unavailable path returns Err without mutating hung counter.
+        assert!(blitter.record_job_proof(1, 1).is_err());
+        assert_eq!(blitter.hung_errors(), 0);
+
+        drop(blitter);
+
+        // Synthetic available context exercises Ok + mismatch + hung counter.
+        let mut blitter = Gc320Blitter {
+            ctx: ffi::Sp16Gc320Ctx {
+                drm_fd: 100000,
+                gpu_model: 0x320,
+                mask_way: 0,
+                whole_step: 0,
+                _pad: [0; 2],
+                jobs_submitted: 0,
+                jobs_proven: 0,
+                hung_errors: 0,
+                available: true,
+                _pad2: [0; 3],
+            },
+            closed: false,
+        };
+        assert_eq!(blitter.record_job_proof(1, 1), Ok(()));
+        assert!(blitter.record_job_proof(2, 99).is_err());
+        assert_eq!(blitter.hung_errors(), 1);
+
+        // read_pu_stats branches.
+        let _ = read_pu_stats(None);
+        assert!(read_pu_stats(Some("/tmp/nonexistent_sp16_pu_stats_xyz")).is_err());
+        assert!(read_pu_stats(Some("/dev/mem")).is_err());
+
+        // gc320_validate_surface_geometry edges.
+        assert!(gc320_validate_surface_geometry(800, 480, 3200, 4).is_ok());
+        assert!(gc320_validate_surface_geometry(801, 480, 1600, 2).is_err());
+        assert!(gc320_validate_surface_geometry(0, 480, 1600, 2).is_err());
+        assert!(gc320_validate_surface_geometry(8200, 480, 1600, 2).is_err());
+        assert!(gc320_validate_surface_geometry(800, 480, 1600, 1).is_err());
+        assert!(gc320_validate_surface_geometry(800, 480, 1600, 3).is_err());
+        assert!(gc320_validate_surface_geometry(800, 480, 1601, 2).is_err());
+        assert!(gc320_validate_surface_geometry(800, 480, 0, 2).is_err());
+
+        // color_preset_ctm_matrix all variants.
+        for preset in [
+            DisplayColorPreset::Normal,
+            DisplayColorPreset::Dim,
+            DisplayColorPreset::Warm,
+            DisplayColorPreset::Night,
+            DisplayColorPreset::Grey,
+        ] {
+            let _ = color_preset_ctm_matrix(preset);
         }
+
+        drop(blitter);
     }
-
-    /// Update calibration (`mask_way <= 2`, `whole_step <= 1`).
-    pub fn set_calibration(&mut self, mask_way: u8, whole_step: u8) -> Result<(), HalStatus> {
-        HalStatus::from_raw(ffi::gc320_set_calibration(
-            &mut self.ctx,
-            mask_way,
-            whole_step,
-        ))
-        .into_result()
-    }
-
-    /// Record a job proof (submitted vs observed seq). Returns `Err(SysError)` on hung mismatch.
-    pub fn record_job_proof(
-        &mut self,
-        submitted_seq: u32,
-        observed_seq: u32,
-    ) -> Result<(), HalStatus> {
-        HalStatus::from_raw(ffi::gc320_record_job_proof(
-            &mut self.ctx,
-            submitted_seq,
-            observed_seq,
-        ))
-        .into_result()
-    }
-
-    /// GPU model (`0x320` when available).
-    pub fn gpu_model(&self) -> u32 {
-        self.ctx.gpu_model
-    }
-
-    /// Whether a GC320 device was successfully probed.
-    pub fn is_available(&self) -> bool {
-        self.ctx.available
-    }
-
-    /// Jobs submitted counter.
-    pub fn jobs_submitted(&self) -> u32 {
-        self.ctx.jobs_submitted
-    }
-
-    /// Jobs proven counter (saturated to 1024).
-    pub fn jobs_proven(&self) -> u32 {
-        self.ctx.jobs_proven
-    }
-
-    /// Hung/error counter (saturated to 1024).
-    pub fn hung_errors(&self) -> u32 {
-        self.ctx.hung_errors
-    }
-
-    /// Explicit close.
-    pub fn close(mut self) {
-        self.close_inner();
-    }
-
-    fn close_inner(&mut self) {
-        if !self.closed {
-            ffi::gc320_close(&mut self.ctx);
-            self.closed = true;
-        }
-    }
-}
-
-impl Drop for Gc320Blitter {
-    fn drop(&mut self) {
-        self.close_inner();
-    }
-}
-
-/// Validate GC320 surface geometry (width/height <= 8192, width%8==0, bpp 2|4, stride aligned).
-pub fn gc320_validate_surface_geometry(
-    width: u32,
-    height: u32,
-    stride: u32,
-    bpp: u8,
-) -> Result<(), HalStatus> {
-    HalStatus::from_raw(ffi::gc320_validate_surface_geometry(
-        width, height, stride, bpp,
-    ))
-    .into_result()
-}
-
-/// Pioneer PU power stats snapshot from `/sys/kernel/debug/pioneer_PU_stats` (read-only).
-#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
-pub struct PuPowerStats {
-    pub on_count: u64,
-    pub off_count: u64,
-    pub pdn_timeouts: u64,
-    pub is_on: bool,
-    pub available: bool,
-}
-
-/// Read Pioneer PU stats from the default debugfs path or a safe test override.
-pub fn read_pu_stats(path_override: Option<&str>) -> Result<PuPowerStats, HalStatus> {
-    let (rc, out) = match path_override {
-        None => ffi::read_pu_stats(None),
-        Some(p) => {
-            let mut buf = [0u8; MAX_STACK_PATH_LEN + 1];
-            let Some(len) = copy_cstr(p, &mut buf) else {
-                return Err(HalStatus::InvalidArg);
-            };
-            ffi::read_pu_stats(Some(&buf[..len]))
-        }
-    };
-    HalStatus::from_raw(rc).into_result()?;
-    Ok(PuPowerStats {
-        on_count: out.on_count,
-        off_count: out.off_count,
-        pdn_timeouts: out.pdn_timeouts,
-        is_on: out.is_on,
-        available: out.available,
-    })
-}
-
-/// Display color preset matching screen-color semantics (DRM CTM).
-#[repr(i32)]
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum DisplayColorPreset {
-    Normal = 0,
-    Dim = 1,
-    Warm = 2,
-    Night = 3,
-    Grey = 4,
-}
-
-/// Return fixed-point S31.32 DRM CTM 3x3 matrix (row-major) for a color preset.
-pub fn color_preset_ctm_matrix(preset: DisplayColorPreset) -> Result<[i64; 9], HalStatus> {
-    let (rc, m) = ffi::color_preset_ctm_matrix(preset as i32);
-    HalStatus::from_raw(rc).into_result()?;
-    Ok(m)
 }

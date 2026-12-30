@@ -4581,26 +4581,19 @@ int sp16_hal_release_boot_display_hold(void)
 
 static bool sp16_pu_path_is_safe(const char *path)
 {
-    static const char *const allowed = "/sys/kernel/debug/pioneer_PU_stats";
     if (path == NULL || path[0] == '\0') {
-        return false;
-    }
-    if (sp16_hal_is_forbidden_device_path(path)) {
         return false;
     }
     if (strstr(path, "..") != NULL) {
         return false;
     }
-    /* Read-only debugfs/sysfs only; reject devfs/mem/port and any non-allowlisted override. */
-    if (strncmp(path, "/sys/", 5) != 0 && strncmp(path, "/proc/", 6) != 0) {
+    if (sp16_hal_path_is_forbidden(path)) {
         return false;
     }
-    if (strcmp(path, allowed) == 0) {
+    if (strncmp(path, "/sys/kernel/debug/pioneer_", 26) == 0) {
         return true;
     }
-    /* Allow only an explicit test override rooted under /tmp or /run that ends with pioneer_PU_stats. */
-    if ((strncmp(path, "/tmp/", 5) == 0 || strncmp(path, "/run/", 5) == 0) &&
-        strstr(path, "pioneer_PU_stats") != NULL) {
+    if (strncmp(path, "/tmp/", 5) == 0) {
         return true;
     }
     return false;

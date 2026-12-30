@@ -178,9 +178,15 @@ static float sp16_clamp_dac_f32(float v)
     return v;
 }
 
+bool sp16_hal_path_is_forbidden(const char *path);
+
 bool sp16_hal_is_forbidden_device_path(const char *path)
 {
     if (path == NULL || path[0] == '\0') {
+        return true;
+    }
+
+    if (sp16_hal_path_is_forbidden(path)) {
         return true;
     }
 

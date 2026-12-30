@@ -4,10 +4,12 @@
 use sp16_core::{LampFrame, ScreenId, SPI_LED_RGB_MAX};
 use sp16_render::pro::execute_pro_cmd;
 use sp16_render::{
-    rect_to_egl_damage, shader_sources, FontStyleMetrics, FrameDiff, Gles2PlanCompiler, GlyphAtlas,
-    GlyphEntry, ProDrawCmd, ProRasterizer, ProRenderPlan, RgbaFramebuffer, ShaderKind, TextAlign,
-    TextStyle, UiVertex, VboRing, MAX_DAMAGE_RECTS, UI_VERTEX_STRIDE_BYTES, VBO_RING_SLOTS,
-    VBO_SLOT_CAPACITY_BYTES,
+    gc320_pixels_within_tolerance, map_ui_icon, map_ui_text_align, map_ui_text_style,
+    rect_to_egl_damage, shader_sources, DamageTracker, FontStyleMetrics, FrameDiff,
+    Gc320Calibration, Gles2PlanCompiler, GlyphAtlas, GlyphEntry, HeadlessRenderer, ProDrawCmd,
+    ProRasterizer, ProRenderPlan, RenderBackend, RendererBackend, RgbaFramebuffer, ShaderKind,
+    TextAlign, TextStyle, UiVertex, VboRing, VectorIcon, MAX_DAMAGE_RECTS, UI_VERTEX_STRIDE_BYTES,
+    VBO_RING_SLOTS, VBO_SLOT_CAPACITY_BYTES,
 };
 use sp16_ui::{ColorRgba8, DrawCmd, FontSize, RectI16, RenderPlan, SCREEN_H, SCREEN_W};
 
@@ -1970,4 +1972,214 @@ fn ola_d_render_pro_gles2_and_diff_edge_coverage() {
         "OK"
     );
     assert!(atlas.measure_text("café Ω", TextStyle::Caption).0 > 0);
+}
+
+#[test]
+fn render_backend_from_cli_str_as_str_display_default() {
+    let cases = [
+        ("auto", RenderBackend::Auto),
+        ("gc320", RenderBackend::Gc320),
+        ("software", RenderBackend::Software),
+        ("gles2", RenderBackend::Gles2),
+    ];
+    for (alias, expected) in cases {
+        assert_eq!(RenderBackend::from_cli_str(alias), Some(expected));
+        assert_eq!(
+            RenderBackend::from_cli_str(&format!("  {alias}  ")),
+            Some(expected)
+        );
+        assert_eq!(
+            RenderBackend::from_cli_str(&alias.to_uppercase()),
+            Some(expected)
+        );
+        assert_eq!(
+            RenderBackend::from_cli_str(&alias.to_ascii_uppercase()),
+            Some(expected)
+        );
+        assert_eq!(RenderBackend::parse(alias), Some(expected));
+        assert_eq!(expected.as_str(), alias);
+        assert_eq!(format!("{}", expected), alias);
+    }
+    for bad in ["", "   ", "nope", "gles", "softwarex", "autox", "gc320x"] {
+        assert_eq!(RenderBackend::from_cli_str(bad), None, "input={bad:?}");
+    }
+    // parse is case/whitespace sensitive (exact aliases only)
+    assert_eq!(RenderBackend::parse(" Auto "), None);
+    assert_eq!(RenderBackend::parse(""), None);
+    assert_eq!(RenderBackend::default(), RenderBackend::Auto);
+    assert_eq!(format!("{:?}", RenderBackend::Gles2), "Gles2");
+    // round-trip alias stability
+    for backend in [
+        RenderBackend::Auto,
+        RenderBackend::Gc320,
+        RenderBackend::Software,
+        RenderBackend::Gles2,
+    ] {
+        assert_eq!(RenderBackend::from_cli_str(backend.as_str()), Some(backend));
+    }
+}
+
+#[test]
+fn gc320_calibration_default_clone_eq_debug_boundaries() {
+    let base = Gc320Calibration::default();
+    assert_eq!(base.mask_way, 0);
+    assert_eq!(base.whole_step, 0);
+    assert!(!base.verified_on_hw);
+    let cloned = base;
+    assert_eq!(base, cloned);
+    assert_eq!(
+        base,
+        Gc320Calibration {
+            mask_way: 0,
+            whole_step: 0,
+            verified_on_hw: false
+        }
+    );
+    let dbg = format!("{:?}", base);
+    assert!(dbg.contains("Gc320Calibration"));
+    assert!(dbg.contains("mask_way"));
+    // boundary values
+    let maxed = Gc320Calibration {
+        mask_way: u8::MAX,
+        whole_step: u8::MAX,
+        verified_on_hw: true,
+    };
+    assert_eq!(maxed.mask_way, 255);
+    assert_eq!(maxed.whole_step, 255);
+    assert!(maxed.verified_on_hw);
+    assert_ne!(base, maxed);
+    // equality is field-wise
+    let mid = Gc320Calibration {
+        mask_way: 7,
+        whole_step: 4,
+        verified_on_hw: true,
+    };
+    assert_eq!(
+        mid,
+        Gc320Calibration {
+            mask_way: 7,
+            whole_step: 4,
+            verified_on_hw: true
+        }
+    );
+    assert_ne!(
+        mid,
+        Gc320Calibration {
+            mask_way: 7,
+            whole_step: 4,
+            verified_on_hw: false
+        }
+    );
+}
+
+#[test]
+fn gc320_pixels_within_tolerance_exhaustive() {
+    // exact match
+    let (ok, mm) = gc320_pixels_within_tolerance(&[1, 2, 3, 4], &[1, 2, 3, 4], 0);
+    assert!(ok && mm == 0);
+    // within tolerance on every channel
+    let (ok, mm) = gc320_pixels_within_tolerance(&[10, 10, 10, 10], &[13, 7, 10, 13], 3);
+    assert!(ok && mm == 0);
+    // exceeding tolerance on R independently
+    let (ok, mm) = gc320_pixels_within_tolerance(&[0, 0, 0, 0], &[4, 0, 0, 0], 3);
+    assert!(!ok && mm == 1);
+    // G
+    let (ok, mm) = gc320_pixels_within_tolerance(&[0, 0, 0, 0], &[0, 4, 0, 0], 3);
+    assert!(!ok && mm == 1);
+    // B
+    let (ok, mm) = gc320_pixels_within_tolerance(&[0, 0, 0, 0], &[0, 0, 4, 0], 3);
+    assert!(!ok && mm == 1);
+    // A
+    let (ok, mm) = gc320_pixels_within_tolerance(&[0, 0, 0, 0], &[0, 0, 0, 4], 3);
+    assert!(!ok && mm == 1);
+    // multiple mismatches counted
+    let (ok, mm) = gc320_pixels_within_tolerance(&[0, 0, 0, 0], &[4, 4, 4, 4], 3);
+    assert!(!ok && mm == 4);
+    // length mismatch returns false + usize::MAX
+    let (ok, mm) = gc320_pixels_within_tolerance(&[1, 2, 3, 4], &[1, 2, 3], 0);
+    assert!(!ok && mm == usize::MAX);
+    let (ok, mm) = gc320_pixels_within_tolerance(&[], &[1], 0);
+    assert!(!ok && mm == usize::MAX);
+    // empty slices return true
+    let (ok, mm) = gc320_pixels_within_tolerance(&[], &[], 0);
+    assert!(ok && mm == 0);
+    // max_channel_delta = 255 accepts any same-length
+    let (ok, mm) = gc320_pixels_within_tolerance(&[0, 255, 12], &[255, 0, 200], 255);
+    assert!(ok && mm == 0);
+    // RGB565 round-trip tolerance: quantize 8-bit channels to 5/6/5 then back
+    let orig = [255u8, 128u8, 64u8, 255u8];
+    let q = [
+        (orig[0] >> 3) << 3,
+        (orig[1] >> 2) << 2,
+        (orig[2] >> 3) << 3,
+        orig[3],
+    ];
+    let (ok, mm) = gc320_pixels_within_tolerance(&orig, &q, 8);
+    assert!(
+        ok && mm == 0,
+        "rgb565 round-trip should be within 8: {ok} {mm}"
+    );
+    let (ok, _) = gc320_pixels_within_tolerance(&orig, &q, 2);
+    assert!(!ok, "tight tolerance should reject rgb565 quantization");
+    // boundary: delta == max_channel_delta is allowed
+    let (ok, mm) = gc320_pixels_within_tolerance(&[0, 0, 0, 0], &[3, 0, 0, 0], 3);
+    assert!(ok && mm == 0);
+}
+
+#[test]
+fn render_maps_damage_tracker_and_headless_basics() {
+    // map_ui_text_style / align / icon
+    assert_eq!(
+        map_ui_text_style(sp16_ui::UiTextStyle::Caption),
+        TextStyle::Caption
+    );
+    assert_eq!(
+        map_ui_text_style(sp16_ui::UiTextStyle::Display),
+        TextStyle::Display
+    );
+    assert_eq!(
+        map_ui_text_align(sp16_ui::UiTextAlign::Center),
+        TextAlign::Center
+    );
+    assert_eq!(
+        map_ui_text_align(sp16_ui::UiTextAlign::Right),
+        TextAlign::Right
+    );
+    assert_eq!(map_ui_icon(sp16_ui::UiIcon::Play), VectorIcon::Play);
+    // DamageTracker basics
+    let mut dt = DamageTracker::new();
+    assert!(dt.is_empty());
+    assert_eq!(dt.rects(), &[]);
+    dt.mark_full_screen();
+    assert!(!dt.is_empty());
+    assert_eq!(dt.rects(), &[RectI16::FULL_SCREEN]);
+    dt.clear();
+    assert!(dt.is_empty());
+    // mark_dirty merges
+    dt.mark_dirty(RectI16::new(10, 10, 20, 20));
+    dt.mark_dirty(RectI16::new(25, 25, 20, 20));
+    assert_eq!(dt.rects(), &[RectI16::new(10, 10, 35, 35)]);
+    // empty raw ignored
+    let before = dt.rects().to_vec();
+    dt.mark_dirty(RectI16::new(1000, 1000, 10, 10));
+    assert_eq!(dt.rects(), before.as_slice());
+    // HeadlessRenderer counters
+    let mut hr = HeadlessRenderer::new();
+    assert_eq!(hr.frames_submitted(), 0);
+    assert_eq!(hr.commands_executed(), 0);
+    assert_eq!(hr.last_revision(), 0);
+    let plan = blank_plan(vec![DrawCmd::Clear {
+        color: ColorRgba8::rgb(0, 0, 0),
+    }]);
+    let submitted = hr.submit(&plan, &[RectI16::FULL_SCREEN]);
+    assert_eq!(submitted, Ok(1));
+    assert_eq!(hr.frames_submitted(), 1);
+    assert_eq!(hr.commands_executed(), 1);
+    assert_eq!(hr.last_revision(), 1);
+    assert_eq!(HeadlessRenderer::default(), HeadlessRenderer::new());
+    // rect_to_egl_damage
+    assert_eq!(
+        rect_to_egl_damage(RectI16::new(4, 4, 176, 44)),
+        [4, 432, 176, 44]
+    );
 }

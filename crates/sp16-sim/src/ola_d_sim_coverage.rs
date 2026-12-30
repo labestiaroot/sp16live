@@ -788,3 +788,260 @@ fn ola_d_sim_m1_m2_m3_w3_full_runner_coverage() -> Result<(), String> {
 
     Ok(())
 }
+
+#[test]
+fn ola_d_sim_cli_parsing_comprehensive() {
+    let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+
+    assert!(crate::parse_cli_args(s(&["--version", "x"])).is_err());
+    assert!(crate::parse_cli_args(s(&["-V", "x"])).is_err());
+    assert!(crate::parse_cli_args(s(&["--help", "x"])).is_err());
+    assert!(crate::parse_cli_args(s(&["--headless-smoke", "--out-dir="])).is_err());
+    assert!(crate::parse_cli_args(s(&["--render-parity-suite="])).is_err());
+    assert!(crate::parse_cli_args(s(&["--headless-smoke", "--out-dir"])).is_err());
+    assert!(crate::parse_cli_args(s(&["--headless-smoke", "--wf"])).is_err());
+    assert!(crate::parse_cli_args(s(&["--headless-smoke", "--soak-blocks"])).is_err());
+    assert!(
+        crate::parse_cli_args(s(&["--headless-smoke", "--render-parity-suite", "/tmp/x"])).is_err()
+    );
+    assert!(crate::parse_cli_args(s(&["--foo"])).is_err());
+    assert!(crate::parse_cli_args(s(&["--headless-smoke", "--wf=zzz"])).is_err());
+    assert!(crate::parse_cli_args(s(&["--headless-smoke", "--soak-blocks=0"])).is_err());
+    assert!(crate::parse_cli_args(s(&["--headless-smoke", "--soak-blocks=abc"])).is_err());
+    assert!(crate::parse_cli_args(s(&["--headless-smoke", "--soak-blocks=100001"])).is_err());
+    assert!(crate::parse_cli_args(s(&["--render-parity-suite", "--out-dir"])).is_err());
+
+    let ok = crate::parse_cli_args(s(&["--render-parity-suite", "/tmp/pos"])).unwrap();
+    assert_eq!(
+        ok,
+        CliAction::RenderParitySuite {
+            out_dir: PathBuf::from("/tmp/pos")
+        }
+    );
+
+    let ok2 = crate::parse_cli_args(s(&["--headless-smoke"])).unwrap();
+    match ok2 {
+        CliAction::HeadlessSmoke {
+            out_dir,
+            scope,
+            soak_blocks,
+        } => {
+            assert!(out_dir.ends_with("sp16live-sim-m1"));
+            assert_eq!(scope, WorkflowScope::All);
+            assert_eq!(soak_blocks, DEFAULT_SOAK_BLOCKS);
+        }
+        _ => panic!("expected headless smoke"),
+    }
+
+    let ok3 = crate::parse_cli_args(s(&["--headless-smoke", "--wf", "m3", "--soak-blocks", "5"]))
+        .unwrap();
+    match ok3 {
+        CliAction::HeadlessSmoke {
+            scope, soak_blocks, ..
+        } => {
+            assert_eq!(scope, WorkflowScope::M3);
+            assert_eq!(soak_blocks, 5);
+        }
+        _ => panic!("expected headless smoke"),
+    }
+
+    let ok4 = crate::parse_cli_args(s(&["--headless-smoke", "--out-dir", "/tmp/od"])).unwrap();
+    match ok4 {
+        CliAction::HeadlessSmoke { out_dir, .. } => {
+            assert_eq!(out_dir, PathBuf::from("/tmp/od"));
+        }
+        _ => panic!("expected headless smoke"),
+    }
+
+    crate::print_usage();
+}
+
+#[test]
+fn ola_d_sim_wav_verify_error_paths() {
+    assert!(crate::encode_wav_stereo_f32(0, &[0.0, 0.0]).is_err());
+    assert!(crate::encode_wav_stereo_f32(44_100, &[]).is_err());
+    assert!(crate::encode_wav_stereo_f32(44_100, &[0.0]).is_err());
+    assert!(crate::verify_wav_stereo_pcm16(&[0u8; 10], 44_100, 1).is_err());
+
+    let samples = vec![0.1f32, -0.1f32, 0.2, -0.2];
+    let (bytes, _) = crate::encode_wav_stereo_f32(44_100, &samples).unwrap();
+
+    let mut b = bytes.clone();
+    b[0..4].copy_from_slice(b"RIFX");
+    assert!(crate::verify_wav_stereo_pcm16(&b, 44_100, 2).is_err());
+
+    let mut b = bytes.clone();
+    b[4..8].copy_from_slice(&0u32.to_le_bytes());
+    assert!(crate::verify_wav_stereo_pcm16(&b, 44_100, 2).is_err());
+
+    let mut b = bytes.clone();
+    b[8..12].copy_from_slice(b"AVI ");
+    assert!(crate::verify_wav_stereo_pcm16(&b, 44_100, 2).is_err());
+
+    let mut b = bytes.clone();
+    b[12..16].copy_from_slice(b"data");
+    assert!(crate::verify_wav_stereo_pcm16(&b, 44_100, 2).is_err());
+
+    let mut b = bytes.clone();
+    b[16..20].copy_from_slice(&18u32.to_le_bytes());
+    assert!(crate::verify_wav_stereo_pcm16(&b, 44_100, 2).is_err());
+
+    let mut b = bytes.clone();
+    b[20..22].copy_from_slice(&2u16.to_le_bytes());
+    assert!(crate::verify_wav_stereo_pcm16(&b, 44_100, 2).is_err());
+
+    let mut b = bytes.clone();
+    b[22..24].copy_from_slice(&1u16.to_le_bytes());
+    assert!(crate::verify_wav_stereo_pcm16(&b, 44_100, 2).is_err());
+
+    let mut b = bytes.clone();
+    b[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+    assert!(crate::verify_wav_stereo_pcm16(&b, 44_100, 2).is_err());
+
+    let mut b = bytes.clone();
+    b[28..32].copy_from_slice(&0u32.to_le_bytes());
+    assert!(crate::verify_wav_stereo_pcm16(&b, 44_100, 2).is_err());
+
+    let mut b = bytes.clone();
+    b[32..34].copy_from_slice(&2u16.to_le_bytes());
+    assert!(crate::verify_wav_stereo_pcm16(&b, 44_100, 2).is_err());
+
+    let mut b = bytes.clone();
+    b[34..36].copy_from_slice(&8u16.to_le_bytes());
+    assert!(crate::verify_wav_stereo_pcm16(&b, 44_100, 2).is_err());
+
+    let mut b = bytes.clone();
+    b[36..40].copy_from_slice(b"fmt ");
+    assert!(crate::verify_wav_stereo_pcm16(&b, 44_100, 2).is_err());
+
+    let mut b = bytes.clone();
+    b[40..44].copy_from_slice(&0u32.to_le_bytes());
+    assert!(crate::verify_wav_stereo_pcm16(&b, 44_100, 2).is_err());
+
+    assert!(crate::verify_wav_stereo_pcm16(&bytes, 44_100, usize::MAX / 2).is_err());
+
+    let dir = temp_dir("wavparent");
+    fs::write(&dir, b"x").unwrap();
+    let bad_path = dir.join("out.wav");
+    assert!(crate::write_wav_stereo_f32(&bad_path, 44_100, &[0.0, 0.0]).is_err());
+    let _ = fs::remove_file(&dir);
+}
+
+#[test]
+fn ola_d_sim_render_and_capture_png_checked_coverage() {
+    use sp16_model::AppModel;
+    use sp16_ui::view;
+
+    let model = AppModel::new();
+    let plan = view(&model.snapshot());
+    let dir = temp_dir("rcpc");
+    fs::create_dir_all(&dir).unwrap();
+    let mut captured = Vec::new();
+    let res =
+        crate::m1::render_and_capture_png_checked(&plan, &dir, "home.png", true, &mut captured);
+    assert!(res.is_ok(), "{:?}", res.err());
+    assert!(dir.join("home.png").is_file());
+    assert_eq!(captured.len(), 1);
+
+    let mut bad = plan.clone();
+    bad.hit_targets.clear();
+    let mut captured2 = Vec::new();
+    assert!(
+        crate::m1::render_and_capture_png_checked(&bad, &dir, "bad.png", true, &mut captured2)
+            .is_err()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ola_d_sim_m1_helpers_extra_coverage() {
+    use sp16_audio::router::BlockOutput;
+    use sp16_core::ScreenId;
+    use sp16_model::AppModel;
+    use sp16_ui::{view, UiMsg};
+
+    let rt = sp16_audio::commands::RtTelemetry::default();
+    let snap = crate::m1::telemetry_from_rt(&rt);
+    assert_eq!(snap.dsp_load_pct, 0);
+
+    let sine = crate::m1::make_sine_sample(440.0, 64, 0.5, 8);
+    assert_eq!(sine.len(), 64);
+    assert!(sine.iter().all(|v| v.is_finite()));
+
+    let block = BlockOutput::silent();
+    assert!(crate::m1::check_block_output_clean(&block, "ctx").is_ok());
+    let mut bad_block = BlockOutput::silent();
+    bad_block.main_l[0] = f32::NAN;
+    assert!(crate::m1::check_block_output_clean(&bad_block, "ctx").is_err());
+
+    let mut dst = Vec::new();
+    crate::m1::append_block_main_stereo(&block, &mut dst);
+    assert_eq!(dst.len(), 128);
+
+    let model = AppModel::new();
+    let plan = view(&model.snapshot());
+    let _ = crate::m1::plan_contains_text(&plan, "SP16");
+    let _ = crate::m1::find_hit_center(&plan, UiMsg::NavScreen(ScreenId::Home), "home");
+
+    let dir = temp_dir("wavhelper");
+    fs::create_dir_all(&dir).unwrap();
+    let mono = crate::m1::make_sine_sample(440.0, 256, 0.5, 16);
+    let mut interleaved = Vec::with_capacity(mono.len() * 2);
+    for &s in &mono {
+        interleaved.push(s);
+        interleaved.push(s);
+    }
+    let art = crate::m1::write_and_verify_wav(&dir, "helper.wav", &interleaved, 0.1).unwrap();
+    assert_eq!(art.filename, "helper.wav");
+    assert!(art.path.is_file());
+
+    let bad_samples = vec![f32::NAN, 0.0];
+    assert!(crate::m1::write_and_verify_wav(&dir, "bad.wav", &bad_samples, 0.1).is_err());
+
+    let cdir = temp_dir("cleanup2");
+    fs::create_dir_all(&cdir).unwrap();
+    fs::write(cdir.join("bundle"), b"x").unwrap();
+    fs::write(cdir.join("bundle.wav"), b"x").unwrap();
+    fs::create_dir_all(cdir.join("bundle.dir")).unwrap();
+    crate::m1::cleanup_bundle_artifacts(&cdir, "bundle");
+    assert!(!cdir.join("bundle").exists());
+    assert!(!cdir.join("bundle.wav").exists());
+    assert!(!cdir.join("bundle.dir").exists());
+
+    let missing = temp_dir("missing_parent2").join("child");
+    crate::m1::cleanup_bundle_artifacts(&missing, "x");
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&cdir);
+}
+
+#[test]
+fn ola_d_sim_smoke_helpers_extra_coverage() {
+    use sp16_model::AppModel;
+    use sp16_ui::view;
+
+    assert!(!crate::smoke::default_out_dir().as_os_str().is_empty());
+
+    let dir = temp_dir("smoke_extra");
+    fs::create_dir_all(&dir).unwrap();
+    let rep = crate::run_headless_smoke_with_scope(&dir, crate::WorkflowScope::M0).unwrap();
+    assert_eq!(rep.workflows.len(), 3);
+    let png_bytes = fs::read(dir.join("home.png")).unwrap();
+    crate::smoke::verify_png_bytes(&png_bytes, "home.png").unwrap();
+
+    let model = AppModel::new();
+    let plan = view(&model.snapshot());
+    assert!(crate::smoke::verify_plan_invariants(&plan, true).is_ok());
+    assert!(crate::smoke::verify_plan_invariants(&plan, false).is_err());
+
+    let mut bad = plan.clone();
+    bad.hit_targets.clear();
+    assert!(crate::smoke::verify_plan_invariants(&bad, true).is_err());
+
+    let mut bad2 = plan.clone();
+    bad2.lamp_frame.dimmer = 0;
+    assert!(crate::smoke::verify_plan_invariants(&bad2, true).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
