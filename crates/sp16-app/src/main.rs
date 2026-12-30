@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod baremetal_suite;
 mod hil_probe;
 mod lamp_rules;
 mod lifecycle;
@@ -27,6 +28,10 @@ enum CliAction {
     Help,
     SelfCheck,
     HilProbe,
+    BareMetalSuite {
+        phase: baremetal_suite::BareMetalPhase,
+        out: Option<PathBuf>,
+    },
     Gc320Check {
         mode: String,
     },
@@ -98,6 +103,8 @@ fn parse_compound_args(items: &[String]) -> Result<CliAction, String> {
     let mut telemetry_stdout: bool = false;
     let mut telemetry_dir: Option<std::path::PathBuf> = None;
     let mut render_backend: Option<RenderBackend> = None;
+    let mut baremetal_phase: Option<baremetal_suite::BareMetalPhase> = None;
+    let mut baremetal_out: Option<PathBuf> = None;
 
     let mut idx = 0usize;
     while idx < items.len() {
@@ -244,6 +251,40 @@ fn parse_compound_args(items: &[String]) -> Result<CliAction, String> {
             }
             telemetry_dir = Some(PathBuf::from(val));
             idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--baremetal-suite=") {
+            let Some(parsed) = baremetal_suite::BareMetalPhase::from_cli_str(val) else {
+                return Err(format!(
+                    "unsupported --baremetal-suite phase '{val}' (expected P0|P1|P2|P3|P4|P5|P6|all)"
+                ));
+            };
+            baremetal_phase = Some(parsed);
+            idx += 1;
+        } else if arg == "--baremetal-suite" {
+            let Some(val) = items.get(idx + 1) else {
+                return Err("missing value for --baremetal-suite".to_owned());
+            };
+            let Some(parsed) = baremetal_suite::BareMetalPhase::from_cli_str(val) else {
+                return Err(format!(
+                    "unsupported --baremetal-suite phase '{val}' (expected P0|P1|P2|P3|P4|P5|P6|all)"
+                ));
+            };
+            baremetal_phase = Some(parsed);
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--out=") {
+            if val.is_empty() {
+                return Err("empty value for --out".to_owned());
+            }
+            baremetal_out = Some(PathBuf::from(val));
+            idx += 1;
+        } else if arg == "--out" {
+            let Some(val) = items.get(idx + 1) else {
+                return Err("missing value for --out".to_owned());
+            };
+            if val.is_empty() {
+                return Err("empty value for --out".to_owned());
+            }
+            baremetal_out = Some(PathBuf::from(val));
+            idx += 2;
         } else if arg == "--hil-probe" {
             return Err("--hil-probe cannot be combined with other runtime flags".to_owned());
         } else {
@@ -268,6 +309,30 @@ fn parse_compound_args(items: &[String]) -> Result<CliAction, String> {
             return Err("--clap-probe cannot be combined with other runtime flags".to_owned());
         }
         return Ok(CliAction::ClapProbe { path });
+    }
+
+    if let Some(phase) = baremetal_phase {
+        if has_live_flags
+            || exit_target.is_some()
+            || fault_kind.is_some()
+            || next_path.is_some()
+            || crash_log.is_some()
+            || clap_probe_path.is_some()
+        {
+            return Err("--baremetal-suite cannot be combined with other runtime flags".to_owned());
+        }
+        if baremetal_out.is_some()
+            && baremetal_out
+                .as_ref()
+                .map(|p| p.as_os_str().is_empty())
+                .unwrap_or(false)
+        {
+            return Err("empty value for --out".to_owned());
+        }
+        return Ok(CliAction::BareMetalSuite {
+            phase,
+            out: baremetal_out,
+        });
     }
 
     if exit_target.is_some() && fault_kind.is_some() {
@@ -323,6 +388,7 @@ fn print_usage() {
     println!("  sp16live --version | -V]");
     println!("  sp16live --self-check");
     println!("  sp16live --hil-probe");
+    println!("  sp16live --baremetal-suite <P0|P1|P2|P3|P4|P5|P6|all> [--out <dir>]");
     println!("  sp16live --exit-next <target> [--next-path <path>]");
     println!("  sp16live --test-fault <abort|panic> [--crash-log <path>]");
     println!("  sp16live --help | -h]");
@@ -386,6 +452,30 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Ok(CliAction::BareMetalSuite { phase, out }) => {
+            match baremetal_suite::run_baremetal_suite(phase, out.as_deref()) {
+                Ok((report, artifacts)) => {
+                    println!(
+                        "sp16live --baremetal-suite: {} (pass={}, warn={}, fail={}, grade={}, artifacts={})",
+                        phase.as_str(),
+                        report.total_pass,
+                        report.total_warn,
+                        report.total_fail,
+                        report.grade.as_str(),
+                        artifacts.out_dir.display()
+                    );
+                    if report.total_fail > 0 {
+                        ExitCode::FAILURE
+                    } else {
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(err) => {
+                    eprintln!("sp16live --baremetal-suite: FAIL ({err})");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Ok(CliAction::Gc320Check { mode }) => run_gc320_check(&mode),
         Ok(CliAction::ClapProbe { path }) => {
             let code = sp16_audio::run_clap_probe_cli(&path);
