@@ -1,17 +1,6 @@
-# Ephemeral TheOrchestratorSuite runtime state (never commit)
-suiteorch-state.json
-suiteorch-audit.jsonl
-suiteorch-registry.json
-suiteorch-opencode-runs.json
-suiteorch-code-atlas.json
-suiteorch-code-atlas-aliases.json
-suiteorch-model-cache.json
-suiteorch-go-usage-cache.json
-opencode-models-cache.json
-opencode-go-usage-cache.json
-opencode-health.json
-opencode-runs/
-checkpoints/
-snapshots/
-*.tmp
-*.bak
+# Ignore all ephemeral TheOrchestratorSuite runtime state inside .orch/
+*
+!.gitignore
+!config.json
+!suiteorch.config.json
+!project.md
