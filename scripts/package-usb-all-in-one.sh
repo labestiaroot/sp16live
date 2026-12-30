@@ -14,8 +14,10 @@ PACKAGE_BUNDLE="${REPO_ROOT}/scripts/package-bundle.sh"
 BINARY_PATH=""
 OUT_DIR=""
 ARCHIVE_NAME="sp16live-usb-all-in-one-armhf"
+DEVACCESS_PUBKEY=""
 
 NEWKERNEL_REPO="labestiaroot/newkernel"
+NEWKERNEL_REF="${NEWKERNEL_REF:-68b522f}"
 BOOTMENU_FORK_REPO="labestiaroot/bootmenu"
 
 WORK_TMP=""
@@ -29,11 +31,16 @@ trap cleanup_tmp EXIT
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/package-usb-all-in-one.sh <sp16live-armhf-elf> <output-dir> [--archive-name <base>]
+  scripts/package-usb-all-in-one.sh <sp16live-armhf-elf> <output-dir> [--archive-name <base>] [--with-devaccess <pubkey_file>]
 
 Options:
-  --archive-name <base>  Output ZIP basename without .zip (default: sp16live-usb-all-in-one-armhf)
-  -h, --help             Show this help text
+  --archive-name <base>     Output ZIP basename without .zip (default: sp16live-usb-all-in-one-armhf)
+  --with-devaccess <file>   Stage SSH dev access using <file> (OpenSSH public key). Copies
+                            devaccess.conf.example -> devaccess.conf (ssh=1, http=1,
+                            http_port=8080, telnet=0) and stages ssh/authorized_keys (0600).
+  NEWKERNEL_REF             Pinned newkernel ref used for launch-kernel.sh/app.ini
+                            (default: 68b522f; override via env NEWKERNEL_REF).
+  -h, --help                Show this help text
 EOF
 }
 
@@ -48,6 +55,11 @@ while [ "$#" -gt 0 ]; do
     --archive-name)
       [ "$#" -ge 2 ] || { echo "package-usb-all-in-one: missing value for $1" >&2; exit 2; }
       ARCHIVE_NAME="$2"
+      shift 2
+      ;;
+    --with-devaccess)
+      [ "$#" -ge 2 ] || { echo "package-usb-all-in-one: missing value for $1" >&2; exit 2; }
+      DEVACCESS_PUBKEY="$2"
       shift 2
       ;;
     -h|--help)
@@ -84,6 +96,22 @@ OUT_DIR="${POSITIONAL[1]}"
 
 [ -f "${BINARY_PATH}" ] || die "release ELF not found: ${BINARY_PATH}"
 [ -x "${PACKAGE_BUNDLE}" ] || die "missing packager script: ${PACKAGE_BUNDLE}"
+
+if [ -n "${DEVACCESS_PUBKEY}" ]; then
+  [ -f "${DEVACCESS_PUBKEY}" ] || die "--with-devaccess public key file not found: ${DEVACCESS_PUBKEY}"
+  [ -s "${DEVACCESS_PUBKEY}" ] || die "--with-devaccess public key file is empty: ${DEVACCESS_PUBKEY}"
+  if grep -q 'PRIVATE KEY' "${DEVACCESS_PUBKEY}"; then
+    die "--with-devaccess refuses private key material: ${DEVACCESS_PUBKEY}"
+  fi
+  FIRST_LINE="$(head -n 1 "${DEVACCESS_PUBKEY}")"
+  case "${FIRST_LINE}" in
+    "ssh-ed25519 "*|"ssh-rsa "*|"ecdsa-sha2-"*) ;;
+    *)
+      die "--with-devaccess invalid OpenSSH public key prefix in ${DEVACCESS_PUBKEY} (expected ssh-ed25519/ssh-rsa/ecdsa-sha2-)"
+      ;;
+  esac
+fi
+
 [ -n "${ARCHIVE_NAME}" ] || die "--archive-name must not be empty"
 case "${ARCHIVE_NAME}" in
   */*|*..*)
@@ -262,9 +290,9 @@ LK_STAGE="${WORK_TMP}/live-kernel"
 mkdir -p "${LK_STAGE}/stage1" "${LK_STAGE}/stage3"
 
 curl -fsSL "${CURL_OPTS[@]}" -o "${LK_STAGE}/launch-kernel.sh" \
-  "https://raw.githubusercontent.com/${NEWKERNEL_REPO}/main/bootmenu-app/launch-kernel.sh"
+  "https://raw.githubusercontent.com/${NEWKERNEL_REPO}/${NEWKERNEL_REF}/bootmenu-app/launch-kernel.sh"
 curl -fsSL "${CURL_OPTS[@]}" -o "${LK_STAGE}/app.ini" \
-  "https://raw.githubusercontent.com/${NEWKERNEL_REPO}/main/bootmenu-app/app.ini"
+  "https://raw.githubusercontent.com/${NEWKERNEL_REPO}/${NEWKERNEL_REF}/bootmenu-app/app.ini"
 
 for lk_text in "${LK_STAGE}/launch-kernel.sh" "${LK_STAGE}/app.ini"; do
   if LC_ALL=C grep -q $'\r' "${lk_text}"; then
@@ -364,6 +392,19 @@ cp -a "${SP16_STAGE}/apps/sp16live" "${USB_ROOT}/apps/sp16live"
   cd "${USB_ROOT}/apps/sp16live"
   sha256sum -c SHA256SUMS.txt >/dev/null
 )
+
+# ---------------------------------------------------------------------------
+# C2. Optional developer access staging (--with-devaccess)
+# ---------------------------------------------------------------------------
+if [ -n "${DEVACCESS_PUBKEY}" ]; then
+  DEVACCESS_SRC="${REPO_ROOT}/packaging/sp16live-bundle/devaccess.conf.example"
+  [ -f "${DEVACCESS_SRC}" ] || die "missing devaccess template: ${DEVACCESS_SRC}"
+  install -m 0644 "${DEVACCESS_SRC}" "${USB_ROOT}/devaccess.conf"
+  install -m 0644 "${DEVACCESS_SRC}" "${USB_ROOT}/apps/sp16live/devaccess.conf"
+  mkdir -p "${USB_ROOT}/ssh"
+  install -m 0600 "${DEVACCESS_PUBKEY}" "${USB_ROOT}/ssh/authorized_keys"
+  echo "package-usb-all-in-one: staged devaccess.conf + ssh/authorized_keys from ${DEVACCESS_PUBKEY}"
+fi
 
 # ---------------------------------------------------------------------------
 # D. Ready Data Folders & Bilingual README-USB.txt
