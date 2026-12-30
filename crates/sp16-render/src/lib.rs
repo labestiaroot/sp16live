@@ -38,8 +38,9 @@ pub use software::{SoftwareRasterizer, FRAMEBUFFER_BYTES};
 
 pub const MAX_DAMAGE_RECTS: usize = 16;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RenderBackend {
+    #[default]
     Auto,
     Gc320,
     Software,
@@ -57,6 +58,16 @@ impl RenderBackend {
         }
     }
 
+    pub fn from_cli_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "gc320" => Some(Self::Gc320),
+            "software" => Some(Self::Software),
+            "gles2" => Some(Self::Gles2),
+            _ => None,
+        }
+    }
+
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::Auto => "auto",
@@ -64,6 +75,12 @@ impl RenderBackend {
             Self::Software => "software",
             Self::Gles2 => "gles2",
         }
+    }
+}
+
+impl std::fmt::Display for RenderBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 

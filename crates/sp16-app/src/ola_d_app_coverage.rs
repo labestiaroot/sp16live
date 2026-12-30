@@ -1342,3 +1342,382 @@ fn wave_h1_h4_edge_branches_coverage() {
     let (ok, mm) = sp16_render::gc320_pixels_within_tolerance(&[1, 2, 3, 4], &[1, 2, 3], 0);
     assert!(!ok && mm == usize::MAX);
 }
+
+#[test]
+fn ola_d_app_hil_probe_parsers_and_snapshot_coverage() {
+    let s = crate::hil_probe::KernelAudioTelemetrySnapshot::default();
+    assert_eq!(s, crate::hil_probe::KernelAudioTelemetrySnapshot::default());
+    let _ = format!("{:?}", s);
+
+    assert_eq!(parse_sched_rt_runtime_us("950000\n"), Some(950000));
+    assert_eq!(parse_sched_rt_runtime_us("-1\n"), Some(-1));
+    assert_eq!(parse_sched_rt_runtime_us("garbage"), None);
+    assert_eq!(parse_sched_rt_runtime_us("  123\n"), Some(123));
+
+    assert_eq!(parse_sdma_bool_param("Y\n"), Some(true));
+    assert_eq!(parse_sdma_bool_param("N\n"), Some(false));
+    assert_eq!(parse_sdma_bool_param("1"), Some(true));
+    assert_eq!(parse_sdma_bool_param("0"), Some(false));
+    assert_eq!(parse_sdma_bool_param("maybe"), None);
+
+    assert_eq!(parse_ssi_fifo_errors("tue0=3 roe0=1"), Some((3, 1)));
+    assert_eq!(parse_ssi_fifo_errors("foo tue0=7 bar"), Some((7, 0)));
+    assert_eq!(parse_ssi_fifo_errors("nothing here"), None);
+
+    let snap = probe_kernel_audio_telemetry();
+    let _ = format!("{:?}", snap);
+
+    let mut snap2 = crate::hil_probe::KernelAudioTelemetrySnapshot {
+        sched_rt_runtime_us: Some(42),
+        ssi_direct_irq: Some(true),
+        ssi_highpri: Some(false),
+        xrun_on_dma_error: Some(true),
+        pcm_progress: Some("RUNNING".to_owned()),
+        fifo_tue0: Some(1),
+        fifo_roe0: Some(2),
+        fifo_errors: Some((1, 2)),
+        cyclic_errors: Some(3),
+    };
+    assert_eq!(snap2.sched_rt_runtime_us, Some(42));
+    assert_eq!(snap2.fifo_errors, Some((1, 2)));
+    let _ = &mut snap2;
+
+    assert!(run_hil_probe().is_ok());
+    assert!(run_hil_probe().is_ok());
+}
+
+#[test]
+fn ola_d_app_lifecycle_boot_contract_env_parsing_coverage() {
+    use std::env;
+
+    struct EnvRestore {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+    impl EnvRestore {
+        fn capture(key: &'static str) -> Self {
+            Self {
+                key,
+                prev: env::var_os(key),
+            }
+        }
+    }
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => env::set_var(self.key, v),
+                None => env::remove_var(self.key),
+            }
+        }
+    }
+
+    let _guards = [
+        EnvRestore::capture("BOOTMENU_UNIT"),
+        EnvRestore::capture("BOOTMENU_APP_ID"),
+        EnvRestore::capture("BOOTMENU_APP_DIR"),
+        EnvRestore::capture("BOOTMENU_STICK"),
+        EnvRestore::capture("BOOTMENU_KERNEL"),
+        EnvRestore::capture("BOOTMENU_STANDBY_READY"),
+        EnvRestore::capture("HOME"),
+    ];
+
+    env::set_var("BOOTMENU_UNIT", "unitx");
+    env::set_var("BOOTMENU_APP_ID", "my_app-1");
+    env::set_var("BOOTMENU_APP_DIR", "/tmp/appdir");
+    env::set_var("BOOTMENU_STICK", "/mnt/stick");
+    env::set_var("HOME", "/mnt/emmc/sp16live");
+    env::set_var("BOOTMENU_KERNEL", "6.12");
+
+    let envv = BootContractEnv::from_env();
+    assert_eq!(envv.unit, "unitx");
+    assert_eq!(envv.app_id, "my_app-1");
+    assert_eq!(envv.app_dir, "/tmp/appdir");
+    assert_eq!(envv.stick, "/mnt/stick");
+    assert_eq!(envv.home, "/mnt/emmc/sp16live");
+    assert_eq!(envv.kernel, "6.12");
+    assert_eq!(envv.primary_data_dir(), PathBuf::from("/mnt/emmc/sp16live"));
+    assert_eq!(envv.data_dir(), envv.primary_data_dir());
+
+    env::set_var("BOOTMENU_APP_ID", "Bad ID!");
+    let env2 = BootContractEnv::from_env();
+    assert_eq!(env2.app_id, "sp16live");
+
+    env::set_var("BOOTMENU_UNIT", "");
+    env::set_var("BOOTMENU_APP_ID", "");
+    env::set_var("BOOTMENU_APP_DIR", "");
+    env::set_var("BOOTMENU_KERNEL", "");
+    let env3 = BootContractEnv::from_env();
+    assert_eq!(env3.unit, "sp16live");
+    assert_eq!(env3.app_id, "sp16live");
+    assert_eq!(env3.app_dir, ".");
+    assert_eq!(env3.kernel, "6.12");
+
+    env::set_var("HOME", "");
+    env::set_var("BOOTMENU_STICK", "/mnt/stick2");
+    let env4 = BootContractEnv::from_env();
+    assert_eq!(
+        env4.primary_data_dir(),
+        PathBuf::from("/mnt/stick2").join("sp16live")
+    );
+
+    env::set_var("BOOTMENU_STICK", "");
+    let env5 = BootContractEnv::from_env();
+    assert_eq!(env5.primary_data_dir(), PathBuf::from("./sp16live-data"));
+
+    // StandbyHandoff constructors and offered()
+    let dir = temp_dir("standby_ctor");
+    let p = dir.join("rdy");
+    let h1 = StandbyHandoff::with_path(Some(p.clone()));
+    assert!(h1.offered());
+    let h2 = StandbyHandoff::with_receipt_path(&p);
+    assert!(h2.offered());
+    let h3 = StandbyHandoff::with_handoff_path(&p);
+    assert!(h3.offered());
+    let h4 = StandbyHandoff::from_path(&p);
+    assert!(h4.offered());
+    let h5 = StandbyHandoff::from_receipt_path(&p);
+    assert!(h5.offered());
+    let h6 = StandbyHandoff::from_handoff_path(&p);
+    assert!(h6.offered());
+    let h7 = StandbyHandoff::new();
+    let _ = h7;
+    let h8 = StandbyHandoff::default();
+    let _ = h8;
+
+    // ReceiptWriteFailed when parent is a file
+    let file_parent = dir.join("notdir");
+    fs::write(&file_parent, b"x").unwrap();
+    let bad_path = file_parent.join("receipt");
+    let handoff = StandbyHandoff::with_path(Some(bad_path));
+    let res = handoff.prepare(|| Ok(()));
+    assert!(matches!(res, Err(StandbyRefusal::ReceiptWriteFailed(_))));
+
+    // env default no handoff
+    env::remove_var("BOOTMENU_STANDBY_READY");
+    let h9 = StandbyHandoff::from_env();
+    assert!(!h9.offered());
+
+    // TestFaultKind parse
+    assert_eq!(TestFaultKind::parse("abort"), Some(TestFaultKind::Abort));
+    assert_eq!(TestFaultKind::parse("panic"), Some(TestFaultKind::Panic));
+    assert_eq!(TestFaultKind::parse(""), None);
+
+    // resolve_next_target
+    assert_eq!(BootContractEnv::resolve_next_target("menu"), "menu");
+    assert_eq!(BootContractEnv::resolve_next_target("poweroff"), "poweroff");
+    assert_eq!(BootContractEnv::resolve_next_target("sp16live"), "sp16live");
+    assert_eq!(BootContractEnv::resolve_next_target("bogus"), "menu");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn ola_d_app_telemetry_app_status_json_coverage() {
+    let snap = AppStatusSnapshot {
+        app: "sp16live".to_owned(),
+        version: "1.0".to_owned(),
+        unit: "unit".to_owned(),
+        screen: "foo\"bar".to_owned(),
+        render_backend: "gc320".to_owned(),
+        audio_rate: 48000,
+        audio_period: 128,
+        xruns: 0,
+        ssi_faults: 0,
+        rt_p99_us: 10,
+        rt_max_us: 20,
+        rss_mib: 1,
+        budget_mib: 2,
+        soc_temp_c: 42.0,
+        uptime_s: 5,
+    };
+    let json = snap.to_json();
+    assert!(json.len() <= 65536);
+    for field in [
+        "\"app\"",
+        "\"version\"",
+        "\"unit\"",
+        "\"screen\"",
+        "\"render_backend\"",
+        "\"audio_rate\"",
+        "\"audio_period\"",
+        "\"xruns\"",
+        "\"ssi_faults\"",
+        "\"rt_p99_us\"",
+        "\"rt_max_us\"",
+        "\"rss_mib\"",
+        "\"budget_mib\"",
+        "\"soc_temp_c\"",
+        "\"uptime_s\"",
+    ] {
+        assert!(json.contains(field));
+    }
+    assert!(json.contains("\\\""));
+
+    let snap_nan = AppStatusSnapshot {
+        soc_temp_c: f64::NAN,
+        ..snap.clone()
+    };
+    let json_nan = snap_nan.to_json();
+    assert!(json_nan.contains("\"soc_temp_c\":null"));
+
+    let snap_inf = AppStatusSnapshot {
+        soc_temp_c: f64::INFINITY,
+        ..snap.clone()
+    };
+    let json_inf = snap_inf.to_json();
+    assert!(json_inf.contains("\"soc_temp_c\":null"));
+
+    let dir = temp_dir("status_json");
+    let path = dir.join("status.json");
+    write_app_status_json(&path, &snap).unwrap();
+    assert!(path.exists());
+    let body = fs::read_to_string(&path).unwrap();
+    assert_eq!(body, json);
+    assert!(!dir.join("status.json.tmp").exists());
+
+    // empty path
+    assert!(write_app_status_json(Path::new(""), &snap).is_err());
+
+    // too-large json
+    let big = AppStatusSnapshot {
+        screen: "x".repeat(70000),
+        ..snap.clone()
+    };
+    let big_path = dir.join("big.json");
+    assert!(write_app_status_json(&big_path, &big).is_err());
+
+    // unwritable dir
+    let ro = temp_dir("status_ro");
+    fs::create_dir_all(&ro).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+    let ro_path = ro.join("status.json");
+    assert!(write_app_status_json(&ro_path, &snap).is_err());
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = fs::remove_dir_all(&ro);
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn ola_d_app_live_rawmidi_wave_h4_coverage() {
+    use sp16_core::midi::{MidiClockJitterTracker, MidiPortDomain, UsbBContentionGuard};
+
+    assert_eq!(
+        crate::live::midi_card_index_from_dev_name("midiC0D0"),
+        Some(0)
+    );
+    assert_eq!(
+        crate::live::midi_card_index_from_dev_name("midiC12D3"),
+        Some(12)
+    );
+    assert_eq!(crate::live::midi_card_index_from_dev_name("notmidi"), None);
+    assert_eq!(crate::live::midi_card_index_from_dev_name("midiCD0"), None);
+    assert_eq!(crate::live::midi_card_index_from_dev_name(""), None);
+
+    assert!(crate::live::midi_card_id_is_din("imxaudiomidi"));
+    assert!(crate::live::midi_card_id_is_din("IMXAUDIO"));
+    assert!(crate::live::midi_card_id_is_din("sp16live"));
+    assert!(!crate::live::midi_card_id_is_din("usb audio"));
+    assert!(!crate::live::midi_card_id_is_din("ak4458audio"));
+
+    assert_eq!(
+        MidiPortDomain::classify_card_id("UART2"),
+        MidiPortDomain::DinSerial
+    );
+    assert_eq!(
+        MidiPortDomain::classify_card_id("serial0"),
+        MidiPortDomain::DinSerial
+    );
+    assert_eq!(
+        MidiPortDomain::classify_card_id("DIN-MIDI"),
+        MidiPortDomain::DinSerial
+    );
+    assert_eq!(
+        MidiPortDomain::classify_card_id("s1r72v27"),
+        MidiPortDomain::UsbGadget
+    );
+    assert_eq!(
+        MidiPortDomain::classify_card_id("tsp-16"),
+        MidiPortDomain::UsbGadget
+    );
+    assert_eq!(
+        MidiPortDomain::classify_card_id("gadget"),
+        MidiPortDomain::UsbGadget
+    );
+    assert_eq!(
+        MidiPortDomain::classify_card_id("f_midi"),
+        MidiPortDomain::UsbGadget
+    );
+    assert_eq!(
+        MidiPortDomain::classify_card_id("USB-A"),
+        MidiPortDomain::UsbHost
+    );
+
+    let mut j = MidiClockJitterTracker::new();
+    assert_eq!(j.mean_jitter_us(), 0);
+    assert_eq!(j.samples, 0);
+    j.record_clock_us(1000, 1000);
+    assert_eq!(j.samples, 0);
+    j.record_clock_us(2000, 1000);
+    assert_eq!(j.samples, 1);
+    assert_eq!(j.max_jitter_us, 0);
+    assert_eq!(j.mean_jitter_us(), 0);
+    j.record_clock_us(3500, 1000);
+    assert_eq!(j.samples, 2);
+    assert_eq!(j.max_jitter_us, 500);
+    assert!(j.mean_jitter_us() > 0);
+    let snap = j;
+    assert_eq!(snap.last_clock_us, Some(3500));
+    assert_eq!(snap.expected_period_us, 1000);
+
+    let mut g = UsbBContentionGuard::new();
+    assert!(g.allow_sysex_tx(0, 32));
+    assert!(g.allow_sysex_tx(1000, 64));
+    assert!(!g.allow_sysex_tx(2000, 65));
+    assert_eq!(g.stalls, 1);
+    let g2 = UsbBContentionGuard::default();
+    assert_eq!(g2.max_sysex_chunk_bytes, 64);
+    assert_eq!(g2.min_sysex_gap_us, 500);
+    assert_eq!(g2.stalls, 0);
+}
+
+#[test]
+fn ola_d_app_wav_kit_storage_roots_and_safe_join_coverage() {
+    use crate::wav_kit::USB_STORAGE_CANDIDATE_ROOTS;
+
+    assert!(USB_STORAGE_CANDIDATE_ROOTS.contains(&"/mnt/sp16"));
+    assert!(USB_STORAGE_CANDIDATE_ROOTS.contains(&"/mnt/emmc"));
+    assert!(USB_STORAGE_CANDIDATE_ROOTS.contains(&"/mnt/usb"));
+    assert!(USB_STORAGE_CANDIDATE_ROOTS.contains(&"/media/usb"));
+    assert!(USB_STORAGE_CANDIDATE_ROOTS.contains(&"/run/media"));
+
+    assert!(crate::wav_kit::is_forbidden_pioneer_stock_path(Path::new(
+        "/mnt/emmc/PIONEER DJ SAMPLER/x"
+    )));
+    assert!(crate::wav_kit::is_forbidden_pioneer_stock_path(Path::new(
+        "/mnt/sp16/pioneer dj sampler"
+    )));
+    assert!(!crate::wav_kit::is_forbidden_pioneer_stock_path(Path::new(
+        "/mnt/emmc/sp16live"
+    )));
+    assert!(!crate::wav_kit::is_forbidden_pioneer_stock_path(Path::new(
+        "/mnt/sp16/sp16live"
+    )));
+
+    let root = PathBuf::from("/tmp/root");
+    assert_eq!(
+        crate::wav_kit::safe_join_browser_path(&root, ""),
+        Some(root.clone())
+    );
+    assert_eq!(
+        crate::wav_kit::safe_join_browser_path(&root, "a/b.wav"),
+        Some(root.join("a").join("b.wav"))
+    );
+    assert!(crate::wav_kit::safe_join_browser_path(&root, "../x").is_none());
+    assert!(crate::wav_kit::safe_join_browser_path(&root, "/abs").is_none());
+    assert!(crate::wav_kit::safe_join_browser_path(&root, "a\0b").is_none());
+    assert!(crate::wav_kit::safe_join_browser_path(&root, "a\\b").is_none());
+    assert!(crate::wav_kit::safe_join_browser_path(&root, "a/./b").is_none());
+    assert!(crate::wav_kit::safe_join_browser_path(&root, "a/../b").is_none());
+}
