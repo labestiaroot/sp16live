@@ -124,6 +124,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `PR #27`: Exhaustive `live.rs` unit coverage for `handle_ui_effects`, project browser, storage lease FSM, Pro DJ Link, and thermal telemetry.
   - `PR #28`: Wave-3 deep audit fixes (F1–F4, F6–F10, F12) across RT/audio/model/app plus `DiskStreamer` CI de-flake.
   - `PR #29`: Final Wave-3 audit closure — F5 tie lookahead now extends only across unconditional 100%-probability Tie steps (conditional/probabilistic ties defer to emitted-step `extend_track_due`), and F11 `ArmMuteLatch` live staging now syncs from `ModelAudioBridge::sync_diff` to Core 3 RT for quantized bar-boundary atomic mute commits.
+- **Wave H1 (`PR #149`):** Linux 6.12 LTS `BOOT-CONTRACT v0.2`, `/mnt/sp16` + `/mnt/emmc` storage roots with `ZERO-FLASH` PIONEER DJ SAMPLER guard, atomic `/run/sp16-app-status.json` HTTP monitor writer, `BootContractEnv`, `boot_display_hold_ms=0` release helper, and `devaccess.conf.example` bundle template.
 
 ### Changed
 - **PR #147 (Orchestrator Isolation)**: Migrated root `suiteorch.config.json` to project-local `.orch/` (`.orch/config.json` with schema-valid Rust/`6.12` gates + `projectContextPath`, `.orch/project.md`, `.orch/.gitignore`), aligned with TheOrchestratorSuite `v1.0.0` agnostic project isolation.
