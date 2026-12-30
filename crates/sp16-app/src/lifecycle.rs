@@ -755,4 +755,67 @@ mod tests {
         let h = StandbyHandoff::new();
         assert_eq!(h.prepare(|| Ok(())), Err(StandbyRefusal::NoHandoffPath));
     }
+
+    #[test]
+    fn w1_d01_standby_handoff_rejects_parent_dir_and_symlinks() {
+        let pid = process::id();
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("sp16_standby_d01_{pid}_{seq}"));
+        let _ = fs::remove_dir_all(&root);
+        assert!(fs::create_dir_all(&root).is_ok());
+
+        // 1. Rejects `..` traversal component before invoking persist.
+        let mut persisted = false;
+        let traversal = root.join("sub").join("..").join("standby.ready");
+        let h_trav = StandbyHandoff::with_path(Some(traversal));
+        assert_eq!(
+            h_trav.prepare(|| {
+                persisted = true;
+                Ok(())
+            }),
+            Err(StandbyRefusal::ForbiddenFlashPath)
+        );
+        assert!(!persisted);
+
+        #[cfg(unix)]
+        {
+            // 2. Rejects symlinked target receipt file and leaves victim file untouched.
+            let victim = root.join("victim.txt");
+            assert!(fs::write(&victim, b"untouched-victim").is_ok());
+            let link_receipt = root.join("standby-link.ready");
+            assert!(std::os::unix::fs::symlink(&victim, &link_receipt).is_ok());
+            let h_link = StandbyHandoff::with_path(Some(link_receipt));
+            assert_eq!(
+                h_link.prepare(|| {
+                    persisted = true;
+                    Ok(())
+                }),
+                Err(StandbyRefusal::ForbiddenFlashPath)
+            );
+            assert!(!persisted);
+            assert_eq!(
+                fs::read(&victim).ok().as_deref(),
+                Some(&b"untouched-victim"[..])
+            );
+
+            // 3. Rejects symlinked parent directory.
+            let real_parent = root.join("real_parent");
+            assert!(fs::create_dir_all(&real_parent).is_ok());
+            let link_parent = root.join("link_parent");
+            assert!(std::os::unix::fs::symlink(&real_parent, &link_parent).is_ok());
+            let via_link_parent = link_parent.join("standby.ready");
+            let h_parent = StandbyHandoff::with_path(Some(via_link_parent));
+            assert_eq!(
+                h_parent.prepare(|| {
+                    persisted = true;
+                    Ok(())
+                }),
+                Err(StandbyRefusal::ForbiddenFlashPath)
+            );
+            assert!(!persisted);
+            assert!(!real_parent.join("standby.ready").exists());
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
