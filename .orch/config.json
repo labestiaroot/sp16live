@@ -1,8 +1,8 @@
 {
-  "$schema": "../TheOrchestratorSuite/schemas/suiteorch-config.schema.json",
-  "schemaVersion": "1.0.0",
-  "projectName": "sp16live",
-  "workspaceId": "sp16live",
+  "$schema": "https://github.com/labestiaroot/TheOrchestratorSuite/schemas/suiteorch-config.schema.json",
+  "version": "1.0.0",
+  "projectType": "rust-embedded-linux-612",
+  "projectContextPath": ".orch/project.md",
   "enforceSoD": true,
   "enforceZeroTouchOrchestrator": true,
   "coreDirs": [
@@ -17,10 +17,17 @@
   "testDirs": [
     "tests"
   ],
-  "docDirs": [
-    "docs",
-    ".agents"
-  ],
+  "docsDir": "docs",
+  "inceptionDocsDir": "docs/00-inception",
+  "testCommand": "cargo test --workspace",
+  "gates": {
+    "formatCommand": "cargo fmt --all -- --check",
+    "lintCommand": "cargo clippy --workspace --all-targets -- -D warnings",
+    "testCommand": "cargo test --workspace",
+    "e2eCommand": "cargo run -p sp16-sim -- --headless-smoke --wf all",
+    "visualGateCommand": "python3 scripts/visual_parity_diff.py --fail-above 9.5",
+    "mutationCommand": "cargo mutants -p sp16-core -p sp16-seq -p sp16-model"
+  },
   "orchestration": {
     "defaultEngine": "auto",
     "quotaProfile": "balanced",

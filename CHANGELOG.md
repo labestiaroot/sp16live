@@ -126,6 +126,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `PR #29`: Final Wave-3 audit closure — F5 tie lookahead now extends only across unconditional 100%-probability Tie steps (conditional/probabilistic ties defer to emitted-step `extend_track_due`), and F11 `ArmMuteLatch` live staging now syncs from `ModelAudioBridge::sync_diff` to Core 3 RT for quantized bar-boundary atomic mute commits.
 
 ### Changed
+- **PR #147 (Orchestrator Isolation)**: Migrated root `suiteorch.config.json` to project-local `.orch/` (`.orch/config.json` with schema-valid Rust/`6.12` gates + `projectContextPath`, `.orch/project.md`, `.orch/.gitignore`), aligned with TheOrchestratorSuite `v1.0.0` agnostic project isolation.
 - **Mirror-Parity `800×480` UI Overhaul (Waves UI-1..UI-7 & Passes 1..12)**: Reworked `HOME` (Dual-Pane `16 Racks 4×4` + `16 Tracks 4×4`), `MIXER` (`Tracks`/`Racks`/`Split` `16T` top + `16R` bottom + `S-A/S-B/MST` + clean `MIXER AFS`), `BUSES (19)` (`16×3` matrix), `XY FX`, `TRACK MENU`, `DEVICE FX` (`Studio EQ` Bode hero + subtle FFT, `Studio Comp` Transfer/History/Meters, `Tape Delay` timeline + MIX), `MOD` (`ADSR`, `LFO` 3-col), `SEQUENCER 1..16`, `SAMPLING` (`AUTO TRIM/NORMALIZE/Z-CROSS` + real 44.1k waveform), `SONG ARRANGER` (right-edge `MST` stereo VU), and `UTILITY` (floating console frame with left-rail vector icons).
 - **UI Parity & Hardware Hardening (`PR #6`, `PR #10`, `PR #11`)**:
   - `PR #6`: Added Studio EQ/Comp/Delay mode chips and accurate Utility settings counts across all 7 tabs.
