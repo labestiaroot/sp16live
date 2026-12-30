@@ -6637,7 +6637,9 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                 render_backend: "gles2".to_owned(),
                 audio_rate: AUDIO_SAMPLE_RATE_HZ,
                 audio_period: AUDIO_BLOCK_FRAMES as u32,
-                xruns: u64::from(latest_rt_tel.xrun_count),
+                xruns: alsa_xruns_counter
+                    .load(Ordering::Relaxed)
+                    .max(u64::from(latest_rt_tel.xrun_count)),
                 ssi_faults: 0,
                 rt_p99_us: 0,
                 rt_max_us: 0,
@@ -6646,10 +6648,11 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                 soc_temp_c: f64::from(tel_agg.thermal_c),
                 uptime_s: now_ms / 1000,
                 panel_crc_errors: 0,
-                thermal_status: crate::surface_hw_612::BoardHealth612::default()
-                    .thermal_status
-                    .as_str()
-                    .to_owned(),
+                thermal_status: crate::surface_hw_612::ThermalZoneStatus::from_celsius(
+                    tel_agg.thermal_c,
+                )
+                .as_str()
+                .to_owned(),
                 eth0_carrier: false,
             };
             let _ = write_app_status_json(Path::new("/run/sp16-app-status.json"), &status_snap);

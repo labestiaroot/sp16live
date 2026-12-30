@@ -249,7 +249,7 @@ ANALYZER_RC=0
 python3 "${REPO_ROOT}/scripts/analyze-telemetry.py" "${OUT_DIR}" || ANALYZER_RC=$?
 
 OVERALL_RC=0
-if [ "${SUITE_RC}" -ne 0 ] || [ "${ANALYZER_RC}" -ne 0 ] || [ "${MIDI_RC}" -ne 0 ] || [ "${COLLECT_FAILURES}" -ne 0 ] || [ "${TRACING_OK}" -ne 0 ]; then
+if [ "${SUITE_RC}" -ne 0 ] || [ "${ANALYZER_RC}" -ne 0 ] || [ "${MIDI_RC}" -ne 0 ] || [ "${COLLECT_FAILURES}" -ne 0 ] || [ "${TRACING_OK}" -ne 1 ]; then
   OVERALL_RC=1
 fi
 printf '{"suite_rc":%d,"analyzer_rc":%d,"midi_rc":%d,"collect_failures":%d,"tracing_ok":%d,"overall_rc":%d}\n' \

@@ -748,12 +748,31 @@ fn copy_snapshot_to_stick_impl(src: &Path, stick_dir: &Path) -> io::Result<PathB
     let dst = stick_dir.join("telemetry.json");
     let bytes = fs::read(src)?;
     let tmp = dst.with_extension("tmp");
+    if let Ok(meta) = fs::symlink_metadata(&dst) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "telemetry stick target must not be a symlink",
+            ));
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(&tmp) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "telemetry stick temp file must not be a symlink",
+            ));
+        }
+        if meta.file_type().is_file() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
     {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp)?;
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        opts.custom_flags(O_NOFOLLOW_FLAG);
+        let mut f = opts.open(&tmp)?;
         f.write_all(&bytes)?;
         f.sync_all()?;
     }
@@ -842,9 +861,7 @@ pub fn write_app_status_json(path: &Path, snap: &AppStatusSnapshot) -> io::Resul
             "status json too large",
         ));
     }
-    if path.as_os_str().is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path"));
-    }
+    validate_snapshot_path(path)?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -853,12 +870,31 @@ pub fn write_app_status_json(path: &Path, snap: &AppStatusSnapshot) -> io::Resul
     let mut tmp_os = path.as_os_str().to_owned();
     tmp_os.push(".tmp");
     let tmp = std::path::PathBuf::from(tmp_os);
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "status json target must not be a symlink",
+            ));
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(&tmp) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "status json temp file must not be a symlink",
+            ));
+        }
+        if meta.file_type().is_file() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
     {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp)?;
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        opts.custom_flags(O_NOFOLLOW_FLAG);
+        let mut f = opts.open(&tmp)?;
         f.write_all(json.as_bytes())?;
         f.sync_all()?;
     }

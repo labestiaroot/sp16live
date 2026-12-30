@@ -121,7 +121,7 @@ struct drm_etnaviv_gem_submit {
     uint32_t nr_pmrs;
     uint32_t pad;
 };
-#define DRM_IOCTL_ETNAVIV_GEM_SUBMIT \\
+#define DRM_IOCTL_ETNAVIV_GEM_SUBMIT \
     DRM_IOWR(DRM_COMMAND_BASE + DRM_ETNAVIV_GEM_SUBMIT, struct drm_etnaviv_gem_submit)
 #endif
 
@@ -137,7 +137,7 @@ struct drm_etnaviv_wait_fence {
     uint32_t pad;
     struct drm_etnaviv_timespec timeout;
 };
-#define DRM_IOCTL_ETNAVIV_WAIT_FENCE \\
+#define DRM_IOCTL_ETNAVIV_WAIT_FENCE \
     DRM_IOW(DRM_COMMAND_BASE + DRM_ETNAVIV_WAIT_FENCE, struct drm_etnaviv_wait_fence)
 #endif
 
