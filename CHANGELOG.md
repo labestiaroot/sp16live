@@ -160,6 +160,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Red Team Pre-Bare-Metal Round 5 (`RT5-01`, `RT5-05`):**
   - `RT5-01` (`crates/sp16-app/src/live.rs`): Added periodic 10 s `eth0` IPv4/netmask/directed-broadcast refresh inside `prodjlink-net` so delayed `udhcpc` DHCP leases and hot-plugged Ethernet cables update Pro DJ Link KeepAlive packets automatically.
   - `RT5-05` (`crates/sp16-app/src/live.rs`): Evicted stale `DiskStreamer` handles from `streamers` when replacing a streamed slot with a starter-kit or RAM-resident sample.
+- **Convergence Wave C1 Hardening (`C1-A-01`, `C1-B-01..04`, `C1-D-01..02`, `C1-D-04`):**
+  - `C1-A-01` (`native/sp16-hal-612/src/sp16_gc320_612.c`): Fixed double-backslash `\\` line continuation in fallback `DRM_IOCTL_ETNAVIV_*` macros.
+  - `C1-B-01` (`crates/sp16-core/src/midi.rs`): Saturated `DinBudget::tick()` refill to `u16::MAX` before cast, eliminating 20.97 s idle wraparound stall.
+  - `C1-B-02` (`crates/sp16-audio/src/fx_pool.rs`): Released newly acquired `DelayBufferPool` slot on `LockBusy` in `assign_slot()`/`assign_studio_slot()`.
+  - `C1-B-03` & `C1-B-04` (`crates/sp16-audio/src/clap_abi.rs`): Prevented 32-bit ARMv7 `u64 as usize` truncation in CLAP stream callbacks and blocked re-acquiring quarantined DSOs in `DsoHandle::acquire()`.
+  - `C1-D-01` & `C1-D-02` (`scripts/baremetal-hil-runner.sh`, `scripts/analyze-telemetry.py`): Fixed inverted `TRACING_OK` exit-code check and enforced failure/downgrade on over-budget RT latency (`> 1451.25 us`), non-`PASS` phases (`SKIP_HOST`/`WARN`), and non-`H` `evidence_grade`.
+  - `C1-D-04` (`crates/sp16-app/src/live.rs`): Wired real `alsa_xruns_counter` and derived `ThermalZoneStatus` into `/run/sp16-app-status.json`.
 
 ### Security
 - **Red Team Pre-Bare-Metal Round 3 (`RT-01`, `RT-02`, `RT-04`):**
@@ -169,6 +176,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Red Team Pre-Bare-Metal Round 5 (`RT5-02`, `RT5-03`, `RT5-04`):**
   - `RT5-02` (`crates/sp16-app/src/live.rs`): Hardened `save_capture_png()` with filename traversal validation, symlink rejection, arch-specific `O_NOFOLLOW`, and atomic `.tmp` + `sync_all` + `rename`.
   - `RT5-03` & `RT5-04` (`crates/sp16-app/src/live.rs`): Hardened `ProjectBrowserAction::Rename` (`stage_lock` guard, non-symlink `src`, no clobbering existing `dst`) and `ProjectBrowserAction::Delete` (`symlink_metadata` rejecting symlinks and `target != root`).
+- **Convergence Wave C1 Hardening (`C1-D-03`):**
+  - `C1-D-03` (`crates/sp16-app/src/{telemetry_log.rs,live.rs}`): Hardened `write_app_status_json()` and `copy_snapshot_to_stick_impl()` with `validate_snapshot_path`, symlink rejection, `create_new`, and arch-specific `O_NOFOLLOW`.
 
 ## [2.0.0] - 2026-12-27
 
