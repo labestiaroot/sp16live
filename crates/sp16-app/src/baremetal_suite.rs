@@ -1620,4 +1620,43 @@ mod tests {
         assert_eq!(BareMetalPhase::P5.expand().len(), 1);
         assert_eq!(BareMetalPhase::P6.expand().len(), 1);
     }
+
+    #[test]
+    fn c2_d03_baremetal_suite_rejects_parent_dir_pioneer_and_symlinks() {
+        let base = temp_dir("c2_d03");
+        let report = BareMetalSuiteReport::new(VERSION, 1);
+
+        let parent_escape = base.join("sub").join("..").join("escape");
+        assert!(forbidden_path(&parent_escape));
+        assert!(write_suite_evidence(&report, &parent_escape).is_err());
+
+        let pioneer_short = base.join("PIONE~1").join("out");
+        assert!(forbidden_path(&pioneer_short));
+        assert!(write_suite_evidence(&report, &pioneer_short).is_err());
+
+        let pioneer_long = base.join("PIONEER DJ SAMPLER").join("out");
+        assert!(forbidden_path(&pioneer_long));
+        assert!(write_suite_evidence(&report, &pioneer_long).is_err());
+
+        #[cfg(unix)]
+        {
+            let real_dir = base.join("real_out");
+            fs::create_dir_all(&real_dir).unwrap();
+            let link_dir = base.join("link_out");
+            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+            assert!(forbidden_path(&link_dir));
+            assert!(write_suite_evidence(&report, &link_dir).is_err());
+
+            let clean_dir = base.join("clean_out");
+            fs::create_dir_all(&clean_dir).unwrap();
+            let target_file = base.join("target_do_not_touch.txt");
+            fs::write(&target_file, "sentinel").unwrap();
+            let evidence_link = clean_dir.join("evidence.jsonl");
+            std::os::unix::fs::symlink(&target_file, &evidence_link).unwrap();
+            assert!(write_suite_evidence(&report, &clean_dir).is_err());
+            assert_eq!(fs::read_to_string(&target_file).unwrap(), "sentinel");
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
