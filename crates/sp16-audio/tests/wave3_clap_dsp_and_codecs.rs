@@ -672,9 +672,20 @@ fn wave3_real_compiled_c_clap_dso_probe_audio_rt_zero_alloc_remote_controls_and_
     assert_eq!(ledger.entries().len(), 1);
     assert!(budget.used(BudgetPool::Clap) >= 64 * 1024);
 
-    // 7. Trigger REAL NaN fault (K5 = 0.55 -> emits NAN) across 5 blocks -> quarantined on 5th block!
-    let nan_plugin =
-        DynClapPlugin::open(&fx_clap, 0).map_err(|e| format!("reopen CLAP for NaN: {e:?}"))?;
+    // 7. Verify quarantined DSO path fails closed on reopen (C1-B-04), then trigger REAL NaN fault
+    //    (K5 = 0.55 -> emits NAN) across 5 blocks on a separate binary path!
+    assert_eq!(
+        DynClapPlugin::open(&fx_clap, 0).err(),
+        Some(sp16_audio::clap_abi::ClapLoadError::DlOpenFailed(
+            sp16_hal_sys::HalStatus::ForbiddenPath
+        )),
+        "reopening quarantined CLAP path must fail closed with ForbiddenPath"
+    );
+    let fx_clap_nan = dir.join("fx_nan_test.clap");
+    fs::copy(&fx_clap, &fx_clap_nan)
+        .map_err(|e| format!("copy CLAP binary for NaN test failed: {e}"))?;
+    let nan_plugin = DynClapPlugin::open(&fx_clap_nan, 0)
+        .map_err(|e| format!("open separate CLAP for NaN: {e:?}"))?;
     let mut nan_rt = ClapSlotRuntime::new(Box::new(nan_plugin));
     nan_rt.set_remote_controls([0.5, 0.0, 0.5, 0.5, 0.55, 1.0]);
     let mut buf_l = [0.25f32; BLOCK_FRAMES];
