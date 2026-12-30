@@ -7,6 +7,10 @@ suiteorch-code-atlas.json
 suiteorch-code-atlas-aliases.json
 suiteorch-model-cache.json
 suiteorch-go-usage-cache.json
+opencode-models-cache.json
+opencode-go-usage-cache.json
+opencode-health.json
+opencode-runs/
 checkpoints/
 snapshots/
 *.tmp
