@@ -5,6 +5,7 @@ mod lamp_rules;
 mod lifecycle;
 mod live;
 mod self_check;
+mod surface_hw_612;
 mod telemetry_log;
 mod wav_kit;
 

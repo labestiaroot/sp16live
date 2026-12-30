@@ -449,6 +449,34 @@ pub fn run_hil_probe() -> Result<(), String> {
         ),
     );
 
+    let board = crate::surface_hw_612::BoardHealth612::probe_from_roots(
+        std::path::Path::new("/sys/class/backlight/pwm-backlight"),
+        std::path::Path::new("/sys/class/thermal/thermal_zone0/temp"),
+        std::path::Path::new("/"),
+        crate::surface_hw_612::ProDjLinkMetrics::default(),
+        0,
+    );
+    if let Ok(b) = &board {
+        push(
+            &mut report,
+            "board612",
+            format!(
+                "thermal_c={:.1} thermal_status={} cpufreq_off={} cpuidle_off={} eth0_carrier={} eth0_link_up={} eth0_speed_mbps={:?} eth0_rx_errors={} panel_crc_errors={}",
+                b.thermal_c,
+                b.thermal_status.as_str(),
+                b.cpufreq_off,
+                b.cpuidle_off,
+                b.eth0_carrier,
+                b.eth0_link_up,
+                b.eth0_speed_mbps,
+                b.eth0_rx_errors,
+                b.panel_crc_errors
+            ),
+        );
+    } else if let Err(e) = &board {
+        push(&mut report, "board612", format!("probe error: {e}"));
+    }
+
     // Safety guards MUST hold; a violation is the only fatal (non-zero exit) condition.
     probe_safety_guards()?;
     push(
