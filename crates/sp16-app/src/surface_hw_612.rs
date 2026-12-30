@@ -421,10 +421,11 @@ impl Dsx1128Calibration {
             None => candidate,
             Some(last) => {
                 if Self::jump_exceeds(last, candidate, DSX_JUMP_MAX) {
-                    // Reject jump but re-anchor so a sustained new position can pass
-                    // after another stable window.
+                    // DSX-01: suppress the spike (emit nothing this tick) but
+                    // re-anchor `last_emitted` to the candidate so a sustained
+                    // new position can pass on the next stable sample.
                     self.last_emitted = Some(candidate);
-                    return Some(candidate);
+                    return None;
                 }
                 Self::apply_deadband(last, candidate, DSX_DEADBAND_PX)
             }
@@ -580,8 +581,10 @@ impl Prophet6Verifier {
 
     /// Signed normalized cross-correlation lag estimate.
     /// Positive lag means `capture` is delayed vs `reference`.
-    /// No `abs()` is used so 180° polarity inversion remains detectable by the
-    /// caller from the correlation sign (we return lag of max signed correlation).
+    /// P6-01: the lag is selected by maximum correlation *magnitude*
+    /// (`score.abs()`) while the returned score keeps its sign, so a
+    /// 180°-inverted Prophet-6 return is detected at the true lag with a
+    /// negative correlation instead of being masked by a spurious lag.
     pub fn signed_cross_correlation_lag(
         reference: &[i16],
         capture: &[i16],
@@ -591,7 +594,8 @@ impl Prophet6Verifier {
             return Err(Prophet6Error::EmptySignal);
         }
         let mut best_lag: i32 = 0;
-        let mut best_score: i64 = i64::MIN;
+        let mut best_score: i64 = 0;
+        let mut best_abs: i64 = -1;
         let max_lag_i32 = max_lag as i32;
         for lag in -max_lag_i32..=max_lag_i32 {
             let mut score: i64 = 0;
@@ -611,8 +615,11 @@ impl Prophet6Verifier {
                 continue;
             }
             // Normalize by overlap count to avoid bias toward small lags.
+            // Select by magnitude; preserve the signed score (P6-01).
             let norm = score / n;
-            if norm > best_score {
+            let magnitude = norm.abs();
+            if magnitude > best_abs {
+                best_abs = magnitude;
                 best_score = norm;
                 best_lag = lag;
             }
@@ -697,6 +704,9 @@ pub struct BoardHealth612 {
     pub backlight_sysfs_value: u8,
     pub thermal_c: f32,
     pub thermal_status: ThermalZoneStatus,
+    /// `false` when the thermal sensor is absent (host/QEMU); then
+    /// `thermal_c == 0.0` with no fabricated offset (THM-01).
+    pub thermal_available: bool,
     pub cpufreq_off: bool,
     pub cpuidle_off: bool,
     pub eth0_carrier: bool,
@@ -714,6 +724,7 @@ impl Default for BoardHealth612 {
             backlight_sysfs_value: 0,
             thermal_c: 0.0,
             thermal_status: ThermalZoneStatus::Normal,
+            thermal_available: false,
             cpufreq_off: false,
             cpuidle_off: false,
             eth0_carrier: false,
@@ -794,11 +805,20 @@ impl BoardHealth612 {
         base_c + scale_c
     }
 
+    /// Evaluates a thermal reading with an explicit `scale_c` offset.
+    ///
+    /// THM-01: on Linux 6.12 mainline `thermal_zone0/temp` already reads
+    /// `+4.0..+4.6 °C` above the legacy 3.0.101 sensor, so callers on 6.12
+    /// pass `0.0` and must NOT double-add the legacy offset on top of
+    /// mainline readings. The legacy `+4.3 °C` correction is only for
+    /// callers that explicitly know they are reading a pre-6.12 sensor.
+    /// Finite offsets are clamped to `0.0..=4.6`; non-finite offsets are
+    /// treated as `0.0` (no fabricated correction).
     pub fn evaluate_thermal(raw_millic: i32, scale_c: f32) -> (f32, ThermalZoneStatus) {
         let clamped_scale = if scale_c.is_finite() {
-            scale_c.clamp(THERMAL_SCALE_MIN_C, THERMAL_SCALE_MAX_C)
+            scale_c.clamp(0.0, THERMAL_SCALE_MAX_C)
         } else {
-            THERMAL_SCALE_MIN_C
+            0.0
         };
         let c = Self::apply_thermal_scale(raw_millic, clamped_scale);
         let status = ThermalZoneStatus::from_celsius(c);
@@ -897,8 +917,18 @@ impl BoardHealth612 {
         let step =
             Self::read_backlight_step_from_sysfs(backlight_root, max_brightness).unwrap_or(0);
         let backlight_sysfs_value = Self::map_backlight_step(step, max_brightness);
-        let millic = Self::read_thermal_millicelsius(thermal_path).unwrap_or(0);
-        let (thermal_c, thermal_status) = Self::evaluate_thermal(millic, 4.3);
+        // THM-01: never fabricate a temperature when the sensor is absent
+        // (host/QEMU). Report `0.0`/`Normal`/`thermal_available = false`
+        // with no offset. On 6.12 mainline the reading already includes
+        // the +4.0..+4.6 °C delta, so the offset passed is `0.0`.
+        let (thermal_c, thermal_status, thermal_available) =
+            match Self::read_thermal_millicelsius(thermal_path) {
+                Ok(millic) => {
+                    let (c, status) = Self::evaluate_thermal(millic, 0.0);
+                    (c, status, true)
+                }
+                Err(_) => (0.0, ThermalZoneStatus::Normal, false),
+            };
         let cpufreq_off = Self::is_cpufreq_off(sys_root).unwrap_or(false);
         let cpuidle_off = Self::is_cpuidle_off(sys_root).unwrap_or(false);
         let (eth0_carrier, eth0_link_up, eth0_speed_mbps, eth0_rx_errors) =
@@ -908,6 +938,7 @@ impl BoardHealth612 {
             backlight_sysfs_value,
             thermal_c,
             thermal_status,
+            thermal_available,
             cpufreq_off,
             cpuidle_off,
             eth0_carrier,
@@ -1159,8 +1190,11 @@ mod tests {
         // but we can feed same to stabilize; also exercises jump branch
         assert_eq!(cal.process_raw_sample(500, 300), None);
         assert_eq!(cal.process_raw_sample(500, 300), None);
+        // DSX-01: a jump > 48 px is suppressed on the tick it stabilizes
+        // (returns None) while re-anchoring `last_emitted` to the candidate.
+        assert_eq!(cal.process_raw_sample(500, 300), None);
+        // The next stable sample at the sustained new position is emitted.
         let p3 = cal.process_raw_sample(500, 300).unwrap();
-        // jump > 48 accepted as re-anchor (returns candidate)
         assert!(p3.0 > p.0);
 
         // persistence round-trip
@@ -1315,20 +1349,21 @@ mod tests {
         let lag2 = Prophet6Verifier::verify_ping_roundtrip(&reference, &capture).unwrap();
         assert_eq!(lag2, 36);
 
-        // polarity inverted capture should yield negative best score at same lag magnitude but
-        // signed correlation will prefer the non-inverted alignment only if present; with pure
-        // inversion the best signed score is negative but still returned as lag of max signed score.
+        // P6-01: a 180°-inverted capture must be detected at the exact lag
+        // 36 by correlation magnitude, with the negative sign preserved.
         let mut inverted = vec![0i16; 128];
         for i in 0..capture.len() {
             inverted[i] = -capture[i];
         }
         let (lag_inv, score_inv) =
             Prophet6Verifier::signed_cross_correlation_lag(&reference, &inverted, 64).unwrap();
-        // best signed score may be 0-lag or something else because inversion makes matching negative;
-        // importantly function does not use abs() and returns signed score.
-        assert!(score_inv <= 0 || lag_inv != 36 || score_inv < score);
-        // but if we search, the algorithm picks max signed score (could be 0)
-        let _ = lag_inv;
+        assert_eq!(lag_inv, 36);
+        assert!(score_inv < 0);
+        assert_eq!(score_inv, -score);
+        assert_eq!(
+            Prophet6Verifier::verify_ping_roundtrip(&reference, &inverted).unwrap(),
+            36
+        );
 
         // out of range lag
         let mut capture_bad = vec![0i16; 128];
@@ -1388,13 +1423,17 @@ mod tests {
         assert_eq!(s3, ThermalZoneStatus::Throttle75C);
         assert_eq!(s3.as_str(), "throttle_75c");
 
-        // scale clamped
+        // scale clamped to 0.0..=4.6 (THM-01: 0.0 is the 6.12 mainline offset)
         let (c4, _) = BoardHealth612::evaluate_thermal(50000, 100.0);
         assert!((c4 - 54.6).abs() < 0.1);
         let (c5, _) = BoardHealth612::evaluate_thermal(50000, -10.0);
-        assert!((c5 - 54.0).abs() < 0.1);
+        assert!((c5 - 50.0).abs() < 0.1);
         let (c6, _) = BoardHealth612::evaluate_thermal(50000, f32::NAN);
-        assert!((c6 - 54.0).abs() < 0.1);
+        assert!((c6 - 50.0).abs() < 0.1);
+        // mainline 6.12: no double-added legacy +4.3 offset
+        let (c7, s7) = BoardHealth612::evaluate_thermal(60000, 0.0);
+        assert!((c7 - 60.0).abs() < 0.1);
+        assert_eq!(s7, ThermalZoneStatus::Normal);
 
         // read millic
         let dir = temp_dir("thermal");
@@ -1492,7 +1531,9 @@ mod tests {
             BoardHealth612::probe_from_roots(&bl, &thermal, &root, metrics.clone(), 3).unwrap();
         assert_eq!(snap.backlight_step, 3);
         assert_eq!(snap.backlight_sysfs_value, 3);
-        assert!((snap.thermal_c - 64.3).abs() < 0.2);
+        // THM-01: 6.12 mainline offset is 0.0 (no fabricated +4.3 on top)
+        assert!((snap.thermal_c - 60.0).abs() < 0.2);
+        assert!(snap.thermal_available);
         assert_eq!(snap.thermal_status, ThermalZoneStatus::Normal);
         assert!(snap.cpufreq_off);
         assert!(snap.cpuidle_off);
@@ -1512,6 +1553,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(snap2.backlight_step, 0);
+        // THM-01: missing sensor -> 0.0 / Normal / unavailable, no offset
+        assert_eq!(snap2.thermal_c, 0.0);
+        assert_eq!(snap2.thermal_status, ThermalZoneStatus::Normal);
+        assert!(!snap2.thermal_available);
         assert_eq!(snap2.panel_crc_errors, 0);
 
         let _ = fs::remove_dir_all(root);

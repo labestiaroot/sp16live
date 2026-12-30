@@ -64,9 +64,9 @@ impl RtLatencyHistogram {
         }
 
         let rank50 = self.count.div_ceil(2);
-        let rank95 = (95u64 * self.count).div_ceil(100);
-        let rank99 = (99u64 * self.count).div_ceil(100);
-        let rank999 = (999u64 * self.count).div_ceil(1000);
+        let rank95 = (95u128 * u128::from(self.count)).div_ceil(100u128) as u64;
+        let rank99 = (99u128 * u128::from(self.count)).div_ceil(100u128) as u64;
+        let rank999 = (999u128 * u128::from(self.count)).div_ceil(1000u128) as u64;
         let targets = [rank50, rank95, rank99, rank999];
         let mut results = [0u32; 4];
         let mut ti = 0usize;
@@ -91,11 +91,11 @@ impl RtLatencyHistogram {
 
         let mut exceed: u64 = 0;
         for (idx, &bucket_count) in self.buckets.iter().enumerate() {
-            if (idx * 10) as u32 > period_budget_us {
+            if (idx * 10 + 9) as u32 > period_budget_us {
                 exceed = exceed.saturating_add(bucket_count);
             }
         }
-        if period_budget_us < 2001 {
+        if period_budget_us < 2010 {
             exceed = exceed.saturating_add(self.overflow);
         }
         let budget_pct_x100 = if self.count == 0 {
@@ -162,6 +162,24 @@ mod tests {
         assert_eq!(s.budget_pct_x100, 500);
         assert!(!s.exceeds_5pct_budget);
         assert!(!s.exceeds_15pct_budget);
+    }
+
+    #[test]
+    fn budget_bucket_upper_edge_and_overflow_threshold() {
+        // H3-04: bucket 1450..1459 (upper edge 1459) exceeds a 1451 us
+        // budget, bucket 2001..=2009 (upper edge 2009) exceeds 1451 but
+        // not 2009, and the overflow bucket (>= 2010) exceeds budgets
+        // below 2010 only.
+        let mut h = RtLatencyHistogram::new();
+        for _ in 0..97 {
+            h.record_us(100);
+        }
+        h.record_us(1455);
+        h.record_us(2005);
+        h.record_us(2500);
+        assert_eq!(h.snapshot(1451).budget_pct_x100, 300);
+        assert_eq!(h.snapshot(2009).budget_pct_x100, 100);
+        assert_eq!(h.snapshot(2010).budget_pct_x100, 0);
     }
 
     #[test]

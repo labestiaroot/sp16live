@@ -88,13 +88,20 @@ impl BootContractEnv {
     }
 
     /// Resolves the canonical `bootmenu.next` target for a requested target.
-    /// `sp16-app-init.sh` passes `/run/sp16-next` into `bootmenu.next`; `"menu"`
-    /// returns to the menu cleanly.
+    ///
+    /// LIF-01: `sp16-app-init.sh` (`sp16-bootlib.sh` `sp16_valid_next`)
+    /// treats `"menu"` as return-to-menu and *any other* `[a-z0-9_-]`
+    /// token as an app id to chain into. `"poweroff"` is therefore NOT a
+    /// valid `/run/sp16-next` token — writing it would make init search
+    /// for an app literally named `poweroff`. Clean shutdown must not
+    /// write `"poweroff"` at all (see [`write_sp16_next`]); the safe
+    /// fall-through token is `"menu"`.
     pub fn resolve_next_target(requested: &str) -> &'static str {
         match requested {
             "menu" => "menu",
-            "poweroff" => "poweroff",
             "sp16live" => "sp16live",
+            // LIF-01: never resolve a shutdown request to a "poweroff"
+            // token; init would misread it as an app id.
             _ => "menu",
         }
     }
@@ -192,11 +199,39 @@ pub fn build_clean_exit_frame(
     Ok((sealed, swab, crc_wire))
 }
 
+/// Writes the `/run/sp16-next` handoff token for `target` (LIF-01).
+///
+/// `sp16_valid_next` in `sp16-bootlib.sh` accepts only `"menu"` or a
+/// valid app id (`[a-z0-9_-]{1,32}`); any other token in the file is
+/// treated as an app id to chain. Therefore:
+///
+/// * `"menu"` (menu return) and valid app ids are written atomically.
+/// * `"poweroff"` (clean shutdown) is **never written**: the panel
+///   standby frame (`TX[103]=1`) already signals power-off, and writing
+///   the token would confuse init into launching a nonexistent
+///   `poweroff` app. This is a successful no-op, not an error.
+pub fn write_sp16_next(next_path: &str, target: &str) -> Result<(), &'static str> {
+    if !is_valid_next_target(target) {
+        return Err("invalid BOOT-CONTRACT v0.2 next target");
+    }
+    if target == "poweroff" {
+        return Ok(());
+    }
+    match write_next_target(next_path, target) {
+        Ok(()) => Ok(()),
+        Err(HalStatus::ForbiddenPath) => Err("write_next_target blocked forbidden path"),
+        Err(HalStatus::InvalidArg) => Err("write_next_target rejected invalid argument"),
+        Err(HalStatus::Unsupported) => Err("write_next_target unsupported on this host"),
+        Err(HalStatus::SysError | HalStatus::Ok) => Err("write_next_target I/O failure"),
+    }
+}
+
 /// Executes the deterministic `BOOT-CONTRACT v0.2` clean exit sequence:
 /// 1. Validates `target` and `next_path` (`ZERO-FLASH` guard).
 /// 2. Builds and verifies hard-mute `PanelTxFrame` (`TX[102]=1`, `TX[103]=0` for `menu` / `1` for `poweroff`).
 /// 3. Verifies `RED-09` slave-first ALSA teardown order.
-/// 4. Atomically writes `<target>\n` to `next_path` via `sp16_hal_sys::write_next_target`.
+/// 4. Atomically writes `<target>\n` to `next_path` via [`write_sp16_next`]
+///    (skipped entirely for `"poweroff"`, LIF-01).
 pub fn execute_clean_exit(target: &str, next_path: &str) -> Result<CleanExitReport, &'static str> {
     if !is_valid_next_target(target) {
         return Err("invalid BOOT-CONTRACT v0.2 next target");
@@ -214,17 +249,14 @@ pub fn execute_clean_exit(target: &str, next_path: &str) -> Result<CleanExitRepo
         return Err("RED-09 slave-first ALSA teardown order mismatch");
     }
 
-    match write_next_target(next_path, target) {
+    match write_sp16_next(next_path, target) {
         Ok(()) => Ok(CleanExitReport {
             hard_mute: sealed[PANEL_TX_HARD_MUTE_IDX] == 1,
             standby_ack: sealed[PANEL_TX_STANDBY_ACK_IDX] == 1,
             frame_crc,
             alsa_order,
         }),
-        Err(HalStatus::ForbiddenPath) => Err("write_next_target blocked forbidden path"),
-        Err(HalStatus::InvalidArg) => Err("write_next_target rejected invalid argument"),
-        Err(HalStatus::Unsupported) => Err("write_next_target unsupported on this host"),
-        Err(HalStatus::SysError | HalStatus::Ok) => Err("write_next_target I/O failure"),
+        Err(e) => Err(e),
     }
 }
 
@@ -492,9 +524,12 @@ mod tests {
                     }
                     Err(err) => assert_eq!(err, "", "poweroff exit unexpectedly failed"),
                 }
+                // LIF-01: clean shutdown must NOT write "poweroff" to
+                // /run/sp16-next (init would treat it as an app id); the
+                // previous "menu\n" contents remain untouched.
                 assert_eq!(
                     fs::read_to_string(&next_file).ok().as_deref(),
-                    Some("poweroff\n")
+                    Some("menu\n")
                 );
 
                 match execute_clean_exit("sp16live", next_str) {
@@ -527,6 +562,13 @@ mod tests {
             }
             let _ = fs::remove_dir_all(&dir);
         }
+
+        // LIF-01: resolve_next_target never yields a "poweroff" token.
+        assert_eq!(BootContractEnv::resolve_next_target("menu"), "menu");
+        assert_eq!(BootContractEnv::resolve_next_target("poweroff"), "menu");
+        assert_eq!(BootContractEnv::resolve_next_target("sp16live"), "sp16live");
+        assert_eq!(BootContractEnv::resolve_next_target("bogus"), "menu");
+        assert_eq!(BootContractEnv::resolve_next_target(""), "menu");
 
         // Forbidden device paths and empty paths are rejected before any frame/write.
         let forbidden = concat!("/dev/", "mtd0");
@@ -577,6 +619,37 @@ mod tests {
             Ok("SP16_CRASH sig=11 phase=3 clap=0x0123456789abcdef budget=1048576\n")
         );
         assert_eq!(crash_guard_format_summary(11, 0, 0, 0, &mut []), 0);
+    }
+
+    #[test]
+    fn write_sp16_next_menu_writes_poweroff_never_writes() {
+        if let Some((dir, next_file)) = temp_next_path("write_next") {
+            if let Some(next_str) = next_file.to_str() {
+                // menu return writes the menu token
+                assert_eq!(write_sp16_next(next_str, "menu"), Ok(()));
+                assert_eq!(
+                    fs::read_to_string(&next_file).ok().as_deref(),
+                    Some("menu\n")
+                );
+                // LIF-01: clean shutdown writes nothing (no app-id confusion)
+                assert_eq!(write_sp16_next(next_str, "poweroff"), Ok(()));
+                assert_eq!(
+                    fs::read_to_string(&next_file).ok().as_deref(),
+                    Some("menu\n")
+                );
+                // chained app ids still write through
+                assert_eq!(write_sp16_next(next_str, "sp16live"), Ok(()));
+                assert_eq!(
+                    fs::read_to_string(&next_file).ok().as_deref(),
+                    Some("sp16live\n")
+                );
+                assert_eq!(
+                    write_sp16_next(next_str, "BAD/TOKEN"),
+                    Err("invalid BOOT-CONTRACT v0.2 next target")
+                );
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
