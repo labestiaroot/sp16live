@@ -86,8 +86,9 @@ use sp16_hal_sys::{
     hw_backlight_set_step, hw_gpio_release_all, hw_gpio_set_limiter, hw_gpio_set_midi_pass,
     hw_read_thermal_millic, hw_read_usb_overcurrent, hw_rt_set_fifo, hw_sleep_us,
     is_valid_next_target, release_boot_display_hold, rt_set_cpu_affinity, shutdown_clear,
-    shutdown_requested, sys_sched_set_other, sys_statvfs, validate_device_path, write_next_target,
-    HalStatus, HwAlsa, HwDac, HwDirtyRect, HwDisplay, HwPanel, HwStrip, HW_MAX_DIRTY_RECTS,
+    shutdown_requested, sys_sched_set_other, sys_statvfs, sys_sync_all, validate_device_path,
+    write_next_target, HalStatus, HwAlsa, HwDac, HwDirtyRect, HwDisplay, HwPanel, HwStrip,
+    HW_MAX_DIRTY_RECTS,
 };
 use sp16_model::{
     export_pioneer_prj, export_pioneer_sp16_zip, import_pioneer_prj_into, import_pioneer_sp16_zip,
@@ -4942,6 +4943,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
 
     // 8. Create shared lock-free queues & state across Cores 0, 2, 3, and prodjlink-net.
     let shutdown = Arc::new(AtomicBool::new(false));
+    let panel_shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_standby_ack = Arc::new(AtomicBool::new(false));
     let ui_audio_ring = Arc::new(RtRing::<RtCommand, 256>::new());
     let panel_audio_ring = Arc::new(RtRing::<RtCommand, 128>::new());
@@ -5398,7 +5400,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
 
     // 11. Launch Thread 2 — Core 2 (`panel-io`, `SCHED_FIFO 90` + bounded `3 ms` sleep).
     //     ZERO `/dev/snd/` scanning or MIDI I/O on this thread (all RawMIDI lives in `sp16-midi`)!
-    let panel_shutdown = Arc::clone(&shutdown);
+    let panel_thread_shutdown = Arc::clone(&panel_shutdown);
     let panel_standby = Arc::clone(&shutdown_standby_ack);
     let panel_cmd_tx = Arc::clone(&panel_audio_ring);
     let panel_focus = Arc::clone(&rt_focus);
@@ -5471,7 +5473,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                 .map(|g| *g)
                 .unwrap_or([(0.0, 0.0); RACK_COUNT * TRACK_COUNT]);
 
-            while !panel_shutdown.load(Ordering::Acquire) {
+            while !panel_thread_shutdown.load(Ordering::Acquire) {
                 let focus_snap = panel_focus.load();
                 let now_us = start_instant
                     .elapsed()
@@ -5493,7 +5495,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                     // Frame-0 `HardMute` overlay (mute amps while Core 3 warms up).
                     if startup_hard_mute {
                         if panel_audio_ready.load(Ordering::Acquire)
-                            || panel_shutdown.load(Ordering::Acquire)
+                            || panel_thread_shutdown.load(Ordering::Acquire)
                         {
                             // Smooth release: fade LED brightness in from 25% over
                             // `STARTUP_MUTE_RELEASE_TICKS` (~24 ms) while clearing `TX[102]`.
@@ -6621,7 +6623,10 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
             strip_contact: (cue_flags & 0x10) != 0,
             strip_pos_01: f32::from(shared_panel_cues.strip_pos.load(Ordering::Relaxed)) / 127.0,
             hard_mute: pending_exit_target.is_some(),
-            standby_req: pending_exit_target == Some("poweroff"),
+            // W1-D-01: NEVER assert TX[103]=1 (`standby_req`) during the UI loop before
+            // shutdown persistence finishes. `panel.close_with_standby(true)` transmits the
+            // XREADY2-gated TX[103]=1 Standby ACK frames in Phase 3 after all disk writes sync.
+            standby_req: false,
         };
         let choreographed_lamp = lamp_rules.render(&model, &lamp_ctx);
         if let Ok(mut lamp_guard) = shared_lamp.try_lock() {
@@ -6750,60 +6755,76 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
         thread::sleep(Duration::from_millis(sleep_ms));
     }
 
-    // 13. Clean Shutdown Sequence:
-    //     - Signal standby bit (`poweroff` -> TX[103]=1, `menu` -> TX[103]=0) & stop threads.
-    //     - Join Core 3 (`RED-09` slave-first ALSA close), Core 2 (`close_with_standby`),
-    //       Core 2 `sp16-midi`, & Pro DJ Link.
-    //     - Release `GPIO_V2` output lines (`MIDI_PASS=0`).
-    //     - Persist `PlatformConfig` + `autosave.sixteen` via `AtomicFs` & clear `ResumeGuard`.
-    //     - Drop `HwDisplay` (`DRM_IOCTL_DROP_MASTER`).
-    //     - Write `/run/sp16-next` atomically if exit requested.
-    if pending_exit_target == Some("poweroff") {
-        shutdown_standby_ack.store(true, Ordering::Release);
-    }
-    shutdown.store(true, Ordering::Release);
-    let _ = audio_handle.join();
-    while let Some(obj) = core0_retired_ring.try_pop() {
-        drop(obj);
-    }
-    let _ = audio_ctrl.drain_retired();
-    let _ = panel_handle.join();
-    let _ = midi_handle.join();
-    if let Some(h) = pdjl_handle {
-        let _ = h.join();
-    }
-    drop(disk_streamers);
+    // 13. Clean Shutdown Sequence (`W1-D-01` — 3-phase bare-metal durability invariant):
+    //     Phase 1: Stop non-panel workers (`RED-09` slave-first ALSA close, Core 2 `sp16-midi`,
+    //              Pro DJ Link, disk streamers) and drain retired objects while keeping Core 2
+    //              `panel_handle` alive with `hard_mute = true` and `standby_req = false`.
+    //     Phase 2: Persist `PlatformConfig` (`save_atomic`), `autosave.sixteen` (6-phase FAT32
+    //              WAL + `fsync`), `ResumeGuard::mark_healthy`, optional `/run/sp16-next`
+    //              (`menu` only; LIF-01 never writes `poweroff`), `sys_sync_all()`, and release
+    //              DRM master (`DRM_IOCTL_DROP_MASTER`) + `GPIO_V2` output lines.
+    //     Phase 3: ONLY AFTER all persistence is durable, arm `shutdown_standby_ack` (for
+    //              `poweroff`), signal `panel_shutdown`, and join `panel_handle` so
+    //              `panel.close_with_standby(true)` transmits the `XREADY2`-gated `TX[103]=1`
+    //              Standby ACK frames as the VERY LAST hardware action before M2 uCOM cuts power.
+    let mut autosaved = false;
+    let mut next_target_result: Result<(), String> = Ok(());
+    execute_ordered_shutdown(
+        pending_exit_target,
+        &shutdown,
+        &panel_shutdown,
+        &shutdown_standby_ack,
+        || {
+            let _ = audio_handle.join();
+            while let Some(obj) = core0_retired_ring.try_pop() {
+                drop(obj);
+            }
+            let _ = audio_ctrl.drain_retired();
+            let _ = midi_handle.join();
+            if let Some(h) = pdjl_handle {
+                let _ = h.join();
+            }
+            drop(disk_streamers);
+        },
+        || {
+            let _ = model.config().save_atomic(&config_path);
+            autosaved = atomic_fs
+                .save_bundle_and_mark(&mut model, &autosave_path)
+                .is_ok();
+            if autosaved {
+                model.mark_saved();
+            } else {
+                eprintln!(
+                    "sp16live: autosave skipped or blocked (stage_lock={})",
+                    model.pro_dj_link().stage_lock
+                );
+            }
+            let _ = ResumeGuard::mark_healthy(&opts.data_dir);
 
-    if !headless {
-        hw_gpio_release_all();
-    }
+            if let Some(target) = pending_exit_target {
+                // LIF-01: never write "poweroff" to /run/sp16-next — init's
+                // sp16_valid_next would treat it as an app id. The TX[103]=1
+                // standby frames in Phase 3 below signal clean poweroff.
+                if target != "poweroff" && is_valid_next_target(target) {
+                    next_target_result = write_next_target(&opts.next_path, target)
+                        .map_err(|e| format!("failed to write next target '{target}': {e:?}"));
+                }
+            }
 
-    let _ = model.config().save_atomic(&config_path);
-    let autosaved = atomic_fs
-        .save_bundle_and_mark(&mut model, &autosave_path)
-        .is_ok();
-    if autosaved {
-        model.mark_saved();
-    } else {
-        eprintln!(
-            "sp16live: autosave skipped or blocked (stage_lock={})",
-            model.pro_dj_link().stage_lock
-        );
-    }
-    let _ = ResumeGuard::mark_healthy(&opts.data_dir);
+            // Flush all dirty filesystem buffers before telling M2 uCOM to cut main rail power.
+            let _ = sys_sync_all();
 
-    // Release DRM master cleanly before signaling sp16-app-init.sh.
-    drop(hw_display);
-
-    if let Some(target) = pending_exit_target {
-        // LIF-01: never write "poweroff" to /run/sp16-next — init's
-        // sp16_valid_next would treat it as an app id. The TX[103]
-        // standby frame above already signals clean shutdown.
-        if target != "poweroff" && is_valid_next_target(target) {
-            write_next_target(&opts.next_path, target)
-                .map_err(|e| format!("failed to write next target '{target}': {e:?}"))?;
-        }
-    }
+            // Release DRM master and GPIO_V2 output lines (`MIDI_PASS=0`) before final standby ACK.
+            drop(hw_display);
+            if !headless {
+                hw_gpio_release_all();
+            }
+        },
+        || {
+            let _ = panel_handle.join();
+        },
+    );
+    next_target_result?;
 
     let summary = LiveRunSummary {
         frames_rendered,
@@ -6825,6 +6846,39 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
     );
 
     Ok(summary)
+}
+
+/// Executes the strict three-phase bare-metal shutdown sequence (`W1-D-01`):
+/// 1. Stop non-panel worker threads (`shutdown = true`) while keeping `panel_shutdown = false`
+///    and `shutdown_standby_ack = false`.
+/// 2. Persist all durable state (`PlatformConfig`, `autosave.sixteen`, `ResumeGuard`,
+///    `/run/sp16-next`), flush filesystems (`sync`), and release non-panel hardware handles.
+/// 3. ONLY AFTER Phase 2 completes, arm `shutdown_standby_ack` (when exiting to `"poweroff"`),
+///    signal `panel_shutdown = true`, and join `panel_handle` so M2 uCOM `TX[103]=1` Standby ACK
+///    is transmitted as the very last hardware action.
+fn execute_ordered_shutdown<FWorkers, FPersist, FJoinPanel>(
+    pending_exit_target: Option<&'static str>,
+    shutdown: &AtomicBool,
+    panel_shutdown: &AtomicBool,
+    shutdown_standby_ack: &AtomicBool,
+    stop_workers: FWorkers,
+    persist_and_release: FPersist,
+    join_panel: FJoinPanel,
+) where
+    FWorkers: FnOnce(),
+    FPersist: FnOnce(),
+    FJoinPanel: FnOnce(),
+{
+    shutdown.store(true, Ordering::Release);
+    stop_workers();
+
+    persist_and_release();
+
+    if pending_exit_target == Some("poweroff") {
+        shutdown_standby_ack.store(true, Ordering::Release);
+    }
+    panel_shutdown.store(true, Ordering::Release);
+    join_panel();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12590,6 +12644,94 @@ mod pr33_regression_tests {
         let samples: Vec<u32> = (1..=100).collect();
         assert_eq!(compute_rt_p99_us(&samples), 99);
         assert_eq!(compute_rt_p99_us(&[42]), 42);
+    }
+
+    #[test]
+    fn w1_d01_poweroff_persists_strictly_before_standby_ack() {
+        // 1. Poweroff path: persistence must complete strictly before standby ACK & panel stop.
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let panel_shutdown = Arc::new(AtomicBool::new(false));
+        let standby_ack = Arc::new(AtomicBool::new(false));
+        let persist_done = Arc::new(AtomicBool::new(false));
+        let phases = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        let p_shut = Arc::clone(&panel_shutdown);
+        let p_ack = Arc::clone(&standby_ack);
+        let p_persist = Arc::clone(&persist_done);
+        let p_phases = Arc::clone(&phases);
+        let panel_thread = thread::spawn(move || {
+            while !p_shut.load(Ordering::Acquire) {
+                if p_ack.load(Ordering::Acquire) {
+                    assert!(
+                        p_persist.load(Ordering::Acquire),
+                        "standby_ack must never be asserted before persistence finishes"
+                    );
+                }
+                thread::yield_now();
+            }
+            assert!(
+                p_persist.load(Ordering::Acquire),
+                "persistence must be complete before panel closes"
+            );
+            assert!(
+                p_ack.load(Ordering::Acquire),
+                "standby_ack must be true when panel closes on poweroff"
+            );
+            if let Ok(mut log) = p_phases.lock() {
+                log.push("panel_standby_ack");
+            }
+        });
+
+        execute_ordered_shutdown(
+            Some("poweroff"),
+            &shutdown,
+            &panel_shutdown,
+            &standby_ack,
+            || {
+                assert!(shutdown.load(Ordering::Acquire));
+                assert!(!panel_shutdown.load(Ordering::Acquire));
+                assert!(!standby_ack.load(Ordering::Acquire));
+                if let Ok(mut log) = phases.lock() {
+                    log.push("workers_stopped");
+                }
+            },
+            || {
+                assert!(!panel_shutdown.load(Ordering::Acquire));
+                assert!(!standby_ack.load(Ordering::Acquire));
+                if let Ok(mut log) = phases.lock() {
+                    log.push("persist_done");
+                }
+                persist_done.store(true, Ordering::Release);
+            },
+            || {
+                let _ = panel_thread.join();
+            },
+        );
+
+        let recorded = phases.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(
+            recorded,
+            vec!["workers_stopped", "persist_done", "panel_standby_ack"]
+        );
+
+        // 2. Menu exit path: standby_ack must remain false even after panel shutdown.
+        let shutdown_menu = AtomicBool::new(false);
+        let panel_shutdown_menu = AtomicBool::new(false);
+        let standby_ack_menu = AtomicBool::new(false);
+        let mut observed_standby = true;
+        execute_ordered_shutdown(
+            Some("menu"),
+            &shutdown_menu,
+            &panel_shutdown_menu,
+            &standby_ack_menu,
+            || {},
+            || {},
+            || {
+                assert!(panel_shutdown_menu.load(Ordering::Acquire));
+                observed_standby = standby_ack_menu.load(Ordering::Acquire);
+            },
+        );
+        assert!(!observed_standby);
     }
 }
 

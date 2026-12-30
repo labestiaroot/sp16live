@@ -1217,7 +1217,12 @@ impl RgbaFramebuffer {
         if src_w == 0 || src_h == 0 || dst_rect.is_empty() {
             return;
         }
-        let needed = usize::from(src_w) * usize::from(src_h) * 4;
+        let Some(needed) = usize::from(src_w)
+            .checked_mul(usize::from(src_h))
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return;
+        };
         if src_rgba.len() < needed {
             return;
         }
@@ -1238,15 +1243,20 @@ impl RgbaFramebuffer {
                 let sy = (y - i32::from(dst_rect.y)) as usize;
                 for x in rx0..rx1 {
                     let sx = (x - i32::from(dst_rect.x)) as usize;
-                    let idx = (sy * sw + sx) * 4;
-                    if idx + 4 <= src_rgba.len() {
-                        let c = ColorRgba8::rgba(
-                            src_rgba[idx],
-                            src_rgba[idx + 1],
-                            src_rgba[idx + 2],
-                            src_rgba[idx + 3],
-                        );
-                        self.blend_pixel_alpha(x as usize, y as usize, c, 255);
+                    if let Some(idx) = sy
+                        .checked_mul(sw)
+                        .and_then(|row| row.checked_add(sx))
+                        .and_then(|px| px.checked_mul(4))
+                    {
+                        if idx.checked_add(4).is_some_and(|end| end <= src_rgba.len()) {
+                            let c = ColorRgba8::rgba(
+                                src_rgba[idx],
+                                src_rgba[idx + 1],
+                                src_rgba[idx + 2],
+                                src_rgba[idx + 3],
+                            );
+                            self.blend_pixel_alpha(x as usize, y as usize, c, 255);
+                        }
                     }
                 }
             }
@@ -1779,8 +1789,14 @@ impl RgbaFramebuffer {
 
 #[inline]
 fn sample_rgba(buf: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
-    let idx = (y * width + x) * 4;
-    if idx + 4 <= buf.len() {
+    let Some(idx) = y
+        .checked_mul(width)
+        .and_then(|row| row.checked_add(x))
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return [0, 0, 0, 0];
+    };
+    if idx.checked_add(4).is_some_and(|end| end <= buf.len()) {
         [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
     } else {
         [0, 0, 0, 0]
@@ -1927,5 +1943,24 @@ mod tests {
 
         fb.draw_footer_enum_slider(RectI16::new(10, 162, 90, 8), active, track);
         assert_eq!(fb.pixel_at(55, 166), Some([42, 48, 59, 255]));
+    }
+
+    #[test]
+    fn w1_c01_blit_rgba_scaled_and_sample_rgba_checked_overflow() {
+        let mut fb = RgbaFramebuffer::new(32, 32);
+        let bg = ColorRgba8::rgb(12, 34, 56);
+        fb.fill_rect(fb.bounds(), bg);
+
+        // Large dimensions (u16::MAX x u16::MAX * 4 overflows 32-bit usize) with an undersized
+        // buffer must return early without panicking or mutating the canvas.
+        let tiny = [255u8; 16];
+        fb.blit_rgba_scaled(&tiny, u16::MAX, u16::MAX, RectI16::new(0, 0, 32, 32));
+        assert_eq!(fb.pixel_at(0, 0), Some([12, 34, 56, 255]));
+        assert_eq!(fb.pixel_at(31, 31), Some([12, 34, 56, 255]));
+
+        // Overflowing coordinates in `sample_rgba` must safely return transparent black.
+        assert_eq!(sample_rgba(&tiny, usize::MAX, 1, 2), [0, 0, 0, 0]);
+        assert_eq!(sample_rgba(&tiny, 4, usize::MAX, 0), [0, 0, 0, 0]);
+        assert_eq!(sample_rgba(&tiny, 4, usize::MAX / 4, 0), [0, 0, 0, 0]);
     }
 }

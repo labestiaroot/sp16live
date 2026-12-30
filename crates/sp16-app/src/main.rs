@@ -297,7 +297,8 @@ fn parse_compound_args(items: &[String]) -> Result<CliAction, String> {
         || headless_frames.is_some()
         || capture_dir.is_some()
         || telemetry_stdout
-        || telemetry_dir.is_some();
+        || telemetry_dir.is_some()
+        || render_backend.is_some();
 
     if let Some(path) = clap_probe_path {
         if has_live_flags
@@ -1001,6 +1002,45 @@ mod tests {
         }
 
         print_usage();
+    }
+
+    #[test]
+    fn w1_d02_render_backend_launches_live_and_rejects_baremetal_conflict() {
+        let to_args = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_cli_args(to_args(&["--render-backend", "software"])),
+            Ok(CliAction::Live(LiveOptions {
+                render_backend: RenderBackend::Software,
+                ..LiveOptions::default()
+            }))
+        );
+        assert_eq!(
+            parse_cli_args(to_args(&["--render-backend=gles2"])),
+            Ok(CliAction::Live(LiveOptions {
+                render_backend: RenderBackend::Gles2,
+                ..LiveOptions::default()
+            }))
+        );
+        assert_eq!(
+            parse_cli_args(to_args(&[
+                "--render-backend",
+                "software",
+                "--baremetal-suite",
+                "P0",
+            ])),
+            Err("--baremetal-suite cannot be combined with other runtime flags".to_owned())
+        );
+        assert_eq!(
+            parse_cli_args(to_args(&[
+                "--render-backend",
+                "software",
+                "--exit-next",
+                "menu",
+            ])),
+            Err(
+                "live runtime flags cannot be combined with --exit-next or --test-fault".to_owned()
+            )
+        );
     }
 }
 
