@@ -1167,6 +1167,18 @@ fn dispatch_ui_touch_strip(
     }
 }
 
+/// Compute nearest-rank p99 latency in microseconds from a Core 0 rolling RT sample window.
+fn compute_rt_p99_us(samples: &[u32]) -> u64 {
+    if samples.is_empty() {
+        return 0;
+    }
+    let mut sorted: Vec<u32> = samples.to_vec();
+    sorted.sort_unstable();
+    let n = sorted.len();
+    let rank = (n.saturating_mul(99)).div_ceil(100).clamp(1, n);
+    u64::from(sorted[rank - 1])
+}
+
 // ============================================================================
 // Off-RT Non-Copy Audio Control Queue (Samples, CLAP Load, Patterns, Arranger)
 // ============================================================================
@@ -1181,7 +1193,7 @@ enum AudioControlMsg {
     /// CLAP plugin already `dlopen`ed + armhf-verified OFF-RT on Core 0 (never on Core 3!).
     LoadClapFx {
         target: CoreFxSlotTarget,
-        runtime: Box<ClapSlotRuntime>,
+        runtime: ClapSlotRuntime,
     },
     RemoveClapFx {
         target: CoreFxSlotTarget,
@@ -1199,22 +1211,51 @@ enum AudioControlMsg {
     },
 }
 
-/// Lock-free-checked control queue: Core 3 checks `pending` (`AtomicBool::Acquire`) and ONLY
-/// touches `queue.try_lock()` when an off-RT mutation was actually enqueued!
+/// Heap-backed control payloads retired by Core 3 during `AudioControlChannel::drain_into`
+/// so ALL `free()` / `dlclose()` calls execute strictly off-RT on Core 0 (`CW1-D-01`).
+#[allow(dead_code)]
+enum RetiredControlPayload {
+    Sample(SampleBuffer),
+    ClapSlot(ClapSlotRuntime),
+    TrackSteps(Box<[StepEvent; 64]>),
+    ArrangerSections(Vec<ArrangerRtSection>),
+}
+
+/// Lock-free SPSC control + retirement channel between Core 0 (UI/Model) and Core 3 (`audio-rt`).
 struct AudioControlChannel {
     queue: RtRing<AudioControlMsg, 256>,
+    retired: RtRing<RetiredControlPayload, 256>,
 }
 
 impl AudioControlChannel {
     fn new() -> Self {
         Self {
             queue: RtRing::new(),
+            retired: RtRing::new(),
         }
     }
 
     fn push(&self, msg: AudioControlMsg) {
         // Lock-free SPSC push; payloads are dropped here (off-RT) only if the ring is full.
         let _ = self.queue.try_push(msg);
+    }
+
+    #[inline]
+    fn retire(&self, payload: RetiredControlPayload) {
+        if let Err(returned) = self.retired.try_push(payload) {
+            // Only falls back to drop if Core 0 completely failed to drain 256 retired payloads.
+            drop(returned);
+        }
+    }
+
+    /// Drain all retired control payloads on Core 0 (off-RT) so Core 3 never calls `free()`.
+    fn drain_retired(&self) -> usize {
+        let mut count = 0usize;
+        while let Some(payload) = self.retired.try_pop() {
+            drop(payload);
+            count += 1;
+        }
+        count
     }
 
     fn drain_into(&self, engine: &mut AudioEngine) {
@@ -1226,7 +1267,15 @@ impl AudioControlChannel {
                     assign_to,
                     trigger_preview,
                 } => {
-                    let _ = engine.samples.insert(slot, buffer);
+                    match engine.samples.replace(slot, buffer) {
+                        Ok(Some(displaced)) => {
+                            self.retire(RetiredControlPayload::Sample(displaced));
+                        }
+                        Ok(None) => {}
+                        Err(rejected) => {
+                            self.retire(RetiredControlPayload::Sample(rejected));
+                        }
+                    }
                     if let Some((rack, track)) = assign_to {
                         engine.apply_command(RtCommand::SetTrackSampleSlot {
                             rack,
@@ -1260,10 +1309,14 @@ impl AudioControlChannel {
                     }
                 }
                 AudioControlMsg::LoadClapFx { target, runtime } => {
-                    let _ = engine.load_clap_fx(target, *runtime);
+                    // Any displaced or rejected ClapSlotRuntime is retired onto
+                    // `engine.retired_ring` for Core 0 off-RT deallocation.
+                    let _ = engine.load_clap_fx(target, runtime);
                 }
                 AudioControlMsg::RemoveClapFx { target } => {
-                    let _ = engine.remove_clap_fx(target);
+                    if let Some(removed) = engine.remove_clap_fx(target) {
+                        self.retire(RetiredControlPayload::ClapSlot(removed));
+                    }
                 }
                 AudioControlMsg::SyncTrackPattern {
                     rack,
@@ -1290,9 +1343,11 @@ impl AudioControlChannel {
                             event,
                         });
                     }
+                    self.retire(RetiredControlPayload::TrackSteps(steps));
                 }
                 AudioControlMsg::SyncArrangerSections { sections } => {
                     engine.sync_arranger_sections(&sections);
+                    self.retire(RetiredControlPayload::ArrangerSections(sections));
                 }
             }
         }
@@ -2664,7 +2719,7 @@ fn sync_fx_slot_diff(
                     if let Ok(plugin) = DynClapPlugin::open(&info.binary_path, info.plugin_index) {
                         ctrl_chan.push(AudioControlMsg::LoadClapFx {
                             target,
-                            runtime: Box::new(ClapSlotRuntime::new(Box::new(plugin))),
+                            runtime: ClapSlotRuntime::new(Box::new(plugin)),
                         });
                     }
                 }
@@ -4071,7 +4126,7 @@ fn execute_offline_render_inner(
             offline_render::OfflineRenderMode::PerRackStems(m)
         }
         RenderMode::TrackStems => offline_render::OfflineRenderMode::PerTrackStems {
-            rack: 0,
+            rack: model.focus().focused_rack.get(),
             track_mask: 0xFFFF,
         },
     };
@@ -4978,9 +5033,13 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
         [f32; BPM_BLOCK_DOWNSAMPLED_SAMPLES],
         BPM_ANALYSIS_RING_CHUNKS,
     >::new());
+    let audio_rt_latency_ring = Arc::new(RtRing::<u32, 1024>::new());
+    let audio_rt_max_us = Arc::new(AtomicU64::new(0));
     let core0_clap_pool = Arc::clone(&audio_clap_pool);
     let core0_retired_ring = Arc::clone(&audio_retired_ring);
     let core0_bpm_ring = Arc::clone(&audio_bpm_ring);
+    let core0_rt_latency_ring = Arc::clone(&audio_rt_latency_ring);
+    let core0_rt_max_us = Arc::clone(&audio_rt_max_us);
     let audio_blocks = Arc::clone(&audio_blocks_counter);
     let audio_xruns = Arc::clone(&alsa_xruns_counter);
     let audio_afs_over = Arc::clone(&afs_overload_flag);
@@ -5007,6 +5066,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
             let mut last_ping_reported: Option<Prophet6PingReport> = engine.prophet6.last_ping();
 
             while !audio_shutdown.load(Ordering::Acquire) {
+                let block_t0 = Instant::now();
                 audio_ctrl_rx.drain_into(&mut engine);
 
                 while let Some(cmd) = audio_ui_ring.try_pop() {
@@ -5079,6 +5139,9 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                         &mut p6_send_dither,
                     );
                 }
+                let block_us = block_t0.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+                audio_rt_max_us.fetch_max(u64::from(block_us), Ordering::Relaxed);
+                let _ = audio_rt_latency_ring.try_push(block_us);
 
                 // Write 3x playback streams (`ak4458` TDM16 + `ak4452` Phones `0p` + `ak4452` P6 Send `1p`).
                 let mut block_written_clean = false;
@@ -6049,6 +6112,8 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
     let mut frames_rendered = 0u32;
     let mut boot_display_hold_released = false;
     let mut last_app_status_write = Instant::now();
+    let mut rt_lat_window: Vec<u32> = Vec::with_capacity(1024);
+    let mut rt_lat_cursor: usize = 0;
     let mut resume_marked_healthy = false;
     let mut last_autosave_ms = 0u64;
     let mut last_health_poll_ms = 0u64;
@@ -6439,9 +6504,18 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
             }
         }
 
-        // Off-RT drains: retired objects, CLAP main-thread callbacks, BPM analysis.
+        // Off-RT drains: retired objects, control payloads, RT latency samples, CLAP callbacks, BPM.
         while let Some(obj) = core0_retired_ring.try_pop() {
             drop(obj);
+        }
+        let _ = audio_ctrl.drain_retired();
+        while let Some(us) = core0_rt_latency_ring.try_pop() {
+            if rt_lat_window.len() < 1024 {
+                rt_lat_window.push(us);
+            } else {
+                rt_lat_window[rt_lat_cursor] = us;
+                rt_lat_cursor = (rt_lat_cursor + 1) & 1023;
+            }
         }
         let _ = core0_clap_pool.pump_all_main_thread_callbacks();
         let _ = clap_gui_bridge.poll_frame();
@@ -6629,6 +6703,8 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
 
         if last_app_status_write.elapsed() >= Duration::from_secs(1) {
             last_app_status_write = Instant::now();
+            let rt_p99_us = compute_rt_p99_us(&rt_lat_window);
+            let rt_max_us = core0_rt_max_us.load(Ordering::Relaxed);
             let status_snap = AppStatusSnapshot {
                 app: "sp16live".to_owned(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -6641,8 +6717,8 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                     .load(Ordering::Relaxed)
                     .max(u64::from(latest_rt_tel.xrun_count)),
                 ssi_faults: 0,
-                rt_p99_us: 0,
-                rt_max_us: 0,
+                rt_p99_us,
+                rt_max_us,
                 rss_mib: u64::from(tel_agg.ram_used_mib),
                 budget_mib: 832,
                 soc_temp_c: f64::from(tel_agg.thermal_c),
@@ -6687,6 +6763,10 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
     }
     shutdown.store(true, Ordering::Release);
     let _ = audio_handle.join();
+    while let Some(obj) = core0_retired_ring.try_pop() {
+        drop(obj);
+    }
+    let _ = audio_ctrl.drain_retired();
     let _ = panel_handle.join();
     let _ = midi_handle.join();
     if let Some(h) = pdjl_handle {
@@ -12462,6 +12542,54 @@ mod pr33_regression_tests {
         assert!(existing_dst.is_dir());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cw1_d01_audio_control_drain_retires_all_heap_payloads_off_rt() {
+        let ctrl = AudioControlChannel::new();
+        let mut engine = AudioEngine::new();
+
+        // 1. Initial sample insert (no displacement yet) + replacement (displaces first -> retired).
+        ctrl.push(AudioControlMsg::InsertSample {
+            slot: 0,
+            buffer: SampleBuffer::from_stereo(&[0.25f32; 64], &[0.25f32; 64]),
+            assign_to: Some((RackId::ZERO, TrackId::ZERO)),
+            trigger_preview: false,
+        });
+        ctrl.push(AudioControlMsg::InsertSample {
+            slot: 0,
+            buffer: SampleBuffer::from_stereo(&[0.5f32; 64], &[0.5f32; 64]),
+            assign_to: None,
+            trigger_preview: false,
+        });
+
+        // 2. SyncTrackPattern retires its boxed 64-step slice instead of dropping on Core 3.
+        ctrl.push(AudioControlMsg::SyncTrackPattern {
+            rack: RackId::ZERO,
+            track: TrackId::ZERO,
+            length_steps: 16,
+            swing_pct: 50,
+            steps: Box::new([StepEvent::default(); 64]),
+        });
+
+        // 3. SyncArrangerSections retires its Vec<ArrangerRtSection> instead of dropping on Core 3.
+        ctrl.push(AudioControlMsg::SyncArrangerSections {
+            sections: vec![ArrangerRtSection::with_config(4, 1, 0xFFFF, [0; 16], None)],
+        });
+
+        ctrl.drain_into(&mut engine);
+
+        // All 3 heap-backed payloads must be sitting in the Core 0 retirement ring.
+        assert_eq!(ctrl.drain_retired(), 3);
+        assert_eq!(ctrl.drain_retired(), 0);
+    }
+
+    #[test]
+    fn cw1_d02_compute_rt_p99_us_nearest_rank() {
+        assert_eq!(compute_rt_p99_us(&[]), 0);
+        let samples: Vec<u32> = (1..=100).collect();
+        assert_eq!(compute_rt_p99_us(&samples), 99);
+        assert_eq!(compute_rt_p99_us(&[42]), 42);
     }
 }
 

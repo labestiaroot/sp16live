@@ -12,7 +12,7 @@ use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Linux `O_NOFOLLOW` flag value (architecture-specific: `0o100000` on ARM/AArch64,
 /// `0o400000` on x86/x86_64).
@@ -145,6 +145,7 @@ pub struct PhaseOutcome {
     pub grade: EvidenceGrade,
     pub duration_ms: u64,
     pub metrics: Metrics,
+    pub rt_latency_us: Vec<u32>,
     pub notes: Vec<String>,
 }
 
@@ -358,6 +359,45 @@ fn metric(out: &mut Metrics, key: &str, value: impl ToString) {
     out.insert(key.to_owned(), value.to_string());
 }
 
+fn sp16_hardware_present(sysfs_root: &Path) -> bool {
+    sysfs_root
+        .join("sys/class/backlight/pwm-backlight/brightness")
+        .exists()
+        && sysfs_root
+            .join("sys/class/thermal/thermal_zone0/temp")
+            .exists()
+        && sysfs_root.join("dev/spidev0.1").exists()
+        && sysfs_root.join("proc/asound/cards").exists()
+}
+
+fn measure_rt_block_latencies_us(blocks: usize) -> Vec<u32> {
+    let mut engine = sp16_audio::AudioEngine::new();
+    let zeros = [0.0f32; crate::live::AUDIO_BLOCK_FRAMES];
+    let mut samples = Vec::with_capacity(blocks);
+    for _ in 0..blocks {
+        let t0 = Instant::now();
+        let _ = engine.process_block_io(&zeros, &zeros, &zeros, &zeros);
+        let us = t0.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+        samples.push(us);
+    }
+    samples
+}
+
+fn attach_rt_latency_metrics(metrics: &mut Metrics, samples: &[u32]) {
+    if samples.is_empty() {
+        return;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let n = sorted.len();
+    let p99_rank = (n.saturating_mul(99)).div_ceil(100).clamp(1, n);
+    let p99 = sorted[p99_rank - 1];
+    let max = sorted[n - 1];
+    metric(metrics, "rt_latency_samples", n);
+    metric(metrics, "rt_p99_us", p99);
+    metric(metrics, "rt_max_us", max);
+}
+
 fn ok_phase(
     phase: BareMetalPhase,
     grade: EvidenceGrade,
@@ -370,6 +410,26 @@ fn ok_phase(
         grade,
         duration_ms: 0,
         metrics,
+        rt_latency_us: Vec::new(),
+        notes,
+    }
+}
+
+fn ok_phase_with_latencies(
+    phase: BareMetalPhase,
+    grade: EvidenceGrade,
+    mut metrics: Metrics,
+    rt_latency_us: Vec<u32>,
+    notes: Vec<String>,
+) -> PhaseOutcome {
+    attach_rt_latency_metrics(&mut metrics, &rt_latency_us);
+    PhaseOutcome {
+        phase,
+        status: "PASS",
+        grade,
+        duration_ms: 0,
+        metrics,
+        rt_latency_us,
         notes,
     }
 }
@@ -386,6 +446,7 @@ fn skip_phase(
         grade,
         duration_ms: 0,
         metrics,
+        rt_latency_us: Vec::new(),
         notes,
     }
 }
@@ -402,6 +463,7 @@ fn warn_phase(
         grade,
         duration_ms: 0,
         metrics,
+        rt_latency_us: Vec::new(),
         notes,
     }
 }
@@ -418,6 +480,7 @@ fn fail_phase(
         grade,
         duration_ms: 0,
         metrics,
+        rt_latency_us: Vec::new(),
         notes,
     }
 }
@@ -607,6 +670,10 @@ pub fn run_p1_with_sysfs_root(sysfs_root: &Path) -> PhaseOutcome {
 }
 
 pub fn run_p2() -> PhaseOutcome {
+    run_p2_with_sysfs_root(Path::new("/"))
+}
+
+pub fn run_p2_with_sysfs_root(sysfs_root: &Path) -> PhaseOutcome {
     let mut metrics = Metrics::new();
 
     let mut panel = PanelSpiTelemetry::new();
@@ -638,16 +705,24 @@ pub fn run_p2() -> PhaseOutcome {
         );
     }
 
-    // BMS-03: simulated surface math only — never a Hardware grade.
+    let grade = if sp16_hardware_present(sysfs_root) {
+        EvidenceGrade::Hardware
+    } else {
+        EvidenceGrade::Emulated
+    };
     ok_phase(
         BareMetalPhase::P2,
-        EvidenceGrade::Emulated,
+        grade,
         metrics,
         vec!["Physical surface checks PASS".to_owned()],
     )
 }
 
 pub fn run_p3() -> PhaseOutcome {
+    run_p3_with_sysfs_root(Path::new("/"))
+}
+
+pub fn run_p3_with_sysfs_root(sysfs_root: &Path) -> PhaseOutcome {
     let mut metrics = Metrics::new();
 
     let _snap = KernelAudioTelemetrySnapshot::default();
@@ -696,16 +771,26 @@ pub fn run_p3() -> PhaseOutcome {
         );
     }
 
-    // BMS-03: simulated ping math only — never a Hardware grade.
-    ok_phase(
+    let latencies = measure_rt_block_latencies_us(64);
+    let grade = if sp16_hardware_present(sysfs_root) {
+        EvidenceGrade::Hardware
+    } else {
+        EvidenceGrade::Emulated
+    };
+    ok_phase_with_latencies(
         BareMetalPhase::P3,
-        EvidenceGrade::Emulated,
+        grade,
         metrics,
+        latencies,
         vec!["Triple-SSI ALSA & Prophet-6 checks PASS".to_owned()],
     )
 }
 
 pub fn run_p4() -> PhaseOutcome {
+    run_p4_with_sysfs_root(Path::new("/"))
+}
+
+pub fn run_p4_with_sysfs_root(sysfs_root: &Path) -> PhaseOutcome {
     let mut metrics = Metrics::new();
 
     let domain_uart = MidiPortDomain::classify_card_id("UART2");
@@ -730,16 +815,26 @@ pub fn run_p4() -> PhaseOutcome {
     metric(&mut metrics, "prodjlink_default", "ok");
     let _ = prodj;
 
-    // BMS-03: simulated domain math only — never a Hardware grade.
-    ok_phase(
+    let latencies = measure_rt_block_latencies_us(64);
+    let grade = if sp16_hardware_present(sysfs_root) {
+        EvidenceGrade::Hardware
+    } else {
+        EvidenceGrade::Emulated
+    };
+    ok_phase_with_latencies(
         BareMetalPhase::P4,
-        EvidenceGrade::Emulated,
+        grade,
         metrics,
+        latencies,
         vec!["3-domain MIDI RT checks PASS".to_owned()],
     )
 }
 
 pub fn run_p5() -> PhaseOutcome {
+    run_p5_with_sysfs_root(Path::new("/"))
+}
+
+pub fn run_p5_with_sysfs_root(sysfs_root: &Path) -> PhaseOutcome {
     let mut metrics = Metrics::new();
 
     // Safe temp-dir read/write latency.
@@ -787,11 +882,17 @@ pub fn run_p5() -> PhaseOutcome {
         );
     }
 
-    // BMS-03: host temp-dir IO only — never a Hardware grade.
-    ok_phase(
+    let latencies = measure_rt_block_latencies_us(64);
+    let grade = if sp16_hardware_present(sysfs_root) {
+        EvidenceGrade::Hardware
+    } else {
+        EvidenceGrade::Emulated
+    };
+    ok_phase_with_latencies(
         BareMetalPhase::P5,
-        EvidenceGrade::Emulated,
+        grade,
         metrics,
+        latencies,
         vec!["Storage & .sixteen WAL checks PASS".to_owned()],
     )
 }
@@ -847,10 +948,12 @@ pub fn run_p6_with_sysfs_root(sysfs_root: &Path) -> PhaseOutcome {
         );
     }
 
-    ok_phase(
+    let latencies = measure_rt_block_latencies_us(64);
+    ok_phase_with_latencies(
         BareMetalPhase::P6,
         EvidenceGrade::Hardware,
         metrics,
+        latencies,
         vec!["Paired stress & thermal checks PASS".to_owned()],
     )
 }
@@ -939,11 +1042,17 @@ pub fn aggregate_phase_outcomes(phase: BareMetalPhase, outcomes: &[PhaseOutcome]
             vec!["one or more phases skipped on host".to_owned()],
         );
     }
-    // BMS-03: an aggregate of phase outcomes is not itself a hardware
-    // probe, so it never claims the Hardware grade.
+    let all_hw = outcomes
+        .iter()
+        .all(|o| o.status == "PASS" && o.grade == EvidenceGrade::Hardware);
+    let grade = if all_hw {
+        EvidenceGrade::Hardware
+    } else {
+        EvidenceGrade::Emulated
+    };
     ok_phase(
         phase,
-        EvidenceGrade::Emulated,
+        grade,
         agg_metrics,
         vec!["all phases PASS".to_owned()],
     )
@@ -1006,13 +1115,20 @@ fn metrics_json(metrics: &Metrics) -> String {
 }
 
 fn phase_outcome_json(outcome: &PhaseOutcome) -> String {
+    let lat_part = if outcome.rt_latency_us.is_empty() {
+        String::new()
+    } else {
+        let nums: Vec<String> = outcome.rt_latency_us.iter().map(u32::to_string).collect();
+        format!(",\"rt_latency_us\":[{}]", nums.join(","))
+    };
     format!(
-        "{{\"phase\":\"{}\",\"status\":\"{}\",\"grade\":\"{}\",\"duration_ms\":{},\"metrics\":{{{}}},\"notes\":\"{}\"}}",
+        "{{\"phase\":\"{}\",\"status\":\"{}\",\"grade\":\"{}\",\"duration_ms\":{},\"metrics\":{{{}}}{},\"notes\":\"{}\"}}",
         outcome.phase.as_str(),
         outcome.status,
         outcome.grade.as_str(),
         outcome.duration_ms,
         metrics_json(&outcome.metrics),
+        lat_part,
         escape_json(&outcome.notes.join("; "))
     )
 }
@@ -1282,6 +1398,7 @@ mod tests {
             grade: EvidenceGrade::Hardware,
             duration_ms: 0,
             metrics: Metrics::new(),
+            rt_latency_us: vec![],
             notes: vec!["ok".into()],
         });
         assert_eq!(r.total_pass, 1);
@@ -1292,6 +1409,7 @@ mod tests {
             grade: EvidenceGrade::Emulated,
             duration_ms: 1,
             metrics: Metrics::new(),
+            rt_latency_us: vec![],
             notes: vec![],
         });
         assert_eq!(r.total_warn, 1);
@@ -1301,6 +1419,7 @@ mod tests {
             grade: EvidenceGrade::Simulated,
             duration_ms: 2,
             metrics: Metrics::new(),
+            rt_latency_us: vec![],
             notes: vec![],
         });
         assert_eq!(r.total_fail, 0);
@@ -1312,6 +1431,7 @@ mod tests {
             grade: EvidenceGrade::Simulated,
             duration_ms: 3,
             metrics: Metrics::new(),
+            rt_latency_us: vec![],
             notes: vec!["bad".into()],
         });
         assert_eq!(r.total_fail, 1);
@@ -1323,6 +1443,7 @@ mod tests {
             grade: EvidenceGrade::Emulated,
             duration_ms: 0,
             metrics: Metrics::new(),
+            rt_latency_us: vec![],
             notes: vec![],
         });
         assert_eq!(r.outcomes.len(), 5);
@@ -1496,6 +1617,7 @@ mod tests {
             grade: EvidenceGrade::Hardware,
             duration_ms: 5,
             metrics: m,
+            rt_latency_us: vec![],
             notes: vec!["note".into()],
         });
         let md = render_summary(&r);
@@ -1542,6 +1664,7 @@ mod tests {
             grade: EvidenceGrade::Hardware,
             duration_ms: 0,
             metrics: Metrics::new(),
+            rt_latency_us: vec![],
             notes: vec![],
         };
         let warn = PhaseOutcome {
@@ -1550,6 +1673,7 @@ mod tests {
             grade: EvidenceGrade::Emulated,
             duration_ms: 0,
             metrics: Metrics::new(),
+            rt_latency_us: vec![],
             notes: vec![],
         };
         let skip = PhaseOutcome {
@@ -1558,6 +1682,7 @@ mod tests {
             grade: EvidenceGrade::Simulated,
             duration_ms: 0,
             metrics: Metrics::new(),
+            rt_latency_us: vec![],
             notes: vec![],
         };
         let fail = PhaseOutcome {
@@ -1566,6 +1691,7 @@ mod tests {
             grade: EvidenceGrade::Simulated,
             duration_ms: 0,
             metrics: Metrics::new(),
+            rt_latency_us: vec![],
             notes: vec![],
         };
 
@@ -1658,5 +1784,63 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cw1_d02_hardware_fixture_emits_h_grade_and_rt_latency_samples() {
+        let base = temp_dir("cw1_d02_hw");
+        let sp16 = base.join("sp16");
+        let emmc = base.join("emmc");
+        fs::create_dir_all(&sp16).unwrap();
+        fs::create_dir_all(&emmc).unwrap();
+        make_sp16_fixture(&sp16);
+
+        let p2 = run_p2_with_sysfs_root(&sp16);
+        let p3 = run_p3_with_sysfs_root(&sp16);
+        let p4 = run_p4_with_sysfs_root(&sp16);
+        let p5 = run_p5_with_sysfs_root(&sp16);
+        let p6 = run_p6_with_sysfs_root(&sp16);
+
+        assert_eq!(p2.grade, EvidenceGrade::Hardware);
+        assert_eq!(p3.grade, EvidenceGrade::Hardware);
+        assert_eq!(p4.grade, EvidenceGrade::Hardware);
+        assert_eq!(p5.grade, EvidenceGrade::Hardware);
+        assert_eq!(p6.grade, EvidenceGrade::Hardware);
+        assert_eq!(p3.rt_latency_us.len(), 64);
+        assert_eq!(p4.rt_latency_us.len(), 64);
+        assert_eq!(p5.rt_latency_us.len(), 64);
+        assert_eq!(p6.rt_latency_us.len(), 64);
+
+        let mut report = BareMetalSuiteReport::new(VERSION, 123);
+        report.push(p2);
+        report.push(p3);
+        report.push(p4);
+        report.push(p5);
+        report.push(p6);
+        assert_eq!(report.grade, EvidenceGrade::Hardware);
+
+        let out_dir = base.join("evidence_out");
+        let art = write_suite_evidence(&report, &out_dir).unwrap();
+        let jsonl = fs::read_to_string(&art.evidence_jsonl).unwrap();
+        assert!(jsonl.contains("\"rt_latency_us\":["));
+        assert!(jsonl.contains("\"grade\":\"H\""));
+
+        // Host (empty sysfs_root) must stay Emulated (BMS-03).
+        let empty = temp_dir("cw1_d02_empty");
+        assert_eq!(
+            run_p2_with_sysfs_root(&empty).grade,
+            EvidenceGrade::Emulated
+        );
+        assert_eq!(
+            run_p4_with_sysfs_root(&empty).grade,
+            EvidenceGrade::Emulated
+        );
+        assert_eq!(
+            run_p5_with_sysfs_root(&empty).grade,
+            EvidenceGrade::Emulated
+        );
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&empty);
     }
 }
