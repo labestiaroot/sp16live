@@ -698,6 +698,109 @@ fn copy_snapshot_to_stick_impl(src: &Path, stick_dir: &Path) -> io::Result<PathB
     Ok(dst)
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppStatusSnapshot {
+    pub app: String,
+    pub version: String,
+    pub unit: String,
+    pub screen: String,
+    pub render_backend: String,
+    pub audio_rate: u32,
+    pub audio_period: u32,
+    pub xruns: u64,
+    pub ssi_faults: u64,
+    pub rt_p99_us: u64,
+    pub rt_max_us: u64,
+    pub rss_mib: u64,
+    pub budget_mib: u64,
+    pub soc_temp_c: f64,
+    pub uptime_s: u64,
+}
+
+impl AppStatusSnapshot {
+    pub fn to_json(&self) -> String {
+        fn esc(s: &str) -> String {
+            let mut out = String::with_capacity(s.len());
+            for ch in s.chars() {
+                match ch {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => out.push(c),
+                }
+            }
+            out
+        }
+        let temp = if self.soc_temp_c.is_finite() {
+            format!("{:.1}", self.soc_temp_c)
+        } else {
+            "null".to_string()
+        };
+        format!(
+            "{{\"app\":\"{}\",\"version\":\"{}\",\"unit\":\"{}\",\"screen\":\"{}\",\"render_backend\":\"{}\",\"audio_rate\":{},\"audio_period\":{},\"xruns\":{},\"ssi_faults\":{},\"rt_p99_us\":{},\"rt_max_us\":{},\"rss_mib\":{},\"budget_mib\":{},\"soc_temp_c\":{},\"uptime_s\":{}}}",
+            esc(&self.app),
+            esc(&self.version),
+            esc(&self.unit),
+            esc(&self.screen),
+            esc(&self.render_backend),
+            self.audio_rate,
+            self.audio_period,
+            self.xruns,
+            self.ssi_faults,
+            self.rt_p99_us,
+            self.rt_max_us,
+            self.rss_mib,
+            self.budget_mib,
+            temp,
+            self.uptime_s,
+        )
+    }
+}
+
+pub fn write_app_status_json(path: &Path, snap: &AppStatusSnapshot) -> io::Result<()> {
+    let json = snap.to_json();
+    if json.len() > 65536 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "status json too large",
+        ));
+    }
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path"));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let mut tmp_os = path.as_os_str().to_owned();
+    tmp_os.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp_os);
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(dead_code)]
 pub fn read_proc_rss_kb() -> u64 {
     read_proc_rss_kb_impl()

@@ -915,6 +915,11 @@ pub fn hw_sleep_us(us: u32) -> Result<(), HalStatus> {
     HalStatus::from_raw(ffi::hw_sleep_us(us)).into_result()
 }
 
+/// Best-effort release of the kernel boot display hold (`boot_display_hold_ms=0`).
+pub fn release_boot_display_hold() -> Result<(), HalStatus> {
+    HalStatus::from_raw(ffi::release_boot_display_hold()).into_result()
+}
+
 /// Pure parser for Linux thermal sysfs strings, auto-scaling degrees C (`|v| < 1000`) to
 /// millidegrees C within `[-50_000, 150_000]`.
 pub fn hw_parse_thermal_millic_buf(text: &str) -> Result<i32, HalStatus> {

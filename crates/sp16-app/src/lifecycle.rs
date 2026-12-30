@@ -25,6 +25,98 @@ pub const EXPECTED_RED_09_TEARDOWN_ORDER: [&str; 5] = [
     "hw:ak4458audio,0p",
 ];
 
+/// Resolved `BOOT-CONTRACT v0.2` environment propagated by `sp16-app-init.sh`.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct BootContractEnv {
+    pub unit: String,
+    pub app_id: String,
+    pub app_dir: String,
+    pub stick: String,
+    pub home: String,
+    pub kernel: String,
+}
+
+impl BootContractEnv {
+    /// Reads and validates the boot contract environment, defaulting safely
+    /// (desktop / QEMU) when variables are absent or invalid.
+    pub fn from_env() -> Self {
+        let unit = std::env::var("BOOTMENU_UNIT")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "sp16live".to_owned());
+        let raw_app_id = std::env::var("BOOTMENU_APP_ID")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "sp16live".to_owned());
+        let app_id = if Self::valid_app_id(&raw_app_id) {
+            raw_app_id
+        } else {
+            "sp16live".to_owned()
+        };
+        let app_dir = std::env::var("BOOTMENU_APP_DIR")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| ".".to_owned());
+        let stick = std::env::var("BOOTMENU_STICK")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_default();
+        let home = std::env::var("HOME")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_default();
+        let kernel = std::env::var("BOOTMENU_KERNEL")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "6.12".to_owned());
+        Self {
+            unit,
+            app_id,
+            app_dir,
+            stick,
+            home,
+            kernel,
+        }
+    }
+
+    fn valid_app_id(value: &str) -> bool {
+        !value.is_empty()
+            && value.len() <= 32
+            && value
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    }
+
+    /// Resolves the canonical `bootmenu.next` target for a requested target.
+    /// `sp16-app-init.sh` passes `/run/sp16-next` into `bootmenu.next`; `"menu"`
+    /// returns to the menu cleanly.
+    pub fn resolve_next_target(requested: &str) -> &'static str {
+        match requested {
+            "menu" => "menu",
+            "poweroff" => "poweroff",
+            "sp16live" => "sp16live",
+            _ => "menu",
+        }
+    }
+
+    /// Resolves the primary data directory: `HOME` -> `BOOTMENU_STICK/sp16live`
+    /// -> fallback.
+    pub fn primary_data_dir(&self) -> std::path::PathBuf {
+        if !self.home.is_empty() {
+            std::path::PathBuf::from(&self.home)
+        } else if !self.stick.is_empty() {
+            std::path::PathBuf::from(&self.stick).join("sp16live")
+        } else {
+            std::path::PathBuf::from("./sp16live-data")
+        }
+    }
+
+    /// Alias for `primary_data_dir`.
+    pub fn data_dir(&self) -> std::path::PathBuf {
+        self.primary_data_dir()
+    }
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct CleanExitReport {
     pub hard_mute: bool,

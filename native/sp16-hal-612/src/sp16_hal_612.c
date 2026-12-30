@@ -339,6 +339,43 @@ static bool sp16_str_eq_ascii_ci_pair(const char *s, const char *prefix, const c
     return sp16_str_eq_ascii_ci(s, suffix);
 }
 
+bool sp16_hal_path_is_forbidden(const char *path)
+{
+    if (path == NULL) {
+        return false;
+    }
+    static const char *needle = "PIONEER DJ SAMPLER";
+    size_t nlen = 0u;
+    while (needle[nlen] != '\0') {
+        ++nlen;
+    }
+    size_t plen = strlen(path);
+    if (plen < nlen) {
+        return false;
+    }
+    for (size_t i = 0u; i + nlen <= plen; ++i) {
+        bool match = true;
+        for (size_t j = 0u; j < nlen; ++j) {
+            char pc = path[i + j];
+            char nc = needle[j];
+            if (pc >= 'a' && pc <= 'z') {
+                pc = (char)(pc - ('a' - 'A'));
+            }
+            if (nc >= 'a' && nc <= 'z') {
+                nc = (char)(nc - ('a' - 'A'));
+            }
+            if (pc != nc) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool sp16_hal_is_valid_backlight_path(const char *path)
 {
     if (path == NULL || path[0] != '/') {

@@ -43,8 +43,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::lamp_rules::{LampDynamicContext, LampRules};
 use crate::lifecycle::DEFAULT_NEXT_PATH;
 use crate::telemetry_log::{
-    TelemetryChannel, TelemetryKind, TelemetryRecord, TelemetryWriter, DEFAULT_MAX_FILES,
-    DEFAULT_MAX_FILE_BYTES,
+    write_app_status_json, AppStatusSnapshot, TelemetryChannel, TelemetryKind, TelemetryRecord,
+    TelemetryWriter, DEFAULT_MAX_FILES, DEFAULT_MAX_FILE_BYTES,
 };
 use crate::wav_kit::{
     load_audio_file_budgeted, load_starter_kit_and_samples, rescan_clap_plugins_with_quarantine,
@@ -85,9 +85,9 @@ use sp16_hal_sys::{
     crash_guard_install, crash_guard_register_fds, dac7811_lut_code, dac7811_slew_step,
     hw_backlight_set_step, hw_gpio_release_all, hw_gpio_set_limiter, hw_gpio_set_midi_pass,
     hw_read_thermal_millic, hw_read_usb_overcurrent, hw_rt_set_fifo, hw_sleep_us,
-    is_valid_next_target, rt_set_cpu_affinity, shutdown_clear, shutdown_requested,
-    sys_sched_set_other, sys_statvfs, validate_device_path, write_next_target, HalStatus, HwAlsa,
-    HwDac, HwDirtyRect, HwDisplay, HwPanel, HwStrip, HW_MAX_DIRTY_RECTS,
+    is_valid_next_target, release_boot_display_hold, rt_set_cpu_affinity, shutdown_clear,
+    shutdown_requested, sys_sched_set_other, sys_statvfs, validate_device_path, write_next_target,
+    HalStatus, HwAlsa, HwDac, HwDirtyRect, HwDisplay, HwPanel, HwStrip, HW_MAX_DIRTY_RECTS,
 };
 use sp16_model::{
     export_pioneer_prj, export_pioneer_sp16_zip, import_pioneer_prj_into, import_pioneer_sp16_zip,
@@ -5831,6 +5831,8 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
     let mut captures_written = 0usize;
     let mut captured_screens = [false; 4]; // Home, Mixer, TrackView, Arranger
     let mut frames_rendered = 0u32;
+    let mut boot_display_hold_released = false;
+    let mut last_app_status_write = Instant::now();
     let mut resume_marked_healthy = false;
     let mut last_autosave_ms = 0u64;
     let mut last_health_poll_ms = 0u64;
@@ -6402,6 +6404,33 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                     captures_written += 1;
                 }
             }
+        }
+
+        if !boot_display_hold_released {
+            let _ = release_boot_display_hold();
+            boot_display_hold_released = true;
+        }
+
+        if last_app_status_write.elapsed() >= Duration::from_secs(1) {
+            last_app_status_write = Instant::now();
+            let status_snap = AppStatusSnapshot {
+                app: "sp16live".to_owned(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                unit: std::env::var("BOOTMENU_UNIT").unwrap_or_default(),
+                screen: format!("{:?}", snap.active_screen),
+                render_backend: "gles2".to_owned(),
+                audio_rate: AUDIO_SAMPLE_RATE_HZ,
+                audio_period: AUDIO_BLOCK_FRAMES as u32,
+                xruns: u64::from(latest_rt_tel.xrun_count),
+                ssi_faults: 0,
+                rt_p99_us: 0,
+                rt_max_us: 0,
+                rss_mib: u64::from(tel_agg.ram_used_mib),
+                budget_mib: 832,
+                soc_temp_c: f64::from(tel_agg.thermal_c),
+                uptime_s: now_ms / 1000,
+            };
+            let _ = write_app_status_json(Path::new("/run/sp16-app-status.json"), &status_snap);
         }
 
         frames_rendered = frames_rendered.saturating_add(1);

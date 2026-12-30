@@ -214,6 +214,13 @@ chmod 0644 "${APP_DIR}/app.ini"
 install -m 0755 "${BUNDLE_SRC}/launch.sh" "${APP_DIR}/launch.sh"
 install -m 0644 "${BUNDLE_SRC}/alsa.conf" "${APP_DIR}/share/alsa/alsa.conf"
 
+if [ -f "${BUNDLE_SRC}/devaccess.conf.example" ]; then
+  install -m 0644 "${BUNDLE_SRC}/devaccess.conf.example" "${APP_DIR}/devaccess.conf.example"
+fi
+if [ -f "${BUNDLE_SRC}/splash.bmp" ]; then
+  install -m 0644 "${BUNDLE_SRC}/splash.bmp" "${APP_DIR}/splash.bmp"
+fi
+
 # Enforce pure LF line endings on staged text assets.
 for text_asset in "${APP_DIR}/app.ini" "${APP_DIR}/launch.sh" "${APP_DIR}/share/alsa/alsa.conf"; do
   if LC_ALL=C grep -q $'\r' "${text_asset}"; then

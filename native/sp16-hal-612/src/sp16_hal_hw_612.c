@@ -4552,3 +4552,25 @@ sp16_hal_status_t sp16_sys_usb_gadget_set_lun(
     return SP16_HAL_ERR_UNSUPPORTED;
 #endif
 }
+
+int sp16_hal_release_boot_display_hold(void)
+{
+#if defined(__linux__)
+    const char *path = "/sys/module/imx_ipu_v3/parameters/boot_display_hold_ms";
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            return 0;
+        }
+        return -1;
+    }
+    ssize_t written = write(fd, "0\n", 2);
+    close(fd);
+    if (written != 2) {
+        return -1;
+    }
+    return 0;
+#else
+    return 0;
+#endif
+}
