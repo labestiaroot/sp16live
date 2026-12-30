@@ -201,7 +201,9 @@ fn lifecycle_execute_clean_exit_writes_next_and_reports() {
     let report2 = execute_clean_exit("poweroff", next_str).unwrap();
     assert!(report2.hard_mute);
     assert!(report2.standby_ack);
-    assert_eq!(fs::read_to_string(&next).unwrap(), "poweroff\n");
+    // LIF-01: poweroff is never written to /run/sp16-next (init would
+    // treat the token as an app id); previous contents remain.
+    assert_eq!(fs::read_to_string(&next).unwrap(), "menu\n");
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -1156,7 +1158,8 @@ fn wave_h1_h4_boot_contract_status_json_and_gc320_cli() {
     let env = BootContractEnv::from_env();
     let _ = env.primary_data_dir();
     assert_eq!(BootContractEnv::resolve_next_target("menu"), "menu");
-    assert_eq!(BootContractEnv::resolve_next_target("poweroff"), "poweroff");
+    // LIF-01: "poweroff" must never be emitted as a /run/sp16-next token.
+    assert_eq!(BootContractEnv::resolve_next_target("poweroff"), "menu");
     assert_eq!(BootContractEnv::resolve_next_target("sp16live"), "sp16live");
     assert_eq!(BootContractEnv::resolve_next_target("bogus"), "menu");
     assert_eq!(BootContractEnv::resolve_next_target(""), "menu");
@@ -1510,7 +1513,8 @@ fn ola_d_app_lifecycle_boot_contract_env_parsing_coverage() {
 
     // resolve_next_target
     assert_eq!(BootContractEnv::resolve_next_target("menu"), "menu");
-    assert_eq!(BootContractEnv::resolve_next_target("poweroff"), "poweroff");
+    // LIF-01: "poweroff" must never be emitted as a /run/sp16-next token.
+    assert_eq!(BootContractEnv::resolve_next_target("poweroff"), "menu");
     assert_eq!(BootContractEnv::resolve_next_target("sp16live"), "sp16live");
     assert_eq!(BootContractEnv::resolve_next_target("bogus"), "menu");
 

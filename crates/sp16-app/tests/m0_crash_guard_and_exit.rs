@@ -115,7 +115,8 @@ fn boot_contract_exit_next_writes_atomic_menu_and_poweroff_and_rejects_forbidden
     assert!(stdout_menu.contains("standby_ack=false"));
     assert_eq!(fs::read_to_string(&next_path)?, "menu\n");
 
-    // 2. --exit-next poweroff -> writes "poweroff\n", hard_mute=true, standby_ack=true
+    // 2. --exit-next poweroff (LIF-01) -> never writes "poweroff" (init would treat it as an app id);
+    //    hard_mute=true, standby_ack=true, and /run/sp16-next safely stays "menu\n".
     let out_poweroff = Command::new(BIN_PATH)
         .arg("--exit-next")
         .arg("poweroff")
@@ -126,7 +127,7 @@ fn boot_contract_exit_next_writes_atomic_menu_and_poweroff_and_rejects_forbidden
     let stdout_poweroff = String::from_utf8_lossy(&out_poweroff.stdout);
     assert!(stdout_poweroff.contains("hard_mute=true"));
     assert!(stdout_poweroff.contains("standby_ack=true"));
-    assert_eq!(fs::read_to_string(&next_path)?, "poweroff\n");
+    assert_eq!(fs::read_to_string(&next_path)?, "menu\n");
 
     // Verify no leftover temp files in directory.
     let names: Vec<String> = fs::read_dir(&dir)?

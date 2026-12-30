@@ -139,6 +139,8 @@ pub struct BareMetalSuiteReport {
     pub total_pass: usize,
     pub total_warn: usize,
     pub total_fail: usize,
+    /// BMS-01: number of `SKIP_HOST` outcomes (never silently dropped).
+    pub total_skip: usize,
     pub grade: EvidenceGrade,
     pub overall_grade: EvidenceGrade,
 }
@@ -155,6 +157,7 @@ impl BareMetalSuiteReport {
             total_pass: 0,
             total_warn: 0,
             total_fail: 0,
+            total_skip: 0,
             grade: EvidenceGrade::Simulated,
             overall_grade: EvidenceGrade::Simulated,
         }
@@ -165,6 +168,8 @@ impl BareMetalSuiteReport {
             "PASS" => self.total_pass = self.total_pass.saturating_add(1),
             "WARN" => self.total_warn = self.total_warn.saturating_add(1),
             "FAIL" => self.total_fail = self.total_fail.saturating_add(1),
+            // BMS-01: SKIP_HOST outcomes are counted, never silently dropped.
+            "SKIP_HOST" => self.total_skip = self.total_skip.saturating_add(1),
             _ => {}
         }
         self.outcomes.push(outcome.clone());
@@ -175,9 +180,18 @@ impl BareMetalSuiteReport {
     }
 
     fn recompute_grade(&mut self) {
+        // BMS-03: `Hardware` only when every recorded outcome is a PASS
+        // backed by a real hardware probe (no skips, no simulated grades).
+        let all_hardware_pass = self.total_skip == 0
+            && self.total_warn == 0
+            && !self.outcomes.is_empty()
+            && self
+                .outcomes
+                .iter()
+                .all(|o| o.status == "PASS" && o.grade == EvidenceGrade::Hardware);
         let grade = if self.total_fail > 0 {
             EvidenceGrade::Simulated
-        } else if self.total_pass > 0 {
+        } else if all_hardware_pass {
             EvidenceGrade::Hardware
         } else {
             EvidenceGrade::Emulated
@@ -333,10 +347,11 @@ fn fail_phase(
 }
 
 pub fn run_p0() -> PhaseOutcome {
-    run_p0_with_roots(
+    run_p0_with_sysfs_root(
         &BootContractEnv::from_env(),
         Path::new("/mnt/sp16"),
         Path::new("/mnt/emmc"),
+        Path::new("/"),
     )
 }
 
@@ -344,6 +359,20 @@ pub fn run_p0_with_roots(
     env: &BootContractEnv,
     sp16_root: &Path,
     emmc_root: &Path,
+) -> PhaseOutcome {
+    run_p0_with_sysfs_root(env, sp16_root, emmc_root, sp16_root)
+}
+
+/// BMS-02/BMS-03: `sysfs_root` is the filesystem root that contains
+/// `sys/`, `dev/` and `proc/` (`"/"` on real hardware, a fixture root in
+/// tests). It is passed verbatim to [`BoardHealth612::probe_from_roots`],
+/// whose helpers join `"sys/..."` themselves — joining `"sys"` here too
+/// would double-join to `.../sys/sys/...` and probe nothing.
+pub fn run_p0_with_sysfs_root(
+    env: &BootContractEnv,
+    sp16_root: &Path,
+    emmc_root: &Path,
+    sysfs_root: &Path,
 ) -> PhaseOutcome {
     let mut metrics = Metrics::new();
     metric(&mut metrics, "boot_contract_unit", &env.unit);
@@ -378,27 +407,47 @@ pub fn run_p0_with_roots(
         );
     }
 
-    if !sp16_root.exists() || !emmc_root.exists() {
+    // BMS-03: real SP-16 hardware nodes must be present under the
+    // configured sysfs root; on host/QEMU they are absent -> SKIP_HOST
+    // with an emulated grade, never a fabricated Hardware PASS.
+    let backlight_root = sysfs_root.join("sys/class/backlight/pwm-backlight");
+    let thermal_path = sysfs_root.join("sys/class/thermal/thermal_zone0/temp");
+    let spidev_present = sysfs_root.join("dev/spidev0.1").exists();
+    let asound_present = sysfs_root.join("proc/asound/cards").exists();
+    let hardware_present = sp16_root.exists()
+        && emmc_root.exists()
+        && backlight_root.join("brightness").exists()
+        && thermal_path.exists()
+        && spidev_present
+        && asound_present;
+    metric(&mut metrics, "spidev_present", spidev_present);
+    metric(&mut metrics, "asound_cards_present", asound_present);
+    metric(&mut metrics, "hardware_nodes_present", hardware_present);
+    if !hardware_present {
         return skip_phase(
             BareMetalPhase::P0,
-            EvidenceGrade::Simulated,
+            EvidenceGrade::Emulated,
             metrics,
-            vec!["host: /mnt/sp16 or /mnt/emmc missing (SKIP_HOST)".to_owned()],
+            vec!["host: real SP-16 hardware nodes absent under sysfs root (SKIP_HOST)".to_owned()],
         );
     }
 
-    // BoardHealth probe (best-effort).
-    let backlight_root = sp16_root.join("sys/class/backlight/pwm-backlight");
-    let thermal_path = sp16_root.join("sys/class/thermal/thermal_zone0/temp");
-    let sys_root = sp16_root.join("sys");
+    // BoardHealth probe. BMS-02: pass `sysfs_root` verbatim (helpers join
+    // `"sys/..."` themselves); never double-join `"sys"`.
     let bh = BoardHealth612::probe_from_roots(
         &backlight_root,
         &thermal_path,
-        &sys_root,
+        sysfs_root,
         ProDjLinkMetrics::default(),
         0,
     );
     metric(&mut metrics, "board_health_ok", bh.is_ok());
+    if let Ok(health) = &bh {
+        metric(&mut metrics, "thermal_available", health.thermal_available);
+        metric(&mut metrics, "thermal_c", health.thermal_c);
+        metric(&mut metrics, "cpufreq_off", health.cpufreq_off);
+        metric(&mut metrics, "cpuidle_off", health.cpuidle_off);
+    }
 
     ok_phase(
         BareMetalPhase::P0,
@@ -409,6 +458,13 @@ pub fn run_p0_with_roots(
 }
 
 pub fn run_p1() -> PhaseOutcome {
+    run_p1_with_sysfs_root(Path::new("/"))
+}
+
+/// BMS-03: reads the real `pwm-backlight` brightness under `sysfs_root`
+/// (`"/"` on hardware, a fixture root in tests) instead of the previous
+/// tautological constant check. Absent nodes -> `SKIP_HOST`/Emulated.
+pub fn run_p1_with_sysfs_root(sysfs_root: &Path) -> PhaseOutcome {
     let mut metrics = Metrics::new();
     let backend = RenderBackend::parse("auto");
     metric(&mut metrics, "render_backend_auto", backend.is_some());
@@ -421,16 +477,42 @@ pub fn run_p1() -> PhaseOutcome {
     let pu_available = pu.as_ref().map(|p| p.available).unwrap_or(false);
     metric(&mut metrics, "pu_stats_available", pu_available);
 
-    // Backlight calibrated steps check.
-    let steps_ok = [0x13u8, 0x2C, 0x5B, 0x9E, 0xF8]
-        .iter()
-        .enumerate()
-        .all(|(i, v)| {
-            // best-effort: ensure mapping non-zero
-            i < 5 || *v == 0xF8
-        });
+    // Real sysfs backlight read: brightness must map onto a calibrated
+    // step (or a direct 0..=5 step when max_brightness == 5).
+    let backlight_root = sysfs_root.join("sys/class/backlight/pwm-backlight");
+    let (steps_ok, backlight_step) = match fs::read_to_string(backlight_root.join("max_brightness"))
+    {
+        Ok(raw_max) => {
+            let max_brightness: u32 = raw_max.trim().parse().unwrap_or(0);
+            match BoardHealth612::read_backlight_step_from_sysfs(&backlight_root, max_brightness) {
+                Ok(step) => {
+                    let mapped = BoardHealth612::map_backlight_step(step, max_brightness);
+                    let valid = if max_brightness == 5 {
+                        step <= 5
+                    } else {
+                        [0x13u8, 0x2C, 0x5B, 0x9E, 0xF8].contains(&mapped) || mapped == 0
+                    };
+                    (valid, Some((step, mapped)))
+                }
+                Err(_) => (false, None),
+            }
+        }
+        Err(_) => (false, None),
+    };
     metric(&mut metrics, "backlight_steps_ok", steps_ok);
+    if let Some((step, mapped)) = backlight_step {
+        metric(&mut metrics, "backlight_step", step);
+        metric(&mut metrics, "backlight_sysfs_value", mapped);
+    }
 
+    if !steps_ok {
+        return skip_phase(
+            BareMetalPhase::P1,
+            EvidenceGrade::Emulated,
+            metrics,
+            vec!["host: pwm-backlight sysfs absent/unreadable (SKIP_HOST)".to_owned()],
+        );
+    }
     if pu.is_err() {
         return skip_phase(
             BareMetalPhase::P1,
@@ -480,9 +562,10 @@ pub fn run_p2() -> PhaseOutcome {
         );
     }
 
+    // BMS-03: simulated surface math only — never a Hardware grade.
     ok_phase(
         BareMetalPhase::P2,
-        EvidenceGrade::Hardware,
+        EvidenceGrade::Emulated,
         metrics,
         vec!["Physical surface checks PASS".to_owned()],
     )
@@ -537,9 +620,10 @@ pub fn run_p3() -> PhaseOutcome {
         );
     }
 
+    // BMS-03: simulated ping math only — never a Hardware grade.
     ok_phase(
         BareMetalPhase::P3,
-        EvidenceGrade::Hardware,
+        EvidenceGrade::Emulated,
         metrics,
         vec!["Triple-SSI ALSA & Prophet-6 checks PASS".to_owned()],
     )
@@ -570,9 +654,10 @@ pub fn run_p4() -> PhaseOutcome {
     metric(&mut metrics, "prodjlink_default", "ok");
     let _ = prodj;
 
+    // BMS-03: simulated domain math only — never a Hardware grade.
     ok_phase(
         BareMetalPhase::P4,
-        EvidenceGrade::Hardware,
+        EvidenceGrade::Emulated,
         metrics,
         vec!["3-domain MIDI RT checks PASS".to_owned()],
     )
@@ -626,35 +711,41 @@ pub fn run_p5() -> PhaseOutcome {
         );
     }
 
+    // BMS-03: host temp-dir IO only — never a Hardware grade.
     ok_phase(
         BareMetalPhase::P5,
-        EvidenceGrade::Hardware,
+        EvidenceGrade::Emulated,
         metrics,
         vec!["Storage & .sixteen WAL checks PASS".to_owned()],
     )
 }
 
 pub fn run_p6() -> PhaseOutcome {
+    run_p6_with_sysfs_root(Path::new("/"))
+}
+
+/// BMS-03: real sysfs reads under `sysfs_root` — thermal_zone0 temp,
+/// cpufreq/cpuidle OFF state via [`BoardHealth612`] helpers — instead of
+/// the previous hardcoded `cpufreq_off = false`. Absent thermal sysfs
+/// (host/QEMU) -> `SKIP_HOST`/Emulated, never a fabricated Hardware PASS.
+pub fn run_p6_with_sysfs_root(sysfs_root: &Path) -> PhaseOutcome {
     let mut metrics = Metrics::new();
 
-    // Thermal check: best-effort read from sysfs.
-    let thermal_path = Path::new("/sys/class/thermal/thermal_zone0/temp");
-    let thermal_c = if thermal_path.exists() {
-        fs::read_to_string(thermal_path)
-            .ok()
-            .and_then(|s| s.trim().parse::<i64>().ok())
-            .map(|mc| mc as f32 / 1000.0)
-            .unwrap_or(0.0)
-    } else {
-        0.0
+    let thermal_path = sysfs_root.join("sys/class/thermal/thermal_zone0/temp");
+    let thermal_read = BoardHealth612::read_thermal_millicelsius(&thermal_path);
+    let (thermal_c, thermal_available) = match thermal_read {
+        // THM-01: 6.12 mainline offset is 0.0 (no double-added +4.3).
+        Ok(millic) => (BoardHealth612::evaluate_thermal(millic, 0.0).0, true),
+        Err(_) => (0.0, false),
     };
     metric(&mut metrics, "thermal_c", thermal_c);
-    let thermal_ok = thermal_c == 0.0 || thermal_c < THERMAL_THROTTLE_C;
+    metric(&mut metrics, "thermal_available", thermal_available);
+    let thermal_ok = thermal_available && thermal_c < THERMAL_THROTTLE_C;
     metric(&mut metrics, "thermal_ok", thermal_ok);
 
-    // cpufreq/cpuidle OFF check: host default false.
-    let cpufreq_off = false;
-    let cpuidle_off = false;
+    // Real cpufreq/cpuidle reads (helpers join "sys/..." under the root).
+    let cpufreq_off = BoardHealth612::is_cpufreq_off(sysfs_root).unwrap_or(false);
+    let cpuidle_off = BoardHealth612::is_cpuidle_off(sysfs_root).unwrap_or(false);
     metric(&mut metrics, "cpufreq_off", cpufreq_off);
     metric(&mut metrics, "cpuidle_off", cpuidle_off);
 
@@ -662,7 +753,7 @@ pub fn run_p6() -> PhaseOutcome {
     metric(&mut metrics, "fatal_safety_violations", 0u64);
     metric(&mut metrics, "tracing_off", true);
 
-    if thermal_c >= THERMAL_THROTTLE_C {
+    if thermal_available && thermal_c >= THERMAL_THROTTLE_C {
         return fail_phase(
             BareMetalPhase::P6,
             EvidenceGrade::Simulated,
@@ -671,10 +762,10 @@ pub fn run_p6() -> PhaseOutcome {
         );
     }
 
-    if thermal_c == 0.0 {
+    if !thermal_available {
         return skip_phase(
             BareMetalPhase::P6,
-            EvidenceGrade::Simulated,
+            EvidenceGrade::Emulated,
             metrics,
             vec!["host: thermal sysfs unavailable (SKIP_HOST)".to_owned()],
         );
@@ -772,9 +863,11 @@ pub fn aggregate_phase_outcomes(phase: BareMetalPhase, outcomes: &[PhaseOutcome]
             vec!["one or more phases skipped on host".to_owned()],
         );
     }
+    // BMS-03: an aggregate of phase outcomes is not itself a hardware
+    // probe, so it never claims the Hardware grade.
     ok_phase(
         phase,
-        EvidenceGrade::Hardware,
+        EvidenceGrade::Emulated,
         agg_metrics,
         vec!["all phases PASS".to_owned()],
     )
@@ -850,12 +943,14 @@ fn phase_outcome_json(outcome: &PhaseOutcome) -> String {
 
 fn summary_json(report: &BareMetalSuiteReport) -> String {
     format!(
-        "{{\"summary\":true,\"sp16live_version\":\"{}\",\"timestamp_unix_s\":{},\"total_pass\":{},\"total_warn\":{},\"total_fail\":{},\"grade\":\"{}\"}}",
+        "{{\"summary\":true,\"sp16live_version\":\"{}\",\"timestamp_unix_s\":{},\"total_pass\":{},\"total_warn\":{},\"total_fail\":{},\"total_skip\":{},\"skip\":{},\"grade\":\"{}\"}}",
         escape_json(&report.sp16live_version),
         report.timestamp_unix_s,
         report.total_pass,
         report.total_warn,
         report.total_fail,
+        report.total_skip,
+        report.total_skip,
         report.grade.as_str()
     )
 }
@@ -866,9 +961,10 @@ fn render_summary(report: &BareMetalSuiteReport) -> String {
     md.push_str(&format!("- Version: {}\n", report.sp16live_version));
     md.push_str(&format!("- Timestamp: {} s\n", report.timestamp_unix_s));
     md.push_str(&format!(
-        "- Totals: PASS={} WARN={} FAIL={}\n",
-        report.total_pass, report.total_warn, report.total_fail
+        "- Totals: PASS={} WARN={} FAIL={} SKIP={}\n",
+        report.total_pass, report.total_warn, report.total_fail, report.total_skip
     ));
+    md.push_str(&format!("- Skip: {}\n", report.total_skip));
     md.push_str(&format!("- Grade: {}\n\n", report.grade.as_str()));
     md.push_str("| Phase | Status | Grade | Notes |\n");
     md.push_str("|---|---|---|---|\n");
@@ -1106,6 +1202,8 @@ mod tests {
             notes: vec![],
         });
         assert_eq!(r.total_fail, 0);
+        // BMS-01: SKIP_HOST is counted in total_skip, never dropped.
+        assert_eq!(r.total_skip, 1);
         r.push(PhaseOutcome {
             phase: BareMetalPhase::P3,
             status: "FAIL",
@@ -1128,6 +1226,37 @@ mod tests {
         assert_eq!(r.outcomes.len(), 5);
     }
 
+    fn write_fixture_file(path: &Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+    }
+
+    /// Builds a full fake SP-16 sysfs tree under `sp16` (BMS-02/BMS-03):
+    /// backlight, thermal, cpufreq (performance governor active),
+    /// spidev and ALSA cards nodes.
+    fn make_sp16_fixture(sp16: &Path) {
+        write_fixture_file(
+            &sp16.join("sys/class/backlight/pwm-backlight/brightness"),
+            "91\n",
+        );
+        write_fixture_file(
+            &sp16.join("sys/class/backlight/pwm-backlight/max_brightness"),
+            "255\n",
+        );
+        write_fixture_file(
+            &sp16.join("sys/class/thermal/thermal_zone0/temp"),
+            "60000\n",
+        );
+        write_fixture_file(
+            &sp16.join("sys/devices/system/cpu/cpufreq/policy0/scaling_governor"),
+            "performance\n",
+        );
+        write_fixture_file(&sp16.join("dev/spidev0.1"), "");
+        write_fixture_file(&sp16.join("proc/asound/cards"), "0 [ak4458audio]\n");
+    }
+
     #[test]
     fn run_p0_with_existing_roots_passes() {
         let base = temp_dir("roots");
@@ -1135,10 +1264,75 @@ mod tests {
         let emmc = base.join("emmc");
         fs::create_dir_all(&sp16).unwrap();
         fs::create_dir_all(&emmc).unwrap();
+        make_sp16_fixture(&sp16);
         let env = BootContractEnv::from_env();
         let out = run_p0_with_roots(&env, &sp16, &emmc);
         assert_eq!(out.status, "PASS");
         assert_eq!(out.phase, BareMetalPhase::P0);
+        assert_eq!(out.grade, EvidenceGrade::Hardware);
+        // BMS-02: sys_root is not double-joined — the performance governor
+        // under sysfs_root/sys/... is seen (doubled path would report off).
+        assert_eq!(out.metrics.get("cpufreq_off"), Some(&"false".to_owned()));
+        assert_eq!(
+            out.metrics.get("thermal_available"),
+            Some(&"true".to_owned())
+        );
+        assert_eq!(
+            out.metrics.get("hardware_nodes_present"),
+            Some(&"true".to_owned())
+        );
+    }
+
+    #[test]
+    fn run_p0_without_hardware_nodes_skips_host() {
+        // BMS-03: existing-but-empty roots have no real hardware nodes.
+        let base = temp_dir("roots_skip");
+        let sp16 = base.join("sp16");
+        let emmc = base.join("emmc");
+        fs::create_dir_all(&sp16).unwrap();
+        fs::create_dir_all(&emmc).unwrap();
+        let env = BootContractEnv::from_env();
+        let out = run_p0_with_roots(&env, &sp16, &emmc);
+        assert_eq!(out.status, "SKIP_HOST");
+        assert_eq!(out.grade, EvidenceGrade::Emulated);
+    }
+
+    #[test]
+    fn sysfs_fixture_vs_host_skip_p1_p6() {
+        // Host (empty root): both phases skip with emulated grade.
+        let empty = temp_dir("sysfs_empty");
+        let p1_host = run_p1_with_sysfs_root(&empty);
+        assert_eq!(p1_host.status, "SKIP_HOST");
+        assert_eq!(p1_host.grade, EvidenceGrade::Emulated);
+        let p6_host = run_p6_with_sysfs_root(&empty);
+        assert_eq!(p6_host.status, "SKIP_HOST");
+        assert_eq!(p6_host.grade, EvidenceGrade::Emulated);
+
+        // Fixture root with real sysfs files: backlight step is read for
+        // real (91/255 -> step 3) and thermal/cpufreq come from the tree.
+        let root = temp_dir("sysfs_fixture");
+        make_sp16_fixture(&root);
+        let p1 = run_p1_with_sysfs_root(&root);
+        assert_eq!(
+            p1.metrics.get("backlight_steps_ok"),
+            Some(&"true".to_owned())
+        );
+        assert_eq!(p1.metrics.get("backlight_step"), Some(&"3".to_owned()));
+        assert_eq!(
+            p1.metrics.get("backlight_sysfs_value"),
+            Some(&"91".to_owned())
+        );
+        // PU stats are still unavailable in the fixture -> SKIP_HOST/EMU.
+        assert_eq!(p1.status, "SKIP_HOST");
+
+        let p6 = run_p6_with_sysfs_root(&root);
+        assert_eq!(p6.status, "PASS");
+        assert_eq!(p6.grade, EvidenceGrade::Hardware);
+        assert_eq!(
+            p6.metrics.get("thermal_available"),
+            Some(&"true".to_owned())
+        );
+        assert_eq!(p6.metrics.get("cpufreq_off"), Some(&"false".to_owned()));
     }
 
     #[test]
@@ -1207,6 +1401,27 @@ mod tests {
         assert!(md.contains("P1"));
         let j = summary_json(&r);
         assert!(j.contains("\"summary\":true"));
+        assert!(j.contains("\"total_skip\":0"));
+        assert!(j.contains("\"skip\":0"));
+        // BMS-01: a SKIP_HOST outcome increments total_skip everywhere.
+        r.push(skip_phase(
+            BareMetalPhase::P2,
+            EvidenceGrade::Emulated,
+            Metrics::new(),
+            vec![],
+        ));
+        assert_eq!(r.total_skip, 1);
+        let j2 = summary_json(&r);
+        assert!(j2.contains("\"total_skip\":1"));
+        assert!(j2.contains("\"skip\":1"));
+        let md2 = render_summary(&r);
+        assert!(md2.contains("SKIP=1"));
+        // evidence.jsonl carries the skip total in its summary line too.
+        let dir = temp_dir("skip_evidence");
+        let artifacts = write_suite_evidence(&r, &dir).unwrap();
+        let jsonl = fs::read_to_string(&artifacts.evidence_jsonl).unwrap();
+        assert!(jsonl.contains("\"total_skip\":1"));
+        assert!(jsonl.contains("SKIP_HOST"));
     }
 
     #[test]

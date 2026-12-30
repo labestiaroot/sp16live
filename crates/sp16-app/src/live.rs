@@ -3044,6 +3044,9 @@ fn rawmidi_port_domain(path: &Path) -> sp16_core::midi::MidiPortDomain {
 }
 
 /// Returns `true` for RawMIDI errors that indicate a device disconnect / shutdown.
+/// Retained for classification/tests; the MIDI-01 hotplug path now marks
+/// a port dead on *any* non-`WouldBlock`/non-`Interrupted` error.
+#[allow(dead_code)]
 fn rawmidi_disconnect_error(err: &std::io::Error) -> bool {
     if err.kind() == ErrorKind::BrokenPipe {
         return true;
@@ -5133,11 +5136,16 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                             );
                         }
                     }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                    Err(e) if rawmidi_disconnect_error(&e) => {
+                    Err(e)
+                        if e.kind() == ErrorKind::WouldBlock
+                            || e.kind() == ErrorKind::Interrupted => {}
+                    Err(_) => {
+                        // MIDI-01: any other read error means the port is
+                        // dead/disconnected — drop it (closing the FD) and
+                        // let the hotplug rescan reopen it, instead of
+                        // silently keeping a stale FD on Core 2.
                         port.dead = true;
                     }
-                    Err(_) => {}
                 }
             }
             let had_dead = midi_ports.iter().any(|p| p.dead);
@@ -5180,7 +5188,12 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                             };
                         if tx_enabled {
                             if let Err(e) = port.file.write(&bytes[..len]) {
-                                if rawmidi_disconnect_error(&e) {
+                                // MIDI-01: any non-transient write error
+                                // marks the port dead so it is dropped
+                                // (FD closed) and rescanned on hot-plug.
+                                if e.kind() != ErrorKind::WouldBlock
+                                    && e.kind() != ErrorKind::Interrupted
+                                {
                                     port.dead = true;
                                 }
                             }
@@ -6566,7 +6579,10 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
     drop(hw_display);
 
     if let Some(target) = pending_exit_target {
-        if is_valid_next_target(target) {
+        // LIF-01: never write "poweroff" to /run/sp16-next — init's
+        // sp16_valid_next would treat it as an app id. The TX[103]
+        // standby frame above already signals clean shutdown.
+        if target != "poweroff" && is_valid_next_target(target) {
             write_next_target(&opts.next_path, target)
                 .map_err(|e| format!("failed to write next target '{target}': {e:?}"))?;
         }

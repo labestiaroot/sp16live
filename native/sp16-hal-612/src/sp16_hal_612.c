@@ -350,12 +350,45 @@ bool sp16_hal_path_is_forbidden(const char *path)
     if (path == NULL) {
         return false;
     }
+
+    /* FAT32 8.3 short filename for "PIONEER" directory. */
+    static const char *needle_sfn = "PIONE~1";
+    size_t slen = 0u;
+    while (needle_sfn[slen] != '\0') {
+        ++slen;
+    }
+    size_t plen = strlen(path);
+    for (size_t i = 0u; plen >= slen && i + slen <= plen; ++i) {
+        bool match = true;
+        for (size_t j = 0u; j < slen; ++j) {
+            char pc = path[i + j];
+            char nc = needle_sfn[j];
+            if (pc >= 'a' && pc <= 'z') {
+                pc = (char)(pc - ('a' - 'A'));
+            }
+            if (nc >= 'a' && nc <= 'z') {
+                nc = (char)(nc - ('a' - 'A'));
+            }
+            if (pc != nc) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return true;
+        }
+    }
+
+    /* Reject /mnt/emmc paths containing ".." traversal components. */
+    if (strstr(path, "/mnt/emmc") != NULL && strstr(path, "..") != NULL) {
+        return true;
+    }
+
     static const char *needle = "PIONEER DJ SAMPLER";
     size_t nlen = 0u;
     while (needle[nlen] != '\0') {
         ++nlen;
     }
-    size_t plen = strlen(path);
     if (plen < nlen) {
         return false;
     }

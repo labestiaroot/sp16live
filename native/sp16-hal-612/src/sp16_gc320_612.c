@@ -42,10 +42,10 @@
 #define DRM_ETNAVIV_GEM_NEW 0x02
 #endif
 #ifndef DRM_ETNAVIV_GEM_SUBMIT
-#define DRM_ETNAVIV_GEM_SUBMIT 0x04
+#define DRM_ETNAVIV_GEM_SUBMIT 0x06
 #endif
 #ifndef DRM_ETNAVIV_WAIT_FENCE
-#define DRM_ETNAVIV_WAIT_FENCE 0x05
+#define DRM_ETNAVIV_WAIT_FENCE 0x07
 #endif
 #ifndef DRM_ETNAVIV_GEM_CPU_PREP
 #define DRM_ETNAVIV_GEM_CPU_PREP 0x01
@@ -95,15 +95,15 @@ struct drm_etnaviv_gem_submit_reloc {
     uint32_t reloc_idx;
     uint64_t reloc_offset;
     uint32_t flags;
-    uint32_t rsvd;
 };
-struct drm_etnaviv_gem_submit_pmrs {
+struct drm_etnaviv_gem_submit_pmr {
     uint32_t flags;
+    uint8_t domain;
+    uint8_t pad;
+    uint16_t signal;
     uint32_t sequence;
+    uint32_t read_offset;
     uint32_t read_idx;
-    uint32_t read_count;
-    uint32_t write_idx;
-    uint32_t write_count;
 };
 struct drm_etnaviv_gem_submit {
     uint32_t fence;
@@ -116,32 +116,45 @@ struct drm_etnaviv_gem_submit {
     uint64_t relocs;
     uint64_t stream;
     uint32_t flags;
-    int32_t out_fence;
+    int32_t fence_fd;
     uint64_t pmrs;
-    uint64_t in_fence_fd;
+    uint32_t nr_pmrs;
+    uint32_t pad;
 };
-#define DRM_IOCTL_ETNAVIV_GEM_SUBMIT \
+#define DRM_IOCTL_ETNAVIV_GEM_SUBMIT \\
     DRM_IOWR(DRM_COMMAND_BASE + DRM_ETNAVIV_GEM_SUBMIT, struct drm_etnaviv_gem_submit)
 #endif
 
 #ifndef DRM_IOCTL_ETNAVIV_WAIT_FENCE
+struct drm_etnaviv_timespec {
+    int64_t tv_sec;
+    int64_t tv_nsec;
+};
 struct drm_etnaviv_wait_fence {
     uint32_t pipe;
     uint32_t fence;
-    int32_t timeout;
     uint32_t flags;
+    uint32_t pad;
+    struct drm_etnaviv_timespec timeout;
 };
-#define DRM_IOCTL_ETNAVIV_WAIT_FENCE \
+#define DRM_IOCTL_ETNAVIV_WAIT_FENCE \\
     DRM_IOW(DRM_COMMAND_BASE + DRM_ETNAVIV_WAIT_FENCE, struct drm_etnaviv_wait_fence)
 #endif
 
-#ifndef DRM_IOCTL_PRIME_FD_TO_HANDLE
+#ifndef DRM_IOCTL_PRIME_HANDLE_TO_FD
 struct drm_prime_handle {
-    int32_t fd;
     uint32_t handle;
     uint32_t flags;
+    int32_t fd;
 };
-#define DRM_IOCTL_PRIME_FD_TO_HANDLE DRM_IOWR(DRM_COMMAND_BASE + 0x2d, struct drm_prime_handle)
+#endif
+
+#ifndef DRM_IOCTL_PRIME_FD_TO_HANDLE
+#define DRM_IOCTL_PRIME_FD_TO_HANDLE DRM_IOWR(DRM_COMMAND_BASE + 0x2e, struct drm_prime_handle)
+#endif
+
+#ifndef DRM_IOCTL_PRIME_HANDLE_TO_FD
+#define DRM_IOCTL_PRIME_HANDLE_TO_FD DRM_IOWR(DRM_COMMAND_BASE + 0x2d, struct drm_prime_handle)
 #endif
 
 #ifndef ETNA_PREP_READ
@@ -150,6 +163,13 @@ struct drm_prime_handle {
 #ifndef ETNA_PREP_WRITE
 #define ETNA_PREP_WRITE 0x02
 #endif
+
+_Static_assert(sizeof(struct drm_prime_handle) == 12u,
+               "drm_prime_handle must match 12-byte Linux DRM UAPI");
+_Static_assert(sizeof(struct drm_etnaviv_wait_fence) == 32u,
+               "drm_etnaviv_wait_fence must match 32-byte Linux 6.12 UAPI");
+_Static_assert(sizeof(struct drm_etnaviv_gem_submit) == 72u,
+               "drm_etnaviv_gem_submit must match 72-byte Linux 6.12 UAPI");
 
 #define SP16_GC320_MODEL 0x320u
 #define SP16_GC320_PROOFS_RING 1024u
@@ -327,16 +347,9 @@ int sp16_gc320_record_job_proof(sp16_gc320_ctx_t *ctx, uint32_t submitted_seq, u
     ctx->jobs_submitted++;
     if (observed_seq != submitted_seq) {
         ctx->hung_errors++;
-        if (ctx->hung_errors > SP16_GC320_PROOFS_RING) {
-            ctx->hung_errors = SP16_GC320_PROOFS_RING;
-        }
         return -EIO;
     }
 
     ctx->jobs_proven++;
-    if (ctx->jobs_proven > SP16_GC320_PROOFS_RING) {
-        /* Keep a saturated ring-style proof counter (PROOFS=1024 window). */
-        ctx->jobs_proven = SP16_GC320_PROOFS_RING;
-    }
     return 0;
 }

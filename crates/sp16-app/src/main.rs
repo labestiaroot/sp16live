@@ -725,9 +725,10 @@ mod tests {
                 assert!(rep.hard_mute);
                 assert!(rep.standby_ack);
             }
+            // LIF-01: poweroff never writes a token to /run/sp16-next.
             assert_eq!(
                 fs::read_to_string(&next_file).ok().as_deref(),
-                Some("poweroff\n")
+                Some("menu\n")
             );
         }
 

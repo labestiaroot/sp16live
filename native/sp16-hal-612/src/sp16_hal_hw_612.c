@@ -3633,10 +3633,12 @@ sp16_hal_status_t sp16_hw_alsa_forward_capture(
     const uint32_t eff_periods = (max_lag_periods == 0u) ? 2u : max_lag_periods;
     const unsigned long max_lag_frames = (unsigned long)eff_periods * (unsigned long)s->period_frames;
 
-    if (s->use_mmap && s->mmap_status != NULL) {
+    if (s->use_mmap && s->has_mapped_sc && s->mmap_status != NULL && s->mmap_control != NULL) {
         atomic_thread_fence(memory_order_acquire);
         if (s->mmap_status->state == SNDRV_PCM_STATE_XRUN) {
-            (void)sp16_alsa_recover_xrun(s, NULL);
+            if (sp16_alsa_recover_xrun(s, NULL) != SP16_HAL_OK) {
+                return SP16_HAL_ERR_SYS;
+            }
             return SP16_HAL_OK;
         }
         const unsigned long hw_ptr = (unsigned long)s->mmap_status->hw_ptr;
@@ -3671,7 +3673,9 @@ sp16_hal_status_t sp16_hw_alsa_forward_capture(
         return SP16_HAL_ERR_SYS;
     }
     if (sp.s.status.state == SNDRV_PCM_STATE_XRUN) {
-        (void)sp16_alsa_recover_xrun(s, NULL);
+        if (sp16_alsa_recover_xrun(s, NULL) != SP16_HAL_OK) {
+            return SP16_HAL_ERR_SYS;
+        }
         return SP16_HAL_OK;
     }
 
@@ -3684,7 +3688,9 @@ sp16_hal_status_t sp16_hw_alsa_forward_capture(
         snd_pcm_uframes_t skip = (snd_pcm_uframes_t)(avail - max_lag_frames);
         if (sp16_hw_ioctl_retry(s->fd, SNDRV_PCM_IOCTL_FORWARD, &skip) < 0) {
             if (errno == EPIPE) {
-                (void)sp16_alsa_recover_xrun(s, NULL);
+                if (sp16_alsa_recover_xrun(s, NULL) != SP16_HAL_OK) {
+                    return SP16_HAL_ERR_SYS;
+                }
                 return SP16_HAL_OK;
             }
             return SP16_HAL_ERR_SYS;
@@ -4609,7 +4615,11 @@ static uint64_t sp16_parse_u64_dec(const char *s)
         ++s;
     }
     while (*s >= '0' && *s <= '9') {
-        v = (v * 10u) + (uint64_t)(*s - '0');
+        uint64_t d = (uint64_t)(*s - '0');
+        if (v > (UINT64_MAX - d) / 10u) {
+            return UINT64_MAX;
+        }
+        v = (v * 10u) + d;
         ++s;
     }
     return v;
