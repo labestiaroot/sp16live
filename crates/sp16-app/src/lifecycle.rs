@@ -16,6 +16,23 @@ use sp16_hal_sys::{
 
 pub const DEFAULT_NEXT_PATH: &str = "/run/sp16-next";
 
+/// Linux `O_NOFOLLOW` flag value (architecture-specific: `0o100000` on ARM/AArch64,
+/// `0o400000` on x86/x86_64).
+#[cfg(all(unix, any(target_arch = "arm", target_arch = "aarch64")))]
+const O_NOFOLLOW_FLAG: i32 = 0o100000;
+#[cfg(all(unix, any(target_arch = "x86", target_arch = "x86_64")))]
+const O_NOFOLLOW_FLAG: i32 = 0o400000;
+#[cfg(all(
+    unix,
+    not(any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "x86_64"
+    ))
+))]
+const O_NOFOLLOW_FLAG: i32 = 0o400000;
+
 /// Mandatory `RED-09` slave-first Triple-SSI ALSA teardown order.
 pub const EXPECTED_RED_09_TEARDOWN_ORDER: [&str; 5] = [
     "hw:ak4452audio,1c",
@@ -395,6 +412,43 @@ impl StandbyHandoff {
             return Err(StandbyRefusal::ForbiddenFlashPath);
         }
 
+        let mut prefix = std::path::PathBuf::new();
+        let mut deepest_existing: Option<std::path::PathBuf> = None;
+        for comp in path.components() {
+            match comp {
+                std::path::Component::ParentDir => {
+                    return Err(StandbyRefusal::ForbiddenFlashPath);
+                }
+                std::path::Component::RootDir
+                | std::path::Component::CurDir
+                | std::path::Component::Prefix(_) => {
+                    prefix.push(comp.as_os_str());
+                }
+                std::path::Component::Normal(seg) => {
+                    prefix.push(seg);
+                    if let Ok(meta) = std::fs::symlink_metadata(&prefix) {
+                        if meta.file_type().is_symlink() {
+                            return Err(StandbyRefusal::ForbiddenFlashPath);
+                        }
+                        deepest_existing = Some(prefix.clone());
+                    }
+                }
+            }
+        }
+        if let Some(ancestor) = deepest_existing {
+            if let Ok(canon) = std::fs::canonicalize(&ancestor) {
+                if is_forbidden_device_path(&canon.to_string_lossy()) {
+                    return Err(StandbyRefusal::ForbiddenFlashPath);
+                }
+                if let Ok(rem) = path.strip_prefix(&ancestor) {
+                    let resolved = canon.join(rem);
+                    if is_forbidden_device_path(&resolved.to_string_lossy()) {
+                        return Err(StandbyRefusal::ForbiddenFlashPath);
+                    }
+                }
+            }
+        }
+
         persist().map_err(StandbyRefusal::PersistFailed)?;
 
         if let Some(parent) = path.parent() {
@@ -405,12 +459,14 @@ impl StandbyHandoff {
             }
         }
 
-        match std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&path)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(O_NOFOLLOW_FLAG);
+        }
+        match opts.open(&path) {
             Ok(f) => {
                 if let Err(e) = f.sync_all() {
                     return Err(StandbyRefusal::ReceiptWriteFailed(e.to_string()));

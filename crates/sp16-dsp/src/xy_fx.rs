@@ -48,6 +48,9 @@ pub struct XyFxProcessor {
     beat_len: usize,
     beat_pos: usize,
     spiral_phase: f32,
+    lofi_hold_l: f32,
+    lofi_hold_r: f32,
+    lofi_cnt: usize,
     last_mode: Option<XyFxMode>,
     was_active: bool,
 }
@@ -87,6 +90,9 @@ impl XyFxProcessor {
             beat_len: 0,
             beat_pos: 0,
             spiral_phase: 0.0,
+            lofi_hold_l: 0.0,
+            lofi_hold_r: 0.0,
+            lofi_cnt: 0,
             last_mode: None,
             was_active: false,
         }
@@ -125,6 +131,9 @@ impl XyFxProcessor {
         self.beat_len = 0;
         self.beat_pos = 0;
         self.spiral_phase = 0.0;
+        self.lofi_hold_l = 0.0;
+        self.lofi_hold_r = 0.0;
+        self.lofi_cnt = 0;
         self.last_mode = Some(self.params.mode);
         self.was_active = false;
     }
@@ -167,6 +176,11 @@ impl XyFxProcessor {
                 self.comb_l.fill(0.0);
                 self.comb_r.fill(0.0);
                 self.comb_w = 0;
+            }
+            XyFxMode::LoFi => {
+                self.lofi_hold_l = 0.0;
+                self.lofi_hold_r = 0.0;
+                self.lofi_cnt = 0;
             }
             _ => {}
         }
@@ -391,32 +405,29 @@ impl XyFxProcessor {
                 let bits = (16.0 - x * 14.0).clamp(2.0, 16.0);
                 let step = (1.0 / ((1u32 << (bits as u32).min(16)) as f32)) * 2.0;
                 let down = (1.0 + y * 15.0) as usize;
-                let mut hold_l = 0.0f32;
-                let mut hold_r = 0.0f32;
-                let mut cnt = 0usize;
                 for i in 0..m {
-                    if cnt == 0 {
+                    if self.lofi_cnt == 0 {
                         let q = dry_l[i] / step;
                         let rq = if q >= 0.0 {
                             (q + 0.5) as i32 as f32
                         } else {
                             (q - 0.5) as i32 as f32
                         };
-                        hold_l = rq * step;
+                        self.lofi_hold_l = rq * step;
                         let q = dry_r[i] / step;
                         let rq = if q >= 0.0 {
                             (q + 0.5) as i32 as f32
                         } else {
                             (q - 0.5) as i32 as f32
                         };
-                        hold_r = rq * step;
+                        self.lofi_hold_r = rq * step;
                     }
-                    cnt += 1;
-                    if cnt >= down {
-                        cnt = 0;
+                    self.lofi_cnt += 1;
+                    if self.lofi_cnt >= down {
+                        self.lofi_cnt = 0;
                     }
-                    wl[i] = clamp_f32(hold_l, -1.0, 1.0);
-                    wr[i] = clamp_f32(hold_r, -1.0, 1.0);
+                    wl[i] = clamp_f32(self.lofi_hold_l, -1.0, 1.0);
+                    wr[i] = clamp_f32(self.lofi_hold_r, -1.0, 1.0);
                 }
             }
             sp16_core::XyFxMode::Distortion => {

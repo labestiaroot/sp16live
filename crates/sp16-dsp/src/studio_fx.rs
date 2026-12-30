@@ -1367,12 +1367,30 @@ impl SidechainGraph {
 
     /// Remove all incoming sidechain routes targeting `dst`.
     pub fn clear_destination(&mut self, dst: SidechainNode) {
+        let old_len = self.edges.min(self.edge_meta.len());
         let dst_idx = dst.index();
         for row in &mut self.adj {
             if Self::bit_is_set(row, dst_idx) {
                 Self::clear_bit(row, dst_idx);
                 self.edges = self.edges.saturating_sub(1);
             }
+        }
+        let mut write = 0usize;
+        for read in 0..old_len {
+            if self.edge_meta[read].dst != dst {
+                if write != read {
+                    self.edge_meta[write] = self.edge_meta[read];
+                }
+                write += 1;
+            }
+        }
+        let empty = SidechainEdge {
+            src: SidechainNode::Master,
+            dst: SidechainNode::Master,
+            tap: SidechainTapPoint::PostFader,
+        };
+        for slot in &mut self.edge_meta[write..old_len] {
+            *slot = empty;
         }
     }
 

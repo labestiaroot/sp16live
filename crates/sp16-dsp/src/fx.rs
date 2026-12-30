@@ -3517,6 +3517,15 @@ impl FxProcessor for StockCompFx {
             let in_l = scrub_f32(left[i]);
             let in_r = scrub_f32(right[i]);
 
+            // read delayed signal before overwriting current slot so `la == LOOKAHEAD_MAX` (128)
+            // yields a full 128-sample delay instead of wrapping to 0-sample lookahead
+            let (dl, dr) = if la == 0 {
+                (in_l, in_r)
+            } else {
+                let read_idx = (self.la_idx + Self::LOOKAHEAD_MAX - la) & la_mask;
+                (self.la_l[read_idx], self.la_r[read_idx])
+            };
+
             // write to lookahead buffer
             self.la_l[self.la_idx] = in_l;
             self.la_r[self.la_idx] = in_r;
@@ -3530,11 +3539,6 @@ impl FxProcessor for StockCompFx {
             self.gain_db = scrub_f32(self.gain_db + coeff * (gr_db - self.gain_db));
 
             let gr_lin = db_to_linear(self.gain_db);
-
-            // read delayed signal for look-ahead
-            let read_idx = (self.la_idx + Self::LOOKAHEAD_MAX - la) & la_mask;
-            let dl = self.la_l[read_idx];
-            let dr = self.la_r[read_idx];
 
             let out_l = scrub_f32(dl * gr_lin * makeup);
             let out_r = scrub_f32(dr * gr_lin * makeup);
