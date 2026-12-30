@@ -1362,4 +1362,223 @@ mod tests {
         let _ = read_proc_rss_kb();
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn rt01_and_c1_d03_symlink_and_stale_tmp_rejection() {
+        let base = unique_temp_dir("rt01_c1_d03");
+        assert!(fs::create_dir_all(&base).is_ok());
+
+        let victim = base.join("victim.txt");
+        assert!(fs::write(&victim, "untouched-victim").is_ok());
+
+        // 1. open_index (via TelemetryWriter::new / drain): symlink sp16live-0.jsonl -> victim
+        let open_dir = base.join("open_idx");
+        assert!(fs::create_dir_all(&open_dir).is_ok());
+        assert!(std::os::unix::fs::symlink(&victim, open_dir.join("sp16live-0.jsonl")).is_ok());
+
+        let (tx, rx) = TelemetryChannel::with_capacity(8).split();
+        let writer_res = TelemetryWriter::new(rx, Some(open_dir.clone()), 1024, 2, false);
+        assert!(writer_res.is_ok());
+        if let Ok(mut writer) = writer_res {
+            let st_init = writer.status();
+            assert!(!st_init.usb_ready);
+            assert!(st_init.io_errors >= 1);
+
+            assert!(tx.try_push(TelemetryRecord::now(TelemetryKind::Boot).with_detail("sym-test")));
+            assert_eq!(writer.drain(), 0);
+            let st_after = writer.status();
+            assert!(!st_after.usb_ready);
+            assert!(st_after.io_errors >= 2);
+        }
+        assert_eq!(
+            fs::read_to_string(&victim).ok().as_deref(),
+            Some("untouched-victim")
+        );
+
+        // 2. write_crash_dump: forbidden dir, symlink dir, and happy path
+        let mtd0 = Path::new(concat!("/dev/", "mtd0"));
+        let crash_forbidden = TelemetryWriter::write_crash_dump(mtd0, "fault", "snap");
+        assert!(crash_forbidden
+            .as_ref()
+            .is_err_and(|e| e.kind() == ErrorKind::PermissionDenied));
+
+        let real_crash_dir = base.join("crash_real");
+        assert!(fs::create_dir_all(&real_crash_dir).is_ok());
+        let sym_crash_dir = base.join("crash_sym");
+        assert!(std::os::unix::fs::symlink(&real_crash_dir, &sym_crash_dir).is_ok());
+        let crash_sym = TelemetryWriter::write_crash_dump(&sym_crash_dir, "fault", "snap");
+        assert!(crash_sym
+            .as_ref()
+            .is_err_and(|e| e.kind() == ErrorKind::PermissionDenied));
+
+        let crash_ok = TelemetryWriter::write_crash_dump(&real_crash_dir, "OOM", "rss=832MiB");
+        assert!(crash_ok.is_ok());
+        if let Ok(crash_path) = crash_ok {
+            assert!(crash_path.exists());
+            let fname = crash_path.file_name().and_then(|n| n.to_str());
+            assert!(fname.is_some_and(|n| n.starts_with("crash-") && n.ends_with(".log")));
+            let body = fs::read_to_string(&crash_path).unwrap_or_default();
+            assert!(body.contains("reason: OOM"));
+            assert!(body.contains("snapshot: rss=832MiB"));
+        }
+
+        // 3. write_snapshot_atomic: symlink target, symlink .tmp, stale regular .tmp
+        let snap = TelemetrySnapshot {
+            cpu_core_pct: [10, 20, 30, 40],
+            cpu_pct: 25,
+            dsp_load_pct: 33,
+            xruns: 1,
+            periods: 42,
+            period_frames: 64,
+            rss_kb: 1024,
+            temp_c: 42.5,
+            scene: 1,
+            pattern: 2,
+            audio_dropped: 0,
+            midi_dropped: 0,
+            panel_dropped: 0,
+            sample_pool_bytes: 4096,
+            voice_dropped_events: 0,
+        };
+        let snap_dir = base.join("snap_atomic");
+        assert!(fs::create_dir_all(&snap_dir).is_ok());
+
+        let sym_snap_path = snap_dir.join("sym_target.json");
+        assert!(std::os::unix::fs::symlink(&victim, &sym_snap_path).is_ok());
+        assert!(snap
+            .write_snapshot_atomic(&sym_snap_path)
+            .as_ref()
+            .is_err_and(|e| e.kind() == ErrorKind::PermissionDenied));
+        assert_eq!(
+            fs::read_to_string(&victim).ok().as_deref(),
+            Some("untouched-victim")
+        );
+
+        let sym_tmp_target = snap_dir.join("sym_tmp.json");
+        let sym_tmp_path = sym_tmp_target.with_extension("tmp");
+        assert!(std::os::unix::fs::symlink(&victim, &sym_tmp_path).is_ok());
+        assert!(snap
+            .write_snapshot_atomic(&sym_tmp_target)
+            .as_ref()
+            .is_err_and(|e| e.kind() == ErrorKind::PermissionDenied));
+        assert_eq!(
+            fs::read_to_string(&victim).ok().as_deref(),
+            Some("untouched-victim")
+        );
+
+        let stale_snap_target = snap_dir.join("stale_ok.json");
+        let stale_snap_tmp = stale_snap_target.with_extension("tmp");
+        assert!(fs::write(&stale_snap_tmp, "stale-tmp-data").is_ok());
+        assert!(snap.write_snapshot_atomic(&stale_snap_target).is_ok());
+        assert!(!stale_snap_tmp.exists());
+        assert_eq!(
+            fs::read_to_string(&stale_snap_target).ok().as_deref(),
+            Some(snap.to_json().as_str())
+        );
+
+        // 4. write_app_status_json: forbidden path, symlink path, symlink .tmp, stale regular .tmp
+        let app_snap = AppStatusSnapshot {
+            app: "sp16live".to_owned(),
+            version: "3.0.0".to_owned(),
+            unit: "sp16-unit-a".to_owned(),
+            screen: "HOME".to_owned(),
+            render_backend: "gles2".to_owned(),
+            audio_rate: 44_100,
+            audio_period: 64,
+            xruns: 0,
+            ssi_faults: 0,
+            rt_p99_us: 320,
+            rt_max_us: 510,
+            rss_mib: 140,
+            budget_mib: 832,
+            soc_temp_c: 47.2,
+            uptime_s: 1234,
+            panel_crc_errors: 0,
+            thermal_status: "OK".to_owned(),
+            eth0_carrier: true,
+        };
+        assert!(write_app_status_json(mtd0, &app_snap)
+            .as_ref()
+            .is_err_and(|e| e.kind() == ErrorKind::PermissionDenied));
+
+        let status_dir = base.join("app_status");
+        assert!(fs::create_dir_all(&status_dir).is_ok());
+
+        let sym_status_path = status_dir.join("status_sym.json");
+        assert!(std::os::unix::fs::symlink(&victim, &sym_status_path).is_ok());
+        assert!(write_app_status_json(&sym_status_path, &app_snap)
+            .as_ref()
+            .is_err_and(|e| e.kind() == ErrorKind::PermissionDenied));
+        assert_eq!(
+            fs::read_to_string(&victim).ok().as_deref(),
+            Some("untouched-victim")
+        );
+
+        let sym_status_tmp_target = status_dir.join("status_sym_tmp.json");
+        let sym_status_tmp = status_dir.join("status_sym_tmp.json.tmp");
+        assert!(std::os::unix::fs::symlink(&victim, &sym_status_tmp).is_ok());
+        assert!(write_app_status_json(&sym_status_tmp_target, &app_snap)
+            .as_ref()
+            .is_err_and(|e| e.kind() == ErrorKind::PermissionDenied));
+        assert_eq!(
+            fs::read_to_string(&victim).ok().as_deref(),
+            Some("untouched-victim")
+        );
+
+        let stale_status_target = status_dir.join("status_ok.json");
+        let stale_status_tmp = status_dir.join("status_ok.json.tmp");
+        assert!(fs::write(&stale_status_tmp, "stale-status").is_ok());
+        assert!(write_app_status_json(&stale_status_target, &app_snap).is_ok());
+        assert!(!stale_status_tmp.exists());
+        let status_json = fs::read_to_string(&stale_status_target).unwrap_or_default();
+        assert!(status_json.contains("\"app\":\"sp16live\""));
+        assert!(status_json.contains("\"version\":\"3.0.0\""));
+        assert!(status_json.contains("\"screen\":\"HOME\""));
+        assert!(status_json.contains("\"audio_rate\":44100"));
+        assert!(status_json.contains("\"budget_mib\":832"));
+        assert!(status_json.contains("\"soc_temp_c\":47.2"));
+        assert!(status_json.contains("\"eth0_carrier\":true"));
+
+        // 5. copy_snapshot_to_stick: symlink dst, symlink .tmp, stale regular .tmp
+        let src_snap = base.join("src_snap.json");
+        assert!(fs::write(&src_snap, "{\"stick\":1}").is_ok());
+
+        let stick_sym_dst = base.join("stick_sym_dst");
+        assert!(fs::create_dir_all(&stick_sym_dst).is_ok());
+        assert!(std::os::unix::fs::symlink(&victim, stick_sym_dst.join("telemetry.json")).is_ok());
+        assert!(copy_snapshot_to_stick(&src_snap, &stick_sym_dst)
+            .as_ref()
+            .is_err_and(|e| e.kind() == ErrorKind::PermissionDenied));
+        assert_eq!(
+            fs::read_to_string(&victim).ok().as_deref(),
+            Some("untouched-victim")
+        );
+
+        let stick_sym_tmp = base.join("stick_sym_tmp");
+        assert!(fs::create_dir_all(&stick_sym_tmp).is_ok());
+        assert!(std::os::unix::fs::symlink(&victim, stick_sym_tmp.join("telemetry.tmp")).is_ok());
+        assert!(copy_snapshot_to_stick(&src_snap, &stick_sym_tmp)
+            .as_ref()
+            .is_err_and(|e| e.kind() == ErrorKind::PermissionDenied));
+        assert_eq!(
+            fs::read_to_string(&victim).ok().as_deref(),
+            Some("untouched-victim")
+        );
+
+        let stick_stale = base.join("stick_stale");
+        assert!(fs::create_dir_all(&stick_stale).is_ok());
+        let stick_stale_tmp = stick_stale.join("telemetry.tmp");
+        assert!(fs::write(&stick_stale_tmp, "stale-stick-tmp").is_ok());
+        let copied = copy_snapshot_to_stick(&src_snap, &stick_stale);
+        assert!(copied.is_ok());
+        assert!(!stick_stale_tmp.exists());
+        assert_eq!(
+            fs::read_to_string(stick_stale.join("telemetry.json"))
+                .ok()
+                .as_deref(),
+            Some("{\"stick\":1}")
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

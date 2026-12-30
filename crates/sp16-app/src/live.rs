@@ -12296,6 +12296,173 @@ mod pr33_regression_tests {
             "|-- 169.254.16.0\n|     /24 link UNICAST\n|-- 192.0.2.0\n|     /24 link UNICAST\n";
         assert_eq!(parse_fib_trie_local_ipv4(subnet_only), None);
     }
+
+    #[test]
+    fn rt5_02_save_capture_png_rejects_traversal_and_symlinks_and_writes_atomically() {
+        let base = pr33_tmp("rt5_02_capture");
+        assert!(fs::create_dir_all(&base).is_ok());
+
+        let capture_dir = base.join("captures");
+        let rgba = vec![0x42u8; usize::from(SCREEN_W) * usize::from(SCREEN_H) * 4];
+
+        for bad_name in ["", ".", "..", "a/b.png", "a\\b.png", "a\0b.png"] {
+            assert!(
+                save_capture_png(&capture_dir, bad_name, &rgba).is_err(),
+                "invalid capture filename {bad_name:?} must be rejected"
+            );
+        }
+
+        let real_dir = base.join("real_dir");
+        assert!(fs::create_dir_all(&real_dir).is_ok());
+        let sym_dir = base.join("sym_capture_dir");
+        assert!(std::os::unix::fs::symlink(&real_dir, &sym_dir).is_ok());
+        assert!(save_capture_png(&sym_dir, "frame.png", &rgba).is_err());
+
+        let victim = base.join("victim.png");
+        assert!(fs::write(&victim, b"keep-victim").is_ok());
+        assert!(fs::create_dir_all(&capture_dir).is_ok());
+
+        let sym_dest = capture_dir.join("sym_dest.png");
+        assert!(std::os::unix::fs::symlink(&victim, &sym_dest).is_ok());
+        assert!(save_capture_png(&capture_dir, "sym_dest.png", &rgba).is_err());
+        assert_eq!(
+            fs::read(&victim).ok().as_deref(),
+            Some(b"keep-victim".as_slice())
+        );
+
+        let sym_tmp = capture_dir.join("sym_tmp.png.tmp");
+        assert!(std::os::unix::fs::symlink(&victim, &sym_tmp).is_ok());
+        assert!(save_capture_png(&capture_dir, "sym_tmp.png", &rgba).is_err());
+        assert_eq!(
+            fs::read(&victim).ok().as_deref(),
+            Some(b"keep-victim".as_slice())
+        );
+
+        let stale_tmp = capture_dir.join("frame.png.tmp");
+        assert!(fs::write(&stale_tmp, b"stale-png-tmp").is_ok());
+        let saved = save_capture_png(&capture_dir, "frame.png", &rgba);
+        assert!(saved.is_ok());
+        assert!(!stale_tmp.exists());
+        if let Ok(path) = saved {
+            assert_eq!(path, capture_dir.join("frame.png"));
+            let bytes = fs::read(&path).unwrap_or_default();
+            assert!(bytes.len() > 8);
+            assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rt5_03_and_rt5_04_project_browser_rename_and_delete_hardening() {
+        let base = pr33_tmp("rt5_03_04_browser");
+        let projects_dir = base.join("projects");
+        let outside_dir = base.join("outside.sixteen");
+        assert!(fs::create_dir_all(&projects_dir).is_ok());
+        assert!(fs::create_dir_all(&outside_dir).is_ok());
+        let outside_marker = outside_dir.join("marker.txt");
+        assert!(fs::write(&outside_marker, b"outside-safe").is_ok());
+
+        let src = projects_dir.join("Alpha.sixteen");
+        let existing_dst = projects_dir.join("Beta.sixteen");
+        assert!(fs::create_dir_all(&src).is_ok());
+        assert!(fs::create_dir_all(&existing_dst).is_ok());
+        let dst_marker = existing_dst.join("keep.txt");
+        assert!(fs::write(&dst_marker, b"existing-dst").is_ok());
+
+        let mut model = AppModel::new();
+        let atomic_fs = AtomicFs::new();
+
+        // Rename blocked when stage_lock == true
+        model.dispatch(Command::SetStageLock(true));
+        handle_project_browser_action(
+            ProjectBrowserAction::Rename {
+                from: src.to_string_lossy().into_owned(),
+                to: "LockedRename".to_owned(),
+            },
+            &projects_dir,
+            &mut model,
+            &atomic_fs,
+        );
+        assert!(src.is_dir());
+        assert!(!projects_dir.join("LockedRename.sixteen").exists());
+        model.dispatch(Command::SetStageLock(false));
+
+        // Rename blocked when src is a symlink
+        let sym_src = projects_dir.join("SymSrc.sixteen");
+        assert!(std::os::unix::fs::symlink(&outside_dir, &sym_src).is_ok());
+        handle_project_browser_action(
+            ProjectBrowserAction::Rename {
+                from: sym_src.to_string_lossy().into_owned(),
+                to: "SymMoved".to_owned(),
+            },
+            &projects_dir,
+            &mut model,
+            &atomic_fs,
+        );
+        assert!(fs::symlink_metadata(&sym_src).is_ok_and(|m| m.file_type().is_symlink()));
+        assert!(!projects_dir.join("SymMoved.sixteen").exists());
+        assert_eq!(
+            fs::read(&outside_marker).ok().as_deref(),
+            Some(b"outside-safe".as_slice())
+        );
+
+        // Rename blocked when dst already exists (existing dst untouched)
+        handle_project_browser_action(
+            ProjectBrowserAction::Rename {
+                from: src.to_string_lossy().into_owned(),
+                to: "Beta".to_owned(),
+            },
+            &projects_dir,
+            &mut model,
+            &atomic_fs,
+        );
+        assert!(src.is_dir());
+        assert!(existing_dst.is_dir());
+        assert_eq!(
+            fs::read(&dst_marker).ok().as_deref(),
+            Some(b"existing-dst".as_slice())
+        );
+
+        // Delete rejects deleting a symlink pointing outside projects_dir
+        handle_project_browser_action(
+            ProjectBrowserAction::Delete(sym_src.to_string_lossy().into_owned()),
+            &projects_dir,
+            &mut model,
+            &atomic_fs,
+        );
+        assert!(fs::symlink_metadata(&sym_src).is_ok_and(|m| m.file_type().is_symlink()));
+        assert!(outside_dir.is_dir());
+        assert_eq!(
+            fs::read(&outside_marker).ok().as_deref(),
+            Some(b"outside-safe".as_slice())
+        );
+
+        // Delete rejects deleting a symlink pointing inside projects_dir
+        let sym_inside = projects_dir.join("SymInside.sixteen");
+        assert!(std::os::unix::fs::symlink(&src, &sym_inside).is_ok());
+        handle_project_browser_action(
+            ProjectBrowserAction::Delete(sym_inside.to_string_lossy().into_owned()),
+            &projects_dir,
+            &mut model,
+            &atomic_fs,
+        );
+        assert!(fs::symlink_metadata(&sym_inside).is_ok_and(|m| m.file_type().is_symlink()));
+        assert!(src.is_dir());
+
+        // Delete rejects deleting projects_dir itself
+        handle_project_browser_action(
+            ProjectBrowserAction::Delete(projects_dir.to_string_lossy().into_owned()),
+            &projects_dir,
+            &mut model,
+            &atomic_fs,
+        );
+        assert!(projects_dir.is_dir());
+        assert!(src.is_dir());
+        assert!(existing_dst.is_dir());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
 
 #[cfg(test)]
