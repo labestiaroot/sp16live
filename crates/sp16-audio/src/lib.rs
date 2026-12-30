@@ -16,6 +16,7 @@ pub mod rack_cell;
 pub mod router;
 pub mod rt;
 pub mod rt_audit;
+pub mod rt_histogram;
 pub mod rt_ring;
 pub mod sample_io;
 pub mod stream_ring;
@@ -66,6 +67,7 @@ pub use rt::{
     RtThreadRole, RtThreadStartReport, FPSCR_FZ_DN_MASK, MIN_RT_STACK_BYTES,
 };
 pub use rt_audit::{CountingRtAllocator, RtScopeGuard};
+pub use rt_histogram::{RtLatencyHistogram, RtLatencyPercentiles};
 pub use rt_ring::{RetiredObject, RtRing, RtRingConsumer, RtRingProducer, RETIRED_RING_CAPACITY};
 pub use voice::{
     pack_voice_tag, unpack_voice_tag, GlobalVoicePool, SampleBank, SampleBuffer, SliceRegion,

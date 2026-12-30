@@ -3633,14 +3633,16 @@ sp16_hal_status_t sp16_hw_alsa_forward_capture(
     const uint32_t eff_periods = (max_lag_periods == 0u) ? 2u : max_lag_periods;
     const unsigned long max_lag_frames = (unsigned long)eff_periods * (unsigned long)s->period_frames;
 
-    if (s->use_mmap && s->has_mapped_sc && s->mmap_status != NULL && s->mmap_control != NULL) {
+    if (s->use_mmap && s->mmap_status != NULL) {
         atomic_thread_fence(memory_order_acquire);
         if (s->mmap_status->state == SNDRV_PCM_STATE_XRUN) {
             (void)sp16_alsa_recover_xrun(s, NULL);
             return SP16_HAL_OK;
         }
         const unsigned long hw_ptr = (unsigned long)s->mmap_status->hw_ptr;
-        const unsigned long appl_ptr = (unsigned long)s->mmap_control->appl_ptr;
+        const unsigned long appl_ptr = (s->mmap_control != NULL)
+                                            ? (unsigned long)s->mmap_control->appl_ptr
+                                            : s->appl_ptr;
         const unsigned long avail = (hw_ptr >= appl_ptr)
                                         ? (hw_ptr - appl_ptr)
                                         : (s->boundary - appl_ptr + hw_ptr);
@@ -3651,7 +3653,9 @@ sp16_hal_status_t sp16_hw_alsa_forward_capture(
                 next_appl -= s->boundary;
             }
             atomic_thread_fence(memory_order_release);
-            s->mmap_control->appl_ptr = (snd_pcm_uframes_t)next_appl;
+            if (s->mmap_control != NULL) {
+                s->mmap_control->appl_ptr = (snd_pcm_uframes_t)next_appl;
+            }
             s->appl_ptr = next_appl;
             if (out_skipped_frames != NULL) {
                 *out_skipped_frames = (uint32_t)skip;
