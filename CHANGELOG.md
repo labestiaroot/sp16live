@@ -152,6 +152,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `RT-03`: Eliminated Core 2 `SCHED_FIFO 90` priority inversion in `live.rs` via non-blocking `.try_lock()` + thread-local snapshots for `xy_fx`, `touch_strip`, and `track_sends`.
   - `RT-05`: Clamped SVF damping `k` before `denom` in `SvfFilter::update_coeffs()` (`svf.rs`).
   - `RT-06`: Normalized `THREAT-MODEL-AND-HARDWARE-SAFETY-V3.md` frontmatter `status: accepted` (`suiteorch audit` 100% clean).
+- **Red Team Pre-Bare-Metal Round 4 (`RT4-01..RT4-04`):**
+  - `RT4-01` (`native/sp16-hal-612/src/sp16_hal_hw_612.c`): Guarded `buffer_frames == 0 || boundary == 0 || frames > buffer_frames` and `avail > buffer_frames` overrun handling in ALSA `0103` `mmap` read/write/forward fast paths, eliminating `mmap_buf` OOB and div-by-zero hazards.
+  - `RT4-02` (`native/sp16-hal-612/src/sp16_hal_hw_612.c`, `sp16_hal_612.h`, `sp16-hal-sys`): Exported overflow-free `sp16_hal_alsa_advance_ptr()` for 32-bit ARMv7 `boundary` wraparound across all 4 ring advance sites and required `mmap_status != NULL && mmap_control != NULL` before entering `*_mmap_sc`.
+  - `RT4-03` (`native/sp16-hal-612/src/sp16_hal_hw_612.c`): Bounds-checked `(unsigned long)xfer.result > (unsigned long)frames` in non-blocking ALSA capture before `uint32_t` cast.
+  - `RT4-04` (`native/sp16-hal-612/src/sp16_hal_hw_612.c`): Clamped DRM 2nd-ioctl `count_connectors`/`count_crtcs`/`count_modes`/`count_encoders` to stack array bounds in `sp16_drm_try_open()` against hotplug-race over-reads.
 
 ### Security
 - **Red Team Pre-Bare-Metal Round 3 (`RT-01`, `RT-02`, `RT-04`):**
