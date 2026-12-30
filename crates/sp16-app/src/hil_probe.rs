@@ -52,6 +52,119 @@ const SAFETY_FORBIDDEN_PATHS: &[&str] = &[
     "/dev/mem",
 ];
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KernelAudioTelemetrySnapshot {
+    pub sched_rt_runtime_us: Option<i64>,
+    pub ssi_direct_irq: Option<bool>,
+    pub ssi_highpri: Option<bool>,
+    pub xrun_on_dma_error: Option<bool>,
+    pub pcm_progress: Option<String>,
+    pub fifo_tue0: Option<u64>,
+    pub fifo_roe0: Option<u64>,
+    pub fifo_errors: Option<(u64, u64)>,
+    pub cyclic_errors: Option<u64>,
+}
+
+fn extract_uint(input: &str, key: &str) -> Option<u64> {
+    let idx = input.find(key)?;
+    let rest = &input[idx + key.len()..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end].parse::<u64>().ok()
+}
+
+pub fn parse_sched_rt_runtime_us(input: &str) -> Option<i64> {
+    input.trim().parse::<i64>().ok()
+}
+
+pub fn parse_sdma_bool_param(input: &str) -> Option<bool> {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" | "1" | "true" | "on" => Some(true),
+        "n" | "no" | "0" | "false" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+pub fn parse_ssi_fifo_errors(input: &str) -> Option<(u64, u64)> {
+    let tue = extract_uint(input, "tue0=");
+    let roe = extract_uint(input, "roe0=");
+    if tue.is_none() && roe.is_none() {
+        None
+    } else {
+        Some((tue.unwrap_or(0), roe.unwrap_or(0)))
+    }
+}
+
+fn read_sdma_bool(path: &str) -> Option<bool> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| parse_sdma_bool_param(&s))
+}
+
+fn walk_platform(dir: &std::path::Path, depth: usize, snap: &mut KernelAudioTelemetrySnapshot) {
+    if depth == 0 {
+        return;
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_s = name.to_string_lossy();
+        if path.is_dir() {
+            walk_platform(&path, depth - 1, snap);
+        } else if path.is_file() {
+            let lower_name = name_s.to_ascii_lowercase();
+            let interesting = lower_name.contains("fifo")
+                || lower_name.contains("cyclic")
+                || lower_name.contains("ssi")
+                || lower_name.contains("sdma")
+                || lower_name.contains("error")
+                || lower_name.contains("progress");
+            if !interesting {
+                continue;
+            }
+            let content = match fs::read_to_string(&path) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            if content.contains("tue0=") || content.contains("roe0=") {
+                if let Some((t, r)) = parse_ssi_fifo_errors(&content) {
+                    snap.fifo_tue0 = Some(t);
+                    snap.fifo_roe0 = Some(r);
+                    snap.fifo_errors = Some((t, r));
+                }
+            }
+            if content.contains("cyclic_errors") {
+                if let Some(v) = extract_uint(&content, "cyclic_errors=") {
+                    snap.cyclic_errors = Some(v);
+                }
+            }
+        }
+    }
+}
+
+pub fn probe_kernel_audio_telemetry() -> KernelAudioTelemetrySnapshot {
+    let mut snap = KernelAudioTelemetrySnapshot::default();
+    if let Ok(s) = fs::read_to_string("/proc/sys/kernel/sched_rt_runtime_us") {
+        snap.sched_rt_runtime_us = parse_sched_rt_runtime_us(&s);
+    }
+    snap.ssi_direct_irq = read_sdma_bool("/sys/module/imx_sdma/parameters/ssi_direct_irq");
+    snap.ssi_highpri = read_sdma_bool("/sys/module/imx_sdma/parameters/ssi_highpri");
+    snap.xrun_on_dma_error = read_sdma_bool("/sys/module/imx_sdma/parameters/xrun_on_dma_error");
+    if let Ok(s) = fs::read_to_string("/proc/asound/card0/pcm0p/sub0/progress") {
+        let t = s.trim();
+        if !t.is_empty() {
+            snap.pcm_progress = Some(t.to_owned());
+        }
+    }
+    walk_platform(std::path::Path::new("/sys/devices/platform"), 3, &mut snap);
+    snap
+}
+
 fn push(report: &mut Vec<String>, tag: &str, line: String) {
     report.push(format!("[{tag:<12}] {line}"));
 }
@@ -320,6 +433,22 @@ pub fn run_hil_probe() -> Result<(), String> {
     probe_thermal(&mut report);
     probe_usb_overcurrent(&mut report);
 
+    let audio_tel = probe_kernel_audio_telemetry();
+    push(
+        &mut report,
+        "audio612",
+        format!(
+            "sched_rt_runtime_us={:?} ssi_direct_irq={:?} ssi_highpri={:?} xrun_on_dma_error={:?} pcm_progress={:?} fifo_errors={:?} cyclic_errors={:?}",
+            audio_tel.sched_rt_runtime_us,
+            audio_tel.ssi_direct_irq,
+            audio_tel.ssi_highpri,
+            audio_tel.xrun_on_dma_error,
+            audio_tel.pcm_progress,
+            audio_tel.fifo_errors,
+            audio_tel.cyclic_errors
+        ),
+    );
+
     // Safety guards MUST hold; a violation is the only fatal (non-zero exit) condition.
     probe_safety_guards()?;
     push(
@@ -363,5 +492,34 @@ mod tests {
             // H-05: pin 93 must never appear as a probed fallback offset on GPIO3.
             assert!(offset != &93);
         }
+    }
+
+    #[test]
+    fn parse_sched_rt_runtime_us_works() {
+        assert_eq!(parse_sched_rt_runtime_us("950000\n"), Some(950000));
+        assert_eq!(parse_sched_rt_runtime_us("-1\n"), Some(-1));
+        assert_eq!(parse_sched_rt_runtime_us("garbage"), None);
+    }
+
+    #[test]
+    fn parse_sdma_bool_param_works() {
+        assert_eq!(parse_sdma_bool_param("Y\n"), Some(true));
+        assert_eq!(parse_sdma_bool_param("N\n"), Some(false));
+        assert_eq!(parse_sdma_bool_param("1"), Some(true));
+        assert_eq!(parse_sdma_bool_param("0"), Some(false));
+        assert_eq!(parse_sdma_bool_param("maybe"), None);
+    }
+
+    #[test]
+    fn parse_ssi_fifo_errors_works() {
+        assert_eq!(parse_ssi_fifo_errors("tue0=3 roe0=1"), Some((3, 1)));
+        assert_eq!(parse_ssi_fifo_errors("foo tue0=7 bar"), Some((7, 0)));
+        assert_eq!(parse_ssi_fifo_errors("nothing here"), None);
+    }
+
+    #[test]
+    fn probe_kernel_audio_telemetry_does_not_panic() {
+        let snap = probe_kernel_audio_telemetry();
+        let _ = format!("{:?}", snap);
     }
 }
