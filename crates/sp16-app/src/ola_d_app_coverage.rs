@@ -1179,6 +1179,9 @@ fn wave_h1_h4_boot_contract_status_json_and_gc320_cli() {
         budget_mib: 2,
         soc_temp_c: 42.0,
         uptime_s: 5,
+        panel_crc_errors: 0,
+        thermal_status: "normal".to_owned(),
+        eth0_carrier: false,
     };
     let path = dir.join("status.json");
     write_app_status_json(&path, &snap).unwrap();
@@ -1253,6 +1256,9 @@ fn wave_h1_h4_edge_branches_coverage() {
         budget_mib: 2,
         soc_temp_c: 42.0,
         uptime_s: 5,
+        panel_crc_errors: 0,
+        thermal_status: "normal".to_owned(),
+        eth0_carrier: false,
     };
     let path = dir.join("status.json");
     write_app_status_json(&path, &snap).unwrap();
@@ -1529,6 +1535,9 @@ fn ola_d_app_telemetry_app_status_json_coverage() {
         budget_mib: 2,
         soc_temp_c: 42.0,
         uptime_s: 5,
+        panel_crc_errors: 0,
+        thermal_status: "normal".to_owned(),
+        eth0_carrier: false,
     };
     let json = snap.to_json();
     assert!(json.len() <= 65536);

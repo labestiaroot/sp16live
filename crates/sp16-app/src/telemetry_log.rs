@@ -715,6 +715,9 @@ pub struct AppStatusSnapshot {
     pub budget_mib: u64,
     pub soc_temp_c: f64,
     pub uptime_s: u64,
+    pub panel_crc_errors: u64,
+    pub thermal_status: String,
+    pub eth0_carrier: bool,
 }
 
 impl AppStatusSnapshot {
@@ -740,7 +743,7 @@ impl AppStatusSnapshot {
             "null".to_string()
         };
         format!(
-            "{{\"app\":\"{}\",\"version\":\"{}\",\"unit\":\"{}\",\"screen\":\"{}\",\"render_backend\":\"{}\",\"audio_rate\":{},\"audio_period\":{},\"xruns\":{},\"ssi_faults\":{},\"rt_p99_us\":{},\"rt_max_us\":{},\"rss_mib\":{},\"budget_mib\":{},\"soc_temp_c\":{},\"uptime_s\":{}}}",
+            "{{\"app\":\"{}\",\"version\":\"{}\",\"unit\":\"{}\",\"screen\":\"{}\",\"render_backend\":\"{}\",\"audio_rate\":{},\"audio_period\":{},\"xruns\":{},\"ssi_faults\":{},\"rt_p99_us\":{},\"rt_max_us\":{},\"rss_mib\":{},\"budget_mib\":{},\"soc_temp_c\":{},\"uptime_s\":{},\"panel_crc_errors\":{},\"thermal_status\":\"{}\",\"eth0_carrier\":{}}}",
             esc(&self.app),
             esc(&self.version),
             esc(&self.unit),
@@ -756,6 +759,9 @@ impl AppStatusSnapshot {
             self.budget_mib,
             temp,
             self.uptime_s,
+            self.panel_crc_errors,
+            esc(&self.thermal_status),
+            self.eth0_carrier,
         )
     }
 }

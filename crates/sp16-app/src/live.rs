@@ -6498,6 +6498,12 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                 budget_mib: 832,
                 soc_temp_c: f64::from(tel_agg.thermal_c),
                 uptime_s: now_ms / 1000,
+                panel_crc_errors: 0,
+                thermal_status: crate::surface_hw_612::BoardHealth612::default()
+                    .thermal_status
+                    .as_str()
+                    .to_owned(),
+                eth0_carrier: false,
             };
             let _ = write_app_status_json(Path::new("/run/sp16-app-status.json"), &status_snap);
         }
