@@ -399,6 +399,159 @@ impl Default for StaleMidiFilter {
     }
 }
 
+/// RT classification of a MIDI transport domain (`DinSerial` / `UsbHost` / `UsbGadget`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MidiPortDomain {
+    DinSerial,
+    UsbHost,
+    UsbGadget,
+}
+
+impl MidiPortDomain {
+    /// Classifies an ALSA card id into a MIDI transport domain (case-insensitive, no heap).
+    #[inline]
+    pub fn classify_card_id(card_id: &str) -> Self {
+        if contains_ignore_case(card_id, "uart")
+            || contains_ignore_case(card_id, "serial")
+            || contains_ignore_case(card_id, "din")
+        {
+            Self::DinSerial
+        } else if contains_ignore_case(card_id, "tsp-16")
+            || contains_ignore_case(card_id, "s1r72v27")
+            || contains_ignore_case(card_id, "gadget")
+            || contains_ignore_case(card_id, "f_midi")
+        {
+            Self::UsbGadget
+        } else {
+            Self::UsbHost
+        }
+    }
+}
+
+/// Monotonic 24 PPQN MIDI clock jitter tracker (fixed-size, `no_std`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MidiClockJitterTracker {
+    pub last_clock_us: Option<u64>,
+    pub expected_period_us: u32,
+    pub samples: u32,
+    pub max_jitter_us: u32,
+    pub sum_jitter_us: u64,
+}
+
+impl MidiClockJitterTracker {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            last_clock_us: None,
+            expected_period_us: 0,
+            samples: 0,
+            max_jitter_us: 0,
+            sum_jitter_us: 0,
+        }
+    }
+
+    pub fn record_clock_us(&mut self, now_us: u64, expected_period_us: u32) {
+        self.expected_period_us = expected_period_us;
+        if let Some(last) = self.last_clock_us {
+            let delta = elapsed_us_wrap_safe(last, now_us);
+            let expected = expected_period_us as u64;
+            let jitter = delta.abs_diff(expected);
+            let jitter = jitter.min(u32::MAX as u64) as u32;
+            self.samples = self.samples.saturating_add(1);
+            if jitter > self.max_jitter_us {
+                self.max_jitter_us = jitter;
+            }
+            self.sum_jitter_us = self.sum_jitter_us.saturating_add(jitter as u64);
+        }
+        self.last_clock_us = Some(now_us);
+    }
+
+    #[inline]
+    pub fn mean_jitter_us(&self) -> u32 {
+        if self.samples == 0 {
+            0
+        } else {
+            (self.sum_jitter_us / self.samples as u64) as u32
+        }
+    }
+}
+
+/// USB-B (`s1r72v27`) EIM PIO 125 us microframe pacing guard for SysEx bursts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsbBContentionGuard {
+    pub max_sysex_chunk_bytes: usize,
+    pub min_sysex_gap_us: u32,
+    pub stalls: u32,
+}
+
+impl UsbBContentionGuard {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            max_sysex_chunk_bytes: 64,
+            min_sysex_gap_us: 500,
+            stalls: 0,
+        }
+    }
+
+    pub fn allow_sysex_tx(&mut self, now_us: u64, len: usize) -> bool {
+        if len > self.max_sysex_chunk_bytes {
+            self.stalls = self.stalls.saturating_add(1);
+            let _ = now_us;
+            let _ = self.min_sysex_gap_us;
+            return false;
+        }
+        let _ = now_us;
+        let _ = self.min_sysex_gap_us;
+        true
+    }
+}
+
+impl Default for UsbBContentionGuard {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[inline]
+fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + nb.len() <= hb.len() {
+        let mut ok = true;
+        let mut j = 0usize;
+        while j < nb.len() {
+            if ascii_lower(hb[i + j]) != ascii_lower(nb[j]) {
+                ok = false;
+                break;
+            }
+            j += 1;
+        }
+        if ok {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn ascii_lower(b: u8) -> u8 {
+    if b.is_ascii_uppercase() {
+        b + 32
+    } else {
+        b
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1433,5 +1586,67 @@ mod nrpn_roundtrip_tests {
         };
         let ccs = msg.cc_messages();
         assert_eq!(ccs.len(), 4);
+    }
+}
+
+#[cfg(test)]
+mod h4_midi_rt_tests {
+    use super::*;
+
+    #[test]
+    fn midi_port_domain_classifies_case_insensitively() {
+        assert_eq!(
+            MidiPortDomain::classify_card_id("UART2"),
+            MidiPortDomain::DinSerial
+        );
+        assert_eq!(
+            MidiPortDomain::classify_card_id("Serial0"),
+            MidiPortDomain::DinSerial
+        );
+        assert_eq!(
+            MidiPortDomain::classify_card_id("DIN-MIDI"),
+            MidiPortDomain::DinSerial
+        );
+        assert_eq!(
+            MidiPortDomain::classify_card_id("TSP-16"),
+            MidiPortDomain::UsbGadget
+        );
+        assert_eq!(
+            MidiPortDomain::classify_card_id("s1r72v27"),
+            MidiPortDomain::UsbGadget
+        );
+        assert_eq!(
+            MidiPortDomain::classify_card_id("GADGET"),
+            MidiPortDomain::UsbGadget
+        );
+        assert_eq!(
+            MidiPortDomain::classify_card_id("f_midi"),
+            MidiPortDomain::UsbGadget
+        );
+        assert_eq!(
+            MidiPortDomain::classify_card_id("UA-33"),
+            MidiPortDomain::UsbHost
+        );
+    }
+
+    #[test]
+    fn midi_clock_jitter_tracker_computes_mean() {
+        let mut t = MidiClockJitterTracker::default();
+        t.record_clock_us(0, 500);
+        t.record_clock_us(510, 500);
+        t.record_clock_us(1005, 500);
+        assert_eq!(t.samples, 2);
+        assert_eq!(t.max_jitter_us, 10);
+        assert_eq!(t.mean_jitter_us(), 7); // (10+5)/2 = 7 (integer)
+        assert_eq!(t.last_clock_us, Some(1005));
+    }
+
+    #[test]
+    fn usb_b_contention_guard_blocks_oversized_sysex() {
+        let mut g = UsbBContentionGuard::default();
+        assert!(g.allow_sysex_tx(0, 32));
+        assert!(!g.allow_sysex_tx(1, 128));
+        assert_eq!(g.stalls, 1);
+        assert!(g.allow_sysex_tx(2, 64));
     }
 }

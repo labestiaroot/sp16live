@@ -2886,8 +2886,10 @@ impl PanelGestureState {
 struct MidiPortHandle {
     path: PathBuf,
     is_usb: bool,
+    domain: sp16_core::midi::MidiPortDomain,
     file: File,
     writable: bool,
+    dead: bool,
 }
 
 /// Encodes one [`MidiOutEvent`] into wire MIDI bytes `(bytes, len)`.
@@ -3017,6 +3019,39 @@ pub fn midi_card_id_is_din(card_id: &str) -> bool {
     id == "imxaudiomidi" || id.starts_with("imx") || id.starts_with("sp16")
 }
 
+/// Classifies a `/dev/snd/midiC{card}D{device}` RawMIDI node into a distinct
+/// [`sp16_core::midi::MidiPortDomain`] (DIN / USB-A host / USB-B gadget) by reading the
+/// owning card identity from `/proc/asound/card{N}/id`.
+fn rawmidi_port_domain(path: &Path) -> sp16_core::midi::MidiPortDomain {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return sp16_core::midi::MidiPortDomain::UsbHost;
+    };
+    let Some(card) = midi_card_index_from_dev_name(name) else {
+        return sp16_core::midi::MidiPortDomain::UsbHost;
+    };
+    let id_path = Path::new("/proc/asound")
+        .join(format!("card{card}"))
+        .join("id");
+    let Ok(card_id) = fs::read_to_string(id_path) else {
+        return sp16_core::midi::MidiPortDomain::classify_card_id("");
+    };
+    let card_id = card_id.trim();
+    if midi_card_id_is_din(card_id) {
+        sp16_core::midi::MidiPortDomain::DinSerial
+    } else {
+        sp16_core::midi::MidiPortDomain::classify_card_id(card_id)
+    }
+}
+
+/// Returns `true` for RawMIDI errors that indicate a device disconnect / shutdown.
+fn rawmidi_disconnect_error(err: &std::io::Error) -> bool {
+    if err.kind() == ErrorKind::BrokenPipe {
+        return true;
+    }
+    matches!(err.raw_os_error(), Some(19 | 5 | 108))
+}
+
+#[cfg(test)]
 /// Classifies a `/dev/snd/midiC{card}D{device}` RawMIDI node as DIN vs USB by reading the
 /// owning card identity from `/proc/asound/card{N}/id` (NEVER a hardcoded `midiC0D0`
 /// device index). Unresolvable nodes classify conservatively as USB.
@@ -3073,7 +3108,8 @@ fn rescan_rawmidi_ports(ports: &mut Vec<MidiPortHandle>) {
         if ports.iter().any(|h| h.path == path) {
             continue;
         }
-        let is_usb = !rawmidi_port_is_din(&path);
+        let domain = rawmidi_port_domain(&path);
+        let is_usb = domain != sp16_core::midi::MidiPortDomain::DinSerial;
         if let Ok(file) = OpenOptions::new()
             .read(true)
             .write(true)
@@ -3083,8 +3119,10 @@ fn rescan_rawmidi_ports(ports: &mut Vec<MidiPortHandle>) {
             ports.push(MidiPortHandle {
                 path,
                 is_usb,
+                domain,
                 file,
                 writable: true,
+                dead: false,
             });
         } else if let Ok(file) = OpenOptions::new()
             .read(true)
@@ -3094,8 +3132,10 @@ fn rescan_rawmidi_ports(ports: &mut Vec<MidiPortHandle>) {
             ports.push(MidiPortHandle {
                 path,
                 is_usb,
+                domain,
                 file,
                 writable: false,
+                dead: false,
             });
         }
     }
@@ -5043,51 +5083,67 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
 
             // MIDI IN: read, timestamp, parse, stale-filter, and route to Core 3.
             for port in &mut midi_ports {
-                let rx_enabled = if port.is_usb {
-                    midi_cfg.usb_b_in
-                } else {
+                if port.dead {
+                    continue;
+                }
+                let rx_enabled = if port.domain == sp16_core::midi::MidiPortDomain::DinSerial {
                     midi_cfg.din_in
+                } else {
+                    midi_cfg.usb_b_in
                 };
                 if !rx_enabled {
                     continue;
                 }
-                if let Ok(n) = port.file.read(&mut midi_buf) {
-                    let read_ts_us = start_instant
-                        .elapsed()
-                        .as_micros()
-                        .min(u128::from(u64::MAX)) as u64;
-                    for (byte_idx, &byte) in midi_buf[..n].iter().enumerate() {
-                        if (0x80..0xF8).contains(&byte) {
-                            // Record real arrival timestamp of the message's status byte.
-                            let byte_offset_us = (byte_idx as u64).saturating_mul(320);
-                            midi_msg_start_us = Some(read_ts_us.saturating_sub(byte_offset_us));
-                        }
-                        let Some(msg) = midi_parser.feed(byte) else {
-                            continue;
-                        };
-                        let event_ts_us = midi_msg_start_us.take().unwrap_or(read_ts_us);
-                        let dispatch_now_us = start_instant
+                match port.file.read(&mut midi_buf) {
+                    Ok(n) => {
+                        let read_ts_us = start_instant
                             .elapsed()
                             .as_micros()
                             .min(u128::from(u64::MAX))
                             as u64;
-                        let Some(fresh) = midi_filter.filter(msg, event_ts_us, dispatch_now_us)
-                        else {
-                            continue;
-                        };
-                        route_incoming_midi_with_transport(
-                            fresh,
-                            focus_snap.selected_track,
-                            midi_cfg.clock_rx,
-                            midi_cfg.transport_rx,
-                            dispatch_now_us,
-                            &mut midi_clock_prev_us,
-                            &mut midi_clock_ema_us,
-                            &mut midi_rack_sends,
-                            &midi_cmd_tx,
-                        );
+                        for (byte_idx, &byte) in midi_buf[..n].iter().enumerate() {
+                            if (0x80..0xF8).contains(&byte) {
+                                // Record real arrival timestamp of the message's status byte.
+                                let byte_offset_us = (byte_idx as u64).saturating_mul(320);
+                                midi_msg_start_us = Some(read_ts_us.saturating_sub(byte_offset_us));
+                            }
+                            let Some(msg) = midi_parser.feed(byte) else {
+                                continue;
+                            };
+                            let event_ts_us = midi_msg_start_us.take().unwrap_or(read_ts_us);
+                            let dispatch_now_us = start_instant
+                                .elapsed()
+                                .as_micros()
+                                .min(u128::from(u64::MAX))
+                                as u64;
+                            let Some(fresh) = midi_filter.filter(msg, event_ts_us, dispatch_now_us)
+                            else {
+                                continue;
+                            };
+                            route_incoming_midi_with_transport(
+                                fresh,
+                                focus_snap.selected_track,
+                                midi_cfg.clock_rx,
+                                midi_cfg.transport_rx,
+                                dispatch_now_us,
+                                &mut midi_clock_prev_us,
+                                &mut midi_clock_ema_us,
+                                &mut midi_rack_sends,
+                                &midi_cmd_tx,
+                            );
+                        }
                     }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(e) if rawmidi_disconnect_error(&e) => {
+                        port.dead = true;
+                    }
+                    Err(_) => {}
                 }
+            }
+            let had_dead = midi_ports.iter().any(|p| p.dead);
+            midi_ports.retain(|p| !p.dead);
+            if had_dead {
+                rescan_rawmidi_ports(&mut midi_ports);
             }
 
             // MIDI OUT: drain Core 3 `midi_out_ring`, order by intra-block `sample_offset`,
@@ -5113,17 +5169,27 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                     prev_offset = offset;
                     let (bytes, len) = encode_midi_out_event(ev);
                     for port in &mut midi_ports {
-                        if !port.writable {
+                        if port.dead || !port.writable {
                             continue;
                         }
-                        let tx_enabled = if port.is_usb {
-                            midi_cfg.usb_b_out
-                        } else {
-                            midi_cfg.din_out
-                        };
+                        let tx_enabled =
+                            if port.domain == sp16_core::midi::MidiPortDomain::DinSerial {
+                                midi_cfg.din_out
+                            } else {
+                                midi_cfg.usb_b_out
+                            };
                         if tx_enabled {
-                            let _ = port.file.write(&bytes[..len]);
+                            if let Err(e) = port.file.write(&bytes[..len]) {
+                                if rawmidi_disconnect_error(&e) {
+                                    port.dead = true;
+                                }
+                            }
                         }
+                    }
+                    let had_dead = midi_ports.iter().any(|p| p.dead);
+                    midi_ports.retain(|p| !p.dead);
+                    if had_dead {
+                        rescan_rawmidi_ports(&mut midi_ports);
                     }
                 }
             }

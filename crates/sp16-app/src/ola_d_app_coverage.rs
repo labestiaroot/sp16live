@@ -6,16 +6,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::hil_probe::run_hil_probe;
+use crate::hil_probe::{
+    parse_sched_rt_runtime_us, parse_sdma_bool_param, parse_ssi_fifo_errors,
+    probe_kernel_audio_telemetry, run_hil_probe,
+};
 use crate::lifecycle::{
-    build_clean_exit_frame, execute_clean_exit, StandbyHandoff, StandbyRefusal, TestFaultKind,
-    DEFAULT_NEXT_PATH, EXPECTED_RED_09_TEARDOWN_ORDER, STANDBY_EXIT_CODE,
+    build_clean_exit_frame, execute_clean_exit, BootContractEnv, StandbyHandoff, StandbyRefusal,
+    TestFaultKind, DEFAULT_NEXT_PATH, EXPECTED_RED_09_TEARDOWN_ORDER, STANDBY_EXIT_CODE,
 };
 use crate::self_check::{run_self_check, SELF_CHECK_COUNT};
 use crate::telemetry_log::{
-    copy_snapshot_to_stick, read_proc_rss_kb, validate_telemetry_dir, TelemetryChannel,
-    TelemetryKind, TelemetryRecord, TelemetrySnapshot, TelemetryStatus, TelemetryWriter,
-    DEFAULT_MAX_FILES, DEFAULT_MAX_FILE_BYTES, TELEMETRY_CHANNEL_CAP,
+    copy_snapshot_to_stick, read_proc_rss_kb, validate_telemetry_dir, write_app_status_json,
+    AppStatusSnapshot, TelemetryChannel, TelemetryKind, TelemetryRecord, TelemetrySnapshot,
+    TelemetryStatus, TelemetryWriter, DEFAULT_MAX_FILES, DEFAULT_MAX_FILE_BYTES,
+    TELEMETRY_CHANNEL_CAP,
 };
 use crate::wav_kit::{
     compute_waveform_peaks_i8, is_supported_audio_filename, load_audio_file_budgeted,
@@ -1133,4 +1137,83 @@ fn ola_d_app_self_check_hil_probe_and_wav_kit_edges() {
     assert_eq!(report.disk_wavs_discovered, 0);
 
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn wave_h1_h4_boot_contract_status_json_and_gc320_cli() {
+    // is_forbidden_pioneer_stock_path
+    assert!(crate::wav_kit::is_forbidden_pioneer_stock_path(
+        std::path::Path::new("/mnt/emmc/PIONEER DJ SAMPLER/x")
+    ));
+    assert!(!crate::wav_kit::is_forbidden_pioneer_stock_path(
+        std::path::Path::new("/mnt/emmc/sp16live")
+    ));
+    assert!(!crate::wav_kit::is_forbidden_pioneer_stock_path(
+        std::path::Path::new("/mnt/sp16/sp16live")
+    ));
+
+    // BootContractEnv
+    let env = BootContractEnv::from_env();
+    let _ = env.primary_data_dir();
+    assert_eq!(BootContractEnv::resolve_next_target("menu"), "menu");
+    assert_eq!(BootContractEnv::resolve_next_target("poweroff"), "poweroff");
+    assert_eq!(BootContractEnv::resolve_next_target("sp16live"), "sp16live");
+    assert_eq!(BootContractEnv::resolve_next_target("bogus"), "menu");
+    assert_eq!(BootContractEnv::resolve_next_target(""), "menu");
+
+    // write_app_status_json with quotes in screen name
+    let dir = temp_dir("status_json");
+    let snap = AppStatusSnapshot {
+        app: "sp16live".to_owned(),
+        version: "1.0".to_owned(),
+        unit: "unit".to_owned(),
+        screen: "foo\"bar".to_owned(),
+        render_backend: "gc320".to_owned(),
+        audio_rate: 48000,
+        audio_period: 128,
+        xruns: 0,
+        ssi_faults: 0,
+        rt_p99_us: 10,
+        rt_max_us: 20,
+        rss_mib: 1,
+        budget_mib: 2,
+        soc_temp_c: 42.0,
+        uptime_s: 5,
+    };
+    let path = dir.join("status.json");
+    write_app_status_json(&path, &snap).unwrap();
+    let body = fs::read_to_string(&path).unwrap();
+    assert!(body.contains("\\\""));
+    assert!(body.contains("\"screen\""));
+    assert!(body.contains("\"app\""));
+    assert!(body.len() <= 65536);
+    let _ = fs::remove_dir_all(dir);
+
+    // parse_cli_args
+    let r1 = super::parse_cli_args(vec![
+        "--render-backend".to_owned(),
+        "gc320".to_owned(),
+        "--self-check".to_owned(),
+    ]);
+    let _ = r1;
+    let r2 = super::parse_cli_args(vec![
+        "--render-backend=software".to_owned(),
+        "--self-check".to_owned(),
+    ]);
+    let _ = r2;
+    let r3 = super::parse_cli_args(vec!["--gc320-check".to_owned(), "all".to_owned()]);
+    assert!(matches!(
+        r3,
+        Ok(super::CliAction::Gc320Check { mode }) if mode == "all"
+    ));
+
+    let _ = super::run_gc320_check("all");
+
+    // hil_probe
+    let snap = probe_kernel_audio_telemetry();
+    let _ = snap;
+    assert_eq!(parse_ssi_fifo_errors("tue0=3 roe0=5"), Some((3, 5)));
+    assert_eq!(parse_sdma_bool_param("y"), Some(true));
+    assert_eq!(parse_sdma_bool_param("n"), Some(false));
+    assert_eq!(parse_sched_rt_runtime_us("  123\n"), Some(123));
 }
