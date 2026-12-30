@@ -6,13 +6,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use std::sync::Arc;
+
 use sp16_audio::{
-    decode_audio_file, encode_wav_stereo_bytes, render_offline, track_fx_target, AudioEngine,
-    AudioEngineError, ClapGainFx, ClapSlotRuntime, DiskStreamSource, DiskStreamer,
-    OfflineRenderConfig, OfflineRenderMode, OfflineWavBitDepth, RenderTailMode, RetiredObject,
-    SampleBuffer, WavBitDepth, MAX_CLAP_SLOTS,
+    decode_audio_file, encode_wav_stereo_bytes, render_offline, send_fx_target, track_fx_target,
+    AudioEngine, AudioEngineError, ClapGainFx, ClapSlotRuntime, ClapSynthOsc, DiskStreamSource,
+    DiskStreamer, OfflineRenderConfig, OfflineRenderMode, OfflineWavBitDepth, RenderTailMode,
+    RetiredObject, RtCommand, SampleBuffer, WavBitDepth, MAX_CLAP_SLOTS, RETIRED_RING_CAPACITY,
 };
-use sp16_core::{RackId, StepIdx, TrackId};
+use sp16_core::{FxSlotId, FxSlotTarget, RackId, SendBusId, StepIdx, TrackId};
+use sp16_dsp::{SidechainNode, StudioFxKind};
 use sp16_seq::StepEvent;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -476,6 +479,472 @@ fn cw1_d03_offline_render_per_track_stems_uses_requested_non_rack1_focus() {
                 "expected Rack 4 (1760 Hz) to dominate Rack 1 (220 Hz): mag_1760={mag_1760}, mag_220={mag_220}"
             );
         }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// CW1-B-01b: `DiskStreamer` looping EOF wraparound (`start(true)`), non-looping EOF
+/// (`start(false)` -> `is_eof()`), seek while paused vs playing, `rearm_for_voice_rt`,
+/// 48 kHz chunked resampling seek, `MemoryStereo` streaming, and clean drop shutdown.
+#[test]
+fn cw1_b01_disk_streamer_looping_eof_paused_seek_and_48k_resample() {
+    let dir = unique_temp_dir("cw1_b01_loop_eof");
+
+    // 1. Short 44.1 kHz stereo WAV with 2 distinct 1,024-frame halves (total 2,048 frames).
+    let half = 1_024usize;
+    let total = half * 2;
+    let mut pcm_l = vec![0.0f32; total];
+    let mut pcm_r = vec![0.0f32; total];
+    pcm_l[..half].fill(0.30);
+    pcm_r[..half].fill(-0.30);
+    pcm_l[half..].fill(-0.70);
+    pcm_r[half..].fill(0.70);
+
+    let wav_44k = dir.join("loop_eof_44k.wav");
+    let wav_bytes = encode_wav_stereo_bytes(&pcm_l, &pcm_r, 44_100, WavBitDepth::Pcm16);
+    assert!(fs::write(&wav_44k, &wav_bytes).is_ok());
+
+    let spawned = DiskStreamer::spawn(DiskStreamSource::FilePath(wav_44k), 512);
+    assert!(spawned.is_ok(), "44.1 kHz DiskStreamer::spawn failed");
+    if let Ok(streamer) = spawned {
+        assert!(streamer.is_file_backed_streaming());
+        assert_eq!(streamer.total_frames(), total);
+        assert!(streamer.ring_capacity() >= 512);
+        assert!(!streamer.is_playing());
+        assert!(format!("{streamer:?}").contains("DiskStreamer"));
+
+        // Zero-length read is a clean no-op.
+        let mut empty_l = [];
+        let mut empty_r = [];
+        assert_eq!(streamer.read_stereo_block(&mut empty_l, &mut empty_r), 0);
+
+        // Looping mode: read > 2.5x total frames to force multiple EOF wraparounds.
+        streamer.start(true);
+        assert!(streamer.is_playing());
+        let mut total_read = 0usize;
+        let mut saw_first_half = false;
+        let mut saw_second_half = false;
+        let mut out_l = [0.0f32; 64];
+        let mut out_r = [0.0f32; 64];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while total_read < total * 2 + 512 && Instant::now() < deadline {
+            let n = streamer.read_stereo_block(&mut out_l, &mut out_r);
+            if n > 0 {
+                total_read += n;
+                if (out_l[0] - 0.30).abs() < 0.02 {
+                    saw_first_half = true;
+                }
+                if (out_l[0] - (-0.70)).abs() < 0.02 {
+                    saw_second_half = true;
+                }
+            } else {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(
+            total_read >= total * 2,
+            "looping stream stalled at {total_read} frames"
+        );
+        assert!(saw_first_half && saw_second_half);
+        assert!(!streamer.is_eof());
+        assert!(streamer.streamed_frames() >= (total * 2) as u64);
+
+        // Non-looping mode via rearm_for_voice_rt: drain all frames until EOF.
+        streamer.rearm_for_voice_rt(0, false);
+        let mut non_loop_read = 0usize;
+        let eof_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < eof_deadline {
+            let n = streamer.read_stereo_block(&mut out_l, &mut out_r);
+            non_loop_read += n;
+            if streamer.is_eof() && streamer.available_frames() == 0 {
+                break;
+            }
+            if n == 0 {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(streamer.is_eof(), "non-looping stream must reach EOF");
+        assert!(
+            non_loop_read >= total - 64,
+            "expected ~{total} frames before EOF, got {non_loop_read}"
+        );
+        // Post-EOF read returns 0 and zero-fills output buffers.
+        out_l.fill(1.0);
+        out_r.fill(1.0);
+        assert_eq!(streamer.read_stereo_block(&mut out_l, &mut out_r), 0);
+        assert_eq!(out_l[0], 0.0);
+        assert_eq!(out_r[0], 0.0);
+
+        // Seek while paused: stop -> seek_frame(half) -> start(false) must deliver second half.
+        streamer.stop();
+        assert!(!streamer.is_playing());
+        streamer.seek_frame(half);
+        assert!(!streamer.is_eof());
+        streamer.start(false);
+        let resumed = read_first_converged_block(&streamer, Duration::from_secs(2));
+        assert!(resumed.is_some(), "paused seek resume timed out");
+        if let Some((rl, rr, n)) = resumed {
+            assert_eq!(n, 64);
+            assert!(
+                (rl[0] - (-0.70)).abs() < 0.02 && (rr[0] - 0.70).abs() < 0.02,
+                "paused seek delivered ({}, {}), expected (-0.70, 0.70)",
+                rl[0],
+                rr[0]
+            );
+        }
+
+        let _ = streamer.underrun_count();
+        streamer.stop();
+    }
+
+    // 2. 48 kHz WAV file exercising chunked linear resampling + non-44.1 kHz seek_out_frame.
+    let wav_48k = dir.join("resample_48k.wav");
+    let src_48k_frames = 4_800usize;
+    let mut l48 = vec![0.0f32; src_48k_frames];
+    let mut r48 = vec![0.0f32; src_48k_frames];
+    l48[..2_400].fill(0.25);
+    r48[..2_400].fill(-0.25);
+    l48[2_400..].fill(0.60);
+    r48[2_400..].fill(-0.60);
+    let bytes_48k = encode_wav_stereo_bytes(&l48, &r48, 48_000, WavBitDepth::Pcm16);
+    assert!(fs::write(&wav_48k, &bytes_48k).is_ok());
+
+    let spawned_48k = DiskStreamer::spawn(DiskStreamSource::FilePath(wav_48k), 512);
+    assert!(spawned_48k.is_ok(), "48 kHz DiskStreamer::spawn failed");
+    if let Ok(streamer_48k) = spawned_48k {
+        assert!(streamer_48k.is_file_backed_streaming());
+        let mid_out = streamer_48k.total_frames() / 2 + 128;
+        streamer_48k.rearm_for_voice_rt(mid_out, false);
+        let blk = read_first_converged_block(&streamer_48k, Duration::from_secs(2));
+        assert!(blk.is_some(), "48 kHz seek prefill timed out");
+        if let Some((rl, rr, n)) = blk {
+            assert_eq!(n, 64);
+            assert!(
+                (rl[0] - 0.60).abs() < 0.03 && (rr[0] - (-0.60)).abs() < 0.03,
+                "48 kHz seek got ({}, {}), expected (0.60, -0.60)",
+                rl[0],
+                rr[0]
+            );
+        }
+        streamer_48k.stop();
+    }
+
+    // 3. MemoryStereo backend looping wraparound + non-looping EOF + clean shutdown.
+    let mem_src = DiskStreamSource::MemoryStereo {
+        left: Arc::from(vec![0.45f32; 512].into_boxed_slice()),
+        right: Arc::from(vec![-0.45f32; 512].into_boxed_slice()),
+    };
+    let mem_spawned = DiskStreamer::spawn(mem_src, 256);
+    assert!(mem_spawned.is_ok());
+    if let Ok(mem_streamer) = mem_spawned {
+        assert!(!mem_streamer.is_file_backed_streaming());
+        assert_eq!(mem_streamer.total_frames(), 512);
+        mem_streamer.start(true);
+        let mut read_loop = 0usize;
+        let mut ol = [0.0f32; 64];
+        let mut or = [0.0f32; 64];
+        let dl = Instant::now() + Duration::from_secs(2);
+        while read_loop < 1_024 && Instant::now() < dl {
+            let n = mem_streamer.read_stereo_block(&mut ol, &mut or);
+            read_loop += n;
+            if n == 0 {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(read_loop >= 1_024);
+        assert!(!mem_streamer.is_eof());
+
+        mem_streamer.rearm_for_voice_rt(0, false);
+        let eof_dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < eof_dl {
+            let n = mem_streamer.read_stereo_block(&mut ol, &mut or);
+            if mem_streamer.is_eof() && mem_streamer.available_frames() == 0 {
+                break;
+            }
+            if n == 0 {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(mem_streamer.is_eof());
+        mem_streamer.stop();
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// CW1-D-01b: `AudioEngine` CLAP FX + CLAP Instrument replacement, removal, `drain_retired`,
+/// retired-ring overflow fallback, Send A/B CLAP + StudioEq + sidechain + telemetry accessors.
+#[test]
+fn cw1_d01_clap_fx_instrument_replace_drain_and_send_bus_processing() {
+    let mut engine = AudioEngine::new();
+    let r0 = RackId::from_const(0);
+    let t0 = TrackId::from_const(0);
+    let slot0 = FxSlotId::from_const(0);
+    let rack_bus0 = FxSlotTarget::RackBus {
+        rack: r0,
+        slot: slot0,
+    };
+    let send_a0 = send_fx_target(0, 0);
+    let send_b0 = send_fx_target(1, 0);
+    let master0 = FxSlotTarget::Master { slot: slot0 };
+
+    // 1. Load and replace a CLAP Instrument on (r0, t0) -> displaced runtime retired and drained.
+    assert!(engine
+        .load_clap_instrument(
+            r0,
+            t0,
+            ClapSlotRuntime::new(Box::new(ClapSynthOsc::default()))
+        )
+        .is_ok());
+    assert_eq!(engine.drain_retired(), 0);
+    assert!(engine
+        .load_clap_instrument(
+            r0,
+            t0,
+            ClapSlotRuntime::new(Box::new(ClapSynthOsc::default()))
+        )
+        .is_ok());
+    assert_eq!(engine.drain_retired(), 1);
+
+    // 2. Load CLAP FX on RackBus, Send A, Send B, Master + StudioEq on Send A & Send B.
+    assert!(send_a0.is_some() && send_b0.is_some());
+    if let (Some(sa0), Some(sb0)) = (send_a0, send_b0) {
+        assert!(engine
+            .load_clap_fx(
+                rack_bus0,
+                ClapSlotRuntime::new(Box::new(ClapGainFx::default()))
+            )
+            .is_ok());
+        assert!(engine
+            .load_clap_fx(sa0, ClapSlotRuntime::new(Box::new(ClapGainFx::default())))
+            .is_ok());
+        assert!(engine
+            .load_clap_fx(sb0, ClapSlotRuntime::new(Box::new(ClapGainFx::default())))
+            .is_ok());
+        assert!(engine
+            .load_clap_fx(
+                master0,
+                ClapSlotRuntime::new(Box::new(ClapGainFx::default()))
+            )
+            .is_ok());
+
+        assert!(engine.assign_studio_fx(sa0, StudioFxKind::Eq).is_ok());
+        assert!(engine.assign_studio_fx(sb0, StudioFxKind::Eq).is_ok());
+        assert!(engine
+            .connect_sidechain(
+                SidechainNode::Track {
+                    rack: r0,
+                    track: t0,
+                },
+                SidechainNode::Send(SendBusId::from_const(0)),
+            )
+            .is_ok());
+        assert!(engine
+            .connect_sidechain(
+                SidechainNode::Track {
+                    rack: r0,
+                    track: t0,
+                },
+                SidechainNode::Send(SendBusId::from_const(1)),
+            )
+            .is_ok());
+
+        // Route Track 0 to Send A and Send B and process blocks with Send A then Send B focused.
+        engine.track_config_mut(r0, t0).send_a = 0.5;
+        engine.track_config_mut(r0, t0).send_b = 0.5;
+        engine.set_cue_mix_gain(0.75);
+        assert!((engine.cue_mix_gain() - 0.75).abs() < 1e-6);
+
+        let tone = vec![0.4f32; 512];
+        assert!(engine.load_track_sample_mono(r0, t0, &tone).is_ok());
+        let zeros = [0.0f32; 64];
+
+        assert!(engine
+            .push_command(RtCommand::SetFocusedFxTarget(sa0))
+            .is_ok());
+        assert!(engine
+            .push_command(RtCommand::TriggerTrack {
+                rack: r0,
+                track: t0,
+                velocity: 127,
+                pitch_semitones: 0,
+                sample_offset: 0,
+            })
+            .is_ok());
+        for _ in 0..4 {
+            let _ = engine.process_block_io(&zeros, &zeros, &zeros, &zeros);
+        }
+
+        assert!(engine
+            .push_command(RtCommand::SetFocusedFxTarget(sb0))
+            .is_ok());
+        for _ in 0..4 {
+            let _ = engine.process_block_io(&zeros, &zeros, &zeros, &zeros);
+        }
+
+        // Verify telemetry, output, visual, cue, rack_config, and fork_join accessors.
+        assert!(engine.sample_clock() >= 8 * 64);
+        assert_eq!(engine.last_output().main_l.len(), 64);
+        let _ = engine.last_fx_visual();
+        let _ = engine.rack_config(r0);
+        let _ = engine.pump_clap_main_thread_callbacks();
+        let _ = engine.fork_join_stats();
+        let _ = engine.fork_join_worker_wakes();
+        let _ = engine.fork_join_fallback_count();
+
+        // Replace all 4 CLAP FX slots and drain all 4 retired runtimes at once.
+        assert!(engine
+            .load_clap_fx(
+                rack_bus0,
+                ClapSlotRuntime::new(Box::new(ClapGainFx::default()))
+            )
+            .is_ok());
+        assert!(engine
+            .load_clap_fx(sa0, ClapSlotRuntime::new(Box::new(ClapGainFx::default())))
+            .is_ok());
+        assert!(engine
+            .load_clap_fx(sb0, ClapSlotRuntime::new(Box::new(ClapGainFx::default())))
+            .is_ok());
+        assert!(engine
+            .load_clap_fx(
+                master0,
+                ClapSlotRuntime::new(Box::new(ClapGainFx::default()))
+            )
+            .is_ok());
+        assert_eq!(engine.drain_retired(), 4);
+
+        // Overflow retired_ring beyond RETIRED_RING_CAPACITY to exercise graceful fallback drop.
+        for _ in 0..(RETIRED_RING_CAPACITY + 8) {
+            assert!(engine
+                .load_clap_fx(
+                    master0,
+                    ClapSlotRuntime::new(Box::new(ClapGainFx::default()))
+                )
+                .is_ok());
+        }
+        let drained = engine.drain_retired();
+        assert!(
+            drained > 0 && drained <= RETIRED_RING_CAPACITY,
+            "expected bounded ring drain, got {drained}"
+        );
+        assert_eq!(engine.drain_retired(), 0);
+
+        // Remove CLAP FX and CLAP Instrument cleanly.
+        assert!(engine.remove_clap_fx(sa0).is_some());
+        assert!(engine.remove_clap_fx(sb0).is_some());
+        assert!(engine.remove_clap_fx(master0).is_some());
+        assert!(engine.remove_clap_fx(rack_bus0).is_some());
+        assert!(engine.remove_clap_instrument(r0, t0).is_some());
+        assert!(engine.remove_clap_instrument(r0, t0).is_none());
+    }
+}
+
+/// CW1-D-03b: `OfflineRenderMode::PerTrackStems` across Rack 1, Rack 8, Rack 16,
+/// out-of-range rack clamp (`rack: 99` -> Rack 16), and `track_mask: 0` master fallback.
+#[test]
+fn cw1_d03_per_track_stems_multi_rack_clamp_and_empty_mask_fallback() {
+    let dir = unique_temp_dir("cw1_d03_multi_rack");
+    let mut engine = AudioEngine::new();
+
+    let rack1 = RackId::from_const(0);
+    let rack8 = RackId::from_const(7);
+    let rack16 = RackId::from_const(15);
+    let track0 = TrackId::from_const(0);
+    let sr = 44_100.0f32;
+    let tone_len = 8_192usize;
+
+    let make_tone = |freq_hz: f32| -> Vec<f32> {
+        (0..tone_len)
+            .map(|i| (TAU * freq_hz * (i as f32) / sr).sin() * 0.8)
+            .collect()
+    };
+
+    assert!(engine
+        .load_track_sample_mono(rack1, track0, &make_tone(220.0))
+        .is_ok());
+    assert!(engine
+        .load_track_sample_mono(rack8, track0, &make_tone(880.0))
+        .is_ok());
+    assert!(engine
+        .load_track_sample_mono(rack16, track0, &make_tone(1_760.0))
+        .is_ok());
+
+    for r in [rack1, rack8, rack16] {
+        engine.set_step_event(r, track0, StepIdx::from_const(0), StepEvent::trigger(127));
+    }
+
+    // Verify Rack 1 (0), Rack 8 (7), Rack 16 (15), and out-of-range clamp (99 -> Rack 16).
+    let cases: [(u8, &str, f32, f32); 4] = [
+        (0, "multi-rack-01-track-01.wav", 220.0, 1_760.0),
+        (7, "multi-rack-08-track-01.wav", 880.0, 220.0),
+        (15, "multi-rack-16-track-01.wav", 1_760.0, 880.0),
+        (99, "multi-rack-16-track-01.wav", 1_760.0, 220.0),
+    ];
+
+    for (rack_arg, expected_name, want_hz, reject_hz) in cases {
+        let cfg = OfflineRenderConfig {
+            mode: OfflineRenderMode::PerTrackStems {
+                rack: rack_arg,
+                track_mask: 0b0000_0000_0000_0001,
+            },
+            bit_depth: OfflineWavBitDepth::Float32,
+            tail_mode: RenderTailMode::Cut,
+            normalize: false,
+            bars: 1,
+            sample_rate: 44_100,
+            output_dir: dir.clone(),
+            base_name: "multi".to_owned(),
+        };
+        let report = render_offline(&mut engine, &cfg, |_| {});
+        assert!(
+            report.is_ok(),
+            "render_offline failed for rack={rack_arg}: {report:?}"
+        );
+        if let Ok(rep) = report {
+            assert_eq!(rep.files.len(), 1);
+            let stem_path = &rep.files[0];
+            let fname = stem_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            assert_eq!(fname, expected_name);
+            let decoded = decode_audio_file(stem_path);
+            assert!(decoded.is_ok());
+            if let Ok(audio) = decoded {
+                let win = audio.left.len().min(tone_len);
+                let slice = &audio.left[..win];
+                let want_mag = tone_magnitude(slice, want_hz, sr);
+                let reject_mag = tone_magnitude(slice, reject_hz, sr);
+                assert!(
+                    want_mag > 0.05 && want_mag > reject_mag * 20.0,
+                    "rack={rack_arg}: expected {want_hz}Hz ({want_mag}) >> {reject_hz}Hz ({reject_mag})"
+                );
+            }
+        }
+    }
+
+    // Empty track_mask (0) must fall back cleanly to `<base_name>-master.wav`.
+    let fallback_cfg = OfflineRenderConfig {
+        mode: OfflineRenderMode::PerTrackStems {
+            rack: 7,
+            track_mask: 0,
+        },
+        bit_depth: OfflineWavBitDepth::Pcm16Tpdf,
+        tail_mode: RenderTailMode::Cut,
+        normalize: true,
+        bars: 1,
+        sample_rate: 44_100,
+        output_dir: dir.clone(),
+        base_name: "empty_mask".to_owned(),
+    };
+    let fallback_rep = render_offline(&mut engine, &fallback_cfg, |_| {});
+    assert!(fallback_rep.is_ok(), "empty track_mask fallback failed");
+    if let Ok(rep) = fallback_rep {
+        assert_eq!(rep.files.len(), 1);
+        let fname = rep.files[0]
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        assert_eq!(fname, "empty_mask-master.wav");
+        assert!(rep.files[0].exists());
     }
 
     let _ = fs::remove_dir_all(&dir);
