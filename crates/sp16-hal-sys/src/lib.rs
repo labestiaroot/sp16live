@@ -1140,14 +1140,20 @@ impl Gc320Blitter {
     /// Returns `Err(Unsupported)` when no GC320 is present.
     pub fn open(mask_way: u8, whole_step: u8) -> Result<Self, HalStatus> {
         let (rc, ctx) = ffi::gc320_open(mask_way, whole_step);
-        let st = HalStatus::from_raw(rc);
-        match st {
-            HalStatus::Ok => Ok(Self { ctx, closed: false }),
-            HalStatus::SysError => {
+        match rc {
+            0 => Ok(Self { ctx, closed: false }),
+            -22 => {
+                let _ = ctx;
+                Err(HalStatus::InvalidArg)
+            }
+            -19 => {
                 let _ = ctx;
                 Err(HalStatus::Unsupported)
             }
-            other => Err(other),
+            other => {
+                let _ = ctx;
+                Err(HalStatus::from_raw(other))
+            }
         }
     }
 
@@ -2274,5 +2280,13 @@ mod tests {
         }
 
         drop(blitter);
+    }
+
+    #[test]
+    fn gc320_open_maps_einval_to_invalid_arg() {
+        assert!(matches!(
+            Gc320Blitter::open(3, 0),
+            Err(HalStatus::InvalidArg)
+        ));
     }
 }
