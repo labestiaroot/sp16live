@@ -587,12 +587,13 @@ impl ModMatrixGrid {
         slot_idx: usize,
         slot: ModSlot,
     ) -> bool {
-        self.track_mut(rack, track).set_slot(
+        self.track_mut(rack, track).set_slot_with_kind(
             slot_idx,
             slot.source,
             slot.dest,
             slot.depth,
             slot.enabled,
+            slot.kind,
         )
     }
 

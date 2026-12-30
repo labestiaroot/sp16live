@@ -3835,6 +3835,12 @@ impl AudioEngine {
                 note: ev.note,
                 sample_offset,
             });
+            let slots = &mut self.midi_poly_tracker[ev.rack.index()][ev.track.index()];
+            for slot in slots.iter_mut() {
+                if *slot == Some(ev.note) {
+                    *slot = None;
+                }
+            }
         }
 
         // Emit 24-PPQN MIDI Clock Out pulses (`0xF8`) across `[start_tick, end_tick)`.
@@ -4767,8 +4773,6 @@ impl AudioEngine {
             let _ = self.telemetry_ring.try_pop();
             let _ = self.telemetry_ring.try_push(telemetry);
         }
-
-        core::mem::swap(&mut self.prev_sidechain_taps, &mut self.next_sidechain_taps);
 
         &self.output
     }

@@ -172,6 +172,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `C2-B-03` (`crates/sp16-dsp/src/mod_matrix.rs`): Mapped `pitch_bend`, `motion`, and `ribbon` (`values[7..=9]`) in `ModSourcesInput::from_array()`.
   - `C2-C-03` (`crates/sp16-core/src/budget.rs`): Decremented `total_used` before `pool_used` in `MemoryBudget::release()` to eliminate spurious `GlobalCeilingExceeded` under contention.
   - `C2-D-01` & `C2-D-02` (`scripts/analyze-telemetry.py`): Rejected non-empty `pstore.txt` (`pstore_oops_present`), corrupt/empty `evidence.jsonl`, and parsed `/bin/sp16-audio-snapshot` SDMA `cyclic_errors` and SSI FIFO faults.
+- **Convergence Wave C3 Hardening (`W1-B-01..08`):**
+  - `W1-B-01` & `W1-B-08` (`crates/sp16-audio/src/engine.rs`): Removed redundant second sidechain tap buffer swap that silenced default `PostFader` routes, and cleared completed gate notes from `midi_poly_tracker` in Step 3C.
+  - `W1-B-02` & `W1-B-03` (`crates/sp16-audio/src/offline_render.rs`): Stopped sequencer playback before `RenderTailMode::Wrap`/`Leave` tail capture and clamped `rack` in `PerTrackStems`.
+  - `W1-B-04`..`W1-B-07` (`crates/sp16-dsp/src/{studio_fx.rs,mod_matrix.rs,fx.rs,xy_fx.rs}`): Compacted `edge_meta` in `SidechainGraph::clear_destination`, preserved `ModSlotKind::Override` in `ModMatrixGrid::set_slot_entry`, fixed `StockCompFx` 128-sample lookahead ring read-before-write, and persisted `XyFxMode::LoFi` decimation state across per-sample chunks.
 
 ### Security
 - **Red Team Pre-Bare-Metal Round 3 (`RT-01`, `RT-02`, `RT-04`):**
@@ -186,6 +190,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Convergence Wave C2 Hardening (`C2-B-02`, `C2-C-01..02`, `C2-D-03`):**
   - `C2-B-02` (`crates/sp16-audio/src/clap.rs`): Pushed `ManuallyDrop::new(processor)` into `immortal_handles` unconditionally before `MemoryBudget` charging in `ClapQuarantineLedger::quarantine_processor()` (`TM-V3-09`).
   - `C2-C-01`, `C2-C-02` & `C2-D-03` (`crates/sp16-model/src/{bundle.rs,pioneer_prj.rs}`, `crates/sp16-app/src/baremetal_suite.rs`): Blocked ancestor symlinks, `..`, `PIONEER DJ SAMPLER`, and FAT32 8.3 `PIONE~1` across `.sixteen` saves, Pioneer exports, and bare-metal suite evidence (with `O_NOFOLLOW`), and enforced `stage_lock` on `export_pioneer_binary_prj` and `export_pioneer_sp16_zip`.
+- **Convergence Wave C3 Hardening (`W1-C-01`, `W1-D-01`):**
+  - `W1-C-01` & `W1-D-01` (`crates/sp16-model/src/bundle.rs`, `crates/sp16-app/src/lifecycle.rs`): Wired `validate_bundle_path()` into `ensure_safe_root_dir()`, and hardened `StandbyHandoff::prepare()` with `..`/symlink/canonical ancestor checks and arch-specific `O_NOFOLLOW`.
 
 ## [2.0.0] - 2026-12-27
 

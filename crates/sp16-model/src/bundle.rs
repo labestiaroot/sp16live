@@ -7040,6 +7040,7 @@ fn bundle_dir_name(base: &str) -> String {
 }
 
 fn ensure_safe_root_dir(root: &Path) -> Result<(), BundleError> {
+    validate_bundle_path(root)?;
     let meta = fs::symlink_metadata(root)?;
     let ft = meta.file_type();
     if ft.is_symlink() {

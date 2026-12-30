@@ -16,6 +16,23 @@ use sp16_hal_sys::{
 
 pub const DEFAULT_NEXT_PATH: &str = "/run/sp16-next";
 
+/// Linux `O_NOFOLLOW` flag value (architecture-specific: `0o100000` on ARM/AArch64,
+/// `0o400000` on x86/x86_64).
+#[cfg(all(unix, any(target_arch = "arm", target_arch = "aarch64")))]
+const O_NOFOLLOW_FLAG: i32 = 0o100000;
+#[cfg(all(unix, any(target_arch = "x86", target_arch = "x86_64")))]
+const O_NOFOLLOW_FLAG: i32 = 0o400000;
+#[cfg(all(
+    unix,
+    not(any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "x86_64"
+    ))
+))]
+const O_NOFOLLOW_FLAG: i32 = 0o400000;
+
 /// Mandatory `RED-09` slave-first Triple-SSI ALSA teardown order.
 pub const EXPECTED_RED_09_TEARDOWN_ORDER: [&str; 5] = [
     "hw:ak4452audio,1c",
@@ -395,6 +412,43 @@ impl StandbyHandoff {
             return Err(StandbyRefusal::ForbiddenFlashPath);
         }
 
+        let mut prefix = std::path::PathBuf::new();
+        let mut deepest_existing: Option<std::path::PathBuf> = None;
+        for comp in path.components() {
+            match comp {
+                std::path::Component::ParentDir => {
+                    return Err(StandbyRefusal::ForbiddenFlashPath);
+                }
+                std::path::Component::RootDir
+                | std::path::Component::CurDir
+                | std::path::Component::Prefix(_) => {
+                    prefix.push(comp.as_os_str());
+                }
+                std::path::Component::Normal(seg) => {
+                    prefix.push(seg);
+                    if let Ok(meta) = std::fs::symlink_metadata(&prefix) {
+                        if meta.file_type().is_symlink() {
+                            return Err(StandbyRefusal::ForbiddenFlashPath);
+                        }
+                        deepest_existing = Some(prefix.clone());
+                    }
+                }
+            }
+        }
+        if let Some(ancestor) = deepest_existing {
+            if let Ok(canon) = std::fs::canonicalize(&ancestor) {
+                if is_forbidden_device_path(&canon.to_string_lossy()) {
+                    return Err(StandbyRefusal::ForbiddenFlashPath);
+                }
+                if let Ok(rem) = path.strip_prefix(&ancestor) {
+                    let resolved = canon.join(rem);
+                    if is_forbidden_device_path(&resolved.to_string_lossy()) {
+                        return Err(StandbyRefusal::ForbiddenFlashPath);
+                    }
+                }
+            }
+        }
+
         persist().map_err(StandbyRefusal::PersistFailed)?;
 
         if let Some(parent) = path.parent() {
@@ -405,12 +459,14 @@ impl StandbyHandoff {
             }
         }
 
-        match std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&path)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(O_NOFOLLOW_FLAG);
+        }
+        match opts.open(&path) {
             Ok(f) => {
                 if let Err(e) = f.sync_all() {
                     return Err(StandbyRefusal::ReceiptWriteFailed(e.to_string()));
@@ -698,5 +754,68 @@ mod tests {
         std::env::remove_var("BOOTMENU_STANDBY_READY");
         let h = StandbyHandoff::new();
         assert_eq!(h.prepare(|| Ok(())), Err(StandbyRefusal::NoHandoffPath));
+    }
+
+    #[test]
+    fn w1_d01_standby_handoff_rejects_parent_dir_and_symlinks() {
+        let pid = process::id();
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("sp16_standby_d01_{pid}_{seq}"));
+        let _ = fs::remove_dir_all(&root);
+        assert!(fs::create_dir_all(&root).is_ok());
+
+        // 1. Rejects `..` traversal component before invoking persist.
+        let mut persisted = false;
+        let traversal = root.join("sub").join("..").join("standby.ready");
+        let h_trav = StandbyHandoff::with_path(Some(traversal));
+        assert_eq!(
+            h_trav.prepare(|| {
+                persisted = true;
+                Ok(())
+            }),
+            Err(StandbyRefusal::ForbiddenFlashPath)
+        );
+        assert!(!persisted);
+
+        #[cfg(unix)]
+        {
+            // 2. Rejects symlinked target receipt file and leaves victim file untouched.
+            let victim = root.join("victim.txt");
+            assert!(fs::write(&victim, b"untouched-victim").is_ok());
+            let link_receipt = root.join("standby-link.ready");
+            assert!(std::os::unix::fs::symlink(&victim, &link_receipt).is_ok());
+            let h_link = StandbyHandoff::with_path(Some(link_receipt));
+            assert_eq!(
+                h_link.prepare(|| {
+                    persisted = true;
+                    Ok(())
+                }),
+                Err(StandbyRefusal::ForbiddenFlashPath)
+            );
+            assert!(!persisted);
+            assert_eq!(
+                fs::read(&victim).ok().as_deref(),
+                Some(&b"untouched-victim"[..])
+            );
+
+            // 3. Rejects symlinked parent directory.
+            let real_parent = root.join("real_parent");
+            assert!(fs::create_dir_all(&real_parent).is_ok());
+            let link_parent = root.join("link_parent");
+            assert!(std::os::unix::fs::symlink(&real_parent, &link_parent).is_ok());
+            let via_link_parent = link_parent.join("standby.ready");
+            let h_parent = StandbyHandoff::with_path(Some(via_link_parent));
+            assert_eq!(
+                h_parent.prepare(|| {
+                    persisted = true;
+                    Ok(())
+                }),
+                Err(StandbyRefusal::ForbiddenFlashPath)
+            );
+            assert!(!persisted);
+            assert!(!real_parent.join("standby.ready").exists());
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

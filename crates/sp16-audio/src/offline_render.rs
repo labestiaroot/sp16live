@@ -218,7 +218,7 @@ where
                 }
             }
             OfflineRenderMode::PerTrackStems { rack, track_mask } => {
-                let r = rack;
+                let r = rack.min(15);
                 let mut any = false;
                 for t in 0u8..16 {
                     if (track_mask & (1u16 << t)) == 0 {
@@ -398,6 +398,7 @@ where
             final_r = base_r;
         }
         RenderTailMode::Wrap => {
+            engine.seq.playing = false;
             let tail_frames = ((4.0 * sample_rate as f32).round() as usize).max(BLOCK_FRAMES);
             let mut tail_l = vec![0.0f32; tail_frames];
             let mut tail_r = vec![0.0f32; tail_frames];
@@ -421,6 +422,7 @@ where
             max_tail_seconds,
             silence_threshold_db,
         } => {
+            engine.seq.playing = false;
             let max_tail_frames = (max_tail_seconds.max(0.0) * sample_rate as f32).round() as usize;
             let threshold_lin = 10.0f32.powf(silence_threshold_db / 20.0);
             let mut tail_l: Vec<f32> = Vec::new();
