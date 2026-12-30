@@ -15,6 +15,7 @@ use std::process::ExitCode;
 use lifecycle::{execute_clean_exit, execute_test_fault, TestFaultKind, DEFAULT_NEXT_PATH};
 use live::{resolve_default_data_dir, run_live, LiveOptions};
 pub use self_check::{run_self_check, SELF_CHECK_COUNT};
+use sp16_render::RenderBackend;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -25,6 +26,9 @@ enum CliAction {
     Help,
     SelfCheck,
     HilProbe,
+    Gc320Check {
+        mode: String,
+    },
     ClapProbe {
         path: PathBuf,
     },
@@ -52,6 +56,20 @@ where
         "--help" | "-h" if items.len() == 1 => Ok(CliAction::Help),
         "--self-check" if items.len() == 1 => Ok(CliAction::SelfCheck),
         "--hil-probe" if items.len() == 1 => Ok(CliAction::HilProbe),
+        "--gc320-check" => {
+            let mode = items.get(1).cloned().unwrap_or_else(|| "check".to_owned());
+            if items.len() > 2 {
+                return Err("--gc320-check accepts at most one mode argument".to_owned());
+            }
+            match mode.as_str() {
+                "check" | "scale" | "speed" | "time" | "show" | "all" => {
+                    Ok(CliAction::Gc320Check { mode })
+                }
+                _ => Err(format!(
+                    "unsupported --gc320-check mode '{mode}' (expected check|scale|speed|time|show|all)"
+                )),
+            }
+        }
         _ => parse_compound_args(&items),
     }
 }
@@ -78,6 +96,7 @@ fn parse_compound_args(items: &[String]) -> Result<CliAction, String> {
     let mut crash_log: Option<String> = None;
     let mut telemetry_stdout: bool = false;
     let mut telemetry_dir: Option<std::path::PathBuf> = None;
+    let mut render_backend: Option<RenderBackend> = None;
 
     let mut idx = 0usize;
     while idx < items.len() {
@@ -85,6 +104,25 @@ fn parse_compound_args(items: &[String]) -> Result<CliAction, String> {
         if arg == "--live" {
             explicit_live = true;
             idx += 1;
+        } else if let Some(val) = arg.strip_prefix("--render-backend=") {
+            let Some(parsed) = RenderBackend::parse(val) else {
+                return Err(format!(
+                    "unsupported --render-backend '{val}' (expected auto|gc320|software|gles2)"
+                ));
+            };
+            render_backend = Some(parsed);
+            idx += 1;
+        } else if arg == "--render-backend" {
+            let Some(val) = items.get(idx + 1) else {
+                return Err("missing value for --render-backend".to_owned());
+            };
+            let Some(parsed) = RenderBackend::parse(val) else {
+                return Err(format!(
+                    "unsupported --render-backend '{val}' (expected auto|gc320|software|gles2)"
+                ));
+            };
+            render_backend = Some(parsed);
+            idx += 2;
         } else if let Some(val) = arg.strip_prefix("--clap-probe=") {
             if val.is_empty() {
                 return Err("empty value for --clap-probe".to_owned());
@@ -268,6 +306,7 @@ fn parse_compound_args(items: &[String]) -> Result<CliAction, String> {
             capture_dir,
             telemetry_stdout,
             telemetry_dir,
+            render_backend: render_backend.unwrap_or(RenderBackend::Auto),
         }));
     }
 
@@ -346,6 +385,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Ok(CliAction::Gc320Check { mode }) => run_gc320_check(&mode),
         Ok(CliAction::ClapProbe { path }) => {
             let code = sp16_audio::run_clap_probe_cli(&path);
             ExitCode::from(code.clamp(0, 255) as u8)
@@ -382,6 +422,44 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn run_gc320_check(mode: &str) -> ExitCode {
+    let blitter = sp16_hal_sys::Gc320Blitter::open(0, 0);
+    let blitter_available = match &blitter {
+        Ok(b) => b.is_available(),
+        Err(_) => false,
+    };
+    let gpu_model = match &blitter {
+        Ok(b) => b.gpu_model(),
+        Err(_) => 0u32,
+    };
+
+    let geom_1600_ok = sp16_hal_sys::gc320_validate_surface_geometry(800, 480, 1600, 2).is_ok();
+    let geom_3200_ok = sp16_hal_sys::gc320_validate_surface_geometry(800, 480, 3200, 4).is_ok();
+
+    let (pixels_ok, pixel_mismatches) =
+        sp16_render::gc320_pixels_within_tolerance(&[100, 120, 140, 255], &[101, 119, 141, 255], 3);
+
+    let pu_stats = sp16_hal_sys::read_pu_stats(None);
+    let pu_stats_available = match &pu_stats {
+        Ok(stats) => stats.available,
+        Err(_) => false,
+    };
+    let pu_on_count = match &pu_stats {
+        Ok(stats) => stats.on_count,
+        Err(_) => 0u64,
+    };
+
+    if let Ok(b) = blitter {
+        b.close();
+    }
+
+    println!(
+        "{{\"mode\":\"{mode}\",\"blitter_available\":{blitter_available},\"gpu_model\":{gpu_model},\"geom_1600_ok\":{geom_1600_ok},\"geom_3200_ok\":{geom_3200_ok},\"pixels_ok\":{pixels_ok},\"pixel_mismatches\":{pixel_mismatches},\"pu_stats_available\":{pu_stats_available},\"pu_on_count\":{pu_on_count}}}"
+    );
+
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]
@@ -444,6 +522,7 @@ mod tests {
                 capture_dir: Some(PathBuf::from("/tmp/sp16-caps")),
                 telemetry_stdout: false,
                 telemetry_dir: None,
+                ..LiveOptions::default()
             }))
         );
         assert_eq!(
@@ -734,6 +813,7 @@ mod tests {
                 capture_dir: Some(PathBuf::from("/tmp/cap")),
                 telemetry_stdout: true,
                 telemetry_dir: Some(PathBuf::from("/tmp/tel")),
+                ..LiveOptions::default()
             }))
         );
         assert_eq!(

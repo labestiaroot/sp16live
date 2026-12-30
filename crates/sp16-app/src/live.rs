@@ -103,6 +103,7 @@ use sp16_model::{
     MASTER_FX_SLOT_COUNT, MOD_MATRIX_SLOT_COUNT, PRJ_MAX_INFLATE_BYTES, PROPHET6_PARAM_DRIVE,
     RACK_FX_SLOT_COUNT, SEND_FX_SLOT_COUNT, TRACK_FX_SLOT_COUNT,
 };
+use sp16_render::RenderBackend;
 use sp16_render::{encode_png_rgba8, ActiveRenderBackend, Gles2Capabilities, Gles2Runtime};
 use sp16_seq::{
     ArrangerRtSection, ChordType, LaunchQuantize, PatternLaunchScope as SeqLaunchScope, ScaleKind,
@@ -201,6 +202,7 @@ pub struct LiveOptions {
     pub capture_dir: Option<PathBuf>,
     pub telemetry_stdout: bool,
     pub telemetry_dir: Option<PathBuf>,
+    pub render_backend: RenderBackend,
 }
 
 impl Default for LiveOptions {
@@ -212,6 +214,7 @@ impl Default for LiveOptions {
             capture_dir: None,
             telemetry_stdout: false,
             telemetry_dir: None,
+            render_backend: RenderBackend::Auto,
         }
     }
 }
@@ -7680,6 +7683,7 @@ mod tests {
             capture_dir: Some(cap_dir.clone()),
             telemetry_stdout: false,
             telemetry_dir: None,
+            render_backend: RenderBackend::Auto,
         };
 
         let res = run_live(&opts);
