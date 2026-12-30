@@ -2912,7 +2912,10 @@ pub fn export_pioneer_binary_prj(
     model: &AppModel,
     out_file: &Path,
 ) -> Result<PrjCompatReport, PrjError> {
-    validate_external_path(out_file)?;
+    if model.pro_dj_link().stage_lock {
+        return Err(PrjError::StageLockActive);
+    }
+    validate_export_path(out_file)?;
     let (bytes, report) = encode_pioneer_binary_prj(model)?;
     if let Some(parent) = out_file.parent().filter(|p| !p.as_os_str().is_empty()) {
         if !parent.exists() {
@@ -2964,7 +2967,7 @@ pub fn export_pioneer_tpkg_zip(
     if model.pro_dj_link().stage_lock {
         return Err(PrjError::StageLockActive);
     }
-    validate_external_path(out_zip)?;
+    validate_export_path(out_zip)?;
     if let Some(idx) = scene_only {
         if idx >= RACK_COUNT {
             return Err(PrjError::InvalidHeader);
@@ -3085,7 +3088,10 @@ pub fn export_pioneer_sp16_zip(
     out_zip: &Path,
     samples_root: Option<&Path>,
 ) -> Result<PrjCompatReport, PrjError> {
-    validate_external_path(out_zip)?;
+    if model.pro_dj_link().stage_lock {
+        return Err(PrjError::StageLockActive);
+    }
+    validate_export_path(out_zip)?;
     let (prj_bytes, report) = encode_pioneer_binary_prj(model)?;
 
     let mut entries = vec![
@@ -3546,7 +3552,7 @@ pub fn export_pioneer_prj(model: &AppModel, out_dir: &Path) -> Result<PrjCompatR
     if model.pro_dj_link().stage_lock {
         return Err(PrjError::StageLockActive);
     }
-    validate_external_path(out_dir)?;
+    validate_export_path(out_dir)?;
 
     if let Ok(meta) = fs::symlink_metadata(out_dir) {
         if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -4011,6 +4017,57 @@ fn validate_external_path(path: &Path) -> Result<(), PrjError> {
             Component::CurDir | Component::Prefix(_) => {}
         }
     }
+    Ok(())
+}
+
+fn is_forbidden_pioneer_segment(seg: &std::ffi::OsStr) -> bool {
+    let lower = seg.to_string_lossy().to_ascii_lowercase();
+    lower == "pioneer dj sampler" || lower.starts_with("pione~")
+}
+
+fn validate_export_path(path: &Path) -> Result<(), PrjError> {
+    validate_external_path(path)?;
+
+    let mut prefix = PathBuf::new();
+    let mut deepest_existing: Option<PathBuf> = None;
+
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => return Err(PrjError::PathTraversal),
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {
+                prefix.push(comp.as_os_str());
+            }
+            Component::Normal(seg) => {
+                if is_forbidden_pioneer_segment(seg) {
+                    return Err(PrjError::PathTraversal);
+                }
+                prefix.push(seg);
+                if let Ok(meta) = fs::symlink_metadata(&prefix) {
+                    if meta.file_type().is_symlink() {
+                        return Err(PrjError::PathTraversal);
+                    }
+                    deepest_existing = Some(prefix.clone());
+                }
+            }
+        }
+    }
+
+    if let Some(ancestor) = deepest_existing {
+        if let Ok(canon) = fs::canonicalize(&ancestor) {
+            if canon.starts_with("/dev") || canon.starts_with("/sys") || canon.starts_with("/proc")
+            {
+                return Err(PrjError::PathTraversal);
+            }
+            for comp in canon.components() {
+                if let Component::Normal(seg) = comp {
+                    if is_forbidden_pioneer_segment(seg) {
+                        return Err(PrjError::PathTraversal);
+                    }
+                }
+            }
+        }
+    }
+
     Ok(())
 }
 

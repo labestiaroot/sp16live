@@ -184,12 +184,17 @@ impl WsolaStretcher {
 
     /// Coarse-to-fine normalized cross-correlation search around `nominal_pos` returning the
     /// optimal source offset `delta` in `[-WSOLA_SEARCH_DELTA, +WSOLA_SEARCH_DELTA]`.
-    fn find_best_delta(&self, src_l: &[f32], src_r: &[f32], nominal_pos: f64) -> isize {
+    fn find_best_delta(
+        &self,
+        src_l: &[f32],
+        src_r: &[f32],
+        start: usize,
+        end: usize,
+        nominal_pos: f64,
+    ) -> isize {
         if !self.have_ref {
             return 0;
         }
-        let start = self.start_frame;
-        let end = self.end_frame;
         let pitch = self.pitch_ratio as f64;
         let loop_mode = self.loop_mode;
         let unity_pitch = abs_f32(self.pitch_ratio - 1.0) < 1.0e-5;
@@ -287,7 +292,7 @@ impl WsolaStretcher {
         let analysis_hop = (WSOLA_SYNTH_HOP as f64) / (self.time_stretch as f64);
         let overlap_offset = (WSOLA_SYNTH_HOP as f64) * pitch - analysis_hop;
         let have_ref = self.have_ref;
-        let delta = self.find_best_delta(src_l, src_r, self.analysis_pos);
+        let delta = self.find_best_delta(src_l, src_r, start, end, self.analysis_pos);
         let grain_start = if have_ref {
             self.analysis_pos + overlap_offset + (delta as f64)
         } else {

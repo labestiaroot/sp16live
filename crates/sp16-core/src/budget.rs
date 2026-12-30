@@ -176,8 +176,8 @@ impl MemoryBudget {
     }
 
     fn release(&self, pool: BudgetPool, bytes: usize) {
-        self.pool_used[pool.index()].fetch_sub(bytes, Ordering::AcqRel);
         self.total_used.fetch_sub(bytes, Ordering::AcqRel);
+        self.pool_used[pool.index()].fetch_sub(bytes, Ordering::AcqRel);
     }
 }
 

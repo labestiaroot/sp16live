@@ -32,7 +32,7 @@ pub enum ModSource {
 }
 
 impl ModSource {
-    /// Total number of canonical modulation sources (`7`).
+    /// Total number of canonical modulation sources (`10`).
     pub const COUNT: usize = 10;
 
     /// All canonical modulation sources in enum order.
@@ -49,7 +49,7 @@ impl ModSource {
         Self::Ribbon,
     ];
 
-    /// Convert a raw discriminant (`0..7`) into a [`ModSource`].
+    /// Convert a raw discriminant (`0..10`) into a [`ModSource`].
     #[inline]
     pub const fn from_u8(raw: u8) -> Option<Self> {
         match raw {
@@ -196,7 +196,7 @@ impl ModSourcesInput {
         ribbon: 0.0,
     };
 
-    /// Construct from a 7-element array ordered by [`ModSource::ALL`].
+    /// Construct from a 10-element array ordered by [`ModSource::ALL`].
     #[inline]
     pub const fn from_array(values: [f32; ModSource::COUNT]) -> Self {
         Self {
@@ -208,9 +208,9 @@ impl ModSourcesInput {
             macro1: values[5],
             macro2: values[6],
             macro3: 0.0,
-            pitch_bend: 0.0,
-            motion: 0.0,
-            ribbon: 0.0,
+            pitch_bend: values[7],
+            motion: values[8],
+            ribbon: values[9],
         }
     }
 

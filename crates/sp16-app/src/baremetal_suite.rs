@@ -7,9 +7,29 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Linux `O_NOFOLLOW` flag value (architecture-specific: `0o100000` on ARM/AArch64,
+/// `0o400000` on x86/x86_64).
+#[cfg(all(unix, any(target_arch = "arm", target_arch = "aarch64")))]
+const O_NOFOLLOW_FLAG: i32 = 0o100000;
+#[cfg(all(unix, any(target_arch = "x86", target_arch = "x86_64")))]
+const O_NOFOLLOW_FLAG: i32 = 0o400000;
+#[cfg(all(
+    unix,
+    not(any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "x86_64"
+    ))
+))]
+const O_NOFOLLOW_FLAG: i32 = 0o400000;
 
 use sp16_core::midi::{MidiClockJitterTracker, MidiPortDomain, UsbBContentionGuard};
 use sp16_core::{MemoryBudget, MIB};
@@ -264,18 +284,74 @@ pub fn default_output_dir(ts: u64) -> PathBuf {
     std::env::temp_dir().join(format!("sp16live-hil-{ts}"))
 }
 
+fn is_forbidden_pioneer_segment(seg: &std::ffi::OsStr) -> bool {
+    let lower = seg.to_string_lossy().to_ascii_lowercase();
+    lower == "pioneer dj sampler" || lower.starts_with("pione~")
+}
+
 fn forbidden_path(path: &Path) -> bool {
+    if path.as_os_str().is_empty() || path.as_os_str().as_encoded_bytes().contains(&0) {
+        return true;
+    }
     let text = path.to_string_lossy();
     if is_forbidden_device_path(&text) {
         return true;
     }
     let lower = text.to_ascii_lowercase();
-    lower.contains("/dev/mtd")
+    if lower.contains("/dev/mtd")
         || lower.contains("/dev/ubi")
         || lower.contains("mmcblk0")
         || lower.contains("/dev/watchdog")
         || lower.contains("/dev/mem")
         || lower.contains("pioneer dj sampler")
+    {
+        return true;
+    }
+
+    let mut prefix = PathBuf::new();
+    let mut deepest_existing: Option<PathBuf> = None;
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => return true,
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {
+                prefix.push(comp.as_os_str());
+            }
+            Component::Normal(seg) => {
+                if is_forbidden_pioneer_segment(seg) {
+                    return true;
+                }
+                prefix.push(seg);
+                if let Ok(meta) = fs::symlink_metadata(&prefix) {
+                    if meta.file_type().is_symlink() {
+                        return true;
+                    }
+                    deepest_existing = Some(prefix.clone());
+                }
+            }
+        }
+    }
+
+    if let Some(ancestor) = deepest_existing {
+        if let Ok(canon) = fs::canonicalize(&ancestor) {
+            let canon_text = canon.to_string_lossy();
+            if is_forbidden_device_path(&canon_text) {
+                return true;
+            }
+            if canon.starts_with("/dev") || canon.starts_with("/sys") || canon.starts_with("/proc")
+            {
+                return true;
+            }
+            for comp in canon.components() {
+                if let Component::Normal(seg) = comp {
+                    if is_forbidden_pioneer_segment(seg) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    false
 }
 
 fn metric(out: &mut Metrics, key: &str, value: impl ToString) {
@@ -980,6 +1056,27 @@ fn render_summary(report: &BareMetalSuiteReport) -> String {
     md
 }
 
+fn write_file_nofollow(path: &Path, data: &[u8]) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to write through symlink: {}",
+                path.display()
+            ));
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.custom_flags(O_NOFOLLOW_FLAG);
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    file.write_all(data)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(())
+}
+
 pub fn write_suite_evidence(
     report: &BareMetalSuiteReport,
     out_dir: &Path,
@@ -988,11 +1085,14 @@ pub fn write_suite_evidence(
         return Err("forbidden output path (ZERO-FLASH)".to_owned());
     }
     fs::create_dir_all(out_dir).map_err(|e| format!("create out_dir: {e}"))?;
+    if forbidden_path(out_dir) {
+        return Err("forbidden output path (ZERO-FLASH)".to_owned());
+    }
 
     let jsonl_path = out_dir.join("evidence.jsonl");
     let summary_path = out_dir.join("SUMMARY.md");
 
-    // Safety: never write to forbidden paths.
+    // Safety: never write to forbidden paths or through symlinks.
     if forbidden_path(&jsonl_path) || forbidden_path(&summary_path) {
         return Err("forbidden output path (ZERO-FLASH)".to_owned());
     }
@@ -1004,10 +1104,12 @@ pub fn write_suite_evidence(
     }
     jsonl.push_str(&summary_json(report));
     jsonl.push('\n');
-    fs::write(&jsonl_path, jsonl).map_err(|e| format!("write evidence.jsonl: {e}"))?;
+    write_file_nofollow(&jsonl_path, jsonl.as_bytes())
+        .map_err(|e| format!("write evidence.jsonl: {e}"))?;
 
     let md = render_summary(report);
-    fs::write(&summary_path, md).map_err(|e| format!("write SUMMARY.md: {e}"))?;
+    write_file_nofollow(&summary_path, md.as_bytes())
+        .map_err(|e| format!("write SUMMARY.md: {e}"))?;
 
     let artifacts = SuiteArtifacts {
         out_dir: out_dir.to_path_buf(),

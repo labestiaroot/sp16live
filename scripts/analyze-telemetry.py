@@ -140,6 +140,9 @@ class Collector:
         self.midi_jitter_p99_us = None
         self.collection_failures = []
         self.missing_required = []
+        self.pstore_non_empty = False
+        self.evidence_parse_errors = 0
+        self.evidence_present = False
 
     def add_latency(self, v):
         num = _number(v)
@@ -207,8 +210,10 @@ class Collector:
             try:
                 obj = json.loads(line)
             except json.JSONDecodeError:
+                self.evidence_parse_errors += 1
                 continue
             if not isinstance(obj, dict):
+                self.evidence_parse_errors += 1
                 continue
             if obj.get("summary") is True:
                 grade = obj.get("grade")
@@ -291,7 +296,31 @@ def collect_from_dir(root: Path) -> Collector:
         except OSError:
             continue
         if name == "evidence.jsonl":
+            c.evidence_present = True
             c.parse_evidence_jsonl(text)
+            continue
+        if name == "pstore.txt":
+            stripped = text.strip()
+            if stripped and stripped.lower() != "none":
+                c.pstore_non_empty = True
+            continue
+        if name in ("sp16-audio-snapshot", "sp16-audio-snapshot.txt"):
+            ssi_sum = 0
+            for line in text.splitlines():
+                parts = line.strip().replace(":", " ").split()
+                if len(parts) < 2:
+                    continue
+                key_tok = parts[0].lower()
+                val_num = _number(parts[1])
+                if val_num is None:
+                    continue
+                iv = int(val_num)
+                if key_tok == "errors":
+                    c.cyclic_errors = max(c.cyclic_errors, iv)
+                elif key_tok.endswith(".tue0") or key_tok.endswith(".roe0"):
+                    ssi_sum += iv
+            if ssi_sum > 0:
+                c.ssi_fifo_errors = max(c.ssi_fifo_errors, ssi_sum)
             continue
         if name == "usb_b_midi_stress.json":
             try:
@@ -366,6 +395,12 @@ def grade_result(col: Collector, perc):
         critical = True
     if col.collection_failures:
         critical = True
+    if col.pstore_non_empty:
+        critical = True
+    if col.evidence_parse_errors > 0:
+        critical = True
+    if col.evidence_present and not col.evidence_phases and col.evidence_grade is None:
+        critical = True
     if col.evidence_fail_phases:
         critical = True
     if col.evidence_total_fail > 0:
@@ -395,6 +430,12 @@ def build_summary(col: Collector, root: Path, allow_incomplete: bool = False):
         failures.append("missing_required:" + name)
     if col.collection_failures:
         failures.append("collection_failures:" + str(len(col.collection_failures)))
+    if col.pstore_non_empty:
+        failures.append("pstore_oops_present")
+    if col.evidence_parse_errors > 0:
+        failures.append("evidence_parse_errors:" + str(col.evidence_parse_errors))
+    if col.evidence_present and not col.evidence_phases and col.evidence_grade is None:
+        failures.append("evidence_empty")
     if col.evidence_fail_phases:
         failures.append("evidence_fail:" + ",".join(col.evidence_fail_phases))
     non_pass_phases = _non_pass_evidence_phases(col)
@@ -461,6 +502,8 @@ def build_summary(col: Collector, root: Path, allow_incomplete: bool = False):
         "peak_soc_temp_c": col.peak_soc_temp_c,
         "temp_warn_c": TEMP_WARN_C,
         "temp_fail_c": TEMP_FAIL_C,
+        "pstore_non_empty": col.pstore_non_empty,
+        "evidence_parse_errors": col.evidence_parse_errors,
         "evidence_grade": col.evidence_grade,
         "evidence_fail_phases": col.evidence_fail_phases,
         "missing_required": col.missing_required,
