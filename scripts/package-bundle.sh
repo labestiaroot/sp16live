@@ -217,9 +217,16 @@ install -m 0644 "${BUNDLE_SRC}/alsa.conf" "${APP_DIR}/share/alsa/alsa.conf"
 if [ -f "${BUNDLE_SRC}/devaccess.conf.example" ]; then
   install -m 0644 "${BUNDLE_SRC}/devaccess.conf.example" "${APP_DIR}/devaccess.conf.example"
 fi
-if [ -f "${BUNDLE_SRC}/splash.bmp" ]; then
-  install -m 0644 "${BUNDLE_SRC}/splash.bmp" "${APP_DIR}/splash.bmp"
+if [ ! -f "${BUNDLE_SRC}/splash.bmp" ]; then
+  echo "package-bundle: missing bundle asset: ${BUNDLE_SRC}/splash.bmp" >&2
+  exit 1
 fi
+SPLASH_MAGIC="$(head -c 2 "${BUNDLE_SRC}/splash.bmp")"
+if [ "${SPLASH_MAGIC}" != "BM" ]; then
+  echo "package-bundle: corrupt/non-BMP splash.bmp (expected BM magic, got ${SPLASH_MAGIC})" >&2
+  exit 1
+fi
+install -m 0644 "${BUNDLE_SRC}/splash.bmp" "${APP_DIR}/splash.bmp"
 
 # Enforce pure LF line endings on staged text assets.
 for text_asset in "${APP_DIR}/app.ini" "${APP_DIR}/launch.sh" "${APP_DIR}/share/alsa/alsa.conf"; do
