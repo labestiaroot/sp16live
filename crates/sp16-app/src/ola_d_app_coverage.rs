@@ -1217,3 +1217,128 @@ fn wave_h1_h4_boot_contract_status_json_and_gc320_cli() {
     assert_eq!(parse_sdma_bool_param("n"), Some(false));
     assert_eq!(parse_sched_rt_runtime_us("  123\n"), Some(123));
 }
+
+#[test]
+fn wave_h1_h4_edge_branches_coverage() {
+    // parse_cli_args
+    let _ = super::parse_cli_args(vec!["--render-backend".to_owned(), "auto".to_owned()]);
+    let _ = super::parse_cli_args(vec!["--render-backend".to_owned(), "gles2".to_owned()]);
+    assert!(super::parse_cli_args(vec!["--render-backend=invalid".to_owned(),]).is_err());
+    let gc_default = super::parse_cli_args(vec!["--gc320-check".to_owned()]);
+    assert!(matches!(
+        gc_default,
+        Ok(super::CliAction::Gc320Check { mode }) if mode == "check"
+    ));
+    let gc_scale = super::parse_cli_args(vec!["--gc320-check".to_owned(), "scale".to_owned()]);
+    assert!(matches!(
+        gc_scale,
+        Ok(super::CliAction::Gc320Check { mode }) if mode == "scale"
+    ));
+
+    // write_app_status_json with special characters
+    let dir = temp_dir("status_json_edges");
+    let snap = AppStatusSnapshot {
+        app: "sp16live".to_owned(),
+        version: "1.0".to_owned(),
+        unit: "unit\n\r\t".to_owned(),
+        screen: "a\"b\\c\n\r\t".to_owned(),
+        render_backend: "gc320".to_owned(),
+        audio_rate: 48000,
+        audio_period: 128,
+        xruns: 0,
+        ssi_faults: 0,
+        rt_p99_us: 10,
+        rt_max_us: 20,
+        rss_mib: 1,
+        budget_mib: 2,
+        soc_temp_c: 42.0,
+        uptime_s: 5,
+    };
+    let path = dir.join("status.json");
+    write_app_status_json(&path, &snap).unwrap();
+    let body = fs::read_to_string(&path).unwrap();
+    assert!(body.contains("\\\\"));
+    assert!(body.contains("\\\""));
+    let _ = fs::remove_dir_all(&dir);
+
+    // invalid directory path
+    let bad_path = PathBuf::from("/nonexistent_sp16_dir_xyz/status.json");
+    assert!(write_app_status_json(&bad_path, &snap).is_err());
+
+    // parse_ssi_fifo_errors
+    assert_eq!(parse_ssi_fifo_errors("tue0=3 roe0=1"), Some((3, 1)));
+    assert_eq!(parse_ssi_fifo_errors("garbage"), None);
+    // parse_sdma_bool_param
+    assert_eq!(parse_sdma_bool_param("Y"), Some(true));
+    assert_eq!(parse_sdma_bool_param("N"), Some(false));
+    assert_eq!(parse_sdma_bool_param("1"), Some(true));
+    assert_eq!(parse_sdma_bool_param("0"), Some(false));
+    assert_eq!(parse_sdma_bool_param("true"), Some(true));
+    assert_eq!(parse_sdma_bool_param("false"), Some(false));
+    assert_eq!(parse_sdma_bool_param("invalid"), None);
+    // parse_sched_rt_runtime_us
+    assert_eq!(parse_sched_rt_runtime_us("950000"), Some(950000));
+    assert_eq!(parse_sched_rt_runtime_us("-1"), Some(-1));
+    assert_eq!(parse_sched_rt_runtime_us("bad"), None);
+
+    // BootContractEnv data_dir
+    let env_home = BootContractEnv {
+        unit: "u".to_owned(),
+        app_id: "a".to_owned(),
+        app_dir: ".".to_owned(),
+        stick: String::new(),
+        home: "/tmp/home".to_owned(),
+        kernel: "6.12".to_owned(),
+    };
+    assert_eq!(env_home.data_dir(), PathBuf::from("/tmp/home"));
+    let env_stick = BootContractEnv {
+        unit: "u".to_owned(),
+        app_id: "a".to_owned(),
+        app_dir: ".".to_owned(),
+        stick: "/tmp/stick".to_owned(),
+        home: String::new(),
+        kernel: "6.12".to_owned(),
+    };
+    assert_eq!(
+        env_stick.data_dir(),
+        PathBuf::from("/tmp/stick").join("sp16live")
+    );
+    let env_none = BootContractEnv {
+        unit: "u".to_owned(),
+        app_id: "a".to_owned(),
+        app_dir: ".".to_owned(),
+        stick: String::new(),
+        home: String::new(),
+        kernel: "6.12".to_owned(),
+    };
+    assert_eq!(env_none.data_dir(), PathBuf::from("./sp16live-data"));
+
+    // sp16_render
+    assert_eq!(
+        sp16_render::RenderBackend::parse("auto"),
+        Some(sp16_render::RenderBackend::Auto)
+    );
+    assert_eq!(
+        sp16_render::RenderBackend::parse("gc320"),
+        Some(sp16_render::RenderBackend::Gc320)
+    );
+    assert_eq!(
+        sp16_render::RenderBackend::parse("software"),
+        Some(sp16_render::RenderBackend::Software)
+    );
+    assert_eq!(
+        sp16_render::RenderBackend::parse("gles2"),
+        Some(sp16_render::RenderBackend::Gles2)
+    );
+    assert_eq!(sp16_render::RenderBackend::parse("bad"), None);
+    assert_eq!(sp16_render::RenderBackend::Auto.as_str(), "auto");
+    let _cal = sp16_render::Gc320Calibration::default();
+    let (ok, mm) = sp16_render::gc320_pixels_within_tolerance(&[1, 2, 3, 4], &[1, 2, 3, 4], 0);
+    assert!(ok && mm == 0);
+    let (ok, mm) = sp16_render::gc320_pixels_within_tolerance(&[1, 2, 3, 4], &[2, 2, 3, 4], 1);
+    assert!(ok && mm == 0);
+    let (ok, mm) = sp16_render::gc320_pixels_within_tolerance(&[1, 2, 3, 4], &[5, 2, 3, 4], 1);
+    assert!(!ok && mm == 1);
+    let (ok, mm) = sp16_render::gc320_pixels_within_tolerance(&[1, 2, 3, 4], &[1, 2, 3], 0);
+    assert!(!ok && mm == usize::MAX);
+}

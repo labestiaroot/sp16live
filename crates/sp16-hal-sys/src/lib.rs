@@ -1286,6 +1286,7 @@ pub fn color_preset_ctm_matrix(preset: DisplayColorPreset) -> Result<[i64; 9], H
 mod tests {
     extern crate std;
 
+    use super::ffi;
     use super::*;
 
     #[test]
@@ -2189,5 +2190,89 @@ mod tests {
             );
         }
         let _ = std::fs::remove_file(&lun_path);
+    }
+
+    #[test]
+    fn wave_h2_gc320_blitter_and_pu_stats_full_branch_coverage() {
+        // Synthetic context with drm_fd < 0 exercises the device-error branch.
+        let mut blitter = Gc320Blitter {
+            ctx: ffi::Sp16Gc320Ctx {
+                drm_fd: -1,
+                gpu_model: 0x320,
+                mask_way: 0,
+                whole_step: 0,
+                _pad: [0; 2],
+                jobs_submitted: 0,
+                jobs_proven: 0,
+                hung_errors: 0,
+                available: true,
+                _pad2: [0; 3],
+            },
+            closed: false,
+        };
+
+        assert!(blitter.is_available());
+        assert_eq!(blitter.gpu_model(), 0x320);
+        assert_eq!(blitter.jobs_submitted(), 0);
+        assert_eq!(blitter.jobs_proven(), 0);
+        assert_eq!(blitter.hung_errors(), 0);
+
+        assert_eq!(blitter.set_calibration(1, 1), Ok(()));
+        assert!(blitter.set_calibration(3, 0).is_err());
+        assert!(blitter.set_calibration(0, 2).is_err());
+
+        // Device-unavailable path returns Err without mutating hung counter.
+        assert!(blitter.record_job_proof(1, 1).is_err());
+        assert_eq!(blitter.hung_errors(), 0);
+
+        drop(blitter);
+
+        // Synthetic available context exercises Ok + mismatch + hung counter.
+        let mut blitter = Gc320Blitter {
+            ctx: ffi::Sp16Gc320Ctx {
+                drm_fd: 100000,
+                gpu_model: 0x320,
+                mask_way: 0,
+                whole_step: 0,
+                _pad: [0; 2],
+                jobs_submitted: 0,
+                jobs_proven: 0,
+                hung_errors: 0,
+                available: true,
+                _pad2: [0; 3],
+            },
+            closed: false,
+        };
+        assert_eq!(blitter.record_job_proof(1, 1), Ok(()));
+        assert!(blitter.record_job_proof(2, 99).is_err());
+        assert_eq!(blitter.hung_errors(), 1);
+
+        // read_pu_stats branches.
+        let _ = read_pu_stats(None);
+        assert!(read_pu_stats(Some("/tmp/nonexistent_sp16_pu_stats_xyz")).is_err());
+        assert!(read_pu_stats(Some("/dev/mem")).is_err());
+
+        // gc320_validate_surface_geometry edges.
+        assert!(gc320_validate_surface_geometry(800, 480, 3200, 4).is_ok());
+        assert!(gc320_validate_surface_geometry(801, 480, 1600, 2).is_err());
+        assert!(gc320_validate_surface_geometry(0, 480, 1600, 2).is_err());
+        assert!(gc320_validate_surface_geometry(8200, 480, 1600, 2).is_err());
+        assert!(gc320_validate_surface_geometry(800, 480, 1600, 1).is_err());
+        assert!(gc320_validate_surface_geometry(800, 480, 1600, 3).is_err());
+        assert!(gc320_validate_surface_geometry(800, 480, 1601, 2).is_err());
+        assert!(gc320_validate_surface_geometry(800, 480, 0, 2).is_err());
+
+        // color_preset_ctm_matrix all variants.
+        for preset in [
+            DisplayColorPreset::Normal,
+            DisplayColorPreset::Dim,
+            DisplayColorPreset::Warm,
+            DisplayColorPreset::Night,
+            DisplayColorPreset::Grey,
+        ] {
+            let _ = color_preset_ctm_matrix(preset);
+        }
+
+        drop(blitter);
     }
 }
