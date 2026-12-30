@@ -154,6 +154,23 @@ const INITIAL_POOL_FOOTPRINTS: [(BudgetPool, usize); 6] = [
 ];
 const PRODJLINK_PEER_EXPIRY_US: u64 = 5_000_000; // 5 s peer expiry
 const PRODJLINK_KEEPALIVE_INTERVAL_US: u64 = 1_500_000; // 1.5 s KeepAlive TX
+const PRODJLINK_IPV4_REFRESH_INTERVAL_US: u64 = 10_000_000; // 10 s DHCP IPv4 refresh
+/// Linux `O_NOFOLLOW` flag value (architecture-specific: `0o100000` on ARM/AArch64,
+/// `0o400000` on x86/x86_64).
+#[cfg(all(unix, any(target_arch = "arm", target_arch = "aarch64")))]
+const O_NOFOLLOW_FLAG: i32 = 0o100000;
+#[cfg(all(unix, any(target_arch = "x86", target_arch = "x86_64")))]
+const O_NOFOLLOW_FLAG: i32 = 0o400000;
+#[cfg(all(
+    unix,
+    not(any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "x86_64"
+    ))
+))]
+const O_NOFOLLOW_FLAG: i32 = 0o400000;
 pub(crate) const USB_OVERCURRENT_GPIO_LINE: u32 = 14; // GPIO4_IO14 -> /dev/gpiochip3 line 14
 /// Frame-0 panel `HardMute` smooth release ramp: `~24 ms` of LED fade-in over 8 ticks
 /// after Core 3 `audio-rt` flags `audio_ready` (first clean ALSA block).
@@ -3729,9 +3746,9 @@ fn spawn_prodjlink_thread(
             }
             // Stamp KeepAlive packets with the LIVE `eth0` IPv4 (never a hardcoded RFC 1918
             // address; falls back to the canonical link-local constant when offline).
-            let local_ipv4 = discover_eth0_ipv4();
-            let eth0_netmask = discover_eth0_netmask(local_ipv4);
-            let directed_broadcast = directed_broadcast_ipv4(local_ipv4, eth0_netmask);
+            let mut local_ipv4 = discover_eth0_ipv4();
+            let mut eth0_netmask = discover_eth0_netmask(local_ipv4);
+            let mut directed_broadcast = directed_broadcast_ipv4(local_ipv4, eth0_netmask);
             eprintln!(
                 "sp16live: pro dj link thread active on Core 0 ({}/3 UDP sockets, ip={}.{}.{}.{}, bcast={}.{}.{}.{})",
                 sockets.len(),
@@ -3752,6 +3769,7 @@ fn spawn_prodjlink_thread(
             let mut last_beat_phase = 0u8;
             let mut last_beat_rx_us = 0u64;
             let mut last_keepalive_tx_us = 0u64;
+            let mut last_ipv4_refresh_us: u64 = 0;
             let mut rx_buf = [0u8; PRO_DJ_LINK_MAX_PACKET_LEN];
             let mut tx_ka_buf = [0u8; PRO_DJ_LINK_BEAT_LEN];
             let start = Instant::now();
@@ -3768,6 +3786,31 @@ fn spawn_prodjlink_thread(
 
                 if enabled && !sockets.is_empty() {
                     let mut changed = prune_expired_peers(&mut peers, now_us) > 0;
+
+                    // Periodic DHCP/link-local `eth0` IPv4 refresh every 10 s so late DHCP
+                    // leases or link changes update KeepAlive source IP and directed broadcast.
+                    if now_us.saturating_sub(last_ipv4_refresh_us)
+                        >= PRODJLINK_IPV4_REFRESH_INTERVAL_US
+                    {
+                        last_ipv4_refresh_us = now_us;
+                        let prev_ipv4 = local_ipv4;
+                        local_ipv4 = discover_eth0_ipv4();
+                        eth0_netmask = discover_eth0_netmask(local_ipv4);
+                        directed_broadcast = directed_broadcast_ipv4(local_ipv4, eth0_netmask);
+                        if local_ipv4 != prev_ipv4 {
+                            eprintln!(
+                                "sp16live: pro dj link eth0 ipv4 updated (ip={}.{}.{}.{}, bcast={}.{}.{}.{})",
+                                local_ipv4[0],
+                                local_ipv4[1],
+                                local_ipv4[2],
+                                local_ipv4[3],
+                                directed_broadcast[0],
+                                directed_broadcast[1],
+                                directed_broadcast[2],
+                                directed_broadcast[3]
+                            );
+                        }
+                    }
 
                     // Periodic SP-16 KeepAlive TX on UDP 50000 every 1.5 s.
                     if now_us.saturating_sub(last_keepalive_tx_us)
@@ -3897,17 +3940,79 @@ fn spawn_prodjlink_thread(
 // ============================================================================
 
 fn save_capture_png(capture_dir: &Path, filename: &str, rgba: &[u8]) -> Result<PathBuf, String> {
+    if filename.is_empty()
+        || filename == "."
+        || filename == ".."
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains('\0')
+    {
+        return Err(format!("invalid capture filename: {filename:?}"));
+    }
+    if let Ok(meta) = fs::symlink_metadata(capture_dir) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to write capture into symlink dir {}",
+                capture_dir.display()
+            ));
+        }
+    }
     fs::create_dir_all(capture_dir).map_err(|e| {
         format!(
             "failed to create capture dir {}: {e}",
             capture_dir.display()
         )
     })?;
+    let dir_meta = fs::symlink_metadata(capture_dir)
+        .map_err(|e| format!("failed to stat capture dir {}: {e}", capture_dir.display()))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err(format!(
+            "capture dir {} is not a real directory",
+            capture_dir.display()
+        ));
+    }
     let png_bytes = encode_png_rgba8(u32::from(SCREEN_W), u32::from(SCREEN_H), rgba)
         .map_err(|e| format!("PNG encode failed for {filename}: {e:?}"))?;
     let dest = capture_dir.join(filename);
-    fs::write(&dest, &png_bytes)
-        .map_err(|e| format!("failed to write capture {}: {e}", dest.display()))?;
+    if let Ok(meta) = fs::symlink_metadata(&dest) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to overwrite symlink capture {}",
+                dest.display()
+            ));
+        }
+    }
+    let tmp = capture_dir.join(format!("{filename}.tmp"));
+    if let Ok(meta) = fs::symlink_metadata(&tmp) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to use symlink capture temp file {}",
+                tmp.display()
+            ));
+        }
+        if meta.file_type().is_file() {
+            fs::remove_file(&tmp).map_err(|e| {
+                format!("failed to remove stale capture temp {}: {e}", tmp.display())
+            })?;
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    opts.custom_flags(O_NOFOLLOW_FLAG);
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("failed to open capture temp {}: {e}", tmp.display()))?;
+    if let Err(e) = file.write_all(&png_bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to write capture {}: {e}", tmp.display()));
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp, &dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to commit capture {}: {e}", dest.display()));
+    }
     Ok(dest)
 }
 
@@ -4369,19 +4474,23 @@ fn handle_project_browser_action(
             }
         }
         ProjectBrowserAction::Rename { from, to } => {
-            let src = PathBuf::from(&from);
-            let has_parent_dir = src
-                .components()
-                .any(|component| matches!(component, Component::ParentDir));
-            if let Some(stem) = sanitize_project_stem(&to) {
-                if !has_parent_dir {
-                    let dst = projects_dir.join(format!("{stem}.sixteen"));
-                    if src.starts_with(projects_dir)
-                        && dst.starts_with(projects_dir)
-                        && project_parent_within_root(&src, projects_dir)
-                        && project_parent_within_root(&dst, projects_dir)
-                    {
-                        let _ = fs::rename(&src, &dst);
+            if !model.pro_dj_link().stage_lock {
+                let src = PathBuf::from(&from);
+                let has_parent_dir = src
+                    .components()
+                    .any(|component| matches!(component, Component::ParentDir));
+                if let Some(stem) = sanitize_project_stem(&to) {
+                    if !has_parent_dir {
+                        let dst = projects_dir.join(format!("{stem}.sixteen"));
+                        if src.starts_with(projects_dir)
+                            && dst.starts_with(projects_dir)
+                            && project_parent_within_root(&src, projects_dir)
+                            && project_parent_within_root(&dst, projects_dir)
+                            && fs::symlink_metadata(&src).is_ok_and(|m| !m.file_type().is_symlink())
+                            && fs::symlink_metadata(&dst).is_err()
+                        {
+                            let _ = fs::rename(&src, &dst);
+                        }
                     }
                 }
             }
@@ -4397,15 +4506,21 @@ fn handle_project_browser_action(
                     && p != projects_dir
                     && project_parent_within_root(&p, projects_dir)
                 {
-                    let target_inside_root = fs::canonicalize(&p)
-                        .ok()
-                        .zip(fs::canonicalize(projects_dir).ok())
-                        .is_some_and(|(target, root)| target.starts_with(root));
-                    if target_inside_root {
-                        if p.is_dir() {
-                            let _ = fs::remove_dir_all(&p);
-                        } else if p.is_file() {
-                            let _ = fs::remove_file(&p);
+                    if let Ok(meta) = fs::symlink_metadata(&p) {
+                        if !meta.file_type().is_symlink() {
+                            let target_inside_root = fs::canonicalize(&p)
+                                .ok()
+                                .zip(fs::canonicalize(projects_dir).ok())
+                                .is_some_and(|(target, root)| {
+                                    target.starts_with(&root) && target != root
+                                });
+                            if target_inside_root {
+                                if meta.file_type().is_dir() {
+                                    let _ = fs::remove_dir_all(&p);
+                                } else if meta.file_type().is_file() {
+                                    let _ = fs::remove_file(&p);
+                                }
+                            }
                         }
                     }
                 }
@@ -4452,6 +4567,7 @@ fn load_browser_selection_into_audio(
         let peaks = wav.waveform_peaks_i8();
         let frames = wav.frame_count;
         if let Ok(buf) = wav.into_sample_buffer_budgeted(Arc::clone(budget)) {
+            streamers.remove(&slot);
             if !preview_only {
                 model.dispatch(Command::SetTrackWaveformPeaks {
                     rack: target.rack,
@@ -4490,6 +4606,8 @@ fn load_browser_selection_into_audio(
         );
         if let Some(streamer) = asset.disk_streamer {
             streamers.insert(slot, streamer);
+        } else {
+            streamers.remove(&slot);
         }
         if !preview_only {
             model.dispatch(Command::SetTrackWaveformPeaks {

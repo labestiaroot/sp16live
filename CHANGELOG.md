@@ -157,12 +157,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `RT4-02` (`native/sp16-hal-612/src/sp16_hal_hw_612.c`, `sp16_hal_612.h`, `sp16-hal-sys`): Exported overflow-free `sp16_hal_alsa_advance_ptr()` for 32-bit ARMv7 `boundary` wraparound across all 4 ring advance sites and required `mmap_status != NULL && mmap_control != NULL` before entering `*_mmap_sc`.
   - `RT4-03` (`native/sp16-hal-612/src/sp16_hal_hw_612.c`): Bounds-checked `(unsigned long)xfer.result > (unsigned long)frames` in non-blocking ALSA capture before `uint32_t` cast.
   - `RT4-04` (`native/sp16-hal-612/src/sp16_hal_hw_612.c`): Clamped DRM 2nd-ioctl `count_connectors`/`count_crtcs`/`count_modes`/`count_encoders` to stack array bounds in `sp16_drm_try_open()` against hotplug-race over-reads.
+- **Red Team Pre-Bare-Metal Round 5 (`RT5-01`, `RT5-05`):**
+  - `RT5-01` (`crates/sp16-app/src/live.rs`): Added periodic 10 s `eth0` IPv4/netmask/directed-broadcast refresh inside `prodjlink-net` so delayed `udhcpc` DHCP leases and hot-plugged Ethernet cables update Pro DJ Link KeepAlive packets automatically.
+  - `RT5-05` (`crates/sp16-app/src/live.rs`): Evicted stale `DiskStreamer` handles from `streamers` when replacing a streamed slot with a starter-kit or RAM-resident sample.
 
 ### Security
 - **Red Team Pre-Bare-Metal Round 3 (`RT-01`, `RT-02`, `RT-04`):**
   - `RT-01`: Arch-specific `O_NOFOLLOW` + symlink rejection + `create_new` atomic temp files in `telemetry_log.rs` (`open_index`, `write_crash_dump`, `write_snapshot_atomic`).
   - `RT-02`: `scan_clap_directory` symlink-loop/escape rejection (`entry.file_type()`) + `MAX_SCANNED_CLAP_BINARIES = 512` cap.
   - `RT-04`: Eliminated `existing_ancestor_dir()` TOCTOU (`match fs::symlink_metadata`) and added `--` flag-injection guard in `query_free_bytes_via_absolute_stat()` (`bundle.rs`).
+- **Red Team Pre-Bare-Metal Round 5 (`RT5-02`, `RT5-03`, `RT5-04`):**
+  - `RT5-02` (`crates/sp16-app/src/live.rs`): Hardened `save_capture_png()` with filename traversal validation, symlink rejection, arch-specific `O_NOFOLLOW`, and atomic `.tmp` + `sync_all` + `rename`.
+  - `RT5-03` & `RT5-04` (`crates/sp16-app/src/live.rs`): Hardened `ProjectBrowserAction::Rename` (`stage_lock` guard, non-symlink `src`, no clobbering existing `dst`) and `ProjectBrowserAction::Delete` (`symlink_metadata` rejecting symlinks and `target != root`).
 
 ## [2.0.0] - 2026-12-27
 
