@@ -39,7 +39,7 @@ case "${KREL}" in
     [ -n "${BOOTMENU_STICK:-}" ] && export BOOTMENU_STICK
     [ -n "${HOME:-}" ] && export HOME
     [ -n "${BOOTMENU_KERNEL:-}" ] && export BOOTMENU_KERNEL
-    exec /bin/sh "${LIVE_KERNEL_DIR}/launch-kernel.sh" --app sp16live
+    exec /bin/sh "${LIVE_KERNEL_DIR}/launch-kernel.sh" --app sp16live "$@"
     ;;
 esac
 
@@ -89,8 +89,8 @@ if [ -z "${SP16LIVE_DATA_DIR:-}" ]; then
   else
     SP16LIVE_DATA_DIR="${APP_DIR}/data"
   fi
-  export SP16LIVE_DATA_DIR
 fi
+export SP16LIVE_DATA_DIR
 
 BIN_PATH=""
 BUNDLED_BIN=0
@@ -123,6 +123,8 @@ fi
 # Use `exec` so PID 1 sp16-app-init.sh APP_PID, SIGTERM, and dying() target sp16live directly.
 # sp16live writes /run/sp16-next on clean exit, and sp16-app-init.sh defaults absent next -> menu.
 if [ -n "${LOADER_PATH}" ]; then
+  LD_LIBRARY_PATH="${LIB_PATH}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+  export LD_LIBRARY_PATH
   exec "${LOADER_PATH}" --library-path "${LIB_PATH}" "${BIN_PATH}" "$@"
 else
   exec "${BIN_PATH}" "$@"
