@@ -697,6 +697,59 @@ def self_test():
         assert fail_result["evidence_fail_phases"] == ["P4"]
         assert main([str(fail_root), "--json"]) != 0
 
+    with tempfile.TemporaryDirectory(prefix="sp16-analyze-selftest-hil-") as td:
+        hil_root = Path(td)
+        (hil_root / "evidence.jsonl").write_text(
+            "\n".join(
+                [
+                    json.dumps({
+                        "phase": "P4",
+                        "status": "PASS",
+                        "grade": "H",
+                        "duration_ms": 4,
+                        "metrics": {"rt_p99_us": "320", "rt_max_us": "410"},
+                        "rt_latency_us": [120, 150, 180, 210, 320, 410],
+                        "notes": "3-domain MIDI RT checks PASS",
+                    }),
+                    json.dumps({
+                        "summary": True,
+                        "sp16live_version": "0.1.0",
+                        "timestamp_unix_s": 1700000000,
+                        "total_pass": 1,
+                        "total_warn": 0,
+                        "total_fail": 0,
+                        "total_skip": 0,
+                        "skip": 0,
+                        "grade": "H",
+                    }),
+                ]
+            ) + "\n",
+            encoding="utf-8",
+        )
+        (hil_root / "sp16-app-status.json").write_text(
+            json.dumps({
+                "app": "sp16live", "version": "0.1.0", "unit": "sp16", "screen": "Home",
+                "render_backend": "gles2", "audio_rate": 44100, "audio_period": 64,
+                "xruns": 0, "ssi_faults": 0, "rt_p99_us": 320, "rt_max_us": 410,
+                "rss_mib": 240, "budget_mib": 832, "soc_temp_c": 54.0, "uptime_s": 30,
+                "panel_crc_errors": 0, "thermal_status": "normal", "eth0_carrier": False,
+            }),
+            encoding="utf-8",
+        )
+        (hil_root / "dmesg.txt").write_text("audio subsystem nominal\n", encoding="utf-8")
+        (hil_root / "pstore.txt").write_text("", encoding="utf-8")
+        (hil_root / "sp16-audio-snapshot").write_text(
+            "errors: 0\nssi1.tue0: 0\nssi1.roe0: 0\n", encoding="utf-8"
+        )
+        (hil_root / "collection-failures.jsonl").write_text("", encoding="utf-8")
+        hil_summary = build_summary(collect_from_dir(hil_root), hil_root)
+        assert hil_summary["grade"] == "H", hil_summary
+        assert hil_summary["exit_code"] == 0, hil_summary["failures"]
+        assert hil_summary["samples"] == 6, hil_summary["samples"]
+        assert hil_summary["rt_p99_us"] == 320
+        assert hil_summary["rt_max_us"] == 410
+        assert main([str(hil_root), "--json"]) == 0
+
     print(json.dumps({"status": "pass", "mode": "self-test"}))
     return 0
 

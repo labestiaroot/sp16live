@@ -1917,11 +1917,15 @@ impl AudioEngine {
         target: FxSlotTarget,
         runtime: ClapSlotRuntime,
     ) -> Result<usize, AudioEngineError> {
-        let Ok((pool_idx, old_opt)) = self
+        let (pool_idx, old_opt) = match self
             .clap_pool
             .insert_replacing(ClapSlotBinding::Fx(target), runtime)
-        else {
-            return Err(AudioEngineError::ClapPoolExhausted);
+        {
+            Ok(pair) => pair,
+            Err(rejected) => {
+                self.retire_object(RetiredObject::ClapSlot(rejected));
+                return Err(AudioEngineError::ClapPoolExhausted);
+            }
         };
         if let Some(old) = old_opt {
             self.retire_object(RetiredObject::ClapSlot(old));
@@ -1943,11 +1947,15 @@ impl AudioEngine {
         track: TrackId,
         runtime: ClapSlotRuntime,
     ) -> Result<usize, AudioEngineError> {
-        let Ok((pool_idx, old_opt)) = self
+        let (pool_idx, old_opt) = match self
             .clap_pool
             .insert_replacing(ClapSlotBinding::TrackInstrument { rack, track }, runtime)
-        else {
-            return Err(AudioEngineError::ClapPoolExhausted);
+        {
+            Ok(pair) => pair,
+            Err(rejected) => {
+                self.retire_object(RetiredObject::ClapSlot(rejected));
+                return Err(AudioEngineError::ClapPoolExhausted);
+            }
         };
         if let Some(old) = old_opt {
             self.retire_object(RetiredObject::ClapSlot(old));

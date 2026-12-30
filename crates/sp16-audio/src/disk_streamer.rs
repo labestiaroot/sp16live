@@ -483,7 +483,6 @@ struct StreamerShared {
     looping: AtomicBool,
     eof: AtomicBool,
     shutdown: AtomicBool,
-    seek_requested: AtomicBool,
     seek_target_frame: AtomicUsize,
     seek_gen: AtomicU64,
     seek_ack_gen: AtomicU64,
@@ -504,7 +503,6 @@ impl StreamerShared {
             looping: AtomicBool::new(false),
             eof: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
-            seek_requested: AtomicBool::new(false),
             seek_target_frame: AtomicUsize::new(0),
             seek_gen: AtomicU64::new(0),
             seek_ack_gen: AtomicU64::new(0),
@@ -682,7 +680,6 @@ impl DiskStreamer {
             .store(frame, Ordering::Release);
         self.shared.seek_gen.fetch_add(1, Ordering::AcqRel);
         self.shared.eof.store(false, Ordering::Release);
-        self.shared.seek_requested.store(true, Ordering::Release);
         self.shared.wake_worker();
     }
 
@@ -699,7 +696,6 @@ impl DiskStreamer {
             .store(start_frame, Ordering::Release);
         self.shared.seek_gen.fetch_add(1, Ordering::AcqRel);
         self.shared.eof.store(false, Ordering::Release);
-        self.shared.seek_requested.store(true, Ordering::Release);
         self.shared.playing.store(true, Ordering::Release);
         self.shared.wake_worker();
     }
@@ -823,14 +819,17 @@ fn disk_streamer_loop(shared: &StreamerShared, mut backend: StreamBackend) {
             return;
         }
 
-        if shared.seek_requested.swap(false, Ordering::AcqRel) {
+        let gen = shared.seek_gen.load(Ordering::Acquire);
+        if gen != shared.seek_ack_gen.load(Ordering::Relaxed) {
             let target = shared.seek_target_frame.load(Ordering::Acquire).min(len);
-            let gen = shared.seek_gen.load(Ordering::Acquire);
             backend.seek_frame(target);
             let _ = shared.ring_l.discard_producer();
             let _ = shared.ring_r.discard_producer();
             shared.eof.store(false, Ordering::Release);
             shared.seek_ack_gen.store(gen, Ordering::Release);
+            if shared.seek_gen.load(Ordering::Acquire) != gen {
+                continue;
+            }
         }
 
         let playing = shared.playing.load(Ordering::Acquire);
@@ -865,6 +864,9 @@ fn disk_streamer_loop(shared: &StreamerShared, mut backend: StreamBackend) {
         let wake_word = shared.wake_futex.load(Ordering::Acquire);
         if shared.shutdown.load(Ordering::Acquire) {
             return;
+        }
+        if shared.seek_gen.load(Ordering::Acquire) != shared.seek_ack_gen.load(Ordering::Relaxed) {
+            continue;
         }
         let _ = sys_futex_wait(&shared.wake_futex, wake_word, Some(5_000));
     }
