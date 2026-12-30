@@ -184,6 +184,13 @@ sp16_hal_status_t sp16_hal_write_next_target(const char *path, const char *targe
 size_t sp16_hal_alsa_teardown_order(const char *out_names[5]);
 
 /*
+ * Overflow-free modular ring-pointer advance for ALSA mmap/forward paths
+ * (RT4-02: prevents 32-bit unsigned long wraparound near UINT32_MAX on ARMv7).
+ * Returns 0 when boundary == 0; otherwise returns (cur + delta) % boundary.
+ */
+uint64_t sp16_hal_alsa_advance_ptr(uint64_t cur, uint64_t delta, uint64_t boundary);
+
+/*
  * Build a valid CRC-16/X-25-sealed 128-byte panel shutdown frame:
  * byte 0 = 0x02, bytes 1..96 = 0, byte 102 = 1 (HardMute), byte 103 = standby_ack ? 1 : 0,
  * byte 110 = 1, byte 119 = 0xAA, CRC LE at [124..125], optionally swab32'd.
