@@ -8,7 +8,8 @@
   "coreDirs": [
     "crates",
     "native",
-    "packaging"
+    "packaging",
+    "scripts"
   ],
   "uiDirs": [
     "crates/sp16-ui",
