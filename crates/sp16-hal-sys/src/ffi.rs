@@ -93,6 +93,7 @@ extern "C" {
     fn sp16_hal_is_valid_next_target(target: *const c_char) -> bool;
     fn sp16_hal_write_next_target(path: *const c_char, target: *const c_char) -> c_int;
     fn sp16_hal_alsa_teardown_order(out_names: *mut *const c_char) -> usize;
+    fn sp16_hal_alsa_advance_ptr(cur: u64, delta: u64, boundary: u64) -> u64;
     fn sp16_hal_build_shutdown_frame(out_128: *mut u8, standby_ack: bool, swab32: bool);
     fn sp16_hal_crash_guard_build_hard_mute_frame(out_128: *mut u8, swab32: bool);
     fn sp16_hal_crash_guard_register_fds(
@@ -451,6 +452,11 @@ pub(crate) fn alsa_teardown_order() -> [&'static str; 5] {
         i += 1;
     }
     out
+}
+
+pub(crate) fn alsa_advance_ptr(cur: u64, delta: u64, boundary: u64) -> u64 {
+    // SAFETY: Pure value-based C11 modular arithmetic with no pointer dereferences.
+    unsafe { sp16_hal_alsa_advance_ptr(cur, delta, boundary) }
 }
 
 pub(crate) fn build_shutdown_frame(standby_ack: bool, swab32: bool) -> [u8; 128] {

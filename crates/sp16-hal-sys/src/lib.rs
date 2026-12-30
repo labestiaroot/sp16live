@@ -269,6 +269,13 @@ pub fn alsa_teardown_order() -> [&'static str; 5] {
     ffi::alsa_teardown_order()
 }
 
+/// Overflow-free modular ring-pointer advance for ALSA mmap/forward paths (`RT4-02`).
+/// Returns `0` when `boundary == 0`; otherwise returns `(cur + delta) % boundary`.
+#[inline]
+pub fn alsa_advance_ptr(cur: u64, delta: u64, boundary: u64) -> u64 {
+    ffi::alsa_advance_ptr(cur, delta, boundary)
+}
+
 /// Build a CRC-16/X-25-sealed 128-byte panel shutdown frame (`TX[102]=1`, `TX[103]=standby_ack`,
 /// `TX[110]=1`, `TX[119]=0xAA`, optionally `swab32`'d for `SPI_CS_WORD`).
 #[inline]
