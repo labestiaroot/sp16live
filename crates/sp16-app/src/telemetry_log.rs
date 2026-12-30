@@ -17,11 +17,30 @@
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, ErrorKind, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Linux `O_NOFOLLOW` flag value (architecture-specific: `0o100000` on ARM/AArch64,
+/// `0o400000` on x86/x86_64).
+#[cfg(all(unix, any(target_arch = "arm", target_arch = "aarch64")))]
+const O_NOFOLLOW_FLAG: i32 = 0o100000;
+#[cfg(all(unix, any(target_arch = "x86", target_arch = "x86_64")))]
+const O_NOFOLLOW_FLAG: i32 = 0o400000;
+#[cfg(all(
+    unix,
+    not(any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "x86_64"
+    ))
+))]
+const O_NOFOLLOW_FLAG: i32 = 0o400000;
 
 /// Default bounded channel capacity (preallocated ring, zero alloc on `try_push`).
 pub const TELEMETRY_CHANNEL_CAP: usize = 512;
@@ -446,11 +465,19 @@ impl TelemetryWriter {
         };
         fs::create_dir_all(dir)?;
         let path = dir.join(format!("sp16live-{index}.jsonl"));
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&path)?;
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "telemetry log file must not be a symlink",
+                ));
+            }
+        }
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        opts.custom_flags(O_NOFOLLOW_FLAG);
+        let file = opts.open(&path)?;
         self.file = Some(BufWriter::new(file));
         self.current_file_index = index;
         self.current_file_bytes = 0;
@@ -563,12 +590,32 @@ impl TelemetryWriter {
         let final_path = dir.join(format!("crash-{ts}.log"));
         let tmp_path = dir.join(format!("crash-{ts}.tmp"));
 
+        if let Ok(meta) = fs::symlink_metadata(&final_path) {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "crash dump target must not be a symlink",
+                ));
+            }
+        }
+        if let Ok(meta) = fs::symlink_metadata(&tmp_path) {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "crash dump temp file must not be a symlink",
+                ));
+            }
+            if meta.file_type().is_file() {
+                let _ = fs::remove_file(&tmp_path);
+            }
+        }
+
         {
-            let mut tmp_file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp_path)?;
+            let mut opts = OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            opts.custom_flags(O_NOFOLLOW_FLAG);
+            let mut tmp_file = opts.open(&tmp_path)?;
             writeln!(tmp_file, "ts_us: {ts}")?;
             writeln!(tmp_file, "reason: {reason}")?;
             writeln!(tmp_file, "snapshot: {snapshot}")?;
@@ -576,7 +623,9 @@ impl TelemetryWriter {
             tmp_file.sync_all()?;
         }
 
-        fs::rename(&tmp_path, &final_path)?;
+        fs::rename(&tmp_path, &final_path).inspect_err(|_| {
+            let _ = fs::remove_file(&tmp_path);
+        })?;
         Ok(final_path)
     }
 }
@@ -640,12 +689,31 @@ impl TelemetrySnapshot {
             }
         }
         let tmp = path.with_extension("tmp");
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "telemetry snapshot target must not be a symlink",
+                ));
+            }
+        }
+        if let Ok(meta) = fs::symlink_metadata(&tmp) {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "telemetry snapshot temp file must not be a symlink",
+                ));
+            }
+            if meta.file_type().is_file() {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
         {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp)?;
+            let mut opts = OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            opts.custom_flags(O_NOFOLLOW_FLAG);
+            let mut f = opts.open(&tmp)?;
             f.write_all(self.to_json().as_bytes())?;
             f.sync_all()?;
         }

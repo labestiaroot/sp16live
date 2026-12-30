@@ -148,6 +148,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **RT Motion, ADSR, Tie, Micro-Timing & Pioneer `.prj` Fixes (`PR #14`)**: Restored motion-lane RT modulation, curved/`0 ms` ADSR envelopes, Tie sustain, micro-timing scale, empty-length `.prj` handling, and 16-pad flash behavior with dedicated regression tests.
 - **GitHub Actions CI & GitHub Pages**: Made `prodjlink_eth0_discovery` runner-IP agnostic for Azure `10.x` runners, added `libstdc++6-armhf-cross` to the `BOOT-CONTRACT v0.2` bundle job, and enabled GitHub Pages workflow deployment (`https://labestiaroot.github.io/sp16live/`).
 - **Round 1 Pre-Bare-Metal Adversarial Bughunt fixes:** Aligned `sp16_gc320_612.c` `etnaviv`/`DRM_PRIME` UAPI structs and ioctl numbers to Linux `6.12` (`GEM_SUBMIT=0x06`, `WAIT_FENCE=0x07`, `_Static_assert` sizes); hardened `sp16_hal_hw_612.c` `0103` `mmap_control` guard and xrun recovery propagation; added FAT32 `PIONE~1` SFN + `..` traversal rejection to `ZERO-FLASH` in `sp16_hal_612.c`; hardened `RtLatencyHistogram` percentile math (`u128` + bucket upper-edge). Fixed phantom thermal offset when sensor absent (`THM-01`), Prophet-6 signed 180° ping argmax-by-magnitude (`P6-01`), `DSX1128` jump suppression (`DSX-01`), `baremetal_suite.rs` `SKIP_HOST` accounting & real sysfs probing (`BMS-01..03`), `lifecycle.rs` `/run/sp16-next` target alignment (`LIF-01`), and Core 2 RawMIDI non-`WouldBlock` error cleanup (`MIDI-01`). Fixed `baremetal-hil-runner.sh` (`BOOT-CONTRACT v0.2` `/mnt/sp16/apps/sp16live/launch.sh` invocation, per-file `ssh cat` replacing `scp`, `/bin/sp16-*-snapshot`, non-aborting `SUITE_RC`, propagated exit codes), `analyze-telemetry.py` (hard-fail on `samples == 0`, real key parsing), `usb_b_midi_stress.py` (`EAGAIN`/`write_all`/exit code/All-Notes-Off), `launch.sh` (`LD_LIBRARY_PATH`), and `devaccess.conf.example` (public OpenSSH keys + `sp16_dev=ssh,http`).
+- **Red Team Pre-Bare-Metal Round 3 (`RT-03`, `RT-05`, `RT-06`):**
+  - `RT-03`: Eliminated Core 2 `SCHED_FIFO 90` priority inversion in `live.rs` via non-blocking `.try_lock()` + thread-local snapshots for `xy_fx`, `touch_strip`, and `track_sends`.
+  - `RT-05`: Clamped SVF damping `k` before `denom` in `SvfFilter::update_coeffs()` (`svf.rs`).
+  - `RT-06`: Normalized `THREAT-MODEL-AND-HARDWARE-SAFETY-V3.md` frontmatter `status: accepted` (`suiteorch audit` 100% clean).
+
+### Security
+- **Red Team Pre-Bare-Metal Round 3 (`RT-01`, `RT-02`, `RT-04`):**
+  - `RT-01`: Arch-specific `O_NOFOLLOW` + symlink rejection + `create_new` atomic temp files in `telemetry_log.rs` (`open_index`, `write_crash_dump`, `write_snapshot_atomic`).
+  - `RT-02`: `scan_clap_directory` symlink-loop/escape rejection (`entry.file_type()`) + `MAX_SCANNED_CLAP_BINARIES = 512` cap.
+  - `RT-04`: Eliminated `existing_ancestor_dir()` TOCTOU (`match fs::symlink_metadata`) and added `--` flag-injection guard in `query_free_bytes_via_absolute_stat()` (`bundle.rs`).
 
 ## [2.0.0] - 2026-12-27
 

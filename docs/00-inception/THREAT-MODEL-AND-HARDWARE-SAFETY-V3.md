@@ -1,7 +1,7 @@
 ---
 id: threat-model-and-hardware-safety-v3
 title: "Frozen Threat Model, Hardware Survival Contract & Crash-Safety Architecture — SP16:LIVE v3 (Rust)"
-status: frozen
+status: accepted
 wave: "Ola 0 (Inception & Spec-First)"
 repository: "labestiaroot/sp16live"
 license: "AGPL-3.0-only"

@@ -129,13 +129,13 @@ impl SvfFilter {
     #[inline]
     fn update_coeffs(&mut self) {
         let g = tan_f32(PI * self.cutoff_hz / self.sample_rate);
-        let k = 2.0 - (2.0 * self.resonance);
+        let k = clamp_f32(2.0 - (2.0 * self.resonance), 0.04, 2.0);
         let denom = 1.0 + g * (g + k);
         let a1 = if denom > 1e-12 { 1.0 / denom } else { 0.0 };
         let a2 = g * a1;
         let a3 = g * a2;
         self.g = scrub_f32(g);
-        self.k = clamp_f32(k, 0.04, 2.0);
+        self.k = k;
         self.a1 = scrub_f32(a1);
         self.a2 = scrub_f32(a2);
         self.a3 = scrub_f32(a3);
