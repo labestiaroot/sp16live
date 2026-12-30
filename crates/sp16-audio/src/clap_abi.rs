@@ -666,6 +666,9 @@ impl DsoHandle {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         if let Some(slot) = map.get_mut(&key) {
+            if slot.inner.quarantined.load(Ordering::Acquire) {
+                return Err(ClapLoadError::DlOpenFailed(HalStatus::ForbiddenPath));
+            }
             slot.refcount = slot.refcount.saturating_add(1);
             return Ok(Self {
                 inner: Arc::clone(&slot.inner),
@@ -1231,7 +1234,9 @@ unsafe extern "C" fn ostream_write(
     if ctx.is_null() {
         return -1;
     }
-    let n = (size as usize).min(MAX_STATE_CHUNK_BYTES);
+    let n = usize::try_from(size)
+        .unwrap_or(usize::MAX)
+        .min(MAX_STATE_CHUNK_BYTES);
     let out = unsafe { &mut *(*ctx).out };
     if out.len().saturating_add(n) > MAX_STATE_CHUNK_BYTES {
         return -1;
@@ -1261,7 +1266,7 @@ unsafe extern "C" fn istream_read(
     }
     let st = unsafe { &mut *ctx };
     let remaining = st.data.len().saturating_sub(st.offset);
-    let to_read = (size as usize).min(remaining);
+    let to_read = usize::try_from(size).unwrap_or(usize::MAX).min(remaining);
     if to_read == 0 {
         return 0;
     }

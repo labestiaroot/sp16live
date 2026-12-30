@@ -329,6 +329,17 @@ def collect_from_dir(root: Path) -> Collector:
     return c
 
 
+def _non_pass_evidence_phases(col: Collector):
+    non_pass = []
+    for p in col.evidence_phases:
+        status = p.get("status")
+        if not isinstance(status, str) or status.strip().upper() != "PASS":
+            phase_name = str(p.get("phase") or "unknown")
+            status_str = status.strip().upper() if isinstance(status, str) and status.strip() else "UNKNOWN"
+            non_pass.append(f"{phase_name}:{status_str}")
+    return non_pass
+
+
 def grade_result(col: Collector, perc):
     critical = False
     if perc["max"] and float(perc["max"]) > BUDGET_US:
@@ -359,10 +370,16 @@ def grade_result(col: Collector, perc):
         critical = True
     if col.evidence_total_fail > 0:
         critical = True
+    if col.evidence_grade is not None and col.evidence_grade not in ("H", "EMU"):
+        critical = True
     if col.midi_status is not None and col.midi_status != "pass":
         critical = True
     if critical:
         return "S"
+    if col.evidence_grade is not None and col.evidence_grade != "H":
+        return col.evidence_grade
+    if _non_pass_evidence_phases(col):
+        return "EMU"
     if col.peak_soc_temp_c > TEMP_WARN_C:
         return "EMU"
     return "H"
@@ -380,8 +397,13 @@ def build_summary(col: Collector, root: Path, allow_incomplete: bool = False):
         failures.append("collection_failures:" + str(len(col.collection_failures)))
     if col.evidence_fail_phases:
         failures.append("evidence_fail:" + ",".join(col.evidence_fail_phases))
+    non_pass_phases = _non_pass_evidence_phases(col)
+    if non_pass_phases:
+        failures.append("evidence_non_pass:" + ",".join(non_pass_phases))
     if col.evidence_total_fail > 0:
         failures.append("evidence_total_fail:" + str(col.evidence_total_fail))
+    if col.evidence_grade is not None and col.evidence_grade != "H":
+        failures.append("evidence_grade:" + col.evidence_grade)
     if col.xruns > 0:
         failures.append("xruns:" + str(col.xruns))
     if col.ssi_fifo_errors > 0:
@@ -396,6 +418,8 @@ def build_summary(col: Collector, root: Path, allow_incomplete: bool = False):
         failures.append("peak_temp_at_or_over_fail:" + str(col.peak_soc_temp_c))
     if perc["max"] > BUDGET_US or perc["p99_9"] > BUDGET_US:
         failures.append("latency_over_budget")
+    if col.rt_p99_us > BUDGET_US or col.rt_max_us > BUDGET_US:
+        failures.append("rt_latency_over_budget")
     if col.midi_status is not None and col.midi_status != "pass":
         failures.append("midi_status:" + str(col.midi_status))
     exit_code = 0 if (not failures or allow_incomplete) else 1

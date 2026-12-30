@@ -1094,6 +1094,9 @@ impl ActiveTrackFxPool {
 
         {
             let Some(mut entry) = self.store.pool[pool_idx.index()].borrow_mut_lockfree() else {
+                if let Some(db) = new_db {
+                    self.store.delay_pool.release(db);
+                }
                 return Err(FxPoolError::LockBusy);
             };
             entry.occupied = true;
@@ -1149,6 +1152,9 @@ impl ActiveTrackFxPool {
 
         {
             let Some(mut entry) = self.store.pool[pool_idx.index()].borrow_mut_lockfree() else {
+                if let Some(db) = new_db {
+                    self.store.delay_pool.release(db);
+                }
                 return Err(FxPoolError::LockBusy);
             };
             entry.occupied = true;

@@ -1475,7 +1475,8 @@ impl DinBudget {
         if elapsed == 0 {
             return;
         }
-        let replenished = ((elapsed as u128 * Self::BYTES_PER_SEC as u128) / 1_000_000u128) as u16;
+        let replenished = ((u128::from(elapsed) * u128::from(Self::BYTES_PER_SEC)) / 1_000_000u128)
+            .min(u128::from(u16::MAX)) as u16;
         if replenished > 0 {
             self.debt_bytes = self.debt_bytes.saturating_sub(replenished);
             self.last_us = now_us;
