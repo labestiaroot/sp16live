@@ -17,6 +17,22 @@ RSS_LIMIT_MIB = 832
 TEMP_WARN_C = 65.0
 TEMP_FAIL_C = 75.0
 
+REQUIRED_EVIDENCE_FILES = (
+    "evidence.jsonl",
+    "sp16-app-status.json",
+    "dmesg.txt",
+    "pstore.txt",
+)
+IGNORED_FILES = {
+    "telemetry-summary.json",
+    "telemetry-results.md",
+    "collection-failures.jsonl",
+    "hil-result.json",
+    "suite-rc.json",
+    "tracing-status.json",
+    "rtla-path.txt",
+}
+
 SP16LIVE_SHA = None
 NEWKERNEL_SHA = None
 
@@ -59,10 +75,7 @@ def percentile(sorted_vals, frac):
     n = len(sorted_vals)
     if n == 0:
         return 0
-    rank = (int(frac * n * 1000) + 999) // 1000  # ceil(frac*n) via integer-ish
-    # Use exact ceil to avoid float drift:
-    import math as _m
-    rank = _m.ceil(frac * n)
+    rank = math.ceil(frac * n)
     if rank < 1:
         rank = 1
     if rank > n:
@@ -92,9 +105,24 @@ def pct_of_budget(value):
         return 0.0
 
 
+def _number(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str):
+        try:
+            return float(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
 class Collector:
     def __init__(self):
         self.latencies = []
+        self.rt_p99_us = 0.0
+        self.rt_max_us = 0.0
         self.xruns = 0
         self.ssi_fifo_errors = 0
         self.cyclic_errors = 0
@@ -104,163 +132,208 @@ class Collector:
         self.on_count = 0
         self.off_count = 0
         self.pdn_timeouts = 0
-        self.samples_extra = 0
+        self.evidence_phases = []
+        self.evidence_fail_phases = []
+        self.evidence_grade = None
+        self.evidence_total_fail = 0
+        self.midi_status = None
+        self.midi_jitter_p99_us = None
+        self.collection_failures = []
+        self.missing_required = []
 
     def add_latency(self, v):
-        try:
-            self.latencies.append(v)
-        except Exception:
-            pass
+        num = _number(v)
+        if num is not None:
+            self.latencies.append(num)
 
     def merge_scalar(self, key, value):
         kl = key.lower()
-        if kl == "xruns":
-            self.xruns += int(value)
+        num = _number(value)
+        if num is None:
+            return
+        iv = int(num)
+        if kl in ("xruns", "xrun_count"):
+            self.xruns = max(self.xruns, iv)
         elif kl in ("ssi_fifo_errors", "ssi_faults", "fifo_errors"):
-            self.ssi_fifo_errors += int(value)
+            self.ssi_fifo_errors = max(self.ssi_fifo_errors, iv)
         elif kl == "cyclic_errors":
-            self.cyclic_errors += int(value)
+            self.cyclic_errors = max(self.cyclic_errors, iv)
         elif kl in ("rt_allocs", "rt_alloc_count", "rt_allocations", "rt_alloc"):
-            self.rt_allocs += int(value)
-        elif kl == "rss_mib":
-            self.peak_rss_mib = max(self.peak_rss_mib, int(value))
-        elif kl == "soc_temp_c":
-            try:
-                self.peak_soc_temp_c = max(self.peak_soc_temp_c, float(value))
-            except (TypeError, ValueError):
-                pass
+            self.rt_allocs = max(self.rt_allocs, iv)
+        elif kl in ("rss_mib", "ram_used_mib", "peak_rss_mib"):
+            self.peak_rss_mib = max(self.peak_rss_mib, iv)
+        elif kl == "temp_mc":
+            self.peak_soc_temp_c = max(self.peak_soc_temp_c, num / 1000.0)
+        elif kl in ("soc_temp_c", "temp_c"):
+            self.peak_soc_temp_c = max(self.peak_soc_temp_c, num)
+        elif kl == "rt_p99_us":
+            self.rt_p99_us = max(self.rt_p99_us, num)
+        elif kl == "rt_max_us":
+            self.rt_max_us = max(self.rt_max_us, num)
         elif kl == "on_count":
-            self.on_count = max(self.on_count, int(value))
+            self.on_count = max(self.on_count, iv)
         elif kl == "off_count":
-            self.off_count = max(self.off_count, int(value))
+            self.off_count = max(self.off_count, iv)
         elif kl == "pdn_timeouts":
-            self.pdn_timeouts = max(self.pdn_timeouts, int(value))
+            self.pdn_timeouts = max(self.pdn_timeouts, iv)
+        elif kl == "p99_us":
+            self.midi_jitter_p99_us = max(self.midi_jitter_p99_us or 0.0, num)
 
     def walk(self, obj):
         if isinstance(obj, dict):
             for k, v in obj.items():
                 kl = str(k).lower()
-                if kl == "rt_latency_us" and isinstance(v, list):
+                if kl in ("rt_latency_us", "latencies") and isinstance(v, list):
                     for item in v:
-                        if isinstance(item, bool):
-                            continue
-                        if isinstance(item, (int, float)):
-                            self.latencies.append(item)
-                        elif isinstance(item, dict) and "us" in item:
-                            try:
-                                self.latencies.append(item["us"])
-                            except Exception:
-                                pass
-                elif kl == "latencies" and isinstance(v, list) and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v):
-                    # only treat as latency if key hints
-                    pass
-                elif kl in ("rt_latency_us",):
-                    pass
-                else:
-                    if isinstance(v, (int, float, str, bool)) and not isinstance(v, bool) or isinstance(v, bool):
-                        if isinstance(v, bool):
-                            pass
+                        if isinstance(item, dict):
+                            for lk, lv in item.items():
+                                if str(lk).lower() in ("us", "latency_us", "value"):
+                                    self.add_latency(lv)
                         else:
-                            # attempt scalar merge for known keys
-                            if kl in ("xruns", "ssi_fifo_errors", "ssi_faults", "fifo_errors",
-                                      "cyclic_errors", "rt_allocs", "rt_alloc_count",
-                                      "rt_allocations", "rt_alloc", "rss_mib", "soc_temp_c",
-                                      "on_count", "off_count", "pdn_timeouts"):
-                                try:
-                                    self.merge_scalar(kl, v)
-                                except (TypeError, ValueError):
-                                    pass
-                            # pd_pu nested
-                            if kl == "pd_pu" and isinstance(v, dict):
-                                self.walk(v)
-                    if isinstance(v, (dict, list)):
-                        self.walk(v)
+                            self.add_latency(item)
+                elif kl not in ("rt_latency_us", "latencies"):
+                    self.merge_scalar(kl, v)
+                if isinstance(v, (dict, list)):
+                    self.walk(v)
         elif isinstance(obj, list):
             for item in obj:
                 self.walk(item)
 
+    def parse_evidence_jsonl(self, text):
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if obj.get("summary") is True:
+                grade = obj.get("grade")
+                if isinstance(grade, str):
+                    self.evidence_grade = grade.strip().upper()
+                total_fail = _number(obj.get("total_fail"))
+                if total_fail is not None:
+                    self.evidence_total_fail = max(self.evidence_total_fail, int(total_fail))
+                self.walk(obj)
+                continue
+            phase = obj.get("phase")
+            status = obj.get("status")
+            grade = obj.get("grade")
+            self.evidence_phases.append({"phase": phase, "status": status, "grade": grade})
+            if isinstance(status, str) and status.strip().upper() in ("FAIL", "ERROR"):
+                self.evidence_fail_phases.append(str(phase or "unknown"))
+            self.walk(obj)
+
     def parse_pioneer_text(self, text):
         for line in text.splitlines():
-            if ":" in line:
-                key, _, val = line.partition(":")
-                key = key.strip().lower()
-                val = val.strip()
-                # extract first number
-                num = ""
-                for ch in val:
-                    if ch.isdigit():
-                        num += ch
-                    elif num:
-                        break
-                if not num:
-                    continue
-                iv = int(num)
-                if key == "on_count":
-                    self.on_count = max(self.on_count, iv)
-                elif key == "off_count":
-                    self.off_count = max(self.off_count, iv)
-                elif key == "pdn_timeouts":
-                    self.pdn_timeouts = max(self.pdn_timeouts, iv)
+            key, sep, val = line.partition(":")
+            if not sep:
+                continue
+            key = key.strip().lower()
+            num_text = ""
+            for ch in val.strip():
+                if ch.isdigit() or ch == ".":
+                    num_text += ch
+                elif num_text:
+                    break
+            if not num_text:
+                continue
+            try:
+                num = float(num_text)
+            except ValueError:
+                continue
+            self.merge_scalar(key, num)
 
 
 def collect_from_dir(root: Path) -> Collector:
     c = Collector()
     if not root.exists():
+        for name in REQUIRED_EVIDENCE_FILES:
+            c.missing_required.append(name)
         return c
+
+    present = {p.name.lower() for p in root.iterdir() if p.is_file()}
+    for name in REQUIRED_EVIDENCE_FILES:
+        if name not in present:
+            c.missing_required.append(name)
+
+    failures_path = root / "collection-failures.jsonl"
+    if failures_path.is_file():
+        for line in failures_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                c.collection_failures.append(json.loads(line))
+            except json.JSONDecodeError:
+                c.collection_failures.append({"reason": "malformed_collection_failure"})
+
+    tracing_path = root / "tracing-status.json"
+    if tracing_path.is_file():
+        try:
+            tracing = json.loads(tracing_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(tracing, dict) and tracing.get("status") == "rtla_unavailable":
+                c.collection_failures.append({"artifact": "rtla", "reason": "rtla_unavailable"})
+        except (json.JSONDecodeError, OSError):
+            pass
+
     for path in sorted(root.rglob("*")):
         if not path.is_file():
             continue
         name = path.name.lower()
-        if name in ("telemetry-summary.json", "telemetry-results.md"):
+        if name in IGNORED_FILES:
             continue
-        # JSONL
-        if name.endswith(".jsonl"):
-            try:
-                for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    c.walk(obj)
-            except OSError:
-                pass
-            continue
-        # JSON
-        if name.endswith(".json"):
-            try:
-                obj = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-            except (json.JSONDecodeError, OSError):
-                obj = None
-            if obj is not None:
-                c.walk(obj)
-            continue
-        # pioneer text
-        if "pioneer" in name or name in ("pu_stats", "pioneer_pu_stats"):
-            try:
-                c.parse_pioneer_text(path.read_text(encoding="utf-8", errors="replace"))
-            except OSError:
-                pass
-            continue
-        # any text file containing on_count:
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
+        if name == "evidence.jsonl":
+            c.parse_evidence_jsonl(text)
+            continue
+        if name == "usb_b_midi_stress.json":
+            try:
+                obj = json.loads(text)
+            except json.JSONDecodeError:
+                obj = None
+            if isinstance(obj, dict):
+                if isinstance(obj.get("status"), str):
+                    c.midi_status = obj["status"].strip().lower()
+                c.walk(obj)
+            continue
+        if name.endswith(".jsonl"):
+            for line in text.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    c.walk(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+            continue
+        if name.endswith(".json"):
+            try:
+                c.walk(json.loads(text))
+            except json.JSONDecodeError:
+                pass
+            continue
+        if "pioneer" in name or name in ("pu_stats", "pioneer_pu_stats"):
+            c.parse_pioneer_text(text)
+            continue
+        if "dmesg" in name:
+            c.xruns = max(c.xruns, text.lower().count("xrun"))
         if "on_count" in text and ":" in text:
             c.parse_pioneer_text(text)
-        # dmesg xrun counting
-        if "dmesg" in name:
-            low = text.lower()
-            c.xruns += low.count("xrun")
     return c
 
 
 def grade_result(col: Collector, perc):
     critical = False
     if perc["max"] and float(perc["max"]) > BUDGET_US:
+        critical = True
+    if col.rt_p99_us > BUDGET_US or col.rt_max_us > BUDGET_US:
         critical = True
     if perc["p99_9"] and float(perc["p99_9"]) > BUDGET_US:
         critical = True
@@ -274,28 +347,72 @@ def grade_result(col: Collector, perc):
         critical = True
     if col.peak_rss_mib > RSS_LIMIT_MIB:
         critical = True
-    if col.peak_soc_temp_c > TEMP_FAIL_C:
+    if col.peak_soc_temp_c >= TEMP_FAIL_C:
+        critical = True
+    if perc["count"] == 0:
+        critical = True
+    if col.missing_required:
+        critical = True
+    if col.collection_failures:
+        critical = True
+    if col.evidence_fail_phases:
+        critical = True
+    if col.evidence_total_fail > 0:
+        critical = True
+    if col.midi_status is not None and col.midi_status != "pass":
         critical = True
     if critical:
         return "S"
-    warn = False
     if col.peak_soc_temp_c > TEMP_WARN_C:
-        warn = True
-    if warn:
         return "EMU"
     return "H"
 
 
-def build_summary(col: Collector, root: Path):
+def build_summary(col: Collector, root: Path, allow_incomplete: bool = False):
     perc = compute_percentiles(col.latencies)
     grade = grade_result(col, perc)
+    failures = []
+    if perc["count"] == 0:
+        failures.append("no_latency_samples")
+    for name in col.missing_required:
+        failures.append("missing_required:" + name)
+    if col.collection_failures:
+        failures.append("collection_failures:" + str(len(col.collection_failures)))
+    if col.evidence_fail_phases:
+        failures.append("evidence_fail:" + ",".join(col.evidence_fail_phases))
+    if col.evidence_total_fail > 0:
+        failures.append("evidence_total_fail:" + str(col.evidence_total_fail))
+    if col.xruns > 0:
+        failures.append("xruns:" + str(col.xruns))
+    if col.ssi_fifo_errors > 0:
+        failures.append("ssi_fifo_errors:" + str(col.ssi_fifo_errors))
+    if col.cyclic_errors > 0:
+        failures.append("cyclic_errors:" + str(col.cyclic_errors))
+    if col.rt_allocs > 0:
+        failures.append("rt_allocs:" + str(col.rt_allocs))
+    if col.peak_rss_mib > RSS_LIMIT_MIB:
+        failures.append("peak_rss_over_budget:" + str(col.peak_rss_mib))
+    if col.peak_soc_temp_c >= TEMP_FAIL_C:
+        failures.append("peak_temp_at_or_over_fail:" + str(col.peak_soc_temp_c))
+    if perc["max"] > BUDGET_US or perc["p99_9"] > BUDGET_US:
+        failures.append("latency_over_budget")
+    if col.midi_status is not None and col.midi_status != "pass":
+        failures.append("midi_status:" + str(col.midi_status))
+    exit_code = 0 if (not failures or allow_incomplete) else 1
     sp_sha = _git_sha(_repo_root())
     nk_sha = _newkernel_sha()
     summary = {
         "grade": grade,
+        "exit_code": exit_code,
+        "failures": failures,
+        "incomplete": bool(
+            perc["count"] == 0 or col.missing_required or col.collection_failures
+        ),
         "sp16live_sha": sp_sha,
         "newkernel_sha": nk_sha,
         "samples": perc["count"],
+        "rt_p99_us": col.rt_p99_us,
+        "rt_max_us": col.rt_max_us,
         "latency_us": {
             "p50": perc["p50"],
             "p95": perc["p95"],
@@ -320,6 +437,11 @@ def build_summary(col: Collector, root: Path):
         "peak_soc_temp_c": col.peak_soc_temp_c,
         "temp_warn_c": TEMP_WARN_C,
         "temp_fail_c": TEMP_FAIL_C,
+        "evidence_grade": col.evidence_grade,
+        "evidence_fail_phases": col.evidence_fail_phases,
+        "missing_required": col.missing_required,
+        "midi_status": col.midi_status,
+        "midi_jitter_p99_us": col.midi_jitter_p99_us,
         "pd_pu": {
             "on_count": col.on_count,
             "off_count": col.off_count,
@@ -364,12 +486,11 @@ def append_markdown(root: Path, row: str, md_out: Path | None = None):
     return md_out
 
 
-def run_analysis(root: Path, json_mode: bool, md_out: Path | None):
+def run_analysis(root: Path, json_mode: bool, md_out: Path | None, allow_incomplete: bool = False):
     col = collect_from_dir(root)
-    summary = build_summary(col, root)
+    summary = build_summary(col, root, allow_incomplete)
     row = markdown_row(summary)
     md_path = append_markdown(root, row, md_out)
-    # write json summary file
     try:
         (root / "telemetry-summary.json").write_text(
             json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -384,93 +505,130 @@ def run_analysis(root: Path, json_mode: bool, md_out: Path | None):
     return summary
 
 
-def self_test():
-    with tempfile.TemporaryDirectory(prefix="sp16-analyze-selftest-") as td:
-        root = Path(td)
-        # synthetic JSONL
-        latencies = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 1000, 1400]
-        jsonl = root / "evidence.jsonl"
-        lines = []
-        lines.append(json.dumps({"phase": "P5", "status": "PASS", "grade": "H",
-                                "rt_latency_us": latencies, "xruns": 0,
-                                "ssi_fifo_errors": 0, "cyclic_errors": 0,
-                                "rt_allocs": 0}))
-        lines.append(json.dumps({"summary": True, "total_pass": 1, "total_fail": 0,
-                                "grade": "H", "rt_latency_us": [1450]}))
-        jsonl.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        # AppStatusSnapshot JSON
-        status = {
+def _write_complete_passing_dataset(root: Path, latencies):
+    (root / "evidence.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"phase": "P5", "status": "PASS", "grade": "H",
+                            "metrics": {"xruns": "0", "ssi_faults": "0", "rt_allocs": "0"}}),
+                json.dumps({"summary": True, "total_pass": 1, "total_fail": 0,
+                            "total_skip": 0, "grade": "H"}),
+            ]
+        ) + "\n",
+        encoding="utf-8",
+    )
+    (root / "SUMMARY.md").write_text(
+        "# Bare-Metal Suite Summary\n\n- Totals: PASS=1 WARN=0 FAIL=0 SKIP=0\n- Grade: H\n",
+        encoding="utf-8",
+    )
+    (root / "sp16-app-status.json").write_text(
+        json.dumps({
             "app": "sp16live", "version": "0.1.0", "unit": "sp16", "screen": "home",
-            "render_backend": "auto", "audio_rate": 48000, "audio_period": 256,
-            "xruns": 2, "ssi_faults": 3, "rt_p99_us": 1200, "rt_max_us": 1400,
+            "render_backend": "gles2", "audio_rate": 44100, "audio_period": 64,
+            "xruns": 0, "ssi_faults": 0, "rt_p99_us": 1200, "rt_max_us": 1400,
             "rss_mib": 512, "budget_mib": 832, "soc_temp_c": 60.0, "uptime_s": 10,
             "panel_crc_errors": 0, "thermal_status": "ok", "eth0_carrier": True,
+        }),
+        encoding="utf-8",
+    )
+    telemetry_lines = []
+    for i in range(3):
+        rec = {
+            "ts_us": 1000 + i, "kind": "AudioTick", "dsp_load_pct": 50,
+            "xrun_count": 0, "temp_mc": 60000, "ram_used_mib": 512,
+            "active_voices": 4, "code": 0,
         }
-        (root / "sp16-app-status.json").write_text(json.dumps(status), encoding="utf-8")
-        # pioneer PU stats
-        (root / "pioneer_PU_stats").write_text(
-            "on_count: 7\noff_count: 4\npdn_timeouts: 1\nis_on: 1\n", encoding="utf-8"
-        )
-        # usb midi stress json
-        (root / "usb_b_midi_stress.json").write_text(
-            json.dumps({"status": "pass", "jitter": {"p99_us": 42.0}}), encoding="utf-8"
-        )
+        if i == 0:
+            rec["rt_latency_us"] = latencies
+        telemetry_lines.append(json.dumps(rec))
+    (root / "sp16live-0.jsonl").write_text("\n".join(telemetry_lines) + "\n", encoding="utf-8")
+    (root / "dmesg.txt").write_text("audio subsystem nominal\n", encoding="utf-8")
+    (root / "pstore.txt").write_text("", encoding="utf-8")
+    (root / "pioneer_PU_stats").write_text(
+        "on_count: 7\noff_count: 4\npdn_timeouts: 1\nis_on: 1\n", encoding="utf-8"
+    )
+    (root / "usb_b_midi_stress.json").write_text(
+        json.dumps({"status": "pass", "jitter": {"p99_us": 42.0}}), encoding="utf-8"
+    )
 
-        # First run
-        col1 = collect_from_dir(root)
-        perc1 = compute_percentiles(col1.latencies)
-        # exact percentile math assertions
-        s = sorted(latencies + [1450])
-        # nearest-rank
+
+def self_test():
+    latencies = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 1000, 1400]
+    with tempfile.TemporaryDirectory(prefix="sp16-analyze-selftest-pass-") as td:
+        root = Path(td)
+        _write_complete_passing_dataset(root, latencies)
+        col = collect_from_dir(root)
+        perc = compute_percentiles(col.latencies)
+        s = sorted(latencies)
+
         def nr(frac):
             r = math.ceil(frac * len(s))
             r = min(max(r, 1), len(s))
             return s[r - 1]
-        assert perc1["p50"] == nr(0.50), (perc1["p50"], nr(0.50))
-        assert perc1["p95"] == nr(0.95), (perc1["p95"], nr(0.95))
-        assert perc1["p99"] == nr(0.99), (perc1["p99"], nr(0.99))
-        assert perc1["p99_9"] == nr(0.999), (perc1["p99_9"], nr(0.999))
-        assert perc1["max"] == max(s), (perc1["max"], max(s))
-        # scalars aggregated
-        assert col1.xruns == 2, col1.xruns
-        assert col1.ssi_fifo_errors == 3, col1.ssi_fifo_errors
-        assert col1.peak_rss_mib == 512, col1.peak_rss_mib
-        assert col1.peak_soc_temp_c == 60.0, col1.peak_soc_temp_c
-        assert col1.on_count == 7 and col1.off_count == 4 and col1.pdn_timeouts == 1
 
-        # Run analyzer end-to-end (append-only check: run twice)
-        run_analysis(root, False, None)
-        run_analysis(root, True, None)
-        md_file = root / "telemetry-results.md"
-        assert md_file.exists()
-        content = md_file.read_text(encoding="utf-8")
-        # header present once
-        assert content.count("| timestamp_utc | grade |") == 1, "header not once"
-        # two data rows (lines starting with | and containing grade)
-        data_rows = [ln for ln in content.splitlines() if ln.startswith("| ") and " | H | " in ln or " | S | " in ln or " | EMU | " in ln]
-        # count rows by grade token
-        grade_rows = [ln for ln in content.splitlines() if ln.startswith("| 2") or ln.startswith("| 20")]
-        # simpler: count lines after header
-        lines_md = content.strip().splitlines()
-        assert len(lines_md) >= 4, lines_md  # header + separator + 2 rows
-        # append-only: row count increased
-        assert content.count("\n| ") >= 2
+        assert perc["count"] == len(s), perc["count"]
+        assert perc["p50"] == nr(0.50), (perc["p50"], nr(0.50))
+        assert perc["p95"] == nr(0.95), (perc["p95"], nr(0.95))
+        assert perc["p99"] == nr(0.99), (perc["p99"], nr(0.99))
+        assert perc["p99_9"] == nr(0.999), (perc["p99_9"], nr(0.999))
+        assert perc["max"] == max(s), (perc["max"], max(s))
+        assert col.rt_p99_us == 1200 and col.rt_max_us == 1400
+        assert col.xruns == 0 and col.ssi_fifo_errors == 0 and col.rt_allocs == 0
+        assert col.peak_rss_mib == 512, col.peak_rss_mib
+        assert col.peak_soc_temp_c == 60.0, col.peak_soc_temp_c
+        assert col.on_count == 7 and col.off_count == 4 and col.pdn_timeouts == 1
+        assert col.midi_status == "pass" and col.midi_jitter_p99_us == 42.0
+        assert col.evidence_grade == "H" and col.evidence_fail_phases == []
+        assert col.missing_required == [] and col.collection_failures == []
 
-        # threshold checks: grade should be S due to xruns=2
-        summary = build_summary(col1, root)
-        assert summary["grade"] == "S", summary["grade"]
+        lat_alt = Collector()
+        lat_alt.walk({"latencies": [11, 22, 33], "rt_p99_us": 1400})
+        assert lat_alt.latencies == [11, 22, 33] and lat_alt.rt_p99_us == 1400
 
-        # JSON output validity
-        # recompute clean grade for no-xrun scenario by simulating
-        col2 = Collector()
-        col2.latencies = list(latencies)
-        col2.peak_soc_temp_c = 60.0
-        col2.peak_rss_mib = 512
-        s2 = build_summary(col2, root)
-        assert s2["grade"] == "H", s2["grade"]
-
-        # percent of budget
+        summary = build_summary(col, root)
+        assert summary["grade"] == "H", summary["grade"]
+        assert summary["exit_code"] == 0, summary["failures"]
+        assert summary["samples"] == len(s)
         assert summary["latency_pct_budget"]["max"] == pct_of_budget(max(s))
+        assert main([str(root), "--json"]) == 0
+        assert main([str(root)]) == 0
+        md_file = root / "telemetry-results.md"
+        content = md_file.read_text(encoding="utf-8")
+        assert content.count("| timestamp_utc | grade |") == 1, "header not once"
+        assert len(content.strip().splitlines()) >= 4
+
+    with tempfile.TemporaryDirectory(prefix="sp16-analyze-selftest-empty-") as td:
+        empty_root = Path(td)
+        empty_summary = collect_from_dir(empty_root)
+        assert empty_summary.latencies == []
+        empty_result = build_summary(empty_summary, empty_root)
+        assert empty_result["samples"] == 0
+        assert empty_result["grade"] != "H", empty_result["grade"]
+        assert main([str(empty_root), "--json"]) != 0
+        assert main([str(empty_root), "--json", "--allow-incomplete"]) == 0
+        assert build_summary(empty_summary, empty_root, True)["grade"] != "H"
+
+    with tempfile.TemporaryDirectory(prefix="sp16-analyze-selftest-fail-") as td:
+        fail_root = Path(td)
+        (fail_root / "evidence.jsonl").write_text(
+            json.dumps({"phase": "P4", "status": "FAIL", "grade": "S"}) + "\n",
+            encoding="utf-8",
+        )
+        (fail_root / "sp16-app-status.json").write_text(
+            json.dumps({"xruns": 3, "ssi_faults": 1, "rt_p99_us": 1200,
+                        "rt_max_us": 1400, "rss_mib": 900, "soc_temp_c": 78.0}),
+            encoding="utf-8",
+        )
+        (fail_root / "dmesg.txt").write_text("audio nominal\n", encoding="utf-8")
+        (fail_root / "pstore.txt").write_text("", encoding="utf-8")
+        fail_result = build_summary(collect_from_dir(fail_root), fail_root)
+        assert fail_result["grade"] == "S"
+        assert fail_result["xruns"] == 3
+        assert fail_result["ssi_fifo_errors"] == 1
+        assert fail_result["peak_rss_mib"] == 900
+        assert fail_result["peak_soc_temp_c"] >= TEMP_FAIL_C
+        assert fail_result["evidence_fail_phases"] == ["P4"]
+        assert main([str(fail_root), "--json"]) != 0
 
     print(json.dumps({"status": "pass", "mode": "self-test"}))
     return 0
@@ -483,6 +641,8 @@ def main(argv=None):
     parser.add_argument("--json", action="store_true", help="Emit JSON summary to stdout")
     parser.add_argument("--md-out", default=None, help="Markdown output path")
     parser.add_argument("--out", dest="md_out", default=None, help="Markdown output path (alias)")
+    parser.add_argument("--allow-incomplete", action="store_true",
+                        help="Do not fail on incomplete/missing telemetry (grade remains S)")
     parser.add_argument("--self-test", action="store_true", help="Run built-in self-test")
     args = parser.parse_args(argv)
 
@@ -491,8 +651,8 @@ def main(argv=None):
 
     root = Path(args.dir_opt or args.dir).resolve()
     md_out = Path(args.md_out).resolve() if args.md_out else None
-    run_analysis(root, args.json, md_out)
-    return 0
+    summary = run_analysis(root, args.json, md_out, args.allow_incomplete)
+    return summary["exit_code"]
 
 
 if __name__ == "__main__":

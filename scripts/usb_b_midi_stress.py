@@ -23,7 +23,6 @@ REAL_DISCONNECT_ERRNOS = {
     errno.ESHUTDOWN,
     errno.ENXIO,
     errno.EPIPE,
-    getattr(errno, "EBADF", 9),
 }
 RETRY_ERRNOS = {errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR}
 
@@ -56,7 +55,8 @@ def discover_sp16_midi_devices():
                 except OSError:
                     pass
         card_text = "\n".join(meta_parts)
-        if not _card_matches_sp16(card_id, card_text):
+        has_meta = bool(card_id.strip()) or any((card_dir / n).exists() for n in ("usbid", "uevent"))
+        if has_meta and not _card_matches_sp16(card_id, card_text):
             continue
         card_num = card_dir.name.replace("card", "")
         if not card_num.isdigit():
@@ -209,8 +209,14 @@ def status_exit_code(status: str) -> int:
 
 def run_live(device, bpm, seconds, burst_notes, sysex_bytes):
     period_s = 60.0 / (bpm * 24.0)
-    fd = os.open(device, os.O_RDWR | os.O_NONBLOCK)
-    device_opened = True
+    fd = None
+    device_opened = False
+    try:
+        fd = os.open(device, os.O_RDWR | os.O_NONBLOCK)
+        device_opened = True
+    except OSError as exc:
+        print(json.dumps({"status": "error", "reason": f"open_failed:{exc.errno}:{exc.strerror}"}))
+        return 2
     sent_clocks = 0
     sent_notes = 0
     rx_bytes = 0
@@ -268,12 +274,16 @@ def run_live(device, bpm, seconds, burst_notes, sysex_bytes):
                     fatal_error = f"read_error:{exc.errno}:{exc.strerror}"
                     break
     finally:
-        if device_opened:
+        if device_opened and fd is not None:
             try:
                 write_all(fd, all_notes_off_payload(), timeout_s=0.2)
             except Exception:
                 pass
-        os.close(fd)
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     stats = compute_jitter_stats(jitter_us)
     status = "pass"
     if disconnects > 0 or write_errors > 0 or fatal_error is not None:

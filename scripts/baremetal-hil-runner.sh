@@ -18,6 +18,9 @@ REMOTE_USER="${SP16_SSH_USER:-root}"
 REMOTE_PORT="${SP16_SSH_PORT:-22}"
 SSH_KEY="${SP16_SSH_KEY:-}"
 REMOTE_SUITE_DIR="${SP16_REMOTE_SUITE_DIR:-/mnt/sp16/sp16live/telemetry/hil-runner}"
+LAUNCHER="/mnt/sp16/apps/sp16live/launch.sh"
+SUITE_ENV="BOOTMENU_KERNEL=6.12 BOOTMENU_STICK=/mnt/sp16 SP16LIVE_DATA_DIR=/mnt/sp16/sp16live"
+TRACING_ON="/sys/kernel/debug/tracing/tracing_on"
 
 usage() {
   cat <<'EOF'
@@ -90,20 +93,16 @@ fi
 
 # SSH options (key-only / Dropbear ephemeral host keys per boot).
 SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5)
-SCP_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5)
 if [ "${REMOTE_PORT}" != "22" ]; then
   SSH_OPTS=(-p "${REMOTE_PORT}" "${SSH_OPTS[@]}")
-  SCP_OPTS=(-P "${REMOTE_PORT}" "${SCP_OPTS[@]}")
 fi
 if [ -n "${SSH_KEY}" ]; then
   [ -f "${SSH_KEY}" ] || die "SSH key file not found: ${SSH_KEY}"
   SSH_OPTS+=(-i "${SSH_KEY}")
-  SCP_OPTS+=(-i "${SSH_KEY}")
 fi
 
 TARGET="${REMOTE_USER}@${HOST}"
 
-# Phase inclusion helpers.
 RUN_USB_MIDI=0
 case "${PHASE_UPPER}" in
   P4|P6|ALL)
@@ -113,84 +112,152 @@ case "${PHASE_UPPER}" in
     ;;
 esac
 
+SUITE_CMD="${SUITE_ENV} ${LAUNCHER} --baremetal-suite ${PHASE_UPPER} --out ${REMOTE_SUITE_DIR}"
+
 if [ "${DRY_RUN}" -eq 1 ]; then
   echo "baremetal-hil-runner: DRY-RUN PASS"
   echo "  phase:        ${PHASE_UPPER}"
   echo "  host:         ${TARGET} (port ${REMOTE_PORT})"
   echo "  out_dir:      ${OUT_DIR}"
   echo "  remote_suite: ${REMOTE_SUITE_DIR}"
+  echo "  launcher:     ${LAUNCHER}"
   echo "  ssh_opts:     ${SSH_OPTS[*]}"
   echo "  planned commands:"
+  echo "    ssh ${SSH_OPTS[*]} ${TARGET} 'test -x ${LAUNCHER}'"
   echo "    ssh ${SSH_OPTS[*]} ${TARGET} 'mkdir -p ${REMOTE_SUITE_DIR}'"
-  echo "    ssh ${SSH_OPTS[*]} ${TARGET} 'sp16live --baremetal-suite ${PHASE_UPPER} --out ${REMOTE_SUITE_DIR}'"
-  echo "    ssh ${SSH_OPTS[*]} ${TARGET} 'cat /sys/fs/pstore/*' > ${OUT_DIR}/pstore.txt"
+  echo "    ssh ${SSH_OPTS[*]} ${TARGET} '${SUITE_CMD}'   # capture SUITE_RC without aborting"
+  echo "    ssh ${SSH_OPTS[*]} ${TARGET} 'for f in /sys/fs/pstore/*; do [ -e \"\$f\" ] && cat \"\$f\"; done' > ${OUT_DIR}/pstore.txt"
   echo "    ssh ${SSH_OPTS[*]} ${TARGET} 'dmesg' > ${OUT_DIR}/dmesg.txt"
-  echo "    ssh ${SSH_OPTS[*]} ${TARGET} 'test -e /run/sp16-audio-snapshot && cat /run/sp16-audio-snapshot' > ${OUT_DIR}/sp16-audio-snapshot"
-  echo "    ssh ${SSH_OPTS[*]} ${TARGET} 'test -e /run/sp16-timer-snapshot && cat /run/sp16-timer-snapshot' > ${OUT_DIR}/sp16-timer-snapshot"
+  echo "    ssh ${SSH_OPTS[*]} ${TARGET} '/bin/sp16-audio-snapshot' > ${OUT_DIR}/sp16-audio-snapshot"
+  echo "    ssh ${SSH_OPTS[*]} ${TARGET} '/bin/sp16-timer-snapshot' > ${OUT_DIR}/sp16-timer-snapshot"
   echo "    ssh ${SSH_OPTS[*]} ${TARGET} 'cat /run/sp16-app-status.json' > ${OUT_DIR}/sp16-app-status.json"
   echo "    ssh ${SSH_OPTS[*]} ${TARGET} 'cat /sys/kernel/debug/pioneer_PU_stats' > ${OUT_DIR}/pioneer_PU_stats"
-  echo "    scp ${SCP_OPTS[*]} -r ${TARGET}:${REMOTE_SUITE_DIR} ${OUT_DIR}/baremetal-suite"
+  echo "    ssh ${SSH_OPTS[*]} ${TARGET} 'cat ${REMOTE_SUITE_DIR}/evidence.jsonl' > ${OUT_DIR}/evidence.jsonl"
+  echo "    ssh ${SSH_OPTS[*]} ${TARGET} 'cat ${REMOTE_SUITE_DIR}/SUMMARY.md' > ${OUT_DIR}/SUMMARY.md"
   if [ "${RUN_USB_MIDI}" -eq 1 ]; then
-    echo "    python3 ${REPO_ROOT}/scripts/usb_b_midi_stress.py --device ${USB_MIDI_DEV} > ${OUT_DIR}/usb_b_midi_stress.json"
+    echo "    python3 ${REPO_ROOT}/scripts/usb_b_midi_stress.py --device ${USB_MIDI_DEV} > ${OUT_DIR}/usb_b_midi_stress.json   # capture MIDI_RC"
   fi
   if [ "${WITH_TRACING}" -eq 1 ]; then
+    echo "    ssh ${SSH_OPTS[*]} ${TARGET} 'command -v rtla'   # if missing: record rtla_unavailable"
     echo "    ssh ${SSH_OPTS[*]} ${TARGET} 'rtla timerlat -u -d 10s' > ${OUT_DIR}/timerlat-tracing-on.txt   # tracing ON"
     echo "    ssh ${SSH_OPTS[*]} ${TARGET} 'rtla osnoise -d 10s' > ${OUT_DIR}/osnoise-tracing-on.txt       # tracing ON"
-    echo "    ssh ${SSH_OPTS[*]} ${TARGET} 'rtla timerlat -u -d 10s' > ${OUT_DIR}/timerlat-tracing-off.txt  # tracing OFF control"
-    echo "    ssh ${SSH_OPTS[*]} ${TARGET} 'rtla osnoise -d 10s' > ${OUT_DIR}/osnoise-tracing-off.txt       # tracing OFF control"
+    echo "    ssh ${SSH_OPTS[*]} ${TARGET} 'if [ -e ${TRACING_ON} ]; then echo 0 > ${TRACING_ON}; fi; ${SUITE_CMD}' > ${OUT_DIR}/tracing-off-suite.txt   # tracing OFF control (no rtla)"
   fi
-  echo "    python3 ${REPO_ROOT}/scripts/analyze-telemetry.py ${OUT_DIR}"
+  echo "    python3 ${REPO_ROOT}/scripts/analyze-telemetry.py ${OUT_DIR}   # capture ANALYZER_RC"
+  echo "    PASS only when SUITE_RC == 0 AND ANALYZER_RC == 0 AND MIDI_RC == 0 AND collection/tracing succeed"
   exit 0
 fi
 
 command -v ssh >/dev/null 2>&1 || die "ssh not found in PATH"
-command -v scp >/dev/null 2>&1 || die "scp not found in PATH"
 
 mkdir -p "${OUT_DIR}"
+COLLECTION_FAILURES_FILE="${OUT_DIR}/collection-failures.jsonl"
+: > "${COLLECTION_FAILURES_FILE}"
+COLLECT_FAILURES=0
 
-# Run remote bare-metal suite (read-only on target, writes to /mnt/sp16 FAT32 USB).
-ssh "${SSH_OPTS[@]}" "${TARGET}" "set -eu
-  mkdir -p '${REMOTE_SUITE_DIR}'
-  if command -v sp16live >/dev/null 2>&1; then
-    sp16live --baremetal-suite ${PHASE_UPPER} --out '${REMOTE_SUITE_DIR}'
-  elif [ -x /mnt/usb/apps/sp16live/bin/sp16live ]; then
-    /mnt/usb/apps/sp16live/bin/sp16live --baremetal-suite ${PHASE_UPPER} --out '${REMOTE_SUITE_DIR}'
-  else
-    echo 'sp16live binary not found on target' >&2
-    exit 1
+record_collection_failure() {
+  local artifact="$1" reason="$2" rc="$3"
+  printf '{"artifact":"%s","reason":"%s","rc":%d}\n' "${artifact}" "${reason}" "${rc}" >> "${COLLECTION_FAILURES_FILE}"
+  echo "baremetal-hil-runner: ERROR: collection ${reason} for ${artifact} (ssh rc=${rc})" >&2
+}
+
+collect_remote_file() {
+  local artifact="$1" remote_cmd="$2" required="$3" allow_empty="$4"
+  local target_file="${OUT_DIR}/${artifact}"
+  local rc=0
+  ssh "${SSH_OPTS[@]}" "${TARGET}" "${remote_cmd}" > "${target_file}" 2>"${target_file}.err" || rc=$?
+  if [ "${rc}" -ne 0 ]; then
+    record_collection_failure "${artifact}" "ssh_failed" "${rc}"
+    if [ "${required}" -eq 1 ]; then
+      COLLECT_FAILURES=$((COLLECT_FAILURES + 1))
+    fi
+    return 0
   fi
-"
+  if [ "${allow_empty}" -eq 0 ] && [ ! -s "${target_file}" ]; then
+    record_collection_failure "${artifact}" "empty_output" 0
+    if [ "${required}" -eq 1 ]; then
+      COLLECT_FAILURES=$((COLLECT_FAILURES + 1))
+    fi
+    return 0
+  fi
+  rm -f "${target_file}.err"
+  return 0
+}
 
-# Collect read-only artifacts.
-set +e
-ssh "${SSH_OPTS[@]}" "${TARGET}" "cat /sys/fs/pstore/*" > "${OUT_DIR}/pstore.txt" 2>/dev/null
-ssh "${SSH_OPTS[@]}" "${TARGET}" "dmesg" > "${OUT_DIR}/dmesg.txt" 2>/dev/null
-ssh "${SSH_OPTS[@]}" "${TARGET}" "if [ -e /run/sp16-audio-snapshot ]; then cat /run/sp16-audio-snapshot; fi" > "${OUT_DIR}/sp16-audio-snapshot" 2>/dev/null
-ssh "${SSH_OPTS[@]}" "${TARGET}" "if [ -e /run/sp16-timer-snapshot ]; then cat /run/sp16-timer-snapshot; fi" > "${OUT_DIR}/sp16-timer-snapshot" 2>/dev/null
-ssh "${SSH_OPTS[@]}" "${TARGET}" "cat /run/sp16-app-status.json" > "${OUT_DIR}/sp16-app-status.json" 2>/dev/null
-ssh "${SSH_OPTS[@]}" "${TARGET}" "cat /sys/kernel/debug/pioneer_PU_stats" > "${OUT_DIR}/pioneer_PU_stats" 2>/dev/null
-set -e
+# Run remote bare-metal suite via BOOT-CONTRACT v0.2 launcher (read-only on target,
+# writes evidence to /mnt/sp16 FAT32 USB). Capture SUITE_RC without aborting set -e
+# so failure evidence is always collected and analyzed (HIL-06).
+SUITE_RC=0
+ssh "${SSH_OPTS[@]}" "${TARGET}" "set -eu
+  test -x '${LAUNCHER}'
+  mkdir -p '${REMOTE_SUITE_DIR}'
+  ${SUITE_ENV} ${LAUNCHER} --baremetal-suite ${PHASE_UPPER} --out '${REMOTE_SUITE_DIR}'
+" > "${OUT_DIR}/suite.stdout" 2>"${OUT_DIR}/suite.stderr" || SUITE_RC=$?
+printf '{"suite_rc":%d}\n' "${SUITE_RC}" > "${OUT_DIR}/suite-rc.json"
+if [ "${SUITE_RC}" -ne 0 ]; then
+  echo "baremetal-hil-runner: WARNING: remote suite exited ${SUITE_RC}; collecting failure evidence anyway" >&2
+fi
 
-# Collect remote bare-metal suite directory.
-rm -rf "${OUT_DIR}/baremetal-suite"
-scp "${SCP_OPTS[@]}" -r "${TARGET}:${REMOTE_SUITE_DIR}" "${OUT_DIR}/baremetal-suite" 2>/dev/null || true
+# Collect read-only artifacts (pstore empty glob safe; /bin/* are executable snapshots).
+collect_remote_file "pstore.txt" 'for f in /sys/fs/pstore/*; do [ -e "$f" ] && cat "$f"; done' 1 1
+collect_remote_file "dmesg.txt" 'dmesg' 1 0
+collect_remote_file "sp16-audio-snapshot" '/bin/sp16-audio-snapshot' 1 0
+collect_remote_file "sp16-timer-snapshot" '/bin/sp16-timer-snapshot' 1 0
+collect_remote_file "sp16-app-status.json" 'cat /run/sp16-app-status.json' 1 0
+collect_remote_file "pioneer_PU_stats" 'cat /sys/kernel/debug/pioneer_PU_stats' 0 0
+collect_remote_file "evidence.jsonl" "cat '${REMOTE_SUITE_DIR}/evidence.jsonl'" 1 0
+collect_remote_file "SUMMARY.md" "cat '${REMOTE_SUITE_DIR}/SUMMARY.md'" 1 0
 
-# Optional USB-B MIDI stress (P4/P6).
+# Optional USB-B MIDI stress (P4/P6): propagate exit code (HIL-03).
+MIDI_RC=0
 if [ "${RUN_USB_MIDI}" -eq 1 ]; then
-  python3 "${REPO_ROOT}/scripts/usb_b_midi_stress.py" --device "${USB_MIDI_DEV}" > "${OUT_DIR}/usb_b_midi_stress.json" 2>/dev/null || true
+  python3 "${REPO_ROOT}/scripts/usb_b_midi_stress.py" --device "${USB_MIDI_DEV}" > "${OUT_DIR}/usb_b_midi_stress.json" 2>"${OUT_DIR}/usb_b_midi_stress.err" || MIDI_RC=$?
+  if [ "${MIDI_RC}" -ne 0 ]; then
+    echo "baremetal-hil-runner: ERROR: usb_b_midi_stress.py exited ${MIDI_RC}" >&2
+  fi
 fi
 
-# Optional paired tracing runs.
+# Optional paired tracing runs (check rtla presence explicitly; disable tracing for control).
+TRACING_OK=1
 if [ "${WITH_TRACING}" -eq 1 ]; then
-  set +e
-  ssh "${SSH_OPTS[@]}" "${TARGET}" "rtla timerlat -u -d 10s" > "${OUT_DIR}/timerlat-tracing-on.txt" 2>&1
-  ssh "${SSH_OPTS[@]}" "${TARGET}" "rtla osnoise -d 10s" > "${OUT_DIR}/osnoise-tracing-on.txt" 2>&1
-  ssh "${SSH_OPTS[@]}" "${TARGET}" "rtla timerlat -u -d 10s" > "${OUT_DIR}/timerlat-tracing-off.txt" 2>&1
-  ssh "${SSH_OPTS[@]}" "${TARGET}" "rtla osnoise -d 10s" > "${OUT_DIR}/osnoise-tracing-off.txt" 2>&1
-  set -e
+  RTLA_RC=0
+  ssh "${SSH_OPTS[@]}" "${TARGET}" 'command -v rtla' > "${OUT_DIR}/rtla-path.txt" 2>/dev/null || RTLA_RC=$?
+  if [ "${RTLA_RC}" -ne 0 ]; then
+    printf '{"status":"rtla_unavailable","detail":"rtla binary not found on target"}\n' > "${OUT_DIR}/tracing-status.json"
+    echo "baremetal-hil-runner: ERROR: rtla_unavailable on target; skipping paired tracing" >&2
+    TRACING_OK=0
+  else
+    printf '{"status":"ok","rtla":"%s"}\n' "$(cat "${OUT_DIR}/rtla-path.txt")" > "${OUT_DIR}/tracing-status.json"
+    TRACE_ON_RC=0
+    ssh "${SSH_OPTS[@]}" "${TARGET}" 'rtla timerlat -u -d 10s' > "${OUT_DIR}/timerlat-tracing-on.txt" 2>&1 || TRACE_ON_RC=$?
+    ssh "${SSH_OPTS[@]}" "${TARGET}" 'rtla osnoise -d 10s' > "${OUT_DIR}/osnoise-tracing-on.txt" 2>&1 || TRACE_ON_RC=$?
+    if [ "${TRACE_ON_RC}" -ne 0 ]; then
+      echo "baremetal-hil-runner: ERROR: tracing-ON rtla run exited ${TRACE_ON_RC}" >&2
+      TRACING_OK=0
+    fi
+    TRACE_OFF_RC=0
+    ssh "${SSH_OPTS[@]}" "${TARGET}" "if [ -e '${TRACING_ON}' ]; then echo 0 > '${TRACING_ON}'; fi; ${SUITE_ENV} ${LAUNCHER} --baremetal-suite ${PHASE_UPPER} --out '${REMOTE_SUITE_DIR}'" > "${OUT_DIR}/tracing-off-suite.txt" 2>&1 || TRACE_OFF_RC=$?
+    if [ "${TRACE_OFF_RC}" -ne 0 ]; then
+      echo "baremetal-hil-runner: ERROR: tracing-OFF control suite exited ${TRACE_OFF_RC}" >&2
+      TRACING_OK=0
+    fi
+  fi
 fi
 
-# Analyze collected telemetry.
-python3 "${REPO_ROOT}/scripts/analyze-telemetry.py" "${OUT_DIR}"
+# Analyze collected telemetry (propagate analyzer exit code).
+ANALYZER_RC=0
+python3 "${REPO_ROOT}/scripts/analyze-telemetry.py" "${OUT_DIR}" || ANALYZER_RC=$?
 
-echo "baremetal-hil-runner: PASS (artifacts in ${OUT_DIR})"
+OVERALL_RC=0
+if [ "${SUITE_RC}" -ne 0 ] || [ "${ANALYZER_RC}" -ne 0 ] || [ "${MIDI_RC}" -ne 0 ] || [ "${COLLECT_FAILURES}" -ne 0 ] || [ "${TRACING_OK}" -ne 0 ]; then
+  OVERALL_RC=1
+fi
+printf '{"suite_rc":%d,"analyzer_rc":%d,"midi_rc":%d,"collect_failures":%d,"tracing_ok":%d,"overall_rc":%d}\n' \
+  "${SUITE_RC}" "${ANALYZER_RC}" "${MIDI_RC}" "${COLLECT_FAILURES}" "${TRACING_OK}" "${OVERALL_RC}" > "${OUT_DIR}/hil-result.json"
+
+if [ "${OVERALL_RC}" -eq 0 ]; then
+  echo "baremetal-hil-runner: PASS (artifacts in ${OUT_DIR})"
+else
+  echo "baremetal-hil-runner: FAIL (artifacts in ${OUT_DIR})" >&2
+fi
+exit "${OVERALL_RC}"
