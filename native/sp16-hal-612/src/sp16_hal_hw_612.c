@@ -4574,3 +4574,152 @@ int sp16_hal_release_boot_display_hold(void)
     return 0;
 #endif
 }
+
+static bool sp16_pu_path_is_safe(const char *path)
+{
+    static const char *const allowed = "/sys/kernel/debug/pioneer_PU_stats";
+    if (path == NULL || path[0] == '\0') {
+        return false;
+    }
+    if (sp16_hal_is_forbidden_device_path(path)) {
+        return false;
+    }
+    if (strstr(path, "..") != NULL) {
+        return false;
+    }
+    /* Read-only debugfs/sysfs only; reject devfs/mem/port and any non-allowlisted override. */
+    if (strncmp(path, "/sys/", 5) != 0 && strncmp(path, "/proc/", 6) != 0) {
+        return false;
+    }
+    if (strcmp(path, allowed) == 0) {
+        return true;
+    }
+    /* Allow only an explicit test override rooted under /tmp or /run that ends with pioneer_PU_stats. */
+    if ((strncmp(path, "/tmp/", 5) == 0 || strncmp(path, "/run/", 5) == 0) &&
+        strstr(path, "pioneer_PU_stats") != NULL) {
+        return true;
+    }
+    return false;
+}
+
+static uint64_t sp16_parse_u64_dec(const char *s)
+{
+    uint64_t v = 0u;
+    if (s == NULL) {
+        return 0u;
+    }
+    while (*s == ' ' || *s == '\t') {
+        ++s;
+    }
+    while (*s >= '0' && *s <= '9') {
+        v = (v * 10u) + (uint64_t)(*s - '0');
+        ++s;
+    }
+    return v;
+}
+
+int sp16_hal_read_pu_stats(const char *path_override, sp16_pu_stats_t *out)
+{
+    const char *path = (path_override != NULL && path_override[0] != '\0')
+        ? path_override
+        : "/sys/kernel/debug/pioneer_PU_stats";
+    char buf[512];
+    ssize_t n;
+    int fd;
+
+    if (out == NULL) {
+        return (int)SP16_HAL_ERR_INVALID_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+    out->available = false;
+
+    if (!sp16_pu_path_is_safe(path)) {
+        return (int)SP16_HAL_ERR_FORBIDDEN_PATH;
+    }
+
+#if !defined(__linux__)
+    (void)fd;
+    (void)n;
+    (void)buf;
+    return (int)SP16_HAL_ERR_UNSUPPORTED;
+#else
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return (int)SP16_HAL_ERR_SYS;
+    }
+    n = read(fd, buf, sizeof(buf) - 1u);
+    (void)close(fd);
+    if (n < 0) {
+        return (int)SP16_HAL_ERR_SYS;
+    }
+    buf[(size_t)n] = '\0';
+
+    {
+        const char *p;
+        p = strstr(buf, "on_count");
+        if (p != NULL) {
+            p = strchr(p, ':');
+            if (p != NULL) out->on_count = sp16_parse_u64_dec(p + 1);
+        }
+        p = strstr(buf, "off_count");
+        if (p != NULL) {
+            p = strchr(p, ':');
+            if (p != NULL) out->off_count = sp16_parse_u64_dec(p + 1);
+        }
+        p = strstr(buf, "pdn_timeouts");
+        if (p != NULL) {
+            p = strchr(p, ':');
+            if (p != NULL) out->pdn_timeouts = sp16_parse_u64_dec(p + 1);
+        }
+        p = strstr(buf, "is_on");
+        if (p != NULL) {
+            p = strchr(p, ':');
+            if (p != NULL) {
+                const char *v = p + 1;
+                while (*v == ' ' || *v == '\t') ++v;
+                out->is_on = (*v == '1' || *v == 'y' || *v == 'Y' || *v == 't' || *v == 'T');
+            }
+        }
+    }
+
+    out->available = true;
+    return (int)SP16_HAL_OK;
+#endif
+}
+
+int sp16_hal_color_preset_ctm_matrix(sp16_color_preset_t preset, int64_t out_ctm_3x3[9])
+{
+    /* S31.32 fixed-point: 1.0 == (1LL << 32). */
+    static const int64_t ONE = (int64_t)1 << 32;
+    static const int64_t ZERO = 0;
+    static const int64_t mats[5][9] = {
+        /* NORMAL */
+        { (int64_t)1 << 32, 0, 0,  0, (int64_t)1 << 32, 0,  0, 0, (int64_t)1 << 32 },
+        /* DIM (0.75) */
+        { (int64_t)3221225472LL, 0, 0,  0, (int64_t)3221225472LL, 0,  0, 0, (int64_t)3221225472LL },
+        /* WARM (r=1.0,g=0.92,b=0.82 approx) */
+        { (int64_t)4294967296LL, 0, 0,  0, (int64_t)3951369912LL, 0,  0, 0, (int64_t)3521873182LL },
+        /* NIGHT (0.55, red-biased) */
+        { (int64_t)2791728742LL, 0, 0,  0, (int64_t)2147483648LL, 0,  0, 0, (int64_t)1717986918LL },
+        /* GREY (luma Rec.709) */
+        { (int64_t)915131444LL, (int64_t)3055741132LL, (int64_t)326417514LL,
+          (int64_t)915131444LL, (int64_t)3055741132LL, (int64_t)326417514LL,
+          (int64_t)915131444LL, (int64_t)3055741132LL, (int64_t)326417514LL }
+    };
+    int idx;
+    size_t i;
+
+    if (out_ctm_3x3 == NULL) {
+        return (int)SP16_HAL_ERR_INVALID_ARG;
+    }
+    idx = (int)preset;
+    if (idx < 0 || idx > 4) {
+        return (int)SP16_HAL_ERR_INVALID_ARG;
+    }
+    for (i = 0u; i < 9u; ++i) {
+        out_ctm_3x3[i] = mats[idx][i];
+    }
+    (void)ONE;
+    (void)ZERO;
+    return (int)SP16_HAL_OK;
+}

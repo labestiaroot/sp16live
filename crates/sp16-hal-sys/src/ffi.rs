@@ -31,6 +31,32 @@ pub(crate) struct Sp16HwAlsaRaw {
 
 #[repr(C)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct Sp16Gc320Ctx {
+    pub drm_fd: i32,
+    pub gpu_model: u32,
+    pub mask_way: u8,
+    pub whole_step: u8,
+    pub _pad: [u8; 2],
+    pub jobs_submitted: u32,
+    pub jobs_proven: u32,
+    pub hung_errors: u32,
+    pub available: bool,
+    pub _pad2: [u8; 3],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub struct Sp16PuStats {
+    pub on_count: u64,
+    pub off_count: u64,
+    pub pdn_timeouts: u64,
+    pub is_on: bool,
+    pub available: bool,
+    pub _pad: [u8; 6],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct HwDirtyRect {
     pub x: u16,
     pub y: u16,
@@ -236,6 +262,20 @@ extern "C" {
         line: u32,
         out_fault: *mut bool,
     ) -> c_int;
+
+    fn sp16_gc320_open(ctx: *mut Sp16Gc320Ctx, mask_way: u8, whole_step: u8) -> c_int;
+    fn sp16_gc320_close(ctx: *mut Sp16Gc320Ctx);
+    fn sp16_gc320_set_calibration(ctx: *mut Sp16Gc320Ctx, mask_way: u8, whole_step: u8) -> c_int;
+    fn sp16_gc320_validate_surface_geometry(width: u32, height: u32, stride: u32, bpp: u8)
+        -> c_int;
+    fn sp16_gc320_record_job_proof(
+        ctx: *mut Sp16Gc320Ctx,
+        submitted_seq: u32,
+        observed_seq: u32,
+    ) -> c_int;
+
+    fn sp16_hal_read_pu_stats(path_override: *const c_char, out: *mut Sp16PuStats) -> c_int;
+    fn sp16_hal_color_preset_ctm_matrix(preset: c_int, out_ctm_3x3: *mut i64) -> c_int;
 
     fn sp16_sys_dlopen(path: *const c_char, global_syms: bool) -> *mut c_void;
     fn sp16_sys_dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
@@ -1063,4 +1103,69 @@ pub(crate) fn sys_usb_gadget_set_lun_cstr(lun_file_nul: &[u8], backing_nul: &[u8
             backing_nul.as_ptr().cast::<c_char>(),
         )
     }
+}
+
+pub(crate) fn gc320_open(mask_way: u8, whole_step: u8) -> (c_int, Sp16Gc320Ctx) {
+    let mut ctx = Sp16Gc320Ctx {
+        drm_fd: -1,
+        gpu_model: 0,
+        mask_way: 0,
+        whole_step: 0,
+        _pad: [0; 2],
+        jobs_submitted: 0,
+        jobs_proven: 0,
+        hung_errors: 0,
+        available: false,
+        _pad2: [0; 3],
+    };
+    // SAFETY: ctx is a valid stack-local zeroed-compatible struct.
+    let rc = unsafe { sp16_gc320_open(&mut ctx as *mut Sp16Gc320Ctx, mask_way, whole_step) };
+    (rc, ctx)
+}
+
+pub(crate) fn gc320_close(ctx: &mut Sp16Gc320Ctx) {
+    // SAFETY: ctx is a valid mutable reference to an initialized Sp16Gc320Ctx.
+    unsafe { sp16_gc320_close(ctx as *mut Sp16Gc320Ctx) }
+}
+
+pub(crate) fn gc320_set_calibration(ctx: &mut Sp16Gc320Ctx, mask_way: u8, whole_step: u8) -> c_int {
+    // SAFETY: ctx is a valid mutable reference.
+    unsafe { sp16_gc320_set_calibration(ctx as *mut Sp16Gc320Ctx, mask_way, whole_step) }
+}
+
+pub(crate) fn gc320_validate_surface_geometry(
+    width: u32,
+    height: u32,
+    stride: u32,
+    bpp: u8,
+) -> c_int {
+    // SAFETY: Pure value call.
+    unsafe { sp16_gc320_validate_surface_geometry(width, height, stride, bpp) }
+}
+
+pub(crate) fn gc320_record_job_proof(
+    ctx: &mut Sp16Gc320Ctx,
+    submitted_seq: u32,
+    observed_seq: u32,
+) -> c_int {
+    // SAFETY: ctx is a valid mutable reference.
+    unsafe { sp16_gc320_record_job_proof(ctx as *mut Sp16Gc320Ctx, submitted_seq, observed_seq) }
+}
+
+pub(crate) fn read_pu_stats(path_nul: Option<&[u8]>) -> (c_int, Sp16PuStats) {
+    let mut out = Sp16PuStats::default();
+    let ptr = match path_nul {
+        Some(p) => p.as_ptr().cast::<c_char>(),
+        None => core::ptr::null(),
+    };
+    // SAFETY: ptr is NULL or a NUL-terminated buffer; out is valid writable storage.
+    let rc = unsafe { sp16_hal_read_pu_stats(ptr, &mut out as *mut Sp16PuStats) };
+    (rc, out)
+}
+
+pub(crate) fn color_preset_ctm_matrix(preset: c_int) -> (c_int, [i64; 9]) {
+    let mut m = [0i64; 9];
+    // SAFETY: m is a valid 9-element i64 buffer.
+    let rc = unsafe { sp16_hal_color_preset_ctm_matrix(preset, m.as_mut_ptr()) };
+    (rc, m)
 }

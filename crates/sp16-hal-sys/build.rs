@@ -15,14 +15,20 @@ fn main() {
     let inc_dir = hal_root.join("include");
     let src_file = hal_root.join("src/sp16_hal_612.c");
     let hw_src_file = hal_root.join("src/sp16_hal_hw_612.c");
+    let gc320_src_file = hal_root.join("src/sp16_gc320_612.c");
     let hdr_file = inc_dir.join("sp16_hal_612.h");
 
     println!("cargo:rerun-if-changed={}", src_file.display());
     println!("cargo:rerun-if-changed={}", hw_src_file.display());
+    println!("cargo:rerun-if-changed={}", gc320_src_file.display());
     println!("cargo:rerun-if-changed={}", hdr_file.display());
 
     let mut build = cc::Build::new();
-    build.include(&inc_dir).file(&src_file).file(&hw_src_file);
+    build
+        .include(&inc_dir)
+        .file(&src_file)
+        .file(&hw_src_file)
+        .file(&gc320_src_file);
 
     let is_msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     if !is_msvc {

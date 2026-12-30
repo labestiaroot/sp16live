@@ -38,6 +38,64 @@ pub use software::{SoftwareRasterizer, FRAMEBUFFER_BYTES};
 
 pub const MAX_DAMAGE_RECTS: usize = 16;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderBackend {
+    Auto,
+    Gc320,
+    Software,
+    Gles2,
+}
+
+impl RenderBackend {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(Self::Auto),
+            "gc320" => Some(Self::Gc320),
+            "software" => Some(Self::Software),
+            "gles2" => Some(Self::Gles2),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Gc320 => "gc320",
+            Self::Software => "software",
+            Self::Gles2 => "gles2",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Gc320Calibration {
+    pub mask_way: u8,
+    pub whole_step: u8,
+    pub verified_on_hw: bool,
+}
+
+pub fn gc320_pixels_within_tolerance(
+    expected_rgba: &[u8],
+    actual_rgba: &[u8],
+    max_channel_delta: u8,
+) -> (bool, usize) {
+    if expected_rgba.len() != actual_rgba.len() {
+        return (false, usize::MAX);
+    }
+    let mut mismatches = 0usize;
+    let mut i = 0usize;
+    while i < expected_rgba.len() {
+        let a = expected_rgba[i];
+        let b = actual_rgba[i];
+        let delta = a.abs_diff(b);
+        if delta > max_channel_delta {
+            mismatches += 1;
+        }
+        i += 1;
+    }
+    (mismatches == 0, mismatches)
+}
+
 #[inline]
 pub const fn map_ui_text_style(style: UiTextStyle) -> TextStyle {
     match style {

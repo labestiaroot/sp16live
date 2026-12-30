@@ -451,6 +451,62 @@ sp16_hal_status_t sp16_sys_usb_gadget_set_lun(
     const char *lun_file,
     const char *backing_partition);
 
+/* -------------------------------------------------------------------------
+ * GC320 (Vivante 2D, ETNA_PIPE_2D) clean-slate probe + command-stream helpers
+ * ------------------------------------------------------------------------- */
+
+typedef struct sp16_gc320_ctx {
+    int32_t drm_fd;
+    uint32_t gpu_model;
+    uint8_t mask_way;
+    uint8_t whole_step;
+    uint32_t jobs_submitted;
+    uint32_t jobs_proven;
+    uint32_t hung_errors;
+    bool available;
+} sp16_gc320_ctx_t;
+
+int sp16_gc320_open(sp16_gc320_ctx_t *ctx, uint8_t mask_way, uint8_t whole_step);
+void sp16_gc320_close(sp16_gc320_ctx_t *ctx);
+int sp16_gc320_set_calibration(sp16_gc320_ctx_t *ctx, uint8_t mask_way, uint8_t whole_step);
+int sp16_gc320_validate_surface_geometry(
+    uint32_t width,
+    uint32_t height,
+    uint32_t stride,
+    uint8_t bpp);
+int sp16_gc320_record_job_proof(
+    sp16_gc320_ctx_t *ctx,
+    uint32_t submitted_seq,
+    uint32_t observed_seq);
+
+/* -------------------------------------------------------------------------
+ * pioneer_PU_stats telemetry (read-only debugfs/sysfs, no /dev/mem)
+ * ------------------------------------------------------------------------- */
+
+typedef struct sp16_pu_stats {
+    uint64_t on_count;
+    uint64_t off_count;
+    uint64_t pdn_timeouts;
+    bool is_on;
+    bool available;
+} sp16_pu_stats_t;
+
+int sp16_hal_read_pu_stats(const char *path_override, sp16_pu_stats_t *out);
+
+/* -------------------------------------------------------------------------
+ * DRM CRTC color preset CTM (S31.32 fixed-point, 3x3 row-major)
+ * ------------------------------------------------------------------------- */
+
+typedef enum sp16_color_preset {
+    SP16_COLOR_NORMAL = 0,
+    SP16_COLOR_DIM = 1,
+    SP16_COLOR_WARM = 2,
+    SP16_COLOR_NIGHT = 3,
+    SP16_COLOR_GREY = 4
+} sp16_color_preset_t;
+
+int sp16_hal_color_preset_ctm_matrix(sp16_color_preset_t preset, int64_t out_ctm_3x3[9]);
+
 #ifdef __cplusplus
 }
 #endif
