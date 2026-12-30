@@ -5277,6 +5277,18 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
             let mut edge_scratch: [Option<ButtonEdge>; 36] = [None; 36];
             let mut lp_scratch: [Option<PanelGestureEvent>; 4] = [None; 4];
             let mut pad_scratch: [Option<PadEvent>; 16] = [None; 16];
+            let mut cached_xy_fx: sp16_model::XyFxParams =
+                panel_cfg.xy_fx.try_lock().map(|g| *g).unwrap_or_default();
+            let mut cached_touch_strip: sp16_model::TouchStripConfig = panel_cfg
+                .touch_strip
+                .try_lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let mut cached_track_sends: [(f32, f32); RACK_COUNT * TRACK_COUNT] = panel_cfg
+                .track_sends
+                .try_lock()
+                .map(|g| *g)
+                .unwrap_or([(0.0, 0.0); RACK_COUNT * TRACK_COUNT]);
 
             while !panel_shutdown.load(Ordering::Acquire) {
                 let focus_snap = panel_focus.load();
@@ -5717,8 +5729,10 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                             panel_cues.strip_pos.store(pos.min(127), Ordering::Relaxed);
 
                             if panel_cfg.xy_strip_enabled.load(Ordering::Relaxed) {
-                                let base = panel_cfg.xy_fx.lock().map(|g| *g).unwrap_or_default();
-                                let mut xy = base;
+                                if let Ok(g) = panel_cfg.xy_fx.try_lock() {
+                                    cached_xy_fx = *g;
+                                }
+                                let mut xy = cached_xy_fx;
                                 xy.x = norm;
                                 xy.touch = true;
                                 let _ = panel_cmd_tx.try_push(RtCommand::SetXyFx(xy));
@@ -5786,22 +5800,22 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                                 }
                                 TouchStripMode::User1 | TouchStripMode::User2 => {
                                     if just_touched || pos_changed {
-                                        if let Ok(ts_guard) = panel_cfg.touch_strip.lock() {
-                                            let sends_guard = match panel_cfg.track_sends.lock() {
-                                                Ok(guard) => guard,
-                                                Err(poisoned) => poisoned.into_inner(),
-                                            };
-                                            for target in &ts_guard.user_targets {
-                                                let paired = paired_track_sends(
-                                                    &sends_guard,
-                                                    target.rack,
-                                                    target.track,
-                                                );
-                                                if let Some(cmd) =
-                                                    touch_strip_target_command(target, norm, paired)
-                                                {
-                                                    let _ = panel_cmd_tx.try_push(cmd);
-                                                }
+                                        if let Ok(ts_guard) = panel_cfg.touch_strip.try_lock() {
+                                            cached_touch_strip = ts_guard.clone();
+                                        }
+                                        if let Ok(sends_guard) = panel_cfg.track_sends.try_lock() {
+                                            cached_track_sends = *sends_guard;
+                                        }
+                                        for target in &cached_touch_strip.user_targets {
+                                            let paired = paired_track_sends(
+                                                &cached_track_sends,
+                                                target.rack,
+                                                target.track,
+                                            );
+                                            if let Some(cmd) =
+                                                touch_strip_target_command(target, norm, paired)
+                                            {
+                                                let _ = panel_cmd_tx.try_push(cmd);
                                             }
                                         }
                                         let _ = panel_ui_tx.try_send(Core2Event::Ui(
@@ -5813,8 +5827,10 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                         } else if strip_was_touching {
                             strip_was_touching = false;
                             if panel_cfg.xy_strip_enabled.load(Ordering::Relaxed) {
-                                let base = panel_cfg.xy_fx.lock().map(|g| *g).unwrap_or_default();
-                                let mut xy = base;
+                                if let Ok(g) = panel_cfg.xy_fx.try_lock() {
+                                    cached_xy_fx = *g;
+                                }
+                                let mut xy = cached_xy_fx;
                                 xy.touch = false;
                                 let _ = panel_cmd_tx.try_push(RtCommand::SetXyFx(xy));
                             }

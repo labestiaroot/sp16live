@@ -2098,7 +2098,11 @@ pub struct ScannedClapBinary {
     pub file_size: u64,
 }
 
-/// Recursively scan `root` for `.clap` shared library binaries (bounded depth `<= 8`).
+/// Maximum number of `.clap` binaries returned by [`scan_clap_directory`].
+pub const MAX_SCANNED_CLAP_BINARIES: usize = 512;
+
+/// Recursively scan `root` for `.clap` shared library binaries (bounded depth `<= 8`,
+/// symlink-safe, capped at [`MAX_SCANNED_CLAP_BINARIES`]).
 pub fn scan_clap_directory(root: &Path) -> Vec<ScannedClapBinary> {
     let mut found = Vec::new();
     scan_clap_dir_recursive(root, 0, &mut found);
@@ -2107,25 +2111,43 @@ pub fn scan_clap_directory(root: &Path) -> Vec<ScannedClapBinary> {
 }
 
 fn scan_clap_dir_recursive(dir: &Path, depth: u8, out: &mut Vec<ScannedClapBinary>) {
-    if depth > 8 || !dir.is_dir() {
+    if depth > 8 || out.len() >= MAX_SCANNED_CLAP_BINARIES {
+        return;
+    }
+    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
+        if out.len() >= MAX_SCANNED_CLAP_BINARIES {
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if meta.is_dir() {
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
             scan_clap_dir_recursive(&path, depth + 1, out);
-        } else if meta.is_file() {
+        } else if ft.is_file() {
             let is_clap = path
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("clap"));
             if is_clap {
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    continue;
+                }
                 out.push(ScannedClapBinary {
                     path,
                     file_size: meta.len(),

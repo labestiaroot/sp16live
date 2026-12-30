@@ -223,18 +223,11 @@ impl FreeSpaceChecker for SystemFreeSpaceChecker {
 fn existing_ancestor_dir(path: &Path) -> Result<PathBuf, BundleError> {
     let mut cur = path;
     loop {
-        if cur.exists() {
-            let meta = fs::symlink_metadata(cur)?;
-            if meta.file_type().is_dir() {
-                return Ok(cur.to_path_buf());
-            }
-            if let Some(parent) = cur.parent() {
-                if !parent.as_os_str().is_empty() {
-                    cur = parent;
-                    continue;
-                }
-            }
-            return Ok(PathBuf::from("."));
+        match fs::symlink_metadata(cur) {
+            Ok(meta) if meta.file_type().is_dir() => return Ok(cur.to_path_buf()),
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(BundleError::Io(e.kind())),
         }
         match cur.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => cur = parent,
@@ -333,6 +326,7 @@ fn query_free_bytes_via_absolute_stat(dir: &Path) -> Option<u64> {
             .arg("-f")
             .arg("-c")
             .arg("%a %S")
+            .arg("--")
             .arg(dir)
             .output()
         else {
