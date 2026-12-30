@@ -20,6 +20,7 @@ errors: list[str] = []
 SKIP_DIRS = {
     ".git",
     ".gemini",
+    ".orch",
     "target",
     "mutants.out",
     "dist",

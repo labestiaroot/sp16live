@@ -224,6 +224,7 @@ extern "C" {
     fn sp16_hw_backlight_set_step(dir_path: *const c_char, step: u8) -> c_int;
     fn sp16_hw_rt_set_fifo(prio: i32) -> c_int;
     fn sp16_hw_sleep_us(us: u32) -> c_int;
+    fn sp16_hal_release_boot_display_hold() -> c_int;
     fn sp16_hw_parse_thermal_millic_buf(
         buf: *const c_char,
         len: usize,
@@ -942,6 +943,10 @@ pub(crate) fn hw_rt_set_fifo(prio: i32) -> c_int {
 pub(crate) fn hw_sleep_us(us: u32) -> c_int {
     // SAFETY: Pure value-based CLOCK_MONOTONIC sleep wrapper.
     unsafe { sp16_hw_sleep_us(us) }
+}
+pub(crate) fn release_boot_display_hold() -> c_int {
+    // SAFETY: Best-effort sysfs write wrapper.
+    unsafe { sp16_hal_release_boot_display_hold() }
 }
 
 pub(crate) fn hw_parse_thermal_millic_buf(bytes: &[u8]) -> (c_int, i32) {

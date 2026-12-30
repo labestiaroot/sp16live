@@ -19,6 +19,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/*
+ * Best-effort release of the kernel boot display hold (writes "0\n" to
+ * /sys/module/imx_ipu_v3/parameters/boot_display_hold_ms). Returns 0 if
+ * released or if the file does not exist on non-SP16 hosts.
+ */
+int sp16_hal_release_boot_display_hold(void);
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -54,6 +61,12 @@ typedef enum sp16_hal_status {
  * Fail-closed on NULL/empty/overlong paths. Performs zero filesystem syscalls.
  */
 bool sp16_hal_is_forbidden_device_path(const char *path);
+
+/*
+ * Return true if `path` contains the forbidden Pioneer stock-sample tree
+ * marker `PIONEER DJ SAMPLER` (case-insensitive). Pure string check.
+ */
+bool sp16_hal_path_is_forbidden(const char *path);
 
 /* Clamp RGB LED intensity into [0, 74] (0x4A thermal/current ceiling). */
 uint8_t sp16_hal_clamp_led_rgb(int32_t level);

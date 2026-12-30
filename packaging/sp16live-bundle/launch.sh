@@ -10,6 +10,14 @@ set -eu
 
 APP_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 
+# Propagate BOOT-CONTRACT v0.2 environment cleanly (do not override values).
+[ -n "${BOOTMENU_UNIT:-}" ] && export BOOTMENU_UNIT
+[ -n "${BOOTMENU_APP_ID:-}" ] && export BOOTMENU_APP_ID
+[ -n "${BOOTMENU_APP_DIR:-}" ] && export BOOTMENU_APP_DIR
+[ -n "${BOOTMENU_STICK:-}" ] && export BOOTMENU_STICK
+[ -n "${HOME:-}" ] && export HOME
+[ -n "${BOOTMENU_KERNEL:-}" ] && export BOOTMENU_KERNEL
+
 if [ -n "${SP16LIVE_UNAME_R:-}" ]; then
   KREL="${SP16LIVE_UNAME_R}"
 else
@@ -26,6 +34,11 @@ case "${KREL}" in
     LIVE_KERNEL_DIR="$(CDPATH='' cd -- "${LIVE_KERNEL_DIR}" && pwd)"
     BOOTMENU_APP_DIR="${LIVE_KERNEL_DIR}"
     export BOOTMENU_APP_DIR
+    [ -n "${BOOTMENU_UNIT:-}" ] && export BOOTMENU_UNIT
+    [ -n "${BOOTMENU_APP_ID:-}" ] && export BOOTMENU_APP_ID
+    [ -n "${BOOTMENU_STICK:-}" ] && export BOOTMENU_STICK
+    [ -n "${HOME:-}" ] && export HOME
+    [ -n "${BOOTMENU_KERNEL:-}" ] && export BOOTMENU_KERNEL
     exec /bin/sh "${LIVE_KERNEL_DIR}/launch-kernel.sh" --app sp16live
     ;;
 esac

@@ -52,7 +52,13 @@ const WAV_FORMAT_IEEE_FLOAT: u16 = 3;
 const WAV_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
 /// Canonical candidate USB-A mount roots checked on Mainline Linux 6.12.
-pub const USB_STORAGE_CANDIDATE_ROOTS: &[&str] = &["/mnt/usb", "/media/usb", "/run/media"];
+pub const USB_STORAGE_CANDIDATE_ROOTS: &[&str] = &[
+    "/mnt/sp16",
+    "/mnt/emmc",
+    "/mnt/usb",
+    "/media/usb",
+    "/run/media",
+];
 
 /// Errors returned by pure-Rust audio decoding and budgeted sample loading.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -1734,6 +1740,15 @@ pub fn resolve_browser_root(data_dir: &Path, root: BrowserStorageRoot) -> PathBu
     }
 }
 
+/// Returns true if `path` is a forbidden Pioneer stock-sample tree path
+/// (`PIONEER DJ SAMPLER`, case-insensitive). Safe SP16 data roots
+/// (`/mnt/emmc/sp16live`, `/mnt/sp16/sp16live`) remain allowed.
+pub fn is_forbidden_pioneer_stock_path(path: &Path) -> bool {
+    path.to_string_lossy()
+        .to_lowercase()
+        .contains("pioneer dj sampler")
+}
+
 /// Safely joins `rel_subpath` under `root` rejecting traversal (`..`), NUL, or symlinks.
 pub fn safe_join_browser_path(root: &Path, rel_subpath: &str) -> Option<PathBuf> {
     if rel_subpath.is_empty() {
@@ -2145,6 +2160,7 @@ impl LinuxStorageOsBackend {
             || mount_point.contains('\0')
             || mount_point.contains("..")
             || validate_device_path(mount_point).is_err()
+            || is_forbidden_pioneer_stock_path(std::path::Path::new(mount_point))
         {
             return Err(StorageLeaseError::ForbiddenRawDevice);
         }
@@ -2214,6 +2230,9 @@ impl StorageOsBackend for LinuxStorageOsBackend {
     fn bind_usb_lun(&mut self, target: &StorageExportTarget) -> Result<(), StorageLeaseError> {
         // `StorageExportTarget::validate` enforces strict partition-scoped export safety
         // (rejecting raw `/dev/mmcblk0`, `boot0`, `boot1`, `rpmb`, `/dev/mtd*`, `/dev/ubi*`).
+        if is_forbidden_pioneer_stock_path(std::path::Path::new(target.device_path())) {
+            return Err(StorageLeaseError::ForbiddenRawDevice);
+        }
         let validated = StorageExportTarget::validate(target.device_path())?;
         match discover_usb_gadget_lun_file() {
             Some(lun_file) => {

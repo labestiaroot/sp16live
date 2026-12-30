@@ -1,0 +1,7 @@
+# Test-device development access configuration (example).
+# Copy to devaccess.conf on TEST DEVICES ONLY; never ship to production units.
+# SSH private keys must be placed in <session>/ssh/authorized_keys.
+ssh=1
+http=1
+http_port=8080
+telnet=0
