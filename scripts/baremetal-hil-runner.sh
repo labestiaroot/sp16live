@@ -126,7 +126,7 @@ if [ "${DRY_RUN}" -eq 1 ]; then
   echo "    ssh ${SSH_OPTS[*]} ${TARGET} 'test -x ${LAUNCHER}'"
   echo "    ssh ${SSH_OPTS[*]} ${TARGET} 'mkdir -p ${REMOTE_SUITE_DIR}'"
   echo "    ssh ${SSH_OPTS[*]} ${TARGET} '${SUITE_CMD}'   # capture SUITE_RC without aborting"
-  echo "    ssh ${SSH_OPTS[*]} ${TARGET} 'for f in /sys/fs/pstore/*; do [ -e \"\$f\" ] && cat \"\$f\"; done' > ${OUT_DIR}/pstore.txt"
+  echo "    ssh ${SSH_OPTS[*]} ${TARGET} 'for f in /sys/fs/pstore/*; do if [ -e \"\$f\" ]; then cat \"\$f\"; fi; done' > ${OUT_DIR}/pstore.txt"
   echo "    ssh ${SSH_OPTS[*]} ${TARGET} 'dmesg' > ${OUT_DIR}/dmesg.txt"
   echo "    ssh ${SSH_OPTS[*]} ${TARGET} '/bin/sp16-audio-snapshot' > ${OUT_DIR}/sp16-audio-snapshot"
   echo "    ssh ${SSH_OPTS[*]} ${TARGET} '/bin/sp16-timer-snapshot' > ${OUT_DIR}/sp16-timer-snapshot"
@@ -199,7 +199,7 @@ if [ "${SUITE_RC}" -ne 0 ]; then
 fi
 
 # Collect read-only artifacts (pstore empty glob safe; /bin/* are executable snapshots).
-collect_remote_file "pstore.txt" 'for f in /sys/fs/pstore/*; do [ -e "$f" ] && cat "$f"; done' 1 1
+collect_remote_file "pstore.txt" 'for f in /sys/fs/pstore/*; do if [ -e "$f" ]; then cat "$f"; fi; done' 1 1
 collect_remote_file "dmesg.txt" 'dmesg' 1 0
 collect_remote_file "sp16-audio-snapshot" '/bin/sp16-audio-snapshot' 1 0
 collect_remote_file "sp16-timer-snapshot" '/bin/sp16-timer-snapshot' 1 0
