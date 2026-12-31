@@ -269,7 +269,7 @@ int sp16_gc320_open(sp16_gc320_ctx_t *ctx, uint8_t mask_way, uint8_t whole_step)
         if (sp16_hal_is_forbidden_device_path(path)) {
             continue;
         }
-        fd = open(path, O_RDWR | O_CLOEXEC);
+        fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0) {
             continue;
         }

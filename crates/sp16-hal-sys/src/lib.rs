@@ -2305,4 +2305,42 @@ mod tests {
         assert!(!is_forbidden_device_path("/dev/sda1"));
         assert!(is_valid_usb_lun_backing("/dev/sda1"));
     }
+
+    #[test]
+    fn hw_open_rejects_symlink_paths_via_o_nofollow() {
+        use std::os::unix::fs::symlink;
+
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(std::format!("sp16_symlink_o_nofollow_{pid}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+
+        let target = dir.join("target");
+        assert!(std::fs::write(&target, "").is_ok());
+
+        let spi_link = dir.join("spi_link");
+        let gpio_link = dir.join("gpio_link");
+        let _ = std::fs::remove_file(&spi_link);
+        let _ = std::fs::remove_file(&gpio_link);
+        assert!(symlink(&target, &spi_link).is_ok());
+        assert!(symlink(&target, &gpio_link).is_ok());
+
+        let spi = spi_link.to_string_lossy();
+        let gpio = gpio_link.to_string_lossy();
+
+        // Symlinked spi/gpiochip paths must be rejected by O_NOFOLLOW.
+        assert!(matches!(
+            HwPanel::open(Some(&*spi), Some(&*gpio), 31),
+            Err(HalStatus::SysError)
+        ));
+        assert!(matches!(
+            HwDac::open(Some(&*spi), Some(&*gpio), 5),
+            Err(HalStatus::SysError)
+        ));
+
+        let _ = std::fs::remove_file(&spi_link);
+        let _ = std::fs::remove_file(&gpio_link);
+        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_dir(&dir);
+    }
 }
