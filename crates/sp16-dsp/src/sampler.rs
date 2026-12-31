@@ -465,6 +465,9 @@ impl HermiteSamplerVoice {
                 let head = self.eval_at(sample, 0, sample.len(), head_pos, false);
                 scrub_f32(tail * g_out + head * g_in)
             }
+            PlaybackMode::Loop if self.phase < loop_start_f => {
+                self.eval_at(sample, start, end, self.phase, false)
+            }
             PlaybackMode::Loop | PlaybackMode::ReverseLoop => {
                 self.eval_at(sample, loop_start, end, self.phase, true)
             }
@@ -820,6 +823,82 @@ mod tests {
                 saw_bounce_back_forward,
                 "ratio={ratio}: never bounced back forward at loop_start"
             );
+        }
+    }
+
+    #[test]
+    fn loop_attack_region_uses_start_region_and_wraps_to_loop_start() {
+        let mut sample = [0.0_f32; 64];
+        for (i, s) in sample.iter_mut().enumerate() {
+            *s = (i as f32) * 0.5 + 0.25;
+        }
+
+        let mut scalar = HermiteSamplerVoice::new();
+        scalar.trigger_region(0, 64, 40, PlaybackMode::Loop, 0.0, 1.0);
+        for i in 0..40 {
+            let out = scalar.next_sample(&sample);
+            assert!(out.is_some());
+            let v = out.unwrap_or(f32::NAN);
+            assert!(
+                (v - sample[i]).abs() <= 1.0e-5,
+                "attack frame {i}: got {v}, expected {}",
+                sample[i]
+            );
+        }
+
+        let mut block = HermiteSamplerVoice::new();
+        block.trigger_region(0, 64, 40, PlaybackMode::Loop, 0.0, 1.0);
+        let mut block_out = [0.0_f32; BLOCK_FRAMES];
+        let rendered = block.render_block(&sample, &mut block_out);
+        assert_eq!(rendered, BLOCK_FRAMES);
+        for i in 0..40 {
+            assert!(
+                (block_out[i] - sample[i]).abs() <= 1.0e-5,
+                "block attack frame {i}: got {}, expected {}",
+                block_out[i],
+                sample[i]
+            );
+        }
+
+        let mut wrap_scalar = HermiteSamplerVoice::new();
+        wrap_scalar.trigger_region(0, 64, 40, PlaybackMode::Loop, 0.0, 1.0);
+        for _ in 0..64 {
+            let _ = wrap_scalar.next_sample(&sample);
+        }
+        let wrapped = wrap_scalar.next_sample(&sample);
+        assert!(wrapped.is_some());
+        let wrapped_v = wrapped.unwrap_or(f32::NAN);
+        assert!(
+            (wrapped_v - sample[40]).abs() <= 1.0e-5,
+            "wrapped frame should be sample[40]={}, got {wrapped_v}",
+            sample[40]
+        );
+
+        let mut scalar_cmp = HermiteSamplerVoice::new();
+        scalar_cmp.trigger_region(0, 64, 40, PlaybackMode::Loop, 0.0, 1.0);
+        let mut block_cmp = HermiteSamplerVoice::new();
+        block_cmp.trigger_region(0, 64, 40, PlaybackMode::Loop, 0.0, 1.0);
+        for blk in 0..6 {
+            let mut bout = [0.0_f32; BLOCK_FRAMES];
+            let n = block_cmp.render_block(&sample, &mut bout);
+            assert_eq!(n, BLOCK_FRAMES);
+            for (i, &bv) in bout.iter().enumerate() {
+                let sv = scalar_cmp.next_sample(&sample);
+                assert!(sv.is_some());
+                let sv = sv.unwrap_or(f32::NAN);
+                assert!(
+                    (bv - sv).abs() <= 1.0e-5,
+                    "blk {blk} frame {i}: block={bv} scalar={sv}"
+                );
+            }
+            assert!((block_cmp.phase() - scalar_cmp.phase()).abs() <= 1.0e-6);
+            if blk == 0 {
+                assert!(
+                    (block_cmp.phase() - 40.0).abs() <= 1.0e-6,
+                    "after first block phase should wrap to loop_start=40, got {}",
+                    block_cmp.phase()
+                );
+            }
         }
     }
 }

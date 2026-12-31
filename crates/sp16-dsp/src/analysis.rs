@@ -406,8 +406,9 @@ pub fn compute_overview_peaks_range(
     let num_bins = out_bins.len();
 
     for (bin_idx, bin_out) in out_bins.iter_mut().enumerate() {
-        let s0 = (bin_idx * region_len) / num_bins;
-        let mut s1 = ((bin_idx + 1) * region_len) / num_bins;
+        let s0 = ((bin_idx as u64).saturating_mul(region_len as u64) / (num_bins as u64)) as usize;
+        let mut s1 =
+            ((bin_idx as u64 + 1).saturating_mul(region_len as u64) / (num_bins as u64)) as usize;
         if s1 <= s0 {
             s1 = (s0 + 1).min(region_len);
         }
@@ -861,5 +862,76 @@ mod tests {
         assert_eq!(g.state, BeatTrackerState::Searching);
         assert_eq!(g.confidence, 0.0);
         assert_eq!(g.beat_index, 0);
+    }
+
+    #[test]
+    fn overview_peaks_range_large_bounds_and_indices_use_wide_arithmetic() {
+        extern crate alloc;
+        use alloc::vec;
+
+        let region_len = 1_000_003usize;
+        let mut samples = vec![0.0_f32; region_len];
+        for (i, s) in samples.iter_mut().enumerate() {
+            let phase = (i % 256) as f32 / 256.0;
+            *s = (phase * 2.0) - 1.0;
+        }
+        let num_bins = 8192usize;
+        let mut bins = vec![WaveformPeak::default(); num_bins];
+        let written = compute_overview_peaks_range(&samples, 0, usize::MAX, &mut bins);
+        assert_eq!(written, num_bins);
+        for (bin_idx, bin) in bins.iter().enumerate() {
+            assert!(bin.rms.is_finite(), "bin {bin_idx} rms not finite");
+            assert!(bin.min <= bin.max, "bin {bin_idx} min > max");
+            assert!(bin.min >= -1.0 && bin.max <= 1.0);
+        }
+
+        let first_end = ((region_len as u64) / (num_bins as u64)) as usize;
+        let last_start = (((num_bins - 1) as u64).saturating_mul(region_len as u64)
+            / (num_bins as u64)) as usize;
+        let mut first_min = f32::MAX;
+        let mut first_max = f32::MIN;
+        for &raw in &samples[..first_end] {
+            let s = scrub_f32(raw);
+            if s < first_min {
+                first_min = s;
+            }
+            if s > first_max {
+                first_max = s;
+            }
+        }
+        let mut last_min = f32::MAX;
+        let mut last_max = f32::MIN;
+        for &raw in &samples[last_start..] {
+            let s = scrub_f32(raw);
+            if s < last_min {
+                last_min = s;
+            }
+            if s > last_max {
+                last_max = s;
+            }
+        }
+        assert!((bins[0].min - first_min).abs() <= 1.0e-6);
+        assert!((bins[0].max - first_max).abs() <= 1.0e-6);
+        assert!((bins[num_bins - 1].min - last_min).abs() <= 1.0e-6);
+        assert!((bins[num_bins - 1].max - last_max).abs() <= 1.0e-6);
+
+        // Offset large range clamps into samples and fills finite bins.
+        let mut offset_bins = [WaveformPeak::default(); 17];
+        let offset = region_len - 50_000;
+        let written_offset =
+            compute_overview_peaks_range(&samples, offset, usize::MAX, &mut offset_bins);
+        assert_eq!(written_offset, offset_bins.len());
+        for bin in &offset_bins {
+            assert!(bin.rms.is_finite());
+            assert!(bin.min <= bin.max);
+        }
+
+        // Start beyond the sample length clears bins and returns zero.
+        let written_oob =
+            compute_overview_peaks_range(&samples, region_len + 1, usize::MAX, &mut offset_bins);
+        assert_eq!(written_oob, 0);
+        for bin in &offset_bins {
+            assert_eq!(*bin, WaveformPeak::default());
+        }
     }
 }

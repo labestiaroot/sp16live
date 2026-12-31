@@ -1750,15 +1750,16 @@ impl BeatRepeatFx {
             let cur_len = self.slice_len.clamp(64, cap - 4);
             let gate_len = ((cur_len as f32) * self.gate_duty).max(32.0);
             let pos_f = self.read_phase as f32;
+            let fade = (gate_len * 0.5).min(32.0);
 
-            // Clickless 32-sample equal-power gate envelope at slice start and gate end.
+            // Clickless non-overlapping equal-power gate envelope at slice start and gate end.
             let gate_gain = if pos_f >= gate_len {
                 0.0
-            } else if pos_f < 32.0 {
-                let (_, g_in) = equal_power_gains(pos_f / 32.0);
+            } else if pos_f < fade {
+                let (_, g_in) = equal_power_gains(pos_f / fade);
                 g_in
-            } else if pos_f > gate_len - 32.0 {
-                let (g_out, _) = equal_power_gains((pos_f - (gate_len - 32.0)) / 32.0);
+            } else if pos_f > gate_len - fade {
+                let (g_out, _) = equal_power_gains((pos_f - (gate_len - fade)) / fade);
                 g_out
             } else {
                 1.0
@@ -1883,14 +1884,15 @@ impl FxProcessor for BeatRepeatFx {
             let cur_len = self.slice_len.clamp(64, cap - 4);
             let gate_len = ((cur_len as f32) * self.gate_duty).max(32.0);
             let pos_f = self.read_phase as f32;
+            let fade = (gate_len * 0.5).min(32.0);
 
             let gate_gain = if pos_f >= gate_len {
                 0.0
-            } else if pos_f < 32.0 {
-                let (_, g_in) = equal_power_gains(pos_f / 32.0);
+            } else if pos_f < fade {
+                let (_, g_in) = equal_power_gains(pos_f / fade);
                 g_in
-            } else if pos_f > gate_len - 32.0 {
-                let (g_out, _) = equal_power_gains((pos_f - (gate_len - 32.0)) / 32.0);
+            } else if pos_f > gate_len - fade {
+                let (g_out, _) = equal_power_gains((pos_f - (gate_len - fade)) / fade);
                 g_out
             } else {
                 1.0
@@ -2337,5 +2339,67 @@ mod wave3_audit_tests {
         );
         let phase_delta = fx.read_phase - phase_before;
         assert!((phase_delta - expected_phase_step).abs() < 1.0e-4);
+    }
+
+    #[test]
+    fn beat_repeat_gate_envelope_is_smooth_for_short_gate_len() {
+        let params = FxParams([1.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+        let mut inline_fx = BeatRepeatFx::new(8_000.0);
+        inline_fx.set_bpm(300.0);
+        inline_fx.set_division(TempoDivision::ThirtySecond);
+        inline_fx.set_params(params);
+        assert_eq!(inline_fx.gate_duty, 0.10);
+        inline_fx.buf_l.fill(1.0);
+        inline_fx.buf_r.fill(1.0);
+        inline_fx.write_idx = 0;
+        inline_fx.was_repeating = false;
+        inline_fx.read_phase = 0.0;
+        let mut left = [1.0_f32; BLOCK_FRAMES];
+        let mut right = [1.0_f32; BLOCK_FRAMES];
+        inline_fx.process_block(&mut left, &mut right);
+
+        assert!(left[0].abs() <= 1.0e-4);
+        assert!(left[15] > 0.9);
+        assert!(left[16] > 0.95);
+        assert!(left[31] < 0.15);
+        assert!(left[32].abs() <= 1.0e-4);
+        let max_step_inline = left
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_step_inline < 0.2, "inline step={max_step_inline}");
+
+        let mut slice_fx = BeatRepeatFx::new(8_000.0);
+        slice_fx.set_bpm(300.0);
+        slice_fx.set_division(TempoDivision::ThirtySecond);
+        slice_fx.set_params(params);
+        let mut ring_l = [1.0_f32; 256];
+        let mut ring_r = [1.0_f32; 256];
+        let mut write_idx = 0usize;
+        let mut slice_left = [1.0_f32; BLOCK_FRAMES];
+        let mut slice_right = [1.0_f32; BLOCK_FRAMES];
+        slice_fx.process_with_slices(
+            &mut slice_left,
+            &mut slice_right,
+            &mut ring_l,
+            &mut ring_r,
+            &mut write_idx,
+        );
+        assert!(slice_left[0].abs() <= 1.0e-4);
+        assert!(slice_left[15] > 0.9);
+        assert!(slice_left[16] > 0.95);
+        assert!(slice_left[31] < 0.15);
+        assert!(slice_left[32].abs() <= 1.0e-4);
+        let max_step_slices = slice_left
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_step_slices < 0.2, "slice step={max_step_slices}");
+        for (i, (&a, &b)) in left.iter().zip(slice_left.iter()).enumerate() {
+            assert!(
+                (a - b).abs() <= 1.0e-5,
+                "inline vs slice mismatch at {i}: {a} vs {b}"
+            );
+        }
     }
 }
