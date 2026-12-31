@@ -151,6 +151,16 @@ github_api_json() {
 # Resolve the newest successful main-branch ci.yml run ID containing a given non-expired artifact.
 find_newkernel_artifact_run_id() {
   local artifact_name="$1"
+  local artifacts_json direct_run_id
+  if artifacts_json="$(github_api_json "repos/${NEWKERNEL_REPO}/actions/artifacts?name=${artifact_name}&per_page=100" 2>/dev/null)"; then
+    direct_run_id="$(printf '%s\n' "${artifacts_json}" \
+      | jq -r '.artifacts[] | select(.expired == false and .workflow_run.head_branch == "main") | .workflow_run.id' \
+      | head -n 1)"
+    if [ -n "${direct_run_id}" ]; then
+      printf '%s\n' "${direct_run_id}"
+      return 0
+    fi
+  fi
   local runs_json
   if ! runs_json="$(github_api_json "repos/${NEWKERNEL_REPO}/actions/workflows/ci.yml/runs?branch=main&status=success&per_page=20" 2>/dev/null)"; then
     return 1
