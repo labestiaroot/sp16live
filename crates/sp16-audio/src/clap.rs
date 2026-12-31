@@ -585,6 +585,14 @@ impl ClapQuarantineLedger {
 
     /// Quarantine a live faulted [`ClapProcessor`] handle inside `ManuallyDrop` (never dropped
     /// or unloaded) while charging its footprint against `MemoryBudget` (`BudgetPool::Clap`).
+    ///
+    /// The processor is ALWAYS notified via `on_quarantined()` and ALWAYS pushed into
+    /// `immortal_handles`, even when the `BudgetPool::Clap` reservation fails: dropping a
+    /// faulted plugin handle could unload its DSO beneath still-running plugin worker
+    /// threads. When `quarantine_plugin` fails with `Err(BudgetError)`, the ledger entry is
+    /// still recorded (with the honest requested `footprint_bytes`, but `0` bytes charged to
+    /// `MemoryBudget` / `total_charged_bytes`) so `entries()` tracks every immortal handle
+    /// and the ledger never diverges from `immortal_handles`; `Err(err)` is then returned.
     pub fn quarantine_processor(
         &mut self,
         budget: &MemoryBudget,
@@ -594,11 +602,29 @@ impl ClapQuarantineLedger {
         mut processor: Box<dyn ClapProcessor>,
     ) -> Result<(), BudgetError> {
         processor.on_quarantined();
-        // Charge `MemoryBudget` + record the ledger entry BEFORE pushing the immortal handle so
-        // a `BudgetError` never leaves `immortal_handles` diverged from the budget ledger.
-        self.quarantine_plugin(budget, plugin_id, reason, footprint_bytes)?;
-        self.immortal_handles.push(ManuallyDrop::new(processor));
-        Ok(())
+        let id = plugin_id.into();
+        match self.quarantine_plugin(budget, id.clone(), reason, footprint_bytes) {
+            Ok(()) => {
+                self.immortal_handles.push(ManuallyDrop::new(processor));
+                Ok(())
+            }
+            Err(err) => {
+                // `quarantine_plugin` only fails for a non-duplicate id (a duplicate returns
+                // `Ok`), so no entry exists for `id` yet: record it now — honestly sized, but
+                // with 0 bytes charged because the reservation failed — so the immortal handle
+                // pushed below is never untracked.
+                if !self.entries.iter().any(|entry| entry.plugin_id == id) {
+                    self.entries.push(ClapQuarantineEntry {
+                        plugin_id: id,
+                        reason,
+                        footprint_bytes,
+                        fault_count: 1,
+                    });
+                }
+                self.immortal_handles.push(ManuallyDrop::new(processor));
+                Err(err)
+            }
+        }
     }
 
     #[inline]
@@ -1948,9 +1974,45 @@ mod convergence_c19_clap_tests {
     use super::*;
     use sp16_core::budget::CLAP_POOL_MAX_BYTES;
     use sp16_core::{BudgetError, BudgetPool, MemoryBudget};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    /// Drop-tracking processor proving a budget-failed quarantine never drops the handle.
+    struct BudgetFailureDropTracker {
+        quarantined_called: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl ClapProcessor for BudgetFailureDropTracker {
+        fn plugin_id(&self) -> &str {
+            "org.test.fail"
+        }
+
+        fn kind(&self) -> ClapPluginKind {
+            ClapPluginKind::Effect
+        }
+
+        fn process(
+            &mut self,
+            _left: &mut [f32; BLOCK_FRAMES],
+            _right: &mut [f32; BLOCK_FRAMES],
+            _remote_controls: &[f32; 6],
+        ) {
+        }
+
+        fn on_quarantined(&mut self) {
+            self.quarantined_called.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for BudgetFailureDropTracker {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
 
     #[test]
-    fn quarantine_processor_budget_failure_leaves_immortal_handles_unchanged() {
+    fn quarantine_processor_budget_failure_never_drops_and_tracks_entry() {
         let budget = MemoryBudget::new();
         let mut ledger = ClapQuarantineLedger::new();
         let fill = CLAP_POOL_MAX_BYTES - 1024;
@@ -1967,22 +2029,49 @@ mod convergence_c19_clap_tests {
         let charged_before = ledger.total_charged_bytes();
         let used_before = budget.used(BudgetPool::Clap);
 
+        let quarantined_called = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
         let result = ledger.quarantine_processor(
             &budget,
             "org.test.fail",
             ClapQuarantineReason::ProbeCrash,
             4096,
-            Box::new(ClapGainFx::new("org.test.fail")),
+            Box::new(BudgetFailureDropTracker {
+                quarantined_called: Arc::clone(&quarantined_called),
+                dropped: Arc::clone(&dropped),
+            }),
         );
         assert!(matches!(
             result,
             Err(BudgetError::PoolCeilingExceeded { .. })
         ));
-        assert_eq!(ledger.immortal_handle_count(), handles_before);
-        assert_eq!(ledger.quarantined_count(), entries_before);
+        // The processor is NEVER dropped on budget failure: `on_quarantined()` ran and the
+        // `ManuallyDrop` handle was pushed into `immortal_handles` regardless of the error.
+        assert!(quarantined_called.load(Ordering::SeqCst));
+        assert!(!dropped.load(Ordering::SeqCst));
+        assert_eq!(ledger.immortal_handle_count(), handles_before + 1);
+        // ...and `entries()` still tracks the quarantined plugin (honest footprint recorded,
+        // 0 bytes charged), so the ledger and `immortal_handles` stay in sync.
+        assert_eq!(ledger.entries().len(), entries_before + 1);
+        assert_eq!(
+            ledger.immortal_handle_count() - handles_before,
+            ledger.entries().len() - entries_before
+        );
+        assert!(ledger.is_quarantined("org.test.fail"));
+        assert_eq!(
+            ledger.entry("org.test.fail").map(|e| e.footprint_bytes),
+            Some(4096)
+        );
+        assert_eq!(
+            ledger.entry("org.test.fail").map(|e| e.fault_count),
+            Some(1)
+        );
+        assert_eq!(
+            ledger.entry("org.test.fail").map(|e| e.reason),
+            Some(ClapQuarantineReason::ProbeCrash)
+        );
         assert_eq!(ledger.total_charged_bytes(), charged_before);
         assert_eq!(budget.used(BudgetPool::Clap), used_before);
-        assert!(!ledger.is_quarantined("org.test.fail"));
 
         // Successful quarantine charges budget AND pushes exactly one immortal handle.
         assert!(ledger
@@ -1994,10 +2083,15 @@ mod convergence_c19_clap_tests {
                 Box::new(ClapGainFx::new("org.test.ok")),
             )
             .is_ok());
-        assert_eq!(ledger.immortal_handle_count(), handles_before + 1);
-        assert_eq!(ledger.quarantined_count(), entries_before + 1);
+        assert_eq!(ledger.immortal_handle_count(), handles_before + 2);
+        assert_eq!(ledger.quarantined_count(), entries_before + 2);
         assert_eq!(ledger.total_charged_bytes(), charged_before + 512);
         assert_eq!(budget.used(BudgetPool::Clap), used_before + 512);
         assert!(ledger.is_quarantined("org.test.ok"));
+
+        // Dropping the ledger must still never drop the immortal `ManuallyDrop` handle.
+        drop(ledger);
+        assert!(quarantined_called.load(Ordering::SeqCst));
+        assert!(!dropped.load(Ordering::SeqCst));
     }
 }
