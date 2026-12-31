@@ -615,3 +615,57 @@ const clap_plugin_entry_t clap_entry = { {1, 2, 2}, bad_init, bad_deinit, bad_fa
 
     Ok(())
 }
+
+#[test]
+fn w1_d01_c7_render_backend_gles2_produces_non_black_capture_png(
+) -> Result<(), Box<dyn std::error::Error>> {
+    for backend in ["gles2", "gc320"] {
+        let temp = TempDirGuard::create(&format!("c7_backend_{backend}"))?;
+        let data_dir = temp.path().join("data");
+        let capture_dir = temp.path().join("caps");
+
+        let out = Command::new(BIN_PATH)
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .arg("--render-backend")
+            .arg(backend)
+            .arg("--headless-live-frames")
+            .arg("3")
+            .arg("--capture-dir")
+            .arg(&capture_dir)
+            .output()?;
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "--render-backend {backend} run failed (status={:?})\nstdout: {stdout}\nstderr: {stderr}",
+            out.status
+        );
+        assert!(
+            stdout.contains("sp16live --headless-live-frames: PASS")
+                && stdout.contains("frames=3")
+                && stdout.contains("captures=1"),
+            "--render-backend {backend} missing expected PASS/frames=3/captures=1 banner\nstdout: {stdout}\nstderr: {stderr}"
+        );
+
+        let png_path = capture_dir.join("live-boot-home.png");
+        assert!(
+            png_path.is_file(),
+            "--render-backend {backend}: expected captured PNG at {}",
+            png_path.display()
+        );
+        let bytes = fs::read(&png_path)?;
+        assert!(
+            !bytes.is_empty(),
+            "--render-backend {backend}: captured PNG live-boot-home.png is empty"
+        );
+        // Validates PNG signature, 800x480 RGBA8 IHDR, all chunk CRCs, zlib adler32,
+        // canonical IEND, and > 4 distinct pixel channel byte values (proving non-black output).
+        validate_png_800x480(&bytes, &format!("{backend}:live-boot-home.png"));
+    }
+
+    Ok(())
+}

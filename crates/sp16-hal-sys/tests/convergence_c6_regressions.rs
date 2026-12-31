@@ -62,3 +62,48 @@ fn w1_a01_err11_sel_dsf_thru_high_rejected_via_hal_ffi() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn w1_a01_c7_gpio_symlink_rejected_by_o_nofollow() -> Result<(), Box<dyn std::error::Error>> {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir_path = std::env::temp_dir().join(format!(
+        "sp16_hal_c7_symlink_{}_{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&dir_path)?;
+    let _guard = TempDirGuard(dir_path.clone());
+
+    for (name, target) in [
+        ("gpio_link_null", "/dev/null"),
+        ("gpio_link_chip4", "/dev/gpiochip4"),
+    ] {
+        let link_path = dir_path.join(name);
+        symlink(target, &link_path)?;
+        let link_str = link_path.to_string_lossy();
+
+        for high in [false, true] {
+            let res = hw_gpio_set_output_line(&link_str, 5, high);
+            assert!(
+                matches!(res, Err(HalStatus::SysError | HalStatus::ForbiddenPath)),
+                "C7 O_NOFOLLOW violation: symlink {link_str} -> {target} (high={high}) must be rejected, got {res:?}"
+            );
+        }
+    }
+
+    Ok(())
+}

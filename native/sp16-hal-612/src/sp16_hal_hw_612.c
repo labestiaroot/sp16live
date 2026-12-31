@@ -2431,7 +2431,7 @@ sp16_hal_status_t sp16_hw_gpio_set_output_line(
         return SP16_HAL_OK;
     }
 
-    const int chip_fd = open(gpiochip_path, O_RDWR | O_CLOEXEC);
+    const int chip_fd = open(gpiochip_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (chip_fd < 0) {
         return SP16_HAL_ERR_SYS;
     }
@@ -2440,7 +2440,10 @@ sp16_hal_status_t sp16_hw_gpio_set_output_line(
         (void)close(chip_fd);
         return SP16_HAL_ERR_FORBIDDEN_PATH;
     }
-    if (high && sp16_hw_chip_fd_line_is_sel_dsf_thru(chip_fd, line)) {
+    const bool is_sel_dsf_thru =
+        sp16_hw_gpio_chip_line_is_sel_dsf_thru(gpiochip_path, line) ||
+        sp16_hw_chip_fd_line_is_sel_dsf_thru(chip_fd, line);
+    if (high && is_sel_dsf_thru) {
         (void)close(chip_fd);
         return SP16_HAL_ERR_FORBIDDEN_PATH;
     }
@@ -2462,7 +2465,13 @@ sp16_hal_status_t sp16_hw_gpio_set_output_line(
         return SP16_HAL_ERR_SYS;
     }
 
-    if (in_out_fd != NULL) {
+    if (is_sel_dsf_thru) {
+        /* ERR-11: Never cache a GPIO_V2 output line fd for SEL_xDSF_THRU. */
+        (void)close(req.fd);
+        if (in_out_fd != NULL) {
+            *in_out_fd = -1;
+        }
+    } else if (in_out_fd != NULL) {
         *in_out_fd = req.fd;
     } else {
         (void)close(req.fd);
