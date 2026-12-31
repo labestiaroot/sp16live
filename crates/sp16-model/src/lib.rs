@@ -1805,7 +1805,9 @@ impl UndoLog {
 
     /// Clears the redo stack.
     pub fn clear_redo(&mut self) {
-        self.future.clear();
+        for group in self.future.drain(..) {
+            self.estimated_bytes = self.estimated_bytes.saturating_sub(group.estimated_bytes);
+        }
     }
 
     /// Returns the current state ID, which increments on each `touch()` call.
@@ -1817,7 +1819,7 @@ impl UndoLog {
     /// `self.state_id == saved_state_id`, preventing background-save races.
     pub fn mark_clean_at(&mut self, saved_state_id: u64) {
         if self.state_id == saved_state_id {
-            self.save_checkpoint = SaveCheckpoint::Initial;
+            self.mark_saved();
         }
     }
 
@@ -7904,5 +7906,71 @@ mod tests {
             model.clap_slot(target).map(|c| c.plugin_id.as_str()),
             Some("org.sp16.acid")
         );
+    }
+
+    #[test]
+    fn undo_log_clear_redo_restores_estimated_bytes() {
+        let mut log = UndoLog::new();
+        assert!(log.begin_tx(1).is_ok());
+        assert!(log
+            .record(ReversibleOp::BpmX100 {
+                before: 12_000,
+                after: 12_001,
+            })
+            .is_ok());
+        assert!(log.commit_tx().is_ok());
+        let past_only_after_first = log.estimated_bytes();
+
+        assert!(log.begin_tx(2).is_ok());
+        assert!(log
+            .record(ReversibleOp::BpmX100 {
+                before: 12_001,
+                after: 12_002,
+            })
+            .is_ok());
+        assert!(log.commit_tx().is_ok());
+
+        assert!(log.undo().is_some());
+        assert_eq!(log.redo_len(), 1);
+        log.clear_redo();
+        assert_eq!(log.redo_len(), 0);
+        assert_eq!(log.estimated_bytes(), past_only_after_first);
+    }
+
+    #[test]
+    fn undo_log_mark_clean_at_clears_dirty_when_past_nonempty() {
+        let mut log = UndoLog::new();
+        assert!(log.begin_tx(1).is_ok());
+        assert!(log
+            .record(ReversibleOp::BpmX100 {
+                before: 12_000,
+                after: 12_001,
+            })
+            .is_ok());
+        assert!(log.commit_tx().is_ok());
+        assert!(log.is_dirty());
+
+        let sid = log.state_id();
+        log.mark_clean_at(sid);
+        assert!(!log.is_dirty());
+
+        // stale state id keeps dirty
+        assert!(log.begin_tx(2).is_ok());
+        assert!(log
+            .record(ReversibleOp::BpmX100 {
+                before: 12_001,
+                after: 12_002,
+            })
+            .is_ok());
+        assert!(log.commit_tx().is_ok());
+        assert!(log.is_dirty());
+        log.mark_clean_at(sid.wrapping_add(1));
+        assert!(log.is_dirty());
+
+        // empty past + mark_clean_at(0) stays clean
+        let mut empty_log = UndoLog::new();
+        assert!(!empty_log.is_dirty());
+        empty_log.mark_clean_at(0);
+        assert!(!empty_log.is_dirty());
     }
 }
