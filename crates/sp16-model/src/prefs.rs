@@ -2,9 +2,12 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use crate::cbor::{decode_cbor, encode_cbor, CborValue};
+
+/// Maximum permitted machine preferences CBOR file size (`64 KiB`).
+pub const MAX_PREFS_FILE_BYTES: u64 = 65_536;
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 pub enum PadResponseCurve {
@@ -196,16 +199,19 @@ impl MachinePrefsStore {
     }
 
     pub fn save_atomic(&self, path: &Path) -> io::Result<()> {
-        if path.as_os_str().is_empty() || path.file_name().is_none() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid path"));
-        }
-        for comp in path.components() {
-            if matches!(comp, Component::ParentDir) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "path traversal",
-                ));
+        validate_prefs_path(path)?;
+
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "symlink"));
+                }
+                if !meta.file_type().is_file() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+                }
             }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
 
         let mut map_entries: Vec<(CborValue, CborValue)> = Vec::new();
@@ -258,9 +264,7 @@ impl MachinePrefsStore {
     }
 
     pub fn load_from_file(path: &Path) -> io::Result<Self> {
-        if path.as_os_str().is_empty() || path.file_name().is_none() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid path"));
-        }
+        validate_prefs_path(path)?;
         let meta = fs::symlink_metadata(path)?;
         if meta.file_type().is_symlink() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "symlink"));
@@ -268,9 +272,23 @@ impl MachinePrefsStore {
         if !meta.file_type().is_file() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
         }
-        let mut file = File::open(path)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        if meta.len() > MAX_PREFS_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "prefs file exceeds size limit",
+            ));
+        }
+        let file = File::open(path)?;
+        let mut bytes =
+            Vec::with_capacity((meta.len() as usize).min(MAX_PREFS_FILE_BYTES as usize));
+        file.take(MAX_PREFS_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if (bytes.len() as u64) > MAX_PREFS_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "prefs file exceeds size limit",
+            ));
+        }
         let cbor = decode_cbor(&bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         let mut store = Self::default();
@@ -315,6 +333,60 @@ impl MachinePrefsStore {
     }
 }
 
+fn validate_prefs_path(path: &Path) -> io::Result<()> {
+    if path.as_os_str().is_empty()
+        || path.as_os_str().as_encoded_bytes().contains(&0)
+        || path.file_name().is_none()
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid path"));
+    }
+
+    let mut is_root = false;
+    let mut first_normal_checked = false;
+    let mut acc = PathBuf::new();
+
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "path traversal",
+                ));
+            }
+            Component::RootDir => {
+                is_root = true;
+                acc.push(comp);
+            }
+            Component::Normal(seg) => {
+                if is_root && !first_normal_checked {
+                    first_normal_checked = true;
+                    if seg == "dev" || seg == "sys" || seg == "proc" {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "forbidden device/system path",
+                        ));
+                    }
+                }
+                acc.push(seg);
+                match fs::symlink_metadata(&acc) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(io::Error::new(io::ErrorKind::InvalidInput, "symlink"));
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Component::CurDir | Component::Prefix(_) => {
+                acc.push(comp);
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,6 +419,67 @@ mod tests {
         }
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn machine_prefs_store_rejects_oversized_forbidden_and_symlink_paths() {
+        let pid = std::process::id();
+        let base = std::env::temp_dir().join(format!("sp16_prefs_guard_{pid}"));
+        let _ = fs::remove_dir_all(&base);
+        assert!(fs::create_dir_all(&base).is_ok());
+
+        let store = MachinePrefsStore::new();
+
+        // Forbidden device/system paths and traversal rejected for both load and save.
+        for bad in [
+            Path::new("/dev/null"),
+            Path::new("/sys/kernel/notes"),
+            Path::new("/proc/version"),
+            Path::new("../escape.cbor"),
+        ] {
+            let save_err = store.save_atomic(bad);
+            assert!(save_err.is_err());
+            if let Err(err) = save_err {
+                assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            }
+            let load_err = MachinePrefsStore::load_from_file(bad);
+            assert!(load_err.is_err());
+            if let Err(err) = load_err {
+                assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            }
+        }
+
+        // Oversized file (> MAX_PREFS_FILE_BYTES) rejected on load.
+        let oversized = base.join("oversized.cbor");
+        let big = vec![0u8; (MAX_PREFS_FILE_BYTES as usize) + 1];
+        assert!(fs::write(&oversized, &big).is_ok());
+        let over_err = MachinePrefsStore::load_from_file(&oversized);
+        assert!(over_err.is_err());
+        if let Err(err) = over_err {
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+
+        // Direct symlink and ancestor directory symlink rejected on both load and save.
+        #[cfg(unix)]
+        {
+            let real_dir = base.join("real_dir");
+            assert!(fs::create_dir_all(&real_dir).is_ok());
+            let real_file = real_dir.join("prefs.cbor");
+            assert!(store.save_atomic(&real_file).is_ok());
+
+            let link_file = base.join("link_prefs.cbor");
+            assert!(std::os::unix::fs::symlink(&real_file, &link_file).is_ok());
+            assert!(MachinePrefsStore::load_from_file(&link_file).is_err());
+            assert!(store.save_atomic(&link_file).is_err());
+
+            let link_dir = base.join("link_dir");
+            assert!(std::os::unix::fs::symlink(&real_dir, &link_dir).is_ok());
+            let via_link_dir = link_dir.join("prefs.cbor");
+            assert!(MachinePrefsStore::load_from_file(&via_link_dir).is_err());
+            assert!(store.save_atomic(&via_link_dir).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
