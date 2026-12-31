@@ -11908,6 +11908,82 @@ pub enum DestructiveWaveEdit {
     Silence,
 }
 
+fn validate_safe_wave_bundle_root(bundle_root: &Path) -> Result<(), String> {
+    use std::path::Component;
+
+    if bundle_root.as_os_str().is_empty() || bundle_root.as_os_str().as_encoded_bytes().contains(&0)
+    {
+        return Err("invalid empty or NUL bundle_root path".to_owned());
+    }
+
+    let mut is_root = false;
+    let mut first_normal_checked = false;
+    let mut prefix = PathBuf::new();
+    let mut deepest_existing: Option<PathBuf> = None;
+
+    for comp in bundle_root.components() {
+        match comp {
+            Component::ParentDir => {
+                return Err(format!(
+                    "refusing bundle_root containing '..': {}",
+                    bundle_root.display()
+                ));
+            }
+            Component::RootDir => {
+                is_root = true;
+                prefix.push(comp.as_os_str());
+            }
+            Component::Normal(seg) => {
+                if is_root && !first_normal_checked {
+                    first_normal_checked = true;
+                    if seg == "dev" || seg == "sys" || seg == "proc" {
+                        return Err(format!(
+                            "refusing forbidden system bundle_root: {}",
+                            bundle_root.display()
+                        ));
+                    }
+                }
+                prefix.push(seg);
+                if let Ok(meta) = fs::symlink_metadata(&prefix) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "refusing symlink in bundle_root path: {}",
+                            prefix.display()
+                        ));
+                    }
+                    deepest_existing = Some(prefix.clone());
+                }
+            }
+            Component::CurDir | Component::Prefix(_) => {
+                prefix.push(comp.as_os_str());
+            }
+        }
+    }
+
+    if let Some(ancestor) = deepest_existing {
+        if let Ok(canon) = fs::canonicalize(&ancestor) {
+            if canon.starts_with("/dev") || canon.starts_with("/sys") || canon.starts_with("/proc")
+            {
+                return Err(format!(
+                    "refusing forbidden canonical bundle_root: {}",
+                    canon.display()
+                ));
+            }
+        }
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(bundle_root) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(format!(
+                "bundle_root is not a real directory: {}",
+                bundle_root.display()
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 #[allow(dead_code)]
 pub fn apply_destructive_wave_edit_to_track(
     model: &mut AppModel,
@@ -11918,6 +11994,68 @@ pub fn apply_destructive_wave_edit_to_track(
     bundle_root: &Path,
 ) -> Result<String, String> {
     use sp16_dsp::wave_edit;
+
+    validate_safe_wave_bundle_root(bundle_root)?;
+
+    let samples_dir = bundle_root.join("samples");
+    if let Ok(meta) = fs::symlink_metadata(&samples_dir) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(format!(
+                "refusing non-directory or symlink samples dir: {}",
+                samples_dir.display()
+            ));
+        }
+    } else {
+        fs::create_dir_all(&samples_dir).map_err(|e| {
+            format!(
+                "failed to create samples dir {}: {e}",
+                samples_dir.display()
+            )
+        })?;
+    }
+    let dir_meta = fs::symlink_metadata(&samples_dir)
+        .map_err(|e| format!("failed to stat samples dir {}: {e}", samples_dir.display()))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err(format!(
+            "samples dir {} is not a real directory",
+            samples_dir.display()
+        ));
+    }
+
+    let file_name = format!("track-{}-{}.wav", rack.index(), track.index());
+    let wav_path = samples_dir.join(&file_name);
+    if let Ok(meta) = fs::symlink_metadata(&wav_path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!(
+                "refusing to overwrite symlink or non-regular wav target: {}",
+                wav_path.display()
+            ));
+        }
+    }
+
+    let tmp_path = samples_dir.join(format!("{file_name}.tmp"));
+    if let Ok(meta) = fs::symlink_metadata(&tmp_path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing symlink wav temp file: {}",
+                tmp_path.display()
+            ));
+        }
+        if meta.file_type().is_file() {
+            fs::remove_file(&tmp_path).map_err(|e| {
+                format!(
+                    "failed to remove stale wav temp {}: {e}",
+                    tmp_path.display()
+                )
+            })?;
+        } else {
+            return Err(format!(
+                "refusing non-regular wav temp path: {}",
+                tmp_path.display()
+            ));
+        }
+    }
+
     let n = input.len().max(1);
     let mut buf = vec![0.0f32; n];
     let m = input.len().min(n);
@@ -11949,13 +12087,36 @@ pub fn apply_destructive_wave_edit_to_track(
             buf.fill(0.0);
         }
     }
-    let samples_dir = bundle_root.join("samples");
-    let _ = std::fs::create_dir_all(&samples_dir);
-    let file_name = format!("track-{}-{}.wav", rack.index(), track.index());
-    let wav_path = samples_dir.join(&file_name);
+
     let wav_bytes =
         sp16_audio::encode_wav_stereo_bytes(&buf, &buf, 44_100, sp16_audio::WavBitDepth::Float32);
-    std::fs::write(&wav_path, wav_bytes).map_err(|e| e.to_string())?;
+
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    opts.custom_flags(O_NOFOLLOW_FLAG);
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("failed to open wav temp {}: {e}", tmp_path.display()))?;
+    if let Err(e) = file.write_all(&wav_bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to write wav temp {}: {e}",
+            tmp_path.display()
+        ));
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp_path, &wav_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to commit wav {}: {e}", wav_path.display()));
+    }
+    let dir_handle = fs::File::open(&samples_dir)
+        .map_err(|e| format!("failed to open samples dir {}: {e}", samples_dir.display()))?;
+    dir_handle
+        .sync_all()
+        .map_err(|e| format!("failed to sync samples dir {}: {e}", samples_dir.display()))?;
+
     let rel = format!("samples/{}", file_name);
     model.set_track_sample_id(rack, track, Some(rel.clone()));
     model.mark_scene_dirty(rack);
@@ -12803,6 +12964,93 @@ mod pr33_regression_tests {
             render_backend_status_name(ActiveRenderBackend::Gles2Etnaviv),
             "gles2"
         );
+    }
+
+    #[test]
+    fn w1_d01_destructive_wave_edit_rejects_symlinks_and_dev_and_writes_atomically() {
+        let mut model = AppModel::new();
+        let rack = RackId::clamped(0);
+        let track = TrackId::clamped(0);
+        let input = [0.25f32, -0.5, 0.75, -0.25];
+
+        // 1. Reject /dev/null and traversal / empty paths.
+        assert!(apply_destructive_wave_edit_to_track(
+            &mut model,
+            rack,
+            track,
+            DestructiveWaveEdit::Normalize,
+            &input,
+            Path::new("/dev/null"),
+        )
+        .is_err());
+        assert!(apply_destructive_wave_edit_to_track(
+            &mut model,
+            rack,
+            track,
+            DestructiveWaveEdit::Normalize,
+            &input,
+            Path::new(""),
+        )
+        .is_err());
+        assert!(apply_destructive_wave_edit_to_track(
+            &mut model,
+            rack,
+            track,
+            DestructiveWaveEdit::Normalize,
+            &input,
+            Path::new("/tmp/../tmp/sp16_invalid"),
+        )
+        .is_err());
+
+        let base =
+            std::env::temp_dir().join(format!("sp16_live_w1_d01_wave_edit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let samples_dir = base.join("samples");
+        assert!(fs::create_dir_all(&samples_dir).is_ok());
+
+        // 2. Reject symlinked samples/track-0-0.wav without modifying its target.
+        #[cfg(unix)]
+        {
+            let target = base.join("sentinel_target.bin");
+            let sentinel = b"DO_NOT_MODIFY_SENTINEL";
+            assert!(fs::write(&target, sentinel).is_ok());
+            let symlink_wav = samples_dir.join("track-0-0.wav");
+            assert!(std::os::unix::fs::symlink(&target, &symlink_wav).is_ok());
+
+            let res = apply_destructive_wave_edit_to_track(
+                &mut model,
+                rack,
+                track,
+                DestructiveWaveEdit::Normalize,
+                &input,
+                &base,
+            );
+            assert!(res.is_err());
+            let after = fs::read(&target).unwrap_or_default();
+            assert_eq!(after.as_slice(), sentinel);
+            let _ = fs::remove_file(&symlink_wav);
+        }
+
+        // 3. Succeed atomically on a valid bundle root, leaving no .tmp file behind.
+        let ok_res = apply_destructive_wave_edit_to_track(
+            &mut model,
+            rack,
+            track,
+            DestructiveWaveEdit::Normalize,
+            &input,
+            &base,
+        );
+        assert_eq!(ok_res.as_deref(), Ok("samples/track-0-0.wav"));
+        let wav_path = samples_dir.join("track-0-0.wav");
+        let tmp_path = samples_dir.join("track-0-0.wav.tmp");
+        assert!(wav_path.is_file());
+        assert!(!tmp_path.exists());
+        let written = fs::read(&wav_path).unwrap_or_default();
+        assert!(written.len() > 44);
+        assert_eq!(&written[0..4], b"RIFF");
+        assert_eq!(&written[8..12], b"WAVE");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
 
