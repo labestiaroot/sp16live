@@ -1120,6 +1120,46 @@ pub(crate) fn sys_usb_gadget_set_lun_cstr(lun_file_nul: &[u8], backing_nul: &[u8
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[repr(C, align(8))]
+struct Sp16TestPanelBuf([u8; 64]);
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn test_panel_xfer_timed_with_fds(
+    spi_fd: i32,
+    gpio_line_fd: i32,
+    tx_in: &[u8; 128],
+    rx_out: &mut [u8; 128],
+) -> c_int {
+    let mut panel = Sp16TestPanelBuf([0u8; 64]);
+    // SAFETY: Layout prefix matches struct sp16_hw_panel (atomic bool pad, two i32 fds,
+    // primed=1, last_xready2=0); timeout/SPI-error paths never touch the trailing timespec.
+    unsafe {
+        let base = panel.0.as_mut_ptr();
+        base.add(4).cast::<i32>().write_unaligned(spi_fd);
+        base.add(8).cast::<i32>().write_unaligned(gpio_line_fd);
+        base.add(12).write(1u8);
+        base.add(14).write(0u8);
+        sp16_hw_panel_xfer_timed(
+            base.cast::<Sp16HwPanelRaw>(),
+            tx_in.as_ptr(),
+            rx_out.as_mut_ptr(),
+            ptr::null_mut(),
+        )
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+extern "C" {
+    fn mkfifo(pathname: *const c_char, mode: u32) -> c_int;
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn test_mkfifo(path_nul: &[u8], mode: u32) -> bool {
+    // SAFETY: path_nul is NUL-terminated and mkfifo does not retain the pointer.
+    unsafe { mkfifo(path_nul.as_ptr().cast::<c_char>(), mode) == 0 }
+}
+
 pub(crate) fn gc320_open(mask_way: u8, whole_step: u8) -> (c_int, Sp16Gc320Ctx) {
     let mut ctx = Sp16Gc320Ctx {
         drm_fd: -1,

@@ -2463,7 +2463,7 @@ mod tests {
                 mask_way: 0,
                 whole_step: 0,
                 _pad: [0; 2],
-                jobs_submitted: 0,
+                jobs_submitted: u32::MAX,
                 jobs_proven: u32::MAX,
                 hung_errors: u32::MAX,
                 available: true,
@@ -2474,14 +2474,91 @@ mod tests {
 
         assert_eq!(blitter.record_job_proof(7, 7), Ok(()));
         assert_eq!(blitter.jobs_proven(), u32::MAX);
-        assert_eq!(blitter.jobs_submitted(), 1);
+        assert_eq!(blitter.jobs_submitted(), u32::MAX);
+        assert_eq!(blitter.hung_errors(), u32::MAX);
 
         assert_eq!(blitter.record_job_proof(8, 9), Err(HalStatus::SysError));
         assert_eq!(blitter.hung_errors(), u32::MAX);
         assert_eq!(blitter.jobs_proven(), u32::MAX);
-        assert_eq!(blitter.jobs_submitted(), 2);
+        assert_eq!(blitter.jobs_submitted(), u32::MAX);
 
         drop(blitter);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn panel_xready2_gate_checks_standby_ack_bit_zero() {
+        use std::os::unix::io::AsRawFd;
+
+        let null_file = std::fs::File::open("/dev/null");
+        assert!(null_file.is_ok());
+        if let Ok(null_file) = null_file {
+            let fd = null_file.as_raw_fd();
+            let mut rx = [0u8; 128];
+
+            let mut tx_zero = [0u8; 128];
+            tx_zero[103] = 0x00;
+            let rc_zero = ffi::test_panel_xfer_timed_with_fds(fd, fd, &tx_zero, &mut rx);
+            assert_eq!(HalStatus::from_raw(rc_zero), HalStatus::Timeout);
+
+            let mut tx_upper = [0u8; 128];
+            tx_upper[103] = 0x02;
+            let rc_upper = ffi::test_panel_xfer_timed_with_fds(fd, fd, &tx_upper, &mut rx);
+            assert_eq!(HalStatus::from_raw(rc_upper), HalStatus::Timeout);
+
+            let mut tx_upper_more = [0u8; 128];
+            tx_upper_more[103] = 0xFE;
+            let rc_upper_more =
+                ffi::test_panel_xfer_timed_with_fds(fd, fd, &tx_upper_more, &mut rx);
+            assert_eq!(HalStatus::from_raw(rc_upper_more), HalStatus::Timeout);
+
+            let mut tx_ack = [0u8; 128];
+            tx_ack[103] = 0x01;
+            let rc_ack = ffi::test_panel_xfer_timed_with_fds(fd, fd, &tx_ack, &mut rx);
+            assert_eq!(HalStatus::from_raw(rc_ack), HalStatus::SysError);
+
+            let mut tx_ack_upper = [0u8; 128];
+            tx_ack_upper[103] = 0x03;
+            let rc_ack_upper = ffi::test_panel_xfer_timed_with_fds(fd, fd, &tx_ack_upper, &mut rx);
+            assert_eq!(HalStatus::from_raw(rc_ack_upper), HalStatus::SysError);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gpio_output_chip_open_uses_read_write_for_gpio_v2_output() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        static SEQ: AtomicU32 = AtomicU32::new(1);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let fifo = std::env::temp_dir().join(std::format!("sp16_hal_gpio_rdwr_{pid}_{seq}"));
+        let _ = std::fs::remove_file(&fifo);
+
+        let fifo_str_opt = fifo.to_str();
+        assert!(fifo_str_opt.is_some());
+        if let Some(fifo_str) = fifo_str_opt {
+            let fifo_owned = std::string::String::from(fifo_str);
+            let bytes = fifo_owned.as_bytes();
+            let mut path_nul = [0u8; 512];
+            assert!(bytes.len() < path_nul.len());
+            path_nul[..bytes.len()].copy_from_slice(bytes);
+            assert!(ffi::test_mkfifo(&path_nul[..=bytes.len()], 0o600));
+
+            let (tx, rx) = mpsc::channel();
+            let spawned = std::thread::Builder::new()
+                .name(std::string::String::from("sp16-gpio-rdwr"))
+                .spawn(move || {
+                    let res = hw_gpio_set_output_line(&fifo_owned, 6, false);
+                    let _ = tx.send(res);
+                });
+            assert!(spawned.is_ok());
+            let outcome = rx.recv_timeout(Duration::from_secs(2));
+            let _ = std::fs::remove_file(&fifo);
+            assert!(matches!(outcome, Ok(Err(HalStatus::SysError))));
+        }
     }
 
     #[test]

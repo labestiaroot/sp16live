@@ -50,6 +50,45 @@ fn mix_add_gain_scrubs_dirty_dst_and_src_to_finite_non_subnormal() {
 }
 
 #[test]
+fn mix_add_gain_zero_or_nonfinite_gain_scrubs_dirty_dst_in_place() {
+    let dirty = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::from_bits(0x0000_0001),
+        f32::from_bits(0x8000_0001),
+        f32::from_bits(0x007F_FFFF),
+        f32::MAX,
+        0.5,
+        -0.25,
+    ];
+    let src = [0.25f32; 9];
+    let gains = [
+        0.0f32,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::from_bits(0x0000_0001),
+        f32::from_bits(0x8000_0001),
+    ];
+
+    for gain in gains {
+        let mut dst = dirty;
+        mix_add_gain(&mut dst, &src, gain);
+        assert_all_clean(&dst);
+        assert_eq!(dst[0].to_bits(), 0);
+        assert_eq!(dst[1].to_bits(), 0);
+        assert_eq!(dst[2].to_bits(), 0);
+        assert_eq!(dst[3].to_bits(), 0);
+        assert_eq!(dst[4].to_bits(), 0);
+        assert_eq!(dst[5].to_bits(), 0);
+        assert_eq!(dst[6], f32::MAX);
+        assert_eq!(dst[7], 0.5);
+        assert_eq!(dst[8], -0.25);
+    }
+}
+
+#[test]
 fn mix_fade_stereo_scrubs_dirty_stereo_inputs_to_finite_non_subnormal() {
     let dirty = [
         f32::NAN,

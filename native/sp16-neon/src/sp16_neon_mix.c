@@ -61,9 +61,6 @@ void sp16_neon_mix_add_gain_f32(float *dst, const float *src, size_t len, float 
     }
 
     const float g = sp16_mix_scrub_scalar(gain);
-    if (g == 0.0f) {
-        return;
-    }
 
     size_t i = 0u;
 
