@@ -1452,6 +1452,31 @@ static bool sp16_hw_chip_fd_line_is_forbidden(int chip_fd, uint32_t line)
     }
     return false;
 }
+
+static bool sp16_hw_chip_fd_line_is_sel_dsf_thru(int chip_fd, uint32_t line)
+{
+    if (line == 133u) {
+        return true;
+    }
+    struct gpiochip_info cinfo;
+    memset(&cinfo, 0, sizeof(cinfo));
+    if (sp16_hw_ioctl_retry(chip_fd, GPIO_GET_CHIPINFO_IOCTL, &cinfo) >= 0) {
+        cinfo.label[sizeof(cinfo.label) - 1u] = '\0';
+        if (strcmp(cinfo.label, SP16_HW_GPIO_LABEL_GPIO5) == 0 && line == 5u) {
+            return true;
+        }
+    }
+    struct gpio_v2_line_info linfo;
+    memset(&linfo, 0, sizeof(linfo));
+    linfo.offset = line;
+    if (sp16_hw_ioctl_retry(chip_fd, GPIO_V2_GET_LINEINFO_IOCTL, &linfo) >= 0) {
+        linfo.name[sizeof(linfo.name) - 1u] = '\0';
+        if (strcmp(linfo.name, "SEL_xDSF_THRU") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
 #endif
 
 sp16_hw_panel_t *sp16_hw_panel_open(
@@ -2412,6 +2437,10 @@ sp16_hal_status_t sp16_hw_gpio_set_output_line(
     }
 
     if (sp16_hw_chip_fd_line_is_forbidden(chip_fd, line)) {
+        (void)close(chip_fd);
+        return SP16_HAL_ERR_FORBIDDEN_PATH;
+    }
+    if (high && sp16_hw_chip_fd_line_is_sel_dsf_thru(chip_fd, line)) {
         (void)close(chip_fd);
         return SP16_HAL_ERR_FORBIDDEN_PATH;
     }

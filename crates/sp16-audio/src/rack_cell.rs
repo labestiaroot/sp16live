@@ -215,10 +215,10 @@ impl<T: ?Sized> Drop for ScopedClearGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
         self.slot.ptr.store(core::ptr::null_mut(), Ordering::SeqCst);
-        self.slot.len.store(0, Ordering::Release);
         while self.slot.active_readers.load(Ordering::SeqCst) != 0 {
             core::hint::spin_loop();
         }
+        self.slot.len.store(0, Ordering::Release);
     }
 }
 

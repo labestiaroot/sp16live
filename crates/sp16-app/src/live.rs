@@ -252,6 +252,38 @@ pub fn resolve_default_data_dir() -> PathBuf {
     PathBuf::from("./sp16live-data")
 }
 
+/// Resolves the requested CLI [`RenderBackend`] into the runtime [`ActiveRenderBackend`].
+///
+/// `Auto` keeps [`ActiveRenderBackend::SoftwareAa`] synchronized for DRM dumb-buffer presentation
+/// and PNG captures, while explicit `Gles2` selects [`ActiveRenderBackend::Gles2Etnaviv`].
+pub(crate) const fn resolve_preferred_render_backend(
+    requested: RenderBackend,
+    hw_gles2_ready: bool,
+) -> ActiveRenderBackend {
+    match requested {
+        RenderBackend::Gles2 => ActiveRenderBackend::Gles2Etnaviv,
+        RenderBackend::Software | RenderBackend::Gc320 => ActiveRenderBackend::SoftwareAa,
+        RenderBackend::Auto => {
+            let _ = hw_gles2_ready;
+            ActiveRenderBackend::SoftwareAa
+        }
+    }
+}
+
+/// Formats the active render backend for `/run/sp16-app-status.json`.
+pub(crate) const fn render_backend_status_name(
+    active: ActiveRenderBackend,
+    requested: RenderBackend,
+) -> &'static str {
+    match active {
+        ActiveRenderBackend::Gles2Etnaviv => "gles2",
+        ActiveRenderBackend::SoftwareAa => match requested {
+            RenderBackend::Gc320 => "gc320",
+            RenderBackend::Auto | RenderBackend::Software | RenderBackend::Gles2 => "software",
+        },
+    }
+}
+
 /// Summary returned after a clean live or headless-live shutdown.
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub struct LiveRunSummary {
@@ -6102,7 +6134,8 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
     // Use `Gles2Runtime` with `FrameDiff` + partial dirty-rect rendering (ZERO `mark_full_screen()`!)
     // keeping `SoftwareAa` rasterizer synchronized for DRM dumb-buffer presentation & PNG captures.
     let mut gles_caps = Gles2Capabilities::probe();
-    gles_caps.preferred_backend = ActiveRenderBackend::SoftwareAa;
+    gles_caps.preferred_backend =
+        resolve_preferred_render_backend(opts.render_backend, gles_caps.hardware_gles2_ready);
     let mut gles_runtime = Gles2Runtime::with_capabilities(gles_caps);
 
     let mut latest_rt_tel = RtTelemetry::default();
@@ -6715,7 +6748,11 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 unit: std::env::var("BOOTMENU_UNIT").unwrap_or_default(),
                 screen: format!("{:?}", snap.active_screen),
-                render_backend: "gles2".to_owned(),
+                render_backend: render_backend_status_name(
+                    gles_runtime.active_backend(),
+                    opts.render_backend,
+                )
+                .to_owned(),
                 audio_rate: AUDIO_SAMPLE_RATE_HZ,
                 audio_period: AUDIO_BLOCK_FRAMES as u32,
                 xruns: alsa_xruns_counter
@@ -12732,6 +12769,63 @@ mod pr33_regression_tests {
             },
         );
         assert!(!observed_standby);
+    }
+
+    #[test]
+    fn w1_d01_render_backend_resolution_and_status_name() {
+        assert_eq!(
+            resolve_preferred_render_backend(RenderBackend::Software, false),
+            ActiveRenderBackend::SoftwareAa
+        );
+        assert_eq!(
+            resolve_preferred_render_backend(RenderBackend::Software, true),
+            ActiveRenderBackend::SoftwareAa
+        );
+        assert_eq!(
+            resolve_preferred_render_backend(RenderBackend::Gles2, false),
+            ActiveRenderBackend::Gles2Etnaviv
+        );
+        assert_eq!(
+            resolve_preferred_render_backend(RenderBackend::Gles2, true),
+            ActiveRenderBackend::Gles2Etnaviv
+        );
+        assert_eq!(
+            resolve_preferred_render_backend(RenderBackend::Gc320, false),
+            ActiveRenderBackend::SoftwareAa
+        );
+        assert_eq!(
+            resolve_preferred_render_backend(RenderBackend::Auto, false),
+            ActiveRenderBackend::SoftwareAa
+        );
+        assert_eq!(
+            resolve_preferred_render_backend(RenderBackend::Auto, true),
+            ActiveRenderBackend::SoftwareAa
+        );
+
+        assert_eq!(
+            render_backend_status_name(ActiveRenderBackend::SoftwareAa, RenderBackend::Software),
+            "software"
+        );
+        assert_eq!(
+            render_backend_status_name(ActiveRenderBackend::SoftwareAa, RenderBackend::Auto),
+            "software"
+        );
+        assert_eq!(
+            render_backend_status_name(ActiveRenderBackend::SoftwareAa, RenderBackend::Gles2),
+            "software"
+        );
+        assert_eq!(
+            render_backend_status_name(ActiveRenderBackend::SoftwareAa, RenderBackend::Gc320),
+            "gc320"
+        );
+        assert_eq!(
+            render_backend_status_name(ActiveRenderBackend::Gles2Etnaviv, RenderBackend::Gles2),
+            "gles2"
+        );
+        assert_eq!(
+            render_backend_status_name(ActiveRenderBackend::Gles2Etnaviv, RenderBackend::Auto),
+            "gles2"
+        );
     }
 }
 
