@@ -1170,7 +1170,10 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
     let dirty_rects = if full_redraw {
         vec![RectI16::FULL_SCREEN]
     } else {
-        vec![RectI16::new(0, BODY_Y, SCREEN_W, BODY_H)]
+        vec![
+            RectI16::new(0, 0, SCREEN_W, HEADER_H),
+            RectI16::new(0, BODY_Y, SCREEN_W, BODY_H),
+        ]
     };
 
     RenderPlan {
@@ -2603,5 +2606,32 @@ mod c20_view_regressions {
         }
         let clean_ui = UiState::new();
         assert_eq!(active_modal_dismiss(&snap, &clean_ui), None);
+    }
+
+    #[test]
+    fn c20_w1_01_incremental_dirty_rects_include_header_and_body_bands() {
+        let model = AppModel::new();
+        let snap = model.snapshot();
+        let ui = UiState::new();
+        let tel = TelemetrySnapshot::from_snapshot(&snap);
+        let plan = view_ui(&snap, &tel, &ui);
+        assert!(!plan.full_redraw);
+        assert_eq!(plan.dirty_rects.len(), 2);
+        assert!(plan.dirty_rects.contains(&crate::RectI16::new(
+            0,
+            0,
+            crate::SCREEN_W,
+            crate::HEADER_H
+        )));
+        assert!(plan.dirty_rects.contains(&crate::RectI16::new(
+            0,
+            super::BODY_Y,
+            crate::SCREEN_W,
+            crate::BODY_H
+        )));
+        let header = crate::RectI16::new(0, 0, crate::SCREEN_W, crate::HEADER_H);
+        let body = crate::RectI16::new(0, super::BODY_Y, crate::SCREEN_W, crate::BODY_H);
+        assert_ne!(plan.dirty_rects[0], body);
+        assert_eq!(plan.dirty_rects[0], header);
     }
 }

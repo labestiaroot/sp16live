@@ -1717,6 +1717,7 @@ fn apply_track_chain_node(model: &mut AppModel, node: TrackChainNode) {
 
 fn dismiss_modal_popups(ui: &mut UiState) {
     ui.keyboard.open = false;
+    ui.fx_presets_open = false;
     ui.preset_popup_open = false;
     ui.project_popup_open = false;
     ui.bpm_popup_open = false;
@@ -1755,12 +1756,8 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.confirm_dialog = None;
             ui.active_drag = None;
             ui.close_extra_popups();
-            if screen == ScreenId::FxBuses {
-                ui.xy_fx_open = false;
-                ui.show_xy_fx = false;
-                ui.xy_fx_view = false;
-                ui.xy_fx_active = false;
-                ui.xy_fx_screen = false;
+            if screen == ScreenId::FxBuses || model.active_screen() == ScreenId::FxBuses {
+                clear_xy_fx_overlay(ui);
             }
             if screen == ScreenId::Sequencer {
                 model.dispatch(Command::SetRackLayer(RackLayer::Sample));
@@ -2008,6 +2005,7 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             model.dispatch(Command::SetShiftHeld(held));
         }
         UiMsg::NavigateBack => {
+            ui.active_drag = None;
             let had_preset_popup = ui.preset_popup_open;
             let had_project_popup = ui.project_popup_open;
             let had_sidechain_popup = ui.sidechain_popup_open;
@@ -4375,6 +4373,14 @@ fn xy_fx_overlay_active(ui: &UiState) -> bool {
     ui.xy_fx_open || ui.show_xy_fx || ui.xy_fx_view || ui.xy_fx_active || ui.xy_fx_screen
 }
 
+fn clear_xy_fx_overlay(ui: &mut UiState) {
+    ui.xy_fx_open = false;
+    ui.show_xy_fx = false;
+    ui.xy_fx_view = false;
+    ui.xy_fx_active = false;
+    ui.xy_fx_screen = false;
+}
+
 fn prev_stretch_mode(cur: StretchMode) -> StretchMode {
     match cur {
         StretchMode::Off => StretchMode::MasterTempo,
@@ -5499,6 +5505,9 @@ fn apply_surface_action(
         SurfaceAction::OpenScreen(screen) => {
             dismiss_modal_popups(ui);
             ui.active_drag = None;
+            if screen == ScreenId::FxBuses || model.active_screen() == ScreenId::FxBuses {
+                clear_xy_fx_overlay(ui);
+            }
             if model.active_screen() == ScreenId::TouchCal && screen != ScreenId::TouchCal {
                 model.dispatch(Command::AbortTouchCal);
             }
@@ -5953,5 +5962,107 @@ mod c20_ui_regressions {
         assert!(ui.any_extra_popup_open());
         let _ = update_ui(&mut model, &mut ui, UiMsg::CloseExtraPopups);
         assert!(!ui.any_extra_popup_open());
+    }
+
+    #[test]
+    fn c20_w1_02_open_screen_clears_fx_presets_drawer() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        ui.fx_presets_open = true;
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::Surface(SurfaceAction::OpenScreen(ScreenId::Mixer)),
+        );
+        assert_eq!(model.active_screen(), ScreenId::Mixer);
+        assert!(!ui.fx_presets_open);
+    }
+
+    #[test]
+    fn c20_w1_03_xy_fx_flags_reset_on_fxbuses_transitions() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::FxBuses));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenXyFx);
+        assert!(ui.xy_fx_open);
+        assert!(ui.show_xy_fx);
+        assert!(ui.xy_fx_view);
+        assert!(ui.xy_fx_active);
+        assert!(ui.xy_fx_screen);
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Mixer));
+        assert!(!ui.xy_fx_open);
+        assert!(!ui.show_xy_fx);
+        assert!(!ui.xy_fx_view);
+        assert!(!ui.xy_fx_active);
+        assert!(!ui.xy_fx_screen);
+
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::FxBuses));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::ShowXyFx);
+        assert!(ui.xy_fx_open);
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::Surface(SurfaceAction::OpenScreen(ScreenId::Sequencer)),
+        );
+        assert_eq!(model.active_screen(), ScreenId::Sequencer);
+        assert!(!ui.xy_fx_open);
+        assert!(!ui.show_xy_fx);
+        assert!(!ui.xy_fx_view);
+        assert!(!ui.xy_fx_active);
+        assert!(!ui.xy_fx_screen);
+
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::Surface(SurfaceAction::OpenScreen(ScreenId::Home)),
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenXyFx);
+        assert!(ui.xy_fx_open);
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::Surface(SurfaceAction::OpenScreen(ScreenId::FxBuses)),
+        );
+        assert_eq!(model.active_screen(), ScreenId::FxBuses);
+        assert!(!ui.xy_fx_open);
+        assert!(!ui.show_xy_fx);
+        assert!(!ui.xy_fx_view);
+        assert!(!ui.xy_fx_active);
+        assert!(!ui.xy_fx_screen);
+    }
+
+    #[test]
+    fn c20_w1_04_navigate_back_clears_active_drag() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let rack = RackId::from_const(0);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Mixer));
+        ui.active_drag = Some(ActiveDrag {
+            rect: RectI16::new(100, 100, 44, 200),
+            kind: DragKind::RackFader(rack),
+            last_y: 150,
+            down_y: 150,
+        });
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::TouchMove(sp16_core::TouchPoint::from_f32_clamped(110.0, 120.0)),
+        );
+        assert!(ui.active_drag.is_some());
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavigateBack);
+        assert!(ui.active_drag.is_none());
+        let after_back = model.rack(rack).volume;
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::TouchMove(sp16_core::TouchPoint::from_f32_clamped(110.0, 280.0)),
+        );
+        assert_eq!(model.rack(rack).volume, after_back);
+        assert!(ui.active_drag.is_none());
     }
 }
