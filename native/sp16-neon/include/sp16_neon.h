@@ -61,7 +61,7 @@ float sp16_neon_peak_abs_f32(const float *buf, size_t len);
 
 /*
  * Accumulate dst[i] += src[i] * gain for i in [0, len).
- * Non-finite gain is treated as 0.0f (no-op).
+ * Non-finite gain is treated as 0.0f; dst[] is still scrubbed in-place.
  */
 void sp16_neon_mix_add_gain_f32(float *dst, const float *src, size_t len, float gain);
 

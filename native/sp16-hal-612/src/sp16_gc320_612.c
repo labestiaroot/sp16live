@@ -344,7 +344,9 @@ int sp16_gc320_record_job_proof(sp16_gc320_ctx_t *ctx, uint32_t submitted_seq, u
         return SP16_HAL_ERR_UNSUPPORTED;
     }
 
-    ctx->jobs_submitted++;
+    if (ctx->jobs_submitted < UINT32_MAX) {
+        ctx->jobs_submitted++;
+    }
     if (observed_seq != submitted_seq) {
         if (ctx->hung_errors < UINT32_MAX) {
             ctx->hung_errors++;

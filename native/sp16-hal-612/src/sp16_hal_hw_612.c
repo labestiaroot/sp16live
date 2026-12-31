@@ -1638,7 +1638,7 @@ sp16_hal_status_t sp16_hw_panel_xfer_timed(
             panel->gpio_line_fd,
             &panel->last_xready2,
             SP16_HW_XREADY2_POLL_MAX_STEPS);
-        if (!xready2_ready && tx_in[103] == 0u) {
+        if (!xready2_ready && (tx_in[103] & 1u) == 0u) {
             return SP16_HAL_ERR_TIMEOUT;
         }
     } else {
@@ -2434,7 +2434,7 @@ sp16_hal_status_t sp16_hw_gpio_set_output_line(
         return SP16_HAL_OK;
     }
 
-    const int chip_fd = open(gpiochip_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    const int chip_fd = open(gpiochip_path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
     if (chip_fd < 0) {
         return SP16_HAL_ERR_SYS;
     }
