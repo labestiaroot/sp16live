@@ -11,7 +11,7 @@
 
 use sp16_hal_sys::{
     gpio_line_is_forbidden, gpio_line_is_forbidden_for_chip, gpio_sel_dsf_thru_allowed_value,
-    hw_gpio_set_output_line, HalStatus,
+    hw_gpio_set_output_line, hw_read_thermal_millic, read_pu_stats, HalStatus,
 };
 
 #[test]
@@ -104,6 +104,82 @@ fn w1_a01_c7_gpio_symlink_rejected_by_o_nofollow() -> Result<(), Box<dyn std::er
             );
         }
     }
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn w1_a01_c12_telemetry_thermal_and_pu_stats_reject_symlinks_via_o_nofollow(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // `sp16_hal_read_pu_stats` validates `/tmp/` prefix for non-debugfs overrides.
+    let dir_path = PathBuf::from("/tmp").join(format!(
+        "sp16_c12_o_nofollow_{}_{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&dir_path)?;
+    let _guard = TempDirGuard(dir_path.clone());
+
+    // 1) Thermal sysfs reader (`hw_read_thermal_millic`): real file succeeds, symlink rejected via O_NOFOLLOW.
+    let thermal_real = dir_path.join("thermal_temp");
+    fs::write(&thermal_real, b"54000\n")?;
+    let thermal_link = dir_path.join("thermal_temp_link");
+    symlink(&thermal_real, &thermal_link)?;
+
+    let thermal_real_str = thermal_real.to_string_lossy();
+    let thermal_link_str = thermal_link.to_string_lossy();
+
+    assert_eq!(
+        hw_read_thermal_millic(Some(&thermal_real_str)),
+        Ok(54_000),
+        "C12 regression: real thermal file must parse 54000 mC"
+    );
+    let thermal_link_res = hw_read_thermal_millic(Some(&thermal_link_str));
+    assert!(
+        matches!(thermal_link_res, Err(HalStatus::SysError)),
+        "C12 O_NOFOLLOW violation: thermal symlink {thermal_link_str} must fail with SysError (ELOOP), got {thermal_link_res:?}"
+    );
+
+    // 2) Pioneer PU power stats reader (`read_pu_stats`): real file succeeds, symlink rejected via O_NOFOLLOW.
+    let pu_real = dir_path.join("pioneer_pu_stats");
+    fs::write(
+        &pu_real,
+        b"on_count: 7\noff_count: 3\npdn_timeouts: 0\nis_on: 1\n",
+    )?;
+    let pu_link = dir_path.join("pioneer_pu_stats_link");
+    symlink(&pu_real, &pu_link)?;
+
+    let pu_real_str = pu_real.to_string_lossy();
+    let pu_link_str = pu_link.to_string_lossy();
+
+    let pu_stats = read_pu_stats(Some(&pu_real_str))
+        .map_err(|e| format!("C12 regression: real PU stats file failed: {e:?}"))?;
+    assert_eq!(pu_stats.on_count, 7);
+    assert_eq!(pu_stats.off_count, 3);
+    assert_eq!(pu_stats.pdn_timeouts, 0);
+    assert!(pu_stats.is_on);
+    assert!(pu_stats.available);
+
+    let pu_link_res = read_pu_stats(Some(&pu_link_str));
+    assert!(
+        matches!(pu_link_res, Err(HalStatus::SysError)),
+        "C12 O_NOFOLLOW violation: PU stats symlink {pu_link_str} must fail with SysError (ELOOP), got {pu_link_res:?}"
+    );
 
     Ok(())
 }
