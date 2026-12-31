@@ -11,9 +11,12 @@
 //! - Automatic **Kaiser-windowed sinc** (`beta = 6.5`, 32-tap) resampling to `44,100 Hz`
 //!   so `48 kHz` / `96 kHz` / `22.05 kHz` files play at exact pitch!
 
-use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 
 use sp16_core::{RackId, RACK_COUNT};
 use sp16_dsp::{compute_overview_peaks, scrub_f32, WaveformPeak, BLOCK_FRAMES, SAMPLE_RATE_HZ};
@@ -23,6 +26,12 @@ use crate::voice::{SampleBuffer, DEFAULT_OVERVIEW_BINS};
 
 const MAX_DECODE_CHANNELS: usize = 8;
 const MAX_DECODE_FRAMES: usize = 44_100 * 60 * 30; // 30 minutes safety ceiling
+/// Hard ceiling for on-disk audio file materialization in `decode_audio_file` (`256 MiB`).
+/// Chunked streaming is used by `DiskStreamer` for long WAV playback; full-file decode is
+/// bounded to avoid unbounded RAM allocation on corrupted/oversized assets.
+const MAX_AUDIO_FILE_BYTES: u64 = 256 * 1024 * 1024;
+#[cfg(unix)]
+const O_NOFOLLOW_FLAG: i32 = 0x8000; // Linux O_NOFOLLOW
 
 /// Source container format detected by [`decode_audio_bytes`] / [`decode_audio_file`].
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
@@ -123,9 +132,46 @@ pub fn decode_audio_bytes(bytes: &[u8]) -> Result<DecodedSample, SampleIoError> 
 }
 
 /// Decode a WAV, AIFF/AIFC, or FLAC file from disk, resampling to `44,100 Hz`.
+///
+/// Bounded, symlink-safe read: rejects files larger than [`MAX_AUDIO_FILE_BYTES`] and reads
+/// at most `MAX_AUDIO_FILE_BYTES + 1` bytes so oversized/corrupted assets never materialize
+/// an unbounded `Vec<u8>`.
 pub fn decode_audio_file(path: &Path) -> Result<DecodedSample, SampleIoError> {
-    let bytes = fs::read(path)?;
+    let bytes = read_audio_file_bytes_bounded(path, MAX_AUDIO_FILE_BYTES)?;
     decode_audio_bytes(&bytes)
+}
+
+fn read_audio_file_bytes_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, SampleIoError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(O_NOFOLLOW_FLAG);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| SampleIoError::Io(e.to_string()))?;
+    let meta_len = file
+        .metadata()
+        .map_err(|e| SampleIoError::Io(e.to_string()))?
+        .len();
+    if meta_len > max_bytes {
+        return Err(SampleIoError::LimitExceeded(
+            "audio file exceeds MAX_AUDIO_FILE_BYTES",
+        ));
+    }
+    let max_usize = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let mut bytes = Vec::new();
+    let mut limited = (&mut file).take(max_bytes.saturating_add(1));
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|e| SampleIoError::Io(e.to_string()))?;
+    if bytes.len() > max_usize {
+        return Err(SampleIoError::LimitExceeded(
+            "audio file exceeds MAX_AUDIO_FILE_BYTES",
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Explicitly decode WAV bytes with automatic `44,100 Hz` Kaiser-sinc resampling.
@@ -1858,5 +1904,30 @@ mod tests {
         assert!(left_empty.is_empty() && right_empty.is_empty());
         let (left_empty, right_empty) = resample_kaiser_sinc_to_44k1(&[], &just_over, 1);
         assert!(left_empty.is_empty() && right_empty.is_empty());
+    }
+
+    #[test]
+    fn decode_audio_file_bounded_read_rejects_oversized_without_full_materialization(
+    ) -> Result<(), String> {
+        let mut path = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        path.push(format!("sp16_audio_oversized_{nanos}.bin"));
+        let file = File::create(&path).map_err(|e| format!("create temp file: {e}"))?;
+        file.set_len(128).map_err(|e| format!("set_len: {e}"))?;
+        drop(file);
+
+        let result = read_audio_file_bytes_bounded(&path, 64);
+        let _ = std::fs::remove_file(&path);
+        match result {
+            Err(SampleIoError::LimitExceeded(_)) => Ok(()),
+            Err(other) => Err(format!("expected LimitExceeded, got {other:?}")),
+            Ok(bytes) => Err(format!(
+                "expected LimitExceeded, got Ok(len={})",
+                bytes.len()
+            )),
+        }
     }
 }
