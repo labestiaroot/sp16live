@@ -403,7 +403,26 @@ if [ -n "${DEVACCESS_PUBKEY}" ]; then
   install -m 0644 "${DEVACCESS_SRC}" "${USB_ROOT}/apps/sp16live/devaccess.conf"
   mkdir -p "${USB_ROOT}/ssh"
   install -m 0600 "${DEVACCESS_PUBKEY}" "${USB_ROOT}/ssh/authorized_keys"
-  echo "package-usb-all-in-one: staged devaccess.conf + ssh/authorized_keys from ${DEVACCESS_PUBKEY}"
+  # D-05: Regenerate deterministic sorted SHA256SUMS.txt AFTER adding
+  # devaccess.conf so stage-sp16-usb.sh / sha256sum -c verify it too.
+  DEVACCESS_SUMS_TMP="$(mktemp)"
+  (
+    cd "${USB_ROOT}/apps/sp16live"
+    find . -type f ! -name SHA256SUMS.txt -print0 \
+      | LC_ALL=C sort -z \
+      | while IFS= read -r -d '' rel_path; do
+          clean_path="${rel_path#./}"
+          sha256sum "${clean_path}"
+        done > "${DEVACCESS_SUMS_TMP}"
+  )
+  mv -f "${DEVACCESS_SUMS_TMP}" "${USB_ROOT}/apps/sp16live/SHA256SUMS.txt"
+  chmod 0644 "${USB_ROOT}/apps/sp16live/SHA256SUMS.txt"
+  (
+    cd "${USB_ROOT}/apps/sp16live"
+    grep -q '  devaccess.conf$' SHA256SUMS.txt
+    sha256sum -c SHA256SUMS.txt >/dev/null
+  )
+  echo "package-usb-all-in-one: staged devaccess.conf + ssh/authorized_keys from ${DEVACCESS_PUBKEY} (SHA256SUMS.txt updated)"
 fi
 
 # ---------------------------------------------------------------------------

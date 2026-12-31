@@ -13,8 +13,10 @@
 
 use std::collections::BTreeMap;
 use std::f32::consts::TAU;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
@@ -47,6 +49,33 @@ pub const MAX_WAV_FILE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_AUDIO_FILE_BYTES: usize = 64 * 1024 * 1024;
 pub const STARTER_KIT_PAD_COUNT: usize = TRACK_COUNT;
 pub const WAVEFORM_OVERVIEW_BINS: usize = MAX_WAVEFORM_PEAKS;
+
+/// Linux `O_NOFOLLOW` flag value (architecture-specific: `0o100000` on ARM/AArch64,
+/// `0o400000` on x86/x86_64).
+#[cfg(all(unix, any(target_arch = "arm", target_arch = "aarch64")))]
+const O_NOFOLLOW_FLAG: i32 = 0o100000;
+#[cfg(all(unix, any(target_arch = "x86", target_arch = "x86_64")))]
+const O_NOFOLLOW_FLAG: i32 = 0o400000;
+#[cfg(all(
+    unix,
+    not(any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "x86_64"
+    ))
+))]
+const O_NOFOLLOW_FLAG: i32 = 0o400000;
+
+/// Opens an audio file read-only with `O_NOFOLLOW` on Unix to close symlink
+/// TOCTOU windows after the preceding `symlink_metadata` validation.
+fn open_audio_file_readonly(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(O_NOFOLLOW_FLAG);
+    opts.open(path)
+}
 
 const WAV_FORMAT_PCM: u16 = 1;
 const WAV_FORMAT_IEEE_FLOAT: u16 = 3;
@@ -508,7 +537,7 @@ pub fn load_audio_file_budgeted(
         .try_reserve(BudgetPool::SamplePool, estimated_pcm_bytes)
         .map_err(WavError::BudgetExceeded)?;
 
-    let file = File::open(path).map_err(|_| WavError::Io)?;
+    let file = open_audio_file_readonly(path).map_err(|_| WavError::Io)?;
     let cap = (meta.len() as usize).min(MAX_AUDIO_FILE_BYTES);
     let mut raw = Vec::with_capacity(cap);
     file.take((MAX_AUDIO_FILE_BYTES as u64).saturating_add(1))
@@ -607,7 +636,7 @@ pub fn probe_audio_header_file(path: &Path) -> Option<AudioProbeMeta> {
         return None;
     }
     let mut hdr = Vec::with_capacity(256);
-    File::open(path)
+    open_audio_file_readonly(path)
         .ok()?
         .take(256)
         .read_to_end(&mut hdr)
@@ -768,7 +797,7 @@ fn probe_wav_header_file(path: &Path) -> Option<WavHeaderInfo> {
     }
     // Read up to 4 KiB to locate fmt/data headers cleanly without loading multi-MB PCM.
     let mut header_buf = Vec::with_capacity(4096);
-    File::open(path)
+    open_audio_file_readonly(path)
         .ok()?
         .take(4096)
         .read_to_end(&mut header_buf)
@@ -3582,6 +3611,45 @@ mod tests {
             assert!(f.set_len((MAX_AUDIO_FILE_BYTES as u64) + 1).is_ok());
         }
         assert!(probe_wav_header_file(&oversized_path).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn d03_symlink_audio_files_rejected_by_load_and_both_probes() {
+        let seq = WAV_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "sp16_wav_d03_symlink_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(fs::create_dir_all(&dir).is_ok());
+
+        let mut pcm16 = Vec::new();
+        for _ in 0..64 {
+            pcm16.extend_from_slice(&4_000i16.to_le_bytes());
+        }
+        let wav_bytes = encode_test_wav(WAV_FORMAT_PCM, 1, 44_100, 16, &pcm16);
+        let real_wav = dir.join("real.wav");
+        let link_wav = dir.join("link.wav");
+        assert!(fs::write(&real_wav, &wav_bytes).is_ok());
+        assert!(std::os::unix::fs::symlink(&real_wav, &link_wav).is_ok());
+
+        // Sanity: the real non-symlink target is accepted by all three paths.
+        assert!(probe_wav_header_file(&real_wav).is_some());
+        assert!(probe_audio_header_file(&real_wav).is_some());
+        assert!(load_audio_file_budgeted(&real_wav, Arc::new(MemoryBudget::new())).is_ok());
+
+        // All three must reject the symlink (O_NOFOLLOW closes the TOCTOU window).
+        let budget = Arc::new(MemoryBudget::new());
+        assert_eq!(
+            load_audio_file_budgeted(&link_wav, budget).err(),
+            Some(WavError::SymlinkNotAllowed)
+        );
+        assert!(probe_audio_header_file(&link_wav).is_none());
+        assert!(probe_wav_header_file(&link_wav).is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

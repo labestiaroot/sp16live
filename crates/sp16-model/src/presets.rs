@@ -7,6 +7,8 @@
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
 use crate::cbor::{
@@ -279,6 +281,35 @@ pub struct PresetEntry {
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 pub struct PresetStore;
 
+#[cfg(unix)]
+fn open_preset_tmp_no_follow(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(crate::O_NOFOLLOW_FLAG)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_preset_tmp_no_follow(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+}
+
+fn open_preset_tmp_no_follow_checked(path: &Path) -> Result<File, PresetError> {
+    open_preset_tmp_no_follow(path).map_err(|err| {
+        if crate::is_symlink_loop_error(&err) {
+            PresetError::SymlinkNotAllowed
+        } else {
+            PresetError::from(err)
+        }
+    })
+}
+
 impl PresetStore {
     /// Sanitizes a user preset name into a safe FAT32 filename `<slug>.preset`.
     pub fn safe_filename(preset_name: &str) -> Result<String, PresetError> {
@@ -328,11 +359,7 @@ impl PresetStore {
 
         let bytes = preset.encode_cbor_bytes()?;
         {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp_path)?;
+            let mut file = open_preset_tmp_no_follow_checked(&tmp_path)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
         }
@@ -1153,5 +1180,60 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c04_save_preset_uses_o_nofollow_and_rejects_symlink_tmp() -> Result<(), String> {
+        let dir = temp_dir("c04_nofollow");
+        let preset = FxPreset::new(
+            "Space Bass",
+            "Bass",
+            FxDescriptorId::STOCK_FILTER,
+            [0.25, 0.5, 0.75, 0.1, 0.9, 0.5],
+        );
+        let saved =
+            PresetStore::save_preset(&dir, &preset).map_err(|err| format!("save preset: {err}"))?;
+        assert!(saved.is_file());
+
+        let target = dir.join("target.txt");
+        fs::write(&target, b"keep").map_err(|err| format!("write target: {err}"))?;
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("raw_link.tmp");
+            std::os::unix::fs::symlink(&target, &link)
+                .map_err(|err| format!("symlink raw: {err}"))?;
+            let raw_err = open_preset_tmp_no_follow(&link);
+            assert!(raw_err.is_err());
+            if let Err(err) = raw_err {
+                assert!(crate::is_symlink_loop_error(&err));
+            }
+            assert!(matches!(
+                open_preset_tmp_no_follow_checked(&link),
+                Err(PresetError::SymlinkNotAllowed)
+            ));
+            assert!(matches!(
+                open_preset_tmp_no_follow_checked(&dir.join("missing_dir").join("x.tmp")),
+                Err(PresetError::Io(ErrorKind::NotFound))
+            ));
+
+            let preset_tmp_link = dir.join("Blocked.preset.tmp");
+            std::os::unix::fs::symlink(&target, &preset_tmp_link)
+                .map_err(|err| format!("symlink preset tmp: {err}"))?;
+            let blocked = FxPreset::new(
+                "Blocked",
+                "Bass",
+                FxDescriptorId::STOCK_FILTER,
+                [0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+            );
+            assert_eq!(
+                PresetStore::save_preset(&dir, &blocked),
+                Err(PresetError::SymlinkNotAllowed)
+            );
+            assert_eq!(fs::read(&target).ok().as_deref(), Some(&b"keep"[..]));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

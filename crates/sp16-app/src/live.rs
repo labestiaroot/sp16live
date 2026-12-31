@@ -4720,10 +4720,28 @@ fn load_browser_selection_into_audio(
 // Main Live 4-Core Hardware Entry Point (`run_live`)
 // ============================================================================
 
+/// Pins the Core 0 `ui-main` thread (`SCHED_OTHER`) so UI/autosave/FAT32 I/O
+/// never migrates onto Core 3 (`nohz_full` audio-rt) or Core 2 (panel FIFO 90).
+/// Best-effort: affinity errors on constrained containers are ignored.
+/// Returns `true` when the Core 0 pin was attempted (`!headless`).
+fn pin_ui_main_to_core0<FPin>(headless: bool, pin: FPin) -> bool
+where
+    FPin: FnOnce(u32) -> Result<(), HalStatus>,
+{
+    if headless {
+        return false;
+    }
+    let _ = pin(0);
+    true
+}
+
 /// Boots and runs the live 4-Core SP16:LIVE v3 hardware runtime (or bounded
 /// `--headless-live-frames N` live-boot verification on host / QEMU `armhf`).
 pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
     let headless = opts.headless_frames.is_some();
+
+    // D-01: Pin Core 0 `ui-main` before any UI/autosave/FAT32 work begins.
+    let _ = pin_ui_main_to_core0(headless, rt_set_cpu_affinity);
 
     // Validate `--next-path` upfront against ZERO-FLASH forbidden device paths.
     if validate_device_path(&opts.next_path).is_err() {
@@ -6800,6 +6818,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
         &shutdown,
         &panel_shutdown,
         &shutdown_standby_ack,
+        shared_lamp.as_ref(),
         || {
             let _ = audio_handle.join();
             while let Some(obj) = core0_retired_ring.try_pop() {
@@ -6889,6 +6908,17 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
     Ok(summary)
 }
 
+/// Asserts `TX[102]=1` (`hard_mute = true`) on the shared `LampFrame` at the start of
+/// shutdown Phase 1 so the Core 2 panel thread forces a muted frame while Phase 2
+/// persists FAT32 autosave + `sync_all`.
+fn assert_shutdown_hard_mute(shared_lamp: &Mutex<LampFrame>) {
+    let mut lamp = match shared_lamp.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    lamp.hard_mute = true;
+}
+
 /// Executes the strict three-phase bare-metal shutdown sequence (`W1-D-01`):
 /// 1. Stop non-panel worker threads (`shutdown = true`) while keeping `panel_shutdown = false`
 ///    and `shutdown_standby_ack = false`.
@@ -6897,11 +6927,13 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
 /// 3. ONLY AFTER Phase 2 completes, arm `shutdown_standby_ack` (when exiting to `"poweroff"`),
 ///    signal `panel_shutdown = true`, and join `panel_handle` so M2 uCOM `TX[103]=1` Standby ACK
 ///    is transmitted as the very last hardware action.
+#[allow(clippy::too_many_arguments)]
 fn execute_ordered_shutdown<FWorkers, FPersist, FJoinPanel>(
     pending_exit_target: Option<&'static str>,
     shutdown: &AtomicBool,
     panel_shutdown: &AtomicBool,
     shutdown_standby_ack: &AtomicBool,
+    shared_lamp: &Mutex<LampFrame>,
     stop_workers: FWorkers,
     persist_and_release: FPersist,
     join_panel: FJoinPanel,
@@ -6910,6 +6942,9 @@ fn execute_ordered_shutdown<FWorkers, FPersist, FJoinPanel>(
     FPersist: FnOnce() -> bool,
     FJoinPanel: FnOnce(),
 {
+    // D-02: Assert `TX[102]=1` HardMute at the very start of Phase 1 so audio
+    // outputs stay protected while Phase 2 persists FAT32 autosave + `sync_all`.
+    assert_shutdown_hard_mute(shared_lamp);
     shutdown.store(true, Ordering::Release);
     stop_workers();
 
@@ -12889,6 +12924,7 @@ mod pr33_regression_tests {
             &shutdown,
             &panel_shutdown,
             &standby_ack,
+            &Mutex::new(LampFrame::new()),
             || {
                 assert!(shutdown.load(Ordering::Acquire));
                 assert!(!panel_shutdown.load(Ordering::Acquire));
@@ -12927,6 +12963,7 @@ mod pr33_regression_tests {
             &shutdown_menu,
             &panel_shutdown_menu,
             &standby_ack_menu,
+            &Mutex::new(LampFrame::new()),
             || {},
             || true,
             || {
@@ -13068,6 +13105,78 @@ mod pr33_regression_tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn d01_pin_ui_main_to_core0_skips_headless_and_pins_otherwise() {
+        let mut pinned = None;
+        let attempted = pin_ui_main_to_core0(false, |cpu| {
+            pinned = Some(cpu);
+            Ok(())
+        });
+        assert!(attempted);
+        assert_eq!(pinned, Some(0));
+
+        let mut headless_pinned = false;
+        let attempted = pin_ui_main_to_core0(true, |_cpu| {
+            headless_pinned = true;
+            Ok(())
+        });
+        assert!(!attempted);
+        assert!(!headless_pinned);
+
+        let attempted_err = pin_ui_main_to_core0(false, |cpu| {
+            assert_eq!(cpu, 0);
+            Err(HalStatus::SysError)
+        });
+        assert!(attempted_err);
+    }
+
+    #[test]
+    fn d02_phase1_sets_hard_mute_before_stopping_workers_and_persisting() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let panel_shutdown = Arc::new(AtomicBool::new(false));
+        let standby_ack = Arc::new(AtomicBool::new(false));
+        let lamp = Mutex::new(LampFrame::new());
+        let observed_in_workers = Arc::new(AtomicBool::new(false));
+        let observed_in_persist = Arc::new(AtomicBool::new(false));
+        let workers_flag = Arc::clone(&observed_in_workers);
+        let persist_flag = Arc::clone(&observed_in_persist);
+
+        execute_ordered_shutdown(
+            Some("menu"),
+            &shutdown,
+            &panel_shutdown,
+            &standby_ack,
+            &lamp,
+            || {
+                if let Ok(guard) = lamp.try_lock() {
+                    workers_flag.store(guard.hard_mute, Ordering::Release);
+                }
+                assert!(
+                    workers_flag.load(Ordering::Acquire),
+                    "hard_mute must be asserted at the start of Phase 1"
+                );
+            },
+            || {
+                if let Ok(guard) = lamp.try_lock() {
+                    persist_flag.store(guard.hard_mute, Ordering::Release);
+                }
+                assert!(
+                    persist_flag.load(Ordering::Acquire),
+                    "hard_mute must stay asserted during Phase 2 persistence"
+                );
+                true
+            },
+            || {},
+        );
+
+        assert!(observed_in_workers.load(Ordering::Acquire));
+        assert!(observed_in_persist.load(Ordering::Acquire));
+        if let Ok(guard) = lamp.lock() {
+            assert!(guard.hard_mute);
+        };
+    }
+
     #[test]
     fn execute_ordered_shutdown_poweroff_persist_ok_arms_standby_ack() {
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -13091,6 +13200,7 @@ mod pr33_regression_tests {
             &shutdown,
             &panel_shutdown,
             &standby_ack,
+            &Mutex::new(LampFrame::new()),
             || {},
             || {
                 persist_done.store(true, Ordering::Release);
@@ -13126,6 +13236,7 @@ mod pr33_regression_tests {
             &shutdown2,
             &panel_shutdown2,
             &standby_ack2,
+            &Mutex::new(LampFrame::new()),
             || {},
             || false,
             || {
@@ -13154,6 +13265,7 @@ mod pr33_regression_tests {
             &shutdown,
             &panel_shutdown,
             &standby_ack,
+            &Mutex::new(LampFrame::new()),
             || {},
             || true,
             || {},

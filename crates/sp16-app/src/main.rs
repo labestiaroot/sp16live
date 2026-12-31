@@ -516,7 +516,163 @@ fn main() -> ExitCode {
     }
 }
 
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum Gc320CheckMode {
+    Check,
+    Scale,
+    Speed,
+    Time,
+    Show,
+    All,
+}
+
+impl Gc320CheckMode {
+    fn parse(mode: &str) -> Option<Self> {
+        match mode {
+            "check" => Some(Self::Check),
+            "scale" => Some(Self::Scale),
+            "speed" => Some(Self::Speed),
+            "time" => Some(Self::Time),
+            "show" => Some(Self::Show),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Check => "check",
+            Self::Scale => "scale",
+            Self::Speed => "speed",
+            Self::Time => "time",
+            Self::Show => "show",
+            Self::All => "all",
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct Gc320Probe {
+    blitter_available: bool,
+    gpu_model: u32,
+    geom_1600_ok: bool,
+    geom_3200_ok: bool,
+    pixels_ok: bool,
+    pixel_mismatches: usize,
+    pu_stats_available: bool,
+    pu_on_count: u64,
+}
+
+fn format_gc320_report(
+    mode: Gc320CheckMode,
+    probe: &Gc320Probe,
+    elapsed_us: u64,
+) -> (String, bool) {
+    let check_ok =
+        probe.blitter_available && probe.geom_1600_ok && probe.geom_3200_ok && probe.pixels_ok;
+    let scale_ok = probe.geom_1600_ok && probe.geom_3200_ok;
+    let speed_ok = probe.blitter_available;
+    let time_ok = probe.blitter_available;
+    match mode {
+        Gc320CheckMode::Check => {
+            let report = format!(
+                "{{\"mode\":\"{}\",\"blitter_available\":{},\"gpu_model\":{},\"geom_1600_ok\":{},\"geom_3200_ok\":{},\"pixels_ok\":{},\"pixel_mismatches\":{},\"pu_stats_available\":{},\"pu_on_count\":{},\"elapsed_us\":{},\"check_ok\":{}}}",
+                mode.as_str(),
+                probe.blitter_available,
+                probe.gpu_model,
+                probe.geom_1600_ok,
+                probe.geom_3200_ok,
+                probe.pixels_ok,
+                probe.pixel_mismatches,
+                probe.pu_stats_available,
+                probe.pu_on_count,
+                elapsed_us,
+                check_ok
+            );
+            (report, check_ok)
+        }
+        Gc320CheckMode::Scale => {
+            let report = format!(
+                "{{\"mode\":\"{}\",\"geom_1600_ok\":{},\"geom_3200_ok\":{},\"stride_1600\":1600,\"stride_3200\":3200,\"scale_ok\":{}}}",
+                mode.as_str(),
+                probe.geom_1600_ok,
+                probe.geom_3200_ok,
+                scale_ok
+            );
+            (report, scale_ok)
+        }
+        Gc320CheckMode::Speed => {
+            let report = format!(
+                "{{\"mode\":\"{}\",\"blitter_available\":{},\"gpu_model\":{},\"elapsed_us\":{},\"speed_ok\":{}}}",
+                mode.as_str(),
+                probe.blitter_available,
+                probe.gpu_model,
+                elapsed_us,
+                speed_ok
+            );
+            (report, speed_ok)
+        }
+        Gc320CheckMode::Time => {
+            let report = format!(
+                "{{\"mode\":\"{}\",\"blitter_available\":{},\"pu_stats_available\":{},\"pu_on_count\":{},\"elapsed_us\":{},\"time_ok\":{}}}",
+                mode.as_str(),
+                probe.blitter_available,
+                probe.pu_stats_available,
+                probe.pu_on_count,
+                elapsed_us,
+                time_ok
+            );
+            (report, time_ok)
+        }
+        Gc320CheckMode::Show => {
+            let report = format!(
+                "{{\"mode\":\"{}\",\"blitter_available\":{},\"gpu_model\":{},\"geom_1600_ok\":{},\"geom_3200_ok\":{},\"pixels_ok\":{},\"pixel_mismatches\":{},\"pu_stats_available\":{},\"pu_on_count\":{},\"elapsed_us\":{}}}",
+                mode.as_str(),
+                probe.blitter_available,
+                probe.gpu_model,
+                probe.geom_1600_ok,
+                probe.geom_3200_ok,
+                probe.pixels_ok,
+                probe.pixel_mismatches,
+                probe.pu_stats_available,
+                probe.pu_on_count,
+                elapsed_us
+            );
+            (report, true)
+        }
+        Gc320CheckMode::All => {
+            let all_ok = check_ok && scale_ok && speed_ok && time_ok;
+            let report = format!(
+                "{{\"mode\":\"{}\",\"blitter_available\":{},\"gpu_model\":{},\"geom_1600_ok\":{},\"geom_3200_ok\":{},\"pixels_ok\":{},\"pixel_mismatches\":{},\"pu_stats_available\":{},\"pu_on_count\":{},\"elapsed_us\":{},\"check_ok\":{},\"scale_ok\":{},\"speed_ok\":{},\"time_ok\":{},\"all_ok\":{}}}",
+                mode.as_str(),
+                probe.blitter_available,
+                probe.gpu_model,
+                probe.geom_1600_ok,
+                probe.geom_3200_ok,
+                probe.pixels_ok,
+                probe.pixel_mismatches,
+                probe.pu_stats_available,
+                probe.pu_on_count,
+                elapsed_us,
+                check_ok,
+                scale_ok,
+                speed_ok,
+                time_ok,
+                all_ok
+            );
+            (report, all_ok)
+        }
+    }
+}
+
 fn run_gc320_check(mode: &str) -> ExitCode {
+    let Some(parsed_mode) = Gc320CheckMode::parse(mode) else {
+        eprintln!(
+            "sp16live --gc320-check: unsupported mode '{mode}' (expected check|scale|speed|time|show|all)"
+        );
+        return ExitCode::from(2);
+    };
+    let started = std::time::Instant::now();
     let blitter = sp16_hal_sys::Gc320Blitter::open(0, 0);
     let blitter_available = match &blitter {
         Ok(b) => b.is_available(),
@@ -547,11 +703,24 @@ fn run_gc320_check(mode: &str) -> ExitCode {
         b.close();
     }
 
-    println!(
-        "{{\"mode\":\"{mode}\",\"blitter_available\":{blitter_available},\"gpu_model\":{gpu_model},\"geom_1600_ok\":{geom_1600_ok},\"geom_3200_ok\":{geom_3200_ok},\"pixels_ok\":{pixels_ok},\"pixel_mismatches\":{pixel_mismatches},\"pu_stats_available\":{pu_stats_available},\"pu_on_count\":{pu_on_count}}}"
-    );
-
-    ExitCode::SUCCESS
+    let elapsed_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+    let probe = Gc320Probe {
+        blitter_available,
+        gpu_model,
+        geom_1600_ok,
+        geom_3200_ok,
+        pixels_ok,
+        pixel_mismatches,
+        pu_stats_available,
+        pu_on_count,
+    };
+    let (report, ok) = format_gc320_report(parsed_mode, &probe, elapsed_us);
+    println!("{report}");
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 #[cfg(test)]
@@ -1041,6 +1210,88 @@ mod tests {
                 "live runtime flags cannot be combined with --exit-next or --test-fault".to_owned()
             )
         );
+    }
+
+    #[test]
+    fn d04_gc320_check_mode_dispatch_reports_distinct_tags_and_results() {
+        for (raw, expected) in [
+            ("check", Gc320CheckMode::Check),
+            ("scale", Gc320CheckMode::Scale),
+            ("speed", Gc320CheckMode::Speed),
+            ("time", Gc320CheckMode::Time),
+            ("show", Gc320CheckMode::Show),
+            ("all", Gc320CheckMode::All),
+        ] {
+            assert_eq!(Gc320CheckMode::parse(raw), Some(expected));
+            assert_eq!(expected.as_str(), raw);
+        }
+        assert_eq!(Gc320CheckMode::parse("bogus"), None);
+
+        let ready = Gc320Probe {
+            blitter_available: true,
+            gpu_model: 0x320,
+            geom_1600_ok: true,
+            geom_3200_ok: true,
+            pixels_ok: true,
+            pixel_mismatches: 0,
+            pu_stats_available: true,
+            pu_on_count: 7,
+        };
+        let unavailable = Gc320Probe {
+            blitter_available: false,
+            gpu_model: 0,
+            geom_1600_ok: true,
+            geom_3200_ok: true,
+            pixels_ok: true,
+            pixel_mismatches: 0,
+            pu_stats_available: false,
+            pu_on_count: 0,
+        };
+
+        let (check_json, check_ok) = format_gc320_report(Gc320CheckMode::Check, &ready, 11);
+        assert!(check_ok);
+        assert!(check_json.starts_with("{\"mode\":\"check\""));
+        assert!(check_json.contains("\"check_ok\":true"));
+        let (_, check_unavail_ok) = format_gc320_report(Gc320CheckMode::Check, &unavailable, 11);
+        assert!(!check_unavail_ok);
+
+        let (scale_json, scale_ok) = format_gc320_report(Gc320CheckMode::Scale, &ready, 12);
+        assert!(scale_ok);
+        assert!(scale_json.starts_with("{\"mode\":\"scale\""));
+        assert!(scale_json.contains("\"scale_ok\":true"));
+        assert!(scale_json.contains("\"stride_1600\":1600"));
+        let (_, scale_unavail_ok) = format_gc320_report(Gc320CheckMode::Scale, &unavailable, 12);
+        assert!(scale_unavail_ok);
+
+        let (speed_json, speed_ok) = format_gc320_report(Gc320CheckMode::Speed, &ready, 13);
+        assert!(speed_ok);
+        assert!(speed_json.starts_with("{\"mode\":\"speed\""));
+        assert!(speed_json.contains("\"elapsed_us\":13"));
+        assert!(speed_json.contains("\"speed_ok\":true"));
+        let (_, speed_unavail_ok) = format_gc320_report(Gc320CheckMode::Speed, &unavailable, 13);
+        assert!(!speed_unavail_ok);
+
+        let (time_json, time_ok) = format_gc320_report(Gc320CheckMode::Time, &ready, 14);
+        assert!(time_ok);
+        assert!(time_json.starts_with("{\"mode\":\"time\""));
+        assert!(time_json.contains("\"pu_on_count\":7"));
+        assert!(time_json.contains("\"time_ok\":true"));
+        let (_, time_unavail_ok) = format_gc320_report(Gc320CheckMode::Time, &unavailable, 14);
+        assert!(!time_unavail_ok);
+
+        let (show_json, show_ok) = format_gc320_report(Gc320CheckMode::Show, &unavailable, 15);
+        assert!(show_ok);
+        assert!(show_json.starts_with("{\"mode\":\"show\""));
+        assert!(show_json.contains("\"blitter_available\":false"));
+
+        let (all_json, all_ok) = format_gc320_report(Gc320CheckMode::All, &ready, 16);
+        assert!(all_ok);
+        assert!(all_json.starts_with("{\"mode\":\"all\""));
+        assert!(all_json.contains("\"all_ok\":true"));
+        let (all_unavail_json, all_unavail_ok) =
+            format_gc320_report(Gc320CheckMode::All, &unavailable, 16);
+        assert!(!all_unavail_ok);
+        assert!(all_unavail_json.contains("\"all_ok\":false"));
     }
 }
 
