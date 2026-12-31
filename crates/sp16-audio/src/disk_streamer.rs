@@ -305,11 +305,14 @@ impl WavFileStream {
             }
         }
         let got_frames = read_total / self.hdr.block_align;
+        let align = self.hdr.block_align;
         if got_frames == 0 {
+            if read_total > 0 && read_total % align != 0 {
+                let _ = self.realign_to_src_frame_pos();
+            }
             return 0;
         }
 
-        let align = self.hdr.block_align;
         let ch = usize::from(self.hdr.channels);
         let bps = self.hdr.bytes_per_sample;
         let enc = self.hdr.encoding;
@@ -352,7 +355,20 @@ impl WavFileStream {
         }
 
         self.src_frame_pos = self.src_frame_pos.saturating_add(got_frames);
+        if read_total > 0 && read_total % align != 0 {
+            let _ = self.realign_to_src_frame_pos();
+        }
         got_frames
+    }
+
+    fn realign_to_src_frame_pos(&mut self) -> bool {
+        let byte_off = (self.src_frame_pos as u64)
+            .saturating_mul(self.hdr.block_align as u64)
+            .saturating_add(self.hdr.data_offset);
+        self.file
+            .seek(SeekFrom::Start(byte_off))
+            .map(|_| true)
+            .unwrap_or(false)
     }
 
     /// Read up to `want_out_frames` (`<= STREAM_REFILL_CHUNK_FRAMES`) stereo frames at `44.1 kHz`
@@ -436,7 +452,12 @@ impl StreamBackend {
         }
     }
 
-    fn push_chunk_into(&mut self, max_frames: usize, shared: &StreamerShared) -> (usize, bool) {
+    fn push_chunk_into(
+        &mut self,
+        shared: &StreamerShared,
+        max_frames: usize,
+        end_frame: usize,
+    ) -> (usize, bool) {
         match self {
             Self::Memory {
                 left,
@@ -447,7 +468,7 @@ impl StreamBackend {
                 if *cursor >= *len {
                     return (0, true);
                 }
-                let end_limit = shared.end_frame.load(Ordering::Acquire).min(*len);
+                let end_limit = end_frame.min(*len);
                 if *cursor >= end_limit {
                     return (0, true);
                 }
@@ -465,7 +486,7 @@ impl StreamBackend {
             }
             Self::FileWav(wav) => {
                 let total = wav.hdr.total_out_frames;
-                let end_limit = shared.end_frame.load(Ordering::Acquire).min(total);
+                let end_limit = end_frame.min(total);
                 if wav.out_frame_pos >= end_limit {
                     return (0, true);
                 }
@@ -540,6 +561,53 @@ impl StreamerShared {
     fn wake_worker(&self) {
         self.wake_futex.fetch_add(1, Ordering::AcqRel);
         let _ = sys_futex_wake(&self.wake_futex, 1);
+    }
+
+    #[inline]
+    fn publish_seek_region(
+        &self,
+        seek_target_frame: usize,
+        looping: bool,
+        loop_start_frame: usize,
+        end_frame: usize,
+    ) {
+        // Even/odd seqlock on seek_gen: odd = write in progress, even = stable.
+        // Readers retry until they observe the same even seq before/after snapshot.
+        let mut seq = self.seek_gen.load(Ordering::Relaxed);
+        if seq % 2 != 0 {
+            seq = seq.wrapping_add(1);
+            self.seek_gen.store(seq, Ordering::Release);
+        }
+        self.seek_gen.store(seq.wrapping_add(1), Ordering::Release);
+        self.looping.store(looping, Ordering::Release);
+        self.loop_start_frame
+            .store(loop_start_frame, Ordering::Release);
+        self.end_frame.store(end_frame, Ordering::Release);
+        self.seek_target_frame
+            .store(seek_target_frame, Ordering::Release);
+        self.eof.store(false, Ordering::Release);
+        self.seek_gen.store(seq.wrapping_add(2), Ordering::Release);
+        self.wake_worker();
+    }
+
+    #[inline]
+    fn load_seek_region_snapshot(&self) -> (u64, usize, usize, usize, bool) {
+        loop {
+            let seq1 = self.seek_gen.load(Ordering::Acquire);
+            if seq1 % 2 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let seek_target = self.seek_target_frame.load(Ordering::Acquire);
+            let loop_start = self.loop_start_frame.load(Ordering::Acquire);
+            let end_frame = self.end_frame.load(Ordering::Acquire);
+            let looping = self.looping.load(Ordering::Acquire);
+            let seq2 = self.seek_gen.load(Ordering::Acquire);
+            if seq1 == seq2 && seq2 % 2 == 0 {
+                return (seq2, seek_target, loop_start, end_frame, looping);
+            }
+            core::hint::spin_loop();
+        }
     }
 }
 
@@ -699,14 +767,10 @@ impl DiskStreamer {
     /// Request lock-free seek to `frame` on the Core 1 streamer thread (resets region bounds
     /// to the full sample).
     pub fn seek_frame(&self, frame: usize) {
-        self.shared.loop_start_frame.store(0, Ordering::Release);
-        self.shared.end_frame.store(usize::MAX, Ordering::Release);
-        self.shared
-            .seek_target_frame
-            .store(frame, Ordering::Release);
-        self.shared.seek_gen.fetch_add(1, Ordering::AcqRel);
-        self.shared.eof.store(false, Ordering::Release);
-        self.shared.wake_worker();
+        let total = self.shared.total_frames.load(Ordering::Acquire);
+        let end = if total == 0 { usize::MAX } else { total };
+        let target = frame.min(if end == usize::MAX { frame } else { end });
+        self.shared.publish_seek_region(target, false, 0, end);
     }
 
     /// RT consumer-side lock-free re-arm (seek + start, 0 heap allocs).
@@ -737,16 +801,8 @@ impl DiskStreamer {
         };
         let loop_start = loop_start_frame.min(end);
         let start = start_frame.min(end);
-        self.shared.looping.store(looping, Ordering::Release);
         self.shared
-            .loop_start_frame
-            .store(loop_start, Ordering::Release);
-        self.shared.end_frame.store(end, Ordering::Release);
-        self.shared
-            .seek_target_frame
-            .store(start, Ordering::Release);
-        self.shared.seek_gen.fetch_add(1, Ordering::AcqRel);
-        self.shared.eof.store(false, Ordering::Release);
+            .publish_seek_region(start, looping, loop_start, end);
         self.shared.playing.store(true, Ordering::Release);
         self.shared.wake_worker();
     }
@@ -868,36 +924,18 @@ fn disk_streamer_loop(shared: &StreamerShared, mut backend: StreamBackend) {
             return;
         }
 
-        // Load seek_gen first (Acquire) then snapshot region/target bounds so a concurrent
-        // rearm_for_voice_rt_region() never pairs a new seek generation with stale bounds.
-        let mut seek_gen = shared.seek_gen.load(Ordering::Acquire);
-        let mut region_end = shared.end_frame.load(Ordering::Acquire).min(len);
-        let mut loop_start = shared
-            .loop_start_frame
-            .load(Ordering::Acquire)
-            .min(region_end);
-        let mut seek_target = shared
-            .seek_target_frame
-            .load(Ordering::Acquire)
-            .min(region_end);
-        loop {
-            let gen2 = shared.seek_gen.load(Ordering::Acquire);
-            if gen2 == seek_gen {
-                break;
-            }
-            seek_gen = gen2;
-            region_end = shared.end_frame.load(Ordering::Acquire).min(len);
-            loop_start = shared
-                .loop_start_frame
-                .load(Ordering::Acquire)
-                .min(region_end);
-            seek_target = shared
-                .seek_target_frame
-                .load(Ordering::Acquire)
-                .min(region_end);
-        }
+        // Seqlock snapshot: load seek_gen first (Acquire) then read all region/target
+        // fields and only accept them when the same even generation is observed again.
+        let (seek_gen, seek_target_raw, loop_start_raw, region_end_raw, looping) =
+            shared.load_seek_region_snapshot();
+        let region_end = region_end_raw.min(len);
+        let loop_start = loop_start_raw.min(region_end);
+        let seek_target = seek_target_raw.min(region_end);
 
         if seek_gen != shared.seek_ack_gen.load(Ordering::Relaxed) {
+            if shared.seek_gen.load(Ordering::Acquire) != seek_gen {
+                continue;
+            }
             backend.seek_frame(seek_target);
             let _ = shared.ring_l.discard_producer();
             let _ = shared.ring_r.discard_producer();
@@ -909,7 +947,6 @@ fn disk_streamer_loop(shared: &StreamerShared, mut backend: StreamBackend) {
         }
 
         let playing = shared.playing.load(Ordering::Acquire);
-        let looping = shared.looping.load(Ordering::Acquire);
         let loop_wrap = looping && region_end > loop_start;
 
         if playing && region_end > 0 {
@@ -919,7 +956,7 @@ fn disk_streamer_loop(shared: &StreamerShared, mut backend: StreamBackend) {
                 .min(shared.ring_r.free_to_write());
             if free > 0 && !shared.eof.load(Ordering::Acquire) {
                 let want = free.min(STREAM_REFILL_CHUNK_FRAMES);
-                let (pushed, at_eof) = backend.push_chunk_into(want, shared);
+                let (pushed, at_eof) = backend.push_chunk_into(shared, want, region_end);
                 if pushed > 0 {
                     shared
                         .streamed_frames
@@ -1044,6 +1081,87 @@ mod tests {
     }
 
     #[test]
+    fn disk_streamer_seek_frame_resets_region_bounds_to_full_sample() -> Result<(), String> {
+        let total = 4096usize;
+        let left: Arc<[f32]> = (0..total)
+            .map(|i| (i as f32) * 0.001)
+            .collect::<Vec<_>>()
+            .into();
+        let right: Arc<[f32]> = (0..total)
+            .map(|i| -((i as f32) * 0.001))
+            .collect::<Vec<_>>()
+            .into();
+        let streamer = DiskStreamer::spawn(DiskStreamSource::MemoryStereo { left, right }, 512)
+            .map_err(|e| format!("spawn failed: {e:?}"))?;
+
+        // Arm a bounded looping region, then seek_frame() must clear bounds to full sample.
+        streamer.rearm_for_voice_rt_region(100, true, 100, 300);
+        let primed = wait_until(Duration::from_secs(2), || streamer.available_frames() > 0);
+        if !primed {
+            streamer.stop();
+            return Err("timeout priming bounded region".to_string());
+        }
+        streamer.seek_frame(2000);
+        streamer.start(false);
+
+        let mut l = [0.0f32; 64];
+        let mut r = [0.0f32; 64];
+        let mut seen_start = false;
+        let mut saw_past_old_end = false;
+        let mut consumed = 0usize;
+        while consumed < 1200 {
+            let ready = wait_until(Duration::from_secs(2), || {
+                streamer.available_frames() > 0 || streamer.is_eof()
+            });
+            if !ready {
+                streamer.stop();
+                return Err("timeout waiting for data after seek_frame".to_string());
+            }
+            let want = (1200 - consumed).min(l.len());
+            let n = streamer.read_stereo_block(&mut l[..want], &mut r[..want]);
+            if n == 0 {
+                if streamer.is_eof() {
+                    break;
+                }
+                continue;
+            }
+            for &sample in l.iter().take(n) {
+                let src = (sample / 0.001).round() as isize;
+                if !seen_start {
+                    if src != 2000 {
+                        streamer.stop();
+                        return Err(format!(
+                            "first frame after seek_frame expected 2000, got {src}"
+                        ));
+                    }
+                    seen_start = true;
+                }
+                if src < 0 || src as usize >= total {
+                    streamer.stop();
+                    return Err(format!("frame out of full-sample bounds: {src}"));
+                }
+                if src >= 300 {
+                    saw_past_old_end = true;
+                }
+            }
+            consumed += n;
+        }
+        streamer.stop();
+        if !seen_start {
+            return Err("did not observe any frame after seek_frame".to_string());
+        }
+        if !saw_past_old_end {
+            return Err("seek_frame did not escape previous bounded region".to_string());
+        }
+        if consumed < 1200 {
+            return Err(format!(
+                "unexpected early EOF before reading past old region: consumed {consumed}"
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn disk_streamer_rearm_region_observes_new_bounds_consistently_while_running(
     ) -> Result<(), String> {
         let total = 8192usize;
@@ -1060,9 +1178,11 @@ mod tests {
 
         // Arm an initial looping region and let the worker start filling.
         streamer.rearm_for_voice_rt_region(100, true, 100, 500);
-        assert!(wait_until(Duration::from_secs(2), || {
-            streamer.available_frames() > 0
-        }));
+        let primed = wait_until(Duration::from_secs(2), || streamer.available_frames() > 0);
+        if !primed {
+            streamer.stop();
+            return Err("timeout priming initial region".to_string());
+        }
 
         // Re-arm to a disjoint region while running; worker must not mix old bounds.
         streamer.rearm_for_voice_rt_region(4000, true, 3900, 4200);
@@ -1071,13 +1191,18 @@ mod tests {
         let mut l = [0.0f32; 64];
         let mut r = [0.0f32; 64];
         while consumed < 600 {
-            assert!(wait_until(Duration::from_secs(2), || {
+            let ready = wait_until(Duration::from_secs(2), || {
                 streamer.available_frames() > 0 || streamer.is_eof()
-            }));
+            });
+            if !ready {
+                streamer.stop();
+                return Err("timeout waiting for re-armed region data".to_string());
+            }
             let want = (600 - consumed).min(l.len());
             let n = streamer.read_stereo_block(&mut l[..want], &mut r[..want]);
             if n == 0 {
                 if streamer.is_eof() {
+                    streamer.stop();
                     return Err("unexpected EOF for looping re-armed region".to_string());
                 }
                 continue;
@@ -1086,20 +1211,22 @@ mod tests {
                 let src = (sample / 0.001).round() as isize;
                 if !seen_first {
                     if src != 4000 {
+                        streamer.stop();
                         return Err(format!("first frame after rearm expected 4000, got {src}"));
                     }
                     seen_first = true;
                 }
                 if !(3900..4200).contains(&src) {
+                    streamer.stop();
                     return Err(format!("frame out of re-armed region bounds: {src}"));
                 }
             }
             consumed += n;
         }
+        streamer.stop();
         if !seen_first {
             return Err("did not observe any frame after rearm".to_string());
         }
-        streamer.stop();
         Ok(())
     }
 
@@ -1130,9 +1257,13 @@ mod tests {
         let mut l = [0.0f32; 32];
         let mut r = [0.0f32; 32];
         while consumed < 300 {
-            assert!(wait_until(Duration::from_secs(2), || {
+            let ready = wait_until(Duration::from_secs(2), || {
                 streamer.available_frames() > 0 || streamer.is_eof()
-            }));
+            });
+            if !ready {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err("timeout waiting for ring data".to_string());
+            }
             let want = (300 - consumed).min(l.len());
             let n = streamer.read_stereo_block(&mut l[..want], &mut r[..want]);
             if n == 0 {
@@ -1148,13 +1279,179 @@ mod tests {
                 } else {
                     800 + ((abs - 50) % 400)
                 };
-                assert!((l[k] - src as f32 * 0.0004).abs() < 1e-4);
-                assert!((r[k] + src as f32 * 0.0004).abs() < 1e-4);
+                let expected_l = src as f32 * 0.0004;
+                let expected_r = -(src as f32 * 0.0004);
+                if (l[k] - expected_l).abs() >= 1e-4 {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Err(format!(
+                        "left mismatch at {abs}: got {}, expected {expected_l}",
+                        l[k]
+                    ));
+                }
+                if (r[k] - expected_r).abs() >= 1e-4 {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Err(format!(
+                        "right mismatch at {abs}: got {}, expected {expected_r}",
+                        r[k]
+                    ));
+                }
             }
             consumed += n;
         }
-        assert_eq!(consumed, 300);
+        if consumed != 300 {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!("expected 300 frames, got {consumed}"));
+        }
         streamer.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn seek_region_seqlock_snapshot_is_consistent() -> Result<(), String> {
+        let shared = StreamerShared::new(256, false);
+        shared.total_frames.store(10_000, Ordering::Release);
+        shared.publish_seek_region(1234, true, 100, 2000);
+        let (seq, target, loop_start, end_frame, looping) = shared.load_seek_region_snapshot();
+        if seq % 2 != 0 {
+            return Err(format!("seqlock seq must be even when stable, got {seq}"));
+        }
+        if target != 1234 || loop_start != 100 || end_frame != 2000 || !looping {
+            return Err(format!(
+                "snapshot mismatch: target={target} loop_start={loop_start} end_frame={end_frame} looping={looping}"
+            ));
+        }
+        if !shared.looping.load(Ordering::Acquire) {
+            return Err("looping flag not published".to_string());
+        }
+        if shared.eof.load(Ordering::Acquire) {
+            return Err("eof should be cleared by publish".to_string());
+        }
+
+        // Second publication must advance seq and keep fields coherent.
+        shared.publish_seek_region(77, false, 0, 9000);
+        let (seq2, target2, loop_start2, end_frame2, looping2) = shared.load_seek_region_snapshot();
+        if seq2 <= seq || seq2 % 2 != 0 {
+            return Err(format!(
+                "seq did not advance to a stable even value: {seq} -> {seq2}"
+            ));
+        }
+        if target2 != 77 || loop_start2 != 0 || end_frame2 != 9000 || looping2 {
+            return Err(format!(
+                "second snapshot mismatch: target={target2} loop_start={loop_start2} end_frame={end_frame2} looping={looping2}"
+            ));
+        }
+        if shared.looping.load(Ordering::Acquire) {
+            return Err("looping flag should be false after second publish".to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wav_read_src_frames_chunk_realigns_on_partial_non_block_aligned_read() -> Result<(), String>
+    {
+        // 16-bit stereo PCM, block_align = 4 bytes/frame.
+        // Header declares 2 frames (8 bytes) but file only contains 6 bytes of data.
+        // read_src_frames_chunk(2) requests 8 bytes, receives 6, decodes 1 frame,
+        // then must realign file cursor back to data_offset + 1*4.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // placeholder chunk size
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        bytes.extend_from_slice(&2u16.to_le_bytes()); // channels
+        bytes.extend_from_slice(&44_100u32.to_le_bytes());
+        bytes.extend_from_slice(&176_400u32.to_le_bytes()); // byte rate
+        bytes.extend_from_slice(&4u16.to_le_bytes()); // block align
+        bytes.extend_from_slice(&16u16.to_le_bytes()); // bits
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&8u32.to_le_bytes()); // declares 2 frames
+                                                      // Only 6 bytes payload (1 full frame + 2 stray bytes) -> partial/non-aligned tail.
+        bytes.extend_from_slice(&1i16.to_le_bytes());
+        bytes.extend_from_slice(&(-1i16).to_le_bytes());
+        bytes.extend_from_slice(&2i16.to_le_bytes()); // stray half-frame
+        let riff_size = (bytes.len().saturating_sub(8)) as u32;
+        bytes[4..8].copy_from_slice(&riff_size.to_le_bytes());
+
+        let dir = std::env::temp_dir().join(format!(
+            "sp16_disk_unaligned_{}_{}",
+            std::process::id(),
+            bytes.len()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        if std::fs::create_dir_all(&dir).is_err() {
+            return Ok(());
+        }
+        let path = dir.join("trunc.wav");
+        if std::fs::write(&path, &bytes).is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Ok(());
+        }
+
+        let mut wav = match WavFileStream::open(&path) {
+            Ok(Some(w)) => w,
+            Ok(None) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err("expected WAV stream to open".to_string());
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(format!("open failed: {e:?}"));
+            }
+        };
+
+        let got = wav.read_src_frames_chunk(2);
+        if got != 1 {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!(
+                "expected 1 decodable frame from partial read, got {got}"
+            ));
+        }
+        if wav.src_frame_pos != 1 {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!(
+                "expected src_frame_pos 1, got {}",
+                wav.src_frame_pos
+            ));
+        }
+        let pos = match wav.file.stream_position() {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(format!("stream_position failed: {e}"));
+            }
+        };
+        let expected = wav
+            .hdr
+            .data_offset
+            .saturating_add(wav.hdr.block_align as u64);
+        if pos != expected {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!(
+                "cursor not realigned: pos={pos} expected={expected} (data_offset={}, block_align={})",
+                wav.hdr.data_offset, wav.hdr.block_align
+            ));
+        }
+
+        // After realignment, next read should see no full frame (only stray bytes remain)
+        // and must not advance frame position.
+        let got2 = wav.read_src_frames_chunk(1);
+        if got2 != 0 {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!(
+                "expected no full frame after realigned stray tail, got {got2}"
+            ));
+        }
+        if wav.src_frame_pos != 1 {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!(
+                "src_frame_pos advanced after stray tail: {}",
+                wav.src_frame_pos
+            ));
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
