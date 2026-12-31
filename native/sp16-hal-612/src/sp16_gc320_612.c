@@ -249,11 +249,10 @@ int sp16_gc320_open(sp16_gc320_ctx_t *ctx, uint8_t mask_way, uint8_t whole_step)
     };
     size_t i;
 
-    if (!sp16_gc320_is_valid_ctx(ctx)) {
+    if (mask_way > 2u || whole_step > 1u) {
         return SP16_HAL_ERR_INVALID_ARG;
     }
-    if (mask_way > 2u || whole_step > 1u) {
-        sp16_gc320_reset_ctx(ctx);
+    if (!sp16_gc320_is_valid_ctx(ctx)) {
         return SP16_HAL_ERR_INVALID_ARG;
     }
 
