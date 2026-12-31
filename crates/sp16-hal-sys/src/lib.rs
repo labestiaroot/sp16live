@@ -2296,4 +2296,13 @@ mod tests {
             Err(HalStatus::InvalidArg)
         ));
     }
+
+    #[test]
+    fn raw_scsi_disk_nodes_are_forbidden_partitions_remain_allowed() {
+        assert!(is_forbidden_device_path("/dev/sda"));
+        assert!(is_forbidden_device_path("/dev/sdb"));
+        assert!(is_forbidden_device_path("/dev/sdaa"));
+        assert!(!is_forbidden_device_path("/dev/sda1"));
+        assert!(is_valid_usb_lun_backing("/dev/sda1"));
+    }
 }

@@ -122,6 +122,23 @@ static bool sp16_seg_is_emmc_special_part(sp16_path_seg_t seg)
            sp16_seg_ends_with(seg, "rpmb");
 }
 
+static bool sp16_seg_is_raw_scsi_disk(sp16_path_seg_t node)
+{
+    if (node.len != 3u && node.len != 4u) {
+        return false;
+    }
+    if (!sp16_seg_starts_with(node, "sd")) {
+        return false;
+    }
+    for (size_t i = 2u; i < node.len; ++i) {
+        const char ch = node.ptr[i];
+        if (ch < 'a' || ch > 'z') {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool sp16_seg_is_forbidden_dev_node(sp16_path_seg_t node)
 {
     return sp16_seg_starts_with(node, "mtd") ||
@@ -134,7 +151,8 @@ static bool sp16_seg_is_forbidden_dev_node(sp16_path_seg_t node)
            sp16_seg_eq(node, "mem") ||
            sp16_seg_eq(node, "kmem") ||
            sp16_seg_eq(node, "port") ||
-           sp16_seg_eq(node, "gpiodrv");
+           sp16_seg_eq(node, "gpiodrv") ||
+           sp16_seg_is_raw_scsi_disk(node);
 }
 
 static char sp16_ascii_upper(char ch)
