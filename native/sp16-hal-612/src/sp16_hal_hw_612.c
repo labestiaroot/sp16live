@@ -4164,7 +4164,7 @@ sp16_hal_status_t sp16_hw_read_thermal_millic(
     }
 
 #if defined(__linux__)
-    const int fd = open(eff_path, O_RDONLY | O_CLOEXEC);
+    const int fd = open(eff_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
         return SP16_HAL_ERR_SYS;
     }
@@ -4729,7 +4729,7 @@ int sp16_hal_read_pu_stats(const char *path_override, sp16_pu_stats_t *out)
     (void)buf;
     return (int)SP16_HAL_ERR_UNSUPPORTED;
 #else
-    fd = open(path, O_RDONLY | O_CLOEXEC);
+    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
         return (int)SP16_HAL_ERR_SYS;
     }

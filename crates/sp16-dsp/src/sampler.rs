@@ -595,7 +595,14 @@ impl HermiteSamplerVoice {
             PlaybackMode::Reverse => (start as f64, (end as f64) - 1.0e-6),
             PlaybackMode::Loop => (start as f64, ((end - xfade_len) as f64) - 1.0e-6),
             PlaybackMode::ReverseLoop => ((loop_start + xfade_len) as f64, (end as f64) - 1.0e-6),
-            PlaybackMode::PingPong => (loop_start.min(start) as f64, ((end - 1) as f64) - 1.0e-6),
+            PlaybackMode::PingPong => (
+                if self.ping_pong_forward {
+                    start
+                } else {
+                    loop_start
+                } as f64,
+                ((end - 1) as f64) - 1.0e-6,
+            ),
         };
 
         if self.phase >= safe_lo
@@ -730,5 +737,89 @@ impl HermiteSamplerVoice {
 impl Default for HermiteSamplerVoice {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ping_pong_block_fast_path_matches_scalar_and_bounces_at_loop_start() {
+        let mut sample = [0.0_f32; 2000];
+        for (i, s) in sample.iter_mut().enumerate() {
+            let tri = ((i % 257) as f32 / 128.5) - 1.0;
+            *s = (tri * 0.7) + ((i as f32) / 2000.0) * 0.25;
+        }
+
+        for ratio in [1.0_f64, 1.37_f64] {
+            let mut v_block = HermiteSamplerVoice::new();
+            let mut v_scalar = HermiteSamplerVoice::new();
+            v_block.trigger_region(0, 2000, 1000, PlaybackMode::PingPong, 0.0, 1.0);
+            v_scalar.trigger_region(0, 2000, 1000, PlaybackMode::PingPong, 0.0, 1.0);
+            v_block.set_ratio(ratio);
+            v_scalar.set_ratio(ratio);
+
+            let mut entered_loop = false;
+            let mut saw_reverse = false;
+            let mut saw_bounce_back_forward = false;
+
+            for blk in 0..90 {
+                let mut block_out = [0.0_f32; BLOCK_FRAMES];
+                let rendered = v_block.render_block(&sample, &mut block_out);
+                assert_eq!(rendered, BLOCK_FRAMES, "ratio={ratio} blk={blk}");
+
+                let mut scalar_out = [0.0_f32; BLOCK_FRAMES];
+                for slot in &mut scalar_out {
+                    let s = v_scalar.next_sample(&sample);
+                    assert!(s.is_some(), "ratio={ratio} blk={blk} scalar ended early");
+                    *slot = s.unwrap_or(0.0);
+                }
+
+                for i in 0..BLOCK_FRAMES {
+                    let diff = (block_out[i] - scalar_out[i]).abs();
+                    assert!(
+                        diff <= 1.0e-5,
+                        "ratio={ratio} blk={blk} frame={i}: block={} scalar={} diff={diff}",
+                        block_out[i],
+                        scalar_out[i]
+                    );
+                }
+
+                assert!(
+                    (v_block.phase() - v_scalar.phase()).abs() <= 1.0e-6,
+                    "ratio={ratio} blk={blk}: phase mismatch block={} scalar={}",
+                    v_block.phase(),
+                    v_scalar.phase()
+                );
+                assert_eq!(
+                    v_block.ping_pong_forward, v_scalar.ping_pong_forward,
+                    "ratio={ratio} blk={blk}: direction mismatch"
+                );
+
+                if v_block.phase() >= 1000.0 {
+                    entered_loop = true;
+                }
+                if entered_loop {
+                    assert!(
+                        v_block.phase() >= 1000.0 - 1.0e-6,
+                        "ratio={ratio} blk={blk}: phase {} crossed below loop_start=1000",
+                        v_block.phase()
+                    );
+                    if !v_block.ping_pong_forward {
+                        saw_reverse = true;
+                    } else if saw_reverse {
+                        saw_bounce_back_forward = true;
+                    }
+                }
+            }
+
+            assert!(entered_loop, "ratio={ratio}: never entered loop");
+            assert!(saw_reverse, "ratio={ratio}: never reversed at end");
+            assert!(
+                saw_bounce_back_forward,
+                "ratio={ratio}: never bounced back forward at loop_start"
+            );
+        }
     }
 }
