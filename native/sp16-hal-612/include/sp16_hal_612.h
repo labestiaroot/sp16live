@@ -19,16 +19,16 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /*
  * Best-effort release of the kernel boot display hold (writes "0\n" to
  * /sys/module/imx_ipu_v3/parameters/boot_display_hold_ms). Returns 0 if
  * released or if the file does not exist on non-SP16 hosts.
  */
 int sp16_hal_release_boot_display_hold(void);
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 #define SP16_HAL_LED_RGB_MAX (74u)
 #define SP16_HAL_DIMMER_MIN (1u)

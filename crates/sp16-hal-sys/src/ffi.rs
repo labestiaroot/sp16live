@@ -1178,6 +1178,12 @@ pub(crate) fn gc320_open(mask_way: u8, whole_step: u8) -> (c_int, Sp16Gc320Ctx) 
     (rc, ctx)
 }
 
+#[cfg(test)]
+pub(crate) fn gc320_open_into(ctx: &mut Sp16Gc320Ctx, mask_way: u8, whole_step: u8) -> c_int {
+    // SAFETY: ctx is a valid mutable reference to an initialized Sp16Gc320Ctx.
+    unsafe { sp16_gc320_open(ctx as *mut Sp16Gc320Ctx, mask_way, whole_step) }
+}
+
 pub(crate) fn gc320_close(ctx: &mut Sp16Gc320Ctx) {
     // SAFETY: ctx is a valid mutable reference to an initialized Sp16Gc320Ctx.
     unsafe { sp16_gc320_close(ctx as *mut Sp16Gc320Ctx) }

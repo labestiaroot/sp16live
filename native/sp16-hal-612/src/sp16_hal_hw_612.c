@@ -4737,7 +4737,7 @@ int sp16_hal_read_pu_stats(const char *path_override, sp16_pu_stats_t *out)
     if (fd < 0) {
         return (int)SP16_HAL_ERR_SYS;
     }
-    n = read(fd, buf, sizeof(buf) - 1u);
+    n = sp16_hw_read_bounded(fd, buf, sizeof(buf) - 1u);
     (void)close(fd);
     if (n < 0) {
         return (int)SP16_HAL_ERR_SYS;
@@ -4746,20 +4746,30 @@ int sp16_hal_read_pu_stats(const char *path_override, sp16_pu_stats_t *out)
 
     {
         const char *p;
+        bool parsed_any = false;
         p = strstr(buf, "on_count");
         if (p != NULL) {
             p = strchr(p, ':');
-            if (p != NULL) out->on_count = sp16_parse_u64_dec(p + 1);
+            if (p != NULL) {
+                out->on_count = sp16_parse_u64_dec(p + 1);
+                parsed_any = true;
+            }
         }
         p = strstr(buf, "off_count");
         if (p != NULL) {
             p = strchr(p, ':');
-            if (p != NULL) out->off_count = sp16_parse_u64_dec(p + 1);
+            if (p != NULL) {
+                out->off_count = sp16_parse_u64_dec(p + 1);
+                parsed_any = true;
+            }
         }
         p = strstr(buf, "pdn_timeouts");
         if (p != NULL) {
             p = strchr(p, ':');
-            if (p != NULL) out->pdn_timeouts = sp16_parse_u64_dec(p + 1);
+            if (p != NULL) {
+                out->pdn_timeouts = sp16_parse_u64_dec(p + 1);
+                parsed_any = true;
+            }
         }
         p = strstr(buf, "is_on");
         if (p != NULL) {
@@ -4768,11 +4778,11 @@ int sp16_hal_read_pu_stats(const char *path_override, sp16_pu_stats_t *out)
                 const char *v = p + 1;
                 while (*v == ' ' || *v == '\t') ++v;
                 out->is_on = (*v == '1' || *v == 'y' || *v == 'Y' || *v == 't' || *v == 'T');
+                parsed_any = true;
             }
         }
+        out->available = parsed_any;
     }
-
-    out->available = true;
     return (int)SP16_HAL_OK;
 #endif
 }

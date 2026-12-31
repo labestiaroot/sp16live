@@ -2607,4 +2607,95 @@ mod tests {
         let _ = std::fs::remove_file(&target);
         let _ = std::fs::remove_dir(&dir);
     }
+
+    #[test]
+    fn gc320_open_invalid_calibration_preserves_live_ctx() {
+        let mut ctx = ffi::Sp16Gc320Ctx {
+            drm_fd: 4242,
+            gpu_model: 0x320,
+            mask_way: 1,
+            whole_step: 1,
+            _pad: [0; 2],
+            jobs_submitted: 5,
+            jobs_proven: 3,
+            hung_errors: 2,
+            available: true,
+            _pad2: [0; 3],
+        };
+
+        assert_eq!(
+            HalStatus::from_raw(ffi::gc320_open_into(&mut ctx, 3, 0)),
+            HalStatus::InvalidArg
+        );
+        assert_eq!(
+            HalStatus::from_raw(ffi::gc320_open_into(&mut ctx, 0, 2)),
+            HalStatus::InvalidArg
+        );
+        assert_eq!(
+            HalStatus::from_raw(ffi::gc320_open_into(&mut ctx, 255, 255)),
+            HalStatus::InvalidArg
+        );
+
+        assert_eq!(ctx.drm_fd, 4242);
+        assert_eq!(ctx.gpu_model, 0x320);
+        assert_eq!(ctx.mask_way, 1);
+        assert_eq!(ctx.whole_step, 1);
+        assert_eq!(ctx.jobs_submitted, 5);
+        assert_eq!(ctx.jobs_proven, 3);
+        assert_eq!(ctx.hung_errors, 2);
+        assert!(ctx.available);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pu_stats_empty_file_unavailable_valid_file_available() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+
+        static SEQ: AtomicU32 = AtomicU32::new(1);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let empty_path = std::path::PathBuf::from(std::format!("/tmp/sp16_pu_empty_{pid}_{seq}"));
+        let valid_path =
+            std::path::PathBuf::from(std::format!("/tmp/sp16_pu_valid_{pid}_{}", seq + 1));
+        let _ = std::fs::remove_file(&empty_path);
+        let _ = std::fs::remove_file(&valid_path);
+
+        assert!(std::fs::write(&empty_path, "").is_ok());
+        assert!(std::fs::write(
+            &valid_path,
+            "on_count: 42\noff_count: 7\npdn_timeouts: 3\nis_on: 1\n"
+        )
+        .is_ok());
+
+        let empty_str_opt = empty_path.to_str();
+        let valid_str_opt = valid_path.to_str();
+        assert!(empty_str_opt.is_some());
+        assert!(valid_str_opt.is_some());
+
+        if let Some(empty_str) = empty_str_opt {
+            let empty_result = read_pu_stats(Some(empty_str));
+            assert!(empty_result.is_ok());
+            if let Ok(empty_stats) = empty_result {
+                assert!(!empty_stats.available);
+                assert_eq!(empty_stats.on_count, 0);
+                assert_eq!(empty_stats.off_count, 0);
+                assert_eq!(empty_stats.pdn_timeouts, 0);
+                assert!(!empty_stats.is_on);
+            }
+        }
+        if let Some(valid_str) = valid_str_opt {
+            let valid_result = read_pu_stats(Some(valid_str));
+            assert!(valid_result.is_ok());
+            if let Ok(valid_stats) = valid_result {
+                assert!(valid_stats.available);
+                assert_eq!(valid_stats.on_count, 42);
+                assert_eq!(valid_stats.off_count, 7);
+                assert_eq!(valid_stats.pdn_timeouts, 3);
+                assert!(valid_stats.is_on);
+            }
+        }
+
+        let _ = std::fs::remove_file(&empty_path);
+        let _ = std::fs::remove_file(&valid_path);
+    }
 }
