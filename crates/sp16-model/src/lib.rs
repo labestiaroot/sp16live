@@ -1,5 +1,36 @@
 #![forbid(unsafe_code)]
 
+/// Linux `O_NOFOLLOW` flag value (architecture-specific: `0o100000` on ARM/AArch64,
+/// `0o400000` on x86/x86_64).
+#[cfg(all(unix, any(target_arch = "arm", target_arch = "aarch64")))]
+pub(crate) const O_NOFOLLOW_FLAG: i32 = 0o100000;
+#[cfg(all(unix, any(target_arch = "x86", target_arch = "x86_64")))]
+pub(crate) const O_NOFOLLOW_FLAG: i32 = 0o400000;
+#[cfg(all(
+    unix,
+    not(any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "x86_64"
+    ))
+))]
+pub(crate) const O_NOFOLLOW_FLAG: i32 = 0o400000;
+
+/// Linux `ELOOP` error code returned by `O_NOFOLLOW` when the final path component is a symlink.
+#[cfg(unix)]
+pub(crate) const ELOOP_CODE: i32 = 40;
+
+#[cfg(unix)]
+pub(crate) fn is_symlink_loop_error(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(ELOOP_CODE)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn is_symlink_loop_error(_err: &std::io::Error) -> bool {
+    false
+}
+
 pub mod arranger;
 pub mod bundle;
 pub mod cbor;
@@ -1594,6 +1625,7 @@ impl UndoLog {
                     .estimated_bytes
                     .saturating_add(entry.estimated_bytes());
                 group.entries.push(entry);
+                self.state_id = self.state_id.wrapping_add(1);
                 Ok(())
             }
             None => Err(UndoError::NoActiveTransaction),
@@ -1641,6 +1673,7 @@ impl UndoLog {
         self.evict_past_for(group.estimated_bytes);
         self.estimated_bytes = self.estimated_bytes.saturating_add(group.estimated_bytes);
         self.past.push_back(group);
+        self.state_id = self.state_id.wrapping_add(1);
         Ok(Some(tx_id))
     }
 
@@ -1681,6 +1714,7 @@ impl UndoLog {
                     if prev_entry.try_coalesce(&entry) {
                         last.timestamp_ms = now_ms;
                         self.clear_future();
+                        self.state_id = self.state_id.wrapping_add(1);
                         return Ok(true);
                     }
                 }
@@ -1697,6 +1731,9 @@ impl UndoLog {
             return Err(UndoError::NoActiveTransaction);
         };
         group.entries.reverse();
+        if !group.entries.is_empty() {
+            self.state_id = self.state_id.wrapping_add(1);
+        }
         Ok(group.entries)
     }
 
@@ -1719,6 +1756,7 @@ impl UndoLog {
         let mut inverse_order = group.entries.clone();
         inverse_order.reverse();
         self.future.push(group);
+        self.state_id = self.state_id.wrapping_add(1);
         Some(inverse_order)
     }
 
@@ -1752,6 +1790,7 @@ impl UndoLog {
             }
         }
         self.past.push_back(group);
+        self.state_id = self.state_id.wrapping_add(1);
         Some(forward_order)
     }
 
@@ -1810,7 +1849,8 @@ impl UndoLog {
         }
     }
 
-    /// Returns the current state ID, which increments on each `touch()` call.
+    /// Returns the current state ID, which increments on every mutating
+    /// record/commit/undo/redo/rollback/`touch` operation.
     pub fn state_id(&self) -> u64 {
         self.state_id
     }
@@ -7972,5 +8012,114 @@ mod tests {
         assert!(!empty_log.is_dirty());
         empty_log.mark_clean_at(0);
         assert!(!empty_log.is_dirty());
+    }
+
+    #[test]
+    fn undo_log_state_id_race_guard_covers_record_commit_undo_redo_and_coalesce() {
+        let mut log = UndoLog::new();
+        let sid0 = log.state_id();
+        assert!(log.begin_tx(1).is_ok());
+        assert_eq!(log.state_id(), sid0);
+        assert!(log
+            .record(ReversibleOp::BpmX100 {
+                before: 12_000,
+                after: 12_001,
+            })
+            .is_ok());
+        let sid_record = log.state_id();
+        assert_eq!(sid_record, sid0.wrapping_add(1));
+        assert!(log.commit_tx().is_ok());
+        let sid_commit = log.state_id();
+        assert_eq!(sid_commit, sid_record.wrapping_add(1));
+
+        // Empty commit does not mutate project state and must not bump state_id.
+        assert!(log.begin_tx(2).is_ok());
+        assert_eq!(log.commit_tx(), Ok(None));
+        assert_eq!(log.state_id(), sid_commit);
+
+        // Saved state captured after tx1 is clean; an edit after capture keeps dirty.
+        log.mark_clean_at(sid_commit);
+        assert!(!log.is_dirty());
+        assert!(log.begin_tx(3).is_ok());
+        assert!(log
+            .record(ReversibleOp::BpmX100 {
+                before: 12_001,
+                after: 12_002,
+            })
+            .is_ok());
+        assert!(log.commit_tx().is_ok());
+        let sid_tx3 = log.state_id();
+        assert_ne!(sid_tx3, sid_commit);
+        log.mark_clean_at(sid_commit);
+        assert!(log.is_dirty());
+
+        // Undo bumps state_id; a stale save completion must not clear dirty.
+        log.mark_clean_at(sid_tx3);
+        assert!(!log.is_dirty());
+        assert!(log.undo().is_some());
+        let sid_undo = log.state_id();
+        assert_eq!(sid_undo, sid_tx3.wrapping_add(1));
+        assert!(log.is_dirty());
+        log.mark_clean_at(sid_tx3);
+        assert!(log.is_dirty());
+
+        // Redo bumps state_id; a stale save completion from the undone state keeps dirty.
+        log.mark_clean_at(sid_undo);
+        assert!(!log.is_dirty());
+        assert!(log.redo().is_some());
+        let sid_redo = log.state_id();
+        assert_eq!(sid_redo, sid_undo.wrapping_add(1));
+        assert!(log.is_dirty());
+        log.mark_clean_at(sid_undo);
+        assert!(log.is_dirty());
+
+        // touch() continues to bump state_id.
+        log.touch();
+        assert_eq!(log.state_id(), sid_redo.wrapping_add(1));
+
+        // Coalesced edits bump state_id on both coalesce and new-group paths.
+        let mut clog = UndoLog::new();
+        let op1 = ReversibleOp::BpmX100 {
+            before: 12_000,
+            after: 12_001,
+        };
+        let op2 = ReversibleOp::BpmX100 {
+            before: 12_001,
+            after: 12_002,
+        };
+        let op3 = ReversibleOp::BpmX100 {
+            before: 12_002,
+            after: 12_003,
+        };
+        assert_eq!(clog.record_coalesced(7, op1, 1_000), Ok(false));
+        let c1 = clog.state_id();
+        assert_ne!(c1, 0);
+        assert_eq!(clog.record_coalesced(7, op2, 1_500), Ok(true));
+        let c2 = clog.state_id();
+        assert_eq!(c2, c1.wrapping_add(1));
+        assert_eq!(clog.record_coalesced(7, op3, 3_000), Ok(false));
+        let c3 = clog.state_id();
+        assert_ne!(c3, c2);
+        let saved_c3 = clog.state_id();
+        clog.mark_clean_at(saved_c3);
+        assert!(!clog.is_dirty());
+        assert_eq!(clog.record_coalesced(7, op1, 4_500), Ok(false));
+        assert_ne!(clog.state_id(), saved_c3);
+        clog.mark_clean_at(saved_c3);
+        assert!(clog.is_dirty());
+
+        // Active-tx coalesced record path and rollback bump state_id.
+        let mut rlog = UndoLog::new();
+        assert!(rlog.begin_tx(9).is_ok());
+        let before_record = rlog.state_id();
+        assert_eq!(rlog.record_coalesced(9, op1, 10), Ok(false));
+        assert_eq!(rlog.state_id(), before_record.wrapping_add(1));
+        let before_rollback = rlog.state_id();
+        assert!(rlog.rollback_tx_entries().is_ok());
+        assert_eq!(rlog.state_id(), before_rollback.wrapping_add(1));
+        assert!(rlog.begin_tx(10).is_ok());
+        let before_empty_rollback = rlog.state_id();
+        assert!(rlog.rollback_tx_entries().is_ok());
+        assert_eq!(rlog.state_id(), before_empty_rollback);
     }
 }

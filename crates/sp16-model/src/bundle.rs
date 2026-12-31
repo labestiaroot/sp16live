@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1800,6 +1802,22 @@ fn sync_tree_dirs(dir: &Path) -> Result<(), BundleError> {
     Ok(())
 }
 
+fn open_readonly_no_follow(path: &Path) -> Result<File, std::io::Error> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(crate::O_NOFOLLOW_FLAG);
+    opts.open(path)
+}
+
+fn open_readonly_no_follow_checked(path: &Path) -> Result<File, BundleError> {
+    match open_readonly_no_follow(path) {
+        Ok(file) => Ok(file),
+        Err(err) if crate::is_symlink_loop_error(&err) => Err(BundleError::SymlinkNotAllowed),
+        Err(err) => Err(BundleError::from(err)),
+    }
+}
+
 fn read_regular_file_capped(path: &Path, max_bytes: usize) -> Result<Vec<u8>, BundleError> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -1826,7 +1844,7 @@ fn read_regular_file_capped(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Bu
         return Err(BundleError::FileTooLarge(name));
     }
 
-    let file = File::open(path)?;
+    let file = open_readonly_no_follow_checked(path)?;
     let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
     file.take((max_bytes as u64) + 1).read_to_end(&mut buf)?;
     if buf.len() > max_bytes {
@@ -1901,7 +1919,7 @@ fn copy_file_chunked_verified(
     dst_path: &Path,
     display_name: &str,
 ) -> Result<(), BundleError> {
-    let mut src = File::open(src_path)?;
+    let mut src = open_readonly_no_follow_checked(src_path)?;
     let mut dst = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -8752,6 +8770,51 @@ mod tests {
             rename_project_bundle(&root, "link", "Renamed"),
             Err(BundleError::SymlinkNotAllowed)
         ));
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn c04_read_regular_file_capped_uses_o_nofollow_and_rejects_symlink() -> Result<(), String> {
+        let root = make_temp_dir("c04_nofollow").map_err(|e| format!("tmp: {e}"))?;
+        let real = root.join("real.bin");
+        fs::write(&real, b"abc").map_err(|e| format!("write: {e}"))?;
+
+        let bytes = read_regular_file_capped(&real, 16).map_err(|e| format!("read: {e}"))?;
+        assert_eq!(bytes, b"abc".to_vec());
+        assert!(matches!(
+            read_regular_file_capped(&real, 2),
+            Err(BundleError::FileTooLarge(_))
+        ));
+        assert!(matches!(
+            read_regular_file_capped(&root.join("missing.bin"), 16),
+            Err(BundleError::MissingFile(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            let link = root.join("link.bin");
+            std::os::unix::fs::symlink(&real, &link).map_err(|e| format!("symlink: {e}"))?;
+            assert!(matches!(
+                read_regular_file_capped(&link, 16),
+                Err(BundleError::SymlinkNotAllowed)
+            ));
+
+            let raw_err = open_readonly_no_follow(&link);
+            assert!(raw_err.is_err());
+            if let Err(err) = raw_err {
+                assert!(crate::is_symlink_loop_error(&err));
+            }
+            assert!(matches!(
+                open_readonly_no_follow_checked(&link),
+                Err(BundleError::SymlinkNotAllowed)
+            ));
+            assert!(matches!(
+                open_readonly_no_follow_checked(&root.join("missing.bin")),
+                Err(BundleError::Io(ErrorKind::NotFound))
+            ));
+        }
 
         let _ = fs::remove_dir_all(&root);
         Ok(())

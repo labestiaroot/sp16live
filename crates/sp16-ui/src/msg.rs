@@ -844,6 +844,16 @@ impl UiState {
         self.lfo_shape_popup.open = false;
     }
 
+    /// Returns `true` when any of the six UI-only floating popups is open.
+    pub fn any_extra_popup_open(&self) -> bool {
+        self.pitch_range_popup.open
+            || self.input_sources_popup.open
+            || self.midi_channels_popup.open
+            || self.adsr_setting_popup.open
+            || self.lfo_setting_popup.open
+            || self.lfo_shape_popup.open
+    }
+
     pub fn toggle_copy_include_seq(&mut self) {
         if self.copy_popup.is_some() {
             self.copy_target_popup.include_seq = !self.copy_target_popup.include_seq;
@@ -1282,6 +1292,7 @@ pub enum UiMsg {
     AcceptConfirmDialog,
     ShowToast(String, u8),
     DismissToast,
+    CloseExtraPopups,
 
     // --- PR #7 Remaining Live Floating Popups ---
     OpenCopyPopup(CopyTargetKind),
@@ -1743,6 +1754,7 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.progress_modal = None;
             ui.confirm_dialog = None;
             ui.active_drag = None;
+            ui.close_extra_popups();
             if screen == ScreenId::FxBuses {
                 ui.xy_fx_open = false;
                 ui.show_xy_fx = false;
@@ -2006,6 +2018,7 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             let had_motion_param_popup = ui.motion_param_popup_open;
             let had_progress_modal = ui.progress_modal.is_some();
             let had_confirm_dialog = ui.confirm_dialog.is_some();
+            let had_extra_popup = ui.any_extra_popup_open();
             ui.preset_popup_open = false;
             ui.project_popup_open = false;
             ui.sidechain_popup_open = false;
@@ -2018,6 +2031,7 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.motion_param_popup_open = false;
             ui.progress_modal = None;
             ui.confirm_dialog = None;
+            ui.close_extra_popups();
             if had_preset_popup
                 || had_project_popup
                 || had_sidechain_popup
@@ -2028,6 +2042,7 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                 || had_motion_param_popup
                 || had_progress_modal
                 || had_confirm_dialog
+                || had_extra_popup
             {
                 // BACK closes the active floating modal without navigating away.
             } else if ui.keyboard.open {
@@ -3960,6 +3975,9 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.toast_message = None;
             ui.toast_kind = 0;
         }
+        UiMsg::CloseExtraPopups => {
+            ui.close_extra_popups();
+        }
 
         // --- PR #7 Remaining Live Floating Popups ---
         UiMsg::OpenCopyPopup(kind) => {
@@ -4404,7 +4422,7 @@ fn apply_tap_knob_col(model: &mut AppModel, ui: &mut UiState, col: u8) {
     if !model.shift_held() {
         return;
     }
-    let rack = model.focus().focused_rack;
+    let rack = active_track_rack(model);
     let track = model.focus().selected_track;
     match model.active_screen() {
         ScreenId::FxBuses if xy_fx_overlay_active(ui) => {
@@ -4651,7 +4669,7 @@ fn apply_turn_knob(model: &mut AppModel, ui: &mut UiState, col: u8, delta: i16) 
             (total / 100).max(1) as isize
         }
     };
-    let rack = model.focus().focused_rack;
+    let rack = active_track_rack(model);
     let track = model.focus().selected_track;
 
     match model.active_screen() {
@@ -5479,7 +5497,8 @@ fn apply_surface_action(
 ) {
     match action {
         SurfaceAction::OpenScreen(screen) => {
-            ui.keyboard.open = false;
+            dismiss_modal_popups(ui);
+            ui.active_drag = None;
             if model.active_screen() == ScreenId::TouchCal && screen != ScreenId::TouchCal {
                 model.dispatch(Command::AbortTouchCal);
             }
@@ -5791,5 +5810,148 @@ fn apply_surface_action(
             effects.request_usb_rescan = true;
             effects.request_browser_refresh = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod c20_ui_regressions {
+    use super::{
+        update_ui, ActiveDrag, ConfirmDialogKind, CopyTargetKind, DragKind, UiMsg, UiState,
+    };
+    use crate::RectI16;
+    use sp16_core::{RackId, ScreenId, SurfaceAction, TrackId};
+    use sp16_model::{AppModel, Command, MixerLevel};
+
+    fn open_extra_popup(ui: &mut UiState, idx: usize) {
+        match idx {
+            0 => ui.open_pitch_range_popup(),
+            1 => ui.open_input_sources_popup(),
+            2 => ui.open_midi_channels_popup(),
+            3 => ui.open_adsr_setting_popup(),
+            4 => ui.open_lfo_setting_popup(),
+            _ => ui.open_lfo_shape_popup(),
+        }
+    }
+
+    #[test]
+    fn c01_mixer_rack_tracks_knobs_target_displayed_rack() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let r0 = RackId::from_const(0);
+        let r3 = RackId::from_const(3);
+        let t0 = TrackId::from_const(0);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Mixer));
+        // Dispatch the model command directly: `UiMsg::SetMixerLevel` also
+        // selects rack `r3`, which would mask the divergence under test.
+        // The red-team case is a displayed `RackTracks(r3)` level while
+        // `focused_rack` still points at `r0`.
+        model.dispatch(Command::SetMixerLevel(MixerLevel::RackTracks(r3)));
+        model.dispatch(Command::SelectRack(r0));
+        assert_eq!(model.mixer_level(), MixerLevel::RackTracks(r3));
+        assert_eq!(model.focus().focused_rack, r0);
+        model.dispatch(Command::TrackVolume {
+            rack: r3,
+            track: t0,
+            volume: 0.20,
+        });
+        model.dispatch(Command::TrackVolume {
+            rack: r0,
+            track: t0,
+            volume: 0.45,
+        });
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TurnKnob { col: 0, delta: 4 });
+        assert!((model.track(r3, t0).volume - 0.30).abs() < 1e-4);
+        assert!((model.track(r0, t0).volume - 0.45).abs() < 1e-4);
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SetShift(true));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TapKnobCol(0));
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SetShift(false));
+        assert!((model.track(r3, t0).volume - 1.0).abs() < 1e-6);
+        assert!((model.track(r0, t0).volume - 0.45).abs() < 1e-4);
+    }
+
+    #[test]
+    fn c02_open_screen_dismisses_all_popups_and_clears_active_drag() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        ui.keyboard.open = true;
+        ui.preset_popup_open = true;
+        ui.project_popup_open = true;
+        ui.bpm_popup_open = true;
+        ui.scale_popup_open = true;
+        ui.sidechain_popup_open = true;
+        ui.strip_param_popup_open = true;
+        ui.copy_popup = Some(CopyTargetKind::Track);
+        ui.track_type_popup_open = true;
+        ui.slice_grid_popup_open = true;
+        ui.motion_param_popup_open = true;
+        ui.progress_modal = Some(("RENDERING".to_owned(), 50));
+        ui.confirm_dialog = Some(ConfirmDialogKind::DeleteTrack);
+        for idx in 0..6 {
+            open_extra_popup(&mut ui, idx);
+        }
+        ui.active_drag = Some(ActiveDrag {
+            rect: RectI16::new(0, 0, 44, 40),
+            kind: DragKind::RackFader(RackId::from_const(0)),
+            last_y: 12,
+            down_y: 4,
+        });
+        assert!(ui.any_modal_open(&model.snapshot()));
+        assert!(ui.any_extra_popup_open());
+
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::Surface(SurfaceAction::OpenScreen(ScreenId::Mixer)),
+        );
+        assert_eq!(model.active_screen(), ScreenId::Mixer);
+        assert!(!ui.keyboard.open);
+        assert!(!ui.preset_popup_open);
+        assert!(!ui.project_popup_open);
+        assert!(!ui.bpm_popup_open);
+        assert!(!ui.scale_popup_open);
+        assert!(!ui.sidechain_popup_open);
+        assert!(!ui.strip_param_popup_open);
+        assert!(ui.copy_popup.is_none());
+        assert!(!ui.track_type_popup_open);
+        assert!(!ui.slice_grid_popup_open);
+        assert!(!ui.motion_param_popup_open);
+        assert!(ui.progress_modal.is_none());
+        assert!(ui.confirm_dialog.is_none());
+        assert!(!ui.any_extra_popup_open());
+        assert!(ui.active_drag.is_none());
+        assert!(!ui.any_modal_open(&model.snapshot()));
+    }
+
+    #[test]
+    fn c05_navscreen_navigateback_and_close_msg_clear_extra_popups() {
+        for idx in 0..6 {
+            let mut model = AppModel::new();
+            let mut ui = UiState::new();
+            open_extra_popup(&mut ui, idx);
+            let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Mixer));
+            assert!(!ui.any_extra_popup_open());
+        }
+
+        for idx in 0..6 {
+            let mut model = AppModel::new();
+            let mut ui = UiState::new();
+            let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Mixer));
+            open_extra_popup(&mut ui, idx);
+            let _ = update_ui(&mut model, &mut ui, UiMsg::NavigateBack);
+            assert!(!ui.any_extra_popup_open());
+            // BACK with an extra popup open dismisses it without navigating.
+            assert_eq!(model.active_screen(), ScreenId::Mixer);
+        }
+
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        for idx in 0..6 {
+            open_extra_popup(&mut ui, idx);
+        }
+        assert!(ui.any_extra_popup_open());
+        let _ = update_ui(&mut model, &mut ui, UiMsg::CloseExtraPopups);
+        assert!(!ui.any_extra_popup_open());
     }
 }

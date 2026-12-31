@@ -978,6 +978,8 @@ fn active_modal_dismiss(snap: &AppSnapshot, ui: &UiState) -> Option<UiMsg> {
         Some(UiMsg::CloseSliceGridPopup)
     } else if ui.motion_param_popup_open {
         Some(UiMsg::CloseMotionParamPopup)
+    } else if ui.any_extra_popup_open() {
+        Some(UiMsg::CloseExtraPopups)
     } else if ui.progress_modal.is_some() {
         Some(UiMsg::NoOp)
     } else if ui.confirm_dialog.is_some() {
@@ -2563,4 +2565,43 @@ fn build_lamp_frame(snap: &AppSnapshot) -> LampFrame {
     }
 
     frame
+}
+
+#[cfg(test)]
+mod c20_view_regressions {
+    use super::{active_modal_dismiss, view_ui};
+    use crate::msg::UiState;
+    use crate::{TelemetrySnapshot, UiMsg};
+    use sp16_model::AppModel;
+
+    #[test]
+    fn c05_active_modal_dismiss_detects_each_extra_popup() {
+        let model = AppModel::new();
+        let snap = model.snapshot();
+        let openers: [fn(&mut UiState); 6] = [
+            UiState::open_pitch_range_popup,
+            UiState::open_input_sources_popup,
+            UiState::open_midi_channels_popup,
+            UiState::open_adsr_setting_popup,
+            UiState::open_lfo_setting_popup,
+            UiState::open_lfo_shape_popup,
+        ];
+        for (idx, opener) in openers.iter().enumerate() {
+            let mut ui = UiState::new();
+            opener(&mut ui);
+            assert_eq!(
+                active_modal_dismiss(&snap, &ui),
+                Some(UiMsg::CloseExtraPopups),
+                "extra popup index {idx}"
+            );
+            let tel = TelemetrySnapshot::from_snapshot(&snap);
+            let plan = view_ui(&snap, &tel, &ui);
+            assert!(plan
+                .hit_targets
+                .iter()
+                .any(|target| target.action == UiMsg::CloseExtraPopups));
+        }
+        let clean_ui = UiState::new();
+        assert_eq!(active_modal_dismiss(&snap, &clean_ui), None);
+    }
 }
