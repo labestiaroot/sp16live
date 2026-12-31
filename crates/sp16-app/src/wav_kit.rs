@@ -42,6 +42,7 @@ use sp16_model::{
 pub const STARTER_SAMPLE_RATE_HZ: u32 = 44_100;
 pub const MAX_SCANNED_SAMPLES: usize = 512;
 pub const MAX_SCAN_DEPTH: usize = 8;
+#[allow(dead_code)]
 pub const MAX_WAV_FILE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_AUDIO_FILE_BYTES: usize = 64 * 1024 * 1024;
 pub const STARTER_KIT_PAD_COUNT: usize = TRACK_COUNT;
@@ -762,7 +763,7 @@ fn probe_wav_header_file(path: &Path) -> Option<WavHeaderInfo> {
         return None;
     }
     let file_len = meta.len();
-    if file_len < 44 || file_len > MAX_WAV_FILE_BYTES as u64 {
+    if file_len < 44 || file_len > MAX_AUDIO_FILE_BYTES as u64 {
         return None;
     }
     // Read up to 4 KiB to locate fmt/data headers cleanly without loading multi-MB PCM.
@@ -3514,6 +3515,73 @@ mod tests {
         let mut missing_out = Vec::new();
         index_dir_recursive(&root, &root.join("missing_dir"), 0, &mut missing_out);
         assert!(missing_out.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_wav_header_file_accepts_36_mib_sparse_wav() {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!("sp16_probe_36mib_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(fs::create_dir_all(&dir).is_ok());
+
+        let total_len: u64 = 36 * 1024 * 1024;
+        let data_len: u32 = (total_len - 44) as u32;
+        let riff_size: u32 = (total_len - 8) as u32;
+        let sample_rate: u32 = 44_100;
+        let channels: u16 = 2;
+        let bits_per_sample: u16 = 16;
+        let block_align: u16 = channels * (bits_per_sample / 8);
+        let byte_rate: u32 = sample_rate * u32::from(block_align);
+
+        let mut hdr = [0u8; 44];
+        hdr[0..4].copy_from_slice(b"RIFF");
+        hdr[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        hdr[8..12].copy_from_slice(b"WAVE");
+        hdr[12..16].copy_from_slice(b"fmt ");
+        hdr[16..20].copy_from_slice(&16u32.to_le_bytes());
+        hdr[20..22].copy_from_slice(&WAV_FORMAT_PCM.to_le_bytes());
+        hdr[22..24].copy_from_slice(&channels.to_le_bytes());
+        hdr[24..28].copy_from_slice(&sample_rate.to_le_bytes());
+        hdr[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+        hdr[32..34].copy_from_slice(&block_align.to_le_bytes());
+        hdr[34..36].copy_from_slice(&bits_per_sample.to_le_bytes());
+        hdr[36..40].copy_from_slice(b"data");
+        hdr[40..44].copy_from_slice(&data_len.to_le_bytes());
+
+        let wav_path = dir.join("stem_36mib.wav");
+        let file = File::create(&wav_path);
+        assert!(file.is_ok());
+        if let Ok(mut f) = file {
+            assert!(f.write_all(&hdr).is_ok());
+            assert!(f.set_len(total_len).is_ok());
+        }
+
+        let probed = probe_wav_header_file(&wav_path);
+        assert!(
+            probed.is_some(),
+            "36 MiB WAV should pass probe_wav_header_file"
+        );
+        if let Some(info) = probed {
+            assert_eq!(info.sample_rate_hz, sample_rate);
+            assert_eq!(info.channels, channels);
+            assert_eq!(info.bits_per_sample, bits_per_sample);
+            assert_eq!(info.data_len, data_len as usize);
+            assert_eq!(
+                info.frame_count,
+                (data_len as usize) / usize::from(block_align)
+            );
+        }
+
+        // Above MAX_AUDIO_FILE_BYTES (64 MiB) must still be rejected.
+        let oversized_path = dir.join("stem_over64mib.wav");
+        if let Ok(mut f) = File::create(&oversized_path) {
+            assert!(f.write_all(&hdr).is_ok());
+            assert!(f.set_len((MAX_AUDIO_FILE_BYTES as u64) + 1).is_ok());
+        }
+        assert!(probe_wav_header_file(&oversized_path).is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }
