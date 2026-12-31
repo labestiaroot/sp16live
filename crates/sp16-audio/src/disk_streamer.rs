@@ -683,13 +683,12 @@ impl DiskStreamer {
         self.shared.wake_worker();
     }
 
-    /// RT consumer-side lock-free re-arm (`discard_available` + seek + start, 0 heap allocs).
+    /// RT consumer-side lock-free re-arm (seek + start, 0 heap allocs).
     ///
     /// Called by `GlobalVoicePool` when triggering a voice on a disk-streamed `SampleBuffer`
-    /// so Core 1 prefills from `start_frame` while Core 3 plays the zero-latency RAM head.
+    /// so Core 1 flushes via `discard_producer()` and prefills from `start_frame` while Core 3
+    /// plays the zero-latency RAM head.
     pub fn rearm_for_voice_rt(&self, start_frame: usize, looping: bool) {
-        let _ = self.shared.ring_l.discard_available();
-        let _ = self.shared.ring_r.discard_available();
         self.shared.looping.store(looping, Ordering::Release);
         self.shared
             .seek_target_frame
@@ -710,8 +709,6 @@ impl DiskStreamer {
         }
         let req_gen = self.shared.seek_gen.load(Ordering::Acquire);
         if req_gen != self.shared.seek_ack_gen.load(Ordering::Acquire) {
-            let _ = self.shared.ring_l.discard_available();
-            let _ = self.shared.ring_r.discard_available();
             for s in &mut out_l[..want] {
                 *s = 0.0;
             }

@@ -4347,6 +4347,7 @@ impl AudioEngine {
                     track: tt,
                 } => {
                     rr == rack_id.get()
+                        && tt < 16
                         && (self.xy_fx_params.track_mask >> usize::from(tt)) & 1 != 0
                 }
                 _ => false,

@@ -1242,9 +1242,12 @@ fn decode_flac_raw(bytes: &[u8]) -> Result<RawDecodedPcm, SampleIoError> {
         ));
     }
 
-    let reserve = total_samples_hint.min(MAX_DECODE_FRAMES);
-    let mut left = Vec::with_capacity(reserve);
-    let mut right = Vec::with_capacity(reserve);
+    const MAX_FLAC_INITIAL_PREALLOC_FRAMES: usize = 65_536;
+    let initial_cap = total_samples_hint
+        .min(bytes.len().saturating_mul(8))
+        .min(MAX_FLAC_INITIAL_PREALLOC_FRAMES);
+    let mut left = Vec::with_capacity(initial_cap);
+    let mut right = Vec::with_capacity(initial_cap);
 
     let mut br = BitReader::new(bytes, pos);
     let mut chan_bufs: Vec<Vec<i64>> = vec![Vec::new(); usize::from(stream_ch)];

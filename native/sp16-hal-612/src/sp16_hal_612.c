@@ -1023,7 +1023,9 @@ void sp16_hal_crash_guard_register_fds(
 
     const size_t path_len = strlen(crash_log_path);
     if (path_len <= SP16_PATH_MAX_BYTES && !sp16_hal_is_forbidden_device_path(crash_log_path)) {
-        memcpy(g_crash_log_path, crash_log_path, path_len + 1u);
+        if (crash_log_path != g_crash_log_path) {
+            memmove(g_crash_log_path, crash_log_path, path_len + 1u);
+        }
     } else {
         const size_t def_len = sizeof(SP16_DEFAULT_CRASH_LOG_PATH);
         memcpy(g_crash_log_path, SP16_DEFAULT_CRASH_LOG_PATH, def_len);
