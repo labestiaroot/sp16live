@@ -152,8 +152,21 @@ fn finalize_decoded(
     }
 
     let (left, right, resampled) = if raw.sample_rate != SAMPLE_RATE_HZ && !raw.left.is_empty() {
-        let rl = resample_kaiser_sinc(&raw.left, raw.sample_rate, SAMPLE_RATE_HZ);
-        let rr = resample_kaiser_sinc(&raw.right, raw.sample_rate, SAMPLE_RATE_HZ);
+        let left_out_len =
+            checked_resampled_frame_count(raw.left.len(), raw.sample_rate, SAMPLE_RATE_HZ).ok_or(
+                SampleIoError::LimitExceeded("resampled frame count overflow"),
+            )?;
+        let right_out_len =
+            checked_resampled_frame_count(raw.right.len(), raw.sample_rate, SAMPLE_RATE_HZ).ok_or(
+                SampleIoError::LimitExceeded("resampled frame count overflow"),
+            )?;
+        if left_out_len > MAX_DECODE_FRAMES || right_out_len > MAX_DECODE_FRAMES {
+            return Err(SampleIoError::LimitExceeded(
+                "resampled output exceeds MAX_DECODE_FRAMES",
+            ));
+        }
+        let rl = resample_kaiser_sinc_checked(&raw.left, raw.sample_rate, SAMPLE_RATE_HZ)?;
+        let rr = resample_kaiser_sinc_checked(&raw.right, raw.sample_rate, SAMPLE_RATE_HZ)?;
         (rl, rr, true)
     } else {
         (raw.left, raw.right, false)
@@ -255,9 +268,18 @@ impl KaiserPolyphaseLut {
         }
     }
 
-    fn resample_channel(&self, src: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
+    fn resample_channel(
+        &self,
+        src: &[f32],
+        src_rate: u32,
+        dst_rate: u32,
+    ) -> Result<Vec<f32>, SampleIoError> {
+        let out_len = checked_resampled_frame_count(src.len(), src_rate, dst_rate)
+            .filter(|&len| len <= MAX_DECODE_FRAMES)
+            .ok_or(SampleIoError::LimitExceeded(
+                "resampled output exceeds MAX_DECODE_FRAMES",
+            ))?;
         let ratio = f64::from(src_rate) / f64::from(dst_rate);
-        let out_len = (((src.len() as f64) / ratio).round() as usize).max(1);
         let mut out = Vec::with_capacity(out_len);
 
         let src_len = src.len();
@@ -314,24 +336,76 @@ impl KaiserPolyphaseLut {
             out.push(scrub_f32(sample).clamp(-1.0, 1.0));
         }
 
-        out
+        Ok(out)
     }
+}
+
+/// Compute the resampled frame count with checked arithmetic (`round(src * dst / src_rate)`).
+/// Returns `None` on zero rates or arithmetic overflow.
+fn checked_resampled_frame_count(src_frames: usize, src_rate: u32, dst_rate: u32) -> Option<usize> {
+    if src_frames == 0 {
+        return Some(0);
+    }
+    if src_rate == 0 || dst_rate == 0 {
+        return None;
+    }
+    let numerator = src_frames.checked_mul(dst_rate as usize)?;
+    let denominator = src_rate as usize;
+    let adjusted = numerator.checked_add(denominator / 2)?;
+    Some((adjusted / denominator).max(1))
+}
+
+fn resample_kaiser_sinc_checked(
+    src: &[f32],
+    src_rate: u32,
+    dst_rate: u32,
+) -> Result<Vec<f32>, SampleIoError> {
+    if src.is_empty() || src_rate == 0 || dst_rate == 0 {
+        return Ok(Vec::new());
+    }
+    if src_rate == dst_rate {
+        return Ok(src.iter().map(|&s| scrub_f32(s)).collect());
+    }
+
+    let cutoff = (f64::from(dst_rate) / f64::from(src_rate)).min(1.0);
+    let lut = KaiserPolyphaseLut::build(cutoff);
+    lut.resample_channel(src, src_rate, dst_rate)
 }
 
 /// Resample a single mono `f32` channel from `src_rate` to `dst_rate` using a precomputed
 /// 256-phase × 32-tap polyphase Kaiser-windowed sinc LUT (`beta = 6.5`) with automatic
 /// anti-aliasing lowpass cutoff `min(1.0, dst_rate / src_rate)` when downsampling.
 pub fn resample_kaiser_sinc(src: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
-    if src.is_empty() || src_rate == 0 || dst_rate == 0 {
-        return Vec::new();
-    }
-    if src_rate == dst_rate {
-        return src.iter().map(|&s| scrub_f32(s)).collect();
-    }
+    resample_kaiser_sinc_checked(src, src_rate, dst_rate).unwrap_or_default()
+}
 
-    let cutoff = (f64::from(dst_rate) / f64::from(src_rate)).min(1.0);
+fn resample_kaiser_sinc_to_44k1_checked(
+    left: &[f32],
+    right: &[f32],
+    src_rate: u32,
+) -> Result<(Vec<f32>, Vec<f32>), SampleIoError> {
+    if src_rate == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    if src_rate == SAMPLE_RATE_HZ {
+        return Ok((
+            left.iter().map(|&s| scrub_f32(s)).collect(),
+            right.iter().map(|&s| scrub_f32(s)).collect(),
+        ));
+    }
+    let cutoff = (f64::from(SAMPLE_RATE_HZ) / f64::from(src_rate)).min(1.0);
     let lut = KaiserPolyphaseLut::build(cutoff);
-    lut.resample_channel(src, src_rate, dst_rate)
+    let left_out = if left.is_empty() {
+        Vec::new()
+    } else {
+        lut.resample_channel(left, src_rate, SAMPLE_RATE_HZ)?
+    };
+    let right_out = if right.is_empty() {
+        Vec::new()
+    } else {
+        lut.resample_channel(right, src_rate, SAMPLE_RATE_HZ)?
+    };
+    Ok((left_out, right_out))
 }
 
 /// Resample a stereo buffer `(left, right)` from `src_rate` to `44,100 Hz`, sharing one
@@ -341,29 +415,7 @@ pub fn resample_kaiser_sinc_to_44k1(
     right: &[f32],
     src_rate: u32,
 ) -> (Vec<f32>, Vec<f32>) {
-    if src_rate == 0 {
-        return (Vec::new(), Vec::new());
-    }
-    if src_rate == SAMPLE_RATE_HZ {
-        return (
-            left.iter().map(|&s| scrub_f32(s)).collect(),
-            right.iter().map(|&s| scrub_f32(s)).collect(),
-        );
-    }
-    let cutoff = (f64::from(SAMPLE_RATE_HZ) / f64::from(src_rate)).min(1.0);
-    let lut = KaiserPolyphaseLut::build(cutoff);
-    (
-        if left.is_empty() {
-            Vec::new()
-        } else {
-            lut.resample_channel(left, src_rate, SAMPLE_RATE_HZ)
-        },
-        if right.is_empty() {
-            Vec::new()
-        } else {
-            lut.resample_channel(right, src_rate, SAMPLE_RATE_HZ)
-        },
-    )
+    resample_kaiser_sinc_to_44k1_checked(left, right, src_rate).unwrap_or_default()
 }
 
 /// Fold multichannel samples (`1..=8`) down to stereo `(L, R)` cleanly without clipping.
@@ -1750,5 +1802,61 @@ mod tests {
         // Trailing bytes ensure bytes.len() > 20 (where a 32-bit pos wraparound to 7 would re-enter).
         aiff.extend_from_slice(&[0u8; 32]);
         assert!(decode_aiff_raw(&aiff).is_err());
+    }
+
+    #[test]
+    fn checked_resampled_frame_count_uses_nearest_rounding_and_rejects_overflow() {
+        assert_eq!(
+            checked_resampled_frame_count(0, 4_000, SAMPLE_RATE_HZ),
+            Some(0)
+        );
+        assert_eq!(checked_resampled_frame_count(16, 0, SAMPLE_RATE_HZ), None);
+        assert_eq!(checked_resampled_frame_count(16, 4_000, 0), None);
+        assert_eq!(
+            checked_resampled_frame_count(usize::MAX, 4_000, SAMPLE_RATE_HZ),
+            None
+        );
+        // 401 * 44100 / 4000 = 4421.025 -> rounded 4421.
+        assert_eq!(
+            checked_resampled_frame_count(401, 4_000, SAMPLE_RATE_HZ),
+            Some(4_421)
+        );
+        // 10 * 44100 / 48000 = 9.1875 -> rounded 9.
+        assert_eq!(checked_resampled_frame_count(10, 48_000, 44_100), Some(9));
+    }
+
+    #[test]
+    fn w1_b2_01_resample_rejects_upsampled_output_over_max_decode_frames() {
+        let src_frames =
+            ((MAX_DECODE_FRAMES as u64 * 4_000u64) / SAMPLE_RATE_HZ as u64 + 1) as usize;
+        let out_len = checked_resampled_frame_count(src_frames, 4_000, SAMPLE_RATE_HZ);
+        assert!(matches!(out_len, Some(len) if len > MAX_DECODE_FRAMES));
+
+        let raw = RawDecodedPcm {
+            format: SampleFormat::Wav,
+            sample_rate: 4_000,
+            channels: 1,
+            bits_per_sample: 16,
+            left: vec![0.0f32; src_frames],
+            right: vec![0.0f32; src_frames],
+        };
+        let result = finalize_decoded(raw, DEFAULT_OVERVIEW_BINS);
+        assert!(matches!(result, Err(SampleIoError::LimitExceeded(_))));
+
+        // Direct resample_channel guard rejects before allocating output capacity.
+        let lut = KaiserPolyphaseLut::build(0.5);
+        let channel_result = lut.resample_channel(&[0.0f32; 2], 1, u32::MAX);
+        assert!(matches!(
+            channel_result,
+            Err(SampleIoError::LimitExceeded(_))
+        ));
+
+        // Public wrappers also fail closed to empty buffers instead of OOM allocating.
+        let just_over = vec![0.0f32; MAX_DECODE_FRAMES / SAMPLE_RATE_HZ as usize + 1];
+        assert!(resample_kaiser_sinc(&just_over, 1, SAMPLE_RATE_HZ).is_empty());
+        let (left_empty, right_empty) = resample_kaiser_sinc_to_44k1(&just_over, &[], 1);
+        assert!(left_empty.is_empty() && right_empty.is_empty());
+        let (left_empty, right_empty) = resample_kaiser_sinc_to_44k1(&[], &just_over, 1);
+        assert!(left_empty.is_empty() && right_empty.is_empty());
     }
 }

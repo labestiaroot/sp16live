@@ -586,13 +586,16 @@ impl ClapQuarantineLedger {
     /// Quarantine a live faulted [`ClapProcessor`] handle inside `ManuallyDrop` (never dropped
     /// or unloaded) while charging its footprint against `MemoryBudget` (`BudgetPool::Clap`).
     ///
-    /// The processor is ALWAYS notified via `on_quarantined()` and ALWAYS pushed into
-    /// `immortal_handles`, even when the `BudgetPool::Clap` reservation fails: dropping a
-    /// faulted plugin handle could unload its DSO beneath still-running plugin worker
-    /// threads. When `quarantine_plugin` fails with `Err(BudgetError)`, the ledger entry is
-    /// still recorded (with the honest requested `footprint_bytes`, but `0` bytes charged to
-    /// `MemoryBudget` / `total_charged_bytes`) so `entries()` tracks every immortal handle
-    /// and the ledger never diverges from `immortal_handles`; `Err(err)` is then returned.
+    /// Every live instance is ALWAYS charged via `budget.try_reserve(BudgetPool::Clap, ..)`,
+    /// even when its `plugin_id` is already quarantined: each immortal handle consumes real
+    /// memory and must be accounted against the `128 MiB` CLAP ceiling. The processor is
+    /// ALWAYS notified via `on_quarantined()` and ALWAYS pushed into `immortal_handles`, even
+    /// when the reservation fails: dropping a faulted plugin handle could unload its DSO
+    /// beneath still-running plugin worker threads. On `Err(BudgetError)`, the existing
+    /// entry's `fault_count` is incremented (or an entry is recorded for a new id with the
+    /// honest requested `footprint_bytes`, but `0` bytes charged to `MemoryBudget` /
+    /// `total_charged_bytes`) so `entries()` tracks every immortal handle and the ledger
+    /// never diverges from `immortal_handles`; `Err(err)` is then returned.
     pub fn quarantine_processor(
         &mut self,
         budget: &MemoryBudget,
@@ -603,17 +606,37 @@ impl ClapQuarantineLedger {
     ) -> Result<(), BudgetError> {
         processor.on_quarantined();
         let id = plugin_id.into();
-        match self.quarantine_plugin(budget, id.clone(), reason, footprint_bytes) {
-            Ok(()) => {
+        match budget.try_reserve(BudgetPool::Clap, footprint_bytes) {
+            Ok(guard) => {
+                // Immortal charge: `ManuallyDrop` intentionally suppresses `BudgetGuard::drop`
+                // so quarantined DSOs stay permanently accounted inside the 128 MiB CLAP cap.
+                let _immortal_charge = ManuallyDrop::new(guard);
+                self.total_charged_bytes = self.total_charged_bytes.saturating_add(footprint_bytes);
+                let existing_idx = self.entries.iter().position(|e| e.plugin_id == id);
+                if let Some(idx) = existing_idx {
+                    let existing = &mut self.entries[idx];
+                    existing.reason = reason;
+                    existing.footprint_bytes =
+                        existing.footprint_bytes.saturating_add(footprint_bytes);
+                    existing.fault_count = existing.fault_count.saturating_add(1);
+                } else {
+                    self.entries.push(ClapQuarantineEntry {
+                        plugin_id: id,
+                        reason,
+                        footprint_bytes,
+                        fault_count: 1,
+                    });
+                }
                 self.immortal_handles.push(ManuallyDrop::new(processor));
                 Ok(())
             }
             Err(err) => {
-                // `quarantine_plugin` only fails for a non-duplicate id (a duplicate returns
-                // `Ok`), so no entry exists for `id` yet: record it now — honestly sized, but
-                // with 0 bytes charged because the reservation failed — so the immortal handle
-                // pushed below is never untracked.
-                if !self.entries.iter().any(|entry| entry.plugin_id == id) {
+                let existing_idx = self.entries.iter().position(|e| e.plugin_id == id);
+                if let Some(idx) = existing_idx {
+                    let existing = &mut self.entries[idx];
+                    existing.reason = reason;
+                    existing.fault_count = existing.fault_count.saturating_add(1);
+                } else {
                     self.entries.push(ClapQuarantineEntry {
                         plugin_id: id,
                         reason,
@@ -987,17 +1010,17 @@ impl ClapSlotRuntime {
         let Some(reason) = self.quarantine_reason else {
             return Ok(false);
         };
-        if let Some(mut proc_box) = self.processor.take() {
-            proc_box.on_quarantined();
-            ledger.quarantine_processor(
+        if let Some(proc_box) = self.processor.take() {
+            let outcome = ledger.quarantine_processor(
                 budget,
                 self.plugin_id.clone(),
                 reason,
                 footprint_bytes,
                 proc_box,
-            )?;
+            );
             self.auto_bypassed = true;
             self.quarantined = true;
+            outcome?;
             Ok(true)
         } else {
             ledger.quarantine_plugin(budget, self.plugin_id.clone(), reason, footprint_bytes)?;
@@ -1974,8 +1997,57 @@ mod convergence_c19_clap_tests {
     use super::*;
     use sp16_core::budget::CLAP_POOL_MAX_BYTES;
     use sp16_core::{BudgetError, BudgetPool, MemoryBudget};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    /// Processor tracking `on_quarantined()` call count and whether it was ever dropped.
+    struct TransferTrackingProcessor {
+        id: String,
+        quarantined_calls: Arc<AtomicUsize>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl TransferTrackingProcessor {
+        fn new(
+            id: impl Into<String>,
+            quarantined_calls: Arc<AtomicUsize>,
+            dropped: Arc<AtomicBool>,
+        ) -> Self {
+            Self {
+                id: id.into(),
+                quarantined_calls,
+                dropped,
+            }
+        }
+    }
+
+    impl ClapProcessor for TransferTrackingProcessor {
+        fn plugin_id(&self) -> &str {
+            &self.id
+        }
+
+        fn kind(&self) -> ClapPluginKind {
+            ClapPluginKind::Effect
+        }
+
+        fn process(
+            &mut self,
+            _left: &mut [f32; BLOCK_FRAMES],
+            _right: &mut [f32; BLOCK_FRAMES],
+            _remote_controls: &[f32; 6],
+        ) {
+        }
+
+        fn on_quarantined(&mut self) {
+            self.quarantined_calls.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for TransferTrackingProcessor {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
 
     /// Drop-tracking processor proving a budget-failed quarantine never drops the handle.
     struct BudgetFailureDropTracker {
@@ -2093,5 +2165,196 @@ mod convergence_c19_clap_tests {
         drop(ledger);
         assert!(quarantined_called.load(Ordering::SeqCst));
         assert!(!dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn quarantine_processor_charges_each_live_instance_and_increments_fault_count() {
+        let budget = MemoryBudget::new();
+        let mut ledger = ClapQuarantineLedger::new();
+
+        assert!(ledger
+            .quarantine_processor(
+                &budget,
+                "org.test.duplicate",
+                ClapQuarantineReason::ConsecutiveOverruns { count: 3 },
+                1_024,
+                Box::new(ClapGainFx::new("org.test.duplicate")),
+            )
+            .is_ok());
+        assert_eq!(ledger.quarantined_count(), 1);
+        assert_eq!(ledger.immortal_handle_count(), 1);
+        assert_eq!(ledger.total_charged_bytes(), 1_024);
+        assert_eq!(budget.used(BudgetPool::Clap), 1_024);
+
+        assert!(ledger
+            .quarantine_processor(
+                &budget,
+                "org.test.duplicate",
+                ClapQuarantineReason::NanInfLimit { events: 5 },
+                2_048,
+                Box::new(ClapGainFx::new("org.test.duplicate")),
+            )
+            .is_ok());
+        assert_eq!(ledger.quarantined_count(), 1);
+        assert_eq!(ledger.immortal_handle_count(), 2);
+        assert_eq!(ledger.total_charged_bytes(), 3_072);
+        assert_eq!(budget.used(BudgetPool::Clap), 3_072);
+        let duplicate_entry = ledger.entry("org.test.duplicate");
+        assert!(matches!(
+            duplicate_entry,
+            Some(entry) if entry.footprint_bytes == 3_072 && entry.fault_count == 2
+        ));
+        assert_eq!(
+            duplicate_entry.map(|entry| entry.reason),
+            Some(ClapQuarantineReason::NanInfLimit { events: 5 })
+        );
+    }
+
+    #[test]
+    fn quarantine_processor_duplicate_pool_exhaustion_never_drops_and_updates_entry() {
+        let budget = MemoryBudget::new();
+        let mut ledger = ClapQuarantineLedger::new();
+        let fill = CLAP_POOL_MAX_BYTES - 1_024;
+        assert!(ledger
+            .quarantine_plugin(
+                &budget,
+                "org.test.fill",
+                ClapQuarantineReason::ProbeCrash,
+                fill,
+            )
+            .is_ok());
+
+        let first_calls = Arc::new(AtomicUsize::new(0));
+        let first_dropped = Arc::new(AtomicBool::new(false));
+        assert!(ledger
+            .quarantine_processor(
+                &budget,
+                "org.test.dup.full",
+                ClapQuarantineReason::ProbeCrash,
+                512,
+                Box::new(TransferTrackingProcessor::new(
+                    "org.test.dup.full",
+                    Arc::clone(&first_calls),
+                    Arc::clone(&first_dropped),
+                )),
+            )
+            .is_ok());
+        assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+        assert!(!first_dropped.load(Ordering::SeqCst));
+
+        let second_calls = Arc::new(AtomicUsize::new(0));
+        let second_dropped = Arc::new(AtomicBool::new(false));
+        let result = ledger.quarantine_processor(
+            &budget,
+            "org.test.dup.full",
+            ClapQuarantineReason::NanInfLimit { events: 5 },
+            2_048,
+            Box::new(TransferTrackingProcessor::new(
+                "org.test.dup.full",
+                Arc::clone(&second_calls),
+                Arc::clone(&second_dropped),
+            )),
+        );
+        assert!(matches!(
+            result,
+            Err(BudgetError::PoolCeilingExceeded {
+                pool: BudgetPool::Clap,
+                ..
+            })
+        ));
+        assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+        assert!(!second_dropped.load(Ordering::SeqCst));
+        assert_eq!(ledger.quarantined_count(), 2);
+        assert_eq!(ledger.immortal_handle_count(), 2);
+        assert_eq!(ledger.total_charged_bytes(), fill + 512);
+        assert_eq!(budget.used(BudgetPool::Clap), fill + 512);
+        let full_entry = ledger.entry("org.test.dup.full");
+        assert!(matches!(
+            full_entry,
+            Some(entry) if entry.footprint_bytes == 512 && entry.fault_count == 2
+        ));
+        assert_eq!(
+            full_entry.map(|entry| entry.reason),
+            Some(ClapQuarantineReason::NanInfLimit { events: 5 })
+        );
+
+        drop(ledger);
+        assert!(!second_dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn transfer_to_quarantine_notifies_once_and_sets_flags_even_on_budget_failure() {
+        let budget = MemoryBudget::new();
+        let mut ledger = ClapQuarantineLedger::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut slot = ClapSlotRuntime::new(Box::new(TransferTrackingProcessor::new(
+            "org.test.transfer.once",
+            Arc::clone(&calls),
+            Arc::clone(&dropped),
+        )));
+        let mut left = [0.25f32; BLOCK_FRAMES];
+        let mut right = [-0.25f32; BLOCK_FRAMES];
+        let outcome =
+            slot.process_block_with_elapsed_us(&mut left, &mut right, CLAP_SINGLE_BLOCK_TIMEOUT_US);
+        assert!(outcome.newly_quarantined);
+        let calls_before_transfer = calls.load(Ordering::SeqCst);
+        assert_eq!(calls_before_transfer, 1);
+        assert_eq!(
+            slot.transfer_to_quarantine(&mut ledger, &budget, 4_096),
+            Ok(true)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), calls_before_transfer + 1);
+        assert!(!dropped.load(Ordering::SeqCst));
+        assert!(slot.is_missing());
+        assert!(slot.is_quarantined());
+        assert!(slot.is_auto_bypassed());
+
+        let full_budget = MemoryBudget::new();
+        let mut full_ledger = ClapQuarantineLedger::new();
+        assert!(full_ledger
+            .quarantine_plugin(
+                &full_budget,
+                "org.test.full",
+                ClapQuarantineReason::ProbeCrash,
+                CLAP_POOL_MAX_BYTES,
+            )
+            .is_ok());
+        let fail_calls = Arc::new(AtomicUsize::new(0));
+        let fail_dropped = Arc::new(AtomicBool::new(false));
+        let mut fail_slot = ClapSlotRuntime::new(Box::new(TransferTrackingProcessor::new(
+            "org.test.transfer.fail",
+            Arc::clone(&fail_calls),
+            Arc::clone(&fail_dropped),
+        )));
+        let fail_outcome = fail_slot.process_block_with_elapsed_us(
+            &mut left,
+            &mut right,
+            CLAP_SINGLE_BLOCK_TIMEOUT_US,
+        );
+        assert!(fail_outcome.newly_quarantined);
+        let fail_calls_before_transfer = fail_calls.load(Ordering::SeqCst);
+        assert_eq!(fail_calls_before_transfer, 1);
+        let transfer_result =
+            fail_slot.transfer_to_quarantine(&mut full_ledger, &full_budget, 4_096);
+        assert!(matches!(
+            transfer_result,
+            Err(BudgetError::PoolCeilingExceeded {
+                pool: BudgetPool::Clap,
+                ..
+            })
+        ));
+        assert_eq!(
+            fail_calls.load(Ordering::SeqCst),
+            fail_calls_before_transfer + 1
+        );
+        assert!(!fail_dropped.load(Ordering::SeqCst));
+        assert!(fail_slot.is_missing());
+        assert!(fail_slot.is_quarantined());
+        assert!(fail_slot.is_auto_bypassed());
+        assert!(full_ledger.is_quarantined("org.test.transfer.fail"));
+        assert_eq!(full_ledger.immortal_handle_count(), 1);
+        assert_eq!(full_ledger.total_charged_bytes(), CLAP_POOL_MAX_BYTES);
+        assert_eq!(full_budget.used(BudgetPool::Clap), CLAP_POOL_MAX_BYTES);
     }
 }

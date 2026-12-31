@@ -118,6 +118,7 @@ esac
 case "${REMOTE_DIR}" in
   *..*) die "--remote-dir must not contain path traversal (..): ${REMOTE_DIR}" ;;
   /|"") die "--remote-dir must not be root (/)" ;;
+  *[!A-Za-z0-9._/@:+-]*) die "--remote-dir contains unsafe characters (allowed: A-Za-z0-9._/@:+-): ${REMOTE_DIR}" ;;
 esac
 if printf '%s\n' "${REMOTE_DIR}" | grep -Eq "${FORBIDDEN_REMOTE_RE}"; then
   die "--remote-dir rejected by ZERO-FLASH guard: ${REMOTE_DIR}"
@@ -299,6 +300,9 @@ if [ "${MODE}" = "bundle" ]; then
     cd '${REMOTE_DIR}'
     if command -v sha256sum >/dev/null 2>&1; then
       sha256sum -c SHA256SUMS.txt
+    else
+      echo 'deploy-sp16-ssh: ERROR: remote sha256sum not found; refusing unverified deploy' >&2
+      exit 1
     fi"
   ssh "${SSH_OPTS[@]}" "${TARGET}" "${REMOTE_COMMIT_CMD}"
 else
@@ -313,6 +317,10 @@ else
         echo 'remote SHA-256 mismatch' >&2
         exit 1
       fi
+    else
+      rm -f '${REMOTE_DIR}/bin/sp16live.tmp'
+      echo 'deploy-sp16-ssh: ERROR: remote sha256sum not found; refusing unverified deploy' >&2
+      exit 1
     fi
     chmod 0755 '${REMOTE_DIR}/bin/sp16live.tmp'
     mv -f '${REMOTE_DIR}/bin/sp16live.tmp' '${REMOTE_DIR}/bin/sp16live'

@@ -112,6 +112,22 @@ case "${PHASE_UPPER}" in
     ;;
 esac
 
+# Enforce strict safe path allowlist, no traversal, and ZERO-FLASH invariants
+# before interpolating SP16_REMOTE_SUITE_DIR into remote SSH commands.
+FORBIDDEN_REMOTE_RE="(/dev/|/sys/|/proc/|boot""0|boot""1|rp""mb|subucom_""spi0\.0|tty""mxc1)"
+case "${REMOTE_SUITE_DIR}" in
+  /*) ;;
+  *) die "SP16_REMOTE_SUITE_DIR must be an absolute path: ${REMOTE_SUITE_DIR}" ;;
+esac
+case "${REMOTE_SUITE_DIR}" in
+  *..*) die "SP16_REMOTE_SUITE_DIR must not contain path traversal (..): ${REMOTE_SUITE_DIR}" ;;
+  /|"") die "SP16_REMOTE_SUITE_DIR must not be root (/)" ;;
+  *[!A-Za-z0-9._/@:+-]*) die "SP16_REMOTE_SUITE_DIR contains unsafe characters (allowed: A-Za-z0-9._/@:+-): ${REMOTE_SUITE_DIR}" ;;
+esac
+if printf '%s\n' "${REMOTE_SUITE_DIR}" | grep -Eq "${FORBIDDEN_REMOTE_RE}"; then
+  die "SP16_REMOTE_SUITE_DIR rejected by ZERO-FLASH guard: ${REMOTE_SUITE_DIR}"
+fi
+
 SUITE_CMD="${SUITE_ENV} ${LAUNCHER} --baremetal-suite ${PHASE_UPPER} --out ${REMOTE_SUITE_DIR}"
 
 if [ "${DRY_RUN}" -eq 1 ]; then

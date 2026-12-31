@@ -310,6 +310,29 @@ fn open_preset_tmp_no_follow_checked(path: &Path) -> Result<File, PresetError> {
     })
 }
 
+#[cfg(unix)]
+fn open_preset_read_no_follow(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(crate::O_NOFOLLOW_FLAG)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_preset_read_no_follow(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().read(true).open(path)
+}
+
+fn open_preset_read_no_follow_checked(path: &Path) -> Result<File, PresetError> {
+    open_preset_read_no_follow(path).map_err(|err| {
+        if crate::is_symlink_loop_error(&err) {
+            PresetError::SymlinkNotAllowed
+        } else {
+            PresetError::from(err)
+        }
+    })
+}
+
 impl PresetStore {
     /// Sanitizes a user preset name into a safe FAT32 filename `<slug>.preset`.
     pub fn safe_filename(preset_name: &str) -> Result<String, PresetError> {
@@ -379,7 +402,7 @@ impl PresetStore {
         if meta.len() > MAX_PRESET_FILE_BYTES as u64 {
             return Err(PresetError::FileTooLarge);
         }
-        let mut file = File::open(path)?;
+        let mut file = open_preset_read_no_follow_checked(path)?;
         let mut buf = Vec::with_capacity((meta.len() as usize).min(65_536));
         let mut chunk = [0u8; 8_192];
         loop {
@@ -1180,6 +1203,56 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c_w1_05_load_preset_uses_o_nofollow() -> Result<(), String> {
+        let dir = temp_dir("c_w1_05_nofollow");
+        let preset = FxPreset::new(
+            "Safe Read",
+            "Bass",
+            FxDescriptorId::STOCK_FILTER,
+            [0.25, 0.5, 0.75, 0.1, 0.9, 0.5],
+        );
+        let saved =
+            PresetStore::save_preset(&dir, &preset).map_err(|err| format!("save preset: {err}"))?;
+        assert!(saved.is_file());
+        match PresetStore::load_preset(&saved) {
+            Ok(loaded) => assert_eq!(loaded, preset),
+            Err(err) => return Err(format!("load valid preset: {err}")),
+        }
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("Link.preset");
+            std::os::unix::fs::symlink(&saved, &link)
+                .map_err(|err| format!("symlink preset: {err}"))?;
+            assert_eq!(
+                PresetStore::load_preset(&link),
+                Err(PresetError::SymlinkNotAllowed)
+            );
+
+            let raw_err = open_preset_read_no_follow(&link);
+            assert!(raw_err.is_err());
+            if let Err(err) = raw_err {
+                assert!(crate::is_symlink_loop_error(&err));
+            }
+            assert!(matches!(
+                open_preset_read_no_follow_checked(&link),
+                Err(PresetError::SymlinkNotAllowed)
+            ));
+            assert!(matches!(
+                open_preset_read_no_follow_checked(&dir.join("missing.preset")),
+                Err(PresetError::Io(ErrorKind::NotFound))
+            ));
+            match open_preset_read_no_follow(&saved) {
+                Ok(file) => drop(file),
+                Err(err) => return Err(format!("open regular preset: {err}")),
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]

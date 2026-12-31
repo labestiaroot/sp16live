@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use sp16_core::RACK_COUNT;
-use sp16_model::AppModel;
+use sp16_model::{AppModel, MASTER_FX_SLOT_COUNT};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PluginScreenState {
@@ -126,7 +126,7 @@ pub struct DeviceMatrixView {
     pub track_slots: [[DeviceSlotSummary; 3]; 16],
     pub rack_slots: [[DeviceSlotSummary; 3]; 16],
     pub send_slots: [[DeviceSlotSummary; 3]; 2],
-    pub master_slots: [DeviceSlotSummary; 3],
+    pub master_slots: [DeviceSlotSummary; MASTER_FX_SLOT_COUNT],
     pub afs_assigned_rack: Option<u8>,
     pub revision: u64,
 }
@@ -177,8 +177,14 @@ impl DeviceMatrixView {
                 };
             }
         }
-        let mut master_slots = [empty; 3];
-        for (s, slot) in project.global_buses().master_fx.iter().enumerate().take(3) {
+        let mut master_slots = [empty; MASTER_FX_SLOT_COUNT];
+        for (s, slot) in project
+            .global_buses()
+            .master_fx
+            .iter()
+            .enumerate()
+            .take(MASTER_FX_SLOT_COUNT)
+        {
             master_slots[s] = DeviceSlotSummary {
                 occupied: slot.descriptor.is_some(),
                 bypassed: slot.bypassed,
@@ -334,6 +340,37 @@ mod tests {
         assert_eq!(dv.revision, 7);
         assert!(dv.afs_assigned_rack.is_none());
         assert!(!dv.track_slots[0][0].occupied);
+    }
+
+    #[test]
+    fn device_matrix_view_populates_all_four_master_fx_slots() {
+        let mut model = AppModel::new();
+        let descriptors = [
+            sp16_model::FxDescriptorId::STOCK_FILTER,
+            sp16_model::FxDescriptorId::STOCK_DELAY,
+            sp16_model::FxDescriptorId::STOCK_REVERB,
+            sp16_model::FxDescriptorId::STUDIO_EQ,
+        ];
+        for (slot, descriptor) in descriptors.iter().enumerate() {
+            model.dispatch(sp16_model::Command::AssignFxSlot {
+                target: sp16_model::FxSlotTarget::Master { slot: slot as u8 },
+                descriptor: *descriptor,
+            });
+        }
+        model.dispatch(sp16_model::Command::SetFxSlotBypass {
+            target: sp16_model::FxSlotTarget::Master { slot: 3 },
+            bypassed: true,
+        });
+        let dv = DeviceMatrixView::from_project(&model, 0, 11);
+        assert_eq!(dv.master_slots.len(), MASTER_FX_SLOT_COUNT);
+        for slot in &dv.master_slots {
+            assert!(slot.occupied);
+            assert!(!slot.is_clap);
+            assert!(!slot.has_sidechain);
+        }
+        assert!(!dv.master_slots[0].bypassed);
+        assert!(!dv.master_slots[2].bypassed);
+        assert!(dv.master_slots[3].bypassed);
     }
 
     #[test]

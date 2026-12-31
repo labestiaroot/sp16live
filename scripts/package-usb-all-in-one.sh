@@ -172,6 +172,45 @@ find_newkernel_artifact_run_id() {
   return 1
 }
 
+validate_safe_zip_members() {
+  local archive_path="$1"
+  local dest_root="$2"
+  python3 - "${archive_path}" "${dest_root}" <<'PY'
+from __future__ import annotations
+
+import pathlib
+import stat
+import sys
+import zipfile
+
+archive_path = pathlib.Path(sys.argv[1])
+dest_root = pathlib.Path(sys.argv[2]).resolve()
+
+
+def validate_member_path(member_name: str) -> pathlib.Path:
+    if "\x00" in member_name:
+        raise SystemExit(f"package-usb-all-in-one: refused NUL byte in archive member: {member_name!r}")
+    norm = member_name.replace("\\", "/")
+    if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
+        raise SystemExit(f"package-usb-all-in-one: refused absolute archive member path: {member_name}")
+    parts = [p for p in norm.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts):
+        raise SystemExit(f"package-usb-all-in-one: refused traversal archive member path: {member_name}")
+    target = (dest_root / pathlib.Path(*parts)).resolve() if parts else dest_root
+    if target != dest_root and dest_root not in target.parents:
+        raise SystemExit(f"package-usb-all-in-one: refused archive member escaping extraction root: {member_name}")
+    return target
+
+
+with zipfile.ZipFile(archive_path, "r") as zf:
+    for info in zf.infolist():
+        mode = (info.external_attr >> 16) & 0xFFFF
+        if stat.S_ISLNK(mode):
+            raise SystemExit(f"package-usb-all-in-one: refused symlink in zip archive: {info.filename}")
+        validate_member_path(info.filename)
+PY
+}
+
 download_newkernel_artifact() {
   local artifact_name="$1"
   local dest_dir="$2"
@@ -202,7 +241,9 @@ download_newkernel_artifact() {
   for url in "${urls[@]}"; do
     rm -f "${zip_tmp}"
     echo "package-usb-all-in-one: downloading ${url}..."
-    if curl -fsSL "${CURL_OPTS[@]}" -o "${zip_tmp}" "${url}" && unzip -tqq "${zip_tmp}" >/dev/null 2>&1; then
+    if curl -fsSL "${CURL_OPTS[@]}" -o "${zip_tmp}" "${url}" \
+      && unzip -tqq "${zip_tmp}" >/dev/null 2>&1 \
+      && validate_safe_zip_members "${zip_tmp}" "${dest_dir}"; then
       unzip -q -o "${zip_tmp}" -d "${dest_dir}"
       return 0
     fi
