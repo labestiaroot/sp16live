@@ -557,6 +557,7 @@ pub struct SyncGuard {
     window_packets: u16,
     master_mode: MasterSelectMode,
     allow_all_players: bool,
+    master_device_num: u8,
     peer_expiry_us: u64,
 }
 
@@ -582,6 +583,7 @@ impl SyncGuard {
             window_packets: 0,
             master_mode: MasterSelectMode::Auto,
             allow_all_players: true,
+            master_device_num: 1,
             peer_expiry_us: 5_000_000,
         }
     }
@@ -619,6 +621,23 @@ impl SyncGuard {
     #[inline]
     pub fn set_master_select_mode(&mut self, mode: MasterSelectMode) {
         self.master_mode = mode;
+        if let MasterSelectMode::Player(p) = mode {
+            if p != 0 {
+                self.master_device_num = p;
+            }
+        }
+    }
+
+    #[inline]
+    pub const fn master_device_num(&self) -> u8 {
+        self.master_device_num
+    }
+
+    #[inline]
+    pub fn set_master_device_num(&mut self, device_num: u8) {
+        if device_num != 0 {
+            self.master_device_num = device_num;
+        }
     }
 
     #[inline]
@@ -652,15 +671,15 @@ impl SyncGuard {
 
     /// B3-18: whether this packet source is allowed by master selection policy.
     pub fn allows_source(&self, device_num: u8) -> bool {
-        if !self.allow_all_players {
-            return match self.master_mode {
-                MasterSelectMode::Auto => true,
-                MasterSelectMode::Player(p) => p == device_num,
-            };
-        }
         match self.master_mode {
-            MasterSelectMode::Auto => true,
             MasterSelectMode::Player(p) => p == device_num,
+            MasterSelectMode::Auto => {
+                if self.allow_all_players {
+                    true
+                } else {
+                    device_num == self.master_device_num
+                }
+            }
         }
     }
 
@@ -1081,5 +1100,41 @@ mod tests {
             Err(SyncGuardError::FloodRateExceeded)
         );
         assert_eq!(flood_guard.check_packet_rate(15_000), Ok(()));
+    }
+
+    #[test]
+    fn sync_guard_allow_all_players_false_enforces_master_only_admission() {
+        let mut guard = SyncGuard::new(12_000);
+        assert!(guard.allow_all_players());
+        assert_eq!(guard.master_device_num(), 1);
+        assert!(guard.allows_source(1));
+        assert!(guard.allows_source(2));
+        assert!(guard.allows_source(99));
+
+        guard.set_allow_all_players(false);
+        assert!(!guard.allow_all_players());
+        assert!(guard.allows_source(1));
+        assert!(!guard.allows_source(2));
+        assert!(!guard.allows_source(99));
+
+        guard.set_master_device_num(3);
+        assert_eq!(guard.master_device_num(), 3);
+        assert!(!guard.allows_source(1));
+        assert!(guard.allows_source(3));
+        guard.set_master_device_num(0);
+        assert_eq!(guard.master_device_num(), 3);
+
+        guard.set_master_select_mode(MasterSelectMode::Player(4));
+        assert_eq!(guard.master_device_num(), 4);
+        assert!(guard.allows_source(4));
+        assert!(!guard.allows_source(3));
+        guard.set_master_select_mode(MasterSelectMode::Auto);
+        assert!(guard.allows_source(4));
+        assert!(!guard.allows_source(1));
+
+        guard.set_allow_all_players(true);
+        assert!(guard.allows_source(1));
+        assert!(guard.allows_source(2));
+        assert!(guard.allows_source(99));
     }
 }

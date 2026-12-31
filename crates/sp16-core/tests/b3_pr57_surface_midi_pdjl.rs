@@ -547,13 +547,27 @@ fn prodjlink_master_select_mode_and_peer_expiry() {
     guard.set_allow_all_players(false);
     assert!(!guard.allow_all_players());
 
-    // With allow_all_players=false and Auto mode, still allows all
+    // C19 (B1-03): allow_all_players=false in Auto genuinely restricts
+    // non-master sources (default master_device_num = 1; Player(3) above
+    // moved it to 3, so reset it to the default master before switching)
+    guard.set_master_device_num(1);
     guard.set_master_select_mode(MasterSelectMode::Auto);
     assert!(
         guard.allows_source(1),
-        "Auto mode should allow all when allow_all_players=false"
+        "Auto mode with allow_all_players=false should allow master (default 1)"
     );
-    assert!(guard.allows_source(99));
+    assert!(
+        !guard.allows_source(99),
+        "Auto mode with allow_all_players=false should restrict non-master sources"
+    );
+
+    // allow_all_players=true in Auto allows any source again
+    guard.set_allow_all_players(true);
+    assert!(
+        guard.allows_source(99),
+        "Auto mode with allow_all_players=true should allow any source"
+    );
+    guard.set_allow_all_players(false);
 
     // Test peer expiry - use values where last_seen < now to avoid overflow in test code
     let now = 1_000_000_000u64;

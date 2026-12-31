@@ -512,6 +512,7 @@ pub struct VoiceSlot {
     pub disk_stream_loop: bool,
     pub stream_frame_pos: usize,
     pub stream_end_frame: usize,
+    pub streamer_id: usize,
     pub last_out_l: f32,
     pub last_out_r: f32,
     /// Remaining samples of the real 16-sample fast fade-out amp ramp (0 = inactive).
@@ -539,6 +540,7 @@ impl VoiceSlot {
             disk_stream_loop: false,
             stream_frame_pos: 0,
             stream_end_frame: 0,
+            streamer_id: 0,
             last_out_l: 0.0,
             last_out_r: 0.0,
             fade_out_16_rem: 0,
@@ -1398,6 +1400,29 @@ impl GlobalVoicePool {
         target_idx
     }
 
+    /// Cut any other active voice currently owning the same `Arc<DiskStreamer>` so two voices
+    /// can never concurrently split/consume a single SPSC `StreamRing`. The earlier voice is
+    /// parked as a clickless 16-sample ramp tail and fully stopped before the new rearm.
+    fn cut_shared_streamer_voices(&mut self, keep_idx: usize, streamer_id: usize) {
+        for i in 0..GLOBAL_VOICE_COUNT {
+            if i == keep_idx {
+                continue;
+            }
+            let referenced = self.voices[i].streamer_id == streamer_id && self.voices[i].active;
+            if !referenced {
+                continue;
+            }
+            let displaced = self.voices[i];
+            self.park_stolen_voice(&displaced);
+            self.voices[i].streaming_from_disk = false;
+            self.voices[i].streamer_id = 0;
+            self.voices[i].active = false;
+            self.voices[i].sampler.stop();
+            self.voices[i].env.reset();
+            self.voices[i].fade_out_16_rem = 0;
+        }
+    }
+
     #[inline]
     fn park_stolen_voice(&mut self, slot: &VoiceSlot) {
         if slot.is_idle() {
@@ -1607,20 +1632,23 @@ impl GlobalVoicePool {
         let mut stream_frame_pos = end_f;
         let mut stream_end_frame = end_f;
         let mut disk_stream_loop = false;
+        let mut streamer_id = 0usize;
 
         if let Some(streamer) = disk_streamer {
             if end_f > head_len || start_f >= head_len {
+                streamer_id = Arc::as_ptr(streamer) as usize;
+                self.cut_shared_streamer_voices(idx, streamer_id);
                 disk_stream_loop = is_loop;
                 stream_end_frame = end_f;
                 if start_f >= head_len {
                     streaming_from_disk = true;
                     stream_frame_pos = start_f;
-                    streamer.rearm_for_voice_rt(start_f, is_loop);
+                    streamer.rearm_for_voice_rt_region(start_f, is_loop, loop_start_f, end_f);
                 } else {
                     // Play RAM head `start_f..head_len` with 0 ms latency while Core 1 prefills
                     // `head_len..end_f` into the consumer-acked StreamRing!
                     stream_frame_pos = head_len;
-                    streamer.rearm_for_voice_rt(head_len, is_loop);
+                    streamer.rearm_for_voice_rt_region(head_len, is_loop, loop_start_f, end_f);
                 }
             }
         }
@@ -1692,6 +1720,7 @@ impl GlobalVoicePool {
         slot.disk_stream_loop = disk_stream_loop;
         slot.stream_frame_pos = stream_frame_pos;
         slot.stream_end_frame = stream_end_frame;
+        slot.streamer_id = streamer_id;
         slot.last_out_l = 0.0;
         slot.last_out_r = 0.0;
         slot.fade_out_16_rem = 0;
@@ -2051,5 +2080,120 @@ mod wave3_audit_tests {
         let (gain, done) = slot.next_fade_gain();
         assert!(gain.abs() < 1e-6);
         assert!(done);
+    }
+}
+
+#[cfg(test)]
+mod convergence_c19_voice_tests {
+    use super::*;
+    use crate::disk_streamer::{DiskStreamSource, DiskStreamer};
+    use sp16_dsp::{AhdsrParams, PlaybackMode, SamplerQuality, SvfMode};
+
+    fn make_region_params(
+        track: TrackId,
+        sample_len: usize,
+        mode: PlaybackMode,
+        region: SliceRegion,
+    ) -> VoiceRegionTriggerParams {
+        VoiceRegionTriggerParams {
+            base: VoiceTriggerParams {
+                rack: RackId::ZERO,
+                track,
+                sample_slot: 0,
+                sample_len,
+                playback_mode: mode,
+                velocity: 1.0,
+                pitch_semitones: 0.0,
+                fine_cents: 0.0,
+                choke_group: 0,
+                env_params: AhdsrParams::new(0, 0, 0, 1.0, 4096),
+                filter_mode: SvfMode::LowPass,
+                filter_cutoff_hz: 20_000.0,
+                filter_resonance: 0.0,
+                sample_offset: 0,
+            },
+            region,
+            quality: SamplerQuality::Hermite4,
+            stretch_mode: StretchMode::Off,
+            time_stretch_ratio: 1.0,
+            midi_note: 60,
+        }
+    }
+
+    #[test]
+    fn shared_disk_streamer_cuts_earlier_active_voice_before_rearm() -> Result<(), String> {
+        let total = 2048usize;
+        let head = vec![0.25f32; 128];
+        let left: Arc<[f32]> = vec![0.3f32; total].into();
+        let right: Arc<[f32]> = vec![-0.3f32; total].into();
+        let streamer = Arc::new(
+            DiskStreamer::spawn(DiskStreamSource::MemoryStereo { left, right }, 512)
+                .map_err(|e| format!("spawn streamer: {e:?}"))?,
+        );
+        let sample = SampleBuffer::from_mono(&head).with_disk_streamer(Arc::clone(&streamer));
+        let mut bank = SampleBank::new();
+        assert!(bank.insert(0, sample.clone()));
+
+        let t0 = TrackId::from_const(0);
+        let t1 = TrackId::from_const(1);
+        let mut pool = GlobalVoicePool::new();
+
+        let a = pool.trigger_voice_with_sample(
+            make_region_params(t0, total, PlaybackMode::Loop, SliceRegion::new(0, total, 0)),
+            &sample,
+            |_, _| false,
+        );
+        assert!(pool.voice(a.voice_index).is_some_and(|v| v.active));
+        let key = Arc::as_ptr(&streamer) as usize;
+        assert_eq!(pool.voice(a.voice_index).map(|v| v.streamer_id), Some(key));
+
+        let b = pool.trigger_voice_with_sample(
+            make_region_params(
+                t1,
+                total,
+                PlaybackMode::Loop,
+                SliceRegion::new(256, total, 256),
+            ),
+            &sample,
+            |_, _| false,
+        );
+        assert!(pool
+            .voice(a.voice_index)
+            .is_some_and(|v| !v.active && !v.streaming_from_disk && v.streamer_id == 0));
+        assert!(pool
+            .voice(b.voice_index)
+            .is_some_and(|v| v.active && v.streaming_from_disk && v.streamer_id == key));
+
+        // A second, distinct DiskStreamer does not cut voice B.
+        let left2: Arc<[f32]> = vec![0.1f32; total].into();
+        let right2: Arc<[f32]> = vec![-0.1f32; total].into();
+        let streamer2 = DiskStreamer::spawn(
+            DiskStreamSource::MemoryStereo {
+                left: left2,
+                right: right2,
+            },
+            512,
+        )
+        .map_err(|e| format!("spawn second streamer: {e:?}"))?;
+        let sample2 = SampleBuffer::from_mono(&head).with_disk_streamer(Arc::new(streamer2));
+        assert!(bank.insert(1, sample2.clone()));
+        let mut params_c = make_region_params(
+            TrackId::from_const(2),
+            total,
+            PlaybackMode::Loop,
+            SliceRegion::new(128, total, 128),
+        );
+        params_c.base.sample_slot = 1;
+        let c = pool.trigger_voice_with_sample(params_c, &sample2, |_, _| false);
+        assert!(pool.voice(b.voice_index).is_some_and(|v| v.active));
+        assert!(pool
+            .voice(c.voice_index)
+            .is_some_and(|v| v.active && v.streaming_from_disk));
+
+        streamer.stop();
+        if let Some(s2) = bank.get(1).and_then(SampleBuffer::disk_streamer) {
+            s2.stop();
+        }
+        Ok(())
     }
 }
