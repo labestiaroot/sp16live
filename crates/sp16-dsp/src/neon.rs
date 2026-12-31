@@ -1,0 +1,99 @@
+use super::{mix_add_gain, mix_fade_stereo, F32_EXP_MASK};
+
+fn is_clean_finite(x: f32) -> bool {
+    let bits = x.to_bits();
+    let exp = bits & F32_EXP_MASK;
+    if exp == F32_EXP_MASK {
+        return false;
+    }
+    if exp == 0 && (bits & 0x007F_FFFF) != 0 {
+        return false;
+    }
+    true
+}
+
+fn assert_all_clean(buf: &[f32]) {
+    for &sample in buf {
+        assert!(
+            is_clean_finite(sample),
+            "dirty sample bits: {:#010x}",
+            sample.to_bits()
+        );
+    }
+}
+
+#[test]
+fn mix_add_gain_scrubs_dirty_dst_and_src_to_finite_non_subnormal() {
+    let dirty = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::from_bits(0x0000_0001),
+        f32::from_bits(0x8000_0001),
+        f32::from_bits(0x007F_FFFF),
+        f32::MAX,
+        0.5,
+        -0.25,
+    ];
+    let mut dst = dirty;
+    let src = dirty;
+
+    mix_add_gain(&mut dst, &src, 1.0);
+    assert_all_clean(&dst);
+
+    mix_add_gain(&mut dst, &src, f32::NAN);
+    assert_all_clean(&dst);
+    mix_add_gain(&mut dst, &src, f32::INFINITY);
+    assert_all_clean(&dst);
+    mix_add_gain(&mut dst, &src, f32::from_bits(0x0000_0001));
+    assert_all_clean(&dst);
+}
+
+#[test]
+fn mix_fade_stereo_scrubs_dirty_stereo_inputs_to_finite_non_subnormal() {
+    let dirty = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::from_bits(0x0000_0001),
+        f32::from_bits(0x8000_0001),
+        f32::from_bits(0x007F_FFFF),
+        f32::MAX,
+        -f32::MAX,
+        0.25,
+    ];
+    let mut dst_l = dirty;
+    let mut dst_r = dirty;
+    let src_l = dirty;
+    let src_r = dirty;
+
+    mix_fade_stereo(&mut dst_l, &mut dst_r, &src_l, &src_r, 1.0, -1.0);
+    assert_all_clean(&dst_l);
+    assert_all_clean(&dst_r);
+
+    mix_fade_stereo(&mut dst_l, &mut dst_r, &src_l, &src_r, f32::NAN, f32::NAN);
+    assert_all_clean(&dst_l);
+    assert_all_clean(&dst_r);
+
+    mix_fade_stereo(
+        &mut dst_l,
+        &mut dst_r,
+        &src_l,
+        &src_r,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+    );
+    assert_all_clean(&dst_l);
+    assert_all_clean(&dst_r);
+
+    mix_fade_stereo(
+        &mut dst_l,
+        &mut dst_r,
+        &src_l,
+        &src_r,
+        f32::from_bits(0x0000_0001),
+        f32::from_bits(0x8000_0001),
+    );
+    assert_all_clean(&dst_l);
+    assert_all_clean(&dst_r);
+}

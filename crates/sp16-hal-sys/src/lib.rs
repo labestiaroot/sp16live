@@ -1158,14 +1158,6 @@ impl Gc320Blitter {
         let (rc, ctx) = ffi::gc320_open(mask_way, whole_step);
         match rc {
             0 => Ok(Self { ctx, closed: false }),
-            -22 => {
-                let _ = ctx;
-                Err(HalStatus::InvalidArg)
-            }
-            -19 => {
-                let _ = ctx;
-                Err(HalStatus::Unsupported)
-            }
             other => {
                 let _ = ctx;
                 Err(HalStatus::from_raw(other))
@@ -1212,12 +1204,12 @@ impl Gc320Blitter {
         self.ctx.jobs_submitted
     }
 
-    /// Jobs proven counter (saturated to 1024).
+    /// Jobs proven counter (saturated at `u32::MAX`).
     pub fn jobs_proven(&self) -> u32 {
         self.ctx.jobs_proven
     }
 
-    /// Hung/error counter (saturated to 1024).
+    /// Hung/error counter (saturated at `u32::MAX`).
     pub fn hung_errors(&self) -> u32 {
         self.ctx.hung_errors
     }
@@ -1593,6 +1585,60 @@ mod tests {
 
         let _ = std::fs::remove_file(&symlink_dir);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn write_next_target_recovers_stale_regular_tmp_file() {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(std::format!("sp16_hal_stale_tmp_{pid}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+
+        let target_path = dir.join("sp16-next");
+        let tmp_path = dir.join("sp16-next.tmp");
+        assert!(std::fs::write(&tmp_path, "stale-partial").is_ok());
+
+        let path_str = target_path.to_string_lossy().into_owned();
+        assert_eq!(write_next_target(&path_str, "poweroff"), Ok(()));
+        assert!(!tmp_path.exists());
+        assert!(matches!(
+            std::fs::read_to_string(&target_path).as_deref(),
+            Ok("poweroff\n")
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_next_target_rejects_symlink_tmp_file() {
+        use std::os::unix::fs::symlink;
+
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(std::format!("sp16_hal_symlink_tmp_{pid}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+
+        let target_path = dir.join("sp16-next");
+        let tmp_path = dir.join("sp16-next.tmp");
+        let victim_path = dir.join("victim");
+        assert!(std::fs::write(&victim_path, "sentinel").is_ok());
+        assert!(symlink(&victim_path, &tmp_path).is_ok());
+
+        let path_str = target_path.to_string_lossy().into_owned();
+        assert_eq!(
+            write_next_target(&path_str, "menu"),
+            Err(HalStatus::SysError)
+        );
+        assert!(!target_path.exists());
+        assert!(matches!(
+            std::fs::read_to_string(&victim_path).as_deref(),
+            Ok("sentinel")
+        ));
+        assert!(std::fs::symlink_metadata(&tmp_path).is_ok());
+
+        let _ = std::fs::remove_file(&tmp_path);
+        let _ = std::fs::remove_file(&victim_path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2352,6 +2398,90 @@ mod tests {
             Gc320Blitter::open(3, 0),
             Err(HalStatus::InvalidArg)
         ));
+    }
+
+    #[test]
+    fn gc320_returns_canonical_invalid_arg_and_sys_error_statuses() {
+        assert_eq!(Gc320Blitter::open(3, 0).err(), Some(HalStatus::InvalidArg));
+        assert_eq!(Gc320Blitter::open(0, 2).err(), Some(HalStatus::InvalidArg));
+        assert_eq!(
+            gc320_validate_surface_geometry(801, 480, 1600, 2),
+            Err(HalStatus::InvalidArg)
+        );
+        assert_eq!(gc320_validate_surface_geometry(800, 480, 3200, 4), Ok(()));
+
+        let mut blitter = Gc320Blitter {
+            ctx: ffi::Sp16Gc320Ctx {
+                drm_fd: 100000,
+                gpu_model: 0x320,
+                mask_way: 0,
+                whole_step: 0,
+                _pad: [0; 2],
+                jobs_submitted: 0,
+                jobs_proven: 0,
+                hung_errors: 0,
+                available: true,
+                _pad2: [0; 3],
+            },
+            closed: false,
+        };
+        assert_eq!(blitter.set_calibration(3, 0), Err(HalStatus::InvalidArg));
+        let proof_result = blitter.record_job_proof(1, 2);
+        assert_eq!(proof_result, Err(HalStatus::SysError));
+        assert_ne!(proof_result, Err(HalStatus::Timeout));
+        assert_eq!(blitter.hung_errors(), 1);
+        drop(blitter);
+
+        let mut unavailable = Gc320Blitter {
+            ctx: ffi::Sp16Gc320Ctx {
+                drm_fd: -1,
+                gpu_model: 0x320,
+                mask_way: 0,
+                whole_step: 0,
+                _pad: [0; 2],
+                jobs_submitted: 0,
+                jobs_proven: 0,
+                hung_errors: 0,
+                available: true,
+                _pad2: [0; 3],
+            },
+            closed: false,
+        };
+        assert_eq!(
+            unavailable.record_job_proof(1, 1),
+            Err(HalStatus::Unsupported)
+        );
+        drop(unavailable);
+    }
+
+    #[test]
+    fn gc320_job_proof_counters_saturate_at_u32_max() {
+        let mut blitter = Gc320Blitter {
+            ctx: ffi::Sp16Gc320Ctx {
+                drm_fd: 100000,
+                gpu_model: 0x320,
+                mask_way: 0,
+                whole_step: 0,
+                _pad: [0; 2],
+                jobs_submitted: 0,
+                jobs_proven: u32::MAX,
+                hung_errors: u32::MAX,
+                available: true,
+                _pad2: [0; 3],
+            },
+            closed: false,
+        };
+
+        assert_eq!(blitter.record_job_proof(7, 7), Ok(()));
+        assert_eq!(blitter.jobs_proven(), u32::MAX);
+        assert_eq!(blitter.jobs_submitted(), 1);
+
+        assert_eq!(blitter.record_job_proof(8, 9), Err(HalStatus::SysError));
+        assert_eq!(blitter.hung_errors(), u32::MAX);
+        assert_eq!(blitter.jobs_proven(), u32::MAX);
+        assert_eq!(blitter.jobs_submitted(), 2);
+
+        drop(blitter);
     }
 
     #[test]

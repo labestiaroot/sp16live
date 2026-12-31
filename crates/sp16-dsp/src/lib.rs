@@ -10,6 +10,8 @@ pub mod fx_visual;
 pub mod lfo;
 pub mod math;
 pub mod mod_matrix;
+#[cfg(test)]
+mod neon;
 mod neon_ffi;
 pub mod prophet6;
 pub mod sampler;

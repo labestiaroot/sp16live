@@ -27,6 +27,21 @@ static inline float sp16_mix_scrub_scalar(float x)
     return x;
 }
 
+#if defined(__ARM_NEON)
+static inline float32x4_t sp16_mix_scrub_f32x4(float32x4_t vx)
+{
+    const uint32x4_t v_exp_mask = vdupq_n_u32(SP16_NEON_F32_EXP_MASK);
+    const uint32x4_t v_zero_u32 = vdupq_n_u32(0u);
+    const uint32x4_t vbits = vreinterpretq_u32_f32(vx);
+    const uint32x4_t vexp = vandq_u32(vbits, v_exp_mask);
+    const uint32x4_t vbad = vorrq_u32(
+        vceqq_u32(vexp, v_exp_mask),
+        vceqq_u32(vexp, v_zero_u32)
+    );
+    return vreinterpretq_f32_u32(vbicq_u32(vbits, vbad));
+}
+#endif
+
 static inline float sp16_soft_clip_scalar(float x)
 {
     if (x >= 3.0f) {
@@ -54,15 +69,17 @@ void sp16_neon_mix_add_gain_f32(float *dst, const float *src, size_t len, float 
 
 #if defined(__ARM_NEON)
     for (; i + 4u <= len; i += 4u) {
-        const float32x4_t vd = vld1q_f32(dst + i);
-        const float32x4_t vs = vld1q_f32(src + i);
-        const float32x4_t vout = vaddq_f32(vd, vmulq_n_f32(vs, g));
+        const float32x4_t vd = sp16_mix_scrub_f32x4(vld1q_f32(dst + i));
+        const float32x4_t vs = sp16_mix_scrub_f32x4(vld1q_f32(src + i));
+        const float32x4_t vout = sp16_mix_scrub_f32x4(vaddq_f32(vd, vmulq_n_f32(vs, g)));
         vst1q_f32(dst + i, vout);
     }
 #endif
 
     for (; i < len; ++i) {
-        dst[i] = dst[i] + (src[i] * g);
+        const float d = sp16_mix_scrub_scalar(dst[i]);
+        const float s = sp16_mix_scrub_scalar(src[i]);
+        dst[i] = sp16_mix_scrub_scalar(d + (s * g));
     }
 }
 
@@ -82,7 +99,9 @@ void sp16_neon_mix_fade_stereo_f32(
 
     const float g0 = sp16_mix_scrub_scalar(gain_start);
     const float g1 = sp16_mix_scrub_scalar(gain_end);
-    const float step = (frames > 1u) ? ((g1 - g0) / (float)(frames - 1u)) : 0.0f;
+    const float step = (frames > 1u)
+        ? sp16_mix_scrub_scalar((g1 - g0) / (float)(frames - 1u))
+        : 0.0f;
     size_t i = 0u;
 
 #if defined(__ARM_NEON)
@@ -97,22 +116,27 @@ void sp16_neon_mix_fade_stereo_f32(
         const float32x4_t vstep4 = vdupq_n_f32(4.0f * step);
 
         for (; i + 4u <= frames; i += 4u) {
-            const float32x4_t vdl = vld1q_f32(dst_l + i);
-            const float32x4_t vdr = vld1q_f32(dst_r + i);
-            const float32x4_t vsl = vld1q_f32(src_l + i);
-            const float32x4_t vsr = vld1q_f32(src_r + i);
+            const float32x4_t vdl = sp16_mix_scrub_f32x4(vld1q_f32(dst_l + i));
+            const float32x4_t vdr = sp16_mix_scrub_f32x4(vld1q_f32(dst_r + i));
+            const float32x4_t vsl = sp16_mix_scrub_f32x4(vld1q_f32(src_l + i));
+            const float32x4_t vsr = sp16_mix_scrub_f32x4(vld1q_f32(src_r + i));
+            const float32x4_t vgc = sp16_mix_scrub_f32x4(vg);
 
-            vst1q_f32(dst_l + i, vaddq_f32(vdl, vmulq_f32(vsl, vg)));
-            vst1q_f32(dst_r + i, vaddq_f32(vdr, vmulq_f32(vsr, vg)));
+            vst1q_f32(dst_l + i, sp16_mix_scrub_f32x4(vaddq_f32(vdl, vmulq_f32(vsl, vgc))));
+            vst1q_f32(dst_r + i, sp16_mix_scrub_f32x4(vaddq_f32(vdr, vmulq_f32(vsr, vgc))));
             vg = vaddq_f32(vg, vstep4);
         }
     }
 #endif
 
     for (; i < frames; ++i) {
-        const float g = g0 + ((float)i * step);
-        dst_l[i] = dst_l[i] + (src_l[i] * g);
-        dst_r[i] = dst_r[i] + (src_r[i] * g);
+        const float g = sp16_mix_scrub_scalar(g0 + ((float)i * step));
+        const float dl = sp16_mix_scrub_scalar(dst_l[i]);
+        const float dr = sp16_mix_scrub_scalar(dst_r[i]);
+        const float sl = sp16_mix_scrub_scalar(src_l[i]);
+        const float sr = sp16_mix_scrub_scalar(src_r[i]);
+        dst_l[i] = sp16_mix_scrub_scalar(dl + (sl * g));
+        dst_r[i] = sp16_mix_scrub_scalar(dr + (sr * g));
     }
 }
 

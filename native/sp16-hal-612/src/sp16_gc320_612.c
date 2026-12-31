@@ -250,11 +250,11 @@ int sp16_gc320_open(sp16_gc320_ctx_t *ctx, uint8_t mask_way, uint8_t whole_step)
     size_t i;
 
     if (!sp16_gc320_is_valid_ctx(ctx)) {
-        return -EINVAL;
+        return SP16_HAL_ERR_INVALID_ARG;
     }
     if (mask_way > 2u || whole_step > 1u) {
         sp16_gc320_reset_ctx(ctx);
-        return -EINVAL;
+        return SP16_HAL_ERR_INVALID_ARG;
     }
 
     sp16_gc320_reset_ctx(ctx);
@@ -283,7 +283,7 @@ int sp16_gc320_open(sp16_gc320_ctx_t *ctx, uint8_t mask_way, uint8_t whole_step)
     }
 
     sp16_gc320_reset_ctx(ctx);
-    return -ENODEV;
+    return SP16_HAL_ERR_UNSUPPORTED;
 }
 
 void sp16_gc320_close(sp16_gc320_ctx_t *ctx)
@@ -300,10 +300,10 @@ void sp16_gc320_close(sp16_gc320_ctx_t *ctx)
 int sp16_gc320_set_calibration(sp16_gc320_ctx_t *ctx, uint8_t mask_way, uint8_t whole_step)
 {
     if (!sp16_gc320_is_valid_ctx(ctx)) {
-        return -EINVAL;
+        return SP16_HAL_ERR_INVALID_ARG;
     }
     if (mask_way > 2u || whole_step > 1u) {
-        return -EINVAL;
+        return SP16_HAL_ERR_INVALID_ARG;
     }
     ctx->mask_way = mask_way;
     ctx->whole_step = whole_step;
@@ -316,21 +316,21 @@ int sp16_gc320_validate_surface_geometry(uint32_t width, uint32_t height, uint32
     uint32_t align;
 
     if (width == 0u || width > SP16_GC320_MAX_DIM || (width % 8u) != 0u) {
-        return -EINVAL;
+        return SP16_HAL_ERR_INVALID_ARG;
     }
     if (height == 0u || height > SP16_GC320_MAX_DIM) {
-        return -EINVAL;
+        return SP16_HAL_ERR_INVALID_ARG;
     }
     if (bpp != 2u && bpp != 4u) {
-        return -EINVAL;
+        return SP16_HAL_ERR_INVALID_ARG;
     }
     min_stride = width * (uint32_t)bpp;
     if (stride < min_stride) {
-        return -EINVAL;
+        return SP16_HAL_ERR_INVALID_ARG;
     }
     align = 8u * (uint32_t)bpp;
     if (align == 0u || (stride % align) != 0u) {
-        return -EINVAL;
+        return SP16_HAL_ERR_INVALID_ARG;
     }
     return 0;
 }
@@ -338,18 +338,22 @@ int sp16_gc320_validate_surface_geometry(uint32_t width, uint32_t height, uint32
 int sp16_gc320_record_job_proof(sp16_gc320_ctx_t *ctx, uint32_t submitted_seq, uint32_t observed_seq)
 {
     if (!sp16_gc320_is_valid_ctx(ctx)) {
-        return -EINVAL;
+        return SP16_HAL_ERR_INVALID_ARG;
     }
     if (!ctx->available || ctx->drm_fd < 0) {
-        return -ENODEV;
+        return SP16_HAL_ERR_UNSUPPORTED;
     }
 
     ctx->jobs_submitted++;
     if (observed_seq != submitted_seq) {
-        ctx->hung_errors++;
-        return -EIO;
+        if (ctx->hung_errors < UINT32_MAX) {
+            ctx->hung_errors++;
+        }
+        return SP16_HAL_ERR_SYS;
     }
 
-    ctx->jobs_proven++;
+    if (ctx->jobs_proven < UINT32_MAX) {
+        ctx->jobs_proven++;
+    }
     return 0;
 }
