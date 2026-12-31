@@ -128,6 +128,32 @@ if printf '%s\n' "${REMOTE_SUITE_DIR}" | grep -Eq "${FORBIDDEN_REMOTE_RE}"; then
   die "SP16_REMOTE_SUITE_DIR rejected by ZERO-FLASH guard: ${REMOTE_SUITE_DIR}"
 fi
 
+# Validate LAUNCHER (SP16_LAUNCHER) with strict absolute-path allowlist + ZERO-FLASH guard.
+case "${LAUNCHER}" in
+  /*) ;;
+  *) die "SP16_LAUNCHER must be an absolute path: ${LAUNCHER}" ;;
+esac
+case "${LAUNCHER}" in
+  *..*) die "SP16_LAUNCHER must not contain path traversal (..): ${LAUNCHER}" ;;
+  /|"") die "SP16_LAUNCHER must not be root (/)" ;;
+  *[!A-Za-z0-9._/@:+-]*) die "SP16_LAUNCHER contains unsafe characters (allowed: A-Za-z0-9._/@:+-): ${LAUNCHER}" ;;
+esac
+if printf '%s\n' "${LAUNCHER}" | grep -Eq "${FORBIDDEN_REMOTE_RE}"; then
+  die "SP16_LAUNCHER rejected by ZERO-FLASH guard: ${LAUNCHER}"
+fi
+
+# Validate SUITE_ENV: no newlines; each whitespace-delimited token must be KEY=VALUE with safe chars only.
+if [ -n "${SUITE_ENV}" ]; then
+  case "${SUITE_ENV}" in
+    *$'\n'*|*$'\r'*) die "SP16_SUITE_ENV must not contain newlines" ;;
+  esac
+  for _env_token in ${SUITE_ENV}; do
+    if ! printf '%s\n' "${_env_token}" | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_./:+,-]*$'; then
+      die "SP16_SUITE_ENV token contains unsafe or invalid KEY=VALUE: ${_env_token}"
+    fi
+  done
+fi
+
 SUITE_CMD="${SUITE_ENV} ${LAUNCHER} --baremetal-suite ${PHASE_UPPER} --out ${REMOTE_SUITE_DIR}"
 
 if [ "${DRY_RUN}" -eq 1 ]; then

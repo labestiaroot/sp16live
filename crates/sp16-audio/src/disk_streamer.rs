@@ -10,12 +10,15 @@
 //!   audio thread reads lock-free with `0` syscalls and `0` heap allocations and calls `ack()`
 //!   strictly after rendering each block.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 
 static NEXT_STREAMER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -38,6 +41,16 @@ pub const STREAM_REFILL_CHUNK_FRAMES: usize = 2_048;
 
 /// Fixed file I/O read chunk size for true chunked WAV streaming on Core 1 (`16 KiB`).
 pub const DISK_STREAM_IO_CHUNK_BYTES: usize = 16 * 1024;
+
+#[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+const O_NOFOLLOW_FLAG: i32 = 0o100000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "arm", target_arch = "aarch64"))
+))]
+const O_NOFOLLOW_FLAG: i32 = 0o400000;
+#[cfg(all(unix, not(target_os = "linux")))]
+const O_NOFOLLOW_FLAG: i32 = 0o400000;
 
 /// Immutable backing PCM source streamed by [`DiskStreamer`].
 #[derive(Clone, Debug)]
@@ -87,11 +100,22 @@ struct WavFileStream {
 
 impl WavFileStream {
     fn open(path: &Path) -> Result<Option<Self>, SampleIoError> {
-        let mut file = File::open(path).map_err(|e| SampleIoError::Io(e.to_string()))?;
-        let file_len = file
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            opts.custom_flags(O_NOFOLLOW_FLAG);
+        }
+        let mut file = opts
+            .open(path)
+            .map_err(|e| SampleIoError::Io(e.to_string()))?;
+        let meta = file
             .metadata()
-            .map_err(|e| SampleIoError::Io(e.to_string()))?
-            .len();
+            .map_err(|e| SampleIoError::Io(e.to_string()))?;
+        if !meta.is_file() {
+            return Err(SampleIoError::Io("not a regular file".to_string()));
+        }
+        let file_len = meta.len();
         if file_len < 44 {
             return Ok(None);
         }
@@ -1468,5 +1492,39 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wav_file_stream_open_rejects_symlink() -> Result<(), String> {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("sp16_disk_symlink_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        if std::fs::create_dir_all(&dir).is_err() {
+            return Ok(());
+        }
+        let target = dir.join("target.wav");
+        let wav = encode_wav_stereo_bytes(
+            &[0.0f32, 0.1, -0.1, 0.2],
+            &[0.0f32, -0.1, 0.1, -0.2],
+            44_100,
+            WavBitDepth::Pcm16,
+        );
+        if std::fs::write(&target, &wav).is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Ok(());
+        }
+        let link = dir.join("link.wav");
+        if symlink(&target, &link).is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Ok(());
+        }
+        let opened = WavFileStream::open(&link);
+        let _ = std::fs::remove_dir_all(&dir);
+        match opened {
+            Err(SampleIoError::Io(_)) => Ok(()),
+            Err(other) => Err(format!("expected Io(_), got Err({other:?})")),
+            Ok(_) => Err("expected symlink open to be rejected, got Ok".to_string()),
+        }
     }
 }

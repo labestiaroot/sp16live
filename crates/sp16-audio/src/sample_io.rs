@@ -30,8 +30,15 @@ const MAX_DECODE_FRAMES: usize = 44_100 * 60 * 30; // 30 minutes safety ceiling
 /// Chunked streaming is used by `DiskStreamer` for long WAV playback; full-file decode is
 /// bounded to avoid unbounded RAM allocation on corrupted/oversized assets.
 const MAX_AUDIO_FILE_BYTES: u64 = 256 * 1024 * 1024;
-#[cfg(unix)]
-const O_NOFOLLOW_FLAG: i32 = 0x8000; // Linux O_NOFOLLOW
+#[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+const O_NOFOLLOW_FLAG: i32 = 0o100000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "arm", target_arch = "aarch64"))
+))]
+const O_NOFOLLOW_FLAG: i32 = 0o400000;
+#[cfg(all(unix, not(target_os = "linux")))]
+const O_NOFOLLOW_FLAG: i32 = 0o400000;
 
 /// Source container format detected by [`decode_audio_bytes`] / [`decode_audio_file`].
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
