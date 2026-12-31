@@ -1665,7 +1665,8 @@ impl BeatRepeatFx {
         let effective_slice = (grid_samps as usize).clamp(64, BEAT_REPEAT_INLINE_MAX_SLICE) as f32;
         snap.delay_tap_ms[0] = (effective_slice * 1_000.0) / self.sample_rate;
         snap.delay_tap_gain[0] = if self.repeat_active { 1.0 } else { 0.0 };
-        snap.pitch_semitones = -(self.pitch_drop_st * (self.repeat_count.min(8) as f32)).max(-24.0);
+        snap.pitch_semitones =
+            (-(self.pitch_drop_st * (self.repeat_count.min(8) as f32))).max(-24.0);
         snap.pitch_ratio = semitones_to_ratio(snap.pitch_semitones, 0.0) as f32;
         snap
     }
@@ -1789,7 +1790,7 @@ impl BeatRepeatFx {
             right[i] = in_r * dry + (rep_r * amp) * wet;
 
             // Pitch-drop: each repeat drops by `pitch_drop_st` semitones (slower playhead).
-            let st_drop = -(self.pitch_drop_st * (self.repeat_count.min(8) as f32)).max(-24.0);
+            let st_drop = (-(self.pitch_drop_st * (self.repeat_count.min(8) as f32))).max(-24.0);
             let speed = semitones_to_ratio(st_drop, 0.0);
             self.read_phase += speed;
             if self.read_phase >= (cur_len as f64) {
@@ -1929,7 +1930,7 @@ impl FxProcessor for BeatRepeatFx {
             left[i] = in_l * dry + (rep_l * amp) * wet;
             right[i] = in_r * dry + (rep_r * amp) * wet;
 
-            let st_drop = -(self.pitch_drop_st * (self.repeat_count.min(8) as f32)).max(-24.0);
+            let st_drop = (-(self.pitch_drop_st * (self.repeat_count.min(8) as f32))).max(-24.0);
             let speed = semitones_to_ratio(st_drop, 0.0);
             self.read_phase += speed;
             if self.read_phase >= (cur_len as f64) {
@@ -2268,5 +2269,73 @@ mod wave3_audit_tests {
         assert_ne!(fx.prng, 0x0910_0949);
         fx.reset();
         assert_eq!(fx.prng, 0x0910_0949);
+    }
+
+    #[test]
+    fn w1_b01_beat_repeat_clamps_pitch_drop_at_minus_24_semitones() {
+        let params = FxParams([1.0, 0.0, 0.85, 1.0, 0.0, 1.0]);
+        let expected_phase_step = (BLOCK_FRAMES as f64) * 0.25;
+
+        // 1. Inline buffer path (`FxProcessor::process_block`).
+        let mut fx = BeatRepeatFx::new_44k1();
+        fx.set_bpm(300.0);
+        fx.set_params(params);
+        let mut left = [0.5f32; BLOCK_FRAMES];
+        let mut right = [-0.5f32; BLOCK_FRAMES];
+        for _ in 0..1024 {
+            left.fill(0.5);
+            right.fill(-0.5);
+            fx.process_block(&mut left, &mut right);
+            if fx.repeat_count() >= 6 {
+                break;
+            }
+        }
+        assert!(fx.repeat_count() >= 6);
+        let snap_inline = fx.visual_snapshot();
+        assert_eq!(snap_inline.pitch_semitones, -24.0);
+        let phase_before = fx.read_phase;
+        left.fill(0.5);
+        right.fill(-0.5);
+        fx.process_block(&mut left, &mut right);
+        let phase_delta = fx.read_phase - phase_before;
+        assert!((phase_delta - expected_phase_step).abs() < 1.0e-4);
+
+        // 2. External/slice buffer path (`BeatRepeatFx::process_with_slices`).
+        fx.reset();
+        fx.set_repeat_active(false);
+        fx.set_bpm(300.0);
+        fx.set_params(params);
+        let mut ring_l = [0.0f32; 256];
+        let mut ring_r = [0.0f32; 256];
+        let mut write_idx = 0usize;
+        for _ in 0..1024 {
+            left.fill(0.5);
+            right.fill(-0.5);
+            fx.process_with_slices(
+                &mut left,
+                &mut right,
+                &mut ring_l,
+                &mut ring_r,
+                &mut write_idx,
+            );
+            if fx.repeat_count() >= 6 {
+                break;
+            }
+        }
+        assert!(fx.repeat_count() >= 6);
+        let snap_slices = fx.visual_snapshot();
+        assert_eq!(snap_slices.pitch_semitones, -24.0);
+        let phase_before = fx.read_phase;
+        left.fill(0.5);
+        right.fill(-0.5);
+        fx.process_with_slices(
+            &mut left,
+            &mut right,
+            &mut ring_l,
+            &mut ring_r,
+            &mut write_idx,
+        );
+        let phase_delta = fx.read_phase - phase_before;
+        assert!((phase_delta - expected_phase_step).abs() < 1.0e-4);
     }
 }
