@@ -400,6 +400,25 @@ mod tests {
     }
 
     #[test]
+    fn dsf_conditioning_scrubs_post_multiply_overflow_to_zero() {
+        let input = [f32::MAX, -f32::MAX, f32::MAX, -f32::MAX];
+        let mut send = [f32::NAN; 4];
+        let mut ret = [f32::NAN; 4];
+
+        dsf_condition_send(&input, &mut send);
+        dsf_condition_return(&input, &mut ret);
+
+        for &v in &send {
+            assert!(v.is_finite());
+            assert!((v.to_bits() & F32_EXP_MASK) != F32_EXP_MASK);
+        }
+        for &v in &ret {
+            assert!(v.is_finite());
+            assert_eq!(v.to_bits(), 0);
+        }
+    }
+
+    #[test]
     fn biquad_and_hermite_remain_finite() {
         let mut bq = NeonBiquad {
             b0: 0.5,

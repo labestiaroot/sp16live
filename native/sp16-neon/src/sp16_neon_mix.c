@@ -190,9 +190,15 @@ static void sp16_scale_scrub_f32(const float *src, float *dst, size_t len, float
         );
         const float32x4_t vclean = vreinterpretq_f32_u32(vbicq_u32(vbits, vbad));
         const float32x4_t vscaled = vmulq_f32(vclean, v_gain);
-        /* Zero bad lanes again post-mul so negative gain yields canonical +0.0f. */
+        /* Recompute exponent mask post-mul so finite overflow yields canonical +0.0f. */
+        const uint32x4_t vscaled_bits = vreinterpretq_u32_f32(vscaled);
+        const uint32x4_t vscaled_exp = vandq_u32(vscaled_bits, v_exp_mask);
+        const uint32x4_t vscaled_bad = vorrq_u32(
+            vceqq_u32(vscaled_exp, v_exp_mask),
+            vceqq_u32(vscaled_exp, v_zero_u32)
+        );
         const float32x4_t vout = vreinterpretq_f32_u32(
-            vbicq_u32(vreinterpretq_u32_f32(vscaled), vbad)
+            vbicq_u32(vscaled_bits, vscaled_bad)
         );
         vst1q_f32(dst + i, vout);
     }
@@ -203,7 +209,14 @@ static void sp16_scale_scrub_f32(const float *src, float *dst, size_t len, float
         if (exp == SP16_NEON_F32_EXP_MASK || exp == 0u) {
             dst[i] = 0.0f;
         } else {
-            dst[i] = src[i] * gain;
+            const float scaled = src[i] * gain;
+            const uint32_t scaled_exp =
+                sp16_mix_f32_to_u32(scaled) & SP16_NEON_F32_EXP_MASK;
+            if (scaled_exp == SP16_NEON_F32_EXP_MASK || scaled_exp == 0u) {
+                dst[i] = 0.0f;
+            } else {
+                dst[i] = scaled;
+            }
         }
     }
 }
