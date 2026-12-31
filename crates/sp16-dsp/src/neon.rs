@@ -1,4 +1,4 @@
-use super::{mix_add_gain, mix_fade_stereo, F32_EXP_MASK};
+use super::{mix_add_gain, mix_fade_stereo, soft_clip, F32_EXP_MASK};
 
 fn is_clean_finite(x: f32) -> bool {
     let bits = x.to_bits();
@@ -135,4 +135,19 @@ fn mix_fade_stereo_scrubs_dirty_stereo_inputs_to_finite_non_subnormal() {
     );
     assert_all_clean(&dst_l);
     assert_all_clean(&dst_r);
+}
+
+#[test]
+fn soft_clip_min_positive_with_small_drive_produces_zero_not_subnormal() {
+    // 5 samples exercise the NEON block (first 4) and the scalar tail (last).
+    // f32::MIN_POSITIVE * 0.1f is subnormal; scrubbing must collapse it to +0.0.
+    let mut buf = [f32::MIN_POSITIVE; 5];
+
+    soft_clip(&mut buf, 0.1);
+
+    assert_all_clean(&buf);
+    for &sample in &buf {
+        assert_eq!(sample.to_bits(), 0);
+        assert_eq!(sample, 0.0);
+    }
 }

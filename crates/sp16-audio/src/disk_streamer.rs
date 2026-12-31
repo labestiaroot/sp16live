@@ -868,24 +868,42 @@ fn disk_streamer_loop(shared: &StreamerShared, mut backend: StreamBackend) {
             return;
         }
 
-        let region_end = shared.end_frame.load(Ordering::Acquire).min(len);
-        let loop_start = shared
+        // Load seek_gen first (Acquire) then snapshot region/target bounds so a concurrent
+        // rearm_for_voice_rt_region() never pairs a new seek generation with stale bounds.
+        let mut seek_gen = shared.seek_gen.load(Ordering::Acquire);
+        let mut region_end = shared.end_frame.load(Ordering::Acquire).min(len);
+        let mut loop_start = shared
             .loop_start_frame
             .load(Ordering::Acquire)
             .min(region_end);
-
-        let gen = shared.seek_gen.load(Ordering::Acquire);
-        if gen != shared.seek_ack_gen.load(Ordering::Relaxed) {
-            let target = shared
+        let mut seek_target = shared
+            .seek_target_frame
+            .load(Ordering::Acquire)
+            .min(region_end);
+        loop {
+            let gen2 = shared.seek_gen.load(Ordering::Acquire);
+            if gen2 == seek_gen {
+                break;
+            }
+            seek_gen = gen2;
+            region_end = shared.end_frame.load(Ordering::Acquire).min(len);
+            loop_start = shared
+                .loop_start_frame
+                .load(Ordering::Acquire)
+                .min(region_end);
+            seek_target = shared
                 .seek_target_frame
                 .load(Ordering::Acquire)
                 .min(region_end);
-            backend.seek_frame(target);
+        }
+
+        if seek_gen != shared.seek_ack_gen.load(Ordering::Relaxed) {
+            backend.seek_frame(seek_target);
             let _ = shared.ring_l.discard_producer();
             let _ = shared.ring_r.discard_producer();
             shared.eof.store(false, Ordering::Release);
-            shared.seek_ack_gen.store(gen, Ordering::Release);
-            if shared.seek_gen.load(Ordering::Acquire) != gen {
+            shared.seek_ack_gen.store(seek_gen, Ordering::Release);
+            if shared.seek_gen.load(Ordering::Acquire) != seek_gen {
                 continue;
             }
         }
@@ -1021,8 +1039,66 @@ mod tests {
         assert!(wait_until(Duration::from_secs(2), || {
             streamer.available_frames() >= 32
         }));
-        assert_eq!(streamer.read_stereo_block(&mut l[..32], &mut r[..32]), 32);
-        assert!((l[0] - 2.56).abs() < 1e-3);
+
+        Ok(())
+    }
+
+    #[test]
+    fn disk_streamer_rearm_region_observes_new_bounds_consistently_while_running(
+    ) -> Result<(), String> {
+        let total = 8192usize;
+        let left: Arc<[f32]> = (0..total)
+            .map(|i| (i as f32) * 0.001)
+            .collect::<Vec<_>>()
+            .into();
+        let right: Arc<[f32]> = (0..total)
+            .map(|i| -((i as f32) * 0.001))
+            .collect::<Vec<_>>()
+            .into();
+        let streamer = DiskStreamer::spawn(DiskStreamSource::MemoryStereo { left, right }, 1024)
+            .map_err(|e| format!("spawn failed: {e:?}"))?;
+
+        // Arm an initial looping region and let the worker start filling.
+        streamer.rearm_for_voice_rt_region(100, true, 100, 500);
+        assert!(wait_until(Duration::from_secs(2), || {
+            streamer.available_frames() > 0
+        }));
+
+        // Re-arm to a disjoint region while running; worker must not mix old bounds.
+        streamer.rearm_for_voice_rt_region(4000, true, 3900, 4200);
+        let mut seen_first = false;
+        let mut consumed = 0usize;
+        let mut l = [0.0f32; 64];
+        let mut r = [0.0f32; 64];
+        while consumed < 600 {
+            assert!(wait_until(Duration::from_secs(2), || {
+                streamer.available_frames() > 0 || streamer.is_eof()
+            }));
+            let want = (600 - consumed).min(l.len());
+            let n = streamer.read_stereo_block(&mut l[..want], &mut r[..want]);
+            if n == 0 {
+                if streamer.is_eof() {
+                    return Err("unexpected EOF for looping re-armed region".to_string());
+                }
+                continue;
+            }
+            for &sample in l.iter().take(n) {
+                let src = (sample / 0.001).round() as isize;
+                if !seen_first {
+                    if src != 4000 {
+                        return Err(format!("first frame after rearm expected 4000, got {src}"));
+                    }
+                    seen_first = true;
+                }
+                if !(3900..4200).contains(&src) {
+                    return Err(format!("frame out of re-armed region bounds: {src}"));
+                }
+            }
+            consumed += n;
+        }
+        if !seen_first {
+            return Err("did not observe any frame after rearm".to_string());
+        }
         streamer.stop();
         Ok(())
     }

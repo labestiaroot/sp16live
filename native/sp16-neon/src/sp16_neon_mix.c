@@ -183,13 +183,13 @@ void sp16_neon_soft_clip_f32(float *buf, size_t len, float drive)
         vinv = vmulq_f32(vrecpsq_f32(vden, vinv), vinv);
 
         const float32x4_t vy = vminq_f32(vmaxq_f32(vmulq_f32(vnum, vinv), v_neg1), v_pos1);
-        vst1q_f32(buf + i, vy);
+        vst1q_f32(buf + i, sp16_mix_scrub_f32x4(vy));
     }
 #endif
 
     for (; i < len; ++i) {
         const float x = sp16_mix_scrub_scalar(buf[i]) * d;
-        buf[i] = sp16_soft_clip_scalar(x);
+        buf[i] = sp16_mix_scrub_scalar(sp16_soft_clip_scalar(x));
     }
 }
 

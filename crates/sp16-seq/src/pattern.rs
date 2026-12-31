@@ -466,9 +466,16 @@ pub const fn swing_offset_ticks(step_in_pattern: u8, swing_pct: u8, step_div_ppq
     if step_in_pattern & 1 == 0 || step_div_ppq <= 0 {
         return 0;
     }
-    let swing = clamp_swing_pct(swing_pct) as i64;
-    let delta = swing - (MIN_SWING_PCT as i64);
-    (delta * 2 * step_div_ppq) / 100
+    let swing = clamp_swing_pct(swing_pct) as i128;
+    let delta = swing - (MIN_SWING_PCT as i128);
+    let raw = (delta * 2 * (step_div_ppq as i128)) / 100;
+    if raw > (i64::MAX as i128) {
+        i64::MAX
+    } else if raw < (i64::MIN as i128) {
+        i64::MIN
+    } else {
+        raw as i64
+    }
 }
 
 /// Generates a 64-bit Euclidean rhythm bitmask using the Bjorklund algorithm.
@@ -1263,5 +1270,19 @@ impl Default for PatternData {
     #[inline]
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod swing_offset_overflow_tests {
+    use super::swing_offset_ticks;
+
+    #[test]
+    fn swing_offset_ticks_huge_step_div_does_not_overflow() {
+        // (75 - 50) * 2 * i64::MAX / 100 == i64::MAX / 2, computed in i128.
+        assert_eq!(swing_offset_ticks(1, 75, i64::MAX), i64::MAX / 2);
+        assert_eq!(swing_offset_ticks(0, 75, i64::MAX), 0);
+        assert_eq!(swing_offset_ticks(1, 50, i64::MAX), 0);
+        assert_eq!(swing_offset_ticks(1, 75, 240), 120);
     }
 }

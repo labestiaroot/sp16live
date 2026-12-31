@@ -1158,14 +1158,20 @@ pub(crate) fn render_voice_slot_into(
                                 break;
                             }
                             let i = rendered + k;
+                            let (fade_g, fade_done) = v.next_fade_gain();
                             let env_v = v.env.next_sample();
-                            let fl = v.filter_l.process_sample(tail_l[k]) * env_v;
-                            let fr = v.filter_r.process_sample(tail_r[k]) * env_v;
+                            let fl = v.filter_l.process_sample(tail_l[k]) * env_v * fade_g;
+                            let fr = v.filter_r.process_sample(tail_r[k]) * env_v * fade_g;
                             v.last_out_l = fl;
                             v.last_out_r = fr;
                             out_l[i] = scrub_f32(out_l[i] + fl * gl);
                             out_r[i] = scrub_f32(out_r[i] + fr * gr);
                             v.stream_frame_pos = v.stream_frame_pos.saturating_add(1);
+                            if fade_done {
+                                v.active = false;
+                                v.streaming_from_disk = false;
+                                break;
+                            }
                         }
                     }
                 }
@@ -2194,6 +2200,89 @@ mod convergence_c19_voice_tests {
         if let Some(s2) = bank.get(1).and_then(SampleBuffer::disk_streamer) {
             s2.stop();
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fade_out_16_applies_across_ram_to_disk_seam_transition() -> Result<(), String> {
+        let total = 512usize;
+        let head_len = 16usize;
+        let head = vec![1.0f32; head_len];
+        let left: Arc<[f32]> = vec![1.0f32; total].into();
+        let right: Arc<[f32]> = vec![1.0f32; total].into();
+        let streamer = Arc::new(
+            DiskStreamer::spawn(
+                DiskStreamSource::MemoryStereo {
+                    left: Arc::clone(&left),
+                    right: Arc::clone(&right),
+                },
+                256,
+            )
+            .map_err(|e| format!("spawn streamer: {e:?}"))?,
+        );
+        let sample = SampleBuffer::from_mono(&head).with_disk_streamer(Arc::clone(&streamer));
+        let mut bank = SampleBank::new();
+        assert!(bank.insert(0, sample.clone()));
+
+        let mut pool = GlobalVoicePool::new();
+        let alloc = pool.trigger_voice_with_sample(
+            make_region_params(
+                TrackId::from_const(0),
+                total,
+                PlaybackMode::OneShot,
+                SliceRegion::new(0, total, 0),
+            ),
+            &sample,
+            |_, _| false,
+        );
+
+        let mut out_l = [0.0f32; BLOCK_FRAMES];
+        let mut out_r = [0.0f32; BLOCK_FRAMES];
+
+        // Start near RAM-head end so the seam tail executes in this same block.
+        if let Some(v) = pool.voice_mut(alloc.voice_index) {
+            v.sampler.trigger_region(
+                head_len - 4,
+                total,
+                head_len - 4,
+                PlaybackMode::OneShot,
+                0.0,
+                1.0,
+            );
+            v.stream_frame_pos = head_len - 4;
+            v.fade_out_16_rem = 16;
+        }
+
+        // Ensure Core 1 has prefetched enough streamed frames for the seam tail.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while streamer.available_frames() < 32 {
+            if std::time::Instant::now() >= deadline {
+                streamer.stop();
+                return Err("disk streamer did not prefetch seam frames in time".to_string());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        let _ = pool.render_track_voices(
+            RackId::ZERO,
+            TrackId::from_const(0),
+            &bank,
+            (&mut out_l, &mut out_r),
+            (1.0, 1.0),
+        );
+
+        // 4 RAM samples + up to 16 faded streamed samples => silence by index 20 onward.
+        let tail = &out_l[20..48];
+        let tail_peak = tail.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(tail_peak < 1e-5, "tail_peak={tail_peak}");
+
+        // Ensure seam produced audible faded samples (not immediate hard cut).
+        let seam_peak = out_l[4..20].iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(seam_peak > 1e-4, "seam_peak={seam_peak}");
+
+        // Fade must have completed and deactivated the voice.
+        assert!(pool.voice(alloc.voice_index).is_some_and(|v| !v.active));
+        streamer.stop();
         Ok(())
     }
 }
