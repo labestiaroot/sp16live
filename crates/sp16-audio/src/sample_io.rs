@@ -340,7 +340,7 @@ impl KaiserPolyphaseLut {
     }
 }
 
-/// Compute the resampled frame count with checked arithmetic (`ceil(src * dst / src_rate)`).
+/// Compute the resampled frame count with checked arithmetic (`round(src * dst / src_rate)`).
 /// Returns `None` on zero rates or arithmetic overflow.
 fn checked_resampled_frame_count(src_frames: usize, src_rate: u32, dst_rate: u32) -> Option<usize> {
     if src_frames == 0 {
@@ -351,7 +351,7 @@ fn checked_resampled_frame_count(src_frames: usize, src_rate: u32, dst_rate: u32
     }
     let numerator = src_frames.checked_mul(dst_rate as usize)?;
     let denominator = src_rate as usize;
-    let adjusted = numerator.checked_add(denominator - 1)?;
+    let adjusted = numerator.checked_add(denominator / 2)?;
     Some((adjusted / denominator).max(1))
 }
 
@@ -1805,7 +1805,7 @@ mod tests {
     }
 
     #[test]
-    fn checked_resampled_frame_count_uses_ceiling_and_rejects_overflow() {
+    fn checked_resampled_frame_count_uses_nearest_rounding_and_rejects_overflow() {
         assert_eq!(
             checked_resampled_frame_count(0, 4_000, SAMPLE_RATE_HZ),
             Some(0)
@@ -1816,11 +1816,13 @@ mod tests {
             checked_resampled_frame_count(usize::MAX, 4_000, SAMPLE_RATE_HZ),
             None
         );
-        // 401 * 44100 / 4000 = 4421.025 -> ceiling 4422.
+        // 401 * 44100 / 4000 = 4421.025 -> rounded 4421.
         assert_eq!(
             checked_resampled_frame_count(401, 4_000, SAMPLE_RATE_HZ),
-            Some(4_422)
+            Some(4_421)
         );
+        // 10 * 44100 / 48000 = 9.1875 -> rounded 9.
+        assert_eq!(checked_resampled_frame_count(10, 48_000, 44_100), Some(9));
     }
 
     #[test]
