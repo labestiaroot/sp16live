@@ -2324,7 +2324,11 @@ pub fn probe_clap_with_binary(exe: &Path, path: &Path, timeout_ms: u64) -> ClapP
         None => (None, None),
     };
 
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(50));
+    let timeout_ms = timeout_ms.clamp(50, 60_000);
+    let now = Instant::now();
+    let deadline = now
+        .checked_add(Duration::from_millis(timeout_ms))
+        .unwrap_or(now);
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
@@ -3399,5 +3403,11 @@ mod tests {
             spawn_outcome,
             ClapProbeOutcome::SpawnError(ref msg) if !msg.is_empty()
         ));
+
+        // u64::MAX timeout must clamp to 60s and never panic in Instant::checked_add.
+        if true_bin.exists() {
+            let outcome = probe_clap_with_binary(true_bin, &missing, u64::MAX);
+            assert!(matches!(outcome, ClapProbeOutcome::Ok(ref v) if v.is_empty()));
+        }
     }
 }

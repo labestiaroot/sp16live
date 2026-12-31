@@ -2545,6 +2545,17 @@ impl AudioEngine {
 
     /// Reset transient voices, dying tails, FX tails, sidechain taps, and MIDI poly tracking
     /// between offline stem render passes so every stem starts deterministic (off-RT only).
+    /// Restore the live `sample_clock` / `blocks_processed` counters snapshotted before an
+    /// offline bounce so deterministic rendering never perturbs the live transport counters.
+    pub(crate) fn restore_offline_render_clocks(
+        &mut self,
+        sample_clock: u64,
+        blocks_processed: u64,
+    ) {
+        self.sample_clock = sample_clock;
+        self.blocks_processed = blocks_processed;
+    }
+
     pub(crate) fn reset_offline_render_state(&mut self) {
         self.voices.reset_all_voices();
         self.reset_all_fx_and_tails();

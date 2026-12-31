@@ -1,7 +1,7 @@
 //! M0 Audio I/O sink contract (`AudioIoSink`, `NullAudioSink`) and
 //! consumer-acked SPSC streaming ring buffer (`StreamRing`).
 
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use sp16_dsp::peak_abs;
 
@@ -81,6 +81,10 @@ pub struct StreamRing {
     write_pos: AtomicUsize,
     read_pos: AtomicUsize,
     read_ack: AtomicUsize,
+    /// Producer-only discard epoch + target, consumed by the consumer thread atomically.
+    reset_gen: AtomicU64,
+    reset_target: AtomicUsize,
+    reset_ack_gen: AtomicU64,
 }
 
 impl StreamRing {
@@ -97,6 +101,38 @@ impl StreamRing {
             write_pos: AtomicUsize::new(0),
             read_pos: AtomicUsize::new(0),
             read_ack: AtomicUsize::new(0),
+            reset_gen: AtomicU64::new(0),
+            reset_target: AtomicUsize::new(0),
+            reset_ack_gen: AtomicU64::new(0),
+        }
+    }
+
+    /// Consumer-side atomic catch-up for producer-requested discards (zero alloc, never writes
+    /// `read_pos`/`read_ack` from the producer thread). Clamps target within `[read_ack, write_pos]`
+    /// so the consumer never rewinds past the ack cursor or advances past the write cursor.
+    #[inline]
+    fn catch_up_reset(&self) {
+        loop {
+            let gen = self.reset_gen.load(Ordering::Acquire);
+            if gen == self.reset_ack_gen.load(Ordering::Relaxed) {
+                return;
+            }
+            let target = self.reset_target.load(Ordering::Acquire);
+            if self.reset_gen.load(Ordering::Acquire) != gen {
+                continue;
+            }
+            let w = self.write_pos.load(Ordering::Acquire);
+            let ack = self.read_ack.load(Ordering::Acquire);
+            let r = self.read_pos.load(Ordering::Acquire);
+            let floor = ack.max(r.min(w));
+            let ceiled = target.min(w);
+            let eff = ceiled.max(floor);
+            self.read_pos.store(eff, Ordering::Release);
+            self.read_ack.store(eff, Ordering::Release);
+            self.reset_ack_gen.store(gen, Ordering::Release);
+            if self.reset_gen.load(Ordering::Acquire) == gen {
+                return;
+            }
         }
     }
 
@@ -129,6 +165,7 @@ impl StreamRing {
 
     #[inline]
     pub fn available_to_read(&self) -> usize {
+        self.catch_up_reset();
         let w = self.write_pos.load(Ordering::Acquire);
         let r = self.read_pos.load(Ordering::Relaxed);
         w.wrapping_sub(r)
@@ -136,6 +173,7 @@ impl StreamRing {
 
     #[inline]
     pub fn unacked_reads(&self) -> usize {
+        self.catch_up_reset();
         let r = self.read_pos.load(Ordering::Acquire);
         let ack = self.read_ack.load(Ordering::Relaxed);
         r.wrapping_sub(ack)
@@ -155,6 +193,7 @@ impl StreamRing {
     }
 
     pub fn read(&self, dst: &mut [f32]) -> usize {
+        self.catch_up_reset();
         let w = self.write_pos.load(Ordering::Acquire);
         let r = self.read_pos.load(Ordering::Relaxed);
         let avail = w.wrapping_sub(r);
@@ -168,6 +207,7 @@ impl StreamRing {
     }
 
     pub fn ack(&self, count: usize) -> usize {
+        self.catch_up_reset();
         let r = self.read_pos.load(Ordering::Acquire);
         let ack = self.read_ack.load(Ordering::Relaxed);
         let unacked = r.wrapping_sub(ack);
@@ -176,26 +216,80 @@ impl StreamRing {
         n
     }
 
-    /// Producer-side flush discarding all currently buffered unread frames under the
-    /// `DiskStreamer` seek-generation handshake (consumer pauses reads until acked; zero alloc).
+    /// Producer-side lock-free flush request under the SPSC contract: the producer NEVER writes
+    /// consumer cursors (`read_pos`/`read_ack`); it only publishes a reset epoch + target so the
+    /// consumer thread atomically catches up on its next consumer call (zero alloc).
     #[inline]
     pub fn discard_producer(&self) -> usize {
         let w = self.write_pos.load(Ordering::Acquire);
         let ack = self.read_ack.load(Ordering::Acquire);
         let discarded = w.wrapping_sub(ack);
-        self.read_pos.store(w, Ordering::Release);
-        self.read_ack.store(w, Ordering::Release);
+        self.reset_target.store(w, Ordering::Release);
+        self.reset_gen.fetch_add(1, Ordering::AcqRel);
         discarded
     }
 
     /// Consumer-side SPSC flush discarding all currently buffered unread frames (zero alloc).
     #[inline]
     pub fn discard_available(&self) -> usize {
+        self.catch_up_reset();
         let w = self.write_pos.load(Ordering::Acquire);
         let ack = self.read_ack.load(Ordering::Relaxed);
         let discarded = w.wrapping_sub(ack);
         self.read_pos.store(w, Ordering::Release);
         self.read_ack.store(w, Ordering::Release);
         discarded
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn producer_discard_epoch_handoff_is_consumer_owned() {
+        let ring = StreamRing::new_power_of_two(8);
+        assert_eq!(ring.push(&[1.0, 2.0, 3.0, 4.0]), 4);
+        let mut head = [0.0f32; 2];
+        assert_eq!(ring.read(&mut head), 2);
+        assert_eq!(ring.ack(1), 1);
+        let r_before = ring.read_pos();
+        let ack_before = ring.read_ack();
+
+        let discarded = ring.discard_producer();
+        assert_eq!(discarded, 3);
+        // Producer MUST NOT touch consumer-owned cursors.
+        assert_eq!(ring.read_pos(), r_before);
+        assert_eq!(ring.read_ack(), ack_before);
+
+        // Consumer observes the new epoch on its next consumer call and catches up atomically.
+        assert_eq!(ring.available_to_read(), 0);
+        assert_eq!(ring.read_pos(), ring.write_pos());
+        assert_eq!(ring.read_ack(), ring.write_pos());
+        assert_eq!(ring.unacked_reads(), 0);
+
+        assert_eq!(ring.push(&[9.0, 8.0]), 2);
+        let mut out = [0.0f32; 4];
+        assert_eq!(ring.read(&mut out), 2);
+        assert_eq!(out[..2], [9.0, 8.0]);
+        assert_eq!(ring.ack(2), 2);
+
+        // Consumer-side discard also catches up any pending producer reset first.
+        assert_eq!(ring.push(&[5.0, 6.0, 7.0]), 3);
+        assert_eq!(ring.discard_producer(), 3);
+        assert_eq!(ring.discard_available(), 0);
+        assert_eq!(ring.available_to_read(), 0);
+    }
+
+    #[test]
+    fn consumer_read_returns_empty_after_pending_reset_and_resumes_with_new_data() {
+        let ring = StreamRing::new_power_of_two(4);
+        assert_eq!(ring.push(&[1.0, 2.0, 3.0]), 3);
+        let _ = ring.discard_producer();
+        let mut out = [42.0f32; 3];
+        assert_eq!(ring.read(&mut out), 0);
+        assert_eq!(ring.push(&[4.0, 5.0]), 2);
+        assert_eq!(ring.read(&mut out), 2);
+        assert_eq!(out[..2], [4.0, 5.0]);
     }
 }

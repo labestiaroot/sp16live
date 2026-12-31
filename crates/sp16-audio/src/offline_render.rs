@@ -1,7 +1,10 @@
 //! Real deterministic offline bounce & stems engine (Phase B Wave B3 `T4.5`).
 //!
 //! Runs `AudioEngine::process_block()` on the calling (off-RT) thread and writes
-//! atomic RIFF/WAVE files. Never touches Core 3 RT audio state permanently.
+//! atomic RIFF/WAVE files. Sequencer mute/solo/transport state, `sample_clock`, and
+//! `blocks_processed` are snapshotted and restored around the bounce. Voices, FX state,
+//! and FX/delay tails are reset at the start of every pass so offline bounce output is
+//! deterministic (this intentionally clears live voice/FX tails).
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -118,6 +121,8 @@ where
     let saved_seq: SequencerGrid = engine.seq.clone();
     let saved_rack_muted = engine.seq.rack_muted_mask;
     let saved_rack_solo = engine.seq.rack_solo_mask;
+    let saved_sample_clock = engine.sample_clock();
+    let saved_blocks_processed = engine.blocks_processed();
     let mut saved_track_muted = [[false; 16]; 16];
     let mut saved_track_solo = [[false; 16]; 16];
     for r in 0u8..16 {
@@ -301,6 +306,7 @@ where
             st.solo = saved_track_solo[usize::from(r)][usize::from(t)];
         }
     }
+    engine.restore_offline_render_clocks(saved_sample_clock, saved_blocks_processed);
 
     let (outputs, global_peak, frames_rendered_last) = render_result?;
 
@@ -377,15 +383,25 @@ where
     let tmp_path = output_path.with_extension("wav.tmp");
     let _ = fs::remove_file(&tmp_path);
 
-    // Render base frames.
+    // Render base frames, preserving any surplus frames from a partial final 64-frame block
+    // so the Wrap/Leave tail starts at frame `base_frames` with exact phase continuity.
     let mut base_l = vec![0.0f32; base_frames];
     let mut base_r = vec![0.0f32; base_frames];
+    let mut carry_l = [0.0f32; BLOCK_FRAMES];
+    let mut carry_r = [0.0f32; BLOCK_FRAMES];
+    let mut carry_len = 0usize;
     let mut pos = 0usize;
     while pos < base_frames {
         let take = (base_frames - pos).min(BLOCK_FRAMES);
         let out = engine.process_block_with_elapsed_us(0.0);
         base_l[pos..pos + take].copy_from_slice(&out.main_l[..take]);
         base_r[pos..pos + take].copy_from_slice(&out.main_r[..take]);
+        if take < BLOCK_FRAMES {
+            let rem = BLOCK_FRAMES - take;
+            carry_l[..rem].copy_from_slice(&out.main_l[take..BLOCK_FRAMES]);
+            carry_r[..rem].copy_from_slice(&out.main_r[take..BLOCK_FRAMES]);
+            carry_len = rem;
+        }
         pos += take;
     }
 
@@ -402,7 +418,10 @@ where
             let tail_frames = ((4.0 * sample_rate as f32).round() as usize).max(BLOCK_FRAMES);
             let mut tail_l = vec![0.0f32; tail_frames];
             let mut tail_r = vec![0.0f32; tail_frames];
-            let mut tpos = 0usize;
+            let carry_take = carry_len.min(tail_frames);
+            tail_l[..carry_take].copy_from_slice(&carry_l[..carry_take]);
+            tail_r[..carry_take].copy_from_slice(&carry_r[..carry_take]);
+            let mut tpos = carry_take;
             while tpos < tail_frames {
                 let take = (tail_frames - tpos).min(BLOCK_FRAMES);
                 let out = engine.process_block_with_elapsed_us(0.0);
@@ -425,10 +444,11 @@ where
             engine.seq.playing = false;
             let max_tail_frames = (max_tail_seconds.max(0.0) * sample_rate as f32).round() as usize;
             let threshold_lin = 10.0f32.powf(silence_threshold_db / 20.0);
-            let mut tail_l: Vec<f32> = Vec::new();
-            let mut tail_r: Vec<f32> = Vec::new();
+            let carry_take = carry_len.min(max_tail_frames);
+            let mut tail_l: Vec<f32> = carry_l[..carry_take].to_vec();
+            let mut tail_r: Vec<f32> = carry_r[..carry_take].to_vec();
             let mut consecutive = 0usize;
-            let mut rendered_tail = 0usize;
+            let mut rendered_tail = carry_take;
             while rendered_tail < max_tail_frames {
                 let take = (max_tail_frames - rendered_tail).min(BLOCK_FRAMES);
                 if take == 0 {
@@ -764,6 +784,136 @@ mod tests {
         for f in &report.files {
             assert!(f.exists());
         }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod convergence_c19_offline_tests {
+    use super::*;
+    use crate::commands::RtCommand;
+    use crate::engine::AudioEngine;
+    use sp16_core::{RackId, TrackId};
+    use sp16_dsp::{AhdsrParams, PlaybackMode, SvfMode};
+    use std::env;
+    use std::fs;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let d = env::temp_dir().join(format!("sp16_offline_c19_{label}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let _ = fs::create_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn offline_render_leave_tail_phase_continuity_88200_mod_64() -> Result<(), String> {
+        let dir = temp_dir("phase");
+        let mut engine = AudioEngine::new();
+        let r0 = RackId::from_const(0);
+        let t0 = TrackId::from_const(0);
+        // `loop_start = 1000` (>= the sampler's 64-frame seam crossfade) with a
+        // 32-frame marker plateau at the loop head. A marker at sample 0 with
+        // `loop_start = 0` would be skipped by the seam wrap (effective period
+        // 936, not 1000) and a single-sample impulse would be smeared by the
+        // 20 kHz low-pass into the seam equal-power hump, so neither would
+        // measure the marker position. With `loop_start >= 64` the loop period
+        // is exactly 1000 frames and the plateau crosses 0.5 within a few
+        // samples of its first frame.
+        let mut loop_sample = vec![0.05f32; 2000];
+        for s in &mut loop_sample[1000..1032] {
+            *s = 0.95;
+        }
+        let _ = engine
+            .load_track_sample_mono(r0, t0, &loop_sample)
+            .map_err(|e| format!("{e:?}"))?;
+        {
+            let cfg = engine.track_config_mut(r0, t0);
+            cfg.slice_region = crate::voice::SliceRegion::new(0, 2000, 1000);
+            cfg.playback_mode = PlaybackMode::Loop;
+            cfg.env_params = AhdsrParams::new(0, 0, 0, 1.0, 44_100);
+            cfg.filter_mode = SvfMode::LowPass;
+            cfg.filter_cutoff_hz = 20_000.0;
+            cfg.filter_resonance = 0.0;
+            cfg.gain = 1.0;
+            cfg.pan = 0.0;
+        }
+        let _ = engine.push_command(RtCommand::TriggerTrack {
+            rack: r0,
+            track: t0,
+            velocity: 127,
+            pitch_semitones: 0,
+            sample_offset: 0,
+        });
+        let cfg = OfflineRenderConfig {
+            mode: OfflineRenderMode::MasterMix,
+            bit_depth: WavBitDepth::Float32,
+            tail_mode: RenderTailMode::Leave {
+                max_tail_seconds: 0.05,
+                silence_threshold_db: -120.0,
+            },
+            normalize: false,
+            bars: 1,
+            sample_rate: 44_100,
+            output_dir: dir.clone(),
+            base_name: "phase".to_owned(),
+        };
+        let report = render_offline(&mut engine, &cfg, |_| {})?;
+        assert_eq!(report.total_frames, 88_200);
+        assert_eq!(report.total_frames % BLOCK_FRAMES, 8);
+        let bytes = fs::read(&report.files[0]).map_err(|e| e.to_string())?;
+        let data_bytes = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]) as usize;
+        let total_samples = data_bytes / 8;
+        let tail_len = total_samples.saturating_sub(report.total_frames);
+        assert!(tail_len >= 801, "tail too short: {tail_len}");
+        let sample_at = |idx: usize| -> f32 {
+            let off = 44 + idx * 8;
+            f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+        };
+        // Marker plateau recurs every 1000 frames (first at absolute 1000, then
+        // ... 88000, 89000). 89000 is tail index 800. Dropping the 56 surplus
+        // frames of the final partial 64-frame base block would shift it to
+        // 744, so this distinguishes exact remainder carry from block discard.
+        // Detect the first 0.5 crossing (low-pass rise is a few samples);
+        // the 0.05 baseline and seam humps (~0.07) never cross it.
+        let mut marker_idx = tail_len;
+        for t in 0..tail_len {
+            if sample_at(report.total_frames + t).abs() > 0.5 {
+                marker_idx = t;
+                break;
+            }
+        }
+        assert!(
+            marker_idx.abs_diff(800) <= 12,
+            "marker at tail index {marker_idx}, expected 800 (rem=56 phase continuity)"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn offline_render_restores_live_sample_clock_and_blocks_processed() -> Result<(), String> {
+        let dir = temp_dir("clocks");
+        let mut engine = AudioEngine::new();
+        for _ in 0..3 {
+            let _ = engine.process_block();
+        }
+        let clock_before = engine.sample_clock();
+        let blocks_before = engine.blocks_processed();
+        assert!(blocks_before >= 3);
+        let cfg = OfflineRenderConfig {
+            mode: OfflineRenderMode::MasterMix,
+            bit_depth: WavBitDepth::Pcm24,
+            tail_mode: RenderTailMode::Cut,
+            normalize: false,
+            bars: 1,
+            sample_rate: 44_100,
+            output_dir: dir.clone(),
+            base_name: "clocks".to_owned(),
+        };
+        let _report = render_offline(&mut engine, &cfg, |_| {})?;
+        assert_eq!(engine.sample_clock(), clock_before);
+        assert_eq!(engine.blocks_processed(), blocks_before);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

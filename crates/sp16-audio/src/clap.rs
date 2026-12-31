@@ -594,8 +594,10 @@ impl ClapQuarantineLedger {
         mut processor: Box<dyn ClapProcessor>,
     ) -> Result<(), BudgetError> {
         processor.on_quarantined();
-        self.immortal_handles.push(ManuallyDrop::new(processor));
+        // Charge `MemoryBudget` + record the ledger entry BEFORE pushing the immortal handle so
+        // a `BudgetError` never leaves `immortal_handles` diverged from the budget ledger.
         self.quarantine_plugin(budget, plugin_id, reason, footprint_bytes)?;
+        self.immortal_handles.push(ManuallyDrop::new(processor));
         Ok(())
     }
 
@@ -1938,5 +1940,64 @@ impl ClapHostPool {
 impl Default for ClapHostPool {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod convergence_c19_clap_tests {
+    use super::*;
+    use sp16_core::budget::CLAP_POOL_MAX_BYTES;
+    use sp16_core::{BudgetError, BudgetPool, MemoryBudget};
+
+    #[test]
+    fn quarantine_processor_budget_failure_leaves_immortal_handles_unchanged() {
+        let budget = MemoryBudget::new();
+        let mut ledger = ClapQuarantineLedger::new();
+        let fill = CLAP_POOL_MAX_BYTES - 1024;
+        assert!(ledger
+            .quarantine_plugin(
+                &budget,
+                "org.test.fill",
+                ClapQuarantineReason::ProbeCrash,
+                fill,
+            )
+            .is_ok());
+        let handles_before = ledger.immortal_handle_count();
+        let entries_before = ledger.quarantined_count();
+        let charged_before = ledger.total_charged_bytes();
+        let used_before = budget.used(BudgetPool::Clap);
+
+        let result = ledger.quarantine_processor(
+            &budget,
+            "org.test.fail",
+            ClapQuarantineReason::ProbeCrash,
+            4096,
+            Box::new(ClapGainFx::new("org.test.fail")),
+        );
+        assert!(matches!(
+            result,
+            Err(BudgetError::PoolCeilingExceeded { .. })
+        ));
+        assert_eq!(ledger.immortal_handle_count(), handles_before);
+        assert_eq!(ledger.quarantined_count(), entries_before);
+        assert_eq!(ledger.total_charged_bytes(), charged_before);
+        assert_eq!(budget.used(BudgetPool::Clap), used_before);
+        assert!(!ledger.is_quarantined("org.test.fail"));
+
+        // Successful quarantine charges budget AND pushes exactly one immortal handle.
+        assert!(ledger
+            .quarantine_processor(
+                &budget,
+                "org.test.ok",
+                ClapQuarantineReason::ProbeCrash,
+                512,
+                Box::new(ClapGainFx::new("org.test.ok")),
+            )
+            .is_ok());
+        assert_eq!(ledger.immortal_handle_count(), handles_before + 1);
+        assert_eq!(ledger.quarantined_count(), entries_before + 1);
+        assert_eq!(ledger.total_charged_bytes(), charged_before + 512);
+        assert_eq!(budget.used(BudgetPool::Clap), used_before + 512);
+        assert!(ledger.is_quarantined("org.test.ok"));
     }
 }
