@@ -512,7 +512,7 @@ pub struct VoiceSlot {
     pub disk_stream_loop: bool,
     pub stream_frame_pos: usize,
     pub stream_end_frame: usize,
-    pub streamer_id: usize,
+    pub streamer_id: u64,
     pub last_out_l: f32,
     pub last_out_r: f32,
     /// Remaining samples of the real 16-sample fast fade-out amp ramp (0 = inactive).
@@ -540,7 +540,7 @@ impl VoiceSlot {
             disk_stream_loop: false,
             stream_frame_pos: 0,
             stream_end_frame: 0,
-            streamer_id: 0,
+            streamer_id: 0u64,
             last_out_l: 0.0,
             last_out_r: 0.0,
             fade_out_16_rem: 0,
@@ -976,6 +976,11 @@ pub(crate) fn render_voice_slot_into(
             v.streaming_from_disk = false;
             return false;
         };
+        if v.streamer_id == 0 || streamer.instance_id() != v.streamer_id {
+            v.active = false;
+            v.streaming_from_disk = false;
+            return false;
+        }
         let mut raw_l = [0.0f32; BLOCK_FRAMES];
         let mut raw_r = [0.0f32; BLOCK_FRAMES];
         let want = BLOCK_FRAMES.saturating_sub(start_i);
@@ -1102,17 +1107,24 @@ pub(crate) fn render_voice_slot_into(
         if rendered == 0 {
             if buf.is_disk_streamed() && v.stream_frame_pos < v.stream_end_frame && !v.env.is_idle()
             {
-                v.streaming_from_disk = true;
-                return render_voice_slot_into(
-                    v,
-                    voice_orig_idx,
-                    samples,
-                    stretchers,
-                    out_l,
-                    out_r,
-                    gl,
-                    gr,
-                );
+                if let Some(streamer) = buf.disk_streamer() {
+                    if v.streamer_id != 0 && streamer.instance_id() == v.streamer_id {
+                        v.streaming_from_disk = true;
+                        return render_voice_slot_into(
+                            v,
+                            voice_orig_idx,
+                            samples,
+                            stretchers,
+                            out_l,
+                            out_r,
+                            gl,
+                            gr,
+                        );
+                    }
+                }
+                v.active = false;
+                v.streaming_from_disk = false;
+                return false;
             }
             v.active = false;
             return false;
@@ -1141,39 +1153,48 @@ pub(crate) fn render_voice_slot_into(
             v.active = false;
         } else if !v.sampler.is_active() {
             if buf.is_disk_streamed() && v.stream_frame_pos < v.stream_end_frame {
-                v.streaming_from_disk = true;
-                let rem = BLOCK_FRAMES.saturating_sub(rendered);
-                if rem > 0 {
-                    if let Some(streamer) = buf.disk_streamer() {
-                        let mut tail_l = [0.0f32; BLOCK_FRAMES];
-                        let mut tail_r = [0.0f32; BLOCK_FRAMES];
-                        let got =
-                            streamer.read_stereo_block(&mut tail_l[..rem], &mut tail_r[..rem]);
-                        for k in 0..got {
-                            if v.env.is_idle()
-                                || (!v.disk_stream_loop && v.stream_frame_pos >= v.stream_end_frame)
-                            {
-                                v.active = false;
-                                v.streaming_from_disk = false;
-                                break;
-                            }
-                            let i = rendered + k;
-                            let (fade_g, fade_done) = v.next_fade_gain();
-                            let env_v = v.env.next_sample();
-                            let fl = v.filter_l.process_sample(tail_l[k]) * env_v * fade_g;
-                            let fr = v.filter_r.process_sample(tail_r[k]) * env_v * fade_g;
-                            v.last_out_l = fl;
-                            v.last_out_r = fr;
-                            out_l[i] = scrub_f32(out_l[i] + fl * gl);
-                            out_r[i] = scrub_f32(out_r[i] + fr * gr);
-                            v.stream_frame_pos = v.stream_frame_pos.saturating_add(1);
-                            if fade_done {
-                                v.active = false;
-                                v.streaming_from_disk = false;
-                                break;
+                if let Some(streamer) = buf.disk_streamer() {
+                    if v.streamer_id != 0 && streamer.instance_id() == v.streamer_id {
+                        v.streaming_from_disk = true;
+                        let rem = BLOCK_FRAMES.saturating_sub(rendered);
+                        if rem > 0 {
+                            let mut tail_l = [0.0f32; BLOCK_FRAMES];
+                            let mut tail_r = [0.0f32; BLOCK_FRAMES];
+                            let got =
+                                streamer.read_stereo_block(&mut tail_l[..rem], &mut tail_r[..rem]);
+                            for k in 0..got {
+                                if v.env.is_idle()
+                                    || (!v.disk_stream_loop
+                                        && v.stream_frame_pos >= v.stream_end_frame)
+                                {
+                                    v.active = false;
+                                    v.streaming_from_disk = false;
+                                    break;
+                                }
+                                let i = rendered + k;
+                                let (fade_g, fade_done) = v.next_fade_gain();
+                                let env_v = v.env.next_sample();
+                                let fl = v.filter_l.process_sample(tail_l[k]) * env_v * fade_g;
+                                let fr = v.filter_r.process_sample(tail_r[k]) * env_v * fade_g;
+                                v.last_out_l = fl;
+                                v.last_out_r = fr;
+                                out_l[i] = scrub_f32(out_l[i] + fl * gl);
+                                out_r[i] = scrub_f32(out_r[i] + fr * gr);
+                                v.stream_frame_pos = v.stream_frame_pos.saturating_add(1);
+                                if fade_done {
+                                    v.active = false;
+                                    v.streaming_from_disk = false;
+                                    break;
+                                }
                             }
                         }
+                    } else {
+                        v.active = false;
+                        v.streaming_from_disk = false;
                     }
+                } else {
+                    v.active = false;
+                    v.streaming_from_disk = false;
                 }
             } else {
                 v.active = false;
@@ -1188,7 +1209,17 @@ pub(crate) fn render_voice_slot_into(
         if !v.sampler.is_active() || v.env.is_idle() {
             if !v.env.is_idle() && buf.is_disk_streamed() && v.stream_frame_pos < v.stream_end_frame
             {
-                v.streaming_from_disk = true;
+                if let Some(streamer) = buf.disk_streamer() {
+                    if v.streamer_id != 0 && streamer.instance_id() == v.streamer_id {
+                        v.streaming_from_disk = true;
+                    } else {
+                        v.active = false;
+                        v.streaming_from_disk = false;
+                    }
+                } else {
+                    v.active = false;
+                    v.streaming_from_disk = false;
+                }
             } else {
                 v.active = false;
             }
@@ -1198,7 +1229,17 @@ pub(crate) fn render_voice_slot_into(
         let Some(sl) = v.sampler.next_sample(src_l) else {
             if !v.env.is_idle() && buf.is_disk_streamed() && v.stream_frame_pos < v.stream_end_frame
             {
-                v.streaming_from_disk = true;
+                if let Some(streamer) = buf.disk_streamer() {
+                    if v.streamer_id != 0 && streamer.instance_id() == v.streamer_id {
+                        v.streaming_from_disk = true;
+                    } else {
+                        v.active = false;
+                        v.streaming_from_disk = false;
+                    }
+                } else {
+                    v.active = false;
+                    v.streaming_from_disk = false;
+                }
             } else {
                 v.active = false;
             }
@@ -1409,7 +1450,7 @@ impl GlobalVoicePool {
     /// Cut any other active voice currently owning the same `Arc<DiskStreamer>` so two voices
     /// can never concurrently split/consume a single SPSC `StreamRing`. The earlier voice is
     /// parked as a clickless 16-sample ramp tail and fully stopped before the new rearm.
-    fn cut_shared_streamer_voices(&mut self, keep_idx: usize, streamer_id: usize) {
+    fn cut_shared_streamer_voices(&mut self, keep_idx: usize, streamer_id: u64) {
         for i in 0..GLOBAL_VOICE_COUNT {
             if i == keep_idx {
                 continue;
@@ -1421,7 +1462,7 @@ impl GlobalVoicePool {
             let displaced = self.voices[i];
             self.park_stolen_voice(&displaced);
             self.voices[i].streaming_from_disk = false;
-            self.voices[i].streamer_id = 0;
+            self.voices[i].streamer_id = 0u64;
             self.voices[i].active = false;
             self.voices[i].sampler.stop();
             self.voices[i].env.reset();
@@ -1638,11 +1679,11 @@ impl GlobalVoicePool {
         let mut stream_frame_pos = end_f;
         let mut stream_end_frame = end_f;
         let mut disk_stream_loop = false;
-        let mut streamer_id = 0usize;
+        let mut streamer_id = 0u64;
 
         if let Some(streamer) = disk_streamer {
             if end_f > head_len || start_f >= head_len {
-                streamer_id = Arc::as_ptr(streamer) as usize;
+                streamer_id = streamer.instance_id();
                 self.cut_shared_streamer_voices(idx, streamer_id);
                 disk_stream_loop = is_loop;
                 stream_end_frame = end_f;
@@ -2150,7 +2191,7 @@ mod convergence_c19_voice_tests {
             |_, _| false,
         );
         assert!(pool.voice(a.voice_index).is_some_and(|v| v.active));
-        let key = Arc::as_ptr(&streamer) as usize;
+        let key = streamer.instance_id();
         assert_eq!(pool.voice(a.voice_index).map(|v| v.streamer_id), Some(key));
 
         let b = pool.trigger_voice_with_sample(
@@ -2283,6 +2324,116 @@ mod convergence_c19_voice_tests {
         // Fade must have completed and deactivated the voice.
         assert!(pool.voice(alloc.voice_index).is_some_and(|v| !v.active));
         streamer.stop();
+        Ok(())
+    }
+
+    #[test]
+    fn stale_streaming_voice_stops_when_sample_slot_replaced() -> Result<(), String> {
+        let total = 4096usize;
+        let head = vec![0.0f32; 64];
+        let left_a: Arc<[f32]> = vec![0.25f32; total].into();
+        let right_a: Arc<[f32]> = vec![0.25f32; total].into();
+        let left_b: Arc<[f32]> = vec![-0.75f32; total].into();
+        let right_b: Arc<[f32]> = vec![-0.75f32; total].into();
+        let streamer_a = Arc::new(
+            DiskStreamer::spawn(
+                DiskStreamSource::MemoryStereo {
+                    left: left_a,
+                    right: right_a,
+                },
+                512,
+            )
+            .map_err(|e| format!("spawn streamer a: {e:?}"))?,
+        );
+        let streamer_b = Arc::new(
+            DiskStreamer::spawn(
+                DiskStreamSource::MemoryStereo {
+                    left: left_b,
+                    right: right_b,
+                },
+                512,
+            )
+            .map_err(|e| format!("spawn streamer b: {e:?}"))?,
+        );
+        let sample_a = SampleBuffer::from_mono(&head).with_disk_streamer(Arc::clone(&streamer_a));
+        let sample_b = SampleBuffer::from_mono(&head).with_disk_streamer(Arc::clone(&streamer_b));
+
+        let mut bank = SampleBank::new();
+        if !bank.insert(0, sample_a.clone()) {
+            streamer_a.stop();
+            streamer_b.stop();
+            return Err("insert sample_a failed".to_string());
+        }
+
+        let mut pool = GlobalVoicePool::new();
+        let alloc = pool.trigger_voice_with_sample(
+            make_region_params(
+                TrackId::from_const(0),
+                total,
+                PlaybackMode::Loop,
+                SliceRegion::new(256, total, 256),
+            ),
+            &sample_a,
+            |_, _| false,
+        );
+
+        let Some(v) = pool.voice(alloc.voice_index) else {
+            streamer_a.stop();
+            streamer_b.stop();
+            return Err("missing voice after trigger".to_string());
+        };
+        if !v.active || !v.streaming_from_disk {
+            streamer_a.stop();
+            streamer_b.stop();
+            return Err("voice did not enter disk streaming".to_string());
+        }
+        let old_streamer_id = v.streamer_id;
+
+        if !bank.insert(0, sample_b) {
+            streamer_a.stop();
+            streamer_b.stop();
+            return Err("replace sample slot failed".to_string());
+        }
+
+        streamer_b.start(false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while streamer_b.available_frames() < BLOCK_FRAMES {
+            if std::time::Instant::now() >= deadline {
+                streamer_a.stop();
+                streamer_b.stop();
+                return Err("replacement streamer did not prefetch".to_string());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        let mut out_l = [0.0f32; BLOCK_FRAMES];
+        let mut out_r = [0.0f32; BLOCK_FRAMES];
+        let _ = pool.render_track_voices(
+            RackId::ZERO,
+            TrackId::from_const(0),
+            &bank,
+            (&mut out_l, &mut out_r),
+            (1.0, 1.0),
+        );
+
+        let Some(v_after) = pool.voice(alloc.voice_index) else {
+            streamer_a.stop();
+            streamer_b.stop();
+            return Err("missing voice after render".to_string());
+        };
+        let stopped_cleanly = !v_after.active && !v_after.streaming_from_disk;
+        let no_new_streamer_read =
+            out_l.iter().all(|s| s.abs() < 1e-4) && out_r.iter().all(|s| s.abs() < 1e-4);
+        let id_changed = streamer_b.instance_id() != old_streamer_id;
+
+        streamer_a.stop();
+        streamer_b.stop();
+
+        if !id_changed || !stopped_cleanly || !no_new_streamer_read {
+            return Err(
+                "stale streaming voice was not stopped cleanly on slot replacement".to_string(),
+            );
+        }
         Ok(())
     }
 }

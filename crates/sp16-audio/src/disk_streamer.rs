@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
+static NEXT_STREAMER_ID: AtomicU64 = AtomicU64::new(1);
+
 use sp16_dsp::{scrub_f32, SAMPLE_RATE_HZ};
 use sp16_hal_sys::{sys_futex_wait, sys_futex_wake};
 
@@ -532,10 +534,15 @@ struct StreamerShared {
     streamed_frames: AtomicU64,
     underrun_count: AtomicU64,
     file_backed: AtomicBool,
+    instance_id: u64,
 }
 
 impl StreamerShared {
     fn new(ring_frames: usize, file_backed: bool) -> Self {
+        let mut instance_id = NEXT_STREAMER_ID.fetch_add(1, Ordering::Relaxed);
+        if instance_id == 0 {
+            instance_id = NEXT_STREAMER_ID.fetch_add(1, Ordering::Relaxed);
+        }
         Self {
             ring_l: StreamRing::new_power_of_two(ring_frames),
             ring_r: StreamRing::new_power_of_two(ring_frames),
@@ -554,6 +561,7 @@ impl StreamerShared {
             streamed_frames: AtomicU64::new(0),
             underrun_count: AtomicU64::new(0),
             file_backed: AtomicBool::new(file_backed),
+            instance_id,
         }
     }
 
@@ -640,6 +648,12 @@ impl DiskStreamer {
     #[inline]
     pub const fn should_stream_from_disk(frame_count: usize) -> bool {
         frame_count >= DISK_STREAM_THRESHOLD_FRAMES
+    }
+
+    /// Monotonic non-zero instance ID for this streamer.
+    #[inline]
+    pub fn instance_id(&self) -> u64 {
+        self.shared.instance_id
     }
 
     /// Spawn a Core 1 `DiskStreamer` thread (`RtThreadRole::DiskStreamer`, `SCHED_FIFO 45`).
