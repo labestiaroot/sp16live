@@ -31,6 +31,7 @@
 #define SP16_PATH_MAX_SEGS (32u)
 #define SP16_NEXT_TARGET_MAX_LEN (32u)
 #define SP16_CRASH_ALTSTACK_BYTES (65536u)
+#define SP16_CRASH_ALTSTACK_MIN_BYTES (16384u)
 #define SP16_DEFAULT_CRASH_LOG_PATH "/run/sp16-crash.log"
 
 /* Linux kernel ABI-stable ioctl numbers (identical on x86_64 and ARMv7). */
@@ -826,6 +827,33 @@ sp16_hal_status_t sp16_hal_write_next_target(const char *path, const char *targe
     }
 
 #if defined(__linux__)
+    char parent_dir[SP16_PATH_MAX_BYTES + 1u];
+    char base_name[SP16_PATH_MAX_BYTES + 1u];
+    char tmp_name[SP16_PATH_MAX_BYTES + 1u];
+
+    const char *last_slash = strrchr(path, '/');
+    const char *base_ptr = (last_slash == NULL) ? path : (last_slash + 1);
+    const size_t base_len = strlen(base_ptr);
+    if (base_len == 0u || base_len + 4u > SP16_PATH_MAX_BYTES) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+    memcpy(base_name, base_ptr, base_len);
+    base_name[base_len] = '\0';
+    memcpy(tmp_name, base_ptr, base_len);
+    memcpy(tmp_name + base_len, ".tmp", 5u);
+
+    if (last_slash == NULL) {
+        parent_dir[0] = '.';
+        parent_dir[1] = '\0';
+    } else if (last_slash == path) {
+        parent_dir[0] = '/';
+        parent_dir[1] = '\0';
+    } else {
+        const size_t dir_len = (size_t)(last_slash - path);
+        memcpy(parent_dir, path, dir_len);
+        parent_dir[dir_len] = '\0';
+    }
+
     char tmp_path[SP16_PATH_MAX_BYTES + 1u];
     memcpy(tmp_path, path, path_len);
     memcpy(tmp_path + path_len, ".tmp", 5u);
@@ -840,8 +868,18 @@ sp16_hal_status_t sp16_hal_write_next_target(const char *path, const char *targe
     payload[target_len] = '\n';
     const size_t payload_len = target_len + 1u;
 
-    const int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    const int dir_fd = open(parent_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dir_fd < 0) {
+        return SP16_HAL_ERR_SYS;
+    }
+
+    const int fd = openat(
+        dir_fd,
+        tmp_name,
+        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+        0644);
     if (fd < 0) {
+        (void)close(dir_fd);
         return SP16_HAL_ERR_SYS;
     }
 
@@ -855,43 +893,28 @@ sp16_hal_status_t sp16_hal_write_next_target(const char *path, const char *targe
             ++retries;
         } else {
             (void)close(fd);
-            (void)unlink(tmp_path);
+            (void)unlinkat(dir_fd, tmp_name, 0);
+            (void)close(dir_fd);
             return SP16_HAL_ERR_SYS;
         }
     }
 
     if (fsync(fd) != 0) {
         (void)close(fd);
-        (void)unlink(tmp_path);
+        (void)unlinkat(dir_fd, tmp_name, 0);
+        (void)close(dir_fd);
         return SP16_HAL_ERR_SYS;
     }
 
     if (close(fd) != 0) {
-        (void)unlink(tmp_path);
+        (void)unlinkat(dir_fd, tmp_name, 0);
+        (void)close(dir_fd);
         return SP16_HAL_ERR_SYS;
     }
 
-    if (rename(tmp_path, path) != 0) {
-        (void)unlink(tmp_path);
-        return SP16_HAL_ERR_SYS;
-    }
-
-    char parent_dir[SP16_PATH_MAX_BYTES + 1u];
-    const char *last_slash = strrchr(path, '/');
-    if (last_slash == NULL) {
-        parent_dir[0] = '.';
-        parent_dir[1] = '\0';
-    } else if (last_slash == path) {
-        parent_dir[0] = '/';
-        parent_dir[1] = '\0';
-    } else {
-        const size_t dir_len = (size_t)(last_slash - path);
-        memcpy(parent_dir, path, dir_len);
-        parent_dir[dir_len] = '\0';
-    }
-
-    const int dir_fd = open(parent_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    if (dir_fd < 0) {
+    if (renameat(dir_fd, tmp_name, dir_fd, base_name) != 0) {
+        (void)unlinkat(dir_fd, tmp_name, 0);
+        (void)close(dir_fd);
         return SP16_HAL_ERR_SYS;
     }
 
@@ -1321,6 +1344,30 @@ void sp16_hal_shutdown_clear(void)
 #endif
 }
 
+sp16_hal_status_t sp16_hal_crash_guard_install_thread_altstack(
+    void *stack_buf,
+    size_t stack_bytes)
+{
+#if defined(__linux__)
+    if (stack_buf == NULL || stack_bytes < SP16_CRASH_ALTSTACK_MIN_BYTES) {
+        return SP16_HAL_ERR_INVALID_ARG;
+    }
+    stack_t alt;
+    memset(&alt, 0, sizeof(alt));
+    alt.ss_sp = stack_buf;
+    alt.ss_size = stack_bytes;
+    alt.ss_flags = 0;
+    if (sigaltstack(&alt, NULL) != 0) {
+        return SP16_HAL_ERR_SYS;
+    }
+    return SP16_HAL_OK;
+#else
+    (void)stack_buf;
+    (void)stack_bytes;
+    return SP16_HAL_ERR_UNSUPPORTED;
+#endif
+}
+
 sp16_hal_status_t sp16_hal_crash_guard_install(void)
 {
 #if defined(__linux__)
@@ -1329,12 +1376,9 @@ sp16_hal_status_t sp16_hal_crash_guard_install(void)
     g_shutdown_requested = 0;
     g_shutdown_signal = 0;
 
-    stack_t alt;
-    memset(&alt, 0, sizeof(alt));
-    alt.ss_sp = g_crash_altstack;
-    alt.ss_size = sizeof(g_crash_altstack);
-    alt.ss_flags = 0;
-    if (sigaltstack(&alt, NULL) != 0) {
+    if (sp16_hal_crash_guard_install_thread_altstack(
+            g_crash_altstack,
+            sizeof(g_crash_altstack)) != SP16_HAL_OK) {
         return SP16_HAL_ERR_SYS;
     }
 

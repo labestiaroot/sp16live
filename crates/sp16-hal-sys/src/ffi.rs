@@ -102,6 +102,10 @@ extern "C" {
         crash_log_path: *const c_char,
     );
     fn sp16_hal_crash_guard_install() -> c_int;
+    fn sp16_hal_crash_guard_install_thread_altstack(
+        stack_buf: *mut u8,
+        stack_bytes: usize,
+    ) -> c_int;
     fn sp16_hal_shutdown_requested() -> bool;
     fn sp16_hal_shutdown_signal() -> i32;
     fn sp16_hal_shutdown_clear();
@@ -489,6 +493,11 @@ pub(crate) fn crash_guard_register_fds(
 pub(crate) fn crash_guard_install() -> c_int {
     // SAFETY: Installs static 64 KiB sigaltstack and async-signal-safe signal handlers.
     unsafe { sp16_hal_crash_guard_install() }
+}
+
+pub(crate) fn crash_guard_install_thread_altstack(stack: &mut [u8]) -> c_int {
+    // SAFETY: stack is valid for stack.len() writable bytes; C validates pointer and size.
+    unsafe { sp16_hal_crash_guard_install_thread_altstack(stack.as_mut_ptr(), stack.len()) }
 }
 
 pub(crate) fn shutdown_requested() -> bool {

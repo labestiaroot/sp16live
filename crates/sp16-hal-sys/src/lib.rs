@@ -14,6 +14,7 @@ pub enum HalStatus {
     ForbiddenPath = -2,
     Unsupported = -3,
     SysError = -4,
+    Timeout = -5,
 }
 
 impl HalStatus {
@@ -24,6 +25,7 @@ impl HalStatus {
             -1 => Self::InvalidArg,
             -2 => Self::ForbiddenPath,
             -3 => Self::Unsupported,
+            -5 => Self::Timeout,
             _ => Self::SysError,
         }
     }
@@ -323,6 +325,13 @@ pub fn crash_guard_register_fds(
 #[inline]
 pub fn crash_guard_install() -> Result<(), HalStatus> {
     HalStatus::from_raw(ffi::crash_guard_install()).into_result()
+}
+
+/// Install a caller-provided per-thread `sigaltstack` for `CrashGuard`.
+/// Rejects buffers smaller than `MINSIGSTKSZ` (`16384` bytes).
+#[inline]
+pub fn crash_guard_install_thread_altstack(stack: &mut [u8]) -> Result<(), HalStatus> {
+    HalStatus::from_raw(ffi::crash_guard_install_thread_altstack(stack)).into_result()
 }
 
 /// Returns `true` if a clean termination signal (`SIGTERM` or `SIGINT`) was received.
@@ -1579,6 +1588,8 @@ mod tests {
             write_next_target(&path_str, "menu"),
             Err(HalStatus::SysError)
         );
+        assert!(!real_dir.join("sp16-next").exists());
+        assert!(!real_dir.join("sp16-next.tmp").exists());
 
         let _ = std::fs::remove_file(&symlink_dir);
         let _ = std::fs::remove_dir_all(&base);
@@ -1642,6 +1653,24 @@ mod tests {
             Err(HalStatus::ForbiddenPath)
         );
         assert_eq!(crash_guard_install(), Ok(()));
+    }
+
+    #[test]
+    fn crash_guard_thread_altstack_and_timeout_status() {
+        assert_eq!(HalStatus::from_raw(-5), HalStatus::Timeout);
+        assert_eq!(HalStatus::Timeout as i32, -5);
+
+        assert_eq!(
+            crash_guard_install_thread_altstack(&mut []),
+            Err(HalStatus::InvalidArg)
+        );
+        let mut small = [0u8; 1024];
+        assert_eq!(
+            crash_guard_install_thread_altstack(&mut small),
+            Err(HalStatus::InvalidArg)
+        );
+        let mut stack = [0u8; 16384];
+        assert_eq!(crash_guard_install_thread_altstack(&mut stack), Ok(()));
     }
 
     #[test]

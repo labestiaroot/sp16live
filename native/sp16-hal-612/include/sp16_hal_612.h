@@ -51,7 +51,8 @@ typedef enum sp16_hal_status {
     SP16_HAL_ERR_INVALID_ARG = -1,
     SP16_HAL_ERR_FORBIDDEN_PATH = -2,
     SP16_HAL_ERR_UNSUPPORTED = -3,
-    SP16_HAL_ERR_SYS = -4
+    SP16_HAL_ERR_SYS = -4,
+    SP16_HAL_ERR_TIMEOUT = -5
 } sp16_hal_status_t;
 
 /*
@@ -221,6 +222,14 @@ void sp16_hal_crash_guard_register_fds(
  * shutdown handler for SIGTERM and SIGINT (polled via sp16_hal_shutdown_requested()).
  */
 sp16_hal_status_t sp16_hal_crash_guard_install(void);
+
+/*
+ * Install a caller-provided per-thread sigaltstack for CrashGuard. Rejects
+ * NULL or buffers smaller than MINSIGSTKSZ (16384 bytes).
+ */
+sp16_hal_status_t sp16_hal_crash_guard_install_thread_altstack(
+    void *stack_buf,
+    size_t stack_bytes);
 
 /* Query/clear clean shutdown request latched by SIGTERM or SIGINT. */
 bool sp16_hal_shutdown_requested(void);

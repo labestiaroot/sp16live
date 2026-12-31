@@ -239,7 +239,9 @@ pub fn write_sp16_next(next_path: &str, target: &str) -> Result<(), &'static str
         Err(HalStatus::ForbiddenPath) => Err("write_next_target blocked forbidden path"),
         Err(HalStatus::InvalidArg) => Err("write_next_target rejected invalid argument"),
         Err(HalStatus::Unsupported) => Err("write_next_target unsupported on this host"),
-        Err(HalStatus::SysError | HalStatus::Ok) => Err("write_next_target I/O failure"),
+        Err(HalStatus::SysError | HalStatus::Timeout | HalStatus::Ok) => {
+            Err("write_next_target I/O failure")
+        }
     }
 }
 

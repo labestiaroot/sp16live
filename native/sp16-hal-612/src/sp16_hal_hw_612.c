@@ -1532,7 +1532,7 @@ sp16_hw_panel_t *sp16_hw_panel_open(
         return NULL;
     }
 
-    const int spi_fd = open(eff_spi, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    const int spi_fd = open(eff_spi, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     if (spi_fd < 0) {
         sp16_hw_release_slot(&g_panel_slot.in_use);
         return NULL;
@@ -1634,10 +1634,13 @@ sp16_hal_status_t sp16_hw_panel_xfer_timed(
      * 5 ms + 3 ms double-sleep cadence degradation.
      */
     if (panel->primed) {
-        (void)sp16_hw_panel_wait_xready2(
+        const bool xready2_ready = sp16_hw_panel_wait_xready2(
             panel->gpio_line_fd,
             &panel->last_xready2,
             SP16_HW_XREADY2_POLL_MAX_STEPS);
+        if (!xready2_ready && tx_in[103] == 0u) {
+            return SP16_HAL_ERR_TIMEOUT;
+        }
     } else {
         struct gpio_v2_line_values vals;
         memset(&vals, 0, sizeof(vals));
@@ -1950,7 +1953,7 @@ sp16_hw_strip_t *sp16_hw_strip_open(const char *spidev_path)
         (void)sp16_hw_sleep_us(2000u);
     }
 
-    const int spi_fd = open(eff_spi, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    const int spi_fd = open(eff_spi, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     if (spi_fd < 0) {
         if (pcon_fd >= 0) {
             (void)close(pcon_fd);
@@ -2241,7 +2244,7 @@ sp16_hw_dac_t *sp16_hw_dac_open(
         return NULL;
     }
 
-    const int spi_fd = open(eff_spi, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    const int spi_fd = open(eff_spi, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     if (spi_fd < 0) {
         sp16_hw_release_slot(&g_dac_slot.in_use);
         return NULL;
@@ -3623,6 +3626,7 @@ sp16_hal_status_t sp16_hw_alsa_open_ak4452_streams(
         opened_1c = true;
     }
 
+    alsa->streams_started = false;
     return SP16_HAL_OK;
 
 rollback_ak4452:
