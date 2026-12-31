@@ -890,7 +890,7 @@ sp16_hal_status_t sp16_hal_write_next_target(const char *path, const char *targe
         parent_dir[dir_len] = '\0';
     }
 
-    const int dir_fd = open(parent_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    const int dir_fd = open(parent_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (dir_fd < 0) {
         return SP16_HAL_ERR_SYS;
     }

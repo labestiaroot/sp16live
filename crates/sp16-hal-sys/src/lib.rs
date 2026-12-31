@@ -1557,6 +1557,34 @@ mod tests {
     }
 
     #[test]
+    fn write_next_target_rejects_symlink_parent_dir() {
+        use std::os::unix::fs::symlink;
+
+        let pid = std::process::id();
+        let base = std::env::temp_dir().join(std::format!("sp16_hal_symlink_parent_{pid}"));
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(std::fs::create_dir_all(&base).is_ok());
+
+        let real_dir = base.join("real");
+        assert!(std::fs::create_dir_all(&real_dir).is_ok());
+
+        let symlink_dir = base.join("link");
+        let _ = std::fs::remove_file(&symlink_dir);
+        assert!(symlink(&real_dir, &symlink_dir).is_ok());
+
+        let target_path = symlink_dir.join("sp16-next");
+        let path_str = target_path.to_string_lossy();
+
+        assert_eq!(
+            write_next_target(&path_str, "menu"),
+            Err(HalStatus::SysError)
+        );
+
+        let _ = std::fs::remove_file(&symlink_dir);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn alsa_teardown_order_matches_red_09() {
         let order = alsa_teardown_order();
         assert_eq!(
