@@ -461,7 +461,41 @@ impl PresetStore {
         let mut preset = Self::load_preset(&old_path)?;
         preset.name = new_name.to_owned();
         let new_path = Self::save_preset(dir, &preset)?;
-        if new_path != old_path {
+        let new_filename = new_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let should_remove_old = if !new_filename.eq_ignore_ascii_case(old_filename) {
+            true
+        } else if new_filename != old_filename {
+            // Case-only rename (e.g. "bass.preset" -> "Bass.preset"):
+            // On case-insensitive FAT32/vfat, old_path and new_path alias the same
+            // directory entry/inode, so unlinking old_path would delete the newly
+            // saved preset. Only unlink on case-sensitive Unix filesystems when
+            // symlink_metadata confirms distinct files (different dev/ino).
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                match (
+                    fs::symlink_metadata(&old_path),
+                    fs::symlink_metadata(&new_path),
+                ) {
+                    (Ok(old_meta), Ok(new_meta)) => {
+                        !old_meta.file_type().is_symlink()
+                            && (old_meta.dev() != new_meta.dev()
+                                || old_meta.ino() != new_meta.ino())
+                    }
+                    _ => false,
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        } else {
+            false
+        };
+        if should_remove_old {
             let _ = fs::remove_file(&old_path);
             if let Ok(dh) = File::open(dir) {
                 let _ = dh.sync_all();
@@ -1068,5 +1102,56 @@ mod tests {
             kind: PresetLocationKind::Plugin,
         });
         assert!(bp.is_empty());
+    }
+
+    #[test]
+    fn w1_c01_rename_preset_case_only_preserves_updated_preset() {
+        let dir = std::env::temp_dir().join(format!("sp16_presets_w1_c01_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(fs::create_dir_all(&dir).is_ok());
+
+        let original = FxPreset {
+            name: "bass".to_owned(),
+            category: "Filter".to_owned(),
+            descriptor: FxDescriptorId::STOCK_FILTER,
+            params: [0.25, 0.5, 0.75, 0.1, 0.9, 0.5],
+            plugin_id: None,
+            opaque_state: Vec::new(),
+            created_unix_ms: 0,
+        };
+        let saved = PresetStore::save_preset(&dir, &original);
+        assert!(saved.is_ok());
+        if let Ok(saved_path) = saved {
+            assert_eq!(
+                saved_path.file_name().and_then(|n| n.to_str()),
+                Some("bass.preset")
+            );
+        }
+
+        let renamed = PresetStore::rename_preset(&dir, "bass.preset", "Bass");
+        assert!(renamed.is_ok());
+        if let Ok(new_path) = renamed {
+            assert_eq!(
+                new_path.file_name().and_then(|n| n.to_str()),
+                Some("Bass.preset")
+            );
+            assert!(new_path.exists());
+            let loaded = PresetStore::load_preset(&new_path);
+            assert!(loaded.is_ok());
+            if let Ok(preset) = loaded {
+                assert_eq!(preset.name, "Bass");
+                assert_eq!(preset.descriptor, FxDescriptorId::STOCK_FILTER);
+            }
+        }
+
+        let list = PresetStore::list_presets(&dir);
+        assert!(list.is_ok());
+        if let Ok(entries) = list {
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].filename, "Bass.preset");
+            assert_eq!(entries[0].name, "Bass");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

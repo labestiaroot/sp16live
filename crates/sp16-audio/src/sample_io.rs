@@ -437,11 +437,15 @@ fn decode_wav_raw(bytes: &[u8]) -> Result<RawDecodedPcm, SampleIoError> {
     let mut data_slice: Option<&[u8]> = None;
 
     let mut pos = 12usize;
-    while pos + 8 <= bytes.len() {
+    while pos.checked_add(8).is_some_and(|end| end <= bytes.len()) {
         let id = &bytes[pos..pos + 4];
         let size = rd_u32_le(bytes, pos + 4).ok_or(SampleIoError::TruncatedData)? as usize;
-        let payload_start = pos + 8;
-        let payload_end = payload_start.saturating_add(size).min(bytes.len());
+        let Some(payload_start) = pos.checked_add(8) else {
+            break;
+        };
+        let payload_end = payload_start
+            .checked_add(size)
+            .map_or(bytes.len(), |end| end.min(bytes.len()));
         let payload = &bytes[payload_start..payload_end];
 
         if id == b"fmt " {
@@ -464,11 +468,13 @@ fn decode_wav_raw(bytes: &[u8]) -> Result<RawDecodedPcm, SampleIoError> {
         }
 
         // RIFF chunks are word-aligned (padded to even byte boundary).
-        let step = size.saturating_add(size & 1);
-        pos = payload_start.saturating_add(step);
-        if pos <= payload_start && size > 0 {
+        let Some(step) = size.checked_add(size & 1) else {
             break;
-        }
+        };
+        let Some(next_pos) = payload_start.checked_add(step) else {
+            break;
+        };
+        pos = next_pos;
     }
 
     let tag = fmt_tag.ok_or(SampleIoError::InvalidHeader("missing WAV fmt chunk"))?;
@@ -641,11 +647,15 @@ fn decode_aiff_raw(bytes: &[u8]) -> Result<RawDecodedPcm, SampleIoError> {
     let mut ssnd_pcm: Option<&[u8]> = None;
 
     let mut pos = 12usize;
-    while pos + 8 <= bytes.len() {
+    while pos.checked_add(8).is_some_and(|end| end <= bytes.len()) {
         let id = &bytes[pos..pos + 4];
         let size = rd_u32_be(bytes, pos + 4).ok_or(SampleIoError::TruncatedData)? as usize;
-        let payload_start = pos + 8;
-        let payload_end = payload_start.saturating_add(size).min(bytes.len());
+        let Some(payload_start) = pos.checked_add(8) else {
+            break;
+        };
+        let payload_end = payload_start
+            .checked_add(size)
+            .map_or(bytes.len(), |end| end.min(bytes.len()));
         let payload = &bytes[payload_start..payload_end];
 
         if id == b"COMM" {
@@ -669,17 +679,20 @@ fn decode_aiff_raw(bytes: &[u8]) -> Result<RawDecodedPcm, SampleIoError> {
             have_comm = true;
         } else if id == b"SSND" && payload.len() >= 8 {
             let ssnd_offset = rd_u32_be(payload, 0).ok_or(SampleIoError::TruncatedData)? as usize;
-            let pcm_start = 8usize.saturating_add(ssnd_offset);
-            if pcm_start <= payload.len() {
-                ssnd_pcm = Some(&payload[pcm_start..]);
+            if let Some(pcm_start) = 8usize.checked_add(ssnd_offset) {
+                if pcm_start <= payload.len() {
+                    ssnd_pcm = Some(&payload[pcm_start..]);
+                }
             }
         }
 
-        let step = size.saturating_add(size & 1);
-        pos = payload_start.saturating_add(step);
-        if pos <= payload_start && size > 0 {
+        let Some(step) = size.checked_add(size & 1) else {
             break;
-        }
+        };
+        let Some(next_pos) = payload_start.checked_add(step) else {
+            break;
+        };
+        pos = next_pos;
     }
 
     if !have_comm {
@@ -1703,4 +1716,39 @@ pub fn render_offline_stems(
         frames_rendered: rendered,
         master_peak,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn w1_b01_wav_max_u32_chunk_size_returns_err_without_wraparound() {
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&28u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"JUNK");
+        wav.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_wav_raw(&wav).is_err());
+
+        // Trailing bytes ensure bytes.len() > 20 (where a 32-bit pos wraparound to 7 would re-enter).
+        wav.extend_from_slice(&[0u8; 32]);
+        assert!(decode_wav_raw(&wav).is_err());
+    }
+
+    #[test]
+    fn w1_b01_aiff_max_u32_chunk_size_returns_err_without_wraparound() {
+        let mut aiff = Vec::new();
+        aiff.extend_from_slice(b"FORM");
+        aiff.extend_from_slice(&28u32.to_be_bytes());
+        aiff.extend_from_slice(b"AIFF");
+        aiff.extend_from_slice(b"JUNK");
+        aiff.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(decode_aiff_raw(&aiff).is_err());
+
+        // Trailing bytes ensure bytes.len() > 20 (where a 32-bit pos wraparound to 7 would re-enter).
+        aiff.extend_from_slice(&[0u8; 32]);
+        assert!(decode_aiff_raw(&aiff).is_err());
+    }
 }
