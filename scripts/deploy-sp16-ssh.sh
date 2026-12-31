@@ -131,6 +131,19 @@ fi
 # Resolve deployment payload (full bundle vs single ELF binary).
 MODE="binary"
 ELF_TO_VERIFY=""
+BUNDLE_STAGE_FILES=()
+
+add_bundle_file() {
+  local rel="$1"
+  local existing
+  for existing in "${BUNDLE_STAGE_FILES[@]+"${BUNDLE_STAGE_FILES[@]}"}"; do
+    if [ "${existing}" = "${rel}" ]; then
+      return 0
+    fi
+  done
+  BUNDLE_STAGE_FILES+=("${rel}")
+}
+
 if [ -n "${BUNDLE_DIR}" ]; then
   MODE="bundle"
   [ -d "${BUNDLE_DIR}" ] || die "bundle directory not found: ${BUNDLE_DIR}"
@@ -138,6 +151,51 @@ if [ -n "${BUNDLE_DIR}" ]; then
     [ -f "${BUNDLE_DIR}/${req}" ] || die "bundle missing required file: ${BUNDLE_DIR}/${req}"
   done
   ELF_TO_VERIFY="${BUNDLE_DIR}/bin/sp16live"
+
+  add_bundle_file "app.ini"
+  add_bundle_file "launch.sh"
+  if [ -f "${BUNDLE_DIR}/splash.bmp" ]; then
+    add_bundle_file "splash.bmp"
+  fi
+  if [ -f "${BUNDLE_DIR}/devaccess.conf.example" ]; then
+    add_bundle_file "devaccess.conf.example"
+  fi
+  if [ -f "${BUNDLE_DIR}/share/alsa/alsa.conf" ]; then
+    add_bundle_file "share/alsa/alsa.conf"
+  fi
+  add_bundle_file "bin/sp16live"
+  if [ -f "${BUNDLE_DIR}/SBOM.spdx.json" ]; then
+    add_bundle_file "SBOM.spdx.json"
+  fi
+
+  # Include any additional non-lib files hashed in SHA256SUMS.txt so remote
+  # `sha256sum -c SHA256SUMS.txt` always succeeds on a fresh target directory.
+  while IFS= read -r sum_line || [ -n "${sum_line}" ]; do
+    [ -n "${sum_line}" ] || continue
+    rel="${sum_line#* }"
+    rel="${rel# }"
+    rel="${rel#\*}"
+    rel="${rel#./}"
+    [ -n "${rel}" ] || continue
+    case "${rel}" in
+      /*|*..*)
+        die "unsafe path in SHA256SUMS.txt: ${rel}"
+        ;;
+    esac
+    if ! printf '%s\n' "${rel}" | grep -Eq '^[A-Za-z0-9._/@+-]+$'; then
+      die "unsupported characters in SHA256SUMS.txt path: ${rel}"
+    fi
+    [ -f "${BUNDLE_DIR}/${rel}" ] || die "file listed in SHA256SUMS.txt missing from bundle: ${BUNDLE_DIR}/${rel}"
+    case "${rel}" in
+      lib/*|SHA256SUMS.txt)
+        ;;
+      *)
+        add_bundle_file "${rel}"
+        ;;
+    esac
+  done < "${BUNDLE_DIR}/SHA256SUMS.txt"
+
+  add_bundle_file "SHA256SUMS.txt"
 else
   if [ -z "${BINARY_PATH}" ]; then
     TARGET_BASE="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
@@ -177,6 +235,12 @@ if [ "${DRY_RUN}" -eq 1 ]; then
   echo "  target:     ${TARGET}:${REMOTE_DIR} (port ${SSH_PORT})"
   echo "  elf:        ${ELF_TO_VERIFY}"
   echo "  elf_sha256: ${ELF_SHA256}"
+  if [ "${MODE}" = "bundle" ]; then
+    echo "  files:      ${BUNDLE_STAGE_FILES[*]}"
+    if [ -d "${BUNDLE_DIR}/lib" ]; then
+      echo "  dirs:       lib/"
+    fi
+  fi
   echo "  restart:    ${RESTART}"
   exit 0
 fi
@@ -186,17 +250,21 @@ command -v scp >/dev/null 2>&1 || die "scp not found in PATH"
 
 if [ "${MODE}" = "bundle" ]; then
   echo "deploy-sp16-ssh: staging bundle ${BUNDLE_DIR} -> ${TARGET}:${REMOTE_DIR}"
-  ssh "${SSH_OPTS[@]}" "${TARGET}" "set -eu; mkdir -p '${REMOTE_DIR}/bin' '${REMOTE_DIR}/share/alsa'"
-  scp "${SCP_OPTS[@]}" "${BUNDLE_DIR}/app.ini" "${TARGET}:${REMOTE_DIR}/app.ini.tmp"
-  scp "${SCP_OPTS[@]}" "${BUNDLE_DIR}/launch.sh" "${TARGET}:${REMOTE_DIR}/launch.sh.tmp"
-  if [ -f "${BUNDLE_DIR}/share/alsa/alsa.conf" ]; then
-    scp "${SCP_OPTS[@]}" "${BUNDLE_DIR}/share/alsa/alsa.conf" "${TARGET}:${REMOTE_DIR}/share/alsa/alsa.conf.tmp"
-  fi
-  scp "${SCP_OPTS[@]}" "${BUNDLE_DIR}/bin/sp16live" "${TARGET}:${REMOTE_DIR}/bin/sp16live.tmp"
-  scp "${SCP_OPTS[@]}" "${BUNDLE_DIR}/SHA256SUMS.txt" "${TARGET}:${REMOTE_DIR}/SHA256SUMS.txt.tmp"
-  if [ -f "${BUNDLE_DIR}/SBOM.spdx.json" ]; then
-    scp "${SCP_OPTS[@]}" "${BUNDLE_DIR}/SBOM.spdx.json" "${TARGET}:${REMOTE_DIR}/SBOM.spdx.json.tmp"
-  fi
+  REMOTE_MKDIR_CMD="set -eu; mkdir -p '${REMOTE_DIR}/bin' '${REMOTE_DIR}/share/alsa'"
+  for rel in "${BUNDLE_STAGE_FILES[@]}"; do
+    case "${rel}" in
+      */*)
+        rel_dir="${rel%/*}"
+        REMOTE_MKDIR_CMD="${REMOTE_MKDIR_CMD} '${REMOTE_DIR}/${rel_dir}'"
+        ;;
+    esac
+  done
+  ssh "${SSH_OPTS[@]}" "${TARGET}" "${REMOTE_MKDIR_CMD}"
+
+  for rel in "${BUNDLE_STAGE_FILES[@]}"; do
+    scp "${SCP_OPTS[@]}" "${BUNDLE_DIR}/${rel}" "${TARGET}:${REMOTE_DIR}/${rel}.tmp"
+  done
+
   if [ -d "${BUNDLE_DIR}/lib" ]; then
     ssh "${SSH_OPTS[@]}" "${TARGET}" "set -eu
       rm -rf '${REMOTE_DIR}/lib.stage.tmp' '${REMOTE_DIR}/lib.prev.tmp'
@@ -215,25 +283,24 @@ if [ "${MODE}" = "bundle" ]; then
     "
   fi
 
-  ssh "${SSH_OPTS[@]}" "${TARGET}" "set -eu
-    mv -f '${REMOTE_DIR}/app.ini.tmp' '${REMOTE_DIR}/app.ini'
-    mv -f '${REMOTE_DIR}/launch.sh.tmp' '${REMOTE_DIR}/launch.sh'
-    chmod 0755 '${REMOTE_DIR}/launch.sh'
-    if [ -f '${REMOTE_DIR}/share/alsa/alsa.conf.tmp' ]; then
-      mv -f '${REMOTE_DIR}/share/alsa/alsa.conf.tmp' '${REMOTE_DIR}/share/alsa/alsa.conf'
-    fi
-    mv -f '${REMOTE_DIR}/bin/sp16live.tmp' '${REMOTE_DIR}/bin/sp16live'
-    chmod 0755 '${REMOTE_DIR}/bin/sp16live'
-    if [ -f '${REMOTE_DIR}/SBOM.spdx.json.tmp' ]; then
-      mv -f '${REMOTE_DIR}/SBOM.spdx.json.tmp' '${REMOTE_DIR}/SBOM.spdx.json'
-    fi
-    mv -f '${REMOTE_DIR}/SHA256SUMS.txt.tmp' '${REMOTE_DIR}/SHA256SUMS.txt'
+  REMOTE_COMMIT_CMD="set -eu"
+  for rel in "${BUNDLE_STAGE_FILES[@]}"; do
+    REMOTE_COMMIT_CMD="${REMOTE_COMMIT_CMD}
+    mv -f '${REMOTE_DIR}/${rel}.tmp' '${REMOTE_DIR}/${rel}'"
+    case "${rel}" in
+      launch.sh|bin/sp16live)
+        REMOTE_COMMIT_CMD="${REMOTE_COMMIT_CMD}
+    chmod 0755 '${REMOTE_DIR}/${rel}'"
+        ;;
+    esac
+  done
+  REMOTE_COMMIT_CMD="${REMOTE_COMMIT_CMD}
     sync
     cd '${REMOTE_DIR}'
     if command -v sha256sum >/dev/null 2>&1; then
       sha256sum -c SHA256SUMS.txt
-    fi
-  "
+    fi"
+  ssh "${SSH_OPTS[@]}" "${TARGET}" "${REMOTE_COMMIT_CMD}"
 else
   echo "deploy-sp16-ssh: staging ELF ${BINARY_PATH} -> ${TARGET}:${REMOTE_DIR}/bin/sp16live"
   ssh "${SSH_OPTS[@]}" "${TARGET}" "set -eu; mkdir -p '${REMOTE_DIR}/bin'"
