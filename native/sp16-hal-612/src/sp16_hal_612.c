@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -873,11 +874,24 @@ sp16_hal_status_t sp16_hal_write_next_target(const char *path, const char *targe
         return SP16_HAL_ERR_SYS;
     }
 
-    const int fd = openat(
+    int fd = openat(
         dir_fd,
         tmp_name,
         O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
         0644);
+    if (fd < 0 && errno == EEXIST) {
+        struct stat st;
+        if (fstatat(dir_fd, tmp_name, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+            S_ISREG(st.st_mode)) {
+            if (unlinkat(dir_fd, tmp_name, 0) == 0) {
+                fd = openat(
+                    dir_fd,
+                    tmp_name,
+                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                    0644);
+            }
+        }
+    }
     if (fd < 0) {
         (void)close(dir_fd);
         return SP16_HAL_ERR_SYS;
