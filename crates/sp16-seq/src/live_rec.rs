@@ -89,6 +89,17 @@ pub struct QuantizedStepPos {
     pub micro_offset_ticks: i16,
 }
 
+#[inline]
+const fn clamp_micro_from_i128(raw: i128) -> i16 {
+    if raw > (i16::MAX as i128) {
+        clamp_micro_offset(i16::MAX)
+    } else if raw < (i16::MIN as i128) {
+        clamp_micro_offset(i16::MIN)
+    } else {
+        clamp_micro_offset(raw as i16)
+    }
+}
+
 /// Maps an elapsed pattern-relative tick position to `(StepIdx, micro_offset_ticks)` under `quantize`.
 pub const fn quantize_tick_to_step(
     rel_ticks: i64,
@@ -96,14 +107,14 @@ pub const fn quantize_tick_to_step(
     step_div_ppq: i64,
     quantize: RecordQuantize,
 ) -> QuantizedStepPos {
-    let len = clamp_steps(length_steps) as i64;
+    let len = clamp_steps(length_steps) as i128;
     let step_div = if step_div_ppq > 0 {
-        step_div_ppq
+        step_div_ppq as i128
     } else {
-        DEFAULT_STEP_DIV_PPQ
+        DEFAULT_STEP_DIV_PPQ as i128
     };
     let pat_len = len * step_div;
-    let pos = rel_ticks.rem_euclid(pat_len);
+    let pos = (rel_ticks as i128).rem_euclid(pat_len);
 
     match quantize.grid_ticks() {
         None => {
@@ -114,25 +125,26 @@ pub const fn quantize_tick_to_step(
             let wrapped_step = nearest_unwrapped.rem_euclid(len) as u8;
             QuantizedStepPos {
                 step: StepIdx::clamped(wrapped_step),
-                micro_offset_ticks: clamp_micro_offset(raw_micro as i16),
+                micro_offset_ticks: clamp_micro_from_i128(raw_micro),
             }
         }
         Some(q) => {
-            let mut snapped = ((pos + (q / 2)) / q) * q;
+            let q128 = q as i128;
+            let mut snapped = ((pos + (q128 / 2)) / q128) * q128;
             if snapped >= pat_len {
                 snapped = 0;
             }
             let mut step_i = (snapped / step_div).rem_euclid(len);
             let mut rem = snapped - step_i * step_div;
             if matches!(quantize, RecordQuantize::ThirtySecond)
-                && rem > MAX_MICRO_OFFSET_TICKS as i64
+                && rem > MAX_MICRO_OFFSET_TICKS as i128
             {
                 step_i = (step_i + 1).rem_euclid(len);
                 rem -= step_div;
             }
             QuantizedStepPos {
                 step: StepIdx::clamped(step_i as u8),
-                micro_offset_ticks: clamp_micro_offset(rem as i16),
+                micro_offset_ticks: clamp_micro_from_i128(rem),
             }
         }
     }
@@ -523,5 +535,26 @@ impl Default for LiveRecState {
     #[inline]
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod quantize_overflow_tests {
+    use super::{quantize_tick_to_step, RecordQuantize};
+
+    #[test]
+    fn quantize_tick_to_step_huge_step_div_does_not_overflow() {
+        // pat_len = 16 * i64::MAX only fits in i128; must not panic/wrap.
+        let q = quantize_tick_to_step(0, 16, i64::MAX, RecordQuantize::Off);
+        assert_eq!(q.step.get(), 0);
+        assert_eq!(q.micro_offset_ticks, 0);
+
+        let q_max = quantize_tick_to_step(i64::MAX, 16, i64::MAX, RecordQuantize::Off);
+        assert_eq!(q_max.step.get(), 1);
+        assert_eq!(q_max.micro_offset_ticks, 0);
+
+        let q16 = quantize_tick_to_step(0, 16, i64::MAX, RecordQuantize::Sixteenth);
+        assert_eq!(q16.step.get(), 0);
+        assert_eq!(q16.micro_offset_ticks, 0);
     }
 }

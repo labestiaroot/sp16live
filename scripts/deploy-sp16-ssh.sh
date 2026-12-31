@@ -272,6 +272,63 @@ if [ "${MODE}" = "bundle" ]; then
       mkdir -p '${REMOTE_DIR}/lib.stage.tmp'
     "
     scp "${SCP_OPTS[@]}" -rp "${BUNDLE_DIR}/lib/." "${TARGET}:${REMOTE_DIR}/lib.stage.tmp/"
+  fi
+
+  # Verify every staged file against SHA256SUMS.txt.tmp BEFORE swapping
+  # lib.stage.tmp -> lib or committing any <rel>.tmp -> <rel>. On failure the
+  # remote script removes all staged .tmp files / lib.stage.tmp and exits
+  # non-zero, leaving the existing live app completely untouched.
+  REMOTE_VERIFY_CMD="set -u
+cd '${REMOTE_DIR}'
+cleanup_staged() {"
+  for rel in "${BUNDLE_STAGE_FILES[@]}"; do
+    REMOTE_VERIFY_CMD="${REMOTE_VERIFY_CMD}
+  rm -f '${REMOTE_DIR}/${rel}.tmp'"
+  done
+  REMOTE_VERIFY_CMD="${REMOTE_VERIFY_CMD}
+  rm -f '${REMOTE_DIR}/.SHA256SUMS.verify.tmp'
+  rm -rf '${REMOTE_DIR}/lib.stage.tmp' '${REMOTE_DIR}/lib.prev.tmp'
+}
+fail_verify() {
+  echo \"deploy-sp16-ssh: ERROR: \$1\" >&2
+  cleanup_staged
+  exit 1
+}
+command -v sha256sum >/dev/null 2>&1 || fail_verify 'remote sha256sum not found; refusing unverified deploy'
+[ -f 'SHA256SUMS.txt.tmp' ] || fail_verify 'missing staged SHA256SUMS.txt.tmp'
+"
+  for rel in "${BUNDLE_STAGE_FILES[@]}"; do
+    REMOTE_VERIFY_CMD="${REMOTE_VERIFY_CMD}
+[ -f '${REMOTE_DIR}/${rel}.tmp' ] || fail_verify 'missing staged file: ${rel}.tmp'"
+  done
+  if [ -d "${BUNDLE_DIR}/lib" ]; then
+    REMOTE_VERIFY_CMD="${REMOTE_VERIFY_CMD}
+[ -d '${REMOTE_DIR}/lib.stage.tmp' ] || fail_verify 'missing staged lib.stage.tmp directory'"
+  fi
+  REMOTE_VERIFY_CMD="${REMOTE_VERIFY_CMD}
+awk '
+  NF == 0 { next }
+  NF < 2 { next }
+  {
+    path = \$2
+    sub(/^\*/, \"\", path)
+    sub(/^\.\//, \"\", path)
+    if (path ~ /^lib\//) {
+      path = \"lib.stage.tmp/\" substr(path, 5)
+    } else {
+      path = path \".tmp\"
+    }
+    print \$1 \"  \" path
+  }
+' SHA256SUMS.txt.tmp > .SHA256SUMS.verify.tmp || fail_verify 'failed to build staged verification manifest from SHA256SUMS.txt.tmp'
+[ -s .SHA256SUMS.verify.tmp ] || fail_verify 'empty staged verification manifest derived from SHA256SUMS.txt.tmp'
+sha256sum -c .SHA256SUMS.verify.tmp || fail_verify 'staged SHA-256 verification failed; existing live app left untouched'
+rm -f .SHA256SUMS.verify.tmp
+sync
+"
+  ssh "${SSH_OPTS[@]}" "${TARGET}" "${REMOTE_VERIFY_CMD}"
+
+  if [ -d "${BUNDLE_DIR}/lib" ]; then
     ssh "${SSH_OPTS[@]}" "${TARGET}" "set -eu
       if [ -f '${REMOTE_DIR}/lib.stage.tmp/ld-linux-armhf.so.3' ]; then
         chmod 0755 '${REMOTE_DIR}/lib.stage.tmp/ld-linux-armhf.so.3'

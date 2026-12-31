@@ -148,13 +148,22 @@ impl ScaleKind {
     }
 
     /// Semitone offset from the scale root for arbitrary non-negative scale `degree`.
+    ///
+    /// Computed in a wide intermediate and saturated to `i16::MIN..=i16::MAX`
+    /// so huge degrees (e.g. `100_000`, `u32::MAX`) never overflow or wrap.
     #[inline]
     pub const fn degree_semitones(self, degree: usize) -> i16 {
         let iv = self.intervals();
         let count = iv.len();
-        let oct = (degree / count) as i16;
         let idx = degree % count;
-        (oct * 12) + (iv[idx] as i16)
+        let total: i128 = ((degree / count) as i128) * 12 + (iv[idx] as i128);
+        if total > (i16::MAX as i128) {
+            i16::MAX
+        } else if total < (i16::MIN as i128) {
+            i16::MIN
+        } else {
+            total as i16
+        }
     }
 
     /// Returns `true` if `midi_note` belongs to this scale rooted at `root` (`0..11`).
@@ -674,6 +683,22 @@ mod scale_type_tests {
         assert_eq!(
             ScaleType::from_scale_kind(ScaleKind::NaturalMinor),
             Some(ScaleType::Minor)
+        );
+    }
+
+    #[test]
+    fn degree_semitones_huge_degree_saturates_to_i16_max() {
+        assert_eq!(ScaleKind::Major.degree_semitones(0), 0);
+        assert_eq!(ScaleKind::Major.degree_semitones(1), 2);
+        assert_eq!(ScaleKind::Major.degree_semitones(7), 12);
+        assert_eq!(ScaleKind::Major.degree_semitones(100_000), i16::MAX);
+        assert_eq!(
+            ScaleKind::Major.degree_semitones(u32::MAX as usize),
+            i16::MAX
+        );
+        assert_eq!(
+            ScaleKind::Chromatic.degree_semitones(u32::MAX as usize),
+            i16::MAX
         );
     }
 }
