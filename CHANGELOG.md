@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Fixed
+- **Convergence C29 — DRM Page-Flip Wait Verification (`native/sp16-hal-612/src/sp16_hal_hw_612.c`):** Checked the boolean return value of `sp16_drm_wait_flip_event()` after `DRM_IOCTL_MODE_PAGE_FLIP` instead of ignoring it; on flip-wait timeout/error, the back buffer index is preserved (preventing overwrite of the actively scanned-out front buffer), full repaint is scheduled for the next frame, and `SP16_HAL_ERR_TIMEOUT` is surfaced.
 - **Convergence C28 — Arch-Aware `O_NOFOLLOW` in `sp16-audio` & HIL Runner Allowlist Validation (`crates/sp16-audio/src/disk_streamer.rs`, `crates/sp16-audio/src/sample_io.rs`, `scripts/baremetal-hil-runner.sh`):** Hardened `WavFileStream::open()` with architecture-aware Unix `O_NOFOLLOW` + regular-file validation (and fixed `sample_io.rs` to use arch-aware `0o100000` ARM/AArch64 vs `0o400000` x86_64 `O_NOFOLLOW`) with a direct symlink-rejection unit test, and added strict POSIX allowlist + ZERO-FLASH validation for `LAUNCHER` and `SUITE_ENV` in `scripts/baremetal-hil-runner.sh`.
 
 ### Added
