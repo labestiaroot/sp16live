@@ -7135,15 +7135,69 @@ pub fn rename_project_bundle(
         return Err(BundleError::NotADirectory);
     }
 
-    match fs::symlink_metadata(&new_path) {
-        Ok(_) => return Err(BundleError::InvalidFieldValue("project_bundle.exists")),
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(BundleError::Io(e.kind())),
-    }
+    let case_only = bundle_dir_name(&old_base).eq_ignore_ascii_case(&bundle_dir_name(&new_base));
 
-    fs::rename(&old_path, &new_path)?;
-    sync_dir(root)?;
-    Ok(new_path)
+    if case_only {
+        // Case-only rename (e.g. "MySong.sixteen" -> "MYSONG.sixteen"):
+        // On case-insensitive FAT32/vfat old_path and new_path may alias the same
+        // directory entry. Refuse only when a *distinct* target entry exists
+        // (different dev/ino on Unix), and otherwise use a two-step rename through
+        // a unique temporary directory so the case change actually takes effect.
+        match fs::symlink_metadata(&new_path) {
+            Ok(new_meta) => {
+                if new_meta.file_type().is_symlink() {
+                    return Err(BundleError::SymlinkNotAllowed);
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let distinct = !old_meta.file_type().is_symlink()
+                        && (old_meta.dev() != new_meta.dev() || old_meta.ino() != new_meta.ino());
+                    if distinct {
+                        return Err(BundleError::InvalidFieldValue("project_bundle.exists"));
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (&old_path, &new_path);
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(BundleError::Io(e.kind())),
+        }
+
+        // Two-step unique temp directory rename.
+        let mut temp_path: Option<PathBuf> = None;
+        for i in 0..1024u64 {
+            let cand = root.join(format!(".sp16_rename_tmp_{}_{}", std::process::id(), i));
+            if fs::symlink_metadata(&cand).is_err() {
+                temp_path = Some(cand);
+                break;
+            }
+        }
+        let temp_path = temp_path.ok_or(BundleError::Io(ErrorKind::AlreadyExists))?;
+
+        fs::rename(&old_path, &temp_path)?;
+        sync_dir(root)?;
+        fs::rename(&temp_path, &new_path)?;
+        sync_dir(root)?;
+        Ok(new_path)
+    } else {
+        match fs::symlink_metadata(&new_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(BundleError::SymlinkNotAllowed);
+                }
+                return Err(BundleError::InvalidFieldValue("project_bundle.exists"));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(BundleError::Io(e.kind())),
+        }
+
+        fs::rename(&old_path, &new_path)?;
+        sync_dir(root)?;
+        Ok(new_path)
+    }
 }
 
 fn copy_dir_recursive_no_symlinks(src: &Path, dst: &Path) -> Result<(), BundleError> {
@@ -8630,6 +8684,74 @@ mod tests {
 
         let listed = list_project_bundles(&root).map_err(|e| format!("list: {e:?}"))?;
         assert_eq!(listed.len(), 2);
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn rename_project_bundle_case_only_preserves_contents() -> Result<(), String> {
+        let root = make_temp_dir("rb_caseonly").map_err(|e| format!("tmp: {e}"))?;
+        let src = root.join("MySong.sixteen");
+        fs::create_dir_all(&src).map_err(|e| format!("mkdir: {e}"))?;
+        fs::write(src.join("project.cbor"), b"payload").map_err(|e| format!("write: {e}"))?;
+
+        let renamed = rename_project_bundle(&root, "MySong", "MYSONG")
+            .map_err(|e| format!("rename: {e:?}"))?;
+        assert!(renamed.ends_with("MYSONG.sixteen"));
+        assert!(renamed.is_dir());
+        let data = fs::read(renamed.join("project.cbor")).map_err(|e| format!("read: {e}"))?;
+        assert_eq!(data, b"payload");
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn rename_project_bundle_collision_distinct_returns_exists() -> Result<(), String> {
+        let root = make_temp_dir("rb_coll").map_err(|e| format!("tmp: {e}"))?;
+        let a = root.join("A.sixteen");
+        let b = root.join("B.sixteen");
+        fs::create_dir_all(&a).map_err(|e| format!("mkdir a: {e}"))?;
+        fs::create_dir_all(&b).map_err(|e| format!("mkdir b: {e}"))?;
+
+        assert!(matches!(
+            rename_project_bundle(&root, "A", "B"),
+            Err(BundleError::InvalidFieldValue("project_bundle.exists"))
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn rename_project_bundle_identical_name_returns_name() -> Result<(), String> {
+        let root = make_temp_dir("rb_ident").map_err(|e| format!("tmp: {e}"))?;
+        let a = root.join("A.sixteen");
+        fs::create_dir_all(&a).map_err(|e| format!("mkdir a: {e}"))?;
+
+        assert!(matches!(
+            rename_project_bundle(&root, "A", "A"),
+            Err(BundleError::InvalidFieldValue("project_bundle.name"))
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn rename_project_bundle_symlink_source_rejected() -> Result<(), String> {
+        let root = make_temp_dir("rb_symlink").map_err(|e| format!("tmp: {e}"))?;
+        let target = root.join("real.sixteen");
+        fs::create_dir_all(&target).map_err(|e| format!("mkdir: {e}"))?;
+        let link = root.join("link.sixteen");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).map_err(|e| format!("symlink: {e}"))?;
+
+        assert!(matches!(
+            rename_project_bundle(&root, "link", "Renamed"),
+            Err(BundleError::SymlinkNotAllowed)
+        ));
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
