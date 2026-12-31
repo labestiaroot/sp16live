@@ -501,7 +501,7 @@ static bool sp16_drm_create_dumb_buf(
 
 static bool sp16_drm_try_open(const char *drm_path, struct sp16_hw_display *disp)
 {
-    const int fd = open(drm_path, O_RDWR | O_CLOEXEC);
+    const int fd = open(drm_path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
         return false;
     }
@@ -856,7 +856,7 @@ static void sp16_blit_rect_rgba_to_rgb565(
 
 static bool sp16_fb_try_open(const char *fb_path, struct sp16_hw_display *disp)
 {
-    const int fd = open(fb_path, O_RDWR | O_CLOEXEC);
+    const int fd = open(fb_path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
         return false;
     }
@@ -1312,7 +1312,7 @@ sp16_hal_status_t sp16_hw_gpio_find_line(
             continue;
         }
 
-        const int chip_fd = open(chip_path, O_RDWR | O_CLOEXEC);
+        const int chip_fd = open(chip_path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
         if (chip_fd < 0) {
             continue;
         }
@@ -1532,7 +1532,7 @@ sp16_hw_panel_t *sp16_hw_panel_open(
         return NULL;
     }
 
-    const int spi_fd = open(eff_spi, O_RDWR | O_CLOEXEC);
+    const int spi_fd = open(eff_spi, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
     if (spi_fd < 0) {
         sp16_hw_release_slot(&g_panel_slot.in_use);
         return NULL;
@@ -1550,7 +1550,7 @@ sp16_hw_panel_t *sp16_hw_panel_open(
         return NULL;
     }
 
-    const int chip_fd = open(eff_gpio, O_RDWR | O_CLOEXEC);
+    const int chip_fd = open(eff_gpio, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
     if (chip_fd < 0) {
         (void)close(spi_fd);
         sp16_hw_release_slot(&g_panel_slot.in_use);
@@ -1950,7 +1950,7 @@ sp16_hw_strip_t *sp16_hw_strip_open(const char *spidev_path)
         (void)sp16_hw_sleep_us(2000u);
     }
 
-    const int spi_fd = open(eff_spi, O_RDWR | O_CLOEXEC);
+    const int spi_fd = open(eff_spi, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
     if (spi_fd < 0) {
         if (pcon_fd >= 0) {
             (void)close(pcon_fd);
@@ -2241,7 +2241,7 @@ sp16_hw_dac_t *sp16_hw_dac_open(
         return NULL;
     }
 
-    const int spi_fd = open(eff_spi, O_RDWR | O_CLOEXEC);
+    const int spi_fd = open(eff_spi, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
     if (spi_fd < 0) {
         sp16_hw_release_slot(&g_dac_slot.in_use);
         return NULL;
@@ -2260,7 +2260,7 @@ sp16_hw_dac_t *sp16_hw_dac_open(
     }
 
     int32_t gpio_line_fd = -1;
-    const int chip_fd = open(eff_gpio, O_RDWR | O_CLOEXEC);
+    const int chip_fd = open(eff_gpio, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
     if (chip_fd < 0) {
         (void)close(spi_fd);
         sp16_hw_release_slot(&g_dac_slot.in_use);
@@ -3072,7 +3072,7 @@ static bool sp16_alsa_open_and_configure_stream(
     }
 
     const bool is_capture = (dir_ch == 'c');
-    const int open_flags = O_RDWR | O_CLOEXEC | (nonblock ? O_NONBLOCK : 0);
+    const int open_flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | (nonblock ? O_NONBLOCK : 0);
     const int first_pass = allow_mmap ? 0 : 1;
 
     for (int mode_pass = first_pass; mode_pass < 2; ++mode_pass) {
@@ -4224,7 +4224,7 @@ sp16_hal_status_t sp16_hw_read_usb_overcurrent(
         return SP16_HAL_ERR_FORBIDDEN_PATH;
     }
 
-    const int chip_fd = open(eff_chip, O_RDWR | O_CLOEXEC);
+    const int chip_fd = open(eff_chip, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
     if (chip_fd < 0) {
         return SP16_HAL_ERR_SYS;
     }
@@ -4646,7 +4646,7 @@ int sp16_hal_release_boot_display_hold(void)
 {
 #if defined(__linux__)
     const char *path = "/sys/module/imx_ipu_v3/parameters/boot_display_hold_ms";
-    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    int fd = open(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
         if (errno == ENOENT) {
             return 0;
