@@ -142,6 +142,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Production Musician UX Scrub**: Removed developer/hardware debug strings (`PIN 133: 0 (DIGITAL SEND/RET)`, `gainTest`, `NO ABS()`, `PWM 0xF8`, `MEASURE`) from musician-facing screens.
 
 ### Fixed
+- **Convergence C14 (`C-1` P2, `D-1` P1):** Fixed FAT32 case-only project bundle rename in `crates/sp16-model/src/bundle.rs` (`rename_project_bundle`) via `eq_ignore_ascii_case`, Unix `dev`/`ino` same-entry detection, and two-step temp-directory rename + `sync_dir`; gated M2 uCOM `TX[103]=1` Standby ACK in `crates/sp16-app/src/live.rs` (`execute_ordered_shutdown`) on successful Phase-2 persistence (`PlatformConfig::save_atomic`, `autosave.sixteen`, `ResumeGuard::mark_healthy`, next target), with direct unit tests for both.
 - **Core Forensic Audit & UI Regression Fixes (`PR #8`, `PR #9`)**:
   - `PR #8`: Fixed UI-01 K-column resets and wired the expanded floating popup suite end-to-end.
   - `PR #9`: Applied deep forensic audit fixes (`MOD-01` P0 WAL plus `AUD-01..04/07`, `SEQ-01..03`, and `MOD-03`).
