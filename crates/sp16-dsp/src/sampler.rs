@@ -444,12 +444,12 @@ impl HermiteSamplerVoice {
                 let t = clamp_f32((offset / xfade_f) as f32, 0.0, 1.0);
                 let (g_out, g_in) = equal_power_gains(t);
                 let tail = self.eval_at(sample, start, end, self.phase, false);
-                let head_pos = if loop_start >= xfade_len {
+                let head_pos = if loop_start >= start.saturating_add(xfade_len) {
                     ((loop_start - xfade_len) as f64) + offset
                 } else {
                     loop_start_f + offset
                 };
-                let head = self.eval_at(sample, 0, sample.len(), head_pos, false);
+                let head = self.eval_at(sample, start, end, head_pos, false);
                 scrub_f32(tail * g_out + head * g_in)
             }
             PlaybackMode::ReverseLoop if xfade_len > 0 && self.phase < (loop_start_f + xfade_f) => {
@@ -457,12 +457,8 @@ impl HermiteSamplerVoice {
                 let t = clamp_f32((offset / xfade_f) as f32, 0.0, 1.0);
                 let (g_out, g_in) = equal_power_gains(t);
                 let tail = self.eval_at(sample, loop_start, end, self.phase, false);
-                let head_pos = if end + xfade_len <= sample.len() {
-                    ((end + xfade_len) as f64 - offset).min((sample.len() - 1) as f64)
-                } else {
-                    (end_f - offset).clamp(loop_start_f, (end - 1) as f64)
-                };
-                let head = self.eval_at(sample, 0, sample.len(), head_pos, false);
+                let head_pos = (end_f - offset).clamp(loop_start_f, (end - 1) as f64);
+                let head = self.eval_at(sample, loop_start, end, head_pos, false);
                 scrub_f32(tail * g_out + head * g_in)
             }
             PlaybackMode::Loop if self.phase < loop_start_f => {
@@ -900,5 +896,89 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn loop_xfade_never_reads_before_sliced_start() -> Result<(), &'static str> {
+        let mut sample = [9.0_f32; 256];
+        let start = 80usize;
+        let end = 192usize;
+        let loop_start = 128usize;
+        let mut i = start;
+        while i < end {
+            sample[i] = (i as f32) * 0.001;
+            i += 1;
+        }
+
+        let mut voice = HermiteSamplerVoice::new();
+        voice.trigger_region(start, end, loop_start, PlaybackMode::Loop, 0.0, 1.0);
+
+        let mut seen_xfade_window = false;
+        let mut leaked = false;
+        let mut stopped = false;
+        let mut n = 0usize;
+        while n < 512 {
+            let out = match voice.next_sample(&sample) {
+                Some(v) => v,
+                None => {
+                    stopped = true;
+                    break;
+                }
+            };
+            let phase = voice.phase();
+            if (128.0..140.0).contains(&phase) {
+                seen_xfade_window = true;
+                if out.abs() > 0.25 {
+                    leaked = true;
+                }
+            }
+            n += 1;
+        }
+        if stopped || !seen_xfade_window || leaked {
+            return Err("loop xfade read out of slice or missed window");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reverse_loop_xfade_never_reads_past_sliced_end() -> Result<(), &'static str> {
+        let mut sample = [7.0_f32; 256];
+        let start = 40usize;
+        let end = 160usize;
+        let loop_start = 80usize;
+        let mut i = start;
+        while i < end {
+            sample[i] = -((i as f32) * 0.001);
+            i += 1;
+        }
+
+        let mut voice = HermiteSamplerVoice::new();
+        voice.trigger_region(start, end, loop_start, PlaybackMode::ReverseLoop, 0.0, 1.0);
+
+        let mut seen_xfade_window = false;
+        let mut leaked = false;
+        let mut stopped = false;
+        let mut n = 0usize;
+        while n < 512 {
+            let out = match voice.next_sample(&sample) {
+                Some(v) => v,
+                None => {
+                    stopped = true;
+                    break;
+                }
+            };
+            let phase = voice.phase();
+            if (80.0..92.0).contains(&phase) {
+                seen_xfade_window = true;
+                if out.abs() > 0.25 {
+                    leaked = true;
+                }
+            }
+            n += 1;
+        }
+        if stopped || !seen_xfade_window || leaked {
+            return Err("reverse loop xfade read out of slice or missed window");
+        }
+        Ok(())
     }
 }
