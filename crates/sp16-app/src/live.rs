@@ -6813,27 +6813,41 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
             drop(disk_streamers);
         },
         || {
-            let _ = model.config().save_atomic(&config_path);
-            autosaved = atomic_fs
-                .save_bundle_and_mark(&mut model, &autosave_path)
-                .is_ok();
-            if autosaved {
-                model.mark_saved();
-            } else {
-                eprintln!(
-                    "sp16live: autosave skipped or blocked (stage_lock={})",
-                    model.pro_dj_link().stage_lock
-                );
+            let mut persist_ok = true;
+            if let Err(e) = model.config().save_atomic(&config_path) {
+                eprintln!("sp16live: PlatformConfig::save_atomic failed: {e:?}");
+                persist_ok = false;
             }
-            let _ = ResumeGuard::mark_healthy(&opts.data_dir);
+            match atomic_fs.save_bundle_and_mark(&mut model, &autosave_path) {
+                Ok(_) => {
+                    model.mark_saved();
+                    autosaved = true;
+                }
+                Err(e) => {
+                    autosaved = false;
+                    persist_ok = false;
+                    eprintln!(
+                        "sp16live: autosave skipped or blocked (stage_lock={}, err={e:?})",
+                        model.pro_dj_link().stage_lock
+                    );
+                }
+            }
+            if let Err(e) = ResumeGuard::mark_healthy(&opts.data_dir) {
+                eprintln!("sp16live: ResumeGuard::mark_healthy failed: {e:?}");
+                persist_ok = false;
+            }
 
             if let Some(target) = pending_exit_target {
                 // LIF-01: never write "poweroff" to /run/sp16-next — init's
                 // sp16_valid_next would treat it as an app id. The TX[103]=1
                 // standby frames in Phase 3 below signal clean poweroff.
                 if target != "poweroff" && is_valid_next_target(target) {
-                    next_target_result = write_next_target(&opts.next_path, target)
-                        .map_err(|e| format!("failed to write next target '{target}': {e:?}"));
+                    if let Err(e) = write_next_target(&opts.next_path, target) {
+                        eprintln!("sp16live: failed to write next target '{target}': {e:?}");
+                        next_target_result =
+                            Err(format!("failed to write next target '{target}': {e:?}"));
+                        persist_ok = false;
+                    }
                 }
             }
 
@@ -6845,6 +6859,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
             if !headless {
                 hw_gpio_release_all();
             }
+            persist_ok
         },
         || {
             let _ = panel_handle.join();
@@ -6892,15 +6907,15 @@ fn execute_ordered_shutdown<FWorkers, FPersist, FJoinPanel>(
     join_panel: FJoinPanel,
 ) where
     FWorkers: FnOnce(),
-    FPersist: FnOnce(),
+    FPersist: FnOnce() -> bool,
     FJoinPanel: FnOnce(),
 {
     shutdown.store(true, Ordering::Release);
     stop_workers();
 
-    persist_and_release();
+    let persist_ok = persist_and_release();
 
-    if pending_exit_target == Some("poweroff") {
+    if pending_exit_target == Some("poweroff") && persist_ok {
         shutdown_standby_ack.store(true, Ordering::Release);
     }
     panel_shutdown.store(true, Ordering::Release);
@@ -12889,6 +12904,7 @@ mod pr33_regression_tests {
                     log.push("persist_done");
                 }
                 persist_done.store(true, Ordering::Release);
+                true
             },
             || {
                 let _ = panel_thread.join();
@@ -12912,7 +12928,7 @@ mod pr33_regression_tests {
             &panel_shutdown_menu,
             &standby_ack_menu,
             || {},
-            || {},
+            || true,
             || {
                 assert!(panel_shutdown_menu.load(Ordering::Acquire));
                 observed_standby = standby_ack_menu.load(Ordering::Acquire);
@@ -13051,6 +13067,101 @@ mod pr33_regression_tests {
         assert_eq!(&written[8..12], b"WAVE");
 
         let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn execute_ordered_shutdown_poweroff_persist_ok_arms_standby_ack() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let panel_shutdown = Arc::new(AtomicBool::new(false));
+        let standby_ack = Arc::new(AtomicBool::new(false));
+        let persist_done = Arc::new(AtomicBool::new(false));
+        let p_panel = Arc::clone(&panel_shutdown);
+        let p_ack = Arc::clone(&standby_ack);
+        let p_persist = Arc::clone(&persist_done);
+        let panel_thread = std::thread::spawn(move || {
+            while !p_panel.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            // standby ack must have been armed before panel shutdown signaled
+            assert!(p_ack.load(Ordering::Acquire));
+            assert!(p_persist.load(Ordering::Acquire));
+        });
+
+        execute_ordered_shutdown(
+            Some("poweroff"),
+            &shutdown,
+            &panel_shutdown,
+            &standby_ack,
+            || {},
+            || {
+                persist_done.store(true, Ordering::Release);
+                true
+            },
+            || {
+                let _ = panel_thread.join();
+            },
+        );
+
+        assert!(shutdown.load(Ordering::Acquire));
+        assert!(panel_shutdown.load(Ordering::Acquire));
+        assert!(standby_ack.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn execute_ordered_shutdown_poweroff_persist_fail_no_standby_ack() {
+        let shutdown2 = Arc::new(AtomicBool::new(false));
+        let panel_shutdown2 = Arc::new(AtomicBool::new(false));
+        let standby_ack2 = Arc::new(AtomicBool::new(false));
+        let joined2 = Arc::new(AtomicBool::new(false));
+        let pj = Arc::clone(&joined2);
+        let ps = Arc::clone(&panel_shutdown2);
+        let handle = std::thread::spawn(move || {
+            while !ps.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            pj.store(true, Ordering::Release);
+        });
+
+        execute_ordered_shutdown(
+            Some("poweroff"),
+            &shutdown2,
+            &panel_shutdown2,
+            &standby_ack2,
+            || {},
+            || false,
+            || {
+                let _ = handle.join();
+            },
+        );
+
+        assert!(shutdown2.load(Ordering::Acquire));
+        assert!(panel_shutdown2.load(Ordering::Acquire));
+        assert!(!standby_ack2.load(Ordering::Acquire));
+        assert!(joined2.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn execute_ordered_shutdown_non_poweroff_persist_ok_no_standby_ack() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let panel_shutdown = Arc::new(AtomicBool::new(false));
+        let standby_ack = Arc::new(AtomicBool::new(false));
+
+        let _ = &shutdown;
+        let _ = &panel_shutdown;
+        let _ = &standby_ack;
+
+        execute_ordered_shutdown(
+            Some("menu"),
+            &shutdown,
+            &panel_shutdown,
+            &standby_ack,
+            || {},
+            || true,
+            || {},
+        );
+
+        assert!(shutdown.load(Ordering::Acquire));
+        assert!(panel_shutdown.load(Ordering::Acquire));
+        assert!(!standby_ack.load(Ordering::Acquire));
     }
 }
 
