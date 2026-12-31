@@ -1069,9 +1069,13 @@ sp16_hal_status_t sp16_hw_display_present_rgba8888_dirty(
             flip.user_data = (uint64_t)idx;
 
             if (sp16_hw_ioctl_retry(disp->fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip) >= 0) {
-                (void)sp16_drm_wait_flip_event(disp->fd);
-                disp->back_idx = idx ^ 1u;
-                return SP16_HAL_OK;
+                if (sp16_drm_wait_flip_event(disp->fd)) {
+                    disp->back_idx = idx ^ 1u;
+                    return SP16_HAL_OK;
+                }
+                disp->prev_was_full = true;
+                disp->prev_rect_count = 0u;
+                return SP16_HAL_ERR_TIMEOUT;
             }
 
             if (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTTY) {
