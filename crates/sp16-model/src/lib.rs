@@ -1757,6 +1757,7 @@ impl UndoLog {
         let mut inverse_order = group.entries.clone();
         inverse_order.reverse();
         self.future.push(group);
+        self.sealed = true;
         self.state_id = self.state_id.wrapping_add(1);
         Some(inverse_order)
     }
@@ -1839,6 +1840,7 @@ impl UndoLog {
     /// Touches the undo log, bumping the state ID and marking it dirty.
     /// This prevents coalescing of subsequent edits into the top group.
     pub fn touch(&mut self) {
+        self.clear_redo();
         self.state_id = self.state_id.wrapping_add(1);
         self.sealed = true;
         self.save_checkpoint = SaveCheckpoint::Lost;
@@ -8173,6 +8175,51 @@ mod tests {
         log.mark_clean_at(saved_sid);
         assert!(log.is_dirty());
         assert_eq!(log.record_coalesced(6, op2, 1_100), Ok(false));
+        assert_eq!(log.undo_len(), 2);
+    }
+
+    #[test]
+    fn undo_log_touch_invalidates_redo_stack() {
+        let mut log = UndoLog::new();
+        let op = ReversibleOp::BpmX100 {
+            before: 12_000,
+            after: 12_100,
+        };
+        assert_eq!(log.record_coalesced(5, op, 1_000), Ok(false));
+        assert!(log.undo().is_some());
+        assert_eq!(log.redo_len(), 1);
+        log.touch();
+        assert_eq!(log.redo_len(), 0);
+        assert!(log.redo().is_none());
+    }
+
+    #[test]
+    fn undo_log_undo_seals_exposed_group_against_coalescing() {
+        let mut log = UndoLog::new();
+        let op1 = ReversibleOp::BpmX100 {
+            before: 12_000,
+            after: 12_001,
+        };
+        let op2 = ReversibleOp::BpmX100 {
+            before: 12_001,
+            after: 12_002,
+        };
+        let op3 = ReversibleOp::BpmX100 {
+            before: 12_002,
+            after: 12_003,
+        };
+        let op4 = ReversibleOp::BpmX100 {
+            before: 12_003,
+            after: 12_004,
+        };
+        assert_eq!(log.record_coalesced(7, op1, 1_000), Ok(false));
+        assert_eq!(log.record_coalesced(7, op2, 1_500), Ok(true));
+        assert_eq!(log.undo_len(), 1);
+        assert_eq!(log.record_coalesced(7, op3, 3_000), Ok(false));
+        assert_eq!(log.undo_len(), 2);
+        assert!(log.undo().is_some());
+        assert_eq!(log.undo_len(), 1);
+        assert_eq!(log.record_coalesced(7, op4, 2_000), Ok(false));
         assert_eq!(log.undo_len(), 2);
     }
 

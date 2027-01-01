@@ -1460,7 +1460,10 @@ impl SequencerGrid {
             let mut j = 0u8;
             while j < ratchet {
                 let sub_tick = if step_ev.retrigger_speed == crate::pattern::RetriggerSpeed::Step1 {
-                    base_tick.saturating_add((u64::from(j) * step_div_u64) / u64::from(ratchet))
+                    let sub_offset = ((u128::from(j) * u128::from(step_div_u64))
+                        / u128::from(ratchet.max(1)))
+                    .min(u128::from(u64::MAX)) as u64;
+                    base_tick.saturating_add(sub_offset)
                 } else {
                     base_tick.saturating_add(u64::from(j).saturating_mul(spacing))
                 };
@@ -1560,5 +1563,57 @@ mod wave3_audit_tests {
         st.length_steps = 255;
         st.step_div_ppq = i64::MAX;
         assert_eq!(st.pattern_len_ppq(), i64::MAX);
+    }
+
+    #[test]
+    fn step1_retrigger_ratchet_widens_without_overflow_at_max_step_div() {
+        let mut grid = SequencerGrid::new();
+        let rack = RackId::ZERO;
+        let track = TrackId::ZERO;
+        grid.track_mut(rack, track).step_div_ppq = i64::MAX;
+
+        let mut pat = PatternData::new();
+        pat.set_length_steps(16);
+        let mut ev = StepEvent::trigger(100);
+        ev.ratchet = 4;
+        ev.retrigger_speed = crate::pattern::RetriggerSpeed::Step1;
+        pat.set_step(StepIdx::ZERO, ev);
+
+        let mut out = [SeqTrigger::default(); 16];
+        let mut written = 0usize;
+        let mut dropped = 0usize;
+        grid.emit_track_triggers_in_window(
+            rack,
+            track,
+            0,
+            Some(&pat),
+            0,
+            i64::MAX as u64,
+            0,
+            0,
+            1,
+            1,
+            1,
+            100,
+            &mut out,
+            &mut written,
+            &mut dropped,
+        );
+
+        assert_eq!(written, 4);
+        assert_eq!(dropped, 0);
+        for (j, ev) in out[..written].iter().enumerate() {
+            assert_eq!(ev.ratchet_index, j as u8);
+            assert_eq!(ev.ratchet_count, 4);
+            if j > 0 {
+                assert!(ev.tick > out[j - 1].tick);
+            }
+        }
+        let step_div_u64 = i64::MAX as u64;
+        for (j, ev) in out[..written].iter().enumerate() {
+            let expected = ((u128::from(j as u64) * u128::from(step_div_u64)) / 4u128)
+                .min(u128::from(u64::MAX)) as u64;
+            assert_eq!(ev.tick, expected);
+        }
     }
 }

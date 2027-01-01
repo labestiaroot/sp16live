@@ -153,8 +153,11 @@ assert_tree_no_symlinks() {
     die "refused symlink: ${root}"
   fi
   if [ -d "${root}" ]; then
-    local found_link
-    found_link="$(find "${root}" -type l -print -quit 2>/dev/null || true)"
+    local found_link find_rc=0
+    found_link="$(find "${root}" -type l -print -quit)" || find_rc=$?
+    if [ "${find_rc}" -ne 0 ]; then
+      die "failed to scan tree for symlinks (find exited ${find_rc}): ${root}"
+    fi
     if [ -n "${found_link}" ]; then
       die "refused symlink inside tree: ${found_link}"
     fi
@@ -216,15 +219,25 @@ verify_usb_mount() {
     fi
 
     # Verify removable/USB backing device when backed by a local /dev block device.
-    if [ -b "${mnt_source}" ] && command -v lsblk >/dev/null 2>&1; then
-      local pkname rm_val tran_val
-      pkname="$(lsblk -no PKNAME "${mnt_source}" 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+    if [ -b "${mnt_source}" ]; then
+      command -v lsblk >/dev/null 2>&1 || die "refusing ${canonical}: lsblk not found; cannot verify removable USB backing device ${mnt_source}"
+      local pkname inspect_dev rm_val tran_val
+      if ! pkname="$(lsblk -no PKNAME "${mnt_source}" | head -n 1 | tr -d '[:space:]')"; then
+        die "refusing ${canonical}: lsblk failed to resolve parent device for ${mnt_source}"
+      fi
       if [ -n "${pkname}" ]; then
-        rm_val="$(lsblk -dno RM "/dev/${pkname}" 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
-        tran_val="$(lsblk -dno TRAN "/dev/${pkname}" 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
-        if [ "${rm_val}" != "1" ] && [ "${tran_val}" != "usb" ]; then
-          die "refusing ${canonical} (${mnt_source}, RM='${rm_val}', TRAN='${tran_val}'): only removable USB drives are allowed"
-        fi
+        inspect_dev="/dev/${pkname}"
+      else
+        inspect_dev="${mnt_source}"
+      fi
+      if ! rm_val="$(lsblk -dno RM "${inspect_dev}" | head -n 1 | tr -d '[:space:]')"; then
+        die "refusing ${canonical}: lsblk failed to query RM for ${inspect_dev}"
+      fi
+      if ! tran_val="$(lsblk -dno TRAN "${inspect_dev}" | head -n 1 | tr -d '[:space:]')"; then
+        die "refusing ${canonical}: lsblk failed to query TRAN for ${inspect_dev}"
+      fi
+      if [ "${rm_val}" != "1" ] && [ "${tran_val}" != "usb" ]; then
+        die "refusing ${canonical} (${mnt_source}, inspected ${inspect_dev}, RM='${rm_val}', TRAN='${tran_val}'): only removable USB drives are allowed"
       fi
     fi
   elif [ "${os_name}" = "Darwin" ]; then
