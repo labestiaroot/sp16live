@@ -392,14 +392,11 @@ impl Default for SampleBank {
     }
 }
 
-/// Dedicated non-sentinel code reserved for the `(voice 63, seq 0x03FF_FFFF)` edge so the
-/// packed sequence bits are never mutated by XOR remapping. `unpack_voice_tag` restores the
-/// exact `(63, 0x03FF_FFFF)` pair from this code.
-const VOICE_TAG_EDGE_MAX: u32 = u32::MAX - 1;
-
-/// Dedicated non-sentinel code reserved for `(voice 62, seq 0x03FF_FFFF)` so it never collides
-/// with [`VOICE_TAG_EDGE_MAX`]. `unpack_voice_tag` restores the exact `(62, 0x03FF_FFFF)` pair.
-const VOICE_TAG_EDGE_VOICE62_MAX: u32 = 0xC0C0_C0FF;
+/// Dedicated non-sentinel code reserved for `(voice 63, seq 0)` — impossible for any live
+/// voice because `GlobalVoicePool` never emits a trigger sequence whose low 26 bits are zero.
+/// `pack_voice_tag` maps the sole `u32::MAX` packing collision `(63, 0x03FF_FFFF)` here, and
+/// `unpack_voice_tag` restores that exact pair from this code.
+const VOICE_TAG_EDGE_MAX: u32 = 0x0000_003F;
 
 /// Pack `(voice_index: 0..64, trigger_seq: 26-bit)` into `NoteOffEvent::voice_tag` (`u32`),
 /// reserving `u32::MAX` as sentinel for "no specific voice".
@@ -409,8 +406,6 @@ pub const fn pack_voice_tag(voice_index: usize, trigger_seq: u64) -> u32 {
     let packed = (seq_26 << 6) | ((voice_index as u32) & 0x3F);
     if packed == u32::MAX {
         VOICE_TAG_EDGE_MAX
-    } else if packed == VOICE_TAG_EDGE_MAX {
-        VOICE_TAG_EDGE_VOICE62_MAX
     } else {
         packed
     }
@@ -423,8 +418,6 @@ pub const fn unpack_voice_tag(voice_tag: u32) -> Option<(usize, u32)> {
         None
     } else if voice_tag == VOICE_TAG_EDGE_MAX {
         Some((63, 0x03FF_FFFF))
-    } else if voice_tag == VOICE_TAG_EDGE_VOICE62_MAX {
-        Some((62, 0x03FF_FFFF))
     } else {
         Some(((voice_tag & 0x3F) as usize, (voice_tag >> 6) & 0x03FF_FFFF))
     }
@@ -1591,6 +1584,27 @@ impl GlobalVoicePool {
         (best_active.0, StealTier::ActiveLowestOldest)
     }
 
+    /// Fade out and release all non-idle voices in `rack` matching `choke_group`
+    /// (`0` is a no-op; groups are clamped to `MAX_CHOKE_GROUP`).
+    pub fn choke_group_in_rack(&mut self, rack: RackId, choke_group: u8) -> usize {
+        let choke = choke_group.min(MAX_CHOKE_GROUP);
+        if choke == 0 {
+            return 0;
+        }
+        let mut choked_count = 0usize;
+        for v in &mut self.voices {
+            if !v.is_idle() && v.rack == rack && v.choke_group == choke {
+                v.fade_out_16();
+                v.env.release();
+                choked_count += 1;
+            }
+        }
+        if choked_count > 0 {
+            self.choke_events = self.choke_events.saturating_add(choked_count as u64);
+        }
+        choked_count
+    }
+
     /// Trigger a full-sample voice in the 64-voice pool (100% M1-compatible API).
     pub fn trigger_voice<F>(&mut self, params: VoiceTriggerParams, is_muted: F) -> VoiceAllocation
     where
@@ -1666,6 +1680,9 @@ impl GlobalVoicePool {
 
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
+        if (self.next_seq & 0x03FF_FFFF) == 0 {
+            self.next_seq = self.next_seq.saturating_add(1);
+        }
 
         let vel = scrub_f32(params.velocity).clamp(0.0, 1.0);
         let (start_f, end_f, loop_start_f) = ext
@@ -2514,16 +2531,56 @@ mod convergence_c35_voice_tag_tests {
     fn pack_voice_tag_voice62_max_roundtrips_without_edge_collision() {
         let edge = pack_voice_tag(63, 0x03FF_FFFF);
         let tag62 = pack_voice_tag(62, 0x03FF_FFFF);
+        let tag_0303 = pack_voice_tag(63, 0x0303_0303);
         assert_ne!(edge, u32::MAX);
         assert_ne!(tag62, u32::MAX);
         assert_ne!(tag62, edge);
+        assert_ne!(tag_0303, u32::MAX);
+        assert_ne!(tag_0303, edge);
+        assert_ne!(tag_0303, tag62);
         assert_ne!(tag62, VOICE_TAG_EDGE_MAX);
+        assert_eq!(edge, VOICE_TAG_EDGE_MAX);
         assert_eq!(unpack_voice_tag(edge), Some((63, 0x03FF_FFFF)));
         assert_eq!(unpack_voice_tag(tag62), Some((62, 0x03FF_FFFF)));
+        assert_eq!(unpack_voice_tag(tag_0303), Some((63, 0x0303_0303)));
         for voice in 0..GLOBAL_VOICE_COUNT {
-            let tag = pack_voice_tag(voice, 0x03FF_FFFF);
-            assert_ne!(tag, u32::MAX);
-            assert_eq!(unpack_voice_tag(tag), Some((voice, 0x03FF_FFFF)));
+            for seq in [1u64, 2, 3, 0x03FF_FFFF] {
+                let tag = pack_voice_tag(voice, seq);
+                assert_ne!(tag, u32::MAX);
+                assert_eq!(unpack_voice_tag(tag), Some((voice, seq as u32)));
+            }
         }
+    }
+
+    #[test]
+    fn live_trigger_seq_skips_zero_low_26_bits_boundary() {
+        let mut pool = GlobalVoicePool::new();
+        pool.next_seq = 0x03FF_FFFF;
+        let params = VoiceTriggerParams {
+            rack: RackId::ZERO,
+            track: TrackId::ZERO,
+            sample_slot: 0,
+            sample_len: 64,
+            playback_mode: PlaybackMode::OneShot,
+            velocity: 1.0,
+            pitch_semitones: 0.0,
+            fine_cents: 0.0,
+            choke_group: 0,
+            env_params: AhdsrParams::new(0, 0, 0, 1.0, 4096),
+            filter_mode: SvfMode::LowPass,
+            filter_cutoff_hz: 20_000.0,
+            filter_resonance: 0.0,
+            sample_offset: 0,
+        };
+        let first = pool.trigger_voice(params, |_, _| false);
+        assert_eq!(
+            pool.voice(first.voice_index).map(|v| v.trigger_seq),
+            Some(0x03FF_FFFF)
+        );
+        assert_eq!(pool.next_seq, 0x0400_0001);
+        let second = pool.trigger_voice(params, |_, _| false);
+        let seq = pool.voice(second.voice_index).map(|v| v.trigger_seq);
+        assert_eq!(seq, Some(0x0400_0001));
+        assert!(seq.is_some_and(|s| (s & 0x03FF_FFFF) != 0));
     }
 }

@@ -655,6 +655,7 @@ unsafe impl Sync for RegisteredDsoInner {}
 struct RegisteredDsoSlot {
     inner: Arc<RegisteredDsoInner>,
     refcount: usize,
+    armhf_verified: bool,
 }
 
 static DSO_REGISTRY: OnceLock<Mutex<HashMap<PathBuf, RegisteredDsoSlot>>> = OnceLock::new();
@@ -701,6 +702,7 @@ fn stage_clap_binary(bytes: &[u8]) -> Result<PathBuf, ClapLoadError> {
 ///   zero instances from this DSO were ever quarantined (`TM-V3-09`).
 struct DsoHandle {
     inner: Arc<RegisteredDsoInner>,
+    armhf_verified: bool,
 }
 
 fn open_clap_binary_checked(path: &Path) -> Result<(fs::File, u64), ClapLoadError> {
@@ -741,9 +743,30 @@ impl DsoHandle {
             if slot.inner.quarantined.load(Ordering::Acquire) {
                 return Err(ClapLoadError::DlOpenFailed(HalStatus::ForbiddenPath));
             }
+            if require_armhf_preflight && !slot.armhf_verified {
+                let mut file_bytes = Vec::new();
+                let read_limit = (CLAP_MAX_BINARY_BYTES as u64).saturating_add(1);
+                {
+                    let mut limited = (&mut file).take(read_limit);
+                    limited
+                        .read_to_end(&mut file_bytes)
+                        .map_err(|e| ClapLoadError::IoError(e.to_string()))?;
+                }
+                if file_bytes.len() > CLAP_MAX_BINARY_BYTES {
+                    return Err(ClapLoadError::IoError(format!(
+                        "CLAP binary exceeds CLAP_MAX_BINARY_BYTES ({} > {})",
+                        file_bytes.len(),
+                        CLAP_MAX_BINARY_BYTES
+                    )));
+                }
+                validate_armhf_clap_elf(&file_bytes).map_err(ClapLoadError::Preflight)?;
+                slot.armhf_verified = true;
+            }
+            let armhf_verified = slot.armhf_verified;
             slot.refcount = slot.refcount.saturating_add(1);
             return Ok(Self {
                 inner: Arc::clone(&slot.inner),
+                armhf_verified,
             });
         }
 
@@ -764,8 +787,10 @@ impl DsoHandle {
         }
         let footprint_bytes = file_bytes.len().max(4096);
 
+        let mut armhf_verified = false;
         if require_armhf_preflight {
             validate_armhf_clap_elf(&file_bytes).map_err(ClapLoadError::Preflight)?;
+            armhf_verified = true;
         }
 
         let path_str = path.to_string_lossy();
@@ -816,9 +841,13 @@ impl DsoHandle {
             RegisteredDsoSlot {
                 inner: Arc::clone(&inner),
                 refcount: 1,
+                armhf_verified,
             },
         );
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            armhf_verified,
+        })
     }
 
     #[inline]
@@ -840,6 +869,7 @@ impl DsoHandle {
         }
         Self {
             inner: Arc::clone(&self.inner),
+            armhf_verified: self.armhf_verified,
         }
     }
 }
@@ -3763,6 +3793,50 @@ const clap_plugin_entry_t clap_entry = { { 1, 2, 2 }, e_init, e_deinit, e_get_fa
                 ));
             }
             Ok(())
+        })();
+        let _ = fs::remove_dir_all(&root);
+        outcome
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_dso_rechecks_armhf_preflight_when_required() -> Result<(), String> {
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "sp16_clap_abi_armhf_cache_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).map_err(|e| format!("create temp dir: {e}"))?;
+
+        let outcome = (|| -> Result<(), String> {
+            let clap_path = root.join("cached_native.clap");
+            let marker = root.join("cached_native.marker");
+            compile_teardown_probe_clap(&clap_path, &marker)?;
+            let bytes = fs::read(&clap_path).map_err(|e| format!("read fixture: {e}"))?;
+            let expected_armhf = validate_armhf_clap_elf(&bytes).is_ok();
+
+            let first = DsoHandle::acquire(&clap_path, false)
+                .map_err(|e| format!("first acquire(false) failed: {e:?}"))?;
+            let second = DsoHandle::acquire(&clap_path, true);
+            let check = match (expected_armhf, second) {
+                (false, Err(ClapLoadError::Preflight(_))) => Ok(()),
+                (true, Ok(handle)) => {
+                    drop(handle);
+                    Ok(())
+                }
+                (false, Err(other)) => Err(format!(
+                    "expected Preflight error on cached native binary, got {other:?}"
+                )),
+                (false, Ok(_)) => {
+                    Err("cached unverified DSO bypassed required armhf preflight".to_string())
+                }
+                (true, Err(e)) => Err(format!("cached armhf binary rejected: {e:?}")),
+            };
+            drop(first);
+            check
         })();
         let _ = fs::remove_dir_all(&root);
         outcome

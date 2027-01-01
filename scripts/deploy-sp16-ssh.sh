@@ -109,6 +109,16 @@ done
 [ -n "${HOST}" ] || { usage >&2; die "target host required (set SP16_IP or pass --host)"; }
 [ -x "${VERIFY_ELF}" ] || die "missing ELF verifier: ${VERIFY_ELF}"
 
+case "${SSH_USER}" in
+  ""|*[!A-Za-z0-9_.-]*|[!A-Za-z0-9_]*)
+    die "invalid SSH user (expected ^[A-Za-z0-9_][A-Za-z0-9_.-]*\$): ${SSH_USER}"
+    ;;
+esac
+case "${HOST}" in
+  -*) die "invalid target host (must not start with '-'): ${HOST}" ;;
+  *[[:space:]]*) die "invalid target host (must not contain whitespace): ${HOST}" ;;
+esac
+
 # Enforce ZERO-FLASH / safe path invariants on remote target directory.
 FORBIDDEN_REMOTE_RE="(/dev/|/sys/|/proc/|boot""0|boot""1|rp""mb|subucom_""spi0\.0|tty""mxc1)"
 case "${REMOTE_DIR}" in

@@ -2734,12 +2734,19 @@ impl AudioEngine {
             self.emit_cancelled_note_offs(cancelled);
         }
 
-        let sample_slot = cfg.sample_slot?;
-        let sample_buf = self.samples.get(sample_slot)?;
-        let sample_len = sample_buf.len();
-        if sample_len == 0 {
+        let sample_resolved = cfg.sample_slot.and_then(|slot| {
+            self.samples
+                .get(slot)
+                .filter(|b| !b.is_empty())
+                .map(|b| (slot, b))
+        });
+        let Some((sample_slot, sample_buf)) = sample_resolved else {
+            if cfg.choke_group > 0 {
+                let _ = self.voices.choke_group_in_rack(rack, cfg.choke_group);
+            }
             return None;
-        }
+        };
+        let sample_len = sample_buf.len();
 
         let pitch = cfg.pitch_semitones + f32::from(pitch_offset_semitones);
         let seq_ref = &self.seq;
@@ -5336,5 +5343,83 @@ mod pr25_tests {
             .right
             .iter()
             .all(|&v| v == 0.0));
+    }
+}
+
+#[cfg(test)]
+mod convergence_c37_empty_trigger_tests {
+    use super::*;
+
+    #[test]
+    fn empty_pad_in_choke_group_chokes_internal_voice_and_emits_midi() {
+        let mut engine = AudioEngine::new();
+        let r0 = RackId::ZERO;
+        let t0 = TrackId::ZERO;
+        let t1 = TrackId::from_const(1);
+
+        engine.tracks[0][0].choke_group = 1;
+        engine.tracks[0][0].midi_channel = 3;
+        engine.tracks[0][0].midi_base_note = 60;
+        engine.tracks[0][0].sample_slot = Some(0);
+        assert!(engine
+            .samples
+            .insert(0, SampleBuffer::from_mono(&[0.5; 64])));
+
+        engine.tracks[0][1].choke_group = 1;
+        engine.tracks[0][1].midi_channel = 4;
+        engine.tracks[0][1].midi_base_note = 67;
+        engine.tracks[0][1].sample_slot = None;
+
+        let sample_alloc = engine.trigger_track_voice(r0, t0, 100, 0, 0);
+        assert!(sample_alloc.is_some());
+        let Some(alloc) = sample_alloc else {
+            return;
+        };
+        while engine.pop_midi_out().is_some() {}
+
+        let _ = engine.note_off_scheduler.schedule(NoteOffEvent {
+            due_sample: 1_000_000,
+            rack: r0,
+            track: t0,
+            note: 60,
+            voice_tag: u32::MAX,
+            choke_group: 1,
+        });
+        engine.midi_poly_tracker[0][0][0] = Some(60);
+        assert_eq!(engine.note_off_scheduler.len(), 1);
+        while engine.pop_midi_out().is_some() {}
+
+        assert!(engine.trigger_track_voice(r0, t1, 100, 0, 0).is_none());
+        assert_eq!(engine.note_off_scheduler.len(), 0);
+        assert_eq!(engine.midi_poly_tracker[0][0][0], None);
+        assert_eq!(engine.midi_poly_tracker[0][1][0], Some(67));
+        assert_eq!(engine.voices.choke_events(), 1);
+
+        let choked = engine.voices.voice(alloc.voice_index);
+        assert!(choked.is_some());
+        if let Some(voice) = choked {
+            assert!(voice.active);
+            assert_eq!(voice.fade_out_16_rem, 16);
+            assert!(voice.is_releasing());
+        }
+
+        let mut saw_note_on_t1 = false;
+        let mut saw_cancelled_note_off_t0 = false;
+        while let Some(ev) = engine.pop_midi_out() {
+            match ev {
+                MidiOutEvent::NoteOn { channel, note, .. } if channel == 4 && note == 67 => {
+                    saw_note_on_t1 = true
+                }
+                MidiOutEvent::NoteOff { channel, note, .. } if channel == 3 && note == 60 => {
+                    saw_cancelled_note_off_t0 = true
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_note_on_t1);
+        assert!(saw_cancelled_note_off_t0);
+
+        let _ = engine.process_block();
+        assert_eq!(engine.voices.active_voice_count(), 0);
     }
 }

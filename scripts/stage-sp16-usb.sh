@@ -608,7 +608,7 @@ if [ -n "${BOOTMENU_SRC}" ]; then
   while IFS= read -r -d '' bm_file; do
     rel="${bm_file#./}"
     case "${rel}" in
-      apps/sp16live/*|apps/live-kernel/*|sp16live/*|Plugins/*)
+      apps/sp16live|apps/sp16live/*|apps/live-kernel|apps/live-kernel/*|sp16live/*|Plugins/*)
         die "refused bootmenu file overlapping managed path: ${rel}"
         ;;
     esac

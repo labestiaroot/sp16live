@@ -266,6 +266,10 @@ impl XyFxProcessor {
 
         // O(1) zero-cost idle early-return: bypassed/disengaged with no wet tail.
         if !target_active && self.wet_s <= 1e-5 {
+            for i in 0..n {
+                left[i] = scrub_f32(left[i]);
+                right[i] = scrub_f32(right[i]);
+            }
             return;
         }
 
@@ -476,18 +480,28 @@ impl XyFxProcessor {
                 } else {
                     1.0 / (1.0 - shift * 0.06)
                 };
-                // simple vibrato/delay
-                let dtime = (0.02 * sr) as usize;
+                let dtime = (0.02 * sr).clamp(64.0, (DLY as f32) * 0.25);
+                let depth =
+                    (0.003 * sr * (0.5 + 0.5 * clamp_unit(y))).clamp(1.0, (DLY as f32) * 0.1);
+                let rate = 0.5 + y * 4.0;
                 let fb = clamp_f32(y * 0.7, 0.0, 0.9);
                 for i in 0..m {
-                    self.lfo_phase += TAU * (0.5 + y * 4.0) / sr;
+                    self.lfo_phase += TAU * rate / sr;
                     if self.lfo_phase > TAU {
                         self.lfo_phase -= TAU;
                     }
-                    let modd = ((dtime as f32) * ratio).clamp(1.0, (DLY - 1) as f32) as usize;
-                    let ri = (self.dly_w + DLY - modd) & DLY_MASK;
-                    let dl = self.delay_l[ri];
-                    let dr = self.delay_r[ri];
+                    let lfo = sin_f32(self.lfo_phase);
+                    let mod_delay = (dtime * ratio + depth * lfo).clamp(1.0, (DLY - 2) as f32);
+                    let whole = floor_f32(mod_delay) as usize;
+                    let frac = mod_delay - (whole as f32);
+                    let ri0 = (self.dly_w + DLY - whole) & DLY_MASK;
+                    let ri1 = (self.dly_w + DLY - whole - 1) & DLY_MASK;
+                    let dl = scrub_f32(
+                        self.delay_l[ri0] + (self.delay_l[ri1] - self.delay_l[ri0]) * frac,
+                    );
+                    let dr = scrub_f32(
+                        self.delay_r[ri0] + (self.delay_r[ri1] - self.delay_r[ri0]) * frac,
+                    );
                     self.delay_l[self.dly_w] = scrub_f32(dry_l[i] + dl * fb);
                     self.delay_r[self.dly_w] = scrub_f32(dry_r[i] + dr * fb);
                     wl[i] = scrub_f32(dl);
@@ -985,5 +999,98 @@ mod tests {
             }
             assert!(peak > 1e-4, "mode {:?} silent: peak={}", mode, peak);
         }
+    }
+}
+
+#[cfg(test)]
+mod convergence_c37_xy_fx_tests {
+    use super::*;
+
+    #[test]
+    fn idle_bypass_scrubs_non_finite_and_subnormal_inputs() {
+        let mut proc = XyFxProcessor::new();
+        let params = XyFxParams {
+            mode: XyFxMode::VintagePitch,
+            touch: true,
+            bypass: true,
+            mix: 1.0,
+            ..Default::default()
+        };
+        proc.set_params(params);
+
+        let mut left = [0.25f32; BLOCK_FRAMES];
+        let mut right = [-0.25f32; BLOCK_FRAMES];
+        left[0] = f32::NAN;
+        left[1] = f32::INFINITY;
+        left[2] = f32::from_bits(0x0000_0001);
+        right[0] = f32::NEG_INFINITY;
+        right[1] = f32::from_bits(0x0000_0003);
+        right[2] = f32::NAN;
+
+        proc.process_block(&mut left, &mut right, 120.0, SAMPLE_RATE_F32);
+
+        assert_eq!(left[0], 0.0);
+        assert_eq!(left[1], 0.0);
+        assert_eq!(left[2], 0.0);
+        assert_eq!(right[0], 0.0);
+        assert_eq!(right[1], 0.0);
+        assert_eq!(right[2], 0.0);
+        assert!(left[3] == 0.25 && right[3] == -0.25);
+        assert!(left.iter().chain(right.iter()).all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn vintage_pitch_modulates_delay_offset_not_static() {
+        let mut proc = XyFxProcessor::new();
+        let params = XyFxParams {
+            mode: XyFxMode::VintagePitch,
+            x: 0.5,
+            y: 0.0,
+            touch: true,
+            bypass: false,
+            mix: 1.0,
+            limiter: false,
+            ..Default::default()
+        };
+        proc.set_params(params);
+
+        let slope = 0.02f32;
+        let static_delay = 0.02 * SAMPLE_RATE_F32;
+        let mut max_deviation = 0.0f32;
+        let mut left = [0.0f32; BLOCK_FRAMES];
+        let mut right = [0.0f32; BLOCK_FRAMES];
+        for block in 0..50usize {
+            for i in 0..BLOCK_FRAMES {
+                let global = (block * BLOCK_FRAMES + i) as f32;
+                left[i] = slope * global;
+                right[i] = slope * global;
+            }
+            proc.process_chunk(
+                &mut left,
+                &mut right,
+                120.0,
+                SAMPLE_RATE_F32,
+                0.5,
+                0.0,
+                1.0,
+                BLOCK_FRAMES,
+            );
+            for (i, &sample) in left.iter().enumerate().take(BLOCK_FRAMES) {
+                let global = (block * BLOCK_FRAMES + i) as f32;
+                if global > static_delay + 100.0 {
+                    let expected_static = slope * (global - static_delay);
+                    let dev = crate::math::abs_f32(sample - expected_static);
+                    if dev > max_deviation {
+                        max_deviation = dev;
+                    }
+                }
+            }
+            assert!(left.iter().all(|v| v.is_finite()));
+            assert!(right.iter().all(|v| v.is_finite()));
+        }
+        assert!(
+            max_deviation > 0.1,
+            "VintagePitch delay was static: max_deviation={max_deviation}"
+        );
     }
 }

@@ -412,7 +412,8 @@ impl StockFilterFx {
             SvfMode::Notch
         };
 
-        if new_mode != self.mode {
+        let mode_changed = new_mode != self.mode;
+        if mode_changed {
             if !self.tail_state.is_sleeping() {
                 self.xfade_l = self.left_svf;
                 self.xfade_r = self.right_svf;
@@ -425,11 +426,15 @@ impl StockFilterFx {
         }
 
         self.drive = 1.0 + self.params.get(3) * 3.0;
+        let prev_spread = self.spread_oct;
         self.spread_oct = (self.params.get(4) - 0.5) * 0.5;
+        let spread_changed = abs_f32(self.spread_oct - prev_spread) > 1.0e-7;
         self.mix = self.params.get(5);
 
         if self.tail_state.is_sleeping() {
             self.snap_smoothing();
+        } else if mode_changed || spread_changed {
+            self.sync_filter_coeffs(self.cur_cutoff_hz, self.cur_res);
         }
 
         let res_factor = 1.0 / (1.0 - self.target_res).max(0.02);
@@ -795,8 +800,8 @@ impl StockDelayFx {
         let new_r = clamp_f32(base_delay * (1.0 - offset_ratio), 1.0, max_4s);
 
         // Trigger 16 ms equal-power crossfade on Digital delay time changes while active.
-        let changed = abs_f32(new_l - self.target_delay_l) > 0.5
-            || abs_f32(new_r - self.target_delay_r) > 0.5;
+        let changed =
+            abs_f32(new_l - self.cur_delay_l) > 0.5 || abs_f32(new_r - self.cur_delay_r) > 0.5;
         if self.tail_state.is_sleeping() {
             self.cur_delay_l = new_l;
             self.cur_delay_r = new_r;
@@ -3589,5 +3594,52 @@ impl FxProcessor for StockCompFx {
         self.la_idx = 0;
         self.gain_db = 0.0;
         self.tail_state = TailState::Sleeping;
+    }
+}
+
+#[cfg(test)]
+mod convergence_c37_fx_tests {
+    use super::*;
+
+    #[test]
+    fn active_filter_applies_mode_and_spread_without_cutoff_change() {
+        let mut fx = StockFilterFx::new_44k1();
+        fx.set_params(FxParams::new([0.75, 0.15, 0.0, 0.0, 0.5, 1.0]));
+        fx.tail_state = TailState::Active;
+        assert_eq!(fx.mode(), SvfMode::LowPass);
+
+        fx.set_params(FxParams::new([0.75, 0.15, 0.6, 0.0, 0.5, 1.0]));
+        assert_eq!(fx.mode(), SvfMode::BandPass);
+        assert_eq!(fx.left_svf.mode(), SvfMode::BandPass);
+        assert_eq!(fx.right_svf.mode(), SvfMode::BandPass);
+
+        fx.set_params(FxParams::new([0.75, 0.15, 0.6, 0.0, 0.75, 1.0]));
+        assert!(fx.left_svf.cutoff_hz() < fx.right_svf.cutoff_hz());
+    }
+
+    #[test]
+    fn active_digital_delay_accumulates_small_steps_against_cur_delay() {
+        let mut fx = StockDelayFx::new_44k1();
+        fx.tail_state = TailState::Active;
+        let initial_l = fx.cur_delay_l;
+        let initial_r = fx.cur_delay_r;
+        let mut params = FxParams::new([0.35, 0.4, 0.65, 0.25, 0.1, 0.35]);
+        let mut advanced = false;
+        for _ in 0..200 {
+            let next = params.get(0) + 0.00002;
+            params.set(0, next);
+            fx.set_params(params);
+            if abs_f32(fx.cur_delay_l - initial_l) > 1.0e-6
+                || abs_f32(fx.cur_delay_r - initial_r) > 1.0e-6
+            {
+                advanced = true;
+            }
+        }
+        assert!(
+            advanced,
+            "cur_delay never advanced for accumulated small steps"
+        );
+        assert!(fx.target_delay_l > initial_l);
+        assert!(abs_f32(fx.target_delay_l - fx.cur_delay_l) <= 0.5 + 1.0e-3);
     }
 }

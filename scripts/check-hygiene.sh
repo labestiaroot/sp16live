@@ -334,7 +334,7 @@ _zero_flash_devs = (
     r"(?:"
     + "/dev/" + r"mtd(?:block)?\d*"
     + r"|" + "/dev/" + r"ubi[0-9_a-z]*"
-    + r"|" + "/dev/" + r"mmcblk0(?:boot\d+|rpmb)?(?![a-zA-Z0-9_])"
+    + r"|" + "/dev/" + r"mmcblk0(?:p\d+|boot\d+|rpmb)?(?![a-zA-Z0-9_])"
     + r"|" + "/dev/" + r"subucom_spi0\.0\b"
     + r"|" + "/dev/" + r"ttymxc1\b"
     + r"|" + "/dev/" + r"(?:k?mem|port)\b"
@@ -346,7 +346,7 @@ _code_io_verbs = (
 )
 _shell_io_verbs = (
     r"(?:\bdd\s+[^\n]*\bof=|\bmkfs(?:\.\w+)?\b|\btee\s+|\bcat\s+[^\n]*>|(?:^|[\s;])>>?\s*"
-    + r"|\bSet-Content\b|\bOut-File\b)"
+    + r"|\b(?:cp|mv|install|truncate|ln)\s+|\bSet-Content\b|\bOut-File\b)"
 )
 HW_FORBIDDEN_COMMON: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("mcl_future", re.compile(r"\b" + _mcl_future + r"\b")),

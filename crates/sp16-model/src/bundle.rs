@@ -5363,10 +5363,14 @@ fn encode_track_pattern_cbor(pat_idx: u8, pat: &TrackPatternData) -> CborValue {
     CborValue::Map(map)
 }
 
-fn decode_track_pattern_cbor(val: &CborValue) -> Option<(u8, TrackPatternData)> {
-    let idx = val.map_get_text("index")?.as_u64()?;
+fn decode_track_pattern_cbor(
+    val: &CborValue,
+) -> Result<Option<(u8, TrackPatternData)>, BundleError> {
+    let Some(idx) = val.map_get_text("index").and_then(CborValue::as_u64) else {
+        return Ok(None);
+    };
     if idx >= PATTERN_COUNT as u64 {
-        return None;
+        return Ok(None);
     }
     let mut pat = TrackPatternData::new();
     if let Some(len) = val.map_get_text("length").and_then(CborValue::as_u64) {
@@ -5466,53 +5470,68 @@ fn decode_track_pattern_cbor(val: &CborValue) -> Option<(u8, TrackPatternData)> 
             let Some(slot_u) = item.map_get_text("slot").and_then(CborValue::as_u64) else {
                 continue;
             };
+            let Ok(step_u8) = u8::try_from(step) else {
+                return Err(BundleError::InvalidFieldValue("track.pattern.step_locks"));
+            };
+            if usize::from(step_u8) >= STEPS_PER_PATTERN {
+                return Err(BundleError::InvalidFieldValue("track.pattern.step_locks"));
+            }
             let value = item
                 .map_get_text("value")
                 .and_then(CborValue::as_f64)
-                .unwrap_or(0.0) as f32;
-            let change = item
+                .unwrap_or(0.0);
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                return Err(BundleError::InvalidFieldValue("track.pattern.step_locks"));
+            }
+            let change_raw = item
                 .map_get_text("change")
                 .and_then(CborValue::as_u64)
-                .unwrap_or(0) as u8;
-            let Ok(step_u8) = u8::try_from(step) else {
-                continue;
+                .unwrap_or(0);
+            let Ok(change) = u8::try_from(change_raw) else {
+                return Err(BundleError::InvalidFieldValue("track.pattern.step_locks"));
             };
-            let Some(slot) = LockSlot::from_index(slot_u as usize) else {
+            let Some(slot) = usize::try_from(slot_u).ok().and_then(LockSlot::from_index) else {
                 continue;
             };
             let lock = ModelStepLock {
                 step: step_u8,
                 slot,
-                value,
+                value: value as f32,
                 change: sp16_seq::LockChange::from_u8(change),
             };
             pat.set_step_lock(lock);
         }
     }
-    Some((u8::try_from(idx).ok()?, pat))
+    let Ok(pat_idx) = u8::try_from(idx) else {
+        return Ok(None);
+    };
+    Ok(Some((pat_idx, pat)))
 }
 
-fn decode_scale_assign_cbor(val: &CborValue) -> ScaleAssignConfig {
+fn decode_scale_assign_cbor(
+    val: &CborValue,
+    field: &'static str,
+) -> Result<ScaleAssignConfig, BundleError> {
     let mut out = ScaleAssignConfig::new();
     if let Some(u) = val.map_get_text("scale_type").and_then(CborValue::as_u64) {
-        out.scale_type = u as u8;
+        out.scale_type = u8::try_from(u).map_err(|_| BundleError::InvalidFieldValue(field))?;
     }
     if let Some(i) = val.map_get_text("key_shift").and_then(CborValue::as_i64) {
-        out.key_shift = i as i8;
+        out.key_shift = i8::try_from(i).map_err(|_| BundleError::InvalidFieldValue(field))?;
     }
     if let Some(i) = val
         .map_get_text("window_offset")
         .and_then(CborValue::as_i64)
     {
-        out.window_offset = i as i8;
+        out.window_offset = i8::try_from(i).map_err(|_| BundleError::InvalidFieldValue(field))?;
     }
     if let Some(u) = val.map_get_text("position").and_then(CborValue::as_u64) {
-        out.position = u as u8;
+        out.position = u8::try_from(u).map_err(|_| BundleError::InvalidFieldValue(field))?;
     }
     if let Some(u) = val.map_get_text("root_note").and_then(CborValue::as_u64) {
-        out.root_note = u as u8;
+        out.root_note = u8::try_from(u).map_err(|_| BundleError::InvalidFieldValue(field))?;
     }
-    out
+    Ok(out)
 }
 
 fn decode_track_cbor(expected_idx: usize, val: &CborValue) -> Result<TrackModel, BundleError> {
@@ -5652,7 +5671,7 @@ fn decode_track_cbor(expected_idx: usize, val: &CborValue) -> Result<TrackModel,
             "patterns" => {
                 if let Some(arr) = v.as_array() {
                     for item in arr {
-                        if let Some((pat_idx, pat)) = decode_track_pattern_cbor(item) {
+                        if let Some((pat_idx, pat)) = decode_track_pattern_cbor(item)? {
                             *base.pattern_mut(pat_idx) = pat;
                         }
                     }
@@ -5901,28 +5920,39 @@ fn decode_track_cbor(expected_idx: usize, val: &CborValue) -> Result<TrackModel,
                     .map_get_text("retrigger_count")
                     .and_then(CborValue::as_u64)
                 {
-                    ss.retrigger_count = u as u8;
+                    ss.retrigger_count = u8::try_from(u).map_err(|_| {
+                        BundleError::InvalidFieldValue("track.seq_settings.retrigger_count")
+                    })?;
                 }
                 if let Some(u) = v
                     .map_get_text("retrigger_speed_idx")
                     .and_then(CborValue::as_u64)
                 {
-                    ss.retrigger_speed_idx = u as u8;
+                    ss.retrigger_speed_idx = u8::try_from(u).map_err(|_| {
+                        BundleError::InvalidFieldValue("track.seq_settings.retrigger_speed_idx")
+                    })?;
                 }
                 if let Some(i) = v.map_get_text("offset").and_then(CborValue::as_i64) {
-                    ss.offset = i as i8;
+                    ss.offset = i8::try_from(i)
+                        .map_err(|_| BundleError::InvalidFieldValue("track.seq_settings.offset"))?;
                 }
                 if let Some(u) = v
                     .map_get_text("step_shift_area")
                     .and_then(CborValue::as_u64)
                 {
-                    ss.step_shift_area = u as u8;
+                    ss.step_shift_area = u8::try_from(u).map_err(|_| {
+                        BundleError::InvalidFieldValue("track.seq_settings.step_shift_area")
+                    })?;
                 }
                 if let Some(i) = v.map_get_text("transpose").and_then(CborValue::as_i64) {
-                    ss.transpose = i as i8;
+                    ss.transpose = i8::try_from(i).map_err(|_| {
+                        BundleError::InvalidFieldValue("track.seq_settings.transpose")
+                    })?;
                 }
                 if let Some(u) = v.map_get_text("step_prob").and_then(CborValue::as_u64) {
-                    ss.step_prob = u as u8;
+                    ss.step_prob = u8::try_from(u).map_err(|_| {
+                        BundleError::InvalidFieldValue("track.seq_settings.step_prob")
+                    })?;
                 }
                 if let Some(b) = v.map_get_text("step_mute").and_then(CborValue::as_bool) {
                     ss.step_mute = b;
@@ -5932,21 +5962,27 @@ fn decode_track_cbor(expected_idx: usize, val: &CborValue) -> Result<TrackModel,
             "slice_settings" => {
                 let mut sl = SliceSettings::new();
                 if let Some(u) = v.map_get_text("grid_count").and_then(CborValue::as_u64) {
-                    sl.grid_count = u as u8;
+                    sl.grid_count = u8::try_from(u).map_err(|_| {
+                        BundleError::InvalidFieldValue("track.slice_settings.grid_count")
+                    })?;
                 }
                 if let Some(i) = v.map_get_text("window_offset").and_then(CborValue::as_i64) {
-                    sl.window_offset = i as i32;
+                    sl.window_offset = i32::try_from(i).map_err(|_| {
+                        BundleError::InvalidFieldValue("track.slice_settings.window_offset")
+                    })?;
                 }
                 if let Some(u) = v.map_get_text("colour_scheme").and_then(CborValue::as_u64) {
-                    sl.colour_scheme = u as u8;
+                    sl.colour_scheme = u8::try_from(u).map_err(|_| {
+                        BundleError::InvalidFieldValue("track.slice_settings.colour_scheme")
+                    })?;
                 }
                 base.slice_settings = sl;
             }
             "pad_scale" => {
-                base.pad_scale = decode_scale_assign_cbor(v);
+                base.pad_scale = decode_scale_assign_cbor(v, "track.pad_scale")?;
             }
             "midi_scale" => {
-                base.midi_scale = decode_scale_assign_cbor(v);
+                base.midi_scale = decode_scale_assign_cbor(v, "track.midi_scale")?;
             }
             "send_a_pre_fader" => {
                 if let Some(b) = v.as_bool() {
@@ -6368,25 +6404,36 @@ fn decode_scene_cbor(expected_rack_idx: usize, bytes: &[u8]) -> Result<RackModel
                 let Some(u) = v.as_u64() else {
                     return Err(BundleError::InvalidFieldType("scene.output_assign"));
                 };
-                output_assign = Some(u as u8);
+                output_assign = Some(
+                    u8::try_from(u)
+                        .map_err(|_| BundleError::InvalidFieldValue("scene.output_assign"))?,
+                );
             }
             "launch_quantize" => {
                 let Some(u) = v.as_u64() else {
                     return Err(BundleError::InvalidFieldType("scene.launch_quantize"));
                 };
-                launch_quantize = Some(u as u8);
+                launch_quantize = Some(
+                    u8::try_from(u)
+                        .map_err(|_| BundleError::InvalidFieldValue("scene.launch_quantize"))?,
+                );
             }
             "launch_mode" => {
                 let Some(u) = v.as_u64() else {
                     return Err(BundleError::InvalidFieldType("scene.launch_mode"));
                 };
-                launch_mode = Some(u as u8);
+                launch_mode = Some(
+                    u8::try_from(u)
+                        .map_err(|_| BundleError::InvalidFieldValue("scene.launch_mode"))?,
+                );
             }
             "colour" => {
                 let Some(u) = v.as_u64() else {
                     return Err(BundleError::InvalidFieldType("scene.colour"));
                 };
-                colour = Some(u as u8);
+                colour = Some(
+                    u8::try_from(u).map_err(|_| BundleError::InvalidFieldValue("scene.colour"))?,
+                );
             }
             _ => {
                 unknown = unknown.saturating_add(1);
@@ -9033,6 +9080,125 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn step_locks_reject_out_of_range_and_non_finite_fields() -> Result<(), String> {
+        let make_pat = |step: u64, value: f64, change: u64| -> CborValue {
+            CborValue::Map(vec![
+                (CborValue::Text("index".to_owned()), CborValue::Unsigned(0)),
+                (
+                    CborValue::Text("step_locks".to_owned()),
+                    CborValue::Array(vec![CborValue::Map(vec![
+                        (
+                            CborValue::Text("step".to_owned()),
+                            CborValue::Unsigned(step),
+                        ),
+                        (CborValue::Text("slot".to_owned()), CborValue::Unsigned(0)),
+                        (
+                            CborValue::Text("value".to_owned()),
+                            CborValue::Float64(value),
+                        ),
+                        (
+                            CborValue::Text("change".to_owned()),
+                            CborValue::Unsigned(change),
+                        ),
+                    ])]),
+                ),
+            ])
+        };
+
+        assert!(matches!(
+            decode_track_pattern_cbor(&make_pat(STEPS_PER_PATTERN as u64, 0.5, 1)),
+            Err(BundleError::InvalidFieldValue(_))
+        ));
+        assert!(matches!(
+            decode_track_pattern_cbor(&make_pat(0, 0.5, 256)),
+            Err(BundleError::InvalidFieldValue(_))
+        ));
+        assert!(matches!(
+            decode_track_pattern_cbor(&make_pat(0, f64::NAN, 1)),
+            Err(BundleError::InvalidFieldValue(_))
+        ));
+        assert!(matches!(
+            decode_track_pattern_cbor(&make_pat(0, 1.5, 1)),
+            Err(BundleError::InvalidFieldValue(_))
+        ));
+        assert!(matches!(
+            decode_track_pattern_cbor(&make_pat(0, 0.5, 1)),
+            Ok(Some((0, _)))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn out_of_range_cbor_integers_rejected_cleanly() -> Result<(), String> {
+        let bad_scale = CborValue::Map(vec![(
+            CborValue::Text("scale_type".to_owned()),
+            CborValue::Unsigned(300),
+        )]);
+        assert!(matches!(
+            decode_scale_assign_cbor(&bad_scale, "track.pad_scale"),
+            Err(BundleError::InvalidFieldValue(_))
+        ));
+
+        let mut track_seq = encode_track_cbor(0, &TrackModel::new(0), 0);
+        let mut mutated = false;
+        if let CborValue::Map(ref mut fields) = track_seq {
+            fields.push((
+                CborValue::Text("seq_settings".to_owned()),
+                CborValue::Map(vec![(
+                    CborValue::Text("retrigger_count".to_owned()),
+                    CborValue::Unsigned(256),
+                )]),
+            ));
+            mutated = true;
+        }
+        assert!(mutated);
+        assert!(matches!(
+            decode_track_cbor(0, &track_seq),
+            Err(BundleError::InvalidFieldValue(_))
+        ));
+
+        let mut track_slice = encode_track_cbor(0, &TrackModel::new(0), 0);
+        let mut mutated_slice = false;
+        if let CborValue::Map(ref mut fields) = track_slice {
+            fields.push((
+                CborValue::Text("slice_settings".to_owned()),
+                CborValue::Map(vec![(
+                    CborValue::Text("window_offset".to_owned()),
+                    CborValue::from_i64(i64::from(i32::MAX) + 1),
+                )]),
+            ));
+            mutated_slice = true;
+        }
+        assert!(mutated_slice);
+        assert!(matches!(
+            decode_track_cbor(0, &track_slice),
+            Err(BundleError::InvalidFieldValue(_))
+        ));
+
+        let scene_bytes = encode_scene_cbor(0, &RackModel::new(0))
+            .map_err(|err| format!("encode scene: {err}"))?;
+        let mut scene_val = decode_cbor_with_limits(&scene_bytes, CborLimits::default())
+            .map_err(|err| format!("decode scene: {err}"))?;
+        let mut mutated_scene = false;
+        if let CborValue::Map(ref mut fields) = scene_val {
+            for (k, v) in fields.iter_mut() {
+                if k.as_text() == Some("output_assign") {
+                    *v = CborValue::Unsigned(300);
+                    mutated_scene = true;
+                }
+            }
+        }
+        assert!(mutated_scene);
+        let bad_scene_bytes =
+            encode_cbor(&scene_val).map_err(|err| format!("encode bad scene: {err}"))?;
+        assert!(matches!(
+            decode_scene_cbor(0, &bad_scene_bytes),
+            Err(BundleError::InvalidFieldValue(_))
+        ));
         Ok(())
     }
 }

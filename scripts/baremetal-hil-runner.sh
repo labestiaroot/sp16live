@@ -87,6 +87,16 @@ case "${PHASE}" in
 esac
 PHASE_UPPER="$(printf '%s' "${PHASE}" | tr '[:lower:]' '[:upper:]')"
 
+case "${REMOTE_USER}" in
+  ""|*[!A-Za-z0-9_.-]*|[!A-Za-z0-9_]*)
+    die "invalid SSH user (expected ^[A-Za-z0-9_][A-Za-z0-9_.-]*\$): ${REMOTE_USER}"
+    ;;
+esac
+case "${HOST}" in
+  -*) die "invalid target host (must not start with '-'): ${HOST}" ;;
+  *[[:space:]]*) die "invalid target host (must not contain whitespace): ${HOST}" ;;
+esac
+
 if [ -z "${OUT_DIR}" ]; then
   OUT_DIR="${REPO_ROOT}/sp16-hil-$(date -u +%Y%m%d-%H%M%S)"
 fi
