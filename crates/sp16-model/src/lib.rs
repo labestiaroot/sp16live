@@ -8888,4 +8888,278 @@ mod tests {
         assert_eq!(log.undo_len(), 1);
         assert!(log.estimated_bytes() <= log.max_bytes());
     }
+
+    #[test]
+    fn mark_saved_if_unchanged_clears_dirty_only_when_state_and_revision_match() {
+        let mut model = AppModel::new();
+        let r0 = RackId::from_const(0);
+        let t0 = TrackId::from_const(0);
+        model.mark_saved();
+        assert!(!model.is_dirty());
+
+        model.dispatch(Command::ToggleStep {
+            rack: r0,
+            track: t0,
+            pattern: 0,
+            step: 2,
+        });
+        assert!(model.is_dirty());
+        assert_ne!(model.dirty_scenes_mask(), 0);
+        let saved_sid = model.undo_log().state_id();
+        let saved_rev = model.persisted_revision();
+
+        // Same state id but stale persisted revision must keep scene dirtiness.
+        model.mark_saved_if_unchanged(saved_sid, saved_rev.wrapping_add(1));
+        assert!(model.is_dirty());
+        assert_ne!(model.dirty_scenes_mask(), 0);
+
+        // Matching both state id and persisted revision clears every dirty flag.
+        model.mark_saved_if_unchanged(saved_sid, saved_rev);
+        assert!(!model.is_dirty());
+        assert_eq!(model.dirty_scenes_mask(), 0);
+
+        // A new edit advances both; stale state id alone must not clear dirty.
+        model.dispatch(Command::ToggleStep {
+            rack: r0,
+            track: t0,
+            pattern: 0,
+            step: 3,
+        });
+        let stale_sid = saved_sid;
+        let current_sid = model.undo_log().state_id();
+        let current_rev = model.persisted_revision();
+        model.mark_saved_if_unchanged(stale_sid, current_rev);
+        assert!(model.is_dirty());
+        assert_ne!(model.dirty_scenes_mask(), 0);
+
+        // Then matching the current pair clears again.
+        model.mark_saved_if_unchanged(current_sid, current_rev);
+        assert!(!model.is_dirty());
+        assert_eq!(model.dirty_scenes_mask(), 0);
+    }
+
+    #[test]
+    fn non_undoable_edits_require_exact_persisted_revision_before_mark_saved() {
+        let mut model = AppModel::new();
+        let r0 = RackId::from_const(0);
+        let t0 = TrackId::from_const(0);
+        let r5 = RackId::from_const(5);
+        model.mark_saved();
+        assert!(!model.is_dirty());
+
+        let saved_sid = model.undo_log().state_id();
+        let saved_rev = model.persisted_revision();
+        model.dispatch(Command::SelectTrackFxSlot {
+            rack: r5,
+            track: t0,
+            slot: 2,
+        });
+        let sid_after_fx = model.undo_log().state_id();
+        let rev_after_fx = model.persisted_revision();
+        assert_eq!(rev_after_fx, saved_rev.wrapping_add(1));
+        assert_eq!(sid_after_fx, saved_sid.wrapping_add(1));
+        assert_eq!(model.dirty_scenes_mask(), 1u16 << 5);
+        assert!(model.is_dirty());
+
+        // State matches but revision is stale => keep dirty.
+        model.mark_saved_if_unchanged(sid_after_fx, saved_rev);
+        assert!(model.is_dirty());
+        assert_eq!(model.dirty_scenes_mask(), 1u16 << 5);
+        // Stale state id + stale revision => keep dirty.
+        model.mark_saved_if_unchanged(saved_sid, saved_rev);
+        assert!(model.is_dirty());
+        // Exact pair clears dirty.
+        model.mark_saved_if_unchanged(sid_after_fx, rev_after_fx);
+        assert!(!model.is_dirty());
+        assert_eq!(model.dirty_scenes_mask(), 0);
+
+        // Re-selecting the already selected slot is a persisted no-op.
+        let sid_noop = model.undo_log().state_id();
+        let rev_noop = model.persisted_revision();
+        model.dispatch(Command::SelectTrackFxSlot {
+            rack: r5,
+            track: t0,
+            slot: 2,
+        });
+        assert_eq!(model.undo_log().state_id(), sid_noop);
+        assert_eq!(model.persisted_revision(), rev_noop);
+        assert!(!model.is_dirty());
+
+        // CLAP opaque-state persistence advances revision/state and keeps dirty
+        // until a save captured the exact revision succeeds.
+        model.mark_saved();
+        let saved_sid2 = model.undo_log().state_id();
+        let saved_rev2 = model.persisted_revision();
+        let target = FxSlotTarget::Track {
+            rack: r0,
+            track: t0,
+            slot: 0,
+        };
+        model.dispatch(Command::SetClapSlotOpaqueState {
+            target,
+            plugin_id: "org.example.synth".to_owned(),
+            state: vec![1, 2, 3, 4],
+            missing: false,
+        });
+        let sid_after_clap = model.undo_log().state_id();
+        let rev_after_clap = model.persisted_revision();
+        assert_ne!(rev_after_clap, saved_rev2);
+        assert_ne!(sid_after_clap, saved_sid2);
+        assert!(rev_after_clap > saved_rev2);
+        assert!(model.is_dirty());
+        model.mark_saved_if_unchanged(saved_sid2, saved_rev2);
+        assert!(model.is_dirty());
+        model.mark_saved_if_unchanged(saved_sid2, rev_after_clap);
+        assert!(model.is_dirty());
+        model.mark_saved_if_unchanged(sid_after_clap, saved_rev2);
+        assert!(model.is_dirty());
+        model.mark_saved_if_unchanged(sid_after_clap, rev_after_clap);
+        assert!(!model.is_dirty());
+        assert_eq!(model.dirty_scenes_mask(), 0);
+    }
+
+    #[test]
+    fn undo_log_bump_state_id_invalidates_clean_checkpoint_and_undo_redo_bump_state() {
+        let mut log = UndoLog::new();
+        assert!(!log.is_dirty());
+        assert_eq!(
+            log.record_coalesced(
+                1,
+                ReversibleOp::BpmX100 {
+                    before: 12_000,
+                    after: 12_050,
+                },
+                0,
+            ),
+            Ok(false)
+        );
+        let sid_edit = log.state_id();
+        log.mark_saved();
+        assert!(!log.is_dirty());
+        let bytes_saved = log.estimated_bytes();
+
+        log.bump_state_id();
+        assert_eq!(log.state_id(), sid_edit.wrapping_add(1));
+        assert!(log.is_dirty());
+        log.mark_clean_at(sid_edit);
+        assert!(log.is_dirty());
+
+        let sid_after_bump = log.state_id();
+        log.mark_clean_at(sid_after_bump);
+        assert!(!log.is_dirty());
+
+        // Undo/redo each advance state_id by one and restore dirty cleanliness.
+        assert!(log.undo().is_some());
+        let sid_undone = log.state_id();
+        assert_eq!(sid_undone, sid_after_bump.wrapping_add(1));
+        assert!(log.is_dirty());
+        assert_eq!(log.redo_len(), 1);
+        assert!(log.redo().is_some());
+        let sid_redone = log.state_id();
+        assert_eq!(sid_redone, sid_undone.wrapping_add(1));
+        assert!(!log.is_dirty());
+        assert_eq!(log.estimated_bytes(), bytes_saved);
+
+        // Empty undo/redo stacks do not bump state_id.
+        assert!(log.redo().is_none());
+        assert_eq!(log.state_id(), sid_redone);
+        assert!(log.undo().is_some());
+        let sid_undone_again = log.state_id();
+        assert!(log.undo().is_none());
+        assert_eq!(log.state_id(), sid_undone_again);
+    }
+
+    #[test]
+    fn undo_log_oversized_single_group_preserves_prior_history_within_byte_cap() {
+        let mut log = UndoLog::with_limits(8, 512);
+        assert!(log.begin_tx(1).is_ok());
+        assert!(log
+            .record(ReversibleOp::BpmX100 {
+                before: 12_000,
+                after: 12_001,
+            })
+            .is_ok());
+        assert!(matches!(log.commit_tx(), Ok(Some(_))));
+        let bytes_after_first = log.estimated_bytes();
+        assert!(bytes_after_first > 0);
+        assert!(bytes_after_first <= log.max_bytes());
+        assert_eq!(log.undo_len(), 1);
+
+        // A single heap-heavy entry exceeding max_bytes is dropped at commit.
+        assert!(log.begin_tx(2).is_ok());
+        let oversized = UndoEntry::TrackName {
+            rack: RackId::ZERO,
+            track: TrackId::ZERO,
+            before: "x".repeat(4096),
+            after: "y".repeat(4096),
+        };
+        assert!(log.record_entry(oversized).is_ok());
+        let sid_before_commit = log.state_id();
+        assert_eq!(log.commit_tx(), Ok(None));
+        assert_eq!(log.state_id(), sid_before_commit);
+        assert_eq!(log.undo_len(), 1);
+        assert_eq!(log.estimated_bytes(), bytes_after_first);
+        assert!(log.estimated_bytes() <= log.max_bytes());
+
+        // Prior history remains usable after the oversized group drop.
+        assert!(log.undo().is_some());
+        assert_eq!(log.redo_len(), 1);
+    }
+
+    #[test]
+    fn rack_mut_track_mut_and_scene_dirty_helpers_bump_revision_and_state_id() {
+        let mut model = AppModel::new();
+        let r5 = RackId::from_const(5);
+        let r7 = RackId::from_const(7);
+        let t3 = TrackId::from_const(3);
+        model.mark_saved();
+        assert!(!model.is_dirty());
+
+        let rev0 = model.persisted_revision();
+        let sid0 = model.undo_log().state_id();
+        {
+            let rack = model.rack_mut(r5);
+            rack.name = "R05-DIRTY".to_owned();
+        }
+        assert_eq!(model.persisted_revision(), rev0.wrapping_add(1));
+        assert_eq!(model.undo_log().state_id(), sid0.wrapping_add(1));
+        assert_eq!(model.dirty_scenes_mask(), 1u16 << 5);
+        assert!(model.is_dirty());
+        model.mark_saved_if_unchanged(model.undo_log().state_id(), model.persisted_revision());
+        assert!(!model.is_dirty());
+        assert_eq!(model.dirty_scenes_mask(), 0);
+
+        let rev1 = model.persisted_revision();
+        let sid1 = model.undo_log().state_id();
+        {
+            let track = model.track_mut(r5, t3);
+            track.name = "T03-DIRTY".to_owned();
+        }
+        assert_eq!(model.persisted_revision(), rev1.wrapping_add(1));
+        assert_eq!(model.undo_log().state_id(), sid1.wrapping_add(1));
+        assert_eq!(model.dirty_scenes_mask(), 1u16 << 5);
+        assert!(model.is_dirty());
+        model.mark_saved_if_unchanged(model.undo_log().state_id(), model.persisted_revision());
+        assert!(!model.is_dirty());
+
+        let rev2 = model.persisted_revision();
+        let sid2 = model.undo_log().state_id();
+        model.mark_scene_dirty(r7);
+        assert_eq!(model.persisted_revision(), rev2.wrapping_add(1));
+        assert_eq!(model.undo_log().state_id(), sid2.wrapping_add(1));
+        assert_eq!(model.dirty_scenes_mask(), 1u16 << 7);
+        model.mark_saved_if_unchanged(model.undo_log().state_id(), model.persisted_revision());
+        assert!(!model.is_dirty());
+
+        let rev3 = model.persisted_revision();
+        let sid3 = model.undo_log().state_id();
+        model.mark_all_scenes_dirty();
+        assert_eq!(model.persisted_revision(), rev3.wrapping_add(1));
+        assert_eq!(model.undo_log().state_id(), sid3.wrapping_add(1));
+        assert_eq!(model.dirty_scenes_mask(), u16::MAX);
+        assert!(model.is_dirty());
+        model.mark_saved_if_unchanged(model.undo_log().state_id(), model.persisted_revision());
+        assert!(!model.is_dirty());
+        assert_eq!(model.dirty_scenes_mask(), 0);
+    }
 }
