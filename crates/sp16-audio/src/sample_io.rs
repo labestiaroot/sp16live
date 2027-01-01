@@ -158,10 +158,13 @@ fn read_audio_file_bytes_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>,
     let mut file = opts
         .open(path)
         .map_err(|e| SampleIoError::Io(e.to_string()))?;
-    let meta_len = file
+    let meta = file
         .metadata()
-        .map_err(|e| SampleIoError::Io(e.to_string()))?
-        .len();
+        .map_err(|e| SampleIoError::Io(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(SampleIoError::Io("not a regular file".to_string()));
+    }
+    let meta_len = meta.len();
     if meta_len > max_bytes {
         return Err(SampleIoError::LimitExceeded(
             "audio file exceeds MAX_AUDIO_FILE_BYTES",
@@ -1936,5 +1939,59 @@ mod tests {
                 bytes.len()
             )),
         }
+    }
+
+    #[test]
+    fn decode_audio_file_bounded_read_rejects_non_regular_files() -> Result<(), String> {
+        let nanos = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => d.as_nanos(),
+            Err(_) => 0,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "sp16_audio_non_regular_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("create temp dir: {e}"))?;
+        let dir_result = read_audio_file_bytes_bounded(&dir, 1024);
+        let _ = std::fs::remove_dir_all(&dir);
+        match dir_result {
+            Err(SampleIoError::Io(ref msg)) if msg == "not a regular file" => {}
+            Err(other) => {
+                return Err(format!(
+                    "expected Io(not a regular file) for directory, got {other:?}"
+                ))
+            }
+            Ok(bytes) => {
+                return Err(format!(
+                    "directory must be rejected, got Ok(len={})",
+                    bytes.len()
+                ))
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            let dev_zero = Path::new("/dev/zero");
+            if dev_zero.exists() {
+                let dev_result = read_audio_file_bytes_bounded(dev_zero, 1024);
+                match dev_result {
+                    Err(SampleIoError::Io(ref msg)) if msg == "not a regular file" => {}
+                    Err(other) => {
+                        return Err(format!(
+                            "expected Io(not a regular file) for /dev/zero, got {other:?}"
+                        ))
+                    }
+                    Ok(bytes) => {
+                        return Err(format!(
+                            "/dev/zero must be rejected, got Ok(len={})",
+                            bytes.len()
+                        ))
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

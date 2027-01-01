@@ -1171,6 +1171,8 @@ pub enum SidechainCycleError {
     },
     /// Destination already has `MAX_SIDECHAIN_SOURCES_PER_NODE` (`16`) incoming edges.
     TooManySources(SidechainNode),
+    /// Fixed `256`-slot edge metadata table is full.
+    CapacityExceeded,
 }
 
 /// Zero-allocation `#![no_std]` cycle-guarded directed sidechain routing graph (`INV-V3-15`).
@@ -1313,6 +1315,10 @@ impl SidechainGraph {
             return Ok(());
         }
 
+        if self.edges >= self.edge_meta.len() {
+            return Err(SidechainCycleError::CapacityExceeded);
+        }
+
         if self.incoming_count(dst_idx) >= MAX_SIDECHAIN_SOURCES_PER_NODE {
             return Err(SidechainCycleError::TooManySources(dst));
         }
@@ -1323,7 +1329,7 @@ impl SidechainGraph {
         }
 
         Self::set_bit(&mut self.adj[src_idx], dst_idx);
-        let slot = self.edges.min(self.edge_meta.len().saturating_sub(1));
+        let slot = self.edges;
         self.edge_meta[slot] = SidechainEdge { src, dst, tap };
         self.edges += 1;
         Ok(())
@@ -3216,5 +3222,50 @@ impl FxProcessor for StudioFxInstance {
             Self::MultiReverb(fx) => fx.reset(),
             Self::Saturator(fx) => fx.reset(),
         }
+    }
+}
+
+#[cfg(test)]
+mod sidechain_capacity_tests {
+    use super::{SidechainCycleError, SidechainGraph, SidechainNode};
+    use sp16_core::{RackId, TrackId};
+
+    #[test]
+    fn connect_tap_rejects_edge_257_without_corrupting_metadata() {
+        let mut graph = SidechainGraph::new();
+        let src_rack = RackId::from_const(0);
+        let dst_rack = RackId::from_const(1);
+
+        for src_track in 0..16u8 {
+            let src = SidechainNode::Track {
+                rack: src_rack,
+                track: TrackId::from_const(src_track),
+            };
+            for dst_track in 0..16u8 {
+                let dst = SidechainNode::Track {
+                    rack: dst_rack,
+                    track: TrackId::from_const(dst_track),
+                };
+                assert_eq!(graph.connect(src, dst), Ok(()));
+            }
+        }
+        assert_eq!(graph.edge_count(), 256);
+
+        let saved_tail = graph.edge_meta[255];
+        let saved_edges = graph.edge_count();
+        let overflow_src = SidechainNode::Track {
+            rack: src_rack,
+            track: TrackId::from_const(0),
+        };
+        let overflow_dst = SidechainNode::Rack(RackId::from_const(0));
+
+        assert_eq!(
+            graph.connect(overflow_src, overflow_dst),
+            Err(SidechainCycleError::CapacityExceeded)
+        );
+        assert_eq!(graph.edge_count(), saved_edges);
+        assert_eq!(graph.edge_meta[255], saved_tail);
+        assert!(!graph.has_edge(overflow_src, overflow_dst));
+        assert!(graph.is_acyclic());
     }
 }

@@ -482,6 +482,7 @@ pub struct UsbBContentionGuard {
     pub max_sysex_chunk_bytes: usize,
     pub min_sysex_gap_us: u32,
     pub stalls: u32,
+    pub last_tx_us: Option<u64>,
 }
 
 impl UsbBContentionGuard {
@@ -491,18 +492,22 @@ impl UsbBContentionGuard {
             max_sysex_chunk_bytes: 64,
             min_sysex_gap_us: 500,
             stalls: 0,
+            last_tx_us: None,
         }
     }
 
     pub fn allow_sysex_tx(&mut self, now_us: u64, len: usize) -> bool {
         if len > self.max_sysex_chunk_bytes {
             self.stalls = self.stalls.saturating_add(1);
-            let _ = now_us;
-            let _ = self.min_sysex_gap_us;
             return false;
         }
-        let _ = now_us;
-        let _ = self.min_sysex_gap_us;
+        if let Some(prev) = self.last_tx_us {
+            if now_us.saturating_sub(prev) < u64::from(self.min_sysex_gap_us) {
+                self.stalls = self.stalls.saturating_add(1);
+                return false;
+            }
+        }
+        self.last_tx_us = Some(now_us);
         true
     }
 }
@@ -1648,6 +1653,29 @@ mod h4_midi_rt_tests {
         assert!(g.allow_sysex_tx(0, 32));
         assert!(!g.allow_sysex_tx(1, 128));
         assert_eq!(g.stalls, 1);
-        assert!(g.allow_sysex_tx(2, 64));
+        assert!(!g.allow_sysex_tx(2, 64));
+        assert_eq!(g.stalls, 2);
+        assert!(g.allow_sysex_tx(500, 64));
+    }
+
+    #[test]
+    fn usb_b_contention_guard_enforces_sysex_gap() {
+        let mut g = UsbBContentionGuard::new();
+        assert_eq!(g.last_tx_us, None);
+        assert!(g.allow_sysex_tx(1000, 32));
+        assert_eq!(g.last_tx_us, Some(1000));
+
+        let close = 1000 + u64::from(g.min_sysex_gap_us) - 1;
+        assert!(!g.allow_sysex_tx(close, 32));
+        assert_eq!(g.stalls, 1);
+        assert_eq!(g.last_tx_us, Some(1000));
+
+        let at_gap = 1000 + u64::from(g.min_sysex_gap_us);
+        assert!(g.allow_sysex_tx(at_gap, 32));
+        assert_eq!(g.last_tx_us, Some(at_gap));
+
+        assert!(g.allow_sysex_tx(at_gap + 1000, 64));
+        assert_eq!(g.last_tx_us, Some(at_gap + 1000));
+        assert_eq!(g.stalls, 1);
     }
 }

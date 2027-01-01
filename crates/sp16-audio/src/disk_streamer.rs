@@ -808,6 +808,8 @@ impl DiskStreamer {
         let total = self.shared.total_frames.load(Ordering::Acquire);
         let end = if total == 0 { usize::MAX } else { total };
         let target = frame.min(if end == usize::MAX { frame } else { end });
+        let _ = self.shared.ring_l.discard_available();
+        let _ = self.shared.ring_r.discard_available();
         self.shared.publish_seek_region(target, false, 0, end);
     }
 
@@ -839,6 +841,11 @@ impl DiskStreamer {
         };
         let loop_start = loop_start_frame.min(end);
         let start = start_frame.min(end);
+        // Consumer-owned SPSC flush BEFORE waking Core 1: frees a full ring immediately so
+        // Core 1 can prefill the new region while Core 3 plays the RAM pre-roll head.
+        self.shared.playing.store(false, Ordering::Release);
+        let _ = self.shared.ring_l.discard_available();
+        let _ = self.shared.ring_r.discard_available();
         self.shared
             .publish_seek_region(start, looping, loop_start, end);
         self.shared.playing.store(true, Ordering::Release);
@@ -1526,5 +1533,128 @@ mod tests {
             Err(other) => Err(format!("expected Io(_), got Err({other:?})")),
             Ok(_) => Err("expected symlink open to be rejected, got Ok".to_string()),
         }
+    }
+
+    #[test]
+    fn rearm_frees_full_ring_and_prefills_before_consumer_read() -> Result<(), String> {
+        let total = 4096usize;
+        let left: Arc<[f32]> = (0..total)
+            .map(|i| (i as f32) * 0.001)
+            .collect::<Vec<_>>()
+            .into();
+        let right: Arc<[f32]> = (0..total)
+            .map(|i| -((i as f32) * 0.001))
+            .collect::<Vec<_>>()
+            .into();
+        let streamer = DiskStreamer::spawn(DiskStreamSource::MemoryStereo { left, right }, 256)
+            .map_err(|e| format!("spawn failed: {e:?}"))?;
+
+        streamer.rearm_for_voice_rt_region(0, false, 0, total);
+        if !wait_until(Duration::from_secs(2), || {
+            streamer.shared.ring_l.free_to_write() == 0
+                && streamer.shared.ring_r.free_to_write() == 0
+        }) {
+            streamer.stop();
+            return Err("ring did not fill completely before rearm".to_string());
+        }
+        if streamer.shared.ring_l.free_to_write() != 0
+            || streamer.shared.ring_r.free_to_write() != 0
+        {
+            streamer.stop();
+            return Err("expected full ring (free_to_write == 0) before rearm".to_string());
+        }
+
+        // Consumer has NOT called read_stereo_block(); rearm must flush the full ring
+        // immediately so Core 1 can prefill the new region during the RAM pre-roll head.
+        streamer.rearm_for_voice_rt_region(600, false, 0, 700);
+        let free_l = streamer.shared.ring_l.free_to_write();
+        let free_r = streamer.shared.ring_r.free_to_write();
+        if free_l == 0 || free_r == 0 {
+            streamer.stop();
+            return Err(format!(
+                "rearm did not immediately free ring space: free_l={free_l} free_r={free_r}"
+            ));
+        }
+        if !wait_until(Duration::from_secs(2), || streamer.available_frames() > 0) {
+            streamer.stop();
+            return Err("Core 1 did not prefill available_frames() after rearm".to_string());
+        }
+
+        let mut l = [0.0f32; 64];
+        let mut r = [0.0f32; 64];
+        let mut got = 0usize;
+        while got < 100 {
+            if !wait_until(Duration::from_secs(2), || {
+                streamer.available_frames() > 0 || streamer.is_eof()
+            }) {
+                streamer.stop();
+                return Err("timeout reading rearmed 100-frame region".to_string());
+            }
+            let want = (100 - got).min(l.len());
+            let n = streamer.read_stereo_block(&mut l[..want], &mut r[..want]);
+            if n == 0 {
+                if streamer.is_eof() {
+                    break;
+                }
+                continue;
+            }
+            for (k, &sample) in l.iter().enumerate().take(n) {
+                let expected = ((600 + got + k) as f32) * 0.001;
+                if (sample - expected).abs() >= 1e-4 {
+                    streamer.stop();
+                    return Err(format!(
+                        "rearmed frame mismatch at {}: got {} expected {expected}",
+                        got + k,
+                        sample
+                    ));
+                }
+            }
+            got += n;
+        }
+        if got != 100 {
+            streamer.stop();
+            return Err(format!("expected 100 rearmed frames, got {got}"));
+        }
+        streamer.stop();
+
+        // seek_frame() must also flush a full ring before waking Core 1.
+        streamer.rearm_for_voice_rt_region(0, false, 0, total);
+        if !wait_until(Duration::from_secs(2), || {
+            streamer.shared.ring_l.free_to_write() == 0
+                && streamer.shared.ring_r.free_to_write() == 0
+        }) {
+            streamer.stop();
+            return Err("ring did not refill before seek_frame test".to_string());
+        }
+        streamer.stop();
+        streamer.seek_frame(1000);
+        let seek_free_l = streamer.shared.ring_l.free_to_write();
+        let seek_free_r = streamer.shared.ring_r.free_to_write();
+        if seek_free_l == 0 || seek_free_r == 0 {
+            streamer.stop();
+            return Err(format!(
+                "seek_frame did not immediately free ring space: free_l={seek_free_l} free_r={seek_free_r}"
+            ));
+        }
+        streamer.start(false);
+        if !wait_until(Duration::from_secs(2), || streamer.available_frames() > 0) {
+            streamer.stop();
+            return Err("Core 1 did not prefill available_frames() after seek_frame".to_string());
+        }
+        let n = streamer.read_stereo_block(&mut l[..32], &mut r[..32]);
+        if n == 0 {
+            streamer.stop();
+            return Err("expected readable frames after seek_frame".to_string());
+        }
+        let expected = 1000.0f32 * 0.001;
+        if (l[0] - expected).abs() >= 1e-4 {
+            streamer.stop();
+            return Err(format!(
+                "seek_frame first frame mismatch: got {} expected {expected}",
+                l[0]
+            ));
+        }
+        streamer.stop();
+        Ok(())
     }
 }

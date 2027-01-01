@@ -19,8 +19,10 @@ use core::mem::ManuallyDrop;
 use core::ptr;
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -32,7 +34,7 @@ use sp16_hal_sys::{HalStatus, SysDynLib};
 
 use crate::clap::{
     validate_armhf_clap_elf, ClapPluginKind, ClapPreflightError, ClapProcessor,
-    ClapQuarantineReason, KeepDenormalMode,
+    ClapQuarantineReason, KeepDenormalMode, CLAP_MAX_BINARY_BYTES,
 };
 
 // ============================================================================
@@ -93,6 +95,16 @@ const MAX_RT_PARAM_EVENTS: usize = 16;
 const MAX_RT_TOTAL_EVENTS: usize = MAX_RT_NOTE_EVENTS + MAX_RT_PARAM_EVENTS;
 const MAX_STATE_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PROBE_PIPE_BYTES: usize = 256 * 1024;
+
+#[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+const O_NOFOLLOW_FLAG: i32 = 0o100000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "arm", target_arch = "aarch64"))
+))]
+const O_NOFOLLOW_FLAG: i32 = 0o400000;
+#[cfg(all(unix, not(target_os = "linux")))]
+const O_NOFOLLOW_FLAG: i32 = 0o400000;
 
 // ============================================================================
 // CLAP 1.2.x `#[repr(C)]` ABI Structs
@@ -658,8 +670,35 @@ struct DsoHandle {
     inner: Arc<RegisteredDsoInner>,
 }
 
+fn open_clap_binary_checked(path: &Path) -> Result<(fs::File, u64), ClapLoadError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(O_NOFOLLOW_FLAG);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| ClapLoadError::IoError(e.to_string()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| ClapLoadError::IoError(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(ClapLoadError::IoError("not a regular file".to_string()));
+    }
+    if meta.len() > CLAP_MAX_BINARY_BYTES as u64 {
+        return Err(ClapLoadError::IoError(format!(
+            "CLAP binary exceeds CLAP_MAX_BINARY_BYTES ({} > {})",
+            meta.len(),
+            CLAP_MAX_BINARY_BYTES
+        )));
+    }
+    Ok((file, meta.len()))
+}
+
 impl DsoHandle {
     fn acquire(path: &Path, require_armhf_preflight: bool) -> Result<Self, ClapLoadError> {
+        let (mut file, _file_len) = open_clap_binary_checked(path)?;
         let key = canonical_dso_key(path);
         let mut map = dso_registry()
             .lock()
@@ -675,7 +714,21 @@ impl DsoHandle {
             });
         }
 
-        let file_bytes = fs::read(path).map_err(|e| ClapLoadError::IoError(e.to_string()))?;
+        let mut file_bytes = Vec::new();
+        let read_limit = (CLAP_MAX_BINARY_BYTES as u64).saturating_add(1);
+        {
+            let mut limited = (&mut file).take(read_limit);
+            limited
+                .read_to_end(&mut file_bytes)
+                .map_err(|e| ClapLoadError::IoError(e.to_string()))?;
+        }
+        if file_bytes.len() > CLAP_MAX_BINARY_BYTES {
+            return Err(ClapLoadError::IoError(format!(
+                "CLAP binary exceeds CLAP_MAX_BINARY_BYTES ({} > {})",
+                file_bytes.len(),
+                CLAP_MAX_BINARY_BYTES
+            )));
+        }
         let footprint_bytes = file_bytes.len().max(4096);
 
         if require_armhf_preflight {
@@ -734,13 +787,6 @@ impl DsoHandle {
     #[inline]
     fn footprint_bytes(&self) -> usize {
         self.inner.footprint_bytes
-    }
-
-    /// Lock-free permanent quarantine mark: guarantees `entry.deinit()` and `dlclose()`
-    /// will NEVER run for this DSO even if other instances are later dropped (`TM-V3-09`).
-    #[inline]
-    fn mark_quarantined(&self) {
-        self.inner.quarantined.store(true, Ordering::Release);
     }
 
     fn clone_ref(&self) -> Self {
@@ -1901,7 +1947,7 @@ impl ClapProcessor for DynClapPlugin {
     }
 
     fn on_quarantined(&mut self) {
-        self.dso.mark_quarantined();
+        self.dso.inner.quarantined.store(true, Ordering::Release);
     }
 
     fn process(
@@ -2070,22 +2116,31 @@ impl Drop for DynClapPlugin {
     fn drop(&mut self) {
         let _keep = KeepDenormalMode::enter();
         if !self.plugin.is_null() {
-            if self.processing_started {
-                if let Some(f) = unsafe { (*self.plugin).stop_processing } {
-                    unsafe { f(self.plugin) };
-                }
+            if self.dso.inner.quarantined.load(Ordering::Acquire) {
+                // Never call any C teardown pointers (`stop_processing`, `deactivate`,
+                // `destroy`) on a faulted/quarantined plugin instance: it may hang or
+                // crash Core 0, and the DSO is permanently pinned (`TM-V3-09`).
                 self.processing_started = false;
-            }
-            if self.activated {
-                if let Some(f) = unsafe { (*self.plugin).deactivate } {
+                self.activated = false;
+                self.plugin = ptr::null();
+            } else {
+                if self.processing_started {
+                    if let Some(f) = unsafe { (*self.plugin).stop_processing } {
+                        unsafe { f(self.plugin) };
+                    }
+                    self.processing_started = false;
+                }
+                if self.activated {
+                    if let Some(f) = unsafe { (*self.plugin).deactivate } {
+                        unsafe { f(self.plugin) };
+                    }
+                    self.activated = false;
+                }
+                if let Some(f) = unsafe { (*self.plugin).destroy } {
                     unsafe { f(self.plugin) };
                 }
-                self.activated = false;
+                self.plugin = ptr::null();
             }
-            if let Some(f) = unsafe { (*self.plugin).destroy } {
-                unsafe { f(self.plugin) };
-            }
-            self.plugin = ptr::null();
         }
         // `_dso` drops next, calling `entry.deinit()` + `dlclose()` strictly if refcount == 0
         // and no instance from this DSO was ever quarantined!
@@ -3409,5 +3464,261 @@ mod tests {
             let outcome = probe_clap_with_binary(true_bin, &missing, u64::MAX);
             assert!(matches!(outcome, ClapProbeOutcome::Ok(ref v) if v.is_empty()));
         }
+    }
+
+    #[test]
+    fn acquire_rejects_symlink_and_oversized_binary_with_bounded_io() -> Result<(), String> {
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "sp16_clap_abi_bounds_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).map_err(|e| format!("create temp dir: {e}"))?;
+
+        let outcome = (|| -> Result<(), String> {
+            let oversized = root.join("oversized.clap");
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&oversized)
+                .map_err(|e| format!("create oversized fixture: {e}"))?;
+            file.set_len((CLAP_MAX_BINARY_BYTES as u64).saturating_add(1))
+                .map_err(|e| format!("set_len oversized fixture: {e}"))?;
+            drop(file);
+
+            if !matches!(
+                DsoHandle::acquire(&oversized, false),
+                Err(ClapLoadError::IoError(_))
+            ) {
+                return Err("oversized binary must be rejected by DsoHandle::acquire".to_string());
+            }
+            if !matches!(
+                probe_clap_in_process(&oversized),
+                Err(ClapLoadError::IoError(_))
+            ) {
+                return Err(
+                    "oversized binary must be rejected by probe_clap_in_process".to_string()
+                );
+            }
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::symlink;
+                let target = root.join("target.clap");
+                let link = root.join("link.clap");
+                fs::write(&target, b"not-an-elf").map_err(|e| format!("write target: {e}"))?;
+                symlink(&target, &link).map_err(|e| format!("create symlink: {e}"))?;
+                if !matches!(
+                    DsoHandle::acquire(&link, false),
+                    Err(ClapLoadError::IoError(_))
+                ) {
+                    return Err(
+                        "symlink must be rejected by DsoHandle::acquire (O_NOFOLLOW)".to_string(),
+                    );
+                }
+                if !matches!(probe_clap_in_process(&link), Err(ClapLoadError::IoError(_))) {
+                    return Err(
+                        "symlink must be rejected by probe_clap_in_process (O_NOFOLLOW)"
+                            .to_string(),
+                    );
+                }
+            }
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&root);
+        outcome
+    }
+
+    #[cfg(unix)]
+    fn compile_teardown_probe_clap(path: &Path, marker: &Path) -> Result<(), String> {
+        let marker_escaped = marker
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        let source_path = path.with_extension("c");
+        let c_template = r#"
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+
+typedef struct { uint32_t major, minor, revision; } clap_version_t;
+typedef struct clap_host clap_host_t;
+typedef struct clap_plugin clap_plugin_t;
+typedef struct {
+    clap_version_t clap_version;
+    const char *id, *name, *vendor, *url, *manual_url, *support_url, *version, *description;
+    const char *const *features;
+} clap_plugin_descriptor_t;
+struct clap_plugin {
+    const clap_plugin_descriptor_t *desc;
+    void *plugin_data;
+    bool (*init)(const clap_plugin_t *);
+    void (*destroy)(const clap_plugin_t *);
+    bool (*activate)(const clap_plugin_t *, double, uint32_t, uint32_t);
+    void (*deactivate)(const clap_plugin_t *);
+    bool (*start_processing)(const clap_plugin_t *);
+    void (*stop_processing)(const clap_plugin_t *);
+    void (*reset)(const clap_plugin_t *);
+    int32_t (*process)(const clap_plugin_t *, const void *);
+    const void *(*get_extension)(const clap_plugin_t *, const char *);
+    void (*on_main_thread)(const clap_plugin_t *);
+};
+typedef struct {
+    uint32_t (*get_plugin_count)(const void *);
+    const clap_plugin_descriptor_t *(*get_plugin_descriptor)(const void *, uint32_t);
+    const clap_plugin_t *(*create_plugin)(const void *, const clap_host_t *, const char *);
+} clap_plugin_factory_t;
+typedef struct {
+    clap_version_t clap_version;
+    bool (*init)(const char *);
+    void (*deinit)(void);
+    const void *(*get_factory)(const char *);
+} clap_plugin_entry_t;
+
+static void mark_char(char c) {
+    FILE *f = fopen("__SP16_MARKER_PATH__", "a");
+    if (f) {
+        fputc(c, f);
+        fclose(f);
+    }
+}
+
+static const char *s_features[] = { "effect", NULL };
+static const clap_plugin_descriptor_t s_desc = {
+    { 1, 2, 2 },
+    "org.sp16live.test.teardown_probe",
+    "SP16 Teardown Probe",
+    "labestiaroot",
+    "https://example.invalid", "", "", "1.0.0",
+    "Teardown marker CLAP test plugin",
+    s_features
+};
+
+static bool p_init(const clap_plugin_t *p) { (void)p; return true; }
+static void p_destroy(const clap_plugin_t *p) { (void)p; mark_char('X'); }
+static bool p_activate(const clap_plugin_t *p, double sr, uint32_t mn, uint32_t mx) {
+    (void)p; (void)sr; (void)mn; (void)mx; return true;
+}
+static void p_deactivate(const clap_plugin_t *p) { (void)p; mark_char('D'); }
+static bool p_start(const clap_plugin_t *p) { (void)p; return true; }
+static void p_stop(const clap_plugin_t *p) { (void)p; mark_char('S'); }
+static void p_reset(const clap_plugin_t *p) { (void)p; }
+static int32_t p_process(const clap_plugin_t *p, const void *pr) { (void)p; (void)pr; return 1; }
+static const void *p_get_ext(const clap_plugin_t *p, const char *id) {
+    (void)p; (void)id; return NULL;
+}
+static void p_main(const clap_plugin_t *p) { (void)p; }
+
+static uint32_t f_count(const void *f) { (void)f; return 1; }
+static const clap_plugin_descriptor_t *f_desc(const void *f, uint32_t idx) {
+    (void)f; return idx == 0 ? &s_desc : NULL;
+}
+static const clap_plugin_t *f_create(const void *f, const clap_host_t *h, const char *id) {
+    (void)f; (void)h;
+    if (strcmp(id, s_desc.id) != 0) return NULL;
+    clap_plugin_t *pl = (clap_plugin_t *)calloc(1, sizeof(clap_plugin_t));
+    if (!pl) return NULL;
+    pl->desc = &s_desc;
+    pl->plugin_data = NULL;
+    pl->init = p_init;
+    pl->destroy = p_destroy;
+    pl->activate = p_activate;
+    pl->deactivate = p_deactivate;
+    pl->start_processing = p_start;
+    pl->stop_processing = p_stop;
+    pl->reset = p_reset;
+    pl->process = p_process;
+    pl->get_extension = p_get_ext;
+    pl->on_main_thread = p_main;
+    return pl;
+}
+static const clap_plugin_factory_t s_factory = { f_count, f_desc, f_create };
+static bool e_init(const char *path) { (void)path; return true; }
+static void e_deinit(void) {}
+static const void *e_get_factory(const char *id) {
+    return strcmp(id, "clap.plugin-factory") == 0 ? &s_factory : NULL;
+}
+
+__attribute__((visibility("default")))
+const clap_plugin_entry_t clap_entry = { { 1, 2, 2 }, e_init, e_deinit, e_get_factory };
+"#;
+        let c_code = c_template.replace("__SP16_MARKER_PATH__", &marker_escaped);
+        fs::write(&source_path, c_code).map_err(|e| format!("write C source: {e}"))?;
+        let status = Command::new("cc")
+            .args(["-shared", "-fPIC", "-O2", "-o"])
+            .arg(path)
+            .arg(&source_path)
+            .status()
+            .map_err(|e| format!("spawn cc: {e}"))?;
+        if !status.success() {
+            return Err(format!("cc failed to compile fixture: {status:?}"));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dyn_clap_plugin_drop_skips_teardown_when_quarantined_and_calls_when_healthy(
+    ) -> Result<(), String> {
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "sp16_clap_abi_teardown_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).map_err(|e| format!("create temp dir: {e}"))?;
+
+        let outcome = (|| -> Result<(), String> {
+            let quarantined_clap = root.join("quarantined.clap");
+            let quarantined_marker = root.join("quarantined.marker");
+            compile_teardown_probe_clap(&quarantined_clap, &quarantined_marker)?;
+
+            let healthy_clap = root.join("healthy.clap");
+            let healthy_marker = root.join("healthy.marker");
+            compile_teardown_probe_clap(&healthy_clap, &healthy_marker)?;
+
+            let quarantined_plugin = DynClapPlugin::open_internal(&quarantined_clap, 0, false)
+                .map_err(|e| format!("open quarantined fixture: {e:?}"))?;
+            let mut slot = crate::clap::ClapSlotRuntime::new(Box::new(quarantined_plugin));
+            let mut left = [0.0f32; BLOCK_FRAMES];
+            let mut right = [0.0f32; BLOCK_FRAMES];
+            let block = slot.process_block_with_elapsed_us(
+                &mut left,
+                &mut right,
+                crate::clap::CLAP_SINGLE_BLOCK_TIMEOUT_US,
+            );
+            if !block.newly_quarantined || !slot.is_quarantined() {
+                return Err("timed-out CLAP slot must auto-quarantine".to_string());
+            }
+            drop(slot);
+            if quarantined_marker.exists() {
+                return Err(
+                    "quarantined DynClapPlugin::drop called C teardown pointers (marker written)"
+                        .to_string(),
+                );
+            }
+
+            let healthy_plugin = DynClapPlugin::open_internal(&healthy_clap, 0, false)
+                .map_err(|e| format!("open healthy fixture: {e:?}"))?;
+            drop(healthy_plugin);
+            let marker_bytes = fs::read(&healthy_marker)
+                .map_err(|e| format!("healthy teardown marker missing: {e}"))?;
+            if marker_bytes != b"SDX" {
+                return Err(format!(
+                    "healthy DynClapPlugin::drop teardown marker mismatch: {:?}",
+                    marker_bytes
+                ));
+            }
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&root);
+        outcome
     }
 }

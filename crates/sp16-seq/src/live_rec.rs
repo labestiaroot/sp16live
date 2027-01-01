@@ -333,7 +333,7 @@ impl LiveRecState {
         } else {
             self.phase = RecPhase::PreCount;
             self.pre_count_elapsed_ticks = 0;
-            self.pre_count_total_ticks = (bars as u64) * safe_bar;
+            self.pre_count_total_ticks = (bars as u64).saturating_mul(safe_bar);
         }
     }
 
@@ -387,7 +387,7 @@ impl LiveRecState {
             beat_ticks
         };
         let safe_bar = if bar_length_ticks == 0 {
-            safe_beat * 4
+            safe_beat.saturating_mul(4)
         } else {
             bar_length_ticks
         };
@@ -556,5 +556,28 @@ mod quantize_overflow_tests {
         let q16 = quantize_tick_to_step(0, 16, i64::MAX, RecordQuantize::Sixteenth);
         assert_eq!(q16.step.get(), 0);
         assert_eq!(q16.micro_offset_ticks, 0);
+    }
+
+    #[test]
+    fn precount_ticks_saturate_for_extreme_bar_and_beat_lengths() {
+        let mut st = super::LiveRecState::new();
+        st.set_pre_count_bars(2);
+        st.begin_session(u64::MAX);
+        assert_eq!(st.pre_count_total_ticks, u64::MAX);
+        assert_eq!(st.pre_count_remaining_ticks(), u64::MAX);
+
+        st.set_pre_count_bars(1);
+        st.begin_session(100);
+        assert_eq!(st.pre_count_total_ticks, 100);
+        let result = st.advance_precount(u64::MAX, 0, u64::MAX);
+        assert!(result.recording_started);
+        assert!(!result.pre_count_active);
+
+        let mut tiny = super::LiveRecState::new();
+        tiny.set_pre_count_bars(1);
+        tiny.begin_session(100);
+        let tick = tiny.advance_precount(1, 0, u64::MAX);
+        assert!(!tick.recording_started);
+        assert_eq!(tiny.pre_count_elapsed_ticks, 1);
     }
 }

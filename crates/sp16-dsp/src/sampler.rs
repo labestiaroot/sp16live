@@ -497,11 +497,12 @@ impl HermiteSamplerVoice {
                     let mut next = self.phase + self.ratio;
                     if next >= end_f {
                         let overshoot = next - end_f;
-                        let wrap_base = if xfade_len > 0 && loop_start < xfade_len {
-                            loop_start_f + xfade_f
-                        } else {
-                            loop_start_f
-                        };
+                        let wrap_base =
+                            if xfade_len > 0 && loop_start < start.saturating_add(xfade_len) {
+                                loop_start_f + xfade_f
+                            } else {
+                                loop_start_f
+                            };
                         let wrap_span = (end_f - wrap_base).max(1.0);
                         next =
                             wrap_base + (overshoot - floor_f64(overshoot / wrap_span) * wrap_span);
@@ -518,8 +519,8 @@ impl HermiteSamplerVoice {
                     let mut next = self.phase - self.ratio;
                     if next < loop_start_f {
                         let overshoot = loop_start_f - next;
-                        let wrap_top = if xfade_len > 0 && end + xfade_len > sample.len() {
-                            (end_f - xfade_f).max(loop_start_f + 1.0)
+                        let wrap_top = if xfade_len > 0 {
+                            end_f - xfade_f
                         } else {
                             end_f
                         };
@@ -980,5 +981,61 @@ mod tests {
             return Err("reverse loop xfade read out of slice or missed window");
         }
         Ok(())
+    }
+
+    #[test]
+    fn sliced_loop_wrap_skips_replayed_crossfade_preroll() {
+        let sample = [0.25_f32; 4000];
+        let mut voice = HermiteSamplerVoice::new();
+        voice.trigger_region(1000, 2000, 1000, PlaybackMode::Loop, 0.0, 1.0);
+
+        for _ in 0..999 {
+            assert!(voice.next_sample(&sample).is_some());
+        }
+        assert!(
+            (voice.phase() - 1999.0).abs() <= 1.0e-6,
+            "pre-wrap phase={}",
+            voice.phase()
+        );
+        assert!(voice.next_sample(&sample).is_some());
+        assert!(
+            (voice.phase() - 1064.0).abs() <= 1.0e-6,
+            "sliced wrap replay phase={}",
+            voice.phase()
+        );
+        assert!(voice.next_sample(&sample).is_some());
+        assert!(
+            (voice.phase() - 1065.0).abs() <= 1.0e-6,
+            "post-wrap phase={}",
+            voice.phase()
+        );
+    }
+
+    #[test]
+    fn sliced_reverse_loop_wrap_starts_below_crossfade_tail() {
+        let sample = [0.25_f32; 4000];
+        let mut voice = HermiteSamplerVoice::new();
+        voice.trigger_region(1000, 2000, 1000, PlaybackMode::ReverseLoop, 0.0, 1.0);
+
+        for _ in 0..999 {
+            assert!(voice.next_sample(&sample).is_some());
+        }
+        assert!(
+            (voice.phase() - 1000.0).abs() <= 1.0e-6,
+            "pre-wrap phase={}",
+            voice.phase()
+        );
+        assert!(voice.next_sample(&sample).is_some());
+        assert!(
+            (voice.phase() - 1935.0).abs() <= 1.0e-6,
+            "sliced reverse wrap phase={}",
+            voice.phase()
+        );
+        assert!(voice.next_sample(&sample).is_some());
+        assert!(
+            (voice.phase() - 1934.0).abs() <= 1.0e-6,
+            "post-wrap phase={}",
+            voice.phase()
+        );
     }
 }
