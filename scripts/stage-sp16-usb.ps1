@@ -776,8 +776,8 @@ try {
         }
 
         if ($bootmenuEntries.Count -gt 0) {
-            $protectedPrefixes = @('apps/sp16live/', 'apps/live-kernel/', 'sp16live/', 'Plugins/', 'ssh/')
-            $protectedExactPaths = @('apps/sp16live', 'apps/live-kernel', 'ssh', 'devaccess.conf')
+            $protectedPrefixes = @('apps/sp16live/', 'apps/live-kernel/', 'sp16live/', 'plugins/', 'ssh/')
+            $protectedExactPaths = @('apps/sp16live', 'apps/live-kernel', 'sp16live', 'plugins', 'ssh', 'devaccess.conf')
             foreach ($entry in $bootmenuEntries) {
                 foreach ($exact in $protectedExactPaths) {
                     if ([string]::Equals($entry.RelPosix, $exact, [System.StringComparison]::OrdinalIgnoreCase)) {

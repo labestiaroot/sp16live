@@ -141,9 +141,9 @@ pub const fn quantize_tick_to_step(
         }
         Some(q) => {
             let q128 = q as i128;
-            let mut snapped = ((pos + (q128 / 2)) / q128) * q128;
-            if snapped >= pat_len {
-                snapped = 0;
+            let mut snapped = (((rel_ticks as i128) + (q128 / 2)).div_euclid(q128)) * q128;
+            if snapped >= pat_len || snapped < 0 {
+                snapped = snapped.rem_euclid(pat_len);
             }
             let mut step_i = (snapped / step_div).rem_euclid(len);
             let mut rem = snapped - step_i * step_div;

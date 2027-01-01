@@ -590,6 +590,33 @@ fn live_rec_precount_exact_rational_timing_and_beat_sequence() {
 }
 
 #[test]
+fn quantize_polymeter_wrap_and_micro_offset_clamp_regressions() {
+    // 3-step polymeter at 240 ticks/step has pat_len = 720; tick 600 snaps to 960 and
+    // must wrap modulo pat_len (to 240 = step 1, micro 0) instead of collapsing to step 0.
+    let q = quantize_tick_to_step(600, 3, 240, RecordQuantize::Quarter);
+    assert_eq!((q.step.get(), q.micro_offset_ticks), (1, 0));
+
+    // Tick 960 snaps to the quarter grid at 960, then wraps modulo pat_len (720) to 240.
+    let q_wrap = quantize_tick_to_step(960, 3, 240, RecordQuantize::Quarter);
+    assert_eq!((q_wrap.step.get(), q_wrap.micro_offset_ticks), (1, 0));
+
+    // Quantized mode reports step_div-relative i16 micro-offsets, not the [-120, 119]
+    // step-local hardware window; step_div_ppq = 480 yields offsets in [-240, 239].
+    let q_pos = quantize_tick_to_step(120, 16, 480, RecordQuantize::ThirtySecond);
+    assert_eq!((q_pos.step.get(), q_pos.micro_offset_ticks), (0, 120));
+    let q_neg = quantize_tick_to_step(240, 16, 480, RecordQuantize::ThirtySecond);
+    assert_eq!((q_neg.step.get(), q_neg.micro_offset_ticks), (1, -240));
+
+    for ticks in -2000i64..=2000 {
+        let q = quantize_tick_to_step(ticks, 16, 480, RecordQuantize::ThirtySecond);
+        assert!(
+            (i16::MIN..=i16::MAX).contains(&q.micro_offset_ticks)
+                && (-240..=239).contains(&q.micro_offset_ticks)
+        );
+    }
+}
+
+#[test]
 fn chord_inversions_never_duplicate_octave_or_power_voices() {
     let mut eng = ScaleEngine::new();
     for chord in [ChordType::Octave, ChordType::Power] {

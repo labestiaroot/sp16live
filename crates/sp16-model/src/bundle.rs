@@ -198,11 +198,11 @@ impl FreeSpaceChecker for HookFreeSpaceChecker {
     }
 }
 
-/// Pure-safe OS free-space checker:
+/// Pure-safe OS free-space checker (fails closed if no source succeeds):
 /// 1. Uses a registered zero-fork [`StatvfsHook`] (`sp16-hal-sys`) when installed.
-/// 2. Uses zero-fork `/proc/self/mountinfo` + `/proc/meminfo` for `tmpfs`/`ramfs` mounts.
-/// 3. Falls back to absolute-path `/usr/bin/stat` or `/bin/stat` (never searching untrusted `$PATH`)
-///    when running on host without a registered `statvfs` hook; otherwise fails closed.
+/// 2. Uses absolute-path `/usr/bin/stat` or `/bin/stat` (never searching untrusted `$PATH`) for
+///    exact kernel `f_bavail * f_frsize` after the read-only mount check.
+/// 3. Falls back to zero-fork `/proc/self/mountinfo` + `/proc/meminfo` for `tmpfs`/`ramfs` mounts.
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 pub struct SystemFreeSpaceChecker;
 
@@ -320,10 +320,15 @@ fn query_free_bytes_from_proc(super_opts: &str, meminfo: &str) -> Option<u64> {
     let mem_total = parse_meminfo_bytes(meminfo, "MemTotal:");
     let shmem = parse_meminfo_bytes(meminfo, "Shmem:").unwrap_or(0);
     let mut size_cap: Option<u64> = None;
+    let mut has_size_opt = false;
     for opt in super_opts.split(',') {
         if let Some(raw_size) = opt.strip_prefix("size=") {
+            has_size_opt = true;
             size_cap = parse_mount_size_cap(raw_size, mem_total);
         }
+    }
+    if !has_size_opt {
+        size_cap = mem_total.map(|total| total / 2);
     }
     let capped = size_cap.map(|cap| cap.saturating_sub(shmem));
     match (mem_avail, capped) {
@@ -9429,5 +9434,25 @@ mod convergence_c41_tmpfs_tests {
             query_free_bytes_from_proc("size=50%", meminfo),
             Some(100_000 * 1024)
         );
+    }
+
+    #[test]
+    fn tmpfs_omitted_size_defaults_to_half_mem_total_minus_shmem() {
+        // Kernel default tmpfs size = 50% of MemTotal.
+        let meminfo = "MemTotal: 1000000 kB\nMemAvailable: 600000 kB\nShmem: 100000 kB\n";
+        let expected_cap = (1_000_000u64 * 1024 / 2) - 100_000 * 1024;
+        assert_eq!(
+            query_free_bytes_from_proc("rw,nodev", meminfo),
+            Some(expected_cap)
+        );
+        // MemAvailable still caps the default when it is lower than the shrunk tmpfs cap.
+        let tight = "MemTotal: 1000000 kB\nMemAvailable: 200000 kB\nShmem: 100000 kB\n";
+        assert_eq!(
+            query_free_bytes_from_proc("rw", tight),
+            Some(200_000 * 1024)
+        );
+        // Shmem larger than the default cap saturates to zero.
+        let full = "MemTotal: 1000000 kB\nMemAvailable: 900000 kB\nShmem: 600000 kB\n";
+        assert_eq!(query_free_bytes_from_proc("rw", full), Some(0));
     }
 }
