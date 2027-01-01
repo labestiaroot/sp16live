@@ -1816,7 +1816,7 @@ fn open_readonly_no_follow(path: &Path) -> Result<File, std::io::Error> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    opts.custom_flags(crate::O_NOFOLLOW_FLAG);
+    opts.custom_flags(crate::O_NOFOLLOW_FLAG | crate::O_NONBLOCK_FLAG);
     opts.open(path)
 }
 
@@ -2019,11 +2019,23 @@ fn write_commit_marker(path: &Path, marker: &CommitMarker) -> Result<(), BundleE
         "v1\nstep=commit\nmanifest_crc32c={:08x}\nmanifest_sha256={}\n",
         marker.manifest_crc32c, marker.manifest_sha256
     );
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(BundleError::SymlinkNotAllowed);
+            }
+            if !meta.file_type().is_file() {
+                return Err(BundleError::NotARegularFile);
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(BundleError::from(err)),
+    }
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        opts.custom_flags(crate::O_NOFOLLOW_FLAG);
+        opts.custom_flags(crate::O_NOFOLLOW_FLAG | crate::O_NONBLOCK_FLAG);
     }
     let mut file = opts.open(path).map_err(|err| {
         if crate::is_symlink_loop_error(&err) {
@@ -2551,6 +2563,29 @@ fn decode_finite_f32(
         return Err(BundleError::InvalidFieldValue(field));
     }
     Ok(f)
+}
+
+fn decode_u8_range(
+    val: &CborValue,
+    min: u8,
+    max: u8,
+    field: &'static str,
+) -> Result<u8, BundleError> {
+    let Some(raw) = val.as_u64() else {
+        return Err(BundleError::InvalidFieldType(field));
+    };
+    let value = u8::try_from(raw).map_err(|_| BundleError::InvalidFieldValue(field))?;
+    if value < min || value > max {
+        return Err(BundleError::InvalidFieldValue(field));
+    }
+    Ok(value)
+}
+
+fn decode_i8_field(val: &CborValue, field: &'static str) -> Result<i8, BundleError> {
+    let Some(raw) = val.as_i64() else {
+        return Err(BundleError::InvalidFieldType(field));
+    };
+    i8::try_from(raw).map_err(|_| BundleError::InvalidFieldValue(field))
 }
 
 #[derive(Clone, Debug)]
@@ -4438,26 +4473,27 @@ fn decode_project_cbor_with_dir(
             }
             "afs" => {
                 if v.as_map().is_some() {
-                    if let Some(b) = v.map_get_text("enabled").and_then(CborValue::as_bool) {
-                        afs.enabled = b;
+                    if let Some(item) = v.map_get_text("enabled") {
+                        afs.enabled = item
+                            .as_bool()
+                            .ok_or(BundleError::InvalidFieldType("afs.enabled"))?;
                     }
-                    if let Some(u) = v.map_get_text("route_mode").and_then(CborValue::as_u64) {
-                        afs.route_mode = u as u8;
+                    if let Some(item) = v.map_get_text("route_mode") {
+                        afs.route_mode = decode_u8_range(item, 0, 2, "afs.route_mode")?;
                     }
-                    if let Some(u) = v.map_get_text("send_mode").and_then(CborValue::as_u64) {
-                        afs.send_mode = u as u8;
+                    if let Some(item) = v.map_get_text("send_mode") {
+                        afs.send_mode = decode_u8_range(item, 0, 2, "afs.send_mode")?;
                     }
-                    if let Some(i) = v.map_get_text("send_track").and_then(CborValue::as_i64) {
-                        afs.send_track = i as i8;
+                    if let Some(item) = v.map_get_text("send_track") {
+                        afs.send_track = decode_i8_field(item, "afs.send_track")?;
                     }
-                    if let Some(u) = v.map_get_text("target_kind").and_then(CborValue::as_u64) {
-                        afs.target_kind = u as u8;
+                    if let Some(item) = v.map_get_text("target_kind") {
+                        afs.target_kind = decode_u8_range(item, 0, 2, "afs.target_kind")?;
                     }
-                    if let Some(u) = v.map_get_text("target_rack").and_then(CborValue::as_u64) {
-                        afs.target_rack = u as u8;
+                    if let Some(item) = v.map_get_text("target_rack") {
+                        afs.target_rack = decode_u8_range(item, 0, 15, "afs.target_rack")?;
                     }
                 }
-                let _ = k;
             }
             "soft_limiter" => {
                 if let Some(b) = v.as_bool() {
@@ -4470,19 +4506,13 @@ fn decode_project_cbor_with_dir(
                 }
             }
             "pattern_quantize" => {
-                if let Some(u) = v.as_u64() {
-                    pattern_quantize = u as u8;
-                }
+                pattern_quantize = decode_u8_range(v, 0, 5, "pattern_quantize")?;
             }
             "pad_quantize" => {
-                if let Some(u) = v.as_u64() {
-                    pad_quantize = u as u8;
-                }
+                pad_quantize = decode_u8_range(v, 0, 5, "pad_quantize")?;
             }
             "rec_quantize" => {
-                if let Some(u) = v.as_u64() {
-                    rec_quantize = u as u8;
-                }
+                rec_quantize = decode_u8_range(v, 0, 5, "rec_quantize")?;
             }
             "pad_starts_sequence" => {
                 if let Some(b) = v.as_bool() {
@@ -4490,14 +4520,11 @@ fn decode_project_cbor_with_dir(
                 }
             }
             "headphone_volume" => {
-                if let Some(f) = v.as_f64() {
-                    headphone_volume = f as f32;
-                }
+                headphone_volume =
+                    decode_finite_f32(v, MIN_VOLUME, MAX_VOLUME, "headphone_volume")?;
             }
             "monitor_volume" => {
-                if let Some(f) = v.as_f64() {
-                    monitor_volume = f as f32;
-                }
+                monitor_volume = decode_finite_f32(v, MIN_VOLUME, MAX_VOLUME, "monitor_volume")?;
             }
             "sample_pool" => {
                 if let Some(arr) = v.as_array() {

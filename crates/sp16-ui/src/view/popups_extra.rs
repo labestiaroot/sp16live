@@ -57,9 +57,7 @@ fn render_modal_chrome(b: &mut PlanBuilder, modal: RectI16, title: &str, subtitl
         UiTextAlign::Center,
         TEXT_SECONDARY,
     );
-    // Close is handled by the modal dismiss wiring in view/mod (NoOp keeps modal active only when needed).
-    // We still expose a visible close affordance; dismiss path is wired in view/mod.
-    b.add_target(close_rect, UiMsg::DismissToast);
+    b.add_target(close_rect, UiMsg::CloseExtraPopups);
 }
 
 fn render_option_row(b: &mut PlanBuilder, rect: RectI16, label: &str, selected: bool) {
@@ -355,6 +353,32 @@ mod tests {
             assert!(t.h >= 40);
         }
         assert!(!b.commands.is_empty());
+    }
+
+    #[test]
+    fn c36_extra_popup_close_x_dispatches_close_extra_popups() {
+        let openers: [fn(&mut UiState); 6] = [
+            UiState::open_pitch_range_popup,
+            UiState::open_input_sources_popup,
+            UiState::open_midi_channels_popup,
+            UiState::open_adsr_setting_popup,
+            UiState::open_lfo_setting_popup,
+            UiState::open_lfo_shape_popup,
+        ];
+        for opener in openers {
+            let mut ui = UiState::new();
+            opener(&mut ui);
+            let mut b = PlanBuilder::new();
+            render_extra_popups(&mut b, &ui);
+            assert!(b
+                .hit_targets
+                .iter()
+                .any(|t| t.action == crate::UiMsg::CloseExtraPopups));
+            assert!(!b
+                .hit_targets
+                .iter()
+                .any(|t| t.action == crate::UiMsg::DismissToast));
+        }
     }
 
     #[test]

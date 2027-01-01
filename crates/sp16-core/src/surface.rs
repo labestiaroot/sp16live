@@ -107,6 +107,7 @@ impl TimedHoldGuard {
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct StepDebounce {
     last_change_ms: [u32; 16],
+    initialized: u16,
     stable_pressed: u16,
 }
 
@@ -117,6 +118,7 @@ impl StepDebounce {
     pub const fn new() -> Self {
         Self {
             last_change_ms: [0; 16],
+            initialized: 0,
             stable_pressed: 0,
         }
     }
@@ -132,16 +134,18 @@ impl StepDebounce {
             if raw != stable {
                 let last = self.last_change_ms[i];
                 let elapsed = now_ms.wrapping_sub(last);
-                if last == 0 || elapsed >= Self::DEBOUNCE_MS {
+                if (self.initialized & bit) == 0 || elapsed >= Self::DEBOUNCE_MS {
                     if raw {
                         self.stable_pressed |= bit;
                     } else {
                         self.stable_pressed &= !bit;
                     }
+                    self.initialized |= bit;
                     self.last_change_ms[i] = now_ms;
                     changed |= bit;
                 }
             } else {
+                self.initialized |= bit;
                 self.last_change_ms[i] = now_ms;
             }
             i += 1;
@@ -1685,5 +1689,16 @@ mod tests {
         assert_eq!(t2.update(90_000), ThermalState::Critical);
         assert_eq!(t2.update(86_000), ThermalState::Critical);
         assert_eq!(t2.update(85_000), ThermalState::Caution);
+    }
+
+    #[test]
+    fn step_debounce_initial_change_at_zero_is_still_debounced() {
+        let mut db = StepDebounce::new();
+        assert_eq!(db.feed(1, 0), 1);
+        assert_eq!(db.stable_pressed_mask(), 1);
+        assert_eq!(db.feed(0, 1), 0);
+        assert_eq!(db.stable_pressed_mask(), 1);
+        assert_eq!(db.feed(0, 10), 1);
+        assert_eq!(db.stable_pressed_mask(), 0);
     }
 }

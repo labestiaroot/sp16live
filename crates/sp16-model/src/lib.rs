@@ -17,6 +17,32 @@ pub(crate) const O_NOFOLLOW_FLAG: i32 = 0o400000;
 ))]
 pub(crate) const O_NOFOLLOW_FLAG: i32 = 0o400000;
 
+/// Linux `O_NONBLOCK` flag value (`0x800` on Linux, `0x0004` on macOS/BSD).
+#[cfg(all(
+    unix,
+    any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )
+))]
+pub(crate) const O_NONBLOCK_FLAG: i32 = 0x0004;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+pub(crate) const O_NONBLOCK_FLAG: i32 = 0x800;
+
 /// Linux `ELOOP` error code returned by `O_NOFOLLOW` when the final path component is a symlink.
 #[cfg(unix)]
 pub(crate) const ELOOP_CODE: i32 = 40;
@@ -1032,6 +1058,7 @@ pub enum ReversibleOp {
         rack: RackId,
         before: u8,
         after: u8,
+        prev_queued_pattern: Option<u8>,
     },
     FxSlot {
         target: FxSlotTarget,
@@ -2026,6 +2053,28 @@ fn default_racks_arc() -> Arc<[RackModel; RACK_COUNT]> {
     }
 }
 
+fn track_fx_target_for_focus(rack: RackId, track: TrackId, slot: u8) -> sp16_core::FxSlotTarget {
+    FxSlotTarget::Track {
+        rack,
+        track,
+        slot: slot.min((TRACK_FX_SLOT_COUNT - 1) as u8),
+    }
+    .to_core_target()
+}
+
+fn sync_track_fx_target_for_focus(
+    current: sp16_core::FxSlotTarget,
+    rack: RackId,
+    track: TrackId,
+) -> sp16_core::FxSlotTarget {
+    match current {
+        sp16_core::FxSlotTarget::Track { slot, .. } => {
+            track_fx_target_for_focus(rack, track, slot.get())
+        }
+        other => other,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AppModel {
     project_name: String,
@@ -2238,6 +2287,14 @@ impl AppModel {
         model.unknown_project_fields = project.unknown_fields;
         model.source_prj_bytes = project.source_prj_bytes;
         model.racks = racks_arc;
+        let loaded_slot = model.racks[model.focus.focused_rack.index()].tracks
+            [model.focus.selected_track.index()]
+        .selected_fx_slot;
+        model.focus.selected_fx_slot = track_fx_target_for_focus(
+            model.focus.focused_rack,
+            model.focus.selected_track,
+            loaded_slot,
+        );
         model.dirty_scenes_mask = 0;
         model.project_dirty = false;
         model.undo_log.mark_saved();
@@ -2274,6 +2331,10 @@ impl AppModel {
         self.send_a_vol = linear_to_bus_vol_u8(self.global_buses.send_a_return);
         self.send_b_vol = linear_to_bus_vol_u8(self.global_buses.send_b_return);
         self.racks = racks_arc;
+        let imported_slot =
+            self.racks[focused_rack.index()].tracks[selected_track.index()].selected_fx_slot;
+        self.focus.selected_fx_slot =
+            track_fx_target_for_focus(focused_rack, selected_track, imported_slot);
         self.launch_mode = launch_mode;
         self.loaded_bundle_origin = None;
         self.dirty_scenes_mask = u16::MAX;
@@ -3199,6 +3260,8 @@ impl AppModel {
             // --- M1 Live Kit-Build SampleBrowser ---
             Command::OpenSampleBrowser { rack, track } => {
                 self.sample_browser.target = SoundTarget::new(rack, track);
+                self.focus.selected_fx_slot =
+                    sync_track_fx_target_for_focus(self.focus.selected_fx_slot, rack, track);
                 self.focus.focused_rack = rack;
                 self.focus.selected_track = track;
                 self.focus.epoch = self.focus.epoch.wrapping_add(1);
@@ -3219,6 +3282,8 @@ impl AppModel {
                     changed = true;
                 }
                 if self.focus.focused_rack != rack || self.focus.selected_track != track {
+                    self.focus.selected_fx_slot =
+                        sync_track_fx_target_for_focus(self.focus.selected_fx_slot, rack, track);
                     self.focus.focused_rack = rack;
                     self.focus.selected_track = track;
                     self.focus.epoch = self.focus.epoch.wrapping_add(1);
@@ -4856,6 +4921,11 @@ impl AppModel {
                     None
                 } else {
                     let mut after = self.focus;
+                    after.selected_fx_slot = sync_track_fx_target_for_focus(
+                        after.selected_fx_slot,
+                        rack,
+                        after.selected_track,
+                    );
                     after.focused_rack = rack;
                     after.epoch = after.epoch.wrapping_add(1);
                     Some(ReversibleOp::Focus {
@@ -4869,6 +4939,11 @@ impl AppModel {
                     None
                 } else {
                     let mut after = self.focus;
+                    after.selected_fx_slot = sync_track_fx_target_for_focus(
+                        after.selected_fx_slot,
+                        after.focused_rack,
+                        track,
+                    );
                     after.selected_track = track;
                     after.epoch = after.epoch.wrapping_add(1);
                     Some(ReversibleOp::Focus {
@@ -5217,6 +5292,7 @@ impl AppModel {
             Command::SetRackActivePattern { rack, pattern } => {
                 let after = pattern.min(MAX_PATTERN_INDEX);
                 let before = self.racks[rack.index()].active_pattern;
+                let prev_queued_pattern = self.racks[rack.index()].queued_pattern;
                 if before == after {
                     None
                 } else {
@@ -5224,6 +5300,7 @@ impl AppModel {
                         rack,
                         before,
                         after,
+                        prev_queued_pattern,
                     })
                 }
             }
@@ -6433,9 +6510,15 @@ impl AppModel {
                 let racks = Arc::make_mut(&mut self.racks);
                 racks[rack.index()].volume = f32::from_bits(before);
             }
-            ReversibleOp::RackActivePattern { rack, before, .. } => {
+            ReversibleOp::RackActivePattern {
+                rack,
+                before,
+                prev_queued_pattern,
+                ..
+            } => {
                 let racks = Arc::make_mut(&mut self.racks);
                 racks[rack.index()].active_pattern = before;
+                racks[rack.index()].queued_pattern = prev_queued_pattern;
             }
             ReversibleOp::FxSlot { target, before, .. } => {
                 self.set_fx_slot_state(target, FxSlotState::from_undo_bits(before));
@@ -6947,6 +7030,125 @@ mod tests {
             model.dispatch(Command::OpenFxPicker(target));
             assert_eq!(model.focus().selected_fx_slot, target.to_core_target());
         }
+    }
+
+    #[test]
+    fn focus_selected_fx_slot_follows_rack_track_and_bundle_load() {
+        let mut model = AppModel::new();
+        let r0 = RackId::from_const(0);
+        let r1 = RackId::from_const(1);
+        let t0 = TrackId::from_const(0);
+        let t3 = TrackId::from_const(3);
+
+        model.dispatch(Command::SelectTrackFxSlot {
+            rack: r0,
+            track: t0,
+            slot: 2,
+        });
+        assert_eq!(
+            model.focus().selected_fx_slot,
+            FxSlotTarget::Track {
+                rack: r0,
+                track: t0,
+                slot: 2,
+            }
+            .to_core_target()
+        );
+
+        model.dispatch(Command::SelectRack(r1));
+        assert_eq!(
+            model.focus().selected_fx_slot,
+            FxSlotTarget::Track {
+                rack: r1,
+                track: t0,
+                slot: 2,
+            }
+            .to_core_target()
+        );
+
+        model.dispatch(Command::SelectTrack(t3));
+        assert_eq!(
+            model.focus().selected_fx_slot,
+            FxSlotTarget::Track {
+                rack: r1,
+                track: t3,
+                slot: 2,
+            }
+            .to_core_target()
+        );
+
+        // Non-track targets stay sticky across rack/track focus changes.
+        model.dispatch(Command::OpenFxPicker(FxSlotTarget::Rack {
+            rack: r1,
+            slot: 1,
+        }));
+        assert_eq!(
+            model.focus().selected_fx_slot,
+            FxSlotTarget::Rack { rack: r1, slot: 1 }.to_core_target()
+        );
+        model.dispatch(Command::SelectRack(r0));
+        assert_eq!(
+            model.focus().selected_fx_slot,
+            FxSlotTarget::Rack { rack: r1, slot: 1 }.to_core_target()
+        );
+
+        // Loading a bundle derives selected_fx_slot from the loaded focus + track slot.
+        let mut saved = AppModel::new();
+        saved.dispatch(Command::SelectTrackFxSlot {
+            rack: r1,
+            track: t3,
+            slot: 2,
+        });
+        saved.dispatch(Command::SelectRack(r1));
+        saved.dispatch(Command::SelectTrack(t3));
+
+        let base_dir =
+            std::env::temp_dir().join(format!("sp16_focus_fx_bundle_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let bundle_dir = base_dir.join("focusfx.sixteen");
+        let afs = AtomicFs::new();
+        assert!(afs.save_bundle(&saved, &bundle_dir).is_ok());
+        let loaded = AtomicFs::load_bundle(&bundle_dir);
+        assert!(loaded.is_ok());
+        if let Ok(loaded) = loaded {
+            assert_eq!(
+                loaded.model.focus().selected_fx_slot,
+                FxSlotTarget::Track {
+                    rack: r1,
+                    track: t3,
+                    slot: 2,
+                }
+                .to_core_target()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn set_rack_active_pattern_undo_restores_queued_pattern() {
+        let mut model = AppModel::new();
+        let r1 = RackId::from_const(1);
+        model.dispatch(Command::SetPatternLaunchScope(PatternLaunchScope::Rack));
+        model.dispatch(Command::QueuePattern {
+            rack: r1,
+            pattern: 6,
+        });
+        assert_eq!(model.rack(r1).queued_pattern, Some(6));
+
+        model.dispatch(Command::SetRackActivePattern {
+            rack: r1,
+            pattern: 2,
+        });
+        assert_eq!(model.rack(r1).active_pattern, 2);
+        assert_eq!(model.rack(r1).queued_pattern, None);
+
+        model.dispatch(Command::Undo);
+        assert_eq!(model.rack(r1).active_pattern, 0);
+        assert_eq!(model.rack(r1).queued_pattern, Some(6));
+
+        model.dispatch(Command::Redo);
+        assert_eq!(model.rack(r1).active_pattern, 2);
+        assert_eq!(model.rack(r1).queued_pattern, None);
     }
 
     #[test]

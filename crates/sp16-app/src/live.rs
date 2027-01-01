@@ -6804,7 +6804,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                 render_backend: render_backend_status_name(gles_runtime.active_backend())
                     .to_owned(),
                 audio_rate: AUDIO_SAMPLE_RATE_HZ,
-                audio_period: AUDIO_BLOCK_FRAMES as u32,
+                audio_period: u32::from(cfg.buffer_frames.frames()),
                 xruns: alsa_xruns_counter
                     .load(Ordering::Relaxed)
                     .max(u64::from(latest_rt_tel.xrun_count)),

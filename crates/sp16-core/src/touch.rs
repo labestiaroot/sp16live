@@ -308,6 +308,10 @@ impl TouchCalibration {
         if ref_scale_sq < 0.25 || ref_scale_sq > 4.0 {
             return false;
         }
+        // Relative scale ratio self/ref must stay within [0.25, 4.0] (linear 0.5x..=2.0x).
+        if self_scale_sq < 0.25 * ref_scale_sq || self_scale_sq > 4.0 * ref_scale_sq {
+            return false;
+        }
 
         // Translation shift: difference in the c,f offsets after normalizing for scale.
         let self_tx = self.matrix[2];
@@ -746,6 +750,15 @@ mod tests {
         large_shift.matrix[2] += 500.0; // shift x by +500 px > 400
         large_shift.matrix[5] += 300.0; // shift y by +300 px > 240
         assert!(!cal.is_plausible_against(&large_shift));
+    }
+
+    #[test]
+    fn touch_calibration_rejects_relative_scale_ratio_out_of_range() -> Result<(), TouchCalError> {
+        let small_scale = TouchCalibration::from_matrix([0.5, 0.0, 10.0, 0.0, 0.5, 20.0])?;
+        let large_scale = TouchCalibration::from_matrix([2.0, 0.0, 10.0, 0.0, 2.0, 20.0])?;
+        assert!(!small_scale.is_plausible_against(&large_scale));
+        assert!(!large_scale.is_plausible_against(&small_scale));
+        Ok(())
     }
 
     #[test]

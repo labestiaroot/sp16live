@@ -137,7 +137,7 @@ pub(crate) fn render_sequencer_body(
         );
     } else {
         for p in 0..4u8 {
-            b.matte_button(
+            b.matte_button_compact(
                 RectI16::new(104 + (p as i16) * 42, BODY_Y, 38, 40),
                 format!("B{}", p + 1),
                 page == p,
@@ -867,4 +867,28 @@ fn render_euclidean_panel(
         UiTextAlign::Left,
         TEXT_SECONDARY,
     );
+}
+
+#[cfg(test)]
+mod c36_sequencer_page_tabs_tests {
+    use super::*;
+    use crate::view::{view_ui, BODY_Y};
+    use crate::{TelemetrySnapshot, TouchPoint};
+    use sp16_core::ScreenId;
+    use sp16_model::{AppModel, Command};
+
+    #[test]
+    fn c36_sequencer_page_tabs_b1_b4_are_hittable() {
+        let mut model = AppModel::new();
+        model.dispatch(Command::SetScreen(ScreenId::Sequencer));
+        let snap = model.snapshot();
+        let ui = UiState::new();
+        let tel = TelemetrySnapshot::from_snapshot(&snap);
+        let plan = view_ui(&snap, &tel, &ui);
+        for p in 0..4u8 {
+            let cx = 104 + i16::from(p) * 42 + 19;
+            let pt = TouchPoint::new_clamped(cx as u16, (BODY_Y + 20) as u16);
+            assert_eq!(plan.hit_test(pt), Some(UiMsg::SetSequencerPage(p)));
+        }
+    }
 }

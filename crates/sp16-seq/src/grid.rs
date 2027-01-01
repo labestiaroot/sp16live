@@ -637,6 +637,7 @@ impl SequencerGrid {
 
         match quantize {
             LaunchQuantize::Immediate => {
+                self.pending_exclusive_rack = None;
                 self.for_scope_tracks_mut(scope, |st| {
                     let len = st.length_steps;
                     st.switch_pattern(pattern, len, now_ppq);
@@ -656,6 +657,8 @@ impl SequencerGrid {
                             self.pending_exclusive_rack = None;
                         }
                     }
+                } else {
+                    self.pending_exclusive_rack = None;
                 }
             }
         }
@@ -1615,5 +1618,46 @@ mod wave3_audit_tests {
                 .min(u128::from(u64::MAX)) as u64;
             assert_eq!(ev.tick, expected);
         }
+    }
+
+    #[test]
+    fn nonexclusive_launch_clears_pending_exclusive_rack() {
+        let mut grid = SequencerGrid::new();
+        let r0 = RackId::from_const(0);
+        let r1 = RackId::from_const(1);
+        grid.play();
+
+        grid.queue_pattern_launch(
+            PatternLaunchScope::Rack(r1),
+            PatternId::from_const(3),
+            LaunchQuantize::Exclusive,
+        );
+        assert_eq!(grid.pending_exclusive_rack, Some(r1));
+
+        grid.queue_pattern_launch(
+            PatternLaunchScope::Rack(r1),
+            PatternId::from_const(1),
+            LaunchQuantize::Bar,
+        );
+        assert_eq!(grid.pending_exclusive_rack, None);
+
+        let mut out = [SeqTrigger::empty(); 16];
+        let _ = grid.advance_block_with_patterns(44_100 * 2 + 64, 44_100, |_, _, _| None, &mut out);
+        assert_eq!(grid.rack_muted_mask, 0);
+        assert!(grid.is_rack_audible(r0));
+        assert!(grid.is_rack_audible(r1));
+
+        grid.queue_pattern_launch(
+            PatternLaunchScope::Rack(r1),
+            PatternId::from_const(3),
+            LaunchQuantize::Exclusive,
+        );
+        assert_eq!(grid.pending_exclusive_rack, Some(r1));
+        grid.queue_pattern_launch(
+            PatternLaunchScope::Rack(r1),
+            PatternId::from_const(2),
+            LaunchQuantize::Immediate,
+        );
+        assert_eq!(grid.pending_exclusive_rack, None);
     }
 }
