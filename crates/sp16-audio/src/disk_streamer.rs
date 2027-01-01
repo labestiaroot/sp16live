@@ -807,6 +807,8 @@ impl DiskStreamer {
 
     /// Start (or resume) background streaming and prefill the consumer-acked ring.
     pub fn start(&self, looping: bool) {
+        // `start()` is a non-seek resume and MUST NOT advance `seek_gen`, which gates
+        // `read_stereo_block()` seek suppression.
         self.shared.looping.store(looping, Ordering::Release);
         self.shared.eof.store(false, Ordering::Release);
         self.shared.playing.store(true, Ordering::Release);

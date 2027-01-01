@@ -430,9 +430,9 @@ impl LiveSampler {
                 }
                 let seam = OVERDUB_SEAM_FRAMES.min(len / 2).max(1);
                 for i in 0..BLOCK_FRAMES {
-                    // Raised-cosine fade-in at overdub punch-in and smooth seam wrap at loop boundary.
-                    let in_ramp = if self.overdub_samples_written < seam {
-                        let t = (self.overdub_samples_written as f32) / (seam as f32);
+                    // Raised-cosine fade-in at every pass start and smooth seam wrap at loop boundary.
+                    let in_ramp = if self.overdub_cursor < seam {
+                        let t = (self.overdub_cursor as f32) / (seam as f32);
                         0.5 - 0.5 * (PI * t).cos()
                     } else {
                         1.0
@@ -1215,5 +1215,37 @@ mod tests {
         assert_eq!(grid.beat_in_bar, 0);
         assert_eq!(grid.generation, 1);
         assert!(grid.bpm > 0.0);
+    }
+}
+
+#[cfg(test)]
+mod convergence_c37_overdub_tests {
+    use super::*;
+
+    #[test]
+    fn overdub_loop_wrap_reapplies_fade_in_ramp() {
+        let mut sampler = LiveSampler::with_capacities(256, 256);
+        sampler.captured_len = 256;
+        sampler.state = LiveSamplerState::Overdubbing;
+        let input = [1.0f32; BLOCK_FRAMES];
+        let silent = [0.0f32; BLOCK_FRAMES];
+
+        for _ in 0..4 {
+            sampler.process_block(&input, &input, &silent, &silent, false);
+        }
+        assert_eq!(sampler.overdub_cursor, 0);
+        assert!(sampler.cap_l[0].abs() < 1.0e-6);
+
+        sampler.process_block(&input, &input, &silent, &silent, false);
+        assert!(
+            sampler.cap_l[0].abs() < 1.0e-3,
+            "overdub wrap jumped to full amplitude: {}",
+            sampler.cap_l[0]
+        );
+        assert!(
+            sampler.cap_l[1].abs() < 1.0e-2,
+            "overdub start of second pass lost fade-in ramp: {}",
+            sampler.cap_l[1]
+        );
     }
 }

@@ -309,6 +309,9 @@ def run_live(device, bpm, seconds, burst_notes, sysex_bytes):
     status = "pass"
     if disconnects > 0 or write_errors > 0 or fatal_error is not None:
         status = "fail"
+    elif sent_clocks <= 0:
+        status = "fail"
+        fatal_error = "no_clocks_sent"
     elif stats["p99_us"] > 500.0:
         status = "warn"
     out = {

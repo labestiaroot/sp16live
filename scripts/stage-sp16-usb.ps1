@@ -764,7 +764,13 @@ try {
 
         if ($bootmenuEntries.Count -gt 0) {
             $protectedPrefixes = @('apps/sp16live/', 'apps/live-kernel/', 'sp16live/', 'Plugins/')
+            $protectedExactPaths = @('apps/sp16live', 'apps/live-kernel')
             foreach ($entry in $bootmenuEntries) {
+                foreach ($exact in $protectedExactPaths) {
+                    if ([string]::Equals($entry.RelPosix, $exact, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        throw "Refusing BootmenuDir file overlapping managed path '$exact': $($entry.RelPosix)"
+                    }
+                }
                 foreach ($pref in $protectedPrefixes) {
                     if ($entry.RelPosix.StartsWith($pref, [System.StringComparison]::OrdinalIgnoreCase)) {
                         throw "Refusing BootmenuDir file overlapping managed path '$pref': $($entry.RelPosix)"

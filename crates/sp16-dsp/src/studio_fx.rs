@@ -2004,8 +2004,9 @@ impl StudioMultiDelayFx {
         let new_r = clamp_f32(base * r_scale, 2.0, max_4s);
         let new_sub = clamp_f32(base * 0.5, 1.0, max_4s);
 
-        let changed = abs_f32(new_l - self.target_delay_l) > 0.5
-            || abs_f32(new_r - self.target_delay_r) > 0.5;
+        let changed = abs_f32(new_l - self.cur_delay_l) > 0.5
+            || abs_f32(new_r - self.cur_delay_r) > 0.5
+            || abs_f32(new_sub - self.cur_sub_tap) > 0.5;
         if self.tail_state.is_sleeping() {
             self.cur_delay_l = new_l;
             self.cur_delay_r = new_r;
@@ -3267,5 +3268,36 @@ mod sidechain_capacity_tests {
         assert_eq!(graph.edge_meta[255], saved_tail);
         assert!(!graph.has_edge(overflow_src, overflow_dst));
         assert!(graph.is_acyclic());
+    }
+}
+
+#[cfg(test)]
+mod convergence_c37_studio_delay_tests {
+    use super::*;
+
+    #[test]
+    fn active_studio_delay_accumulates_small_steps_and_sub_tap() {
+        let mut fx = StudioMultiDelayFx::new_44k1();
+        fx.tail_state = TailState::Active;
+        let initial_l = fx.cur_delay_l;
+        let initial_sub = fx.cur_sub_tap;
+        let mut params = FxParams::new([0.35, 0.45, 0.65, 0.70, 0.15, 0.35]);
+        let mut advanced_l = false;
+        let mut advanced_sub = false;
+        for _ in 0..200 {
+            let next = params.get(0) + 0.00002;
+            params.set(0, next);
+            fx.set_params(params);
+            if abs_f32(fx.cur_delay_l - initial_l) > 1.0e-6 {
+                advanced_l = true;
+            }
+            if abs_f32(fx.cur_sub_tap - initial_sub) > 1.0e-6 {
+                advanced_sub = true;
+            }
+        }
+        assert!(advanced_l, "studio cur_delay_l never advanced");
+        assert!(advanced_sub, "studio cur_sub_tap never advanced");
+        assert!(fx.target_delay_l > initial_l);
+        assert!(abs_f32(fx.target_sub_tap - fx.cur_sub_tap) <= 0.5 + 1.0e-3);
     }
 }

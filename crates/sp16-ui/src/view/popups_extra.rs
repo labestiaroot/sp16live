@@ -148,7 +148,7 @@ fn render_input_sources_popup(b: &mut PlanBuilder, ui: &UiState) {
 
 fn render_midi_channels_popup(b: &mut PlanBuilder, ui: &UiState) {
     clear_modal_surfaces(b);
-    let modal = RectI16::new(170, 108, 460, 264);
+    let modal = RectI16::new(170, 108, 460, 280);
     render_modal_chrome(
         b,
         modal,
@@ -157,14 +157,14 @@ fn render_midi_channels_popup(b: &mut PlanBuilder, ui: &UiState) {
     );
 
     b.styled_text(
-        RectI16::new(modal.x + 16, modal.y + 52, 100, 16),
+        RectI16::new(modal.x + 16, modal.y + 50, 100, 14),
         "MIDI IN",
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_MUTED,
     );
     b.styled_text(
-        RectI16::new(modal.x + 16, modal.y + 140, 100, 16),
+        RectI16::new(modal.x + 16, modal.y + 152, 100, 14),
         "MIDI OUT",
         UiTextStyle::Caption,
         UiTextAlign::Left,
@@ -186,7 +186,7 @@ fn render_midi_channels_popup(b: &mut PlanBuilder, ui: &UiState) {
     for (i, (val, label)) in in_labels.iter().enumerate() {
         let col = (i % 5) as i16;
         let row = (i / 5) as i16;
-        let rect = RectI16::new(modal.x + 16 + col * 84, modal.y + 70 + row * 46, 76, 40);
+        let rect = RectI16::new(modal.x + 16 + col * 84, modal.y + 66 + row * 42, 76, 40);
         render_option_row(b, rect, label, ui.midi_channels_popup.in_channel == *val);
     }
 
@@ -204,7 +204,7 @@ fn render_midi_channels_popup(b: &mut PlanBuilder, ui: &UiState) {
     for (i, (val, label)) in out_labels.iter().enumerate() {
         let col = (i % 5) as i16;
         let row = (i / 5) as i16;
-        let rect = RectI16::new(modal.x + 16 + col * 84, modal.y + 158 + row * 46, 76, 40);
+        let rect = RectI16::new(modal.x + 16 + col * 84, modal.y + 170 + row * 42, 76, 40);
         render_option_row(b, rect, label, ui.midi_channels_popup.out_channel == *val);
     }
 }
@@ -341,7 +341,7 @@ fn render_lfo_shape_popup(b: &mut PlanBuilder, ui: &UiState) {
 mod tests {
     use super::*;
     use crate::view::PlanBuilder;
-    use crate::UiState;
+    use crate::{DrawCmd, UiState};
 
     fn bounds_ok(b: &PlanBuilder) {
         for t in &b.touch_targets {
@@ -428,6 +428,80 @@ mod tests {
         let mut b2 = PlanBuilder::new();
         render_extra_popups(&mut b2, &ui);
         assert!(b2.touch_targets.is_empty());
+    }
+
+    #[test]
+    fn c37_midi_channels_popup_has_no_vertical_overlap() {
+        let mut ui = UiState::new();
+        ui.open_midi_channels_popup();
+        let mut b = PlanBuilder::new();
+        render_extra_popups(&mut b, &ui);
+
+        let mut in_header = None;
+        let mut out_header = None;
+        let mut subtitle = None;
+        let mut row_rects = Vec::new();
+        for cmd in &b.commands {
+            if let DrawCmd::StyledText { rect, text, .. } = cmd {
+                if text == "MIDI IN" {
+                    in_header = Some(*rect);
+                } else if text == "MIDI OUT" {
+                    out_header = Some(*rect);
+                } else if text.contains("IN / OUT channel mapping") {
+                    subtitle = Some(*rect);
+                }
+            } else if let DrawCmd::FillRoundedRect { rect, .. } = cmd {
+                if rect.h == 40 {
+                    row_rects.push(*rect);
+                }
+            }
+        }
+
+        assert!(in_header.is_some());
+        assert!(out_header.is_some());
+        assert!(subtitle.is_some());
+        let Some(in_header) = in_header else {
+            return;
+        };
+        let Some(out_header) = out_header else {
+            return;
+        };
+        let Some(subtitle) = subtitle else {
+            return;
+        };
+
+        let in_rows: Vec<RectI16> = row_rects
+            .iter()
+            .copied()
+            .filter(|r| r.bottom() <= out_header.y as i32)
+            .collect();
+        let out_rows: Vec<RectI16> = row_rects
+            .iter()
+            .copied()
+            .filter(|r| r.y >= out_header.y)
+            .collect();
+        assert_eq!(in_rows.len(), 9);
+        assert_eq!(out_rows.len(), 8);
+
+        let mut bands: Vec<(i32, i32)> = vec![
+            (in_header.y as i32, in_header.bottom()),
+            (out_header.y as i32, out_header.bottom()),
+            (subtitle.y as i32, subtitle.bottom()),
+        ];
+        for r in in_rows.iter().chain(out_rows.iter()) {
+            bands.push((r.y as i32, r.bottom()));
+        }
+        bands.sort();
+        bands.dedup();
+        let modal_top = 108;
+        let modal_bottom = modal_top + 280;
+        for (top, bottom) in &bands {
+            assert!(*top >= modal_top);
+            assert!(*bottom <= modal_bottom);
+        }
+        for pair in bands.windows(2) {
+            assert!(pair[0].1 <= pair[1].0);
+        }
     }
 
     #[test]

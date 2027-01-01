@@ -37,6 +37,14 @@ SP16LIVE_SHA = None
 NEWKERNEL_SHA = None
 
 
+def _reject_json_constant(token):
+    raise ValueError(f"non-finite JSON constant rejected: {token}")
+
+
+def _json_loads(text):
+    return json.loads(text, parse_constant=_reject_json_constant)
+
+
 def _repo_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
@@ -100,21 +108,27 @@ def compute_percentiles(values):
 
 def pct_of_budget(value):
     try:
-        return round((float(value) / BUDGET_US) * 100.0, 2)
-    except (TypeError, ValueError, ZeroDivisionError):
+        num = float(value)
+    except (TypeError, ValueError, OverflowError, ZeroDivisionError):
         return 0.0
+    if not math.isfinite(num):
+        return 0.0
+    return round((num / BUDGET_US) * 100.0, 2)
 
 
 def _number(value):
     if isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)):
-        return value
+    if isinstance(value, int):
+        return value if value.bit_length() <= 1024 else None
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
     if isinstance(value, str):
         try:
-            return float(value.strip())
+            num = float(value.strip())
         except ValueError:
             return None
+        return num if math.isfinite(num) else None
     return None
 
 
@@ -208,8 +222,8 @@ class Collector:
             if not line:
                 continue
             try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
+                obj = _json_loads(line)
+            except (json.JSONDecodeError, ValueError):
                 self.evidence_parse_errors += 1
                 continue
             if not isinstance(obj, dict):
@@ -272,17 +286,17 @@ def collect_from_dir(root: Path) -> Collector:
             if not line:
                 continue
             try:
-                c.collection_failures.append(json.loads(line))
-            except json.JSONDecodeError:
+                c.collection_failures.append(_json_loads(line))
+            except (json.JSONDecodeError, ValueError):
                 c.collection_failures.append({"reason": "malformed_collection_failure"})
 
     tracing_path = root / "tracing-status.json"
     if tracing_path.is_file():
         try:
-            tracing = json.loads(tracing_path.read_text(encoding="utf-8", errors="replace"))
+            tracing = _json_loads(tracing_path.read_text(encoding="utf-8", errors="replace"))
             if isinstance(tracing, dict) and tracing.get("status") == "rtla_unavailable":
                 c.collection_failures.append({"artifact": "rtla", "reason": "rtla_unavailable"})
-        except (json.JSONDecodeError, OSError):
+        except (json.JSONDecodeError, ValueError, OSError):
             pass
 
     for path in sorted(root.rglob("*")):
@@ -322,15 +336,29 @@ def collect_from_dir(root: Path) -> Collector:
             if ssi_sum > 0:
                 c.ssi_fifo_errors = max(c.ssi_fifo_errors, ssi_sum)
             continue
+        if name == "sp16-app-status.json":
+            try:
+                obj = _json_loads(text)
+            except (json.JSONDecodeError, ValueError):
+                c.evidence_parse_errors += 1
+                continue
+            if not isinstance(obj, dict):
+                c.evidence_parse_errors += 1
+                continue
+            c.walk(obj)
+            continue
         if name == "usb_b_midi_stress.json":
             try:
-                obj = json.loads(text)
-            except json.JSONDecodeError:
-                obj = None
+                obj = _json_loads(text)
+            except (json.JSONDecodeError, ValueError):
+                c.evidence_parse_errors += 1
+                continue
             if isinstance(obj, dict):
                 if isinstance(obj.get("status"), str):
                     c.midi_status = obj["status"].strip().lower()
                 c.walk(obj)
+            else:
+                c.evidence_parse_errors += 1
             continue
         if name.endswith(".jsonl"):
             for line in text.splitlines():
@@ -338,15 +366,16 @@ def collect_from_dir(root: Path) -> Collector:
                 if not line:
                     continue
                 try:
-                    c.walk(json.loads(line))
-                except json.JSONDecodeError:
+                    c.walk(_json_loads(line))
+                except (json.JSONDecodeError, ValueError):
+                    c.evidence_parse_errors += 1
                     continue
             continue
         if name.endswith(".json"):
             try:
-                c.walk(json.loads(text))
-            except json.JSONDecodeError:
-                pass
+                c.walk(_json_loads(text))
+            except (json.JSONDecodeError, ValueError):
+                c.evidence_parse_errors += 1
             continue
         if "pioneer" in name or name in ("pu_stats", "pioneer_pu_stats"):
             c.parse_pioneer_text(text)

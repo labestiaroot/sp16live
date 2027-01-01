@@ -2143,11 +2143,12 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             }
         }
         UiMsg::ScrollFxPicker(delta_pages) => {
+            const PAGE_SIZE: usize = 15;
             let picker = *model.fx_picker();
             let entries = model.active_fx_picker_entries();
-            if !entries.is_empty() {
+            if entries.len() > PAGE_SIZE {
                 let max_idx = entries.len() - 1;
-                let step = (delta_pages as isize) * 15;
+                let step = (delta_pages as isize) * PAGE_SIZE as isize;
                 let next = (picker.selected_index as isize + step).clamp(0, max_idx as isize);
                 model.dispatch(Command::SetFxPickerSelectedIndex(next as usize));
             }
@@ -5863,7 +5864,7 @@ mod c20_ui_regressions {
     };
     use crate::RectI16;
     use sp16_core::{RackId, ScreenId, SurfaceAction, TrackId};
-    use sp16_model::{AppModel, Command, MixerLevel};
+    use sp16_model::{AppModel, Command, FxCategoryChip, MixerLevel};
 
     fn open_extra_popup(ui: &mut UiState, idx: usize) {
         match idx {
@@ -6195,6 +6196,33 @@ mod c20_ui_regressions {
 
         let _ = update_ui(&mut model, &mut ui, UiMsg::ScrollFxPicker(1));
         assert_eq!(model.fx_picker().selected_index, 15);
+    }
+
+    #[test]
+    fn c37_scroll_fx_picker_is_noop_when_single_page() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::OpenFxPicker(FxSlotTarget::default()),
+        );
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::SetFxPickerCategory(FxCategoryChip::Filter),
+        );
+        let entries = model.active_fx_picker_entries();
+        assert!(!entries.is_empty());
+        assert!(entries.len() <= 15);
+        let selected = 1.min(entries.len() - 1);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectFxPickerIndex(selected));
+        assert_eq!(model.fx_picker().selected_index, selected);
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::ScrollFxPicker(1));
+        assert_eq!(model.fx_picker().selected_index, selected);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::ScrollFxPicker(-1));
+        assert_eq!(model.fx_picker().selected_index, selected);
     }
 
     #[test]
