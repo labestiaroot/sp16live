@@ -1094,6 +1094,7 @@ sp16_hal_status_t sp16_hw_display_present_rgba8888_dirty(
                     disp->back_idx = idx ^ 1u;
                     return SP16_HAL_OK;
                 }
+                disp->back_idx = idx ^ 1u;
                 disp->prev_was_full = true;
                 disp->prev_rect_count = 0u;
                 return SP16_HAL_ERR_TIMEOUT;
@@ -3170,7 +3171,10 @@ static sp16_hal_status_t sp16_alsa_stream_write_mmap_sc(
 
     const snd_pcm_state_t state = s->mmap_status->state;
     if (state == SNDRV_PCM_STATE_XRUN) {
-        (void)sp16_alsa_recover_xrun(s, out_xruns);
+        const int rc = sp16_alsa_recover_xrun(s, out_xruns);
+        if (rc != SP16_HAL_OK) {
+            return rc;
+        }
         return SP16_HAL_OK;
     }
     if (state == SNDRV_PCM_STATE_PREPARED) {
@@ -3233,7 +3237,10 @@ static sp16_hal_status_t sp16_alsa_stream_read_mmap_sc(
 
     const snd_pcm_state_t state = s->mmap_status->state;
     if (state == SNDRV_PCM_STATE_XRUN) {
-        (void)sp16_alsa_recover_xrun(s, out_xruns);
+        const int rc = sp16_alsa_recover_xrun(s, out_xruns);
+        if (rc != SP16_HAL_OK) {
+            return rc;
+        }
         memset(dst_bytes, 0, total_bytes);
         return SP16_HAL_OK;
     }
@@ -3249,7 +3256,10 @@ static sp16_hal_status_t sp16_alsa_stream_read_mmap_sc(
                               : (s->boundary - appl_ptr + hw_ptr);
 
     if (avail > (unsigned long)s->buffer_frames) {
-        (void)sp16_alsa_recover_xrun(s, out_xruns);
+        const int rc = sp16_alsa_recover_xrun(s, out_xruns);
+        if (rc != SP16_HAL_OK) {
+            return rc;
+        }
         memset(dst_bytes, 0, total_bytes);
         return SP16_HAL_OK;
     }
@@ -3742,7 +3752,7 @@ sp16_hal_status_t sp16_hw_alsa_forward_capture(
     }
 
     const uint32_t eff_periods = (max_lag_periods == 0u) ? 2u : max_lag_periods;
-    const unsigned long max_lag_frames = (unsigned long)eff_periods * (unsigned long)s->period_frames;
+    const uint64_t max_lag_frames = (uint64_t)eff_periods * (uint64_t)s->period_frames;
 
     if (s->use_mmap && s->has_mapped_sc && s->mmap_status != NULL && s->mmap_control != NULL) {
         atomic_thread_fence(memory_order_acquire);
@@ -3763,8 +3773,8 @@ sp16_hal_status_t sp16_hw_alsa_forward_capture(
             }
             return SP16_HAL_OK;
         }
-        if (avail > max_lag_frames) {
-            const unsigned long skip = avail - max_lag_frames;
+        if ((uint64_t)avail > max_lag_frames) {
+            const unsigned long skip = (unsigned long)((uint64_t)avail - max_lag_frames);
             const unsigned long next_appl = sp16_alsa_advance_ptr(appl_ptr, skip, s->boundary);
             atomic_thread_fence(memory_order_release);
             s->mmap_control->appl_ptr = (snd_pcm_uframes_t)next_appl;
@@ -3795,8 +3805,8 @@ sp16_hal_status_t sp16_hw_alsa_forward_capture(
     const unsigned long avail = (hw_ptr >= appl_ptr)
                                     ? (hw_ptr - appl_ptr)
                                     : (s->boundary - appl_ptr + hw_ptr);
-    if (avail > max_lag_frames) {
-        snd_pcm_uframes_t skip = (snd_pcm_uframes_t)(avail - max_lag_frames);
+    if ((uint64_t)avail > max_lag_frames) {
+        snd_pcm_uframes_t skip = (snd_pcm_uframes_t)((uint64_t)avail - max_lag_frames);
         if (sp16_hw_ioctl_retry(s->fd, SNDRV_PCM_IOCTL_FORWARD, &skip) < 0) {
             if (errno == EPIPE) {
                 if (sp16_alsa_recover_xrun(s, NULL) != SP16_HAL_OK) {

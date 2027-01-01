@@ -968,7 +968,6 @@ pub(crate) fn render_voice_slot_into(
     }
 
     let start_i = usize::from(v.start_delay_samples).min(BLOCK_FRAMES);
-    v.start_delay_samples = 0;
 
     // Seamless Core 1 `DiskStreamer` path once playback passes the zero-latency RAM head!
     if v.streaming_from_disk {
@@ -997,6 +996,7 @@ pub(crate) fn render_voice_slot_into(
             }
             return false;
         }
+        v.start_delay_samples = 0;
         let mut rendered_any = false;
         for k in 0..n {
             if v.env.is_idle() {
@@ -1037,6 +1037,7 @@ pub(crate) fn render_voice_slot_into(
         return rendered_any;
     }
 
+    v.start_delay_samples = 0;
     let src_l = buf.left();
     let src_r = buf.right();
 
@@ -1986,17 +1987,10 @@ impl GlobalVoicePool {
 
     /// Immediate Panic fade (`SHIFT + STOP`): 16-sample anti-click fade on all voices.
     pub fn panic_fade_all(&mut self) {
-        for (i, v) in self.voices.iter_mut().enumerate() {
+        for v in &mut self.voices {
             if v.active {
-                v.sampler.fade_out_16();
-                if v.stretch_mode != StretchMode::Off || v.streaming_from_disk {
-                    if let Some(st_slot) = v.stretch_slot.take() {
-                        self.stretchers.release_slot(v.stretch_mode, st_slot, i);
-                    }
-                    v.streaming_from_disk = false;
-                    v.active = false;
-                    v.env.reset();
-                }
+                v.fade_out_16();
+                v.env.release();
             }
         }
         for t in &mut self.dying_tails {
@@ -2517,6 +2511,134 @@ mod convergence_c19_voice_tests {
         if !first_still_fading || !second_now_fading {
             return Err(format!(
                 "expected two distinct voices shed; first={first_still_fading} second={second_now_fading}"
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn panic_fade_all_keeps_stretched_voice_active_for_16_sample_fade() -> Result<(), String> {
+        let mut bank = SampleBank::new();
+        let source = vec![0.6f32; 512];
+        if !bank.insert(0, SampleBuffer::from_mono(&source)) {
+            return Err("insert sample failed".to_string());
+        }
+        let mut pool = GlobalVoicePool::new();
+        let mut params = make_region_params(
+            TrackId::from_const(0),
+            512,
+            PlaybackMode::Loop,
+            SliceRegion::FULL,
+        );
+        params.stretch_mode = StretchMode::Wsola;
+        let alloc = pool.trigger_voice_region(params, |_, _| false);
+        if !pool
+            .voice(alloc.voice_index)
+            .is_some_and(|v| v.active && v.stretch_slot.is_some())
+        {
+            return Err("expected active stretched voice".to_string());
+        }
+        pool.panic_fade_all();
+        if !pool
+            .voice(alloc.voice_index)
+            .is_some_and(|v| v.active && v.fade_out_16_rem == 16 && v.stretch_slot.is_some())
+        {
+            return Err("panic_fade_all hard-cut stretched voice instead of fading".to_string());
+        }
+        let mut completed = false;
+        for _ in 0..8 {
+            let mut out_l = [0.0f32; BLOCK_FRAMES];
+            let mut out_r = [0.0f32; BLOCK_FRAMES];
+            let _ = pool.render_track_voices(
+                RackId::ZERO,
+                TrackId::from_const(0),
+                &bank,
+                (&mut out_l, &mut out_r),
+                (1.0, 1.0),
+            );
+            if pool.voice(alloc.voice_index).is_some_and(|v| !v.active) {
+                completed = true;
+                break;
+            }
+        }
+        if !completed || pool.active_stretch_slot_count() != 0 {
+            return Err(format!(
+                "stretched voice did not finish fade: completed={completed} slots={}",
+                pool.active_stretch_slot_count()
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_underrun_preserves_start_delay_until_frames_arrive() -> Result<(), String> {
+        let total = 512usize;
+        let head = vec![0.5f32; 64];
+        let left: Arc<[f32]> = vec![0.5f32; total].into();
+        let right: Arc<[f32]> = vec![-0.5f32; total].into();
+        let streamer = Arc::new(
+            DiskStreamer::spawn(DiskStreamSource::MemoryStereo { left, right }, 256)
+                .map_err(|e| format!("spawn streamer: {e:?}"))?,
+        );
+        streamer.stop();
+        let sample = SampleBuffer::from_mono(&head).with_disk_streamer(Arc::clone(&streamer));
+        let mut bank = SampleBank::new();
+        if !bank.insert(0, sample) {
+            streamer.stop();
+            return Err("insert sample failed".to_string());
+        }
+        let mut pool = GlobalVoicePool::new();
+        let Some(v) = pool.voice_mut(0) else {
+            streamer.stop();
+            return Err("missing voice slot".to_string());
+        };
+        v.active = true;
+        v.rack = RackId::ZERO;
+        v.track = TrackId::from_const(0);
+        v.sample_slot = 0;
+        v.streaming_from_disk = true;
+        v.disk_stream_loop = false;
+        v.streamer_id = streamer.instance_id();
+        v.stream_frame_pos = 0;
+        v.stream_end_frame = total;
+        v.start_delay_samples = 7;
+        v.env.set_params(AhdsrParams::new(0, 0, 0, 1.0, 4096));
+        v.env.trigger(1.0);
+
+        let stretchers = StretchEnginePool::new();
+        let mut out_l = [0.0f32; BLOCK_FRAMES];
+        let mut out_r = [0.0f32; BLOCK_FRAMES];
+        let rendered =
+            render_voice_slot_into(v, 0, &bank, &stretchers, &mut out_l, &mut out_r, 1.0, 1.0);
+        if rendered || v.start_delay_samples != 7 {
+            let delay = v.start_delay_samples;
+            streamer.stop();
+            return Err(format!(
+                "underrun consumed delay: rendered={rendered} delay={delay}"
+            ));
+        }
+
+        streamer.start(false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while streamer.available_frames() < BLOCK_FRAMES {
+            if std::time::Instant::now() >= deadline {
+                streamer.stop();
+                return Err("streamer did not prefetch frames".to_string());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        out_l.fill(0.0);
+        out_r.fill(0.0);
+        let rendered =
+            render_voice_slot_into(v, 0, &bank, &stretchers, &mut out_l, &mut out_r, 1.0, 1.0);
+        let delay_after = v.start_delay_samples;
+        let prefix_silent = out_l[..7].iter().all(|s| s.abs() < 1e-6);
+        let delayed_audio = out_l[7].abs() > 1e-4;
+        streamer.stop();
+        if !rendered || delay_after != 0 || !prefix_silent || !delayed_audio {
+            return Err(format!(
+                "delay after frames invalid: rendered={rendered} delay={delay_after} prefix_silent={prefix_silent} delayed_audio={delayed_audio} out7={}",
+                out_l[7]
             ));
         }
         Ok(())

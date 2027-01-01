@@ -119,6 +119,26 @@ impl SvfFilter {
         self.resonance
     }
 
+    #[inline]
+    pub const fn sample_rate(&self) -> f32 {
+        self.sample_rate
+    }
+
+    /// Update the filter sample rate and recompute coefficients when it changes.
+    pub fn set_sample_rate(&mut self, sample_rate: f32) {
+        let sr = if sample_rate >= 1000.0 && sample_rate.is_finite() {
+            sample_rate
+        } else {
+            SAMPLE_RATE_F32
+        };
+        if sr != self.sample_rate {
+            self.sample_rate = sr;
+            let max_nyq = (self.sample_rate * 0.49).min(SVF_MAX_FREQ_HZ);
+            self.cutoff_hz = clamp_f32(self.cutoff_hz, SVF_MIN_FREQ_HZ, max_nyq);
+            self.update_coeffs();
+        }
+    }
+
     /// Clear internal integrator states (`ic1eq`, `ic2eq`) to `+0.0`.
     #[inline]
     pub fn reset(&mut self) {

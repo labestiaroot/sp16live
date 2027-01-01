@@ -129,6 +129,13 @@ if [ "${#POSITIONAL[@]}" -gt 2 ]; then
   exit 2
 fi
 
+case "${VERSION}" in
+  *$'\n'*|*$'\r'*)
+    echo "package-bundle: --version must not contain newline or carriage-return characters" >&2
+    exit 2
+    ;;
+esac
+
 if [ -z "${BINARY_PATH}" ]; then
   TARGET_BASE="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
   BINARY_PATH="${TARGET_BASE}/armv7-unknown-linux-gnueabihf/release/sp16live"
@@ -203,6 +210,8 @@ import sys
 src = pathlib.Path(sys.argv[1])
 dst = pathlib.Path(sys.argv[2])
 ver = sys.argv[3]
+if "\n" in ver or "\r" in ver:
+    raise SystemExit("package-bundle: --version must not contain newline or carriage-return characters")
 text = src.read_text(encoding="utf-8")
 if re.search(r"^version=.*$", text, flags=re.MULTILINE):
     text = re.sub(r"^version=.*$", f"version={ver}", text, count=1, flags=re.MULTILINE)

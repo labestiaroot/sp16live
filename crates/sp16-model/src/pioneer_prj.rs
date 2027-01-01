@@ -1099,25 +1099,95 @@ fn encode_stock_steps_zlib(records: &[StockStepRecord]) -> Vec<u8> {
     zlib_compress(&raw)
 }
 
-fn decode_stock_steps_zlib(
+fn map_zlib_budget_error(
+    err: ZlibZipError,
+    remaining_before: usize,
+    total_limit: usize,
+) -> PrjError {
+    match err {
+        ZlibZipError::InflateCapExceeded { actual, .. } => PrjError::InflateCapExceeded {
+            limit: total_limit,
+            actual: total_limit
+                .saturating_sub(remaining_before)
+                .saturating_add(actual),
+        },
+        other => PrjError::from(other),
+    }
+}
+
+fn decompress_zlib_with_budget(
     blob: &[u8],
-    version_no: i32,
-    max_inflate: usize,
-) -> Result<Vec<StockStepRecord>, PrjError> {
-    let layout = StepLayout::for_version(version_no);
-    let cap = (layout.blob_bytes().saturating_mul(2)).min(max_inflate);
+    vltrgzip: bool,
+    remaining_inflate_budget: &mut usize,
+    total_limit: usize,
+) -> Result<Vec<u8>, PrjError> {
+    let before = *remaining_inflate_budget;
+    let result = if vltrgzip {
+        zlib_decompress_vltrgzip(blob, before)
+    } else {
+        zlib_decompress(blob, before)
+    };
+    let inflated = result.map_err(|err| map_zlib_budget_error(err, before, total_limit))?;
+    if inflated.len() > before {
+        return Err(PrjError::InflateCapExceeded {
+            limit: total_limit,
+            actual: total_limit
+                .saturating_sub(before)
+                .saturating_add(inflated.len()),
+        });
+    }
+    *remaining_inflate_budget = before - inflated.len();
+    Ok(inflated)
+}
+
+fn inflate_stock_blob_with_budget(
+    blob: &[u8],
+    max_output: usize,
+    remaining_inflate_budget: &mut usize,
+    total_limit: usize,
+) -> Result<Vec<u8>, PrjError> {
+    let before = *remaining_inflate_budget;
+    let cap = max_output.min(before);
     let inflated = if looks_like_raw_zlib(blob) {
-        zlib_decompress(blob, cap)?
+        zlib_decompress(blob, cap).map_err(|err| map_zlib_budget_error(err, before, total_limit))?
     } else if looks_like_vltrgzip(blob) {
-        zlib_decompress_vltrgzip(blob, cap)?
+        zlib_decompress_vltrgzip(blob, cap)
+            .map_err(|err| map_zlib_budget_error(err, before, total_limit))?
     } else if blob.len() <= cap {
         blob.to_vec()
     } else {
         return Err(PrjError::InflateCapExceeded {
-            limit: cap,
-            actual: blob.len(),
+            limit: total_limit,
+            actual: total_limit
+                .saturating_sub(before)
+                .saturating_add(blob.len()),
         });
     };
+    if inflated.len() > before {
+        return Err(PrjError::InflateCapExceeded {
+            limit: total_limit,
+            actual: total_limit
+                .saturating_sub(before)
+                .saturating_add(inflated.len()),
+        });
+    }
+    *remaining_inflate_budget = before - inflated.len();
+    Ok(inflated)
+}
+
+fn decode_stock_steps_zlib(
+    blob: &[u8],
+    version_no: i32,
+    remaining_inflate_budget: &mut usize,
+    total_limit: usize,
+) -> Result<Vec<StockStepRecord>, PrjError> {
+    let layout = StepLayout::for_version(version_no);
+    let inflated = inflate_stock_blob_with_budget(
+        blob,
+        layout.blob_bytes().saturating_mul(2),
+        remaining_inflate_budget,
+        total_limit,
+    )?;
 
     let total = STOCK_TRACK_COUNT * STOCK_STEP_COUNT;
     let mut records = vec![StockStepRecord::empty(); total];
@@ -1183,21 +1253,15 @@ fn encode_stock_sections_zlib(arranger: &ArrangerState) -> Vec<u8> {
 fn decode_stock_sections_zlib(
     blob: &[u8],
     declared_len: usize,
-    max_inflate: usize,
+    remaining_inflate_budget: &mut usize,
+    total_limit: usize,
 ) -> Result<Vec<ArrangerSection>, PrjError> {
-    let cap = (STOCK_SECTIONS_BYTES * 4).min(max_inflate);
-    let inflated = if looks_like_raw_zlib(blob) {
-        zlib_decompress(blob, cap)?
-    } else if looks_like_vltrgzip(blob) {
-        zlib_decompress_vltrgzip(blob, cap)?
-    } else if blob.len() <= cap {
-        blob.to_vec()
-    } else {
-        return Err(PrjError::InflateCapExceeded {
-            limit: cap,
-            actual: blob.len(),
-        });
-    };
+    let inflated = inflate_stock_blob_with_budget(
+        blob,
+        STOCK_SECTIONS_BYTES.saturating_mul(4),
+        remaining_inflate_budget,
+        total_limit,
+    )?;
     let count = declared_len
         .min(MAX_ARRANGER_SECTIONS)
         .min(inflated.len() / 8);
@@ -1982,7 +2046,8 @@ fn model_to_value_tree_with_options(
 
 fn value_tree_to_model(
     root: &ValueTreeNode,
-    max_inflate_bytes: usize,
+    remaining_inflate_budget: &mut usize,
+    total_limit: usize,
 ) -> Result<AppModel, PrjError> {
     if !matches!(
         root.tag.as_str(),
@@ -2091,7 +2156,12 @@ fn value_tree_to_model(
                 .map(|v| v.clamp(0, STOCK_SECTION_COUNT as i64) as usize)
                 .unwrap_or(0);
             if let Some(blob) = child_node.prop("Sections").and_then(VtVar::as_binary) {
-                let sections = decode_stock_sections_zlib(blob, declared_len, max_inflate_bytes)?;
+                let sections = decode_stock_sections_zlib(
+                    blob,
+                    declared_len,
+                    remaining_inflate_budget,
+                    total_limit,
+                )?;
                 let mut arr = ArrangerState::new();
                 arr.sections = sections;
                 arr.playing_song = root
@@ -2234,7 +2304,8 @@ fn value_tree_to_model(
                 pat_idx as u8,
                 rack,
                 version_no,
-                max_inflate_bytes,
+                remaining_inflate_budget,
+                total_limit,
             )?;
         }
     }
@@ -2269,7 +2340,8 @@ fn parse_stock_scene_pattern_node(
     pat_idx: u8,
     rack: &mut RackModel,
     version_no: i32,
-    max_inflate_bytes: usize,
+    remaining_inflate_budget: &mut usize,
+    total_limit: usize,
 ) -> Result<(), PrjError> {
     let length_prop = node
         .prop("Length")
@@ -2317,7 +2389,12 @@ fn parse_stock_scene_pattern_node(
         }
         return Ok(());
     };
-    let records = decode_stock_steps_zlib(steps_blob, version_no, max_inflate_bytes)?;
+    let records = decode_stock_steps_zlib(
+        steps_blob,
+        version_no,
+        remaining_inflate_budget,
+        total_limit,
+    )?;
 
     for (t_idx, trk) in rack.tracks.iter_mut().enumerate() {
         let mut pat = TrackPatternData::new();
@@ -2894,15 +2971,24 @@ pub fn decode_pioneer_binary_prj(
             actual: bytes.len(),
         });
     }
+    let mut remaining_inflate_budget = limit;
+    decode_pioneer_binary_prj_with_budget(bytes, &mut remaining_inflate_budget, limit)
+}
+
+fn decode_pioneer_binary_prj_with_budget(
+    bytes: &[u8],
+    remaining_inflate_budget: &mut usize,
+    total_limit: usize,
+) -> Result<AppModel, PrjError> {
     let raw_vt = if bytes.starts_with(VLTRGZIP_MAGIC) {
-        zlib_decompress_vltrgzip(bytes, limit)?
+        decompress_zlib_with_budget(bytes, true, remaining_inflate_budget, total_limit)?
     } else if looks_like_raw_zlib(bytes) {
-        zlib_decompress(bytes, limit)?
+        decompress_zlib_with_budget(bytes, false, remaining_inflate_budget, total_limit)?
     } else {
         bytes.to_vec()
     };
     let root = decode_value_tree(&raw_vt, ValueTreeLimits::default())?;
-    let mut model = value_tree_to_model(&root, limit)?;
+    let mut model = value_tree_to_model(&root, remaining_inflate_budget, total_limit)?;
     model.set_source_prj_bytes(Some(bytes.to_vec()));
     Ok(model)
 }
@@ -2995,6 +3081,7 @@ pub fn export_pioneer_tpkg_zip(
                 if !is_safe_prj_rel_path(rel) || url_rewrite.contains_key(rel) {
                     continue;
                 }
+                validate_sample_rel_components_no_symlinks(root, rel)?;
                 let src_path = root.join(rel);
                 if let Ok(meta) = fs::symlink_metadata(&src_path) {
                     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -3121,6 +3208,7 @@ pub fn export_pioneer_sp16_zip(
                 if !seen.insert(lower) {
                     continue;
                 }
+                validate_sample_rel_components_no_symlinks(root, rel)?;
                 let src_path = root.join(rel);
                 if let Ok(meta) = fs::symlink_metadata(&src_path) {
                     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -3181,6 +3269,19 @@ pub fn decode_pioneer_package_bytes(
         })
         .ok_or(PrjError::InvalidHeader)?;
 
+    let mut remaining_inflate_budget = limit;
+    for entry in &entries {
+        let entry_len = entry.data.len();
+        let consumed = limit.saturating_sub(remaining_inflate_budget);
+        if entry_len > remaining_inflate_budget {
+            return Err(PrjError::InflateCapExceeded {
+                limit,
+                actual: consumed.saturating_add(entry_len),
+            });
+        }
+        remaining_inflate_budget -= entry_len;
+    }
+
     let mut is_scene_package = false;
     let mut warnings = Vec::new();
     let mut extracted_samples: Vec<(String, Vec<u8>)> = Vec::new();
@@ -3189,9 +3290,19 @@ pub fn decode_pioneer_package_bytes(
     for entry in &entries {
         if entry.name.eq_ignore_ascii_case(STOCK_SCENE_PACK_ID_ENTRY) {
             let spid_raw = if entry.data.starts_with(VLTRGZIP_MAGIC) {
-                zlib_decompress_vltrgzip(&entry.data, limit)?
+                decompress_zlib_with_budget(
+                    &entry.data,
+                    true,
+                    &mut remaining_inflate_budget,
+                    limit,
+                )?
             } else if looks_like_raw_zlib(&entry.data) {
-                zlib_decompress(&entry.data, limit)?
+                decompress_zlib_with_budget(
+                    &entry.data,
+                    false,
+                    &mut remaining_inflate_budget,
+                    limit,
+                )?
             } else {
                 entry.data.clone()
             };
@@ -3210,14 +3321,22 @@ pub fn decode_pioneer_package_bytes(
     }
 
     let model = if looks_like_vltrgzip(&prj_entry.data) || looks_like_raw_zlib(&prj_entry.data) {
-        decode_pioneer_binary_prj(&prj_entry.data, limit)?
+        decode_pioneer_binary_prj_with_budget(
+            &prj_entry.data,
+            &mut remaining_inflate_budget,
+            limit,
+        )?
     } else if prj_entry.data.starts_with(PRJ_HEADER_MAGIC.as_bytes()) {
         let text = core::str::from_utf8(&prj_entry.data).map_err(|_| PrjError::InvalidUtf8)?;
         let mut m = parse_legacy_prj_text_only(text)?;
         m.set_source_prj_bytes(Some(prj_entry.data.clone()));
         m
     } else {
-        decode_pioneer_binary_prj(&prj_entry.data, limit)?
+        decode_pioneer_binary_prj_with_budget(
+            &prj_entry.data,
+            &mut remaining_inflate_budget,
+            limit,
+        )?
     };
 
     if is_scene_package {
@@ -4089,6 +4208,23 @@ fn is_safe_prj_rel_path(rel: &str) -> bool {
     true
 }
 
+fn validate_sample_rel_components_no_symlinks(root: &Path, rel: &str) -> Result<(), PrjError> {
+    let mut current = root.to_path_buf();
+    for seg in rel.split('/') {
+        current.push(seg);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(PrjError::PathTraversal);
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(PrjError::from(err)),
+        }
+    }
+    Ok(())
+}
+
 fn validate_samples_dir_no_symlinks(dir: &Path) -> Result<(), PrjError> {
     let entries = fs::read_dir(dir)?;
     for entry_res in entries {
@@ -4566,7 +4702,9 @@ mod tests {
 
         for version_no in [1, 2, 3] {
             let blob = make_blob(version_no);
-            let decoded = decode_stock_steps_zlib(&blob, version_no, PRJ_MAX_INFLATE_BYTES);
+            let mut remaining = PRJ_MAX_INFLATE_BYTES;
+            let decoded =
+                decode_stock_steps_zlib(&blob, version_no, &mut remaining, PRJ_MAX_INFLATE_BYTES);
             assert!(decoded.is_ok(), "version {version_no} decode failed");
             if let Ok(recs) = decoded {
                 let rec = &recs[2 * STOCK_STEP_COUNT + 5];
@@ -4788,9 +4926,16 @@ mod tests {
         let records = vec![StockStepRecord::empty(); STOCK_TRACK_COUNT * STOCK_STEP_COUNT];
         node.set_prop("Steps", VtVar::Binary(encode_stock_steps_zlib(&records)));
         let mut rack = RackModel::new(0);
-        assert!(
-            parse_stock_scene_pattern_node(&node, 0, &mut rack, 3, PRJ_MAX_INFLATE_BYTES).is_ok()
-        );
+        let mut remaining = PRJ_MAX_INFLATE_BYTES;
+        assert!(parse_stock_scene_pattern_node(
+            &node,
+            0,
+            &mut rack,
+            3,
+            &mut remaining,
+            PRJ_MAX_INFLATE_BYTES,
+        )
+        .is_ok());
         for trk in &rack.tracks {
             assert_eq!(trk.pattern_length, 24);
             let pat = trk.pattern(0);
@@ -4872,6 +5017,122 @@ mod tests {
             Some(PrjError::PathTraversal)
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_rejects_intermediate_symlink_sample_directories() {
+        let dir = temp_prj_dir("intermediate_symlink");
+        assert!(fs::create_dir_all(dir.join("real")).is_ok());
+        assert!(fs::write(dir.join("real/kick.wav"), b"RIFF-test").is_ok());
+        let link = dir.join("link");
+        assert!(std::os::unix::fs::symlink(dir.join("real"), &link).is_ok());
+        let mut model = AppModel::new();
+        model.dispatch(Command::SetTrackSample {
+            rack: RackId::ZERO,
+            track: TrackId::ZERO,
+            sample_id: Some("link/kick.wav".to_owned()),
+        });
+        let tpkg_out = dir.join("out.tpkg");
+        assert!(matches!(
+            export_pioneer_tpkg_zip(&model, &tpkg_out, Some(&dir), None),
+            Err(PrjError::PathTraversal)
+        ));
+        let sp16_out = dir.join("out.sp16");
+        assert!(matches!(
+            export_pioneer_sp16_zip(&model, &sp16_out, Some(&dir)),
+            Err(PrjError::PathTraversal)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_step_and_section_blobs_share_cumulative_inflate_budget() {
+        let mut remaining_steps = 10usize;
+        let first_steps = [0u8; 6];
+        assert!(decode_stock_steps_zlib(
+            &first_steps,
+            3,
+            &mut remaining_steps,
+            PRJ_MAX_INFLATE_BYTES
+        )
+        .is_ok());
+        assert_eq!(remaining_steps, 4);
+        let second_steps = [0u8; 5];
+        assert!(matches!(
+            decode_stock_steps_zlib(
+                &second_steps,
+                3,
+                &mut remaining_steps,
+                PRJ_MAX_INFLATE_BYTES
+            ),
+            Err(PrjError::InflateCapExceeded { .. })
+        ));
+
+        let mut remaining_sections = 12usize;
+        let first_sections = [0u8; 8];
+        assert!(decode_stock_sections_zlib(
+            &first_sections,
+            1,
+            &mut remaining_sections,
+            PRJ_MAX_INFLATE_BYTES
+        )
+        .is_ok());
+        assert_eq!(remaining_sections, 4);
+        let second_sections = [0u8; 8];
+        assert!(matches!(
+            decode_stock_sections_zlib(
+                &second_sections,
+                1,
+                &mut remaining_sections,
+                PRJ_MAX_INFLATE_BYTES
+            ),
+            Err(PrjError::InflateCapExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn package_decode_enforces_cumulative_budget_across_entries_spid_and_prj() {
+        let dir = temp_prj_dir("cumulative_budget");
+        assert!(fs::create_dir_all(&dir).is_ok());
+        let mut model = AppModel::new();
+        model.dispatch(Command::ToggleStep {
+            rack: RackId::ZERO,
+            track: TrackId::ZERO,
+            pattern: 0,
+            step: 0,
+        });
+        let scn_path = dir.join("Scene01.scn");
+        assert!(export_pioneer_tpkg_zip(&model, &scn_path, None, Some(0)).is_ok());
+        let Ok(raw) = fs::read(&scn_path) else {
+            return;
+        };
+        let Ok(entries) = read_zip(
+            &raw,
+            ZipLimits {
+                max_entries: DEFAULT_MAX_ZIP_ENTRIES,
+                max_total_uncompressed: PRJ_MAX_INFLATE_BYTES,
+            },
+        ) else {
+            return;
+        };
+        let entry_total: usize = entries.iter().map(|e| e.data.len()).sum();
+        let Some(spid) = entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(STOCK_SCENE_PACK_ID_ENTRY))
+        else {
+            return;
+        };
+        let Ok(spid_raw) = zlib_decompress_vltrgzip(&spid.data, PRJ_MAX_INFLATE_BYTES) else {
+            return;
+        };
+        let limit = entry_total.saturating_add(spid_raw.len()).saturating_add(1);
+        assert!(matches!(
+            decode_pioneer_package_bytes(&raw, limit),
+            Err(PrjError::InflateCapExceeded { .. })
+        ));
+        assert!(decode_pioneer_package_bytes(&raw, PRJ_MAX_INFLATE_BYTES).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 }

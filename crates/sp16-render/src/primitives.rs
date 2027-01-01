@@ -1688,7 +1688,7 @@ impl RgbaFramebuffer {
     /// `cx`/`cy` may be normalized (`0.0..=1.0`) or absolute pixels; `touched` enables the
     /// trail ring around the puck.
     pub fn draw_xy_pad(&mut self, rect: RectI16, cx: f32, cy: f32, touched: bool) {
-        if rect.is_empty() {
+        if rect.is_empty() || rect.w < 8 || rect.h < 8 {
             return;
         }
         let surface = ColorRgba8::rgb(0x13, 0x16, 0x1B);
@@ -1943,6 +1943,18 @@ mod tests {
 
         fb.draw_footer_enum_slider(RectI16::new(10, 162, 90, 8), active, track);
         assert_eq!(fb.pixel_at(55, 166), Some([42, 48, 59, 255]));
+    }
+
+    #[test]
+    fn c38_draw_xy_pad_small_rects_return_safely() {
+        let mut fb = RgbaFramebuffer::new(16, 16);
+        let bg = ColorRgba8::rgb(1, 2, 3);
+        fb.fill_rect(fb.bounds(), bg);
+        fb.draw_xy_pad(RectI16::new(0, 0, 1, 1), 0.5, 0.5, true);
+        fb.draw_xy_pad(RectI16::new(0, 0, 7, 16), 0.0, 1.0, false);
+        fb.draw_xy_pad(RectI16::new(0, 0, 16, 7), 0.5, 0.5, true);
+        assert_eq!(fb.pixel_at(0, 0), Some([1, 2, 3, 255]));
+        fb.draw_xy_pad(RectI16::new(0, 0, 8, 8), 0.5, 0.5, true);
     }
 
     #[test]

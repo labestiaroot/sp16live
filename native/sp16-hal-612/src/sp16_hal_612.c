@@ -90,8 +90,7 @@ static volatile sig_atomic_t g_crash_panel_spi_fd = -1;
 static volatile sig_atomic_t g_crash_panel_xready2_fd = -1;
 static volatile sig_atomic_t g_crash_drm_card_fd = -1;
 static volatile sig_atomic_t g_crash_phase = 0;
-static volatile sig_atomic_t g_shutdown_requested = 0;
-static volatile sig_atomic_t g_shutdown_signal = 0;
+static volatile sig_atomic_t g_shutdown_state = 0;
 static atomic_flag g_crash_entered = ATOMIC_FLAG_INIT;
 static uint8_t g_crash_hard_mute_frame[SP16_HAL_PANEL_FRAME_BYTES];
 static unsigned char g_crash_altstack[SP16_CRASH_ALTSTACK_BYTES];
@@ -1327,15 +1326,14 @@ static void sp16_crash_signal_handler(int sig, siginfo_t *info, void *ucontext)
 
 static void sp16_shutdown_signal_handler(int sig)
 {
-    g_shutdown_signal = (sig_atomic_t)sig;
-    g_shutdown_requested = 1;
+    g_shutdown_state = (sig_atomic_t)sig;
 }
 #endif
 
 bool sp16_hal_shutdown_requested(void)
 {
 #if defined(__linux__)
-    return g_shutdown_requested != 0;
+    return g_shutdown_state != 0;
 #else
     return false;
 #endif
@@ -1344,7 +1342,7 @@ bool sp16_hal_shutdown_requested(void)
 int32_t sp16_hal_shutdown_signal(void)
 {
 #if defined(__linux__)
-    return (int32_t)g_shutdown_signal;
+    return (int32_t)g_shutdown_state;
 #else
     return 0;
 #endif
@@ -1353,8 +1351,7 @@ int32_t sp16_hal_shutdown_signal(void)
 void sp16_hal_shutdown_clear(void)
 {
 #if defined(__linux__)
-    g_shutdown_requested = 0;
-    g_shutdown_signal = 0;
+    g_shutdown_state = 0;
 #endif
 }
 
@@ -1387,8 +1384,7 @@ sp16_hal_status_t sp16_hal_crash_guard_install(void)
 #if defined(__linux__)
     sp16_hal_crash_guard_build_hard_mute_frame(g_crash_hard_mute_frame, true);
     atomic_flag_clear_explicit(&g_crash_entered, memory_order_release);
-    g_shutdown_requested = 0;
-    g_shutdown_signal = 0;
+    g_shutdown_state = 0;
 
     if (sp16_hal_crash_guard_install_thread_altstack(
             g_crash_altstack,

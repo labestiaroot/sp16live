@@ -348,39 +348,110 @@ sync
 "
   ssh "${SSH_OPTS[@]}" "${TARGET}" "${REMOTE_VERIFY_CMD}"
 
-  if [ -d "${BUNDLE_DIR}/lib" ]; then
-    ssh "${SSH_OPTS[@]}" "${TARGET}" "set -eu
-      if [ -f '${REMOTE_DIR}/lib.stage.tmp/ld-linux-armhf.so.3' ]; then
-        chmod 0755 '${REMOTE_DIR}/lib.stage.tmp/ld-linux-armhf.so.3'
-      fi
-      if [ -d '${REMOTE_DIR}/lib' ]; then
-        mv '${REMOTE_DIR}/lib' '${REMOTE_DIR}/lib.prev.tmp'
-      fi
-      mv '${REMOTE_DIR}/lib.stage.tmp' '${REMOTE_DIR}/lib'
-      rm -rf '${REMOTE_DIR}/lib.prev.tmp'
-    "
-  fi
-
-  REMOTE_COMMIT_CMD="set -eu"
-  for rel in "${BUNDLE_STAGE_FILES[@]}"; do
+  # Atomic live commit: staged files were already SHA-256 verified above.
+  # Swap lib/ and all top-level .tmp files in one remote session, keep
+  # lib.prev.tmp (and per-file .prev.tmp backups) until every move AND the final
+  # `sha256sum -c SHA256SUMS.txt` succeed; roll back on any failure.
+  REMOTE_COMMIT_CMD="set -u
+cd '${REMOTE_DIR}'
+lib_swapped=0
+lib_had_prev=0"
+  for idx in "${!BUNDLE_STAGE_FILES[@]}"; do
     REMOTE_COMMIT_CMD="${REMOTE_COMMIT_CMD}
-    mv -f '${REMOTE_DIR}/${rel}.tmp' '${REMOTE_DIR}/${rel}'"
+prev_${idx}=0
+moved_${idx}=0"
+  done
+  REMOTE_COMMIT_CMD="${REMOTE_COMMIT_CMD}
+rollback_commit() {"
+  if [ -d "${BUNDLE_DIR}/lib" ]; then
+    REMOTE_COMMIT_CMD="${REMOTE_COMMIT_CMD}
+  if [ \"\$lib_swapped\" = 1 ]; then
+    rm -rf '${REMOTE_DIR}/lib'
+  fi
+  if [ \"\$lib_had_prev\" = 1 ] && [ -d '${REMOTE_DIR}/lib.prev.tmp' ]; then
+    mv '${REMOTE_DIR}/lib.prev.tmp' '${REMOTE_DIR}/lib'
+  fi
+  rm -rf '${REMOTE_DIR}/lib.stage.tmp'"
+  fi
+  for idx in "${!BUNDLE_STAGE_FILES[@]}"; do
+    rel="${BUNDLE_STAGE_FILES[$idx]}"
+    REMOTE_COMMIT_CMD="${REMOTE_COMMIT_CMD}
+  if [ \"\${prev_${idx}}\" = 1 ] && [ -e '${REMOTE_DIR}/${rel}.prev.tmp' ]; then
+    mv -f '${REMOTE_DIR}/${rel}.prev.tmp' '${REMOTE_DIR}/${rel}'
+  elif [ \"\${moved_${idx}}\" = 1 ]; then
+    rm -f '${REMOTE_DIR}/${rel}'
+  fi
+  rm -f '${REMOTE_DIR}/${rel}.tmp'"
+  done
+  REMOTE_COMMIT_CMD="${REMOTE_COMMIT_CMD}
+  sync
+  exit 1
+}
+fail_commit() {
+  echo \"deploy-sp16-ssh: ERROR: \$1\" >&2
+  rollback_commit
+}"
+  if [ -d "${BUNDLE_DIR}/lib" ]; then
+    REMOTE_COMMIT_CMD="${REMOTE_COMMIT_CMD}
+if [ -f '${REMOTE_DIR}/lib.stage.tmp/ld-linux-armhf.so.3' ]; then
+  if ! chmod 0755 '${REMOTE_DIR}/lib.stage.tmp/ld-linux-armhf.so.3'; then
+    fail_commit 'failed to chmod staged lib/ld-linux-armhf.so.3'
+  fi
+fi
+if [ -d '${REMOTE_DIR}/lib' ]; then
+  if ! mv '${REMOTE_DIR}/lib' '${REMOTE_DIR}/lib.prev.tmp'; then
+    fail_commit 'failed to preserve existing live lib/'
+  fi
+  lib_had_prev=1
+fi
+if ! mv '${REMOTE_DIR}/lib.stage.tmp' '${REMOTE_DIR}/lib'; then
+  fail_commit 'failed to swap staged lib/ into live lib/'
+fi
+lib_swapped=1"
+  fi
+  for idx in "${!BUNDLE_STAGE_FILES[@]}"; do
+    rel="${BUNDLE_STAGE_FILES[$idx]}"
+    REMOTE_COMMIT_CMD="${REMOTE_COMMIT_CMD}
+if [ -e '${REMOTE_DIR}/${rel}' ] || [ -L '${REMOTE_DIR}/${rel}' ]; then
+  if ! mv -f '${REMOTE_DIR}/${rel}' '${REMOTE_DIR}/${rel}.prev.tmp'; then
+    fail_commit 'failed to preserve existing ${rel}'
+  fi
+  prev_${idx}=1
+else
+  prev_${idx}=0
+fi
+if ! mv -f '${REMOTE_DIR}/${rel}.tmp' '${REMOTE_DIR}/${rel}'; then
+  fail_commit 'failed to commit staged ${rel}'
+fi
+moved_${idx}=1"
     case "${rel}" in
       launch.sh|bin/sp16live)
         REMOTE_COMMIT_CMD="${REMOTE_COMMIT_CMD}
-    chmod 0755 '${REMOTE_DIR}/${rel}'"
+if ! chmod 0755 '${REMOTE_DIR}/${rel}'; then
+  fail_commit 'failed to chmod committed ${rel}'
+fi"
         ;;
     esac
   done
   REMOTE_COMMIT_CMD="${REMOTE_COMMIT_CMD}
-    sync
-    cd '${REMOTE_DIR}'
-    if command -v sha256sum >/dev/null 2>&1; then
-      sha256sum -c SHA256SUMS.txt
-    else
-      echo 'deploy-sp16-ssh: ERROR: remote sha256sum not found; refusing unverified deploy' >&2
-      exit 1
-    fi"
+sync
+if command -v sha256sum >/dev/null 2>&1; then
+  if ! (cd '${REMOTE_DIR}' && sha256sum -c SHA256SUMS.txt); then
+    fail_commit 'final SHA-256 verification failed after commit; live app rolled back'
+  fi
+else
+  fail_commit 'remote sha256sum not found; refusing unverified deploy'
+fi"
+  if [ -d "${BUNDLE_DIR}/lib" ]; then
+    REMOTE_COMMIT_CMD="${REMOTE_COMMIT_CMD}
+rm -rf '${REMOTE_DIR}/lib.prev.tmp'"
+  fi
+  for rel in "${BUNDLE_STAGE_FILES[@]}"; do
+    REMOTE_COMMIT_CMD="${REMOTE_COMMIT_CMD}
+rm -f '${REMOTE_DIR}/${rel}.prev.tmp'"
+  done
+  REMOTE_COMMIT_CMD="${REMOTE_COMMIT_CMD}
+sync"
   ssh "${SSH_OPTS[@]}" "${TARGET}" "${REMOTE_COMMIT_CMD}"
 else
   echo "deploy-sp16-ssh: staging ELF ${BINARY_PATH} -> ${TARGET}:${REMOTE_DIR}/bin/sp16live"

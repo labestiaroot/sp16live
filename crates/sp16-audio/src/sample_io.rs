@@ -1682,8 +1682,8 @@ impl WavFileWriter {
                     }
                 }
             }
+            self.frames_written = self.frames_written.saturating_add(1);
         }
-        self.frames_written = self.frames_written.saturating_add(frames as u64);
         Ok(frames)
     }
 
@@ -1883,6 +1883,29 @@ mod tests {
         );
         // 10 * 44100 / 48000 = 9.1875 -> rounded 9.
         assert_eq!(checked_resampled_frame_count(10, 48_000, 44_100), Some(9));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wav_writer_tracks_frames_incrementally_on_mid_block_io_error() -> Result<(), String> {
+        let full = Path::new("/dev/full");
+        if !full.exists() {
+            return Ok(());
+        }
+        let mut writer = WavFileWriter::create(full, SAMPLE_RATE_HZ, WavBitDepth::Float32)
+            .map_err(|e| format!("create /dev/full writer: {e:?}"))?;
+        let left = vec![0.25f32; 4096];
+        let right = vec![-0.25f32; 4096];
+        if writer.write_stereo_block(&left, &right).is_ok() {
+            return Err("expected mid-block ENOSPC on /dev/full".to_string());
+        }
+        let frames = writer.frames_written();
+        if frames == 0 || frames >= 4096 {
+            return Err(format!(
+                "expected partial incremental frame count, got {frames}"
+            ));
+        }
+        Ok(())
     }
 
     #[test]

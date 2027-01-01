@@ -931,9 +931,10 @@ impl AtomicFs {
         model: &mut AppModel,
         bundle_path: &Path,
     ) -> Result<BundleManifest, BundleError> {
+        let saved_state_id = model.undo_log().state_id();
         let (manifest, manifest_sha) =
             self.save_bundle_with_fault_inner(model, bundle_path, FaultHook::None)?;
-        model.mark_saved_at(bundle_path, manifest_sha);
+        model.mark_saved_bundle_at(bundle_path, manifest_sha, saved_state_id);
         Ok(manifest)
     }
 
@@ -1855,6 +1856,9 @@ fn read_regular_file_capped(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Bu
     }
 
     let file = open_readonly_no_follow_checked(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(BundleError::NotARegularFile);
+    }
     let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
     file.take((max_bytes as u64) + 1).read_to_end(&mut buf)?;
     if buf.len() > max_bytes {
@@ -3898,7 +3902,9 @@ fn decode_xy_fx_cbor(val: &CborValue) -> Result<XyFxParams, BundleError> {
         match key {
             "mode" => {
                 if let Some(n) = v.as_u64() {
-                    if let Some(m) = sp16_core::XyFxMode::from_u8(n as u8) {
+                    let mode_u8 = u8::try_from(n)
+                        .map_err(|_| BundleError::InvalidFieldValue("xy_fx.mode"))?;
+                    if let Some(m) = sp16_core::XyFxMode::from_u8(mode_u8) {
                         out.mode = m;
                     }
                 }
@@ -3950,7 +3956,8 @@ fn decode_xy_fx_cbor(val: &CborValue) -> Result<XyFxParams, BundleError> {
             }
             "track_mask" => {
                 if let Some(n) = v.as_u64() {
-                    out.track_mask = n as u16;
+                    out.track_mask = u16::try_from(n)
+                        .map_err(|_| BundleError::InvalidFieldValue("xy_fx.track_mask"))?;
                 }
             }
             _ => {}
@@ -5883,13 +5890,16 @@ fn decode_track_cbor(expected_idx: usize, val: &CborValue) -> Result<TrackModel,
                     .map_get_text("random_seed_count")
                     .and_then(CborValue::as_u64)
                 {
-                    lfo.random_seed_count = u as u8;
+                    lfo.random_seed_count = u8::try_from(u).map_err(|_| {
+                        BundleError::InvalidFieldValue("track.lfo.random_seed_count")
+                    })?;
                 }
                 if let Some(b) = v.map_get_text("bypass").and_then(CborValue::as_bool) {
                     lfo.bypass = b;
                 }
                 if let Some(u) = v.map_get_text("sync_table").and_then(CborValue::as_u64) {
-                    lfo.sync_table = u as u8;
+                    lfo.sync_table = u8::try_from(u)
+                        .map_err(|_| BundleError::InvalidFieldValue("track.lfo.sync_table"))?;
                 }
                 base.lfo = lfo.sanitized();
             }
@@ -5996,7 +6006,8 @@ fn decode_track_cbor(expected_idx: usize, val: &CborValue) -> Result<TrackModel,
             }
             "send_channel" => {
                 if let Some(u) = v.as_u64() {
-                    base.send_channel = u as u8;
+                    base.send_channel = u8::try_from(u)
+                        .map_err(|_| BundleError::InvalidFieldValue("track.send_channel"))?;
                 }
             }
             "plugin_instrument" => {
@@ -6079,29 +6090,40 @@ fn decode_track_cbor(expected_idx: usize, val: &CborValue) -> Result<TrackModel,
                 if let Some(arr) = v.map_get_text("notes").and_then(CborValue::as_array) {
                     for (i, item) in arr.iter().take(4).enumerate() {
                         if let Some(u) = item.as_u64() {
-                            mt.notes[i] = u as u8;
+                            mt.notes[i] = u8::try_from(u).map_err(|_| {
+                                BundleError::InvalidFieldValue("track.midi_track.notes")
+                            })?;
                         }
                     }
                 }
                 if let Some(u) = v.map_get_text("velocity").and_then(CborValue::as_u64) {
-                    mt.velocity = u as u8;
+                    mt.velocity = u8::try_from(u)
+                        .map_err(|_| BundleError::InvalidFieldValue("track.midi_track.velocity"))?;
                 }
                 if let Some(u) = v.map_get_text("note_length").and_then(CborValue::as_u64) {
-                    mt.note_length = u as u8;
+                    mt.note_length = u8::try_from(u).map_err(|_| {
+                        BundleError::InvalidFieldValue("track.midi_track.note_length")
+                    })?;
                 }
                 if let Some(b) = v.map_get_text("note_bypass").and_then(CborValue::as_bool) {
                     mt.note_bypass = b;
                 }
                 if let Some(i) = v.map_get_text("pitch_bend").and_then(CborValue::as_i64) {
-                    mt.pitch_bend = i as i16;
+                    mt.pitch_bend = i16::try_from(i).map_err(|_| {
+                        BundleError::InvalidFieldValue("track.midi_track.pitch_bend")
+                    })?;
                 }
                 if let Some(u) = v.map_get_text("aftertouch").and_then(CborValue::as_u64) {
-                    mt.aftertouch = u as u8;
+                    mt.aftertouch = u8::try_from(u).map_err(|_| {
+                        BundleError::InvalidFieldValue("track.midi_track.aftertouch")
+                    })?;
                 }
                 if let Some(arr) = v.map_get_text("cc_bank2").and_then(CborValue::as_array) {
                     for (i, item) in arr.iter().take(6).enumerate() {
                         if let Some(u) = item.as_u64() {
-                            mt.cc_bank2[i] = u as u8;
+                            mt.cc_bank2[i] = u8::try_from(u).map_err(|_| {
+                                BundleError::InvalidFieldValue("track.midi_track.cc_bank2")
+                            })?;
                         }
                     }
                 }
@@ -9200,5 +9222,130 @@ mod tests {
             Err(BundleError::InvalidFieldValue(_))
         ));
         Ok(())
+    }
+
+    #[test]
+    fn unchecked_cbor_integer_casts_reject_out_of_range_values() {
+        let bad_xy_mode = CborValue::Map(vec![(
+            CborValue::Text("mode".to_owned()),
+            CborValue::Unsigned(256),
+        )]);
+        assert!(matches!(
+            decode_xy_fx_cbor(&bad_xy_mode),
+            Err(BundleError::InvalidFieldValue("xy_fx.mode"))
+        ));
+        let bad_xy_mask = CborValue::Map(vec![(
+            CborValue::Text("track_mask".to_owned()),
+            CborValue::Unsigned(70_000),
+        )]);
+        assert!(matches!(
+            decode_xy_fx_cbor(&bad_xy_mask),
+            Err(BundleError::InvalidFieldValue("xy_fx.track_mask"))
+        ));
+
+        let track_with_field = |key: &str, val: CborValue| -> CborValue {
+            let mut encoded = encode_track_cbor(0, &TrackModel::new(0), 0);
+            if let CborValue::Map(ref mut fields) = encoded {
+                if let Some(pos) = fields.iter().position(|(k, _)| k.as_text() == Some(key)) {
+                    fields[pos].1 = val;
+                } else {
+                    fields.push((CborValue::Text(key.to_owned()), val));
+                }
+            }
+            encoded
+        };
+
+        let bad_lfo_random = track_with_field(
+            "lfo",
+            CborValue::Map(vec![(
+                CborValue::Text("random_seed_count".to_owned()),
+                CborValue::Unsigned(256),
+            )]),
+        );
+        assert!(matches!(
+            decode_track_cbor(0, &bad_lfo_random),
+            Err(BundleError::InvalidFieldValue(
+                "track.lfo.random_seed_count"
+            ))
+        ));
+
+        let bad_lfo_sync = track_with_field(
+            "lfo",
+            CborValue::Map(vec![(
+                CborValue::Text("sync_table".to_owned()),
+                CborValue::Unsigned(256),
+            )]),
+        );
+        assert!(matches!(
+            decode_track_cbor(0, &bad_lfo_sync),
+            Err(BundleError::InvalidFieldValue("track.lfo.sync_table"))
+        ));
+
+        let bad_send_channel = track_with_field("send_channel", CborValue::Unsigned(256));
+        assert!(matches!(
+            decode_track_cbor(0, &bad_send_channel),
+            Err(BundleError::InvalidFieldValue("track.send_channel"))
+        ));
+
+        let midi_cases: Vec<(CborValue, &'static str)> = vec![
+            (
+                CborValue::Map(vec![(
+                    CborValue::Text("notes".to_owned()),
+                    CborValue::Array(vec![CborValue::Unsigned(256)]),
+                )]),
+                "track.midi_track.notes",
+            ),
+            (
+                CborValue::Map(vec![(
+                    CborValue::Text("velocity".to_owned()),
+                    CborValue::Unsigned(256),
+                )]),
+                "track.midi_track.velocity",
+            ),
+            (
+                CborValue::Map(vec![(
+                    CborValue::Text("note_length".to_owned()),
+                    CborValue::Unsigned(256),
+                )]),
+                "track.midi_track.note_length",
+            ),
+            (
+                CborValue::Map(vec![(
+                    CborValue::Text("pitch_bend".to_owned()),
+                    CborValue::from_i64(40_000),
+                )]),
+                "track.midi_track.pitch_bend",
+            ),
+            (
+                CborValue::Map(vec![(
+                    CborValue::Text("aftertouch".to_owned()),
+                    CborValue::Unsigned(256),
+                )]),
+                "track.midi_track.aftertouch",
+            ),
+            (
+                CborValue::Map(vec![(
+                    CborValue::Text("cc_bank2".to_owned()),
+                    CborValue::Array(vec![CborValue::Unsigned(256)]),
+                )]),
+                "track.midi_track.cc_bank2",
+            ),
+        ];
+        for (midi_val, field) in midi_cases {
+            let track = track_with_field("midi_track", midi_val);
+            assert!(matches!(
+                decode_track_cbor(0, &track),
+                Err(BundleError::InvalidFieldValue(name)) if name == field
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_regular_file_capped_rejects_non_regular_after_open_guard() {
+        assert!(matches!(
+            read_regular_file_capped(Path::new("/dev/null"), 64),
+            Err(BundleError::NotARegularFile)
+        ));
     }
 }

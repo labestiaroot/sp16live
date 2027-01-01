@@ -446,6 +446,9 @@ impl PresetStore {
             return Err(PresetError::FileTooLarge);
         }
         let mut file = open_preset_read_no_follow_checked(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(PresetError::SymlinkNotAllowed);
+        }
         let mut buf = Vec::with_capacity((meta.len() as usize).min(65_536));
         let mut chunk = [0u8; 8_192];
         loop {
@@ -617,6 +620,67 @@ fn validate_preset_path(path: &Path) -> Result<(), PresetError> {
                 }
             }
             Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
+
+    validate_preset_no_symlink_ancestors(path)?;
+    Ok(())
+}
+
+fn is_allowed_system_symlink_ancestor(prefix: &Path) -> bool {
+    matches!(
+        prefix.to_str(),
+        Some(
+            "/bin"
+                | "/etc"
+                | "/home"
+                | "/lib"
+                | "/lib64"
+                | "/run"
+                | "/sbin"
+                | "/tmp"
+                | "/usr"
+                | "/var"
+                | "/var/lock"
+                | "/var/run"
+                | "/var/tmp"
+        )
+    )
+}
+
+fn is_forbidden_system_prefix(path: &Path) -> bool {
+    path.starts_with("/dev") || path.starts_with("/sys") || path.starts_with("/proc")
+}
+
+fn validate_preset_no_symlink_ancestors(path: &Path) -> Result<(), PresetError> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    let mut prefix = PathBuf::new();
+    for comp in parent.components() {
+        match comp {
+            Component::RootDir | Component::Prefix(_) => prefix.push(comp.as_os_str()),
+            Component::CurDir => continue,
+            Component::ParentDir => return Err(PresetError::InvalidPath),
+            Component::Normal(seg) => {
+                prefix.push(seg);
+                match fs::symlink_metadata(&prefix) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            if !is_allowed_system_symlink_ancestor(&prefix) {
+                                return Err(PresetError::SymlinkNotAllowed);
+                            }
+                            let target = fs::canonicalize(&prefix)
+                                .map_err(|_| PresetError::SymlinkNotAllowed)?;
+                            if is_forbidden_system_prefix(&target) {
+                                return Err(PresetError::InvalidPath);
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+                    Err(err) => return Err(PresetError::from(err)),
+                }
+            }
         }
     }
     Ok(())
@@ -1351,5 +1415,51 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn load_preset_rejects_non_regular_files() {
+        let dir = temp_dir("non_regular");
+        assert!(fs::create_dir_all(&dir).is_ok());
+        assert_eq!(
+            PresetStore::load_preset(&dir),
+            Err(PresetError::SymlinkNotAllowed)
+        );
+        #[cfg(unix)]
+        {
+            let fifo_path = dir.join("Fifo.preset");
+            if let Ok(status) = std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+            {
+                if status.success() {
+                    assert_eq!(
+                        PresetStore::load_preset(&fifo_path),
+                        Err(PresetError::SymlinkNotAllowed)
+                    );
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_preset_path_rejects_symlink_ancestors() {
+        let dir = temp_dir("symlink_ancestor");
+        assert!(fs::create_dir_all(&dir).is_ok());
+        let real = dir.join("real");
+        assert!(fs::create_dir_all(&real).is_ok());
+        let link = dir.join("linkdir");
+        assert!(std::os::unix::fs::symlink(&real, &link).is_ok());
+        assert_eq!(
+            validate_preset_path(&link.join("x.preset")),
+            Err(PresetError::SymlinkNotAllowed)
+        );
+        let dev_link = dir.join("devlink");
+        if std::os::unix::fs::symlink("/dev", &dev_link).is_ok() {
+            assert!(validate_preset_path(&dev_link.join("null")).is_err());
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

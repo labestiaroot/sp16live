@@ -629,7 +629,12 @@ try {
         } else {
             $newkernelAppSrc = $nkExtracted
         }
+        $nkSumsPath = Join-Path -Path $newkernelAppSrc -ChildPath 'SHA256SUMS.txt'
+        if (-not (Test-Path -LiteralPath $nkSumsPath -PathType Leaf)) {
+            throw "NewkernelZip is missing required SHA256SUMS.txt: $nkSumsPath"
+        }
         $null = Get-ValidatedStageEntries -RootPath $newkernelAppSrc -ParameterName 'NewkernelZip'
+        $null = Test-Sha256SumsOnDisk -BundleDir $newkernelAppSrc
     }
 
     $bootmenuEntries = @()
@@ -756,10 +761,8 @@ try {
             $destNkDir = Join-Path -Path $usbRoot -ChildPath 'apps\live-kernel'
             $stagedNkCount = Copy-ValidatedDirectory -SourceRoot $newkernelAppSrc -DestinationRoot $destNkDir -Label 'NewkernelZip' -CleanDestination
             Write-Output "Staged $stagedNkCount file(s) to $destNkDir"
-            if (Test-Path -LiteralPath (Join-Path -Path $destNkDir -ChildPath 'SHA256SUMS.txt') -PathType Leaf) {
-                $nkVerified = Test-Sha256SumsOnDisk -BundleDir $destNkDir
-                Write-Output "Verified $nkVerified file(s) in $destNkDir against SHA256SUMS.txt"
-            }
+            $nkVerified = Test-Sha256SumsOnDisk -BundleDir $destNkDir
+            Write-Output "Verified $nkVerified file(s) in $destNkDir against SHA256SUMS.txt"
         }
 
         if ($bootmenuEntries.Count -gt 0) {

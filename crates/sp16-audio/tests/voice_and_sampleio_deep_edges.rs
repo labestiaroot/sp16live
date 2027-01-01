@@ -1253,6 +1253,10 @@ fn voice_stretch_modes_fast_slow_ratios_and_slot_lifecycle() -> Result<(), Strin
         assert!(sat.voice(alloc.voice_index).is_some());
     }
     sat.panic_fade_all();
+    assert!(sat.active_stretch_slot_count() > 0);
+    for t in 0..16u8 {
+        let _ = render_track(&mut sat, r0, TrackId::from_const(t), &bank);
+    }
     assert_eq!(sat.active_stretch_slot_count(), 0);
 
     // Natural completion of a one-shot stretched voice releases its slot.
@@ -1641,7 +1645,22 @@ fn voice_choke_groups_racks_and_disk_stream_continuation() -> Result<(), String>
     dpool.panic_fade_all();
     assert!(dpool
         .voice(a_direct.voice_index)
-        .is_some_and(|v| !v.streaming_from_disk));
+        .is_some_and(|v| v.active && v.streaming_from_disk && v.fade_out_16_rem == 16));
+    let mut fade_completed = false;
+    for _ in 0..64 {
+        let (_bl, _br, mixed) = render_track(&mut dpool, r0, t_stream, &dbank);
+        if mixed == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if dpool
+            .voice(a_direct.voice_index)
+            .is_some_and(|v| !v.active && !v.streaming_from_disk)
+        {
+            fade_completed = true;
+            break;
+        }
+    }
+    assert!(fade_completed);
 
     Ok(())
 }

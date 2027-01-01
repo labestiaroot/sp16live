@@ -1571,7 +1571,12 @@ fn render_global_header(
         } else {
             UiMsg::NavScreen(screen)
         };
-        draw_ctx_card(b, vis, RectI16::new(x, hit_y, w, hit_h), active, target);
+        let hit_rect = if snap.active_screen == ScreenId::Utility && screen == ScreenId::Utility {
+            RectI16::new(746, hit_y, 44, hit_h)
+        } else {
+            RectI16::new(x, hit_y, w, hit_h)
+        };
+        draw_ctx_card(b, vis, hit_rect, active, target);
         b.icon(
             icon,
             RectI16::new(x + (w as i16 - 15) / 2, 29, 15, 15),

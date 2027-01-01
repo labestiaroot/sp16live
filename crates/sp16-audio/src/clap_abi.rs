@@ -744,23 +744,9 @@ impl DsoHandle {
                 return Err(ClapLoadError::DlOpenFailed(HalStatus::ForbiddenPath));
             }
             if require_armhf_preflight && !slot.armhf_verified {
-                let mut file_bytes = Vec::new();
-                let read_limit = (CLAP_MAX_BINARY_BYTES as u64).saturating_add(1);
-                {
-                    let mut limited = (&mut file).take(read_limit);
-                    limited
-                        .read_to_end(&mut file_bytes)
-                        .map_err(|e| ClapLoadError::IoError(e.to_string()))?;
-                }
-                if file_bytes.len() > CLAP_MAX_BINARY_BYTES {
-                    return Err(ClapLoadError::IoError(format!(
-                        "CLAP binary exceeds CLAP_MAX_BINARY_BYTES ({} > {})",
-                        file_bytes.len(),
-                        CLAP_MAX_BINARY_BYTES
-                    )));
-                }
-                validate_armhf_clap_elf(&file_bytes).map_err(ClapLoadError::Preflight)?;
-                slot.armhf_verified = true;
+                return Err(ClapLoadError::Preflight(
+                    ClapPreflightError::CachedUnverifiedDso,
+                ));
             }
             let armhf_verified = slot.armhf_verified;
             slot.refcount = slot.refcount.saturating_add(1);
@@ -3812,28 +3798,41 @@ const clap_plugin_entry_t clap_entry = { { 1, 2, 2 }, e_init, e_deinit, e_get_fa
         fs::create_dir_all(&root).map_err(|e| format!("create temp dir: {e}"))?;
 
         let outcome = (|| -> Result<(), String> {
+            use crate::clap::{
+                build_test_clap_elf, EF_ARM_ABI_FLOAT_HARD, EF_ARM_EABI_VER5, ELF_CLASS_32, EM_ARM,
+                ET_DYN,
+            };
+
             let clap_path = root.join("cached_native.clap");
             let marker = root.join("cached_native.marker");
             compile_teardown_probe_clap(&clap_path, &marker)?;
-            let bytes = fs::read(&clap_path).map_err(|e| format!("read fixture: {e}"))?;
-            let expected_armhf = validate_armhf_clap_elf(&bytes).is_ok();
 
             let first = DsoHandle::acquire(&clap_path, false)
                 .map_err(|e| format!("first acquire(false) failed: {e:?}"))?;
+
+            let valid_armhf = build_test_clap_elf(
+                ELF_CLASS_32,
+                ET_DYN,
+                EM_ARM,
+                EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_HARD,
+                &["clap_entry"],
+            );
+            let replacement = root.join("swapped.clap");
+            fs::write(&replacement, &valid_armhf)
+                .map_err(|e| format!("write swapped armhf fixture: {e}"))?;
+            fs::rename(&replacement, &clap_path)
+                .map_err(|e| format!("atomically swap fixture on disk: {e}"))?;
+
             let second = DsoHandle::acquire(&clap_path, true);
-            let check = match (expected_armhf, second) {
-                (false, Err(ClapLoadError::Preflight(_))) => Ok(()),
-                (true, Ok(handle)) => {
-                    drop(handle);
-                    Ok(())
-                }
-                (false, Err(other)) => Err(format!(
-                    "expected Preflight error on cached native binary, got {other:?}"
+            let check = match second {
+                Err(ClapLoadError::Preflight(_)) => Ok(()),
+                Err(other) => Err(format!(
+                    "expected Preflight error on cached unverified DSO, got {other:?}"
                 )),
-                (false, Ok(_)) => {
-                    Err("cached unverified DSO bypassed required armhf preflight".to_string())
-                }
-                (true, Err(e)) => Err(format!("cached armhf binary rejected: {e:?}")),
+                Ok(_) => Err(
+                    "cached unverified DSO was upgraded by re-reading swapped disk bytes"
+                        .to_string(),
+                ),
             };
             drop(first);
             check

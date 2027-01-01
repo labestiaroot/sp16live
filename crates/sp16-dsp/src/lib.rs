@@ -773,20 +773,30 @@ mod tests {
             assert_block_clean(&dirty_r);
             assert_eq!(fx.tail_state(), TailState::Sleeping);
 
-            // 2. Feed an active stereo test signal + embedded NaN and verify Active state & clean output.
-            let mut left = [0.0f32; BLOCK_FRAMES];
-            let mut right = [0.0f32; BLOCK_FRAMES];
-            for i in 0..BLOCK_FRAMES {
-                left[i] = 0.5 * sin_f32(TAU * 440.0 * (i as f32) / SAMPLE_RATE_F32);
-                right[i] = 0.35 * sin_f32(TAU * 660.0 * (i as f32) / SAMPLE_RATE_F32);
+            // 2. Feed 2 active stereo blocks (128 frames) + embedded NaN and verify Active state & clean output.
+            // MasterLimiter latency-aligns dry/wet through its 88-sample look-ahead (> BLOCK_FRAMES).
+            let mut peak_across_blocks = 0.0f32;
+            for block in 0..2 {
+                let mut left = [0.0f32; BLOCK_FRAMES];
+                let mut right = [0.0f32; BLOCK_FRAMES];
+                for i in 0..BLOCK_FRAMES {
+                    let frame = (block * BLOCK_FRAMES + i) as f32;
+                    left[i] = 0.5 * sin_f32(TAU * 440.0 * frame / SAMPLE_RATE_F32);
+                    right[i] = 0.35 * sin_f32(TAU * 660.0 * frame / SAMPLE_RATE_F32);
+                }
+                if block == 0 {
+                    left[7] = f32::NAN;
+                    right[9] = f32::INFINITY;
+                }
+                fx.process_block(&mut left, &mut right);
+                assert_block_clean(&left);
+                assert_block_clean(&right);
+                assert_eq!(fx.tail_state(), TailState::Active);
+                peak_across_blocks = peak_across_blocks
+                    .max(peak_abs(&left))
+                    .max(peak_abs(&right));
             }
-            left[7] = f32::NAN;
-            right[9] = f32::INFINITY;
-            fx.process_block(&mut left, &mut right);
-            assert_block_clean(&left);
-            assert_block_clean(&right);
-            assert_eq!(fx.tail_state(), TailState::Active);
-            assert!(peak_abs(&left) > 1e-3 || peak_abs(&right) > 1e-3);
+            assert!(peak_across_blocks > 1e-3);
 
             // 3. Feed silent blocks until the FX deterministically transitions to Sleeping.
             let mut blocks = 0u32;
