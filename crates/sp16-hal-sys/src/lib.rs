@@ -329,9 +329,19 @@ pub fn crash_guard_install() -> Result<(), HalStatus> {
 
 /// Install a caller-provided per-thread `sigaltstack` for `CrashGuard`.
 /// Rejects buffers smaller than `MINSIGSTKSZ` (`16384` bytes).
+///
+/// # Safety
+///
+/// `stack` must remain valid, writable, and at a fixed memory address for the entire
+/// lifetime of the calling thread (or until disabled via `SS_DISABLE`). Moving or
+/// deallocating the buffer while installed can cause undefined behavior on crash signal.
 #[inline]
-pub fn crash_guard_install_thread_altstack(stack: &mut [u8]) -> Result<(), HalStatus> {
-    HalStatus::from_raw(ffi::crash_guard_install_thread_altstack(stack)).into_result()
+#[allow(unsafe_code)]
+pub unsafe fn crash_guard_install_thread_altstack(stack: &mut [u8]) -> Result<(), HalStatus> {
+    // SAFETY: Forwarding the caller's safety contract: `stack` remains valid and unmoved
+    // for the lifetime of this thread (or until disabled via `SS_DISABLE`).
+    let rc = unsafe { ffi::crash_guard_install_thread_altstack(stack) };
+    HalStatus::from_raw(rc).into_result()
 }
 
 /// Returns `true` if a clean termination signal (`SIGTERM` or `SIGINT`) was received.
@@ -1701,22 +1711,35 @@ mod tests {
         assert_eq!(crash_guard_install(), Ok(()));
     }
 
+    #[allow(unsafe_code)]
     #[test]
     fn crash_guard_thread_altstack_and_timeout_status() {
         assert_eq!(HalStatus::from_raw(-5), HalStatus::Timeout);
         assert_eq!(HalStatus::Timeout as i32, -5);
 
-        assert_eq!(
-            crash_guard_install_thread_altstack(&mut []),
-            Err(HalStatus::InvalidArg)
-        );
+        // SAFETY: each buffer lives in this test thread and is no longer needed after
+        // the call; the empty/small buffers are rejected before installation.
+        unsafe {
+            assert_eq!(
+                crash_guard_install_thread_altstack(&mut []),
+                Err(HalStatus::InvalidArg)
+            );
+        }
         let mut small = [0u8; 1024];
-        assert_eq!(
-            crash_guard_install_thread_altstack(&mut small),
-            Err(HalStatus::InvalidArg)
-        );
+        // SAFETY: `small` is a live stack buffer in this test thread and is rejected
+        // for being below MINSIGSTKSZ.
+        unsafe {
+            assert_eq!(
+                crash_guard_install_thread_altstack(&mut small),
+                Err(HalStatus::InvalidArg)
+            );
+        }
         let mut stack = [0u8; 16384];
-        assert_eq!(crash_guard_install_thread_altstack(&mut stack), Ok(()));
+        // SAFETY: `stack` lives until the end of this test function, which is the lifetime
+        // of the current thread.
+        unsafe {
+            assert_eq!(crash_guard_install_thread_altstack(&mut stack), Ok(()));
+        }
     }
 
     #[test]

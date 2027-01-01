@@ -495,7 +495,13 @@ pub(crate) fn crash_guard_install() -> c_int {
     unsafe { sp16_hal_crash_guard_install() }
 }
 
-pub(crate) fn crash_guard_install_thread_altstack(stack: &mut [u8]) -> c_int {
+/// # Safety
+///
+/// `stack` must remain valid, writable, and at a fixed memory address for the entire
+/// lifetime of the calling thread, or until the alternate stack is disabled via
+/// `sigaltstack` with `SS_DISABLE`. Moving, freeing, or reusing the backing buffer while
+/// it is installed can cause undefined behavior if a crash signal is delivered.
+pub(crate) unsafe fn crash_guard_install_thread_altstack(stack: &mut [u8]) -> c_int {
     // SAFETY: stack is valid for stack.len() writable bytes; C validates pointer and size.
     unsafe { sp16_hal_crash_guard_install_thread_altstack(stack.as_mut_ptr(), stack.len()) }
 }
