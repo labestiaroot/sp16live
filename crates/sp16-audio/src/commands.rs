@@ -135,8 +135,11 @@ pub struct RtTelemetry {
     pub active_voices: u16,
     /// Number of currently instantiated FX processors across Track/Rack/Send/Master.
     pub active_fx_count: u16,
-    /// Bitmask (`bit r`) of racks currently active (not gated by Muted-Rack Zero-Cost Gate).
+    /// Bitmask (`bit r`) of racks currently active (awake; not sleeping in 2D Idle-Sleep / Zero-Cost Gate).
     pub active_racks_mask: u16,
+    /// Bitmask (`bit r`) of racks that are genuinely non-audible (`!is_rack_audible(r)`)
+    /// AND currently sleeping (`(active_racks_mask & (1 << r)) == 0`), used by UI `"MUTED 0% CPU"` / `"ZC"` badges.
+    pub muted_zero_cost_mask: u16,
     /// Rolling EMA DSP utilization percentage (`0.0..=100.0`).
     pub dsp_load_pct: f32,
     /// Total XRUN blocks observed (`elapsed_us > 1,451.25 us`).
@@ -177,6 +180,7 @@ impl Default for RtTelemetry {
             active_voices: 0,
             active_fx_count: 0,
             active_racks_mask: 0xFFFF,
+            muted_zero_cost_mask: 0,
             dsp_load_pct: 0.0,
             xrun_count: 0,
             budget_state: BudgetGovernorState::Nominal,

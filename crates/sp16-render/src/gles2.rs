@@ -2508,13 +2508,9 @@ impl Gles2Runtime {
 
     /// Submits a legacy `RenderPlan` with automatic `FrameDiff` skipping on idle frames.
     pub fn submit_plan(&mut self, plan: &RenderPlan) -> Result<Gles2FrameOutput, RenderError> {
-        let snapshot = self.diff.clone();
+        validate_plan_and_damage(plan, &[])?;
         let damage = self.diff.diff_render_plan(plan);
         if damage.is_empty() {
-            if let Err(err) = validate_plan_and_damage(plan, &[]) {
-                self.diff = snapshot;
-                return Err(err);
-            }
             self.idle_frames_skipped = self.idle_frames_skipped.saturating_add(1);
             return Ok(Gles2FrameOutput {
                 backend: self.active_backend,
@@ -2531,14 +2527,14 @@ impl Gles2Runtime {
             match self.compiler.compile(plan, damage.rects()) {
                 Ok(batch) => Some(batch),
                 Err(err) => {
-                    self.diff = snapshot;
+                    self.diff.reset();
                     return Err(err);
                 }
             }
         };
         if self.active_backend == ActiveRenderBackend::SoftwareAa {
             if let Err(err) = self.software.submit(plan, damage.rects()) {
-                self.diff = snapshot;
+                self.diff.reset();
                 return Err(err);
             }
         }
@@ -2558,13 +2554,9 @@ impl Gles2Runtime {
         &mut self,
         plan: &ProRenderPlan,
     ) -> Result<Gles2FrameOutput, RenderError> {
-        let snapshot = self.diff.clone();
+        validate_pro_plan_and_damage(plan, &[])?;
         let damage = self.diff.diff_pro_plan(plan);
         if damage.is_empty() {
-            if let Err(err) = validate_pro_plan_and_damage(plan, &[]) {
-                self.diff = snapshot;
-                return Err(err);
-            }
             self.idle_frames_skipped = self.idle_frames_skipped.saturating_add(1);
             return Ok(Gles2FrameOutput {
                 backend: self.active_backend,
@@ -2578,13 +2570,13 @@ impl Gles2Runtime {
         let pro_batch = match self.compiler.compile_pro(plan, damage.rects()) {
             Ok(batch) => batch,
             Err(err) => {
-                self.diff = snapshot;
+                self.diff.reset();
                 return Err(err);
             }
         };
         if self.active_backend == ActiveRenderBackend::SoftwareAa {
             if let Err(err) = self.software.submit_pro(plan, damage.rects()) {
-                self.diff = snapshot;
+                self.diff.reset();
                 return Err(err);
             }
         }

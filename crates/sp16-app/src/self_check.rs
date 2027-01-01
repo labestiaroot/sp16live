@@ -380,11 +380,11 @@ fn verify_red09_boot_contract_and_crash_guard() -> Result<(), &'static str> {
 fn make_rx_frame(power_pressed: bool, hard_mute_echo: bool) -> [u8; PANEL_FRAME_LEN] {
     let mut raw = [0u8; PANEL_FRAME_LEN];
     raw[0] = PANEL_RX_HEADER;
-    raw[1] = 0xFF;
-    raw[2] = 0xFF;
-    raw[3] = 0xFF;
-    raw[4] = 0xFF;
-    raw[5] = if power_pressed { !0x10u8 } else { 0xFF };
+    raw[1] = 0x00;
+    raw[2] = 0x00;
+    raw[3] = 0x00;
+    raw[4] = 0x00;
+    raw[5] = if power_pressed { 0x00 } else { 0x10 };
     raw[62] = u8::from(hard_mute_echo);
     let crc = core_crc16_x25(&raw[..PANEL_CRC_LEN]);
     raw[124..=125].copy_from_slice(&crc.to_le_bytes());
@@ -478,16 +478,17 @@ fn verify_panel_framing_and_power_debounce() -> Result<(), &'static str> {
         return Err("PowerKeyDebouncer failed to emit PowerSheetRequested at 1500 ms");
     }
 
-    // Wave 2B panel verification: active-LOW ButtonEdgeTracker, EncoderDeltaTracker wrapping,
-    // EncoderAccel SHIFT disable, PotDecoder polarity, PadVelocityTracker, and LampRules <= 74.
+    // Wave 2B panel verification: active-HIGH ButtonEdgeTracker (POWER active-LOW),
+    // EncoderDeltaTracker wrapping, EncoderAccel SHIFT disable, PotDecoder polarity,
+    // PadVelocityTracker, and LampRules <= 74.
     let mut btn_tracker = ButtonEdgeTracker::new();
     let mut edge_buf = [None; 36];
     let mut rx_zero = make_rx_frame(false, false);
-    rx_zero[1] = 0xFF;
-    rx_zero[2] = 0xFF;
-    rx_zero[3] = 0xFF;
-    rx_zero[4] = 0xFF;
-    rx_zero[5] = 0xFF; // All keys released (active-LOW idle = 1, POWER bit 4 = 1)
+    rx_zero[1] = 0x00;
+    rx_zero[2] = 0x00;
+    rx_zero[3] = 0x00;
+    rx_zero[4] = 0x00;
+    rx_zero[5] = 0x10; // All keys released (active-HIGH idle = 0, POWER bit 4 = 1)
     let crc0 = core_crc16_x25(&rx_zero[..PANEL_CRC_LEN]);
     rx_zero[124..=125].copy_from_slice(&crc0.to_le_bytes());
     let Ok(f0) = PanelRxFrame::parse(&rx_zero) else {
@@ -496,7 +497,7 @@ fn verify_panel_framing_and_power_debounce() -> Result<(), &'static str> {
     let _ = btn_tracker.update(&f0, &mut edge_buf);
 
     let mut rx_home = rx_zero;
-    rx_home[1] = !0x08; // HOME bit 3 active-LOW (0 = pressed)
+    rx_home[1] = 0x08; // HOME bit 3 active-HIGH (1 = pressed)
     let crc1 = core_crc16_x25(&rx_home[..PANEL_CRC_LEN]);
     rx_home[124..=125].copy_from_slice(&crc1.to_le_bytes());
     let Ok(f1) = PanelRxFrame::parse(&rx_home) else {
@@ -506,7 +507,7 @@ fn verify_panel_framing_and_power_debounce() -> Result<(), &'static str> {
     if n_edges != 1
         || edge_buf[0].map(|e| (e.control, e.pressed)) != Some((ControlId::HomeBtn, true))
     {
-        return Err("ButtonEdgeTracker active-LOW HOME edge mismatch");
+        return Err("ButtonEdgeTracker active-HIGH HOME edge mismatch");
     }
 
     let mut enc_tracker = EncoderDeltaTracker::new();

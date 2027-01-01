@@ -199,7 +199,7 @@ fn render_dual_split_panes(
 ) {
     let active_rack_count = snap.racks.iter().filter(|r| !r.mute).count();
     let rack_model = &snap.racks[focused_r];
-    let left_focused = snap.focus.pad_mode == PadMode::RackSelect;
+    let left_focused = snap.rack_layer_view || snap.focus.pad_mode == PadMode::RackSelect;
 
     let (frame_y, frame_h, header_y, grid_y0, tile_h): (i16, u16, i16, i16, u16) = if armed {
         (BODY_Y + 42, 296, BODY_Y + 46, BODY_Y + 62, 68)
@@ -228,7 +228,11 @@ fn render_dual_split_panes(
         format!("RACKS ({active_rack_count} ACTIVE)"),
         UiTextStyle::Badge,
         UiTextAlign::Left,
-        TEXT_PRIMARY,
+        if left_focused {
+            ACCENT_BLUE
+        } else {
+            TEXT_SECONDARY
+        },
     );
     if !armed {
         draw_compact_header_pill(
@@ -289,7 +293,12 @@ fn render_dual_split_panes(
             } else {
                 BORDER_HAIRLINE
             };
-            b.stroke_rounded(rect, 3, 1, border);
+            b.stroke_rounded(
+                rect,
+                3,
+                if is_focused && left_focused { 2 } else { 1 },
+                border,
+            );
 
             let badge_rect = RectI16::new(x + 4, y + 4, 34, 16);
             let badge_active = !rack.mute;
@@ -415,7 +424,11 @@ fn render_dual_split_panes(
         right_title,
         UiTextStyle::Badge,
         UiTextAlign::Left,
-        TEXT_SECONDARY,
+        if left_focused {
+            TEXT_SECONDARY
+        } else {
+            ACCENT_BLUE
+        },
     );
     if !armed {
         draw_compact_header_pill(
@@ -492,7 +505,12 @@ fn render_dual_split_panes(
             } else {
                 BORDER_HAIRLINE
             };
-            b.stroke_rounded(rect, 3, 1, border);
+            b.stroke_rounded(
+                rect,
+                3,
+                if is_sel && !left_focused { 2 } else { 1 },
+                border,
+            );
 
             let chip_col = if loaded && !trk.mute {
                 rack_color(idx)

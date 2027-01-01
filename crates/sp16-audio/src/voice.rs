@@ -1483,6 +1483,19 @@ impl GlobalVoicePool {
                 .any(|t| t.active && (t.ramp_only || t.sampler.is_active()) && t.rack == rack)
     }
 
+    #[inline]
+    pub fn has_active_voice_for_track(&self, rack: RackId, track: TrackId) -> bool {
+        self.voices
+            .iter()
+            .any(|v| !v.is_idle() && v.rack == rack && v.track == track)
+            || self.dying_tails.iter().any(|t| {
+                t.active
+                    && (t.ramp_only || t.sampler.is_active())
+                    && t.rack == rack
+                    && t.track == track
+            })
+    }
+
     fn alloc_dying_tail_index(&self) -> usize {
         let mut target_idx = 0usize;
         let mut best_amp = f32::MAX;

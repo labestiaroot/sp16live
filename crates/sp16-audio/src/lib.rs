@@ -549,7 +549,9 @@ mod tests {
         let r1 = RackId::from_const(1);
         let t0 = TrackId::from_const(0);
 
-        let pulse = make_sine_sample(440.0, 256, 0.8);
+        // Use a 1-beat (0.5 s @ 120 BPM) tone so unmuted playing racks remain continuously active
+        // between quarter-note hits while 2D Idle-Sleep gates truly silent/muted racks.
+        let pulse = make_sine_sample(440.0, 22_050, 0.8);
         assert!(engine.load_track_sample_mono(r0, t0, &pulse).is_ok());
         assert!(engine.load_track_sample_mono(r1, t0, &pulse).is_ok());
 

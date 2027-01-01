@@ -1491,13 +1491,13 @@ impl ActiveTrackFxPool {
     /// Returns `true` iff every active Track FX on `rack` has transitioned to `TailState::Sleeping`
     /// and no reorder crossfade is active for `rack`.
     pub fn all_rack_tails_sleeping(&self, rack: RackId) -> bool {
-        if self.store.xfade_lanes.iter().any(|cell| {
+        for cell in self.store.xfade_lanes.iter() {
             let Some(lane) = cell.borrow_mut_lockfree() else {
                 return false;
             };
-            matches!(lane.target, Some((r, _)) if r == rack && lane.crossfade.is_active())
-        }) {
-            return false;
+            if matches!(lane.target, Some((r, _)) if r == rack && lane.crossfade.is_active()) {
+                return false;
+            }
         }
         let r = rack.index();
         for t in 0..TRACK_COUNT {
@@ -1510,6 +1510,35 @@ impl ActiveTrackFxPool {
                     if !entry.tail_state().is_sleeping() {
                         return false;
                     }
+                }
+            }
+        }
+        true
+    }
+
+    /// Returns `true` iff every active Track FX on `(rack, track)` has transitioned to
+    /// `TailState::Sleeping` and no reorder crossfade is active for `(rack, track)`.
+    pub fn all_track_tails_sleeping(&self, rack: RackId, track: TrackId) -> bool {
+        for cell in self.store.xfade_lanes.iter() {
+            let Some(lane) = cell.borrow_mut_lockfree() else {
+                return false;
+            };
+            if matches!(
+                lane.target,
+                Some((r, t)) if r == rack && t == track && lane.crossfade.is_active()
+            ) {
+                return false;
+            }
+        }
+        let r = rack.index();
+        let t = track.index();
+        for s in 0..TRACK_FX_SLOTS {
+            if let Some(pool_idx) = self.store.load_binding(r, t, s) {
+                let Some(entry) = self.store.pool[pool_idx.index()].borrow_mut_lockfree() else {
+                    return false;
+                };
+                if !entry.tail_state().is_sleeping() {
+                    return false;
                 }
             }
         }

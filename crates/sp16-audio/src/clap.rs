@@ -2139,6 +2139,57 @@ impl ClapHostPool {
         true
     }
 
+    /// Returns `true` iff NO hosted CLAP Instrument or Track FX on `(rack, track)` currently has
+    /// an active ringing tail or sustaining note (used by 2D Idle-Sleep).
+    pub fn all_track_tails_sleeping(
+        &self,
+        rack: sp16_core::RackId,
+        track: sp16_core::TrackId,
+    ) -> bool {
+        use std::sync::atomic::Ordering;
+        let bank = &self.rack_banks[rack.index()];
+        if bank.active_count.load(Ordering::Acquire) == 0 {
+            return true;
+        }
+        let t = track.index();
+        let has_inst = (bank.inst_mask.load(Ordering::Acquire) & (1u16 << t)) != 0;
+        let fx_mask = bank.track_fx_mask[t].load(Ordering::Acquire);
+        if !has_inst && fx_mask == 0 {
+            return true;
+        }
+        if has_inst {
+            let key = (1u16 << 8) | u16::from(track.get());
+            if let Some(idx) = bank.find_key(key) {
+                let Some(guard) = bank.slots[idx].borrow_mut_lockfree() else {
+                    return false;
+                };
+                if let Some(rt) = guard.as_ref() {
+                    if rt.has_active_tail() {
+                        return false;
+                    }
+                }
+            }
+        }
+        if fx_mask != 0 {
+            for s in 0..3u8 {
+                if (fx_mask & (1u8 << s)) != 0 {
+                    let key = (2u16 << 8) | (u16::from(track.get()) << 2) | u16::from(s & 0x3);
+                    if let Some(idx) = bank.find_key(key) {
+                        let Some(guard) = bank.slots[idx].borrow_mut_lockfree() else {
+                            return false;
+                        };
+                        if let Some(rt) = guard.as_ref() {
+                            if rt.has_active_tail() {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Pump pending `on_main_thread()` callbacks across all active hosted CLAP instances
     /// (call periodically from Core 0 main/UI thread, NEVER from Core 3!).
     pub fn pump_all_main_thread_callbacks(&self) -> usize {
