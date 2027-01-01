@@ -2916,11 +2916,16 @@ static bool sp16_alsa_prefill_playback(sp16_alsa_stream_t *s)
         remaining = s->buffer_frames;
     }
 
-    if (s->use_mmap && s->has_mapped_sc && s->mmap_buf != NULL && s->mmap_control != NULL) {
+    if (s->use_mmap && s->has_mapped_sc && s->mmap_buf != NULL && s->mmap_control != NULL &&
+        s->mmap_status != NULL && s->boundary != 0u) {
         memset(s->mmap_buf, 0, s->mmap_bytes);
+        atomic_thread_fence(memory_order_acquire);
+        const unsigned long base_ptr = (unsigned long)s->mmap_status->hw_ptr;
+        const unsigned long next_appl =
+            sp16_alsa_advance_ptr(base_ptr, (unsigned long)remaining, s->boundary);
         atomic_thread_fence(memory_order_release);
-        s->mmap_control->appl_ptr = (snd_pcm_uframes_t)remaining;
-        s->appl_ptr = (unsigned long)remaining;
+        s->mmap_control->appl_ptr = (snd_pcm_uframes_t)next_appl;
+        s->appl_ptr = next_appl;
         return true;
     }
 
@@ -3259,9 +3264,14 @@ static sp16_hal_status_t sp16_alsa_recover_xrun(sp16_alsa_stream_t *s, uint32_t 
         s->started = false;
         return SP16_HAL_ERR_SYS;
     }
-    s->appl_ptr = 0u;
-    if (s->has_mapped_sc && s->mmap_control != NULL) {
-        s->mmap_control->appl_ptr = 0u;
+    if (s->has_mapped_sc && s->mmap_status != NULL && s->mmap_control != NULL) {
+        atomic_thread_fence(memory_order_acquire);
+        const unsigned long base_ptr = (unsigned long)s->mmap_status->hw_ptr;
+        atomic_thread_fence(memory_order_release);
+        s->mmap_control->appl_ptr = (snd_pcm_uframes_t)base_ptr;
+        s->appl_ptr = base_ptr;
+    } else {
+        s->appl_ptr = 0u;
     }
     if (!s->is_capture && !sp16_alsa_prefill_playback(s)) {
         s->started = false;
