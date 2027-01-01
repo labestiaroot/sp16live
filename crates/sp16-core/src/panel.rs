@@ -648,7 +648,7 @@ impl PanelRxFrame {
     pub const fn raw_touch(&self) -> RawTouchSample {
         let x = u16::from_be_bytes([self.buf[0x2C], self.buf[0x2D]]);
         let y = u16::from_be_bytes([self.buf[0x2E], self.buf[0x2F]]);
-        RawTouchSample::new(x, y)
+        RawTouchSample::from_raw_unclamped(x, y)
     }
 
     /// `16` FSR pad peak pressures (`M2 AD0..AD7`) from big-endian `RX[0x06..=0x25]`.
@@ -1843,6 +1843,45 @@ mod tests {
             assert!(!db.is_debounced_pressed());
             assert!(!db.power_sheet_triggered());
             assert_eq!(db.held_ms(), 0);
+        }
+    }
+
+    #[test]
+    fn panel_rx_raw_touch_preserves_out_of_range_frames_unclamped() {
+        let mut raw = make_valid_rx(false, false);
+        raw[0x2C] = 0xFF;
+        raw[0x2D] = 0xFF;
+        raw[0x2E] = 0xFF;
+        raw[0x2F] = 0xFF;
+        seal_rx(&mut raw);
+        let parsed = PanelRxFrame::parse(&raw);
+        assert!(parsed.is_ok());
+        if let Ok(rx) = parsed {
+            let sample = rx.raw_touch();
+            assert_eq!(sample, RawTouchSample::from_raw_unclamped(0xFFFF, 0xFFFF));
+            assert!(!sample.is_in_range());
+            let mut db = crate::touch::Dsx1128Debouncer::default();
+            for _ in 0..8 {
+                assert_eq!(db.process(sample), crate::touch::TouchEvent::None);
+            }
+            assert!(!db.is_pressed());
+        }
+    }
+
+    #[test]
+    fn panel_rx_raw_touch_valid_sample_is_exact() {
+        let mut raw = make_valid_rx(false, false);
+        raw[0x2C] = 0x01;
+        raw[0x2D] = 0x23;
+        raw[0x2E] = 0x02;
+        raw[0x2F] = 0x34;
+        seal_rx(&mut raw);
+        let parsed = PanelRxFrame::parse(&raw);
+        assert!(parsed.is_ok());
+        if let Ok(rx) = parsed {
+            let sample = rx.raw_touch();
+            assert_eq!(sample, RawTouchSample::from_raw_unclamped(0x0123, 0x0234));
+            assert!(sample.is_in_range());
         }
     }
 

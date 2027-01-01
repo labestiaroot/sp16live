@@ -576,14 +576,19 @@ impl LiveSampler {
             let _ = std::fs::remove_file(&tmp);
             return Err(err.into());
         }
+        let budgeted = match sample.clone().try_with_arc_budget(self.budget.clone()) {
+            Ok(budgeted) => budgeted,
+            Err(_) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(crate::sample_io::SampleIoError::LimitExceeded(
+                    "sample budget",
+                ));
+            }
+        };
         if let Err(err) = std::fs::rename(&tmp, path) {
             let _ = std::fs::remove_file(&tmp);
             return Err(err.into());
         }
-        let budgeted = sample
-            .clone()
-            .try_with_arc_budget(self.budget.clone())
-            .map_err(|_| crate::sample_io::SampleIoError::LimitExceeded("sample budget"))?;
         self.committed_sample = Some(budgeted.clone());
         Ok(budgeted)
     }
@@ -1486,6 +1491,77 @@ mod convergence_c37_overdub_tests {
         if tmp_leftovers != 0 {
             return Err(format!(
                 "failed rename commit left {tmp_leftovers} .tmp files behind"
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn commit_to_wav_budget_failure_keeps_existing_target_and_removes_tmp() -> Result<(), String> {
+        use sp16_core::{BudgetPool, SAMPLE_POOL_MAX_BYTES};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sp16_live_sampler_budget_fail_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("create temp dir: {e}"))?;
+
+        let target = dir.join("take.wav");
+        let sentinel = b"EXISTING_TARGET_BYTES";
+        std::fs::write(&target, sentinel).map_err(|e| format!("write target: {e}"))?;
+
+        let mut sampler = LiveSampler::with_capacities(64, 64);
+        sampler.captured_len = 16;
+        for idx in 0..16 {
+            sampler.cap_l[idx] = 0.25;
+            sampler.cap_r[idx] = -0.25;
+        }
+        let budget = Arc::clone(&sampler.budget);
+        let hold = match budget.try_reserve(BudgetPool::SamplePool, SAMPLE_POOL_MAX_BYTES) {
+            Ok(guard) => guard,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(format!("reserve sample budget: {err:?}"));
+            }
+        };
+
+        let result = sampler.commit_to_wav(&target);
+        let target_after = std::fs::read(&target).ok();
+        let committed_present = sampler.take_committed_sample().is_some();
+        let mut tmp_leftovers = 0usize;
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().contains(".tmp") {
+                    tmp_leftovers += 1;
+                }
+            }
+        }
+        drop(hold);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        if !matches!(
+            result,
+            Err(crate::sample_io::SampleIoError::LimitExceeded(
+                "sample budget"
+            ))
+        ) {
+            return Err(format!("expected budget failure, got {result:?}"));
+        }
+        if target_after.as_deref() != Some(&sentinel[..]) {
+            return Err("budget failure modified or removed existing target WAV".to_string());
+        }
+        if committed_present {
+            return Err("budget failure stored a committed sample".to_string());
+        }
+        if tmp_leftovers != 0 {
+            return Err(format!(
+                "budget failure left {tmp_leftovers} .tmp files behind"
             ));
         }
         Ok(())

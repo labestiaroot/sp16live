@@ -926,6 +926,51 @@ impl core::fmt::Debug for GlobalVoicePool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_stream_tail_into(
+    v: &mut VoiceSlot,
+    streamer: &crate::disk_streamer::DiskStreamer,
+    start_i: usize,
+    out_l: &mut [f32; BLOCK_FRAMES],
+    out_r: &mut [f32; BLOCK_FRAMES],
+    gl: f32,
+    gr: f32,
+) -> bool {
+    v.streaming_from_disk = true;
+    let rem = BLOCK_FRAMES.saturating_sub(start_i);
+    if rem == 0 {
+        return false;
+    }
+    let mut tail_l = [0.0f32; BLOCK_FRAMES];
+    let mut tail_r = [0.0f32; BLOCK_FRAMES];
+    let got = streamer.read_stereo_block(&mut tail_l[..rem], &mut tail_r[..rem]);
+    let mut rendered_any = false;
+    for k in 0..got {
+        if v.env.is_idle() || (!v.disk_stream_loop && v.stream_frame_pos >= v.stream_end_frame) {
+            v.active = false;
+            v.streaming_from_disk = false;
+            break;
+        }
+        let i = start_i + k;
+        let (fade_g, fade_done) = v.next_fade_gain();
+        let env_v = v.env.next_sample();
+        let fl = v.filter_l.process_sample(tail_l[k]) * env_v * fade_g;
+        let fr = v.filter_r.process_sample(tail_r[k]) * env_v * fade_g;
+        v.last_out_l = fl;
+        v.last_out_r = fr;
+        out_l[i] = scrub_f32(out_l[i] + fl * gl);
+        out_r[i] = scrub_f32(out_r[i] + fr * gr);
+        v.stream_frame_pos = v.stream_frame_pos.saturating_add(1);
+        rendered_any = true;
+        if fade_done {
+            v.active = false;
+            v.streaming_from_disk = false;
+            break;
+        }
+    }
+    rendered_any
+}
+
 /// Render a single [`VoiceSlot`] into `(out_l, out_r)` with `(gl, gr)` stereo gains using
 /// ARMv7 NEON block `Hermite4`/`Sinc16`, real-time `WsolaStretcher`/`PvocStretcher`, or
 /// seamless Core 1 `DiskStreamer` continuation past the RAM pre-roll head.
@@ -1213,7 +1258,9 @@ pub(crate) fn render_voice_slot_into(
             {
                 if let Some(streamer) = buf.disk_streamer() {
                     if v.streamer_id != 0 && streamer.instance_id() == v.streamer_id {
-                        v.streaming_from_disk = true;
+                        if render_stream_tail_into(v, streamer.as_ref(), i, out_l, out_r, gl, gr) {
+                            rendered_any = true;
+                        }
                     } else {
                         v.active = false;
                         v.streaming_from_disk = false;
@@ -1233,7 +1280,9 @@ pub(crate) fn render_voice_slot_into(
             {
                 if let Some(streamer) = buf.disk_streamer() {
                     if v.streamer_id != 0 && streamer.instance_id() == v.streamer_id {
-                        v.streaming_from_disk = true;
+                        if render_stream_tail_into(v, streamer.as_ref(), i, out_l, out_r, gl, gr) {
+                            rendered_any = true;
+                        }
                     } else {
                         v.active = false;
                         v.streaming_from_disk = false;

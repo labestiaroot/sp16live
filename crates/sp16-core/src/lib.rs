@@ -15,7 +15,8 @@ pub mod touch;
 pub mod xy_fx;
 
 pub use budget::{
-    BudgetError, BudgetGuard, BudgetPool, MemoryBudget, APP_MAX_BYTES, MIB, TOTAL_DDR3_BYTES,
+    BudgetError, BudgetGuard, BudgetPool, MemoryBudget, APP_MAX_BYTES, MIB, SAMPLE_POOL_MAX_BYTES,
+    TOTAL_DDR3_BYTES,
 };
 pub use focus::{
     FocusContext, PadMode, RackLayer, RtFocusSnapshot, RtFocusWord, EPOCH_MASK, EPOCH_MAX,

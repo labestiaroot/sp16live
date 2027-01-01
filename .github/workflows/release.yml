@@ -51,13 +51,10 @@ jobs:
           else
             TAG="${INPUT_TAG}"
           fi
-          case "${TAG}" in
-            v[0-9]*.[0-9]*.[0-9]*) ;;
-            *)
-              echo "Invalid release tag '${TAG}' (expected vMAJOR.MINOR.PATCH...)" >&2
-              exit 1
-              ;;
-          esac
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$ ]]; then
+            echo "Invalid release tag '${TAG}' (expected vMAJOR.MINOR.PATCH[-prerelease])" >&2
+            exit 1
+          fi
           SEMVER="${TAG#v}"
           IS_PRERELEASE="false"
           case "${SEMVER}" in
@@ -104,23 +101,26 @@ jobs:
           qemu-arm -L /usr/arm-linux-gnueabihf target/armv7-unknown-linux-gnueabihf/release/sp16live --self-check
 
       - name: Package self-contained BOOT-CONTRACT v0.2 bundle & verify under QEMU
+        env:
+          SEMVER: ${{ steps.meta.outputs.semver }}
+          ARCHIVE_BASE: ${{ steps.meta.outputs.archive_base }}
         run: |
           set -euo pipefail
           ulimit -c 0
           bash scripts/package-bundle.sh \
             target/armv7-unknown-linux-gnueabihf/release/sp16live \
             dist/staging \
-            --version "${{ steps.meta.outputs.semver }}" \
+            --version "${SEMVER}" \
             --auto-sysroot \
             --verify-qemu \
             --archive \
-            --archive-name "${{ steps.meta.outputs.archive_base }}"
+            --archive-name "${ARCHIVE_BASE}"
 
           mkdir -p dist/release
-          cp -f "dist/staging/${{ steps.meta.outputs.archive_base }}.tar.gz" \
-            "dist/release/${{ steps.meta.outputs.archive_base }}.tar.gz"
-          cp -f "dist/staging/${{ steps.meta.outputs.archive_base }}.zip" \
-            "dist/release/${{ steps.meta.outputs.archive_base }}.zip"
+          cp -f "dist/staging/${ARCHIVE_BASE}.tar.gz" \
+            "dist/release/${ARCHIVE_BASE}.tar.gz"
+          cp -f "dist/staging/${ARCHIVE_BASE}.zip" \
+            "dist/release/${ARCHIVE_BASE}.zip"
           cp -f dist/staging/apps/sp16live/SBOM.spdx.json \
             dist/release/SBOM.spdx.json
 

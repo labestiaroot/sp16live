@@ -48,7 +48,7 @@
 #define DRM_ETNAVIV_WAIT_FENCE 0x07
 #endif
 #ifndef DRM_ETNAVIV_GEM_CPU_PREP
-#define DRM_ETNAVIV_GEM_CPU_PREP 0x01
+#define DRM_ETNAVIV_GEM_CPU_PREP 0x04
 #endif
 #ifndef DRM_ETNAVIV_GEM_INFO
 #define DRM_ETNAVIV_GEM_INFO 0x03
@@ -150,11 +150,15 @@ struct drm_prime_handle {
 #endif
 
 #ifndef DRM_IOCTL_PRIME_FD_TO_HANDLE
-#define DRM_IOCTL_PRIME_FD_TO_HANDLE DRM_IOWR(DRM_COMMAND_BASE + 0x2e, struct drm_prime_handle)
+#define DRM_IOCTL_PRIME_FD_TO_HANDLE DRM_IOWR(0x2e, struct drm_prime_handle)
 #endif
 
 #ifndef DRM_IOCTL_PRIME_HANDLE_TO_FD
-#define DRM_IOCTL_PRIME_HANDLE_TO_FD DRM_IOWR(DRM_COMMAND_BASE + 0x2d, struct drm_prime_handle)
+#define DRM_IOCTL_PRIME_HANDLE_TO_FD DRM_IOWR(0x2d, struct drm_prime_handle)
+#endif
+
+#ifndef DRM_IOCTL_DROP_MASTER
+#define DRM_IOCTL_DROP_MASTER DRM_IO('d', 0x1f)
 #endif
 
 #ifndef ETNA_PREP_READ
@@ -174,6 +178,7 @@ _Static_assert(sizeof(struct drm_etnaviv_gem_submit) == 72u,
 #define SP16_GC320_MODEL 0x320u
 #define SP16_GC320_PROOFS_RING 1024u
 #define SP16_GC320_MAX_DIM 8192u
+#define SP16_GC320_RETRY_MAX 8
 
 static int sp16_gc320_is_valid_ctx(const sp16_gc320_ctx_t *ctx)
 {
@@ -195,6 +200,61 @@ static void sp16_gc320_reset_ctx(sp16_gc320_ctx_t *ctx)
     ctx->available = false;
 }
 
+static int sp16_gc320_open_retry(const char *path)
+{
+    int attempts;
+    int fd = -1;
+
+    for (attempts = 0; attempts < SP16_GC320_RETRY_MAX; ++attempts) {
+        fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        if (fd >= 0) {
+            return fd;
+        }
+        if (errno != EINTR) {
+            return -1;
+        }
+    }
+    errno = EINTR;
+    return -1;
+}
+
+static int sp16_gc320_ioctl_retry(int fd, unsigned long request, void *arg)
+{
+    int attempts;
+    int rc = -1;
+
+    for (attempts = 0; attempts < SP16_GC320_RETRY_MAX; ++attempts) {
+        rc = ioctl(fd, request, arg);
+        if (rc == 0) {
+            return 0;
+        }
+        if (errno != EINTR) {
+            return rc;
+        }
+    }
+    return rc;
+}
+
+static void sp16_gc320_release_fd(int fd, int drop_master)
+{
+    if (fd < 0) {
+        return;
+    }
+#if defined(__linux__)
+    if (drop_master != 0) {
+        int attempts;
+        for (attempts = 0; attempts < SP16_GC320_RETRY_MAX; ++attempts) {
+            if (ioctl(fd, DRM_IOCTL_DROP_MASTER, 0) == 0 || errno != EINTR) {
+                break;
+            }
+        }
+    }
+#else
+    (void)drop_master;
+#endif
+    (void)close(fd);
+}
+
 static int sp16_gc320_probe_fd(int fd, uint32_t *out_model)
 {
 #if defined(__linux__)
@@ -207,7 +267,7 @@ static int sp16_gc320_probe_fd(int fd, uint32_t *out_model)
     ver.name = name_buf;
     ver.name_len = (int)sizeof(name_buf) - 1;
 
-    if (ioctl(fd, DRM_IOCTL_VERSION, &ver) != 0) {
+    if (sp16_gc320_ioctl_retry(fd, DRM_IOCTL_VERSION, &ver) != 0) {
         return 0;
     }
     if (ver.name_len <= 0) {
@@ -222,7 +282,7 @@ static int sp16_gc320_probe_fd(int fd, uint32_t *out_model)
     param.pipe = ETNA_PIPE_2D;
     param.param = ETNAVIV_PARAM_GPU_MODEL;
     param.value = 0u;
-    if (ioctl(fd, DRM_IOCTL_ETNAVIV_GET_PARAM, &param) != 0) {
+    if (sp16_gc320_ioctl_retry(fd, DRM_IOCTL_ETNAVIV_GET_PARAM, &param) != 0) {
         return 0;
     }
     if ((uint32_t)param.value != SP16_GC320_MODEL) {
@@ -268,7 +328,7 @@ int sp16_gc320_open(sp16_gc320_ctx_t *ctx, uint8_t mask_way, uint8_t whole_step)
         if (sp16_hal_is_forbidden_device_path(path)) {
             continue;
         }
-        fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        fd = sp16_gc320_open_retry(path);
         if (fd < 0) {
             continue;
         }
@@ -278,7 +338,7 @@ int sp16_gc320_open(sp16_gc320_ctx_t *ctx, uint8_t mask_way, uint8_t whole_step)
             ctx->available = true;
             return 0;
         }
-        (void)close(fd);
+        sp16_gc320_release_fd(fd, strncmp(path, "/dev/dri/card", 13u) == 0 ? 1 : 0);
     }
 
     sp16_gc320_reset_ctx(ctx);
@@ -291,7 +351,7 @@ void sp16_gc320_close(sp16_gc320_ctx_t *ctx)
         return;
     }
     if (ctx->drm_fd >= 0) {
-        (void)close(ctx->drm_fd);
+        sp16_gc320_release_fd((int)ctx->drm_fd, 1);
     }
     sp16_gc320_reset_ctx(ctx);
 }

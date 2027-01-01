@@ -1218,7 +1218,7 @@ fn panel_tx_rx_crc_swab32_and_power_independence_invariants() {
     }
 
     // PanelRxFrame: verify buttons, pad_pressures (all 16), pad_contacts (all 16),
-    // pots (all 3), encoders (all 7), and raw_touch (including > 1023 clamp).
+    // pots (all 3), encoders (all 7), and raw_touch (out-of-range preserved unclamped).
     let mut rich = build_valid_rx_frame(true, false);
     rich[1..=5].copy_from_slice(&[0xA1, 0xB2, 0xC3, 0xD4, !0x10u8]);
     for i in 0..16usize {
@@ -1230,7 +1230,7 @@ fn panel_tx_rx_crc_swab32_and_power_independence_invariants() {
     rich[0x26..=0x27].copy_from_slice(&111u16.to_be_bytes());
     rich[0x28..=0x29].copy_from_slice(&555u16.to_be_bytes());
     rich[0x2A..=0x2B].copy_from_slice(&999u16.to_be_bytes());
-    rich[0x2C..=0x2D].copy_from_slice(&2000u16.to_be_bytes()); // clamped to 1023
+    rich[0x2C..=0x2D].copy_from_slice(&2000u16.to_be_bytes()); // preserved unclamped
     rich[0x2E..=0x2F].copy_from_slice(&456u16.to_be_bytes());
     let encs = [-120i16, -1, 0, 1, 25, -300, 1024];
     for (i, &val) in encs.iter().enumerate() {
@@ -1245,7 +1245,9 @@ fn panel_tx_rx_crc_swab32_and_power_independence_invariants() {
         assert_eq!(rx.buttons(), [0xA1, 0xB2, 0xC3, 0xD4, !0x10u8]);
         assert!(rx.power_pressed());
         assert!(!rx.hard_mute_echo());
-        assert_eq!(rx.raw_touch(), RawTouchSample::new(1023, 456));
+        let raw_touch = rx.raw_touch();
+        assert_eq!(raw_touch, RawTouchSample::from_raw_unclamped(2000, 456));
+        assert!(!raw_touch.is_in_range());
         assert_eq!(rx.pots(), [111, 555, 999]);
         assert_eq!(rx.encoders(), encs);
         let pressures = rx.pad_pressures();
