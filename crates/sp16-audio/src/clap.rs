@@ -286,7 +286,7 @@ fn scan_pt_dynamic_forbidden_exports(
     }
     let max_fit = (bytes.len().saturating_sub(sym_off) / syment).min(MAX_DYNAMIC_SCAN_SYMBOLS);
 
-    let exact_count = if let Some(hash_vaddr) = hash_va {
+    let dt_hash_count = if let Some(hash_vaddr) = hash_va {
         let hash_off = vaddr_to_file_offset(load_segments, hash_vaddr)
             .ok_or(ClapPreflightError::MalformedSymbolTable)?;
         let nchain_off = hash_off
@@ -294,13 +294,25 @@ fn scan_pt_dynamic_forbidden_exports(
             .ok_or(ClapPreflightError::MalformedSymbolTable)?;
         let nchain = read_u32_le(bytes, nchain_off)
             .ok_or(ClapPreflightError::MalformedSymbolTable)? as usize;
+        if nchain == 0 && gnu_hash_va.is_none() {
+            return Err(ClapPreflightError::MalformedSymbolTable);
+        }
         Some(nchain.min(max_fit))
-    } else if let Some(gnu_vaddr) = gnu_hash_va {
+    } else {
+        None
+    };
+    let gnu_hash_count = if let Some(gnu_vaddr) = gnu_hash_va {
         let gnu_off = vaddr_to_file_offset(load_segments, gnu_vaddr)
             .ok_or(ClapPreflightError::MalformedSymbolTable)?;
         Some(gnu_hash_symbol_count(bytes, gnu_off, max_fit)?)
     } else {
         None
+    };
+    let exact_count = match (dt_hash_count, gnu_hash_count) {
+        (Some(dt_count), Some(gnu_count)) => Some(dt_count.max(gnu_count)),
+        (Some(dt_count), None) => Some(dt_count),
+        (None, Some(gnu_count)) => Some(gnu_count),
+        (None, None) => None,
     };
     let count = exact_count.unwrap_or(max_fit);
     let strtab = bytes
@@ -3142,6 +3154,85 @@ mod convergence_c19_clap_tests {
         );
         assert_eq!(
             validate_armhf_clap_elf(&multi_forbidden.bytes),
+            Err(ClapPreflightError::ForbiddenExportSymbol)
+        );
+    }
+
+    #[test]
+    fn pt_dynamic_decoy_dt_hash_zero_cannot_hide_gnu_hash_forbidden_exports() {
+        let (clean_str, clean_sym) = build_export_tables(&[b"clap_entry"]);
+        let decoy_hash = build_sysv_hash(0);
+        let clean_gnu = build_gnu_hash(1, 1, 0, &[1], &[1]);
+        let clean = build_dynamic_elf(
+            &clean_str,
+            &clean_sym,
+            Some(&decoy_hash),
+            Some(&clean_gnu),
+            |l| {
+                vec![
+                    (DT_SYMTAB, l.dynsym_off as u32),
+                    (DT_STRTAB, l.dynstr_off as u32),
+                    (DT_HASH, l.hash_off as u32),
+                    (DT_GNU_HASH, l.gnu_hash_off as u32),
+                    (DT_NULL, 0),
+                ]
+            },
+        );
+        assert!(validate_armhf_clap_elf(&clean.bytes).is_ok());
+
+        let decoy_only = build_dynamic_elf(&clean_str, &clean_sym, Some(&decoy_hash), None, |l| {
+            vec![
+                (DT_SYMTAB, l.dynsym_off as u32),
+                (DT_STRTAB, l.dynstr_off as u32),
+                (DT_HASH, l.hash_off as u32),
+                (DT_NULL, 0),
+            ]
+        });
+        assert_eq!(
+            validate_armhf_clap_elf(&decoy_only.bytes),
+            Err(ClapPreflightError::MalformedSymbolTable)
+        );
+
+        let (forbid_str, forbid_sym) = build_export_tables(&[b"clap_entry", b"malloc"]);
+        let forbid_gnu = build_gnu_hash(1, 1, 0, &[1], &[0, 1]);
+        let decoy_hidden = build_dynamic_elf(
+            &forbid_str,
+            &forbid_sym,
+            Some(&decoy_hash),
+            Some(&forbid_gnu),
+            |l| {
+                vec![
+                    (DT_SYMTAB, l.dynsym_off as u32),
+                    (DT_STRTAB, l.dynstr_off as u32),
+                    (DT_HASH, l.hash_off as u32),
+                    (DT_GNU_HASH, l.gnu_hash_off as u32),
+                    (DT_NULL, 0),
+                ]
+            },
+        );
+        assert_eq!(
+            validate_armhf_clap_elf(&decoy_hidden.bytes),
+            Err(ClapPreflightError::ForbiddenExportSymbol)
+        );
+
+        let short_hash = build_sysv_hash(2);
+        let short_dt_hidden = build_dynamic_elf(
+            &forbid_str,
+            &forbid_sym,
+            Some(&short_hash),
+            Some(&forbid_gnu),
+            |l| {
+                vec![
+                    (DT_SYMTAB, l.dynsym_off as u32),
+                    (DT_STRTAB, l.dynstr_off as u32),
+                    (DT_HASH, l.hash_off as u32),
+                    (DT_GNU_HASH, l.gnu_hash_off as u32),
+                    (DT_NULL, 0),
+                ]
+            },
+        );
+        assert_eq!(
+            validate_armhf_clap_elf(&short_dt_hidden.bytes),
             Err(ClapPreflightError::ForbiddenExportSymbol)
         );
     }

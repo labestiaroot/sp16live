@@ -209,13 +209,18 @@ pub struct SystemFreeSpaceChecker;
 impl FreeSpaceChecker for SystemFreeSpaceChecker {
     fn available_bytes(&self, path: &Path) -> Result<u64, BundleError> {
         let probe_dir = existing_ancestor_dir(path)?;
+        if let Some(mount) = find_mount_info(&probe_dir) {
+            if mount.read_only {
+                return Err(BundleError::ReadOnlyFilesystem);
+            }
+        }
         if let Some(hook) = STATVFS_HOOK.get() {
             return hook(&probe_dir);
         }
-        if let Some(bytes) = query_free_bytes_via_proc_tmpfs(&probe_dir)? {
+        if let Some(bytes) = query_free_bytes_via_absolute_stat(&probe_dir) {
             return Ok(bytes);
         }
-        if let Some(bytes) = query_free_bytes_via_absolute_stat(&probe_dir) {
+        if let Some(bytes) = query_free_bytes_via_proc_tmpfs(&probe_dir)? {
             return Ok(bytes);
         }
         Err(BundleError::Io(ErrorKind::Unsupported))
@@ -247,6 +252,10 @@ struct MountInfoMatch {
 fn find_mount_info(dir: &Path) -> Option<MountInfoMatch> {
     let mountinfo = fs::read_to_string("/proc/self/mountinfo").ok()?;
     let canon = fs::canonicalize(dir).ok()?;
+    find_mount_info_in(&mountinfo, &canon)
+}
+
+fn find_mount_info_in(mountinfo: &str, canon: &Path) -> Option<MountInfoMatch> {
     let mut best_len = 0usize;
     let mut best: Option<MountInfoMatch> = None;
 
@@ -284,6 +293,20 @@ fn read_proc_mem_available_bytes() -> Option<u64> {
     None
 }
 
+fn parse_mount_size_bytes(raw: &str) -> Option<u64> {
+    let last = raw.as_bytes().last().copied();
+    let (digits, mult) = match last {
+        Some(b'k' | b'K') => (raw.get(..raw.len().saturating_sub(1))?, 1024u64),
+        Some(b'm' | b'M') => (raw.get(..raw.len().saturating_sub(1))?, 1024u64 * 1024),
+        Some(b'g' | b'G') => (
+            raw.get(..raw.len().saturating_sub(1))?,
+            1024u64 * 1024 * 1024,
+        ),
+        _ => (raw, 1u64),
+    };
+    digits.parse::<u64>().ok().and_then(|v| v.checked_mul(mult))
+}
+
 fn query_free_bytes_via_proc_tmpfs(dir: &Path) -> Result<Option<u64>, BundleError> {
     let Some(m) = find_mount_info(dir) else {
         return Ok(None);
@@ -298,16 +321,7 @@ fn query_free_bytes_via_proc_tmpfs(dir: &Path) -> Result<Option<u64>, BundleErro
     let mut size_cap: Option<u64> = None;
     for opt in m.super_opts.split(',') {
         if let Some(raw_size) = opt.strip_prefix("size=") {
-            if let Some(k) = raw_size.strip_suffix('k') {
-                size_cap = k.parse::<u64>().ok().and_then(|v| v.checked_mul(1024));
-            } else if let Some(mb) = raw_size.strip_suffix('m') {
-                size_cap = mb
-                    .parse::<u64>()
-                    .ok()
-                    .and_then(|v| v.checked_mul(1024 * 1024));
-            } else {
-                size_cap = raw_size.parse::<u64>().ok();
-            }
+            size_cap = parse_mount_size_bytes(raw_size);
         }
     }
     let avail = match (mem_avail, size_cap) {
@@ -1483,6 +1497,10 @@ impl ResumeGuard {
     /// Reads the current `resuming/resume.cbor` record if present.
     pub fn read_state(state_root: &Path) -> Result<Option<ResumeState>, BundleError> {
         validate_bundle_path(state_root)?;
+        let resuming_dir = state_root.join("resuming");
+        if !path_exists_no_symlink(&resuming_dir)? {
+            return Ok(None);
+        }
         let marker = Self::resume_marker_path(state_root);
         if !path_exists_no_symlink(&marker)? {
             return Ok(None);
@@ -1627,10 +1645,14 @@ impl ResumeGuard {
     /// clearing `resuming/resume.cbor` so subsequent boots start with `crash_count == 0`.
     pub fn mark_healthy(state_root: &Path) -> Result<(), BundleError> {
         validate_bundle_path(state_root)?;
+        let resuming_dir = state_root.join("resuming");
+        if !path_exists_no_symlink(&resuming_dir)? {
+            return Ok(());
+        }
         let marker = Self::resume_marker_path(state_root);
         if path_exists_no_symlink(&marker)? {
             fs::remove_file(&marker)?;
-            sync_dir(&state_root.join("resuming"))?;
+            sync_dir(&resuming_dir)?;
         }
         Ok(())
     }

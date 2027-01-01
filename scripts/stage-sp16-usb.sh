@@ -486,6 +486,29 @@ assert_safe_path_string "${BACKUP_DIR}" "--backup-dir"
 [ -z "${NEWKERNEL_ZIP}" ] || assert_safe_path_string "${NEWKERNEL_ZIP}" "--newkernel-zip"
 [ -z "${BOOTMENU_DIR}" ] || assert_safe_path_string "${BOOTMENU_DIR}" "--bootmenu-dir"
 
+normalize_comparable_path() {
+  local p="$1"
+  python3 -c 'import os, sys; print(os.path.realpath(os.path.abspath(sys.argv[1])))' "${p}"
+}
+
+assert_backup_dir_outside_managed_staging() {
+  local backup_norm protected protected_norm
+  backup_norm="$(normalize_comparable_path "${BACKUP_DIR}")"
+  for protected in "${USB_MOUNT}/apps/sp16live" "${USB_MOUNT}/apps/live-kernel"; do
+    protected_norm="$(normalize_comparable_path "${protected}")"
+    if [ "${backup_norm}" = "${protected_norm}" ]; then
+      die "refused --backup-dir equal to managed staging directory removed before restore: ${BACKUP_DIR} (${backup_norm})"
+    fi
+    case "${backup_norm}" in
+      "${protected_norm}/"*)
+        die "refused --backup-dir inside managed staging directory removed before restore: ${BACKUP_DIR} (${backup_norm} under ${protected_norm})"
+        ;;
+    esac
+  done
+}
+
+assert_backup_dir_outside_managed_staging
+
 WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/sp16live-stage.XXXXXX")"
 
 # ---------------------------------------------------------------------------
@@ -666,7 +689,7 @@ if [ -n "${BOOTMENU_SRC}" ]; then
   while IFS= read -r -d '' bm_file; do
     rel="${bm_file#./}"
     case "${rel}" in
-      apps/sp16live|apps/sp16live/*|apps/live-kernel|apps/live-kernel/*|sp16live/*|Plugins/*)
+      apps/sp16live|apps/sp16live/*|apps/live-kernel|apps/live-kernel/*|sp16live/*|Plugins/*|ssh|ssh/*|devaccess.conf|*.sixteen|*.sixteen/*)
         die "refused bootmenu file overlapping managed path: ${rel}"
         ;;
     esac

@@ -574,6 +574,16 @@ if ([string]::IsNullOrWhiteSpace($BackupDir)) {
 }
 Assert-SafeStagePathString -PathValue $BackupDir -ParameterName 'BackupDir' -ForbiddenRegex $forbiddenPattern
 
+$backupFull = [System.IO.Path]::GetFullPath($BackupDir).TrimEnd('\', '/')
+$usbRootFull = [System.IO.Path]::GetFullPath($usbRoot).TrimEnd('\', '/')
+foreach ($managedRel in @('apps\sp16live', 'apps\live-kernel')) {
+    $managedFull = ([System.IO.Path]::GetFullPath((Join-Path -Path $usbRootFull -ChildPath $managedRel))).TrimEnd('\', '/')
+    if ([string]::Equals($backupFull, $managedFull, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $backupFull.StartsWith($managedFull + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing BackupDir inside or equal to managed staging directory removed before restore ($managedFull): $BackupDir"
+    }
+}
+
 if (-not [string]::IsNullOrWhiteSpace($Sp16LiveBundle)) {
     Assert-SafeStagePathString -PathValue $Sp16LiveBundle -ParameterName 'Sp16LiveBundle' -ForbiddenRegex $forbiddenPattern
 }
@@ -766,8 +776,8 @@ try {
         }
 
         if ($bootmenuEntries.Count -gt 0) {
-            $protectedPrefixes = @('apps/sp16live/', 'apps/live-kernel/', 'sp16live/', 'Plugins/')
-            $protectedExactPaths = @('apps/sp16live', 'apps/live-kernel')
+            $protectedPrefixes = @('apps/sp16live/', 'apps/live-kernel/', 'sp16live/', 'Plugins/', 'ssh/')
+            $protectedExactPaths = @('apps/sp16live', 'apps/live-kernel', 'ssh', 'devaccess.conf')
             foreach ($entry in $bootmenuEntries) {
                 foreach ($exact in $protectedExactPaths) {
                     if ([string]::Equals($entry.RelPosix, $exact, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -778,6 +788,9 @@ try {
                     if ($entry.RelPosix.StartsWith($pref, [System.StringComparison]::OrdinalIgnoreCase)) {
                         throw "Refusing BootmenuDir file overlapping managed path '$pref': $($entry.RelPosix)"
                     }
+                }
+                if ($entry.RelPosix -match '(?i)(^|/)[^/]*\.sixteen(/|$)') {
+                    throw "Refusing BootmenuDir file overlapping managed user project path: $($entry.RelPosix)"
                 }
                 $destFile = Join-Path -Path $usbRoot -ChildPath $entry.RelPath
                 $destParent = Split-Path -Path $destFile -Parent

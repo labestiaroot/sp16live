@@ -112,6 +112,11 @@ impl FxPreset {
         {
             return Err(PresetError::InvalidField("name"));
         }
+        if let Some(ref pid) = self.plugin_id {
+            if pid.is_empty() || pid.len() > MAX_PRESET_PLUGIN_ID_LEN || pid.contains('\0') {
+                return Err(PresetError::InvalidField("plugin_id"));
+            }
+        }
         if self.opaque_state.len() > MAX_PRESET_OPAQUE_STATE_BYTES {
             return Err(PresetError::FileTooLarge);
         }
@@ -514,6 +519,15 @@ impl PresetStore {
     /// Deletes a `.preset` file safely inside `dir` (no traversal, no symlinks).
     pub fn delete_preset(dir: &Path, filename: &str) -> Result<(), PresetError> {
         validate_preset_path(dir)?;
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(PresetError::SymlinkNotAllowed);
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(PresetError::from(err)),
+        }
         if filename.is_empty()
             || filename.contains('/')
             || filename.contains('\\')

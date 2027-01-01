@@ -87,6 +87,11 @@ impl RawTouchSample {
     }
 
     #[inline]
+    pub const fn from_raw_unclamped(x: u16, y: u16) -> Self {
+        Self { x, y }
+    }
+
+    #[inline]
     pub const fn is_idle(self) -> bool {
         self.x <= RAW_IDLE_THRESHOLD && self.y <= RAW_IDLE_THRESHOLD
     }
@@ -297,19 +302,31 @@ impl TouchCalibration {
             return false;
         }
 
-        // Extract squared scale from first row: scale^2 = a^2 + b^2.
+        // Extract squared scale from both rows: X row = a^2 + b^2, Y row = d^2 + e^2.
         // Compare scale^2 < 0.25 (i.e. scale < 0.5) or scale^2 > 4.0 (i.e. scale > 2.0).
         let self_scale_sq = self.matrix[0] * self.matrix[0] + self.matrix[1] * self.matrix[1];
-        let ref_scale_sq =
+        let ref_scale_sq_x =
             reference.matrix[0] * reference.matrix[0] + reference.matrix[1] * reference.matrix[1];
+        let self_scale_sq_y = self.matrix[3] * self.matrix[3] + self.matrix[4] * self.matrix[4];
+        let ref_scale_sq_y =
+            reference.matrix[3] * reference.matrix[3] + reference.matrix[4] * reference.matrix[4];
         if self_scale_sq < 0.25 || self_scale_sq > 4.0 {
             return false;
         }
-        if ref_scale_sq < 0.25 || ref_scale_sq > 4.0 {
+        if ref_scale_sq_x < 0.25 || ref_scale_sq_x > 4.0 {
+            return false;
+        }
+        if self_scale_sq_y < 0.25 || self_scale_sq_y > 4.0 {
+            return false;
+        }
+        if ref_scale_sq_y < 0.25 || ref_scale_sq_y > 4.0 {
             return false;
         }
         // Relative scale ratio self/ref must stay within [0.25, 4.0] (linear 0.5x..=2.0x).
-        if self_scale_sq < 0.25 * ref_scale_sq || self_scale_sq > 4.0 * ref_scale_sq {
+        if self_scale_sq < 0.25 * ref_scale_sq_x || self_scale_sq > 4.0 * ref_scale_sq_x {
+            return false;
+        }
+        if self_scale_sq_y < 0.25 * ref_scale_sq_y || self_scale_sq_y > 4.0 * ref_scale_sq_y {
             return false;
         }
 
@@ -746,6 +763,51 @@ mod tests {
         large_shift.matrix[2] += 500.0; // shift x by +500 px > 400
         large_shift.matrix[5] += 300.0; // shift y by +300 px > 240
         assert!(!cal.is_plausible_against(&large_shift));
+    }
+
+    #[test]
+    fn touch_calibration_plausibility_validates_both_x_and_y_rows() -> Result<(), TouchCalError> {
+        let unit = TouchCalibration::from_matrix([1.0, 0.0, 10.0, 0.0, 1.0, 20.0])?;
+
+        // X row is plausible (a^2+b^2=1.0 both), but Y row is degenerate/too large.
+        let y_too_large = TouchCalibration::from_matrix([1.0, 0.0, 10.0, 0.0, 10.0, 20.0])?;
+        assert!(!y_too_large.is_plausible_against(&unit));
+        assert!(!unit.is_plausible_against(&y_too_large));
+
+        // X row is plausible, but Y row is too small (0.1^2=0.01 < 0.25).
+        let y_too_small = TouchCalibration::from_matrix([1.0, 0.0, 10.0, 0.0, 0.1, 20.0])?;
+        assert!(!y_too_small.is_plausible_against(&unit));
+        assert!(!unit.is_plausible_against(&y_too_small));
+
+        // Both rows inside absolute bounds, but relative Y ratio (2^2 / 1^2 = 4.0 ok;
+        // 2.1^2 = 4.41 > 4.0 is already absolute, use 0.4x relative: (0.4)^2 = 0.16 < 0.25
+        // of unit Y while absolute is within [0.25, 4.0] via 0.6 vs 2.0: ratio 9/4 > 4).
+        let ref_y_2 = TouchCalibration::from_matrix([1.0, 0.0, 10.0, 0.0, 2.0, 20.0])?;
+        let self_y_06 = TouchCalibration::from_matrix([1.0, 0.0, 10.0, 0.0, 0.6, 20.0])?;
+        assert!(!self_y_06.is_plausible_against(&ref_y_2));
+        assert!(!ref_y_2.is_plausible_against(&self_y_06));
+
+        // Exact Y-row scale lower/upper squared boundaries pass.
+        let min_y = TouchCalibration::from_matrix([1.0, 0.0, 10.0, 0.0, 0.5, 20.0])?;
+        let max_y = TouchCalibration::from_matrix([1.0, 0.0, 10.0, 0.0, 2.0, 20.0])?;
+        assert!(min_y.is_plausible_against(&unit));
+        assert!(max_y.is_plausible_against(&unit));
+        Ok(())
+    }
+
+    #[test]
+    fn raw_touch_sample_unclamped_preserves_out_of_range_hardware_frames() {
+        let raw = RawTouchSample::from_raw_unclamped(0xFFFF, 1024);
+        assert_eq!(raw.x, 0xFFFF);
+        assert_eq!(raw.y, 1024);
+        assert!(!raw.is_in_range());
+
+        // Debouncer rejects out-of-range frames instead of treating clamped (1023,1023) as touch.
+        let mut db = Dsx1128Debouncer::default();
+        for _ in 0..8 {
+            assert_eq!(db.process(raw), TouchEvent::None);
+        }
+        assert!(!db.is_pressed());
     }
 
     #[test]

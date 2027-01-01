@@ -458,7 +458,13 @@ impl LiveRecState {
             }
         }
 
-        let beat_in_bar = (beat_pos % beats_per_bar) as u8;
+        let rem = beat_pos % beats_per_bar;
+        let is_downbeat = rem == 0;
+        let beat_in_bar = if rem > u8::MAX as u64 {
+            u8::MAX
+        } else {
+            rem as u8
+        };
         if recording_started {
             self.pre_count_elapsed_ticks = self.pre_count_total_ticks;
             self.phase = RecPhase::Recording;
@@ -467,7 +473,7 @@ impl LiveRecState {
             return PreCountTickResult {
                 pre_count_active: false,
                 beat_fired,
-                is_downbeat: beat_fired && beat_in_bar == 0,
+                is_downbeat: beat_fired && is_downbeat,
                 beat_in_bar,
                 bars_remaining: 0,
                 recording_started: true,
@@ -481,7 +487,7 @@ impl LiveRecState {
         PreCountTickResult {
             pre_count_active: true,
             beat_fired,
-            is_downbeat: beat_fired && beat_in_bar == 0,
+            is_downbeat: beat_fired && is_downbeat,
             beat_in_bar,
             bars_remaining,
             recording_started: false,
@@ -660,6 +666,30 @@ mod convergence_c39_precount_beat_tests {
         assert_eq!(st.phase, RecPhase::Recording);
         assert!(st.is_recording_now());
         assert!(!st.is_pre_counting());
+    }
+
+    #[test]
+    fn precount_beat_in_bar_does_not_wrap_when_beats_per_bar_exceeds_u8() {
+        // beats_per_bar = 300 (> 255). Beat position 256 has rem = 256, which must
+        // saturate beat_in_bar to 255 and must not be reported as a false downbeat.
+        let mut st = LiveRecState::new();
+        st.set_pre_count_bars(1);
+        st.begin_session(300 * 960);
+        let r = st.advance_precount(257 * 960, 300 * 960, 960);
+        assert!(r.beat_fired);
+        assert!(!r.recording_started);
+        assert_eq!(r.beat_in_bar, u8::MAX);
+        assert!(!r.is_downbeat);
+
+        // True downbeat at beat position 300 (rem == 0) must still report 0 and downbeat.
+        let mut st2 = LiveRecState::new();
+        st2.set_pre_count_bars(2);
+        st2.begin_session(300 * 960);
+        let down = st2.advance_precount(301 * 960, 300 * 960, 960);
+        assert!(down.beat_fired);
+        assert!(!down.recording_started);
+        assert_eq!(down.beat_in_bar, 0);
+        assert!(down.is_downbeat);
     }
 
     #[test]
