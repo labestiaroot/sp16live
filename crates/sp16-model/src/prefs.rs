@@ -124,6 +124,27 @@ pub struct MachinePrefsStore {
     last_flush_ms: u64,
 }
 
+#[cfg(unix)]
+fn open_prefs_read_no_follow(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(crate::O_NOFOLLOW_FLAG)
+        .open(path)
+    {
+        Ok(file) => Ok(file),
+        Err(err) if crate::is_symlink_loop_error(&err) => {
+            Err(io::Error::new(io::ErrorKind::InvalidInput, "symlink"))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(unix))]
+fn open_prefs_read_no_follow(path: &Path) -> io::Result<File> {
+    File::open(path)
+}
+
 impl MachinePrefsStore {
     pub fn new() -> Self {
         Self::default()
@@ -278,7 +299,10 @@ impl MachinePrefsStore {
                 "prefs file exceeds size limit",
             ));
         }
-        let file = File::open(path)?;
+        let file = open_prefs_read_no_follow(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+        }
         let mut bytes =
             Vec::with_capacity((meta.len() as usize).min(MAX_PREFS_FILE_BYTES as usize));
         file.take(MAX_PREFS_FILE_BYTES + 1)
@@ -479,6 +503,40 @@ mod tests {
             assert!(store.save_atomic(&via_link_dir).is_err());
         }
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_prefs_read_no_follow_rejects_symlink_target() {
+        let base = std::env::temp_dir().join(format!(
+            "sp16_prefs_nofollow_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        assert!(fs::create_dir_all(&base).is_ok());
+        let real = base.join("real.cbor");
+        let store = MachinePrefsStore::new();
+        assert!(store.save_atomic(&real).is_ok());
+        let link = base.join("link.cbor");
+        assert!(std::os::unix::fs::symlink(&real, &link).is_ok());
+        assert!(MachinePrefsStore::load_from_file(&link).is_err());
+        assert!(
+            matches!(
+                open_prefs_read_no_follow(&link),
+                Err(ref err) if err.kind() == io::ErrorKind::InvalidInput
+            ),
+            "symlink open must fail"
+        );
+        assert!(
+            matches!(
+                open_prefs_read_no_follow(&base.join("missing.cbor")),
+                Err(ref err) if err.kind() == io::ErrorKind::NotFound
+            ),
+            "missing open must fail"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 

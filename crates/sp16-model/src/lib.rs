@@ -1673,6 +1673,7 @@ impl UndoLog {
         self.evict_past_for(group.estimated_bytes);
         self.estimated_bytes = self.estimated_bytes.saturating_add(group.estimated_bytes);
         self.past.push_back(group);
+        self.sealed = false;
         self.state_id = self.state_id.wrapping_add(1);
         Ok(Some(tx_id))
     }
@@ -1839,7 +1840,8 @@ impl UndoLog {
     /// This prevents coalescing of subsequent edits into the top group.
     pub fn touch(&mut self) {
         self.state_id = self.state_id.wrapping_add(1);
-        self.sealed = false;
+        self.sealed = true;
+        self.save_checkpoint = SaveCheckpoint::Lost;
     }
 
     /// Clears the redo stack.
@@ -2378,6 +2380,8 @@ impl AppModel {
 
     pub fn rack_mut(&mut self, rack: RackId) -> &mut RackModel {
         let racks = Arc::make_mut(&mut self.racks);
+        self.dirty_scenes_mask |= 1u16 << rack.index();
+        self.revision = self.revision.wrapping_add(1);
         &mut racks[rack.index()]
     }
 
@@ -2388,6 +2392,8 @@ impl AppModel {
 
     pub fn track_mut(&mut self, rack: RackId, track: TrackId) -> &mut TrackModel {
         let racks = Arc::make_mut(&mut self.racks);
+        self.dirty_scenes_mask |= 1u16 << rack.index();
+        self.revision = self.revision.wrapping_add(1);
         &mut racks[rack.index()].tracks[track.index()]
     }
 
@@ -8121,5 +8127,81 @@ mod tests {
         let before_empty_rollback = rlog.state_id();
         assert!(rlog.rollback_tx_entries().is_ok());
         assert_eq!(rlog.state_id(), before_empty_rollback);
+    }
+
+    #[test]
+    fn undo_log_seal_blocks_coalescing_until_commit_resets_seal() {
+        let mut log = UndoLog::new();
+        let op1 = ReversibleOp::BpmX100 {
+            before: 12_000,
+            after: 12_100,
+        };
+        let op2 = ReversibleOp::BpmX100 {
+            before: 12_100,
+            after: 12_200,
+        };
+        let op3 = ReversibleOp::BpmX100 {
+            before: 12_200,
+            after: 12_300,
+        };
+        assert_eq!(log.record_coalesced(5, op1, 1_000), Ok(false));
+        log.seal();
+        assert_eq!(log.record_coalesced(5, op2, 1_200), Ok(false));
+        assert_eq!(log.undo_len(), 2);
+        assert_eq!(log.record_coalesced(5, op3, 1_300), Ok(true));
+        assert_eq!(log.undo_len(), 2);
+    }
+
+    #[test]
+    fn undo_log_touch_marks_dirty_and_blocks_coalescing() {
+        let mut log = UndoLog::new();
+        let op1 = ReversibleOp::BpmX100 {
+            before: 12_000,
+            after: 12_100,
+        };
+        let op2 = ReversibleOp::BpmX100 {
+            before: 12_100,
+            after: 12_200,
+        };
+        assert_eq!(log.record_coalesced(6, op1, 1_000), Ok(false));
+        log.mark_saved();
+        assert!(!log.is_dirty());
+        let saved_sid = log.state_id();
+        log.touch();
+        assert_eq!(log.state_id(), saved_sid.wrapping_add(1));
+        assert!(log.is_dirty());
+        log.mark_clean_at(saved_sid);
+        assert!(log.is_dirty());
+        assert_eq!(log.record_coalesced(6, op2, 1_100), Ok(false));
+        assert_eq!(log.undo_len(), 2);
+    }
+
+    #[test]
+    fn rack_and_track_mut_bump_revision_and_mark_scene_dirty() {
+        let mut model = AppModel::new();
+        model.mark_saved();
+        assert_eq!(model.dirty_scenes_mask(), 0);
+        let r5 = RackId::from_const(5);
+        let r9 = RackId::from_const(9);
+        let t3 = TrackId::from_const(3);
+
+        let rev0 = model.snapshot().revision;
+        {
+            let rack = model.rack_mut(r5);
+            rack.name = "R05-MUT".to_owned();
+        }
+        assert_eq!(model.rack(r5).name, "R05-MUT");
+        assert_eq!(model.dirty_scenes_mask(), 1u16 << 5);
+        assert_eq!(model.snapshot().revision, rev0.wrapping_add(1));
+
+        let rev1 = model.snapshot().revision;
+        {
+            let track = model.track_mut(r9, t3);
+            track.name = "T03-MUT".to_owned();
+        }
+        assert_eq!(model.track(r9, t3).name, "T03-MUT");
+        assert_eq!(model.dirty_scenes_mask(), (1u16 << 5) | (1u16 << 9));
+        assert_eq!(model.snapshot().revision, rev1.wrapping_add(1));
+        assert!(model.is_dirty());
     }
 }

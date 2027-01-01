@@ -2009,11 +2009,22 @@ fn write_commit_marker(path: &Path, marker: &CommitMarker) -> Result<(), BundleE
         "v1\nstep=commit\nmanifest_crc32c={:08x}\nmanifest_sha256={}\n",
         marker.manifest_crc32c, marker.manifest_sha256
     );
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(crate::O_NOFOLLOW_FLAG);
+    }
+    let mut file = opts.open(path).map_err(|err| {
+        if crate::is_symlink_loop_error(&err) {
+            BundleError::SymlinkNotAllowed
+        } else {
+            BundleError::from(err)
+        }
+    })?;
+    if !file.metadata()?.is_file() {
+        return Err(BundleError::NotARegularFile);
+    }
     file.write_all(payload.as_bytes())?;
     file.sync_all()?;
     Ok(())
@@ -7239,7 +7250,10 @@ fn copy_dir_recursive_no_symlinks(src: &Path, dst: &Path) -> Result<(), BundleEr
         if file_type.is_dir() {
             copy_dir_recursive_no_symlinks(&src_path, &dst_path)?;
         } else if file_type.is_file() {
-            let mut reader = File::open(&src_path)?;
+            let mut reader = open_readonly_no_follow_checked(&src_path)?;
+            if !reader.metadata()?.is_file() {
+                return Err(BundleError::NotARegularFile);
+            }
             let mut writer = OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -7276,7 +7290,7 @@ fn unique_tmp_path(root: &Path, base: &str, suffix: &str) -> PathBuf {
         name.push_str(&i.to_string());
         name.push_str(suffix);
         let candidate = root.join(name);
-        if !candidate.exists() {
+        if std::fs::symlink_metadata(&candidate).is_err() {
             return candidate;
         }
     }
@@ -8815,6 +8829,62 @@ mod tests {
                 Err(BundleError::Io(ErrorKind::NotFound))
             ));
         }
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_commit_marker_rejects_symlink_at_b_commit_and_writes_regular_file(
+    ) -> Result<(), String> {
+        let root = make_temp_dir("c32_commit_symlink").map_err(|e| format!("tmp: {e}"))?;
+        let marker = CommitMarker {
+            manifest_crc32c: 0x1234_abcd,
+            manifest_sha256: "a".repeat(64),
+        };
+        let marker_path = root.join("real.sixteen.B.commit");
+        write_commit_marker(&marker_path, &marker).map_err(|e| format!("write: {e}"))?;
+        let written = fs::read_to_string(&marker_path).map_err(|e| format!("read back: {e}"))?;
+        assert!(written.contains("step=commit"));
+
+        let victim = root.join("victim.txt");
+        fs::write(&victim, b"keep-me").map_err(|e| format!("write victim: {e}"))?;
+        let link_path = root.join("link.sixteen.B.commit");
+        std::os::unix::fs::symlink(&victim, &link_path).map_err(|e| format!("symlink: {e}"))?;
+        assert!(matches!(
+            write_commit_marker(&link_path, &marker),
+            Err(BundleError::SymlinkNotAllowed)
+        ));
+        let victim_after = fs::read_to_string(&victim).map_err(|e| format!("read victim: {e}"))?;
+        assert_eq!(victim_after, "keep-me");
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dir_recursive_no_symlinks_copies_regular_and_rejects_symlink_files(
+    ) -> Result<(), String> {
+        let root = make_temp_dir("c32_copy_dir").map_err(|e| format!("tmp: {e}"))?;
+        let src = root.join("src");
+        fs::create_dir_all(&src).map_err(|e| format!("mkdir: {e}"))?;
+        fs::write(src.join("a.bin"), b"hello").map_err(|e| format!("write: {e}"))?;
+        let dst = root.join("dst");
+        copy_dir_recursive_no_symlinks(&src, &dst).map_err(|e| format!("copy: {e}"))?;
+        let copied = fs::read_to_string(dst.join("a.bin")).map_err(|e| format!("read: {e}"))?;
+        assert_eq!(copied, "hello");
+
+        let victim = root.join("victim.bin");
+        fs::write(&victim, b"secret").map_err(|e| format!("write victim: {e}"))?;
+        std::os::unix::fs::symlink(&victim, src.join("link.bin"))
+            .map_err(|e| format!("symlink: {e}"))?;
+        let dst2 = root.join("dst2");
+        assert!(matches!(
+            copy_dir_recursive_no_symlinks(&src, &dst2),
+            Err(BundleError::SymlinkNotAllowed)
+        ));
 
         let _ = fs::remove_dir_all(&root);
         Ok(())

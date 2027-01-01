@@ -1323,6 +1323,9 @@ pub fn update(model: &mut AppModel, msg: UiMsg) -> UiEffects {
 pub fn update_ui(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects {
     let prev_screen = model.active_screen();
     let fx = update_ui_inner(model, ui, msg);
+    if ui.any_modal_open(&model.snapshot()) {
+        ui.active_drag = None;
+    }
     ui.last_screen = Some(prev_screen);
     ui.last_revision = model.snapshot().revision;
     fx
@@ -1374,6 +1377,11 @@ fn update_ui_inner(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffe
             apply_direct(model, ui, action)
         }
         UiMsg::TouchMove(pt) => {
+            let snap = model.snapshot();
+            if ui.any_modal_open(&snap) {
+                ui.active_drag = None;
+                return UiEffects::default();
+            }
             if let Some(mut active) = ui.active_drag {
                 let fx = apply_drag_point(model, ui, active.rect, active.kind, pt, false);
                 active.last_y = pt.y;
@@ -1384,6 +1392,11 @@ fn update_ui_inner(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffe
             }
         }
         UiMsg::TouchUp(pt) => {
+            let snap = model.snapshot();
+            if ui.any_modal_open(&snap) {
+                ui.active_drag = None;
+                return UiEffects::default();
+            }
             if let Some(active) = ui.active_drag.take() {
                 if active.kind == DragKind::TouchStripBar && !model.touch_strip().hold {
                     // Release non-held Touch Strip cleanly back to center on Pitch mode.
@@ -6064,5 +6077,86 @@ mod c20_ui_regressions {
         );
         assert_eq!(model.rack(rack).volume, after_back);
         assert!(ui.active_drag.is_none());
+    }
+
+    #[test]
+    fn c32_touch_move_and_up_ignore_drags_and_clear_active_drag_while_modal_open() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let rack = RackId::from_const(0);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Mixer));
+        let fader_rect = RectI16::new(100, 100, 44, 200);
+        let baseline_volume = model.rack(rack).volume;
+
+        ui.active_drag = Some(ActiveDrag {
+            rect: fader_rect,
+            kind: DragKind::RackFader(rack),
+            last_y: 150,
+            down_y: 150,
+        });
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenPowerSheet);
+        assert!(ui.active_drag.is_none());
+
+        ui.active_drag = Some(ActiveDrag {
+            rect: fader_rect,
+            kind: DragKind::RackFader(rack),
+            last_y: 150,
+            down_y: 150,
+        });
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::TouchMove(sp16_core::TouchPoint::from_f32_clamped(110.0, 400.0)),
+        );
+        assert!(ui.active_drag.is_none());
+        assert_eq!(model.rack(rack).volume, baseline_volume);
+
+        ui.active_drag = Some(ActiveDrag {
+            rect: fader_rect,
+            kind: DragKind::RackFader(rack),
+            last_y: 150,
+            down_y: 150,
+        });
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::TouchUp(sp16_core::TouchPoint::from_f32_clamped(110.0, 400.0)),
+        );
+        assert!(ui.active_drag.is_none());
+        assert_eq!(model.rack(rack).volume, baseline_volume);
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::PowerCancel);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenContextSheet);
+        assert!(ui.active_drag.is_none());
+        let xy_before = *model.xy_fx();
+        let xy_rect = RectI16::new(0, 0, 200, 100);
+
+        ui.active_drag = Some(ActiveDrag {
+            rect: xy_rect,
+            kind: DragKind::XyFxPad,
+            last_y: 10,
+            down_y: 10,
+        });
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::TouchMove(sp16_core::TouchPoint::from_f32_clamped(150.0, 80.0)),
+        );
+        assert!(ui.active_drag.is_none());
+        assert_eq!(*model.xy_fx(), xy_before);
+
+        ui.active_drag = Some(ActiveDrag {
+            rect: xy_rect,
+            kind: DragKind::XyFxPad,
+            last_y: 10,
+            down_y: 10,
+        });
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::TouchUp(sp16_core::TouchPoint::from_f32_clamped(150.0, 80.0)),
+        );
+        assert!(ui.active_drag.is_none());
+        assert_eq!(*model.xy_fx(), xy_before);
     }
 }
