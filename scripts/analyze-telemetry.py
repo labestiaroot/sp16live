@@ -420,6 +420,12 @@ def grade_result(col: Collector, perc):
     return "H"
 
 
+def _is_incomplete_failure(failure: str) -> bool:
+    return failure in ("no_samples", "no_latency_samples") or failure.startswith(
+        ("missing_required:", "collection_failures:")
+    )
+
+
 def build_summary(col: Collector, root: Path, allow_incomplete: bool = False):
     perc = compute_percentiles(col.latencies)
     grade = grade_result(col, perc)
@@ -463,7 +469,8 @@ def build_summary(col: Collector, root: Path, allow_incomplete: bool = False):
         failures.append("rt_latency_over_budget")
     if col.midi_status is not None and col.midi_status != "pass":
         failures.append("midi_status:" + str(col.midi_status))
-    exit_code = 0 if (not failures or allow_incomplete) else 1
+    hard_failures = [f for f in failures if not _is_incomplete_failure(f)]
+    exit_code = 0 if (not failures or (allow_incomplete and not hard_failures)) else 1
     sp_sha = _git_sha(_repo_root())
     nk_sha = _newkernel_sha()
     summary = {
@@ -696,6 +703,7 @@ def self_test():
         assert fail_result["peak_soc_temp_c"] >= TEMP_FAIL_C
         assert fail_result["evidence_fail_phases"] == ["P4"]
         assert main([str(fail_root), "--json"]) != 0
+        assert main([str(fail_root), "--json", "--allow-incomplete"]) != 0
 
     with tempfile.TemporaryDirectory(prefix="sp16-analyze-selftest-hil-") as td:
         hil_root = Path(td)

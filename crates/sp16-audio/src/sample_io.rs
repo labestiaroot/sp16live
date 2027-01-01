@@ -39,6 +39,10 @@ const O_NOFOLLOW_FLAG: i32 = 0o100000;
 const O_NOFOLLOW_FLAG: i32 = 0o400000;
 #[cfg(all(unix, not(target_os = "linux")))]
 const O_NOFOLLOW_FLAG: i32 = 0o400000;
+#[cfg(target_os = "linux")]
+const O_NONBLOCK_FLAG: i32 = 0x800;
+#[cfg(all(unix, not(target_os = "linux")))]
+const O_NONBLOCK_FLAG: i32 = 0x0004;
 
 /// Source container format detected by [`decode_audio_bytes`] / [`decode_audio_file`].
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
@@ -153,7 +157,7 @@ fn read_audio_file_bytes_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>,
     opts.read(true);
     #[cfg(unix)]
     {
-        opts.custom_flags(O_NOFOLLOW_FLAG);
+        opts.custom_flags(O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG);
     }
     let mut file = opts
         .open(path)

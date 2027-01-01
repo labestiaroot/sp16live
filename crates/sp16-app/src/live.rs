@@ -3491,6 +3491,8 @@ struct SharedPanelCues {
     strip_pos: AtomicU8,
     /// Per-pad pending hit packed as `(vel << 8) | 0x8000_0000` (each drained independently).
     pad_hits: [AtomicU32; 16],
+    /// Cumulative panel RX CRC-16/X-25 mismatch count surfaced in app status JSON.
+    panel_crc_errors: AtomicU64,
 }
 
 impl SharedPanelCues {
@@ -3500,7 +3502,12 @@ impl SharedPanelCues {
             held_step: AtomicU8::new(0xFF),
             strip_pos: AtomicU8::new(64),
             pad_hits: [const { AtomicU32::new(0) }; 16],
+            panel_crc_errors: AtomicU64::new(0),
         }
+    }
+
+    fn record_panel_crc_error(&self) {
+        self.panel_crc_errors.fetch_add(1, Ordering::Relaxed);
     }
 
     fn record_pad_hit(&self, pad: u8, vel: u8) {
@@ -3704,6 +3711,28 @@ pub fn discover_eth0_ipv4() -> [u8; 4] {
     }
 
     PRODJLINK_LINKLOCAL_IPV4
+}
+
+/// Reads the current process resident set size from `/proc/self/status` (`VmRSS`, KiB -> MiB).
+/// Returns `None` on non-Linux or read/parse errors so callers can fall back cleanly.
+pub fn read_self_rss_mib() -> Option<u64> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        let Some(rest) = line.strip_prefix("VmRSS:") else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let kib = fields.next()?.parse::<u64>().ok()?;
+        return Some(kib / 1024);
+    }
+    None
+}
+
+/// Reads `/sys/class/net/eth0/carrier`; returns `true` only when trimmed content is `"1"`.
+pub fn read_eth0_carrier() -> bool {
+    fs::read_to_string("/sys/class/net/eth0/carrier")
+        .map(|raw| raw.trim() == "1")
+        .unwrap_or(false)
 }
 
 /// Shared Pro DJ Link config + live BeatGrid telemetry exchanged atomically between Core 0
@@ -5588,7 +5617,15 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                     let mut rx_bytes = [0u8; PANEL_FRAME_LEN];
 
                     if panel.xfer(&tx_bytes, &mut rx_bytes).is_ok() {
-                        if let Ok(rx) = PanelRxFrame::parse(&rx_bytes) {
+                        let parsed_rx = match PanelRxFrame::parse(&rx_bytes) {
+                            Ok(rx) => Some(rx),
+                            Err(sp16_core::PanelRxError::CrcMismatch { .. }) => {
+                                panel_cues.record_panel_crc_error();
+                                None
+                            }
+                            Err(_) => None,
+                        };
+                        if let Some(rx) = parsed_rx {
                             // 1. Active-LOW POWER key (`RX[5] bit 4`, >= 50 ms debounce, >= 1500 ms -> PowerSheet).
                             if power_debouncer.update_3ms(&rx) == PowerKeyEvent::PowerSheetRequested
                             {
@@ -6753,6 +6790,12 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
             last_app_status_write = Instant::now();
             let rt_p99_us = compute_rt_p99_us(&rt_lat_window);
             let rt_max_us = core0_rt_max_us.load(Ordering::Relaxed);
+            let audio_probe = crate::hil_probe::probe_kernel_audio_telemetry();
+            let ssi_faults = audio_probe
+                .fifo_errors
+                .map(|(tue0, roe0)| tue0.saturating_add(roe0))
+                .unwrap_or(0);
+            let panel_crc_errors = shared_panel_cues.panel_crc_errors.load(Ordering::Relaxed);
             let status_snap = AppStatusSnapshot {
                 app: "sp16live".to_owned(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -6765,20 +6808,20 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                 xruns: alsa_xruns_counter
                     .load(Ordering::Relaxed)
                     .max(u64::from(latest_rt_tel.xrun_count)),
-                ssi_faults: 0,
+                ssi_faults,
                 rt_p99_us,
                 rt_max_us,
-                rss_mib: u64::from(tel_agg.ram_used_mib),
+                rss_mib: read_self_rss_mib().unwrap_or(u64::from(tel_agg.ram_used_mib)),
                 budget_mib: 832,
                 soc_temp_c: f64::from(tel_agg.thermal_c),
                 uptime_s: now_ms / 1000,
-                panel_crc_errors: 0,
+                panel_crc_errors,
                 thermal_status: crate::surface_hw_612::ThermalZoneStatus::from_celsius(
                     tel_agg.thermal_c,
                 )
                 .as_str()
                 .to_owned(),
-                eth0_carrier: false,
+                eth0_carrier: read_eth0_carrier(),
             };
             let _ = write_app_status_json(Path::new("/run/sp16-app-status.json"), &status_snap);
         }

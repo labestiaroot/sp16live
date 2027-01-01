@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import errno
 import json
+import math
 import os
 import select
 import sys
@@ -207,7 +208,27 @@ def status_exit_code(status: str) -> int:
     return 0 if status == "pass" else 1
 
 
+def _is_positive_finite(value) -> bool:
+    if not isinstance(value, (int, float)):
+        return False
+    f = float(value)
+    return math.isfinite(f) and f > 0.0
+
+
+def _parse_positive_finite(raw):
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value) or value <= 0.0:
+        return None
+    return value
+
+
 def run_live(device, bpm, seconds, burst_notes, sysex_bytes):
+    if not (_is_positive_finite(bpm) and _is_positive_finite(seconds)):
+        print(json.dumps({"status": "error", "reason": "invalid_args"}))
+        return 2
     period_s = 60.0 / (bpm * 24.0)
     fd = None
     device_opened = False
@@ -313,11 +334,16 @@ def main():
     p.add_argument("--list", action="store_true", help="List detected ALSA RawMIDI devices")
     p.add_argument("--self-test", action="store_true", help="Run offline unit self-test")
     p.add_argument("--device", default="", help="RawMIDI device path (e.g. /dev/snd/midiC1D0)")
-    p.add_argument("--bpm", type=float, default=128.0)
-    p.add_argument("--seconds", type=float, default=10.0)
+    p.add_argument("--bpm", default=128.0)
+    p.add_argument("--seconds", default=10.0)
     p.add_argument("--burst-notes", type=int, default=1)
     p.add_argument("--sysex-bytes", type=int, default=32)
     args = p.parse_args()
+    bpm = _parse_positive_finite(args.bpm)
+    seconds = _parse_positive_finite(args.seconds)
+    if bpm is None or seconds is None:
+        print(json.dumps({"status": "error", "reason": "invalid_args"}))
+        return 2
     if args.self_test:
         return run_self_test()
     if args.list:
@@ -329,7 +355,7 @@ def main():
             print(json.dumps({"status": "error", "reason": "no_sp16_rawmidi_device_found"}))
             return 2
         args.device = devs[0]["device"]
-    return run_live(args.device, args.bpm, args.seconds, args.burst_notes, args.sysex_bytes)
+    return run_live(args.device, bpm, seconds, args.burst_notes, args.sysex_bytes)
 
 
 if __name__ == "__main__":

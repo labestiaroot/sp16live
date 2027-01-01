@@ -730,6 +730,11 @@ pub trait ClapProcessor: Send {
     /// Reset internal DSP state without allocating.
     fn reset(&mut self) {}
 
+    /// Reported resident footprint of this plugin binary/instance in bytes (`0` = unknown).
+    fn footprint_bytes(&self) -> usize {
+        0
+    }
+
     /// Serialize opaque plugin state bytes (off-RT).
     fn save_state(&self, _out: &mut Vec<u8>) {}
 
@@ -997,6 +1002,14 @@ impl ClapSlotRuntime {
             let _guard = KeepDenormalMode::enter();
             proc_box.reset();
         }
+    }
+
+    /// Reported plugin footprint in bytes (`0` when the processor does not report one).
+    #[inline]
+    pub fn footprint_bytes(&self) -> usize {
+        self.processor
+            .as_ref()
+            .map_or(0, |processor| processor.footprint_bytes())
     }
 
     /// Move a faulted processor out of this slot and into [`ClapQuarantineLedger`]'s immortal
@@ -1940,14 +1953,16 @@ impl ClapHostPool {
                 if bank.slot_keys[i].load(Ordering::Acquire) != RACK_KEY_EMPTY {
                     if let Some(mut guard) = bank.slots[i].borrow_mut_lockfree() {
                         if let Some(rt) = guard.as_mut() {
+                            let actual_footprint = rt.footprint_bytes();
+                            let footprint_bytes = if actual_footprint > 0 {
+                                actual_footprint.max(64 * 1024)
+                            } else {
+                                default_footprint_bytes
+                            };
                             if rt.is_quarantined()
                                 && !rt.is_missing()
                                 && matches!(
-                                    rt.transfer_to_quarantine(
-                                        ledger,
-                                        budget,
-                                        default_footprint_bytes
-                                    ),
+                                    rt.transfer_to_quarantine(ledger, budget, footprint_bytes),
                                     Ok(true)
                                 )
                             {
@@ -1964,14 +1979,16 @@ impl ClapHostPool {
                 if (bmask & (1u16 << i)) != 0 {
                     if let Some(mut guard) = self.bus_slots[i].borrow_mut_lockfree() {
                         if let Some(rt) = guard.as_mut() {
+                            let actual_footprint = rt.footprint_bytes();
+                            let footprint_bytes = if actual_footprint > 0 {
+                                actual_footprint.max(64 * 1024)
+                            } else {
+                                default_footprint_bytes
+                            };
                             if rt.is_quarantined()
                                 && !rt.is_missing()
                                 && matches!(
-                                    rt.transfer_to_quarantine(
-                                        ledger,
-                                        budget,
-                                        default_footprint_bytes
-                                    ),
+                                    rt.transfer_to_quarantine(ledger, budget, footprint_bytes),
                                     Ok(true)
                                 )
                             {

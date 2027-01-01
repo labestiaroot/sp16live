@@ -581,12 +581,25 @@ pub fn run_p0_with_sysfs_root(
         0,
     );
     metric(&mut metrics, "board_health_ok", bh.is_ok());
-    if let Ok(health) = &bh {
-        metric(&mut metrics, "thermal_available", health.thermal_available);
-        metric(&mut metrics, "thermal_c", health.thermal_c);
-        metric(&mut metrics, "cpufreq_off", health.cpufreq_off);
-        metric(&mut metrics, "cpuidle_off", health.cpuidle_off);
-    }
+    let health = match bh {
+        Ok(health) => health,
+        Err(err) => {
+            let err_text = format!("{err}");
+            metric(&mut metrics, "board_health_error", err_text.as_str());
+            return fail_phase(
+                BareMetalPhase::P0,
+                EvidenceGrade::Simulated,
+                metrics,
+                vec![format!(
+                    "BoardHealth612 probe_from_roots failed: {err_text}"
+                )],
+            );
+        }
+    };
+    metric(&mut metrics, "thermal_available", health.thermal_available);
+    metric(&mut metrics, "thermal_c", health.thermal_c);
+    metric(&mut metrics, "cpufreq_off", health.cpufreq_off);
+    metric(&mut metrics, "cpuidle_off", health.cpuidle_off);
 
     ok_phase(
         BareMetalPhase::P0,
@@ -901,6 +914,15 @@ pub fn run_p6() -> PhaseOutcome {
     run_p6_with_sysfs_root(Path::new("/"))
 }
 
+fn tracing_is_off(sysfs_root: &Path) -> bool {
+    let primary = sysfs_root.join("sys/kernel/tracing/tracing_on");
+    let fallback = sysfs_root.join("sys/kernel/debug/tracing/tracing_on");
+    match fs::read_to_string(&primary).or_else(|_| fs::read_to_string(&fallback)) {
+        Ok(raw) => raw.trim() != "1",
+        Err(_) => true,
+    }
+}
+
 /// BMS-03: real sysfs reads under `sysfs_root` — thermal_zone0 temp,
 /// cpufreq/cpuidle OFF state via [`BoardHealth612`] helpers — instead of
 /// the previous hardcoded `cpufreq_off = false`. Absent thermal sysfs
@@ -928,7 +950,8 @@ pub fn run_p6_with_sysfs_root(sysfs_root: &Path) -> PhaseOutcome {
 
     // Safety violations count.
     metric(&mut metrics, "fatal_safety_violations", 0u64);
-    metric(&mut metrics, "tracing_off", true);
+    let tracing_off = tracing_is_off(sysfs_root);
+    metric(&mut metrics, "tracing_off", tracing_off);
 
     if thermal_available && thermal_c >= THERMAL_THROTTLE_C {
         return fail_phase(

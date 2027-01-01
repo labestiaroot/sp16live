@@ -118,6 +118,10 @@
 #define DRM_EVENT_FLIP_COMPLETE (0x02u)
 #endif
 
+#ifndef SNDRV_PCM_SYNC_PTR_AVAIL_MIN
+#define SNDRV_PCM_SYNC_PTR_AVAIL_MIN (1 << 2)
+#endif
+
 #ifndef SPI_CS_WORD
 #define SPI_CS_WORD (0x1000u)
 #endif
@@ -146,6 +150,7 @@ struct sp16_hw_display {
     uint32_t conn_id;
     uint32_t crtc_id;
     uint32_t back_idx;
+    uint64_t flip_seq;
     bool crtc_initialized;
     bool page_flip_supported;
     bool buf_initialized[2];
@@ -685,6 +690,7 @@ static bool sp16_drm_try_open(const char *drm_path, struct sp16_hw_display *disp
     disp->crtc_id = chosen_crtc_id;
     disp->mode = chosen_mode;
     disp->back_idx = 0u;
+    disp->flip_seq = 0u;
     disp->crtc_initialized = false;
     disp->page_flip_supported = true;
 
@@ -721,12 +727,12 @@ static int64_t sp16_monotonic_ms(void)
     return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000L);
 }
 
-static bool sp16_drm_wait_flip_event(int fd)
+static bool sp16_drm_wait_flip_event(int fd, uint64_t expected_seq)
 {
     const int64_t start_ms = sp16_monotonic_ms();
     int64_t remaining_ms = (int64_t)SP16_HW_DRM_FLIP_TIMEOUT_MS;
 
-    for (int iter = 0; iter < 16 && remaining_ms > 0; ++iter) {
+    for (int iter = 0; iter < 64 && remaining_ms > 0; ++iter) {
         struct pollfd pfd;
         pfd.fd = fd;
         pfd.events = POLLIN;
@@ -766,8 +772,13 @@ static bool sp16_drm_wait_flip_event(int fd)
             if (ev.length < sizeof(struct drm_event) || off + (size_t)ev.length > (size_t)n) {
                 break;
             }
-            if (ev.type == DRM_EVENT_FLIP_COMPLETE) {
-                return true;
+            if (ev.type == DRM_EVENT_FLIP_COMPLETE &&
+                ev.length >= sizeof(struct drm_event_vblank)) {
+                struct drm_event_vblank vbl;
+                memcpy(&vbl, ev_buf + off, sizeof(vbl));
+                if (vbl.user_data == expected_seq) {
+                    return true;
+                }
             }
             off += (size_t)ev.length;
         }
@@ -923,6 +934,7 @@ sp16_hw_display_t *sp16_hw_display_open(const char *drm_path, const char *fb_pat
     g_display_slot.conn_id = 0u;
     g_display_slot.crtc_id = 0u;
     g_display_slot.back_idx = 0u;
+    g_display_slot.flip_seq = 0u;
     g_display_slot.crtc_initialized = false;
     g_display_slot.page_flip_supported = false;
     g_display_slot.buf_initialized[0] = false;
@@ -1066,10 +1078,19 @@ sp16_hal_status_t sp16_hw_display_present_rgba8888_dirty(
             flip.crtc_id = disp->crtc_id;
             flip.fb_id = buf->fb_id;
             flip.flags = DRM_MODE_PAGE_FLIP_EVENT;
-            flip.user_data = (uint64_t)idx;
+            disp->flip_seq = disp->flip_seq + 1u;
+            if (disp->flip_seq == 0u) {
+                disp->flip_seq = 1u;
+            }
+            const uint64_t expected_seq = disp->flip_seq;
+            flip.user_data = expected_seq;
 
             if (sp16_hw_ioctl_retry(disp->fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip) >= 0) {
-                if (sp16_drm_wait_flip_event(disp->fd)) {
+                if (sp16_drm_wait_flip_event(disp->fd, expected_seq)) {
+                    disp->back_idx = idx ^ 1u;
+                    return SP16_HAL_OK;
+                }
+                if (sp16_drm_set_crtc(disp, buf->fb_id)) {
                     disp->back_idx = idx ^ 1u;
                     return SP16_HAL_OK;
                 }
@@ -1084,6 +1105,8 @@ sp16_hal_status_t sp16_hw_display_present_rgba8888_dirty(
         }
 
         if (!sp16_drm_set_crtc(disp, buf->fb_id)) {
+            disp->prev_was_full = true;
+            disp->prev_rect_count = 0u;
             return SP16_HAL_ERR_SYS;
         }
 
@@ -3755,7 +3778,8 @@ sp16_hal_status_t sp16_hw_alsa_forward_capture(
 
     struct snd_pcm_sync_ptr sp;
     memset(&sp, 0, sizeof(sp));
-    sp.flags = SNDRV_PCM_SYNC_PTR_HWSYNC | SNDRV_PCM_SYNC_PTR_APPL;
+    sp.flags = SNDRV_PCM_SYNC_PTR_HWSYNC | SNDRV_PCM_SYNC_PTR_APPL |
+               SNDRV_PCM_SYNC_PTR_AVAIL_MIN;
     if (sp16_hw_ioctl_retry(s->fd, SNDRV_PCM_IOCTL_SYNC_PTR, &sp) < 0) {
         return SP16_HAL_ERR_SYS;
     }
@@ -4659,12 +4683,12 @@ int sp16_hal_release_boot_display_hold(void)
         if (errno == ENOENT) {
             return 0;
         }
-        return -1;
+        return SP16_HAL_ERR_SYS;
     }
     ssize_t written = write(fd, "0\n", 2);
     close(fd);
     if (written != 2) {
-        return -1;
+        return SP16_HAL_ERR_SYS;
     }
     return 0;
 #else

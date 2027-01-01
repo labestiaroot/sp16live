@@ -326,6 +326,19 @@ function Expand-ArchiveInput {
         if (-not (Get-Command -Name tar -ErrorAction SilentlyContinue)) {
             throw "Cannot extract $resolved : tar command not found (provide a .zip archive or extracted directory)."
         }
+        $verboseListing = @(& tar -tvzf $resolved)
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to inspect tar archive: $resolved"
+        }
+        foreach ($line in $verboseListing) {
+            if ([string]::IsNullOrWhiteSpace($line)) {
+                continue
+            }
+            $trimmed = $line.TrimStart()
+            if ($trimmed.StartsWith('l') -or $trimmed.StartsWith('h')) {
+                throw "Refused symlink/hardlink member inside tar archive: $line"
+            }
+        }
         $listing = & tar -tzf $resolved
         if ($LASTEXITCODE -ne 0) {
             throw "Failed to inspect tar archive: $resolved"
