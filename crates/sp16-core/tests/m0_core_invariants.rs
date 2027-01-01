@@ -1444,3 +1444,21 @@ fn touch_mutation_killers_cover_affine_arithmetic_and_prepress_jump_boundaries()
         TouchEvent::Down(_)
     ));
 }
+
+#[test]
+fn touch_plausibility_uses_y_row_scale_for_anisotropic_translation() {
+    let reference = TouchCalibration::from_matrix([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    let anisotropic = TouchCalibration::from_matrix([1.5, 0.0, 0.0, 0.0, 0.5, 200.0]);
+    let within_bound = TouchCalibration::from_matrix([1.5, 0.0, 0.0, 0.0, 0.5, 100.0]);
+    assert!(reference.is_ok());
+    assert!(anisotropic.is_ok());
+    assert!(within_bound.is_ok());
+    if let (Ok(reference), Ok(anisotropic), Ok(within_bound)) =
+        (reference, anisotropic, within_bound)
+    {
+        // Y scale = 0.5 => max Y shift = 240 * 0.5 = 120 px.
+        // 200 px exceeds the Y-row bound (but would pass under the X row's 360 px bound).
+        assert!(!anisotropic.is_plausible_against(&reference));
+        assert!(within_bound.is_plausible_against(&reference));
+    }
+}

@@ -201,11 +201,17 @@ fn gnu_hash_symbol_count(
         }
     }
     if max_bucket == 0 || max_bucket < symoffset {
-        return Ok(symoffset.min(max_symbols_fit).min(MAX_DYNAMIC_SCAN_SYMBOLS));
+        if symoffset > max_symbols_fit || symoffset > MAX_DYNAMIC_SCAN_SYMBOLS {
+            return Err(ClapPreflightError::MalformedSymbolTable);
+        }
+        return Ok(symoffset);
     }
     let mut chain_index = max_bucket;
     let mut guard = 0usize;
-    while chain_index < max_symbols_fit && guard < MAX_DYNAMIC_SCAN_SYMBOLS {
+    loop {
+        if chain_index >= max_symbols_fit || guard >= MAX_DYNAMIC_SCAN_SYMBOLS {
+            return Err(ClapPreflightError::MalformedSymbolTable);
+        }
         let rel = chain_index - symoffset;
         let chain_off = rel
             .checked_mul(4)
@@ -221,9 +227,7 @@ fn gnu_hash_symbol_count(
             break;
         }
     }
-    Ok(chain_index
-        .min(max_symbols_fit)
-        .min(MAX_DYNAMIC_SCAN_SYMBOLS))
+    Ok(chain_index)
 }
 
 fn scan_pt_dynamic_forbidden_exports(
@@ -260,7 +264,12 @@ fn scan_pt_dynamic_forbidden_exports(
             DT_NULL => break,
             DT_SYMTAB => symtab_va = Some(val),
             DT_STRTAB => strtab_va = Some(val),
-            DT_SYMENT => syment_va = Some(val),
+            DT_SYMENT => {
+                if val as usize != ELF32_SYM_SIZE {
+                    return Err(ClapPreflightError::MalformedSymbolTable);
+                }
+                syment_va = Some(val);
+            }
             DT_HASH => hash_va = Some(val),
             DT_GNU_HASH => gnu_hash_va = Some(val),
             _ => {}
@@ -273,7 +282,7 @@ fn scan_pt_dynamic_forbidden_exports(
         _ => return Err(ClapPreflightError::MalformedSymbolTable),
     };
     let syment = match syment_va {
-        Some(entry_size) if (entry_size as usize) >= ELF32_SYM_SIZE => entry_size as usize,
+        Some(entry_size) if entry_size as usize == ELF32_SYM_SIZE => entry_size as usize,
         Some(_) => return Err(ClapPreflightError::MalformedSymbolTable),
         None => ELF32_SYM_SIZE,
     };
@@ -297,7 +306,10 @@ fn scan_pt_dynamic_forbidden_exports(
         if nchain == 0 && gnu_hash_va.is_none() {
             return Err(ClapPreflightError::MalformedSymbolTable);
         }
-        Some(nchain.min(max_fit))
+        if nchain > max_fit {
+            return Err(ClapPreflightError::MalformedSymbolTable);
+        }
+        Some(nchain)
     } else {
         None
     };
@@ -314,7 +326,15 @@ fn scan_pt_dynamic_forbidden_exports(
         (None, Some(gnu_count)) => Some(gnu_count),
         (None, None) => None,
     };
-    let count = exact_count.unwrap_or(max_fit);
+    let count = match exact_count {
+        Some(sym_count) => {
+            if sym_count > max_fit {
+                return Err(ClapPreflightError::MalformedSymbolTable);
+            }
+            sym_count
+        }
+        None => max_fit,
+    };
     let strtab = bytes
         .get(str_off..)
         .ok_or(ClapPreflightError::MalformedSymbolTable)?;
@@ -3017,7 +3037,10 @@ mod convergence_c19_clap_tests {
         assert_eq!(gnu_hash_symbol_count(&below_symoffset, 0, 8), Ok(3));
 
         let beyond_fit = build_gnu_hash(1, 1, 0, &[5], &[1]);
-        assert_eq!(gnu_hash_symbol_count(&beyond_fit, 0, 4), Ok(4));
+        assert_eq!(
+            gnu_hash_symbol_count(&beyond_fit, 0, 4),
+            Err(ClapPreflightError::MalformedSymbolTable)
+        );
 
         let truncated_header = build_gnu_hash(1, 1, 0, &[1], &[1]);
         assert_eq!(
@@ -3238,7 +3261,7 @@ mod convergence_c19_clap_tests {
     }
 
     #[test]
-    fn pt_dynamic_without_hashes_uses_bounded_scan_fallback_and_syment_stride() {
+    fn pt_dynamic_without_hashes_uses_bounded_scan_fallback_and_rejects_bad_syment() {
         let (dynstr, mut dynsym) = build_export_tables(&[b"clap_entry"]);
         dynsym.extend_from_slice(&[0u8; ELF32_SYM_SIZE]);
         let fallback_clean = build_dynamic_elf(&dynstr, &dynsym, None, None, |l| {
@@ -3295,7 +3318,7 @@ mod convergence_c19_clap_tests {
         });
         assert_eq!(
             validate_armhf_clap_elf(&stride.bytes),
-            Err(ClapPreflightError::ForbiddenExportSymbol)
+            Err(ClapPreflightError::MalformedSymbolTable)
         );
 
         let no_dynamic = build_test_clap_elf(

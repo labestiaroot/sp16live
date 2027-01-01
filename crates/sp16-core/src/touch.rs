@@ -342,7 +342,7 @@ impl TouchCalibration {
         let shift_x_sq = (self_tx - ref_tx).abs() * (self_tx - ref_tx).abs();
         let shift_y_sq = (self_ty - ref_ty).abs() * (self_ty - ref_ty).abs();
         let max_shift_sq_x = 160_000.0 * self_scale_sq; // 400^2
-        let max_shift_sq_y = 57_600.0 * self_scale_sq; // 240^2
+        let max_shift_sq_y = 57_600.0 * self_scale_sq_y; // 240^2
 
         shift_x_sq <= max_shift_sq_x && shift_y_sq <= max_shift_sq_y
     }

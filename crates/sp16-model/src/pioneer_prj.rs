@@ -4136,6 +4136,34 @@ fn validate_external_path(path: &Path) -> Result<(), PrjError> {
             Component::CurDir | Component::Prefix(_) => {}
         }
     }
+
+    let mut prefix = PathBuf::new();
+    let mut deepest_existing: Option<PathBuf> = None;
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => return Err(PrjError::PathTraversal),
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {
+                prefix.push(comp.as_os_str());
+            }
+            Component::Normal(seg) => {
+                prefix.push(seg);
+                if let Ok(meta) = fs::symlink_metadata(&prefix) {
+                    if meta.file_type().is_symlink() {
+                        return Err(PrjError::PathTraversal);
+                    }
+                    deepest_existing = Some(prefix.clone());
+                }
+            }
+        }
+    }
+    if let Some(ancestor) = deepest_existing {
+        if let Ok(canon) = fs::canonicalize(&ancestor) {
+            if canon.starts_with("/dev") || canon.starts_with("/sys") || canon.starts_with("/proc")
+            {
+                return Err(PrjError::PathTraversal);
+            }
+        }
+    }
     Ok(())
 }
 
