@@ -282,10 +282,9 @@ fn find_mount_info_in(mountinfo: &str, canon: &Path) -> Option<MountInfoMatch> {
     best
 }
 
-fn read_proc_mem_available_bytes() -> Option<u64> {
-    let text = fs::read_to_string("/proc/meminfo").ok()?;
+fn parse_meminfo_bytes(text: &str, key: &str) -> Option<u64> {
     for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+        if let Some(rest) = line.strip_prefix(key) {
             let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
             return kib.checked_mul(1024);
         }
@@ -307,6 +306,34 @@ fn parse_mount_size_bytes(raw: &str) -> Option<u64> {
     digits.parse::<u64>().ok().and_then(|v| v.checked_mul(mult))
 }
 
+fn parse_mount_size_cap(raw: &str, mem_total: Option<u64>) -> Option<u64> {
+    if let Some(pct_raw) = raw.strip_suffix('%') {
+        let pct = pct_raw.parse::<u64>().ok()?;
+        let total = mem_total?;
+        return total.checked_mul(pct.min(100)).map(|v| v / 100);
+    }
+    parse_mount_size_bytes(raw)
+}
+
+fn query_free_bytes_from_proc(super_opts: &str, meminfo: &str) -> Option<u64> {
+    let mem_avail = parse_meminfo_bytes(meminfo, "MemAvailable:");
+    let mem_total = parse_meminfo_bytes(meminfo, "MemTotal:");
+    let shmem = parse_meminfo_bytes(meminfo, "Shmem:").unwrap_or(0);
+    let mut size_cap: Option<u64> = None;
+    for opt in super_opts.split(',') {
+        if let Some(raw_size) = opt.strip_prefix("size=") {
+            size_cap = parse_mount_size_cap(raw_size, mem_total);
+        }
+    }
+    let capped = size_cap.map(|cap| cap.saturating_sub(shmem));
+    match (mem_avail, capped) {
+        (Some(a), Some(cap)) => Some(a.min(cap)),
+        (Some(a), None) => Some(a),
+        (None, Some(cap)) => Some(cap),
+        (None, None) => None,
+    }
+}
+
 fn query_free_bytes_via_proc_tmpfs(dir: &Path) -> Result<Option<u64>, BundleError> {
     let Some(m) = find_mount_info(dir) else {
         return Ok(None);
@@ -317,20 +344,8 @@ fn query_free_bytes_via_proc_tmpfs(dir: &Path) -> Result<Option<u64>, BundleErro
     if m.fstype != "tmpfs" && m.fstype != "ramfs" {
         return Ok(None);
     }
-    let mem_avail = read_proc_mem_available_bytes();
-    let mut size_cap: Option<u64> = None;
-    for opt in m.super_opts.split(',') {
-        if let Some(raw_size) = opt.strip_prefix("size=") {
-            size_cap = parse_mount_size_bytes(raw_size);
-        }
-    }
-    let avail = match (mem_avail, size_cap) {
-        (Some(a), Some(cap)) => Some(a.min(cap)),
-        (Some(a), None) => Some(a),
-        (None, Some(cap)) => Some(cap),
-        (None, None) => None,
-    };
-    Ok(avail)
+    let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    Ok(query_free_bytes_from_proc(&m.super_opts, &meminfo))
 }
 
 fn query_free_bytes_via_absolute_stat(dir: &Path) -> Option<u64> {
@@ -9369,5 +9384,50 @@ mod tests {
             read_regular_file_capped(Path::new("/dev/null"), 64),
             Err(BundleError::NotARegularFile)
         ));
+    }
+}
+
+#[cfg(test)]
+mod convergence_c41_tmpfs_tests {
+    use super::*;
+
+    #[test]
+    fn tmpfs_size_percent_and_shmem_subtraction_never_overestimate() {
+        let meminfo =
+            "MemTotal:       1000000 kB\nMemAvailable:    800000 kB\nShmem:            4096 kB\n";
+        let avail = query_free_bytes_from_proc("rw,size=50%", meminfo);
+        assert_eq!(avail, Some(507_805_696));
+    }
+
+    #[test]
+    fn tmpfs_shmem_larger_than_cap_saturates_to_zero() {
+        let meminfo = "MemTotal: 1000 kB\nMemAvailable: 1024000 kB\nShmem: 2000 kB\n";
+        assert_eq!(query_free_bytes_from_proc("size=50%", meminfo), Some(0));
+    }
+
+    #[test]
+    fn tmpfs_explicit_size_units_shmem_and_mem_available_cap() {
+        let meminfo = "MemAvailable: 100000 kB\nMemTotal: 1000000 kB\nShmem: 1000 kB\n";
+        assert_eq!(
+            query_free_bytes_from_proc("size=1G", meminfo),
+            Some(100_000 * 1024)
+        );
+        assert_eq!(
+            query_free_bytes_from_proc("rw,size=1M,nodev", meminfo),
+            Some(24_576)
+        );
+        assert_eq!(
+            query_free_bytes_from_proc("rw", meminfo),
+            Some(100_000 * 1024)
+        );
+    }
+
+    #[test]
+    fn tmpfs_size_percent_without_mem_total_falls_back_to_mem_available() {
+        let meminfo = "MemAvailable: 100000 kB\n";
+        assert_eq!(
+            query_free_bytes_from_proc("size=50%", meminfo),
+            Some(100_000 * 1024)
+        );
     }
 }

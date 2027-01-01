@@ -476,6 +476,8 @@ typedef struct sp16_gc320_ctx {
     uint32_t gpu_model;
     uint8_t mask_way;
     uint8_t whole_step;
+    uint8_t is_primary;
+    uint8_t _pad;
     uint32_t jobs_submitted;
     uint32_t jobs_proven;
     uint32_t hung_errors;

@@ -158,7 +158,7 @@ struct drm_prime_handle {
 #endif
 
 #ifndef DRM_IOCTL_DROP_MASTER
-#define DRM_IOCTL_DROP_MASTER DRM_IO('d', 0x1f)
+#define DRM_IOCTL_DROP_MASTER DRM_IO(0x1f)
 #endif
 
 #ifndef ETNA_PREP_READ
@@ -194,6 +194,7 @@ static void sp16_gc320_reset_ctx(sp16_gc320_ctx_t *ctx)
     ctx->gpu_model = 0u;
     ctx->mask_way = 0u;
     ctx->whole_step = 0u;
+    ctx->is_primary = 0u;
     ctx->jobs_submitted = 0u;
     ctx->jobs_proven = 0u;
     ctx->hung_errors = 0u;
@@ -335,6 +336,7 @@ int sp16_gc320_open(sp16_gc320_ctx_t *ctx, uint8_t mask_way, uint8_t whole_step)
         if (sp16_gc320_probe_fd(fd, &model) != 0) {
             ctx->drm_fd = (int32_t)fd;
             ctx->gpu_model = model;
+            ctx->is_primary = (strncmp(path, "/dev/dri/card", 13u) == 0) ? 1u : 0u;
             ctx->available = true;
             return 0;
         }
@@ -351,7 +353,7 @@ void sp16_gc320_close(sp16_gc320_ctx_t *ctx)
         return;
     }
     if (ctx->drm_fd >= 0) {
-        sp16_gc320_release_fd((int)ctx->drm_fd, 1);
+        sp16_gc320_release_fd((int)ctx->drm_fd, (ctx->is_primary != 0u) ? 1 : 0);
     }
     sp16_gc320_reset_ctx(ctx);
 }

@@ -829,18 +829,22 @@ static void sp16_blit_rect_rgba_to_xrgb32(
     if (rx >= max_w || ry >= max_h || rw == 0u || rh == 0u) {
         return;
     }
-    const uint32_t x_end = (rx + rw > max_w) ? max_w : (rx + rw);
-    const uint32_t y_end = (ry + rh > max_h) ? max_h : (ry + rh);
+    const uint32_t max_span = max_w - rx;
+    const uint32_t span = (rw < max_span) ? rw : max_span;
+    const uint32_t max_rows = max_h - ry;
+    const uint32_t rows = (rh < max_rows) ? rh : max_rows;
+    const uint32_t x_end = rx + span;
+    const uint32_t y_end = ry + rows;
 
     for (uint32_t y = ry; y < y_end; ++y) {
         const size_t row_off = (size_t)y * (size_t)dst_pitch;
-        if (row_off + (size_t)x_end * 4u > dst_size) {
+        const size_t row_end = (size_t)x_end * 4u;
+        if (row_end > dst_size || row_off > dst_size - row_end) {
             break;
         }
         const uint8_t *src =
             rgba + ((size_t)y * (size_t)SP16_HW_DISPLAY_WIDTH + (size_t)rx) * 4u;
         uint8_t *dst = dst_base + row_off + (size_t)rx * 4u;
-        const uint32_t span = x_end - rx;
         for (uint32_t i = 0u; i < span; ++i) {
             const uint32_t r = (uint32_t)src[i * 4u + 0u];
             const uint32_t g = (uint32_t)src[i * 4u + 1u];
@@ -866,18 +870,22 @@ static void sp16_blit_rect_rgba_to_rgb565(
     if (rx >= max_w || ry >= max_h || rw == 0u || rh == 0u) {
         return;
     }
-    const uint32_t x_end = (rx + rw > max_w) ? max_w : (rx + rw);
-    const uint32_t y_end = (ry + rh > max_h) ? max_h : (ry + rh);
+    const uint32_t max_span = max_w - rx;
+    const uint32_t span = (rw < max_span) ? rw : max_span;
+    const uint32_t max_rows = max_h - ry;
+    const uint32_t rows = (rh < max_rows) ? rh : max_rows;
+    const uint32_t x_end = rx + span;
+    const uint32_t y_end = ry + rows;
 
     for (uint32_t y = ry; y < y_end; ++y) {
         const size_t row_off = (size_t)y * (size_t)dst_pitch;
-        if (row_off + (size_t)x_end * 2u > dst_size) {
+        const size_t row_end = (size_t)x_end * 2u;
+        if (row_end > dst_size || row_off > dst_size - row_end) {
             break;
         }
         const uint8_t *src =
             rgba + ((size_t)y * (size_t)SP16_HW_DISPLAY_WIDTH + (size_t)rx) * 4u;
         uint8_t *dst = dst_base + row_off + (size_t)rx * 2u;
-        const uint32_t span = x_end - rx;
         for (uint32_t i = 0u; i < span; ++i) {
             const uint16_t r = (uint16_t)src[i * 4u + 0u];
             const uint16_t g = (uint16_t)src[i * 4u + 1u];
@@ -887,6 +895,60 @@ static void sp16_blit_rect_rgba_to_rgb565(
             memcpy(dst + (size_t)i * 2u, &rgb565, sizeof(rgb565));
         }
     }
+}
+
+static int32_t sp16_sign_extend_u16(uint16_t v)
+{
+    return ((v & 0x8000u) != 0u) ? ((int32_t)v - 65536) : (int32_t)v;
+}
+
+static bool sp16_dirty_rect_sanitize(
+    const sp16_hw_dirty_rect_t *r,
+    uint32_t max_w,
+    uint32_t max_h,
+    uint32_t *out_x,
+    uint32_t *out_y,
+    uint32_t *out_w,
+    uint32_t *out_h)
+{
+    int32_t sx;
+    int32_t sy;
+    int32_t sw;
+    int32_t sh;
+    uint32_t x;
+    uint32_t y;
+    uint32_t w;
+    uint32_t h;
+
+    if (r == NULL || out_x == NULL || out_y == NULL ||
+        out_w == NULL || out_h == NULL) {
+        return false;
+    }
+    sx = sp16_sign_extend_u16(r->x);
+    sy = sp16_sign_extend_u16(r->y);
+    sw = sp16_sign_extend_u16(r->w);
+    sh = sp16_sign_extend_u16(r->h);
+    if (sx < 0 || sy < 0 || sw <= 0 || sh <= 0) {
+        return false;
+    }
+    x = (uint32_t)sx;
+    y = (uint32_t)sy;
+    w = (uint32_t)sw;
+    h = (uint32_t)sh;
+    if (x >= max_w || y >= max_h) {
+        return false;
+    }
+    if (w > max_w - x) {
+        w = max_w - x;
+    }
+    if (h > max_h - y) {
+        h = max_h - y;
+    }
+    *out_x = x;
+    *out_y = y;
+    *out_w = w;
+    *out_h = h;
+    return true;
 }
 
 static bool sp16_fb_try_open(const char *fb_path, struct sp16_hw_display *disp)
@@ -1056,31 +1118,43 @@ sp16_hal_status_t sp16_hw_display_present_rgba8888_dirty(
         } else {
             for (size_t i = 0u; i < disp->prev_rect_count; ++i) {
                 const sp16_hw_dirty_rect_t r = disp->prev_rects[i];
-                sp16_blit_rect_rgba_to_xrgb32(
-                    rgba,
-                    buf->map,
-                    buf->pitch,
-                    (size_t)buf->size,
-                    copy_w,
-                    copy_h,
-                    (uint32_t)r.x,
-                    (uint32_t)r.y,
-                    (uint32_t)r.w,
-                    (uint32_t)r.h);
+                uint32_t rx;
+                uint32_t ry;
+                uint32_t rw;
+                uint32_t rh;
+                if (sp16_dirty_rect_sanitize(&r, copy_w, copy_h, &rx, &ry, &rw, &rh)) {
+                    sp16_blit_rect_rgba_to_xrgb32(
+                        rgba,
+                        buf->map,
+                        buf->pitch,
+                        (size_t)buf->size,
+                        copy_w,
+                        copy_h,
+                        rx,
+                        ry,
+                        rw,
+                        rh);
+                }
             }
             for (size_t i = 0u; i < rect_count; ++i) {
                 const sp16_hw_dirty_rect_t r = rects[i];
-                sp16_blit_rect_rgba_to_xrgb32(
-                    rgba,
-                    buf->map,
-                    buf->pitch,
-                    (size_t)buf->size,
-                    copy_w,
-                    copy_h,
-                    (uint32_t)r.x,
-                    (uint32_t)r.y,
-                    (uint32_t)r.w,
-                    (uint32_t)r.h);
+                uint32_t rx;
+                uint32_t ry;
+                uint32_t rw;
+                uint32_t rh;
+                if (sp16_dirty_rect_sanitize(&r, copy_w, copy_h, &rx, &ry, &rw, &rh)) {
+                    sp16_blit_rect_rgba_to_xrgb32(
+                        rgba,
+                        buf->map,
+                        buf->pitch,
+                        (size_t)buf->size,
+                        copy_w,
+                        copy_h,
+                        rx,
+                        ry,
+                        rw,
+                        rh);
+                }
             }
             disp->prev_was_full = false;
             disp->prev_rect_count = rect_count;
@@ -1160,17 +1234,23 @@ sp16_hal_status_t sp16_hw_display_present_rgba8888_dirty(
         if (use_partial) {
             for (size_t i = 0u; i < rect_count; ++i) {
                 const sp16_hw_dirty_rect_t r = rects[i];
-                sp16_blit_rect_rgba_to_xrgb32(
-                    rgba,
-                    disp->fb_map,
-                    disp->fb_pitch,
-                    disp->fb_map_size,
-                    copy_w,
-                    copy_h,
-                    (uint32_t)r.x,
-                    (uint32_t)r.y,
-                    (uint32_t)r.w,
-                    (uint32_t)r.h);
+                uint32_t rx;
+                uint32_t ry;
+                uint32_t rw;
+                uint32_t rh;
+                if (sp16_dirty_rect_sanitize(&r, copy_w, copy_h, &rx, &ry, &rw, &rh)) {
+                    sp16_blit_rect_rgba_to_xrgb32(
+                        rgba,
+                        disp->fb_map,
+                        disp->fb_pitch,
+                        disp->fb_map_size,
+                        copy_w,
+                        copy_h,
+                        rx,
+                        ry,
+                        rw,
+                        rh);
+                }
             }
         } else {
             sp16_blit_rect_rgba_to_xrgb32(
@@ -1192,17 +1272,23 @@ sp16_hal_status_t sp16_hw_display_present_rgba8888_dirty(
         if (use_partial) {
             for (size_t i = 0u; i < rect_count; ++i) {
                 const sp16_hw_dirty_rect_t r = rects[i];
-                sp16_blit_rect_rgba_to_rgb565(
-                    rgba,
-                    disp->fb_map,
-                    disp->fb_pitch,
-                    disp->fb_map_size,
-                    copy_w,
-                    copy_h,
-                    (uint32_t)r.x,
-                    (uint32_t)r.y,
-                    (uint32_t)r.w,
-                    (uint32_t)r.h);
+                uint32_t rx;
+                uint32_t ry;
+                uint32_t rw;
+                uint32_t rh;
+                if (sp16_dirty_rect_sanitize(&r, copy_w, copy_h, &rx, &ry, &rw, &rh)) {
+                    sp16_blit_rect_rgba_to_rgb565(
+                        rgba,
+                        disp->fb_map,
+                        disp->fb_pitch,
+                        disp->fb_map_size,
+                        copy_w,
+                        copy_h,
+                        rx,
+                        ry,
+                        rw,
+                        rh);
+                }
             }
         } else {
             sp16_blit_rect_rgba_to_rgb565(
