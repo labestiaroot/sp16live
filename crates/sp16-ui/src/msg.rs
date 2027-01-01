@@ -6164,6 +6164,7 @@ mod c20_ui_regressions {
         sample_browser_selected_orig_index, update_ui, ActiveDrag, ConfirmDialogKind,
         CopyTargetKind, DragKind, FxSlotTarget, KeyboardTarget, UiMsg, UiState,
     };
+    use crate::HomeViewMode;
     use crate::RectI16;
     use sp16_core::{RackId, ScreenId, SurfaceAction, TrackId};
     use sp16_model::{AppModel, Command, FxCategoryChip, MixerLevel};
