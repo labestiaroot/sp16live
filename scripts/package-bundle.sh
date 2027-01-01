@@ -134,6 +134,16 @@ case "${VERSION}" in
     echo "package-bundle: --version must not contain newline or carriage-return characters" >&2
     exit 2
     ;;
+  */*|*\\*|*..*)
+    echo "package-bundle: --version must not contain path separators or '..'" >&2
+    exit 2
+    ;;
+esac
+case "${ARCHIVE_NAME}" in
+  */*|*\\*|*..*)
+    echo "package-bundle: --archive-name must not contain path separators or '..'" >&2
+    exit 2
+    ;;
 esac
 
 if [ -z "${BINARY_PATH}" ]; then

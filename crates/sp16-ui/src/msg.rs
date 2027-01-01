@@ -12,10 +12,10 @@ use sp16_model::{
     HeaderTelemetryMode, LaunchMode, LfoDest, LfoMode, LfoShape, MixerLevel, ModSource,
     OutputRoute, PatternLaunchScope, PrjCompatReport, ProjectBrowserAction, Prophet6Owner,
     Prophet6State, RenderBitDepth, RenderMode, RenderTailMode, ScaleType, StepData, StepKind,
-    StretchMode, TouchCalState, TouchStripMode, TrigCondition, UtilityTab, DEFAULT_BUS_VOL,
-    DEFAULT_PATTERN_LENGTH, DEFAULT_SWING_PCT, MAX_PATTERN_INDEX, MAX_PATTERN_LENGTH,
-    MAX_SECTION_BARS, MAX_VOLUME, MIN_PATTERN_LENGTH, MIN_SECTION_BARS, MIN_VOLUME,
-    MOTION_LANE_COUNT, PROPHET6_PARAM_COUNT, TRACK_FX_SLOT_COUNT,
+    StretchMode, TouchCalState, TouchStripMode, TrackPatternData, TrigCondition, UtilityTab,
+    DEFAULT_BUS_VOL, DEFAULT_PATTERN_LENGTH, DEFAULT_SWING_PCT, MAX_PATTERN_INDEX,
+    MAX_PATTERN_LENGTH, MAX_SECTION_BARS, MAX_VOLUME, MIN_PATTERN_LENGTH, MIN_SECTION_BARS,
+    MIN_VOLUME, MOTION_LANE_COUNT, PROPHET6_PARAM_COUNT, TRACK_FX_SLOT_COUNT,
 };
 
 use crate::RectI16;
@@ -511,18 +511,24 @@ impl CopyTargetKind {
 }
 
 /// State for the floating Copy Target popup.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub struct CopyTargetPopup {
     pub kind: CopyTargetKind,
     pub include_seq: bool,
     pub all_scenes: bool,
 }
 
+impl Default for CopyTargetPopup {
+    fn default() -> Self {
+        Self::new(CopyTargetKind::default())
+    }
+}
+
 impl CopyTargetPopup {
     pub const fn new(kind: CopyTargetKind) -> Self {
         Self {
             kind,
-            include_seq: false,
+            include_seq: true,
             all_scenes: false,
         }
     }
@@ -1714,6 +1720,227 @@ pub(crate) fn sample_browser_filtered_len(sb: &sp16_model::SampleBrowserState) -
         .count()
 }
 
+pub(crate) fn sample_browser_selected_orig_index(
+    sb: &sp16_model::SampleBrowserState,
+) -> Option<usize> {
+    let q_lower = sb.search_query.to_ascii_lowercase();
+    sb.entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            q_lower.is_empty() || entry.name.to_ascii_lowercase().contains(&q_lower)
+        })
+        .nth(sb.cursor)
+        .map(|(orig_idx, _)| orig_idx)
+}
+
+pub(crate) fn sample_browser_selected_entry(
+    sb: &sp16_model::SampleBrowserState,
+) -> Option<&sp16_model::BrowserEntry> {
+    sample_browser_selected_orig_index(sb).and_then(|orig_idx| sb.entries.get(orig_idx))
+}
+
+fn dispatch_browser_selected_load(model: &mut AppModel) -> bool {
+    let sb = model.sample_browser().clone();
+    let Some(entry) = sample_browser_selected_entry(&sb).cloned() else {
+        model.dispatch(Command::BrowserLoadSelected);
+        return false;
+    };
+    if entry.is_dir {
+        model.dispatch(Command::BrowserEnterDir(entry.name));
+        return true;
+    }
+    let filtered_cursor = sb.cursor;
+    match sample_browser_selected_orig_index(&sb) {
+        Some(orig_idx) if orig_idx != filtered_cursor => {
+            model.dispatch(Command::SetBrowserCursor(orig_idx));
+            model.dispatch(Command::BrowserLoadSelected);
+            model.dispatch(Command::SetBrowserCursor(filtered_cursor));
+        }
+        _ => model.dispatch(Command::BrowserLoadSelected),
+    }
+    false
+}
+
+#[derive(Clone)]
+struct TrackSeqSnapshot {
+    pattern_length: u8,
+    patterns: Vec<Option<TrackPatternData>>,
+}
+
+#[derive(Clone)]
+struct RackSeqSnapshot {
+    active_pattern: u8,
+    tracks: Vec<TrackSeqSnapshot>,
+}
+
+fn snapshot_track_seq(model: &AppModel, rack: RackId, track: TrackId) -> TrackSeqSnapshot {
+    let trk = model.track(rack, track);
+    TrackSeqSnapshot {
+        pattern_length: trk.pattern_length,
+        patterns: trk
+            .patterns
+            .iter()
+            .map(|pat| pat.as_deref().cloned())
+            .collect(),
+    }
+}
+
+fn snapshot_rack_seq(model: &AppModel, rack: RackId) -> RackSeqSnapshot {
+    RackSeqSnapshot {
+        active_pattern: model.rack(rack).active_pattern,
+        tracks: (0..TRACK_COUNT)
+            .map(|idx| snapshot_track_seq(model, rack, TrackId::clamped(idx as u8)))
+            .collect(),
+    }
+}
+
+fn restore_track_pattern(
+    model: &mut AppModel,
+    rack: RackId,
+    track: TrackId,
+    pattern_idx: u8,
+    pat: &TrackPatternData,
+) {
+    let same = model.track(rack, track).patterns[usize::from(pattern_idx)]
+        .as_deref()
+        .is_some_and(|current| current == pat);
+    if same {
+        return;
+    }
+    model.dispatch(Command::ClearTrackPattern {
+        rack,
+        track,
+        pattern: pattern_idx,
+    });
+    model.dispatch(Command::SetPatternSwing {
+        rack,
+        track,
+        pattern: pattern_idx,
+        swing_pct: pat.swing_pct,
+    });
+    for (step_idx, step) in pat.steps.iter().enumerate() {
+        if *step != StepData::empty() {
+            model.dispatch(Command::SetStepData {
+                rack,
+                track,
+                pattern: pattern_idx,
+                step: step_idx as u8,
+                data: *step,
+            });
+        }
+    }
+    for lane_idx in 0..MOTION_LANE_COUNT {
+        let lane = &pat.motion_lanes[lane_idx];
+        let any_nonzero = lane.iter().any(|&value| value != 0);
+        if any_nonzero {
+            for (step_idx, &value) in lane.iter().enumerate() {
+                if value != 0 {
+                    model.dispatch(Command::SetMotionLaneStep {
+                        rack,
+                        track,
+                        pattern: pattern_idx,
+                        lane: lane_idx as u8,
+                        step: step_idx as u8,
+                        value,
+                    });
+                }
+            }
+            if !pat.motion_enabled[lane_idx] {
+                model.dispatch(Command::SetMotionLaneEnabled {
+                    rack,
+                    track,
+                    pattern: pattern_idx,
+                    lane: lane_idx as u8,
+                    enabled: false,
+                });
+            }
+        } else if pat.motion_enabled[lane_idx] {
+            model.dispatch(Command::SetMotionLaneEnabled {
+                rack,
+                track,
+                pattern: pattern_idx,
+                lane: lane_idx as u8,
+                enabled: true,
+            });
+        }
+    }
+}
+
+fn restore_track_seq(
+    model: &mut AppModel,
+    rack: RackId,
+    track: TrackId,
+    snap: &TrackSeqSnapshot,
+    desired_active_pattern: u8,
+) {
+    for (idx, maybe_pat) in snap.patterns.iter().enumerate() {
+        let pattern_idx = idx as u8;
+        match maybe_pat {
+            Some(pat) => {
+                restore_track_pattern(model, rack, track, pattern_idx, pat);
+                if pat.length != DEFAULT_PATTERN_LENGTH
+                    && model
+                        .track(rack, track)
+                        .pattern_or_default(pattern_idx)
+                        .length
+                        != pat.length
+                {
+                    if model.rack(rack).active_pattern != pattern_idx {
+                        model.dispatch(Command::SetRackActivePattern {
+                            rack,
+                            pattern: pattern_idx,
+                        });
+                    }
+                    model.dispatch(Command::SetTrackPatternLength {
+                        rack,
+                        track,
+                        len: pat.length,
+                    });
+                }
+            }
+            None => {
+                if model.track(rack, track).patterns[idx].is_some() {
+                    model.dispatch(Command::ClearTrackPattern {
+                        rack,
+                        track,
+                        pattern: pattern_idx,
+                    });
+                }
+            }
+        }
+    }
+    if model.rack(rack).active_pattern != desired_active_pattern {
+        model.dispatch(Command::SetRackActivePattern {
+            rack,
+            pattern: desired_active_pattern,
+        });
+    }
+    model.dispatch(Command::SetTrackPatternLength {
+        rack,
+        track,
+        len: snap.pattern_length,
+    });
+}
+
+fn restore_rack_seq(model: &mut AppModel, rack: RackId, snap: &RackSeqSnapshot) {
+    for (idx, track_snap) in snap.tracks.iter().enumerate() {
+        restore_track_seq(
+            model,
+            rack,
+            TrackId::clamped(idx as u8),
+            track_snap,
+            snap.active_pattern,
+        );
+    }
+    if model.rack(rack).active_pattern != snap.active_pattern {
+        model.dispatch(Command::SetRackActivePattern {
+            rack,
+            pattern: snap.active_pattern,
+        });
+    }
+}
+
 fn apply_track_chain_node(model: &mut AppModel, node: TrackChainNode) {
     let rack = model.focus().focused_rack;
     let track = model.focus().selected_track;
@@ -2543,6 +2770,7 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
         }
         UiMsg::OpenBpmPopup => {
             ui.scale_popup_open = false;
+            ui.fx_presets_open = false;
             ui.preset_popup_open = false;
             ui.project_popup_open = false;
             ui.sidechain_popup_open = false;
@@ -2583,6 +2811,7 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
         }
         UiMsg::OpenScalePopup => {
             ui.bpm_popup_open = false;
+            ui.fx_presets_open = false;
             ui.preset_popup_open = false;
             ui.project_popup_open = false;
             ui.sidechain_popup_open = false;
@@ -2632,15 +2861,8 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             model.dispatch(Command::SetBrowserPreviewActive(next));
         }
         UiMsg::BrowserLoadSelected => {
-            if let Some(entry) = model.sample_browser().selected_entry().cloned() {
-                if entry.is_dir {
-                    model.dispatch(Command::BrowserEnterDir(entry.name));
-                    effects.request_browser_refresh = true;
-                } else {
-                    model.dispatch(Command::BrowserLoadSelected);
-                }
-            } else {
-                model.dispatch(Command::BrowserLoadSelected);
+            if dispatch_browser_selected_load(model) {
+                effects.request_browser_refresh = true;
             }
         }
         UiMsg::SetBrowserStorageRoot(root) => {
@@ -2648,7 +2870,8 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             effects.request_browser_refresh = true;
         }
         UiMsg::BrowserEnterSelectedDir => {
-            if let Some(entry) = model.sample_browser().selected_entry().cloned() {
+            let sb = model.sample_browser().clone();
+            if let Some(entry) = sample_browser_selected_entry(&sb).cloned() {
                 if entry.is_dir {
                     model.dispatch(Command::BrowserEnterDir(entry.name));
                     effects.request_browser_refresh = true;
@@ -4038,30 +4261,52 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             if let Some(kind) = ui.copy_popup.take() {
                 let source_rack = model.focus().focused_rack;
                 let source_track = model.focus().selected_track;
+                let include_seq = ui.copy_target_popup.include_seq;
                 let clamped = match kind {
                     CopyTargetKind::Track => {
                         let dst = idx.min((TRACK_COUNT as u8).saturating_sub(1));
+                        let destination_track = TrackId::clamped(dst);
+                        let seq_snapshot = if include_seq {
+                            None
+                        } else {
+                            Some(snapshot_track_seq(model, source_rack, destination_track))
+                        };
+                        let active_pattern = model.rack(source_rack).active_pattern;
                         model.dispatch(Command::CopyTrackTo {
                             source_rack,
                             source_track,
                             destination_rack: source_rack,
-                            destination_track: TrackId::clamped(dst),
+                            destination_track,
                         });
+                        if let Some(snap) = seq_snapshot.as_ref() {
+                            restore_track_seq(
+                                model,
+                                source_rack,
+                                destination_track,
+                                snap,
+                                active_pattern,
+                            );
+                        }
                         dst
                     }
                     CopyTargetKind::Rack | CopyTargetKind::Scene => {
                         let dst = idx.min((RACK_COUNT as u8).saturating_sub(1));
+                        let destination_rack = RackId::clamped(dst);
+                        let seq_snapshot = if include_seq {
+                            None
+                        } else {
+                            Some(snapshot_rack_seq(model, destination_rack))
+                        };
                         model.dispatch(Command::CopyRackTo {
                             source_rack,
-                            destination_rack: RackId::clamped(dst),
+                            destination_rack,
                         });
+                        if let Some(snap) = seq_snapshot.as_ref() {
+                            restore_rack_seq(model, destination_rack, snap);
+                        }
                         dst
                     }
                 };
-                let _ = (
-                    ui.copy_target_popup.include_seq,
-                    ui.copy_target_popup.all_scenes,
-                );
                 ui.toast_message = Some(format!(
                     "COPIED TO {}{:02}",
                     kind.prefix(),
@@ -4123,20 +4368,21 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                     .iter()
                     .any(|slot| slot.descriptor.is_some_and(|desc| desc.is_plugin()));
                 if !has_plugin {
-                    let slot = model
+                    if let Some(slot) = model
                         .track(rack, track)
                         .fx_slots
                         .iter()
                         .position(|slot| slot.is_empty())
-                        .unwrap_or_default();
-                    model.dispatch(Command::AssignFxSlot {
-                        target: FxSlotTarget::Track {
-                            rack,
-                            track,
-                            slot: slot as u8,
-                        },
-                        descriptor: FxDescriptorId::new(FxDescriptorId::PLUGIN_ID_BASE),
-                    });
+                    {
+                        model.dispatch(Command::AssignFxSlot {
+                            target: FxSlotTarget::Track {
+                                rack,
+                                track,
+                                slot: slot as u8,
+                            },
+                            descriptor: FxDescriptorId::new(FxDescriptorId::PLUGIN_ID_BASE),
+                        });
+                    }
                 }
             } else {
                 for slot in 0..TRACK_FX_SLOT_COUNT {
@@ -5527,13 +5773,7 @@ fn apply_selector_push(model: &mut AppModel) {
             }
         }
         ScreenId::SampleBrowser => {
-            if let Some(entry) = model.sample_browser().selected_entry().cloned() {
-                if entry.is_dir {
-                    model.dispatch(Command::BrowserEnterDir(entry.name));
-                    return;
-                }
-            }
-            model.dispatch(Command::BrowserLoadSelected);
+            let _ = dispatch_browser_selected_load(model);
         }
         ScreenId::Home => {
             if model.rack_layer_view() {
@@ -5880,8 +6120,8 @@ fn apply_surface_action(
 #[cfg(test)]
 mod c20_ui_regressions {
     use super::{
-        update_ui, ActiveDrag, ConfirmDialogKind, CopyTargetKind, DragKind, FxSlotTarget,
-        KeyboardTarget, UiMsg, UiState,
+        sample_browser_selected_orig_index, update_ui, ActiveDrag, ConfirmDialogKind,
+        CopyTargetKind, DragKind, FxSlotTarget, KeyboardTarget, UiMsg, UiState,
     };
     use crate::RectI16;
     use sp16_core::{RackId, ScreenId, SurfaceAction, TrackId};
@@ -6348,12 +6588,13 @@ mod c20_ui_regressions {
         let inc_pt = sp16_core::TouchPoint::new_clamped(150, 402);
         assert_eq!(plan.hit_test(inc_pt), Some(UiMsg::ToggleCopyIncludeSeq));
 
-        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(inc_pt));
-        assert_eq!(ui.copy_popup, Some(CopyTargetKind::Track));
         assert!(ui.copy_target_popup.include_seq);
         let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(inc_pt));
         assert_eq!(ui.copy_popup, Some(CopyTargetKind::Track));
         assert!(!ui.copy_target_popup.include_seq);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(inc_pt));
+        assert_eq!(ui.copy_popup, Some(CopyTargetKind::Track));
+        assert!(ui.copy_target_popup.include_seq);
     }
 
     #[test]
@@ -6403,5 +6644,188 @@ mod c20_ui_regressions {
             )
         });
         assert!(still_shows_filtered);
+    }
+
+    #[test]
+    fn c39_filtered_sample_browser_cursor_maps_orig_index_for_highlight_preview_and_load() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let r0 = RackId::from_const(0);
+        let t0 = TrackId::from_const(0);
+        model.dispatch(Command::OpenSampleBrowser {
+            rack: r0,
+            track: t0,
+        });
+        model.dispatch(Command::SetBrowserEntries(vec![
+            sp16_model::BrowserEntry::sample("kick_a.wav", "KICK_A.WAV", 100, 44_100, 2),
+            sp16_model::BrowserEntry::sample("snare_1.wav", "SNARE_1.WAV", 100, 44_100, 2),
+            sp16_model::BrowserEntry::sample("snare_2.wav", "SNARE_2.WAV", 100, 44_100, 2),
+            sp16_model::BrowserEntry::sample("snare_3.wav", "SNARE_3.WAV", 100, 44_100, 2),
+            sp16_model::BrowserEntry::sample("snare_4.wav", "SNARE_4.WAV", 100, 44_100, 2),
+            sp16_model::BrowserEntry::sample("snare_5.wav", "SNARE_5.WAV", 100, 44_100, 2),
+            sp16_model::BrowserEntry::sample("kick_b.wav", "KICK_B.WAV", 100, 44_100, 2),
+            sp16_model::BrowserEntry::sample("snare_6.wav", "SNARE_6.WAV", 100, 44_100, 2),
+        ]));
+        model.dispatch(Command::SetBrowserSearchQuery("kick".to_owned()));
+        model.dispatch(Command::SetBrowserCursor(1));
+        assert_eq!(
+            sample_browser_selected_orig_index(model.sample_browser()),
+            Some(6)
+        );
+
+        let snap = model.snapshot();
+        let tel = crate::TelemetrySnapshot::from_snapshot(&snap);
+        let plan = crate::view::view_ui(&snap, &tel, &ui);
+        let selected_kick_b = plan.commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                crate::DrawCmd::StyledText { text, style, .. }
+                    if text == "KICK_B.WAV" && *style == crate::UiTextStyle::BodyStrong
+            )
+        });
+        assert!(selected_kick_b);
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::BrowserLoadSelected);
+        assert_eq!(model.track(r0, t0).sample_id.as_deref(), Some("kick_b.wav"));
+        assert_eq!(model.sample_browser().cursor, 1);
+    }
+
+    #[test]
+    fn c39_select_clap_track_type_does_not_overwrite_full_fx_slots() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let rack = RackId::from_const(0);
+        let track = TrackId::from_const(0);
+        let descriptors = [
+            sp16_model::FxDescriptorId::STOCK_FILTER,
+            sp16_model::FxDescriptorId::STOCK_TAPE_DELAY,
+            sp16_model::FxDescriptorId::STOCK_REVERB,
+        ];
+        for (slot, descriptor) in descriptors.iter().copied().enumerate() {
+            model.dispatch(Command::AssignFxSlot {
+                target: FxSlotTarget::Track {
+                    rack,
+                    track,
+                    slot: slot as u8,
+                },
+                descriptor,
+            });
+        }
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectTrackType(4));
+        let slots = model.track(rack, track).fx_slots;
+        for (slot, expected) in descriptors.iter().copied().enumerate() {
+            assert_eq!(slots[slot].descriptor, Some(expected));
+            assert!(!slots[slot].descriptor.is_some_and(|desc| desc.is_plugin()));
+        }
+    }
+
+    #[test]
+    fn c39_copy_destination_honors_include_seq_for_track_and_rack() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let r0 = RackId::from_const(0);
+        let src = TrackId::from_const(0);
+        let dst = TrackId::from_const(1);
+        model.dispatch(Command::SetTrackSample {
+            rack: r0,
+            track: src,
+            sample_id: Some("kick.wav".to_owned()),
+        });
+        model.dispatch(Command::SetStepData {
+            rack: r0,
+            track: src,
+            pattern: 0,
+            step: 0,
+            data: sp16_model::StepData::trigger(100),
+        });
+        model.dispatch(Command::SetStepData {
+            rack: r0,
+            track: dst,
+            pattern: 0,
+            step: 2,
+            data: sp16_model::StepData::trigger(90),
+        });
+
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::OpenCopyPopup(CopyTargetKind::Track),
+        );
+        let snap = model.snapshot();
+        let tel = crate::TelemetrySnapshot::from_snapshot(&snap);
+        let plan = crate::view::view_ui(&snap, &tel, &ui);
+        let shows_on = plan.commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                crate::DrawCmd::StyledText { text, .. } if text == "INCLUDE SEQ: ON"
+            )
+        });
+        assert!(shows_on);
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectCopyDestination(1));
+        assert_eq!(model.track(r0, dst).sample_id.as_deref(), Some("kick.wav"));
+        assert!(model.track(r0, dst).pattern_or_default(0).steps[0].active);
+        assert!(!model.track(r0, dst).pattern_or_default(0).steps[2].active);
+
+        let dst_off = TrackId::from_const(2);
+        model.dispatch(Command::SetStepData {
+            rack: r0,
+            track: dst_off,
+            pattern: 0,
+            step: 3,
+            data: sp16_model::StepData::trigger(70),
+        });
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::OpenCopyPopup(CopyTargetKind::Track),
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::ToggleCopyIncludeSeq);
+        let snap = model.snapshot();
+        let tel = crate::TelemetrySnapshot::from_snapshot(&snap);
+        let plan = crate::view::view_ui(&snap, &tel, &ui);
+        let shows_off = plan.commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                crate::DrawCmd::StyledText { text, .. } if text == "INCLUDE SEQ: OFF"
+            )
+        });
+        assert!(shows_off);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectCopyDestination(2));
+        assert!(model.track(r0, dst_off).pattern_or_default(0).steps[3].active);
+        assert!(!model.track(r0, dst_off).pattern_or_default(0).steps[0].active);
+
+        let dst_rack = RackId::from_const(2);
+        model.dispatch(Command::SetStepData {
+            rack: dst_rack,
+            track: dst,
+            pattern: 0,
+            step: 4,
+            data: sp16_model::StepData::trigger(80),
+        });
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::OpenCopyPopup(CopyTargetKind::Rack),
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectCopyDestination(2));
+        assert!(model.track(dst_rack, dst).pattern_or_default(0).steps[0].active);
+        assert!(!model.track(dst_rack, dst).pattern_or_default(0).steps[4].active);
+    }
+
+    #[test]
+    fn c39_open_bpm_or_scale_popup_closes_fx_presets_drawer() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        ui.fx_presets_open = true;
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenBpmPopup);
+        assert!(ui.bpm_popup_open);
+        assert!(!ui.fx_presets_open);
+
+        ui.fx_presets_open = true;
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenScalePopup);
+        assert!(ui.scale_popup_open);
+        assert!(!ui.fx_presets_open);
     }
 }

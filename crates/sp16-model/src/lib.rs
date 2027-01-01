@@ -1688,6 +1688,9 @@ impl UndoLog {
         group.estimated_bytes = UndoGroup::compute_bytes(&group.entries);
         let tx_id = group.tx_id;
         self.clear_future();
+        if group.estimated_bytes > self.max_bytes {
+            return Ok(None);
+        }
         self.evict_past_for(group.estimated_bytes);
         self.estimated_bytes = self.estimated_bytes.saturating_add(group.estimated_bytes);
         self.past.push_back(group);
@@ -1875,6 +1878,13 @@ impl UndoLog {
     /// record/commit/undo/redo/rollback/`touch` operation.
     pub fn state_id(&self) -> u64 {
         self.state_id
+    }
+
+    /// Monotonically bumps the state ID for non-undoable persisted mutations so stale
+    /// save completions (`mark_saved_at` / `mark_clean_at`) cannot clear dirty state.
+    pub fn bump_state_id(&mut self) {
+        self.state_id = self.state_id.wrapping_add(1);
+        self.save_checkpoint = SaveCheckpoint::Lost;
     }
 
     /// Marks the log clean at a saved state ID, only clearing the dirty flag if
@@ -2136,6 +2146,7 @@ pub struct AppModel {
     power_sheet: PowerSheetState,
     toast: Option<String>,
     revision: u64,
+    persisted_revision: u64,
     undo_log: UndoLog,
 }
 
@@ -2218,6 +2229,7 @@ impl AppModel {
             power_sheet: PowerSheetState::default(),
             toast: None,
             revision: 0,
+            persisted_revision: 0,
             undo_log: UndoLog::new(),
         }
     }
@@ -2329,7 +2341,11 @@ impl AppModel {
         self.launch_mode = launch_mode;
         self.loaded_bundle_origin = None;
         self.dirty_scenes_mask = u16::MAX;
+        self.persisted_revision = self.persisted_revision.wrapping_add(1);
+        self.undo_log.bump_state_id();
         self.project_dirty = true;
+        self.persisted_revision = self.persisted_revision.wrapping_add(1);
+        self.undo_log.bump_state_id();
         self.prophet6.pin133_locked_zero = true;
     }
 
@@ -2435,6 +2451,8 @@ impl AppModel {
     pub fn rack_mut(&mut self, rack: RackId) -> &mut RackModel {
         let racks = Arc::make_mut(&mut self.racks);
         self.dirty_scenes_mask |= 1u16 << rack.index();
+        self.persisted_revision = self.persisted_revision.wrapping_add(1);
+        self.undo_log.bump_state_id();
         self.revision = self.revision.wrapping_add(1);
         &mut racks[rack.index()]
     }
@@ -2447,6 +2465,8 @@ impl AppModel {
     pub fn track_mut(&mut self, rack: RackId, track: TrackId) -> &mut TrackModel {
         let racks = Arc::make_mut(&mut self.racks);
         self.dirty_scenes_mask |= 1u16 << rack.index();
+        self.persisted_revision = self.persisted_revision.wrapping_add(1);
+        self.undo_log.bump_state_id();
         self.revision = self.revision.wrapping_add(1);
         &mut racks[rack.index()].tracks[track.index()]
     }
@@ -2460,6 +2480,8 @@ impl AppModel {
         let racks = Arc::make_mut(&mut self.racks);
         racks[rack.index()].tracks[track.index()].sample_id = sample_id;
         self.dirty_scenes_mask |= 1u16 << rack.index();
+        self.persisted_revision = self.persisted_revision.wrapping_add(1);
+        self.undo_log.bump_state_id();
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -2762,13 +2784,22 @@ impl AppModel {
     }
 
     #[inline]
+    pub const fn persisted_revision(&self) -> u64 {
+        self.persisted_revision
+    }
+
+    #[inline]
     pub fn mark_scene_dirty(&mut self, rack: RackId) {
         self.dirty_scenes_mask |= 1u16 << rack.index();
+        self.persisted_revision = self.persisted_revision.wrapping_add(1);
+        self.undo_log.bump_state_id();
     }
 
     #[inline]
     pub fn mark_all_scenes_dirty(&mut self) {
         self.dirty_scenes_mask = u16::MAX;
+        self.persisted_revision = self.persisted_revision.wrapping_add(1);
+        self.undo_log.bump_state_id();
     }
 
     /// Marks the active project as cleanly persisted on disk (`is_dirty() == false`,
@@ -2784,6 +2815,18 @@ impl AppModel {
     pub fn mark_saved_at(&mut self, saved_state_id: u64) {
         self.undo_log.mark_clean_at(saved_state_id);
         if self.undo_log.state_id() == saved_state_id {
+            self.dirty_scenes_mask = 0;
+            self.project_dirty = false;
+        }
+    }
+
+    /// Marks the active project clean ONLY when BOTH the undo state ID and the monotonic
+    /// `persisted_revision` captured when the save began are still current.
+    pub fn mark_saved_if_unchanged(&mut self, saved_state_id: u64, saved_persisted_rev: u64) {
+        self.undo_log.mark_clean_at(saved_state_id);
+        if self.undo_log.state_id() == saved_state_id
+            && self.persisted_revision == saved_persisted_rev
+        {
             self.dirty_scenes_mask = 0;
             self.project_dirty = false;
         }
@@ -3167,6 +3210,8 @@ impl AppModel {
                     let racks = Arc::make_mut(&mut self.racks);
                     racks[rack.index()].tracks[track.index()].selected_fx_slot = slot;
                     self.dirty_scenes_mask |= 1u16 << rack.index();
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                 }
                 let core_target = target.to_core_target();
                 if self.focus.selected_fx_slot != core_target {
@@ -3241,6 +3286,8 @@ impl AppModel {
                     let racks = Arc::make_mut(&mut self.racks);
                     racks[rack.index()].tracks[track.index()].selected_fx_slot = clamped;
                     self.dirty_scenes_mask |= 1u16 << rack.index();
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     changed = true;
                 }
                 let core_target = FxSlotTarget::Track {
@@ -3346,6 +3393,8 @@ impl AppModel {
                 if self.mixer_level != level {
                     self.mixer_level = level;
                     self.project_dirty = true;
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3353,6 +3402,8 @@ impl AppModel {
                 if self.send_a_post != post {
                     self.send_a_post = post;
                     self.project_dirty = true;
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3360,6 +3411,8 @@ impl AppModel {
                 if self.send_b_post != post {
                     self.send_b_post = post;
                     self.project_dirty = true;
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3371,6 +3424,8 @@ impl AppModel {
                 if self.pattern_launch_scope != scope {
                     self.pattern_launch_scope = scope;
                     self.project_dirty = true;
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3383,10 +3438,14 @@ impl AppModel {
                             r.queued_pattern = Some(pat);
                         }
                         self.dirty_scenes_mask = u16::MAX;
+                        self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                        self.undo_log.bump_state_id();
                     }
                     PatternLaunchScope::Rack | PatternLaunchScope::Track => {
                         racks[rack.index()].queued_pattern = Some(pat);
                         self.dirty_scenes_mask |= 1u16 << rack.index();
+                        self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                        self.undo_log.bump_state_id();
                     }
                 }
                 self.revision = self.revision.wrapping_add(1);
@@ -3398,6 +3457,8 @@ impl AppModel {
                     if let Some(queued) = r.queued_pattern.take() {
                         r.active_pattern = queued.min(MAX_PATTERN_INDEX);
                         self.dirty_scenes_mask |= 1u16 << r_idx;
+                        self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                        self.undo_log.bump_state_id();
                         any_changed = true;
                     }
                 }
@@ -3443,6 +3504,8 @@ impl AppModel {
                 if self.arranger.playing_song != playing {
                     self.arranger.playing_song = playing;
                     self.project_dirty = true;
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3572,6 +3635,8 @@ impl AppModel {
                 }
                 self.set_fx_slot_state(target, slot_state);
                 self.project_dirty = true;
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
                 self.revision = self.revision.wrapping_add(1);
             }
             Command::SetClapSlotQuarantined { target, reason } => {
@@ -3594,6 +3659,8 @@ impl AppModel {
                 self.clap_quarantine_reasons
                     .insert(target, clean_reason.clone());
                 self.project_dirty = true;
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
                 self.toast = Some(if clean_reason.is_empty() {
                     "CLAP PLUGIN QUARANTINED".to_owned()
                 } else {
@@ -3641,6 +3708,8 @@ impl AppModel {
                     for (r_idx, r) in racks.iter_mut().enumerate() {
                         if r.queued_pattern.take().is_some() {
                             self.dirty_scenes_mask |= 1u16 << r_idx;
+                            self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                            self.undo_log.bump_state_id();
                         }
                     }
                 }
@@ -3657,6 +3726,8 @@ impl AppModel {
                 if self.pro_dj_link != clean {
                     self.pro_dj_link = clean;
                     self.project_dirty = true;
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     self.storage_lease.set_stage_lock(clean.stage_lock);
                     self.revision = self.revision.wrapping_add(1);
                 }
@@ -3665,6 +3736,8 @@ impl AppModel {
                 if self.pro_dj_link.enabled != enabled {
                     self.pro_dj_link.enabled = enabled;
                     self.project_dirty = true;
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3672,6 +3745,8 @@ impl AppModel {
                 if self.pro_dj_link.sync_guard != sync_guard {
                     self.pro_dj_link.sync_guard = sync_guard;
                     self.project_dirty = true;
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3679,6 +3754,8 @@ impl AppModel {
                 if self.pro_dj_link.stage_lock != stage_lock {
                     self.pro_dj_link.stage_lock = stage_lock;
                     self.project_dirty = true;
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     self.storage_lease.set_stage_lock(stage_lock);
                     self.revision = self.revision.wrapping_add(1);
                 }
@@ -3687,6 +3764,8 @@ impl AppModel {
                 if self.pro_dj_link.audio_beat_sync_enabled != enabled {
                     self.pro_dj_link.audio_beat_sync_enabled = enabled;
                     self.project_dirty = true;
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3709,6 +3788,8 @@ impl AppModel {
                 if self.midi != cfg {
                     self.midi = cfg;
                     self.project_dirty = true;
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3716,6 +3797,8 @@ impl AppModel {
                 if self.midi.din_in != v {
                     self.midi.din_in = v;
                     self.project_dirty = true;
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3723,6 +3806,8 @@ impl AppModel {
                 if self.midi.din_out != v {
                     self.midi.din_out = v;
                     self.project_dirty = true;
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3730,6 +3815,8 @@ impl AppModel {
                 if self.midi.usb_b_in != v {
                     self.midi.usb_b_in = v;
                     self.project_dirty = true;
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3737,6 +3824,8 @@ impl AppModel {
                 if self.midi.usb_b_out != v {
                     self.midi.usb_b_out = v;
                     self.project_dirty = true;
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3744,6 +3833,8 @@ impl AppModel {
                 if self.midi.clock_tx != v {
                     self.midi.clock_tx = v;
                     self.project_dirty = true;
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3751,6 +3842,8 @@ impl AppModel {
                 if self.midi.clock_rx != v {
                     self.midi.clock_rx = v;
                     self.project_dirty = true;
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3758,6 +3851,8 @@ impl AppModel {
                 if self.midi.transport_tx != v {
                     self.midi.transport_tx = v;
                     self.project_dirty = true;
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3765,6 +3860,8 @@ impl AppModel {
                 if self.midi.transport_rx != v {
                     self.midi.transport_rx = v;
                     self.project_dirty = true;
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3889,6 +3986,8 @@ impl AppModel {
                 let racks = Arc::make_mut(&mut self.racks);
                 racks[rack.index()].tracks[track.index()].slice_markers = cleaned;
                 self.dirty_scenes_mask |= 1u16 << rack.index();
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
                 self.revision = self.revision.wrapping_add(1);
             }
             Command::SetTrackWaveformPeaks { rack, track, peaks } => {
@@ -3896,6 +3995,8 @@ impl AppModel {
                 let racks = Arc::make_mut(&mut self.racks);
                 racks[rack.index()].tracks[track.index()].waveform_peaks = cleaned;
                 self.dirty_scenes_mask |= 1u16 << rack.index();
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
                 self.revision = self.revision.wrapping_add(1);
             }
             Command::SetTrackLoop {
@@ -3914,6 +4015,8 @@ impl AppModel {
                 trk.loop_start = lo;
                 trk.loop_end = hi;
                 self.dirty_scenes_mask |= 1u16 << rack.index();
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
                 self.revision = self.revision.wrapping_add(1);
             }
             Command::SetTrackReverse {
@@ -3924,12 +4027,16 @@ impl AppModel {
                 let racks = Arc::make_mut(&mut self.racks);
                 racks[rack.index()].tracks[track.index()].reverse = reverse;
                 self.dirty_scenes_mask |= 1u16 << rack.index();
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
                 self.revision = self.revision.wrapping_add(1);
             }
             Command::SetTrackStretchMode { rack, track, mode } => {
                 let racks = Arc::make_mut(&mut self.racks);
                 racks[rack.index()].tracks[track.index()].stretch_mode = mode;
                 self.dirty_scenes_mask |= 1u16 << rack.index();
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
                 self.revision = self.revision.wrapping_add(1);
             }
             Command::WaveEditSetLoop { start, end } => {
@@ -3956,6 +4063,8 @@ impl AppModel {
                 let racks = Arc::make_mut(&mut self.racks);
                 racks[rack.index()].tracks[track.index()].adsr = clean;
                 self.dirty_scenes_mask |= 1u16 << rack.index();
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
                 self.revision = self.revision.wrapping_add(1);
             }
             Command::SetTrackLfo { rack, track, lfo } => {
@@ -3963,6 +4072,8 @@ impl AppModel {
                 let racks = Arc::make_mut(&mut self.racks);
                 racks[rack.index()].tracks[track.index()].lfo = clean;
                 self.dirty_scenes_mask |= 1u16 << rack.index();
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
                 self.revision = self.revision.wrapping_add(1);
             }
             Command::SetTrackModSlot {
@@ -3977,6 +4088,8 @@ impl AppModel {
                     let racks = Arc::make_mut(&mut self.racks);
                     racks[rack.index()].tracks[track.index()].mod_matrix[idx] = clean;
                     self.dirty_scenes_mask |= 1u16 << rack.index();
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3985,12 +4098,16 @@ impl AppModel {
                 let racks = Arc::make_mut(&mut self.racks);
                 racks[rack.index()].tracks[track.index()].midi_track = clean;
                 self.dirty_scenes_mask |= 1u16 << rack.index();
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
                 self.revision = self.revision.wrapping_add(1);
             }
             Command::SetTouchStripMode(mode) => {
                 if self.touch_strip.mode != mode {
                     self.touch_strip.mode = mode;
                     self.project_dirty = true;
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -3998,6 +4115,8 @@ impl AppModel {
                 if self.touch_strip.hold != hold {
                     self.touch_strip.hold = hold;
                     self.project_dirty = true;
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -4006,6 +4125,8 @@ impl AppModel {
                 if (self.touch_strip.position - clamped).abs() > f32::EPSILON {
                     self.touch_strip.position = clamped;
                     self.project_dirty = true;
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -4014,6 +4135,8 @@ impl AppModel {
                 if idx < TOUCH_STRIP_USER_TARGET_COUNT {
                     self.touch_strip.user_targets[idx] = target.sanitized();
                     self.project_dirty = true;
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -4022,6 +4145,8 @@ impl AppModel {
                 if self.scale_chord != clean {
                     self.scale_chord = clean;
                     self.project_dirty = true;
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -4030,6 +4155,8 @@ impl AppModel {
                 if self.midi_profile != clean {
                     self.midi_profile = clean;
                     self.project_dirty = true;
+                    self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                    self.undo_log.bump_state_id();
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -4102,6 +4229,8 @@ impl AppModel {
             Command::SetOfflineRenderConfig(cfg) => {
                 self.offline_render = cfg.sanitized();
                 self.project_dirty = true;
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
                 self.revision = self.revision.wrapping_add(1);
             }
             Command::SetOfflineRenderProgress {
@@ -5816,6 +5945,8 @@ impl AppModel {
                     *dst = state;
                 }
                 self.dirty_scenes_mask |= 1u16 << rack.index();
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
             }
             FxSlotTarget::Rack { rack, slot } => {
                 let racks = Arc::make_mut(&mut self.racks);
@@ -5823,6 +5954,8 @@ impl AppModel {
                     *dst = state;
                 }
                 self.dirty_scenes_mask |= 1u16 << rack.index();
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
             }
             FxSlotTarget::SendA { slot } => {
                 if let Some(dst) = self.global_buses.send_a_fx.get_mut(slot as usize) {
@@ -5851,6 +5984,8 @@ impl AppModel {
                 .fx_slots
                 .swap(a, b);
             self.dirty_scenes_mask |= 1u16 << rack.index();
+            self.persisted_revision = self.persisted_revision.wrapping_add(1);
+            self.undo_log.bump_state_id();
         }
     }
 
@@ -5875,12 +6010,16 @@ impl AppModel {
             | ReversibleOp::RackActivePattern { rack, .. }
             | ReversibleOp::SwapTrackFxSlots { rack, .. } => {
                 self.dirty_scenes_mask |= 1u16 << rack.index();
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
             }
             ReversibleOp::FxSlot {
                 target: FxSlotTarget::Track { rack, .. } | FxSlotTarget::Rack { rack, .. },
                 ..
             } => {
                 self.dirty_scenes_mask |= 1u16 << rack.index();
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
             }
             _ => {}
         }
@@ -5895,6 +6034,8 @@ impl AppModel {
                 let racks = Arc::make_mut(&mut self.racks);
                 racks[rack.index()].tracks[track.index()].sample_id = after.clone();
                 self.dirty_scenes_mask |= 1u16 << rack.index();
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
             }
             UndoEntry::TrackName {
                 rack, track, after, ..
@@ -5902,11 +6043,15 @@ impl AppModel {
                 let racks = Arc::make_mut(&mut self.racks);
                 racks[rack.index()].tracks[track.index()].name = after.clone();
                 self.dirty_scenes_mask |= 1u16 << rack.index();
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
             }
             UndoEntry::RackName { rack, after, .. } => {
                 let racks = Arc::make_mut(&mut self.racks);
                 racks[rack.index()].name = after.clone();
                 self.dirty_scenes_mask |= 1u16 << rack.index();
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
             }
             UndoEntry::ProjectName { after, .. } => {
                 self.project_name = after.clone();
@@ -5946,11 +6091,15 @@ impl AppModel {
                 let racks = Arc::make_mut(&mut self.racks);
                 racks[rack.index()].tracks[track.index()] = (**after).clone();
                 self.dirty_scenes_mask |= 1u16 << rack.index();
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
             }
             UndoEntry::RackReplace { rack, after, .. } => {
                 let racks = Arc::make_mut(&mut self.racks);
                 racks[rack.index()] = (**after).clone();
                 self.dirty_scenes_mask |= 1u16 << rack.index();
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
             }
             UndoEntry::PatternReplace {
                 rack,
@@ -5964,6 +6113,8 @@ impl AppModel {
                 racks[rack.index()].tracks[track.index()].patterns[idx] =
                     after.as_ref().map(Arc::clone);
                 self.dirty_scenes_mask |= 1u16 << rack.index();
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
             }
             UndoEntry::ClearPattern {
                 rack,
@@ -5983,6 +6134,8 @@ impl AppModel {
                 racks[rack.index()].tracks[track.index()].pattern_length = *after_len;
                 self.pattern_clear_epoch = *after_epoch;
                 self.dirty_scenes_mask |= 1u16 << rack.index();
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
             }
             UndoEntry::FxPresetApplied {
                 target,
@@ -6015,6 +6168,8 @@ impl AppModel {
                 let racks = Arc::make_mut(&mut self.racks);
                 racks[rack.index()].tracks[track.index()].sample_id = before.clone();
                 self.dirty_scenes_mask |= 1u16 << rack.index();
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
             }
             UndoEntry::TrackName {
                 rack,
@@ -6025,11 +6180,15 @@ impl AppModel {
                 let racks = Arc::make_mut(&mut self.racks);
                 racks[rack.index()].tracks[track.index()].name = before.clone();
                 self.dirty_scenes_mask |= 1u16 << rack.index();
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
             }
             UndoEntry::RackName { rack, before, .. } => {
                 let racks = Arc::make_mut(&mut self.racks);
                 racks[rack.index()].name = before.clone();
                 self.dirty_scenes_mask |= 1u16 << rack.index();
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
             }
             UndoEntry::ProjectName { before, .. } => {
                 self.project_name = before.clone();
@@ -6072,11 +6231,15 @@ impl AppModel {
                 let racks = Arc::make_mut(&mut self.racks);
                 racks[rack.index()].tracks[track.index()] = (**before).clone();
                 self.dirty_scenes_mask |= 1u16 << rack.index();
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
             }
             UndoEntry::RackReplace { rack, before, .. } => {
                 let racks = Arc::make_mut(&mut self.racks);
                 racks[rack.index()] = (**before).clone();
                 self.dirty_scenes_mask |= 1u16 << rack.index();
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
             }
             UndoEntry::PatternReplace {
                 rack,
@@ -6090,6 +6253,8 @@ impl AppModel {
                 racks[rack.index()].tracks[track.index()].patterns[idx] =
                     before.as_ref().map(Arc::clone);
                 self.dirty_scenes_mask |= 1u16 << rack.index();
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
             }
             UndoEntry::ClearPattern {
                 rack,
@@ -6109,6 +6274,8 @@ impl AppModel {
                 racks[rack.index()].tracks[track.index()].pattern_length = *before_len;
                 self.pattern_clear_epoch = *before_epoch;
                 self.dirty_scenes_mask |= 1u16 << rack.index();
+                self.persisted_revision = self.persisted_revision.wrapping_add(1);
+                self.undo_log.bump_state_id();
             }
             UndoEntry::FxPresetApplied {
                 target,
@@ -8643,5 +8810,82 @@ mod tests {
             estimate_track_bytes(&trk_locks),
             estimate_track_bytes(&trk_empty).saturating_add(lock_heap)
         );
+    }
+
+    #[test]
+    fn non_undoable_persisted_mutations_advance_state_id_and_persisted_revision() {
+        let mut model = AppModel::new();
+        let r0 = RackId::from_const(0);
+        let t0 = TrackId::from_const(0);
+        let r5 = RackId::from_const(5);
+        model.mark_saved();
+        assert!(!model.is_dirty());
+
+        let saved_state_id = model.undo_log().state_id();
+        let saved_persisted = model.persisted_revision();
+        model.dispatch(Command::SelectTrackFxSlot {
+            rack: r5,
+            track: t0,
+            slot: 2,
+        });
+        assert!(model.persisted_revision() > saved_persisted);
+        assert_ne!(model.undo_log().state_id(), saved_state_id);
+        assert_eq!(model.dirty_scenes_mask(), 1u16 << 5);
+        model.mark_saved_at(saved_state_id);
+        model.mark_saved_if_unchanged(saved_state_id, saved_persisted);
+        assert!(model.is_dirty());
+        assert_eq!(model.dirty_scenes_mask(), 1u16 << 5);
+
+        model.mark_saved();
+        assert!(!model.is_dirty());
+        let saved_state_id2 = model.undo_log().state_id();
+        let saved_persisted2 = model.persisted_revision();
+        let target = FxSlotTarget::Track {
+            rack: r0,
+            track: t0,
+            slot: 0,
+        };
+        model.dispatch(Command::SetClapSlotOpaqueState {
+            target,
+            plugin_id: "org.example.synth".to_owned(),
+            state: vec![1, 2, 3],
+            missing: false,
+        });
+        assert!(model.persisted_revision() > saved_persisted2);
+        assert_ne!(model.undo_log().state_id(), saved_state_id2);
+        model.mark_saved_at(saved_state_id2);
+        assert!(model.is_dirty());
+
+        model.mark_saved();
+        assert!(!model.is_dirty());
+    }
+
+    #[test]
+    fn undo_log_commit_tx_drops_single_oversized_group() {
+        let mut log = UndoLog::with_limits(8, 256);
+        assert!(log.begin_tx(1).is_ok());
+        for idx in 0..64u16 {
+            assert!(log
+                .record(ReversibleOp::BpmX100 {
+                    before: 12_000 + idx,
+                    after: 12_001 + idx,
+                })
+                .is_ok());
+        }
+        assert_eq!(log.commit_tx(), Ok(None));
+        assert_eq!(log.undo_len(), 0);
+        assert_eq!(log.estimated_bytes(), 0);
+        assert!(log.estimated_bytes() <= log.max_bytes());
+
+        assert!(log.begin_tx(2).is_ok());
+        assert!(log
+            .record(ReversibleOp::BpmX100 {
+                before: 12_000,
+                after: 12_001,
+            })
+            .is_ok());
+        assert!(matches!(log.commit_tx(), Ok(Some(_))));
+        assert_eq!(log.undo_len(), 1);
+        assert!(log.estimated_bytes() <= log.max_bytes());
     }
 }

@@ -615,6 +615,10 @@ pub struct StockDelayFx {
     mod_phase: f32,
     mod_rate_hz: f32,
     mod_depth_samples: f32,
+    mod_override: bool,
+    lo_cut_override: bool,
+    last_k3: f32,
+    last_k4: f32,
     tail_state: TailState,
     tail_budget_samples: u32,
 }
@@ -656,6 +660,10 @@ impl StockDelayFx {
             mod_phase: 0.0,
             mod_rate_hz: 0.25,
             mod_depth_samples: 0.0,
+            mod_override: false,
+            lo_cut_override: false,
+            last_k3: 0.65,
+            last_k4: 0.25,
             tail_state: TailState::Sleeping,
             tail_budget_samples: 44_100,
         };
@@ -753,6 +761,7 @@ impl StockDelayFx {
     pub fn set_modulation(&mut self, rate_hz: f32, depth_samples: f32) {
         self.mod_rate_hz = clamp_f32(rate_hz, 0.0, 5.0);
         self.mod_depth_samples = clamp_f32(depth_samples, 0.0, 64.0);
+        self.mod_override = true;
     }
 
     /// Configure feedback lo-cut HPF cutoff in Hz (`0` disables).
@@ -763,6 +772,7 @@ impl StockDelayFx {
         } else {
             one_pole_coeff(fc, self.sample_rate)
         };
+        self.lo_cut_override = true;
     }
 
     pub fn visual_snapshot(&self) -> FxVisualSnapshot {
@@ -819,13 +829,28 @@ impl StockDelayFx {
         self.feedback = clamp_f32(self.params.get(1) * 0.92, 0.0, 0.92);
         let damp_hz = map_exp_freq(self.params.get(2), 500.0, 18_000.0);
         self.damp_coeff = one_pole_coeff(damp_hz, self.sample_rate);
+        let k3 = self.params.get(2);
+        let k4 = self.params.get(3);
+        if abs_f32(k3 - self.last_k3) > 1.0e-6 {
+            self.lo_cut_override = false;
+        }
+        if abs_f32(k4 - self.last_k4) > 1.0e-6 {
+            self.mod_override = false;
+        }
+        self.last_k3 = k3;
+        self.last_k4 = k4;
+
         // subtle default lo-cut tied to damping knob lower range (preserves old feel, adds bass cleanup)
-        let lo_hz = map_exp_freq(1.0 - self.params.get(2), 20.0, 300.0);
-        self.hp_coeff = one_pole_coeff(lo_hz, self.sample_rate);
-        self.ping_pong = self.params.get(3);
+        if !self.lo_cut_override {
+            let lo_hz = map_exp_freq(1.0 - k3, 20.0, 300.0);
+            self.hp_coeff = one_pole_coeff(lo_hz, self.sample_rate);
+        }
+        self.ping_pong = k4;
         // subtle stereo spread & modulation defaults derived from params (non-breaking)
-        self.mod_rate_hz = 0.15 + self.params.get(3) * 0.6;
-        self.mod_depth_samples = self.params.get(4) * 18.0;
+        if !self.mod_override {
+            self.mod_rate_hz = 0.15 + k4 * 0.6;
+            self.mod_depth_samples = self.params.get(4) * 18.0;
+        }
         self.mix = self.params.get(5);
 
         let max_tap = self.target_delay_l.max(self.target_delay_r);
@@ -2737,6 +2762,8 @@ pub struct StockLofiFx {
     gate_attack_coeff: f32,
     gate_release_coeff: f32,
     prng: u32,
+    drive_override: bool,
+    last_k0: f32,
     tail_state: TailState,
 }
 
@@ -2771,6 +2798,8 @@ impl StockLofiFx {
             gate_attack_coeff: one_pole_coeff(8.0, sr),
             gate_release_coeff: one_pole_coeff(60.0, sr),
             prng: 0x0B17_C205,
+            drive_override: false,
+            last_k0: 0.5,
             tail_state: TailState::Sleeping,
         };
         fx.apply_params();
@@ -2783,6 +2812,7 @@ impl StockLofiFx {
 
     pub fn set_preamp_drive(&mut self, drive: f32) {
         self.drive = clamp_f32(drive, 1.0, 12.0);
+        self.drive_override = true;
     }
 
     pub fn set_gate_threshold(&mut self, threshold: f32) {
@@ -2796,7 +2826,12 @@ impl StockLofiFx {
     }
 
     fn apply_params(&mut self) {
-        let bits = 16.0 - self.params.get(0) * 14.0;
+        let k0 = self.params.get(0);
+        if abs_f32(k0 - self.last_k0) > 1.0e-6 {
+            self.drive_override = false;
+        }
+        self.last_k0 = k0;
+        let bits = 16.0 - k0 * 14.0;
         let levels = exp2_f32(bits - 1.0).clamp(2.0, 32_768.0);
         self.quant_levels = levels;
         self.inv_quant_levels = 1.0 / levels;
@@ -2817,9 +2852,11 @@ impl StockLofiFx {
             one_pole_coeff(hp_hz, self.sample_rate)
         };
 
-        self.drive = 1.0 + self.params.get(0) * 4.0;
-        if self.drive < 1.0 {
-            self.drive = 1.0;
+        if !self.drive_override {
+            self.drive = 1.0 + k0 * 4.0;
+            if self.drive < 1.0 {
+                self.drive = 1.0;
+            }
         }
         self.output_gain = self.params.get(4) * 1.5 + 0.1;
         self.mix = self.params.get(5);
@@ -3682,5 +3719,54 @@ mod convergence_c38_stock_delay_tiny_cap_tests {
         assert_eq!(right[2], 0.0);
         assert_eq!(right[3], -0.25);
         assert!(left.iter().chain(right.iter()).all(|v| v.is_finite()));
+    }
+}
+
+#[cfg(test)]
+mod convergence_c39_fx_override_tests {
+    use super::*;
+
+    #[test]
+    fn stock_delay_preserves_overrides_until_k3_k4_change() {
+        let mut fx = StockDelayFx::new_44k1();
+        fx.set_params(FxParams::new([0.35, 0.4, 0.65, 0.25, 0.1, 0.35]));
+        fx.set_modulation(1.25, 17.0);
+        fx.set_feedback_lo_cut_hz(400.0);
+        let hp = fx.hp_coeff;
+        assert_eq!(fx.mod_rate_hz, 1.25);
+        assert_eq!(fx.mod_depth_samples, 17.0);
+
+        fx.set_params(FxParams::new([0.5, 0.5, 0.65, 0.25, 0.9, 0.5]));
+        assert_eq!(fx.mod_rate_hz, 1.25);
+        assert_eq!(fx.mod_depth_samples, 17.0);
+        assert_eq!(fx.hp_coeff, hp);
+
+        fx.set_delay_ms(20.0);
+        assert_eq!(fx.mod_rate_hz, 1.25);
+        assert_eq!(fx.mod_depth_samples, 17.0);
+        assert_eq!(fx.hp_coeff, hp);
+
+        fx.set_params(FxParams::new([0.5, 0.5, 0.3, 0.25, 0.9, 0.5]));
+        assert_ne!(fx.hp_coeff, hp);
+        assert_eq!(fx.mod_rate_hz, 1.25);
+        assert_eq!(fx.mod_depth_samples, 17.0);
+
+        fx.set_params(FxParams::new([0.5, 0.5, 0.3, 0.8, 0.9, 0.5]));
+        assert!(abs_f32(fx.mod_rate_hz - (0.15 + 0.8 * 0.6)) < 1.0e-6);
+        assert!(abs_f32(fx.mod_depth_samples - 0.9 * 18.0) < 1.0e-6);
+    }
+
+    #[test]
+    fn stock_lofi_preserves_preamp_drive_until_k0_change() {
+        let mut fx = StockLofiFx::new_44k1();
+        fx.set_params(FxParams::new([0.5, 0.5, 0.25, 0.5, 0.65, 1.0]));
+        fx.set_preamp_drive(9.0);
+        assert_eq!(fx.drive, 9.0);
+
+        fx.set_params(FxParams::new([0.5, 0.7, 0.4, 0.2, 0.1, 0.8]));
+        assert_eq!(fx.drive, 9.0);
+
+        fx.set_params(FxParams::new([0.2, 0.7, 0.4, 0.2, 0.1, 0.8]));
+        assert!(abs_f32(fx.drive - (1.0 + 0.2 * 4.0)) < 1.0e-6);
     }
 }

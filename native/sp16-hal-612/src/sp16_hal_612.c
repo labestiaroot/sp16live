@@ -370,17 +370,51 @@ bool sp16_hal_path_is_forbidden(const char *path)
         return false;
     }
 
+    const size_t raw_len = strlen(path);
+    if (raw_len > SP16_PATH_MAX_BYTES) {
+        return true;
+    }
+
+    char norm[SP16_PATH_MAX_BYTES + 1u];
+    size_t out = 0u;
+    size_t pos = 0u;
+    while (pos < raw_len) {
+        if (path[pos] == '/') {
+            if (out == 0u || norm[out - 1u] != '/') {
+                norm[out++] = '/';
+            }
+            ++pos;
+            continue;
+        }
+        const size_t start = pos;
+        while (pos < raw_len && path[pos] != '/') {
+            ++pos;
+        }
+        const size_t seg_len = pos - start;
+        if (seg_len == 1u && path[start] == '.') {
+            continue;
+        }
+        if (out + seg_len > SP16_PATH_MAX_BYTES) {
+            return true;
+        }
+        memcpy(norm + out, path + start, seg_len);
+        out += seg_len;
+    }
+    norm[out] = '\0';
+
+    const char *np = norm;
+    const size_t plen = out;
+
     /* FAT32 8.3 short filename for "PIONEER" directory. */
     static const char *needle_sfn = "PIONE~1";
     size_t slen = 0u;
     while (needle_sfn[slen] != '\0') {
         ++slen;
     }
-    size_t plen = strlen(path);
     for (size_t i = 0u; plen >= slen && i + slen <= plen; ++i) {
         bool match = true;
         for (size_t j = 0u; j < slen; ++j) {
-            char pc = path[i + j];
+            char pc = np[i + j];
             char nc = needle_sfn[j];
             if (pc >= 'a' && pc <= 'z') {
                 pc = (char)(pc - ('a' - 'A'));
@@ -399,7 +433,7 @@ bool sp16_hal_path_is_forbidden(const char *path)
     }
 
     /* Reject /mnt/emmc paths containing ".." traversal components. */
-    if (strstr(path, "/mnt/emmc") != NULL && strstr(path, "..") != NULL) {
+    if (strstr(np, "/mnt/emmc") != NULL && strstr(np, "..") != NULL) {
         return true;
     }
 
@@ -414,7 +448,7 @@ bool sp16_hal_path_is_forbidden(const char *path)
     for (size_t i = 0u; i + nlen <= plen; ++i) {
         bool match = true;
         for (size_t j = 0u; j < nlen; ++j) {
-            char pc = path[i + j];
+            char pc = np[i + j];
             char nc = needle[j];
             if (pc >= 'a' && pc <= 'z') {
                 pc = (char)(pc - ('a' - 'A'));

@@ -120,7 +120,7 @@ case "${HOST}" in
 esac
 
 # Enforce ZERO-FLASH / safe path invariants on remote target directory.
-FORBIDDEN_REMOTE_RE="(/dev/|/sys/|/proc/|boot""0|boot""1|rp""mb|subucom_""spi0\.0|tty""mxc1)"
+FORBIDDEN_REMOTE_RE="(^/(dev|sys|proc)(/|$)|boot""0|boot""1|rp""mb|subucom_""spi0\.0|tty""mxc1)"
 case "${REMOTE_DIR}" in
   /*) ;;
   *) die "--remote-dir must be an absolute path: ${REMOTE_DIR}" ;;
@@ -273,7 +273,7 @@ if [ "${MODE}" = "bundle" ]; then
   ssh "${SSH_OPTS[@]}" "${TARGET}" "${REMOTE_MKDIR_CMD}"
 
   for rel in "${BUNDLE_STAGE_FILES[@]}"; do
-    scp "${SCP_OPTS[@]}" "${BUNDLE_DIR}/${rel}" "${TARGET}:${REMOTE_DIR}/${rel}.tmp"
+    scp "${SCP_OPTS[@]}" -- "${BUNDLE_DIR}/${rel}" "${TARGET}:${REMOTE_DIR}/${rel}.tmp"
   done
 
   if [ -d "${BUNDLE_DIR}/lib" ]; then
@@ -281,7 +281,7 @@ if [ "${MODE}" = "bundle" ]; then
       rm -rf '${REMOTE_DIR}/lib.stage.tmp' '${REMOTE_DIR}/lib.prev.tmp'
       mkdir -p '${REMOTE_DIR}/lib.stage.tmp'
     "
-    scp "${SCP_OPTS[@]}" -rp "${BUNDLE_DIR}/lib/." "${TARGET}:${REMOTE_DIR}/lib.stage.tmp/"
+    scp "${SCP_OPTS[@]}" -rp -- "${BUNDLE_DIR}/lib/." "${TARGET}:${REMOTE_DIR}/lib.stage.tmp/"
   fi
 
   # Verify every staged file against SHA256SUMS.txt.tmp BEFORE swapping
@@ -456,7 +456,7 @@ sync"
 else
   echo "deploy-sp16-ssh: staging ELF ${BINARY_PATH} -> ${TARGET}:${REMOTE_DIR}/bin/sp16live"
   ssh "${SSH_OPTS[@]}" "${TARGET}" "set -eu; mkdir -p '${REMOTE_DIR}/bin'"
-  scp "${SCP_OPTS[@]}" "${BINARY_PATH}" "${TARGET}:${REMOTE_DIR}/bin/sp16live.tmp"
+  scp "${SCP_OPTS[@]}" -- "${BINARY_PATH}" "${TARGET}:${REMOTE_DIR}/bin/sp16live.tmp"
   ssh "${SSH_OPTS[@]}" "${TARGET}" "set -eu
     if command -v sha256sum >/dev/null 2>&1; then
       got=\$(sha256sum '${REMOTE_DIR}/bin/sp16live.tmp' | awk '{print \$1}')

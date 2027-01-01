@@ -10,7 +10,8 @@ use sp16_model::{
 };
 
 use crate::msg::{
-    DragKind, KeyboardTarget, UiState, UtilityStorageSubView, WaveSliceMode, KEYBOARD_QUICK_TAGS,
+    sample_browser_selected_entry, sample_browser_selected_orig_index, DragKind, KeyboardTarget,
+    UiState, UtilityStorageSubView, WaveSliceMode, KEYBOARD_QUICK_TAGS,
 };
 use crate::theme::{
     rack_color, with_alpha, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED, BG_CANVAS,
@@ -178,9 +179,10 @@ pub(crate) fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot
     } else {
         let last_page_start = (filtered.len().saturating_sub(1) / 5) * 5;
         let page_start = ((sb.cursor / 5) * 5).min(last_page_start);
+        let selected_orig = sample_browser_selected_orig_index(sb);
         for (row_idx, &(orig_idx, entry)) in filtered.iter().skip(page_start).take(5).enumerate() {
             let y = 135 + (row_idx as i16) * 48;
-            let is_sel = orig_idx == sb.cursor;
+            let is_sel = selected_orig == Some(orig_idx);
             let row_rect = RectI16::new(46, y, 468, 44);
             let fill = if is_sel {
                 crate::theme::BG_CARD_SEL
@@ -251,7 +253,7 @@ pub(crate) fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot
                     OVERLAY_PRIMARY_BLUE,
                 );
             }
-            b.add_target(row_rect, UiMsg::SelectBrowserCursor(orig_idx));
+            b.add_target(row_rect, UiMsg::SelectBrowserCursor(page_start + row_idx));
         }
     }
 
@@ -266,7 +268,7 @@ pub(crate) fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot
         UiTextAlign::Left,
         TEXT_MUTED,
     );
-    let sel_entry = sb.selected_entry();
+    let sel_entry = sample_browser_selected_entry(sb);
     let sel_name = sel_entry.map_or("NO SELECTION", |e| e.name.as_str());
     let sel_meta = match sel_entry {
         Some(e) if e.is_dir => "FOLDER".to_owned(),
@@ -3126,7 +3128,11 @@ pub(crate) fn render_copy_target_popup(b: &mut PlanBuilder, ui: &UiState) {
     );
     b.styled_text(
         RectI16::new(inc_rect.x + 6, inc_rect.y + 14, inc_rect.w - 12, 20),
-        "INCLUDE SEQ: ON",
+        if ui.copy_target_popup.include_seq {
+            "INCLUDE SEQ: ON"
+        } else {
+            "INCLUDE SEQ: OFF"
+        },
         UiTextStyle::Caption,
         UiTextAlign::Center,
         TEXT_PRIMARY,

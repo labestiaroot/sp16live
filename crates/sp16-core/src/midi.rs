@@ -1497,23 +1497,24 @@ impl DinBudget {
     /// Try to consume `bytes` from budget. Returns true if allowed now.
     pub fn try_consume(&mut self, now_us: u64, bytes: u16) -> bool {
         self.tick(now_us);
-        let next = self.debt_bytes.saturating_add(bytes);
-        if next > self.capacity_bytes {
+        let next = u32::from(self.debt_bytes) + u32::from(bytes);
+        if next > u32::from(self.capacity_bytes) {
             return false;
         }
-        self.debt_bytes = next;
+        self.debt_bytes = next as u16;
         true
     }
 
     /// Recommended pre-roll delay in microseconds for `bytes` given current debt.
     #[inline]
     pub fn pre_roll_us(&self, bytes: u16) -> u64 {
-        let needed = self.debt_bytes.saturating_add(bytes);
-        if needed <= self.capacity_bytes {
+        let needed = u32::from(self.debt_bytes) + u32::from(bytes);
+        let capacity = u32::from(self.capacity_bytes);
+        if needed <= capacity {
             0
         } else {
-            let over = needed - self.capacity_bytes;
-            ((over as u64) * 1_000_000u64) / (Self::BYTES_PER_SEC as u64)
+            let over = u64::from(needed - capacity);
+            (over * 1_000_000u64) / u64::from(Self::BYTES_PER_SEC)
         }
     }
 }
@@ -1717,5 +1718,22 @@ mod h4_midi_rt_tests {
         }
         // 10 x 500 us = 5,000 us => 15.625 bytes -> 15 whole bytes credited.
         assert_eq!(budget.debt_bytes(), 81);
+    }
+}
+
+#[cfg(test)]
+mod convergence_c39_din_budget_tests {
+    use super::DinBudget;
+
+    #[test]
+    fn din_budget_widens_arithmetic_to_u32_at_u16_max() {
+        let mut budget = DinBudget::new(u16::MAX);
+        budget.reset(0);
+        assert!(budget.try_consume(0, u16::MAX));
+        assert_eq!(budget.debt_bytes(), u16::MAX);
+        assert!(!budget.try_consume(0, 1));
+        assert_eq!(budget.debt_bytes(), u16::MAX);
+        assert_eq!(budget.pre_roll_us(1), 320);
+        assert_eq!(budget.pre_roll_us(0), 0);
     }
 }

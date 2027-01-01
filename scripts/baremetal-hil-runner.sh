@@ -124,7 +124,7 @@ esac
 
 # Enforce strict safe path allowlist, no traversal, and ZERO-FLASH invariants
 # before interpolating SP16_REMOTE_SUITE_DIR into remote SSH commands.
-FORBIDDEN_REMOTE_RE="(/dev/|/sys/|/proc/|boot""0|boot""1|rp""mb|subucom_""spi0\.0|tty""mxc1)"
+FORBIDDEN_REMOTE_RE="(^/(dev|sys|proc)(/|$)|boot""0|boot""1|rp""mb|subucom_""spi0\.0|tty""mxc1)"
 case "${REMOTE_SUITE_DIR}" in
   /*) ;;
   *) die "SP16_REMOTE_SUITE_DIR must be an absolute path: ${REMOTE_SUITE_DIR}" ;;

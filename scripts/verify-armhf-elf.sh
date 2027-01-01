@@ -23,9 +23,9 @@ else
   exit 1
 fi
 
-HEADER="$("${READELF}" -h "${ELF_PATH}")"
-PROGS="$("${READELF}" -l "${ELF_PATH}")"
-ATTRS="$("${READELF}" -A "${ELF_PATH}")"
+HEADER="$("${READELF}" -h -- "${ELF_PATH}")"
+PROGS="$("${READELF}" -l -- "${ELF_PATH}")"
+ATTRS="$("${READELF}" -A -- "${ELF_PATH}")"
 
 fail() {
   echo "verify-armhf-elf: FAIL (${ELF_PATH}): $1" >&2
@@ -63,9 +63,9 @@ fi
 if [ -z "${DISASM}" ]; then
   fail "neither arm-linux-gnueabihf-objdump nor llvm-objdump found; cannot verify absence of udiv/sdiv"
 fi
-DISASM_OUT="$("${DISASM}" -d "${ELF_PATH}")"
-if echo "${DISASM_OUT}" | grep -Eq '(^|[[:space:]])(u|s)div(eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)?([[:space:]]|$)'; then
-  DIV_INSN="$(echo "${DISASM_OUT}" | grep -E '(^|[[:space:]])(u|s)div(eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)?([[:space:]]|$)' | head -n 1)"
+DISASM_OUT="$("${DISASM}" -d -- "${ELF_PATH}")"
+if echo "${DISASM_OUT}" | grep -Eq '(^|[[:space:]])(u|s)div(eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)?(\.w)?([[:space:]]|$)'; then
+  DIV_INSN="$(echo "${DISASM_OUT}" | grep -E '(^|[[:space:]])(u|s)div(eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)?(\.w)?([[:space:]]|$)' | head -n 1)"
   fail "Cortex-A9 has no udiv/sdiv; forbidden instruction: ${DIV_INSN}"
 fi
 

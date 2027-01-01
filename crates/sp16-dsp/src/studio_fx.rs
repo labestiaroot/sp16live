@@ -677,7 +677,7 @@ impl StudioCompFx {
         let sr = sanitize_sample_rate(sample_rate);
         let mut fx = Self {
             sample_rate: sr,
-            params: FxParams([0.625, 0.16, 0.1, 0.15, 0.0, 1.0]),
+            params: FxParams([0.625, 0.15789473, 0.09547739, 0.11111111, 0.0, 1.0]),
             detector_mode: CompDetectorMode::Rms,
             threshold_db: -18.0,
             ratio: 4.0,
@@ -708,7 +708,7 @@ impl StudioCompFx {
             gain_reduction_db: 0.0,
             tail_state: TailState::Sleeping,
         };
-        fx.update_coeffs();
+        fx.apply_params();
         fx
     }
 
@@ -3340,5 +3340,35 @@ mod convergence_c38_studio_delay_tiny_cap_tests {
         assert_eq!(right[2], 0.0);
         assert_eq!(right[3], -0.25);
         assert!(left.iter().chain(right.iter()).all(|v| v.is_finite()));
+    }
+}
+
+#[cfg(test)]
+mod convergence_c39_studio_comp_defaults_tests {
+    use super::*;
+
+    #[test]
+    fn studio_comp_default_params_match_initial_fields_and_set_params() {
+        let mut fx = StudioCompFx::new_44k1();
+        assert!(abs_f32(fx.threshold_db + 18.0) < 1.0e-6);
+        assert!(abs_f32(fx.ratio - 4.0) < 1.0e-6);
+        assert!(abs_f32(fx.attack_ms - 10.0) < 1.0e-6);
+        assert!(abs_f32(fx.release_ms - 120.0) < 1.0e-6);
+        assert!(abs_f32(fx.makeup_db) < 1.0e-6);
+        assert_eq!(fx.mix, 1.0);
+
+        let threshold = fx.threshold_db;
+        let ratio = fx.ratio;
+        let attack_ms = fx.attack_ms;
+        let release_ms = fx.release_ms;
+        let attack_coeff = fx.attack_coeff;
+        let release_coeff = fx.release_coeff;
+        fx.set_params(fx.params);
+        assert_eq!(fx.threshold_db, threshold);
+        assert_eq!(fx.ratio, ratio);
+        assert_eq!(fx.attack_ms, attack_ms);
+        assert_eq!(fx.release_ms, release_ms);
+        assert_eq!(fx.attack_coeff, attack_coeff);
+        assert_eq!(fx.release_coeff, release_coeff);
     }
 }

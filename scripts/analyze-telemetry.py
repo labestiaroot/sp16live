@@ -241,8 +241,18 @@ class Collector:
             phase = obj.get("phase")
             status = obj.get("status")
             grade = obj.get("grade")
-            self.evidence_phases.append({"phase": phase, "status": status, "grade": grade})
+            total_fail = _number(obj.get("total_fail"))
+            self.evidence_phases.append(
+                {"phase": phase, "status": status, "grade": grade, "total_fail": total_fail}
+            )
+            phase_fail = False
             if isinstance(status, str) and status.strip().upper() in ("FAIL", "ERROR"):
+                phase_fail = True
+            if isinstance(grade, str) and grade.strip().upper() in ("S", "FAIL"):
+                phase_fail = True
+            if total_fail is not None and total_fail > 0:
+                phase_fail = True
+            if phase_fail:
                 self.evidence_fail_phases.append(str(phase or "unknown"))
             self.walk(obj)
 
@@ -423,9 +433,22 @@ def _non_pass_evidence_phases(col: Collector):
     non_pass = []
     for p in col.evidence_phases:
         status = p.get("status")
-        if not isinstance(status, str) or status.strip().upper() != "PASS":
+        grade = p.get("grade")
+        total_fail = _number(p.get("total_fail"))
+        status_ok = isinstance(status, str) and status.strip().upper() == "PASS"
+        grade_norm = grade.strip().upper() if isinstance(grade, str) else None
+        grade_ok = grade_norm not in ("S", "FAIL")
+        total_fail_ok = total_fail is None or total_fail <= 0
+        if not (status_ok and grade_ok and total_fail_ok):
             phase_name = str(p.get("phase") or "unknown")
-            status_str = status.strip().upper() if isinstance(status, str) and status.strip() else "UNKNOWN"
+            if not status_ok:
+                status_str = (
+                    status.strip().upper() if isinstance(status, str) and status.strip() else "UNKNOWN"
+                )
+            elif not grade_ok:
+                status_str = f"GRADE:{grade_norm}"
+            else:
+                status_str = f"TOTAL_FAIL:{int(total_fail)}"
             non_pass.append(f"{phase_name}:{status_str}")
     return non_pass
 

@@ -1637,7 +1637,21 @@ impl WavFileWriter {
         sample_rate: u32,
         bit_depth: WavBitDepth,
     ) -> Result<Self, SampleIoError> {
-        let file = File::create(path)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            opts.custom_flags(O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG);
+        }
+        let file = opts
+            .open(path)
+            .map_err(|e| SampleIoError::Io(e.to_string()))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| SampleIoError::Io(e.to_string()))?;
+        if !meta.is_file() {
+            return Err(SampleIoError::Io("not a regular file".to_string()));
+        }
         let mut writer = BufWriter::new(file);
         let placeholder = encode_wav_stereo_bytes(&[], &[], sample_rate, bit_depth);
         writer.write_all(&placeholder)?;
@@ -1892,8 +1906,13 @@ mod tests {
         if !full.exists() {
             return Ok(());
         }
-        let mut writer = WavFileWriter::create(full, SAMPLE_RATE_HZ, WavBitDepth::Float32)
-            .map_err(|e| format!("create /dev/full writer: {e:?}"))?;
+        let mut writer = match WavFileWriter::create(full, SAMPLE_RATE_HZ, WavBitDepth::Float32) {
+            Ok(writer) => writer,
+            Err(SampleIoError::Io(ref msg)) if msg == "not a regular file" => return Ok(()),
+            Err(other) => {
+                return Err(format!("unexpected /dev/full create error: {other:?}"));
+            }
+        };
         let left = vec![0.25f32; 4096];
         let right = vec![-0.25f32; 4096];
         if writer.write_stereo_block(&left, &right).is_ok() {
@@ -2018,6 +2037,41 @@ mod tests {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wav_writer_create_rejects_symlink_targets() -> Result<(), String> {
+        use std::os::unix::fs::symlink;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sp16_wav_writer_symlink_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("create temp dir: {e}"))?;
+        let target = dir.join("target.wav");
+        let link = dir.join("link.wav");
+        std::fs::write(&target, b"keep").map_err(|e| format!("write target: {e}"))?;
+        symlink(&target, &link).map_err(|e| format!("create symlink: {e}"))?;
+
+        let result = WavFileWriter::create(&link, SAMPLE_RATE_HZ, WavBitDepth::Pcm16);
+        let rejected = matches!(result, Err(SampleIoError::Io(_)));
+        drop(result);
+        let target_bytes = std::fs::read(&target).map_err(|e| format!("read target: {e}"))?;
+        let _ = std::fs::remove_dir_all(&dir);
+        if !rejected {
+            return Err("WavFileWriter::create must reject symlink targets".to_string());
+        }
+        if target_bytes != b"keep" {
+            return Err("symlink target must not be modified".to_string());
         }
         Ok(())
     }

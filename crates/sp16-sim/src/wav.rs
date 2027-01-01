@@ -125,10 +125,21 @@ pub fn verify_wav_stereo_pcm16(
     expected_rate_hz: u32,
     expected_frames: usize,
 ) -> Result<WavStats, String> {
+    if expected_frames == 0 {
+        return Err("expected WAV frame count must be non-zero".to_owned());
+    }
+    let expected_rate_bytes = expected_rate_hz
+        .checked_mul(4)
+        .ok_or_else(|| "expected WAV byte rate overflow".to_owned())?;
     let expected_data_bytes = expected_frames
         .checked_mul(4)
         .ok_or_else(|| "expected WAV frame count overflow".to_owned())?;
-    let expected_total = WAV_HEADER_BYTES + expected_data_bytes;
+    let expected_total = WAV_HEADER_BYTES
+        .checked_add(expected_data_bytes)
+        .ok_or_else(|| "expected WAV total size overflow".to_owned())?;
+    let expected_riff_size = expected_data_bytes
+        .checked_add(36)
+        .ok_or_else(|| "expected WAV RIFF chunk size overflow".to_owned())?;
     if bytes.len() != expected_total {
         return Err(format!(
             "WAV byte length mismatch: expected {expected_total}, got {}",
@@ -140,7 +151,7 @@ pub fn verify_wav_stereo_pcm16(
         return Err("WAV missing RIFF/WAVE/fmt header".to_owned());
     }
     let riff_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    if riff_size as usize != expected_data_bytes + 36 {
+    if riff_size as usize != expected_riff_size {
         return Err("WAV RIFF chunk size mismatch".to_owned());
     }
     let fmt_size = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
@@ -154,7 +165,7 @@ pub fn verify_wav_stereo_pcm16(
         || audio_fmt != 1
         || channels != WAV_CHANNELS
         || rate != expected_rate_hz
-        || byte_rate != expected_rate_hz * 4
+        || byte_rate != expected_rate_bytes
         || block_align != 4
         || bits_per_sample != WAV_BITS_PER_SAMPLE
     {
@@ -230,5 +241,17 @@ mod tests {
         let pos = i16::from_le_bytes([bytes[WAV_HEADER_BYTES + 10], bytes[WAV_HEADER_BYTES + 11]]);
         assert_eq!(neg, -32_767);
         assert_eq!(pos, 32_767);
+    }
+
+    #[test]
+    fn wav_verifier_rejects_zero_frames_and_overflow_inputs() {
+        let encoded = encode_wav_stereo_f32(WAV_SAMPLE_RATE_HZ, &[0.1, -0.1, 0.2, -0.2]);
+        assert!(encoded.is_ok());
+        let Ok((bytes, _)) = encoded else { return };
+
+        assert!(verify_wav_stereo_pcm16(&bytes, WAV_SAMPLE_RATE_HZ, 0).is_err());
+        assert!(verify_wav_stereo_pcm16(&bytes, WAV_SAMPLE_RATE_HZ, usize::MAX).is_err());
+        assert!(verify_wav_stereo_pcm16(&bytes, WAV_SAMPLE_RATE_HZ, usize::MAX / 4).is_err());
+        assert!(verify_wav_stereo_pcm16(&bytes, u32::MAX, 2).is_err());
     }
 }

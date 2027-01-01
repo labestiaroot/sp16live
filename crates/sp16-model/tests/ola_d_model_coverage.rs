@@ -558,7 +558,7 @@ fn storage_lease_safe_eject_and_path_validation() {
 fn clap_descriptor_and_prophet6_state_helpers() {
     let slot = remote_control_slot_for(0, false);
     assert_eq!(slot, Some(0));
-    assert_eq!(remote_control_slot_for(0, true), Some(6));
+    assert_eq!(remote_control_slot_for(0, true), None);
     assert_eq!(remote_control_slot_for(9, false), None);
 
     let desc = ClapPluginDescriptor {

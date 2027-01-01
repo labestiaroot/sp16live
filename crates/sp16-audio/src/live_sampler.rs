@@ -15,9 +15,27 @@ use sp16_dsp::math::sqrt_f32;
 use sp16_dsp::{
     peak_abs, scrub_f32, BpmDetector, BpmEstimate, OnsetEnvelope, BLOCK_FRAMES, SAMPLE_RATE_HZ,
 };
+use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::voice::{SampleBuffer, DEFAULT_OVERVIEW_BINS};
+
+#[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+const LIVE_O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "arm", target_arch = "aarch64"))
+))]
+const LIVE_O_NOFOLLOW: i32 = 0o400000;
+#[cfg(all(unix, not(target_os = "linux")))]
+const LIVE_O_NOFOLLOW: i32 = 0o400000;
+#[cfg(target_os = "linux")]
+const LIVE_O_NONBLOCK: i32 = 0x800;
+#[cfg(all(unix, not(target_os = "linux")))]
+const LIVE_O_NONBLOCK: i32 = 0x0004;
+
+static LIVE_SAMPLER_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Default stereo capture capacity (`4 s` @ `44.1 kHz` = `176,400` frames; resizable off-RT).
 pub const DEFAULT_SAMPLER_CAPACITY_FRAMES: usize = (SAMPLE_RATE_HZ as usize) * 4;
@@ -532,12 +550,36 @@ impl LiveSampler {
             sp16_dsp::SAMPLE_RATE_HZ,
             crate::sample_io::WavBitDepth::Pcm24,
         );
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => std::path::Path::new("."),
+        };
+        let _ = std::fs::create_dir_all(parent);
+        let base_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("sample.wav");
+        let pid = std::process::id();
+        let seq = LIVE_SAMPLER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{base_name}.{pid}.{seq}.tmp"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(LIVE_O_NOFOLLOW | LIVE_O_NONBLOCK);
         }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, path)?;
+        let mut tmp_file = opts.open(&tmp)?;
+        let write_res = tmp_file.write_all(&bytes).and_then(|_| tmp_file.sync_all());
+        drop(tmp_file);
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         let budgeted = sample
             .clone()
             .try_with_arc_budget(self.budget.clone())
@@ -1279,5 +1321,61 @@ mod convergence_c37_overdub_tests {
         zero.process_block(&trigger, &trigger, &silent, &silent, false);
         assert_eq!(zero.captured_frames(), 0);
         assert_eq!(zero.state(), LiveSamplerState::Idle);
+    }
+
+    #[test]
+    fn commit_to_wav_uses_unique_nofollow_temp_and_leaves_no_tmp() -> Result<(), String> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sp16_live_sampler_commit_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("create temp dir: {e}"))?;
+
+        let mut sampler = LiveSampler::with_capacities(64, 64);
+        sampler.captured_len = 16;
+        for idx in 0..16 {
+            sampler.cap_l[idx] = 0.25;
+            sampler.cap_r[idx] = -0.25;
+        }
+        let target = dir.join("take.wav");
+        let result = sampler.commit_to_wav(&target).map_err(|e| format!("{e:?}"));
+        let committed = match result {
+            Ok(sample) => sample,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(e);
+            }
+        };
+        if committed.total_frames() != 16 {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!(
+                "expected 16 committed frames, got {}",
+                committed.total_frames()
+            ));
+        }
+        let header = std::fs::read(&target).map_err(|e| format!("read wav: {e}"))?;
+        let mut leftovers = 0usize;
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path != target {
+                    leftovers += 1;
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        if header.len() < 44 || &header[0..4] != b"RIFF" {
+            return Err("commit_to_wav did not write a valid RIFF WAV".to_string());
+        }
+        if leftovers != 0 {
+            return Err(format!("commit_to_wav left {leftovers} temp files behind"));
+        }
+        Ok(())
     }
 }

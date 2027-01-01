@@ -153,6 +153,7 @@ struct sp16_hw_display {
     uint64_t flip_seq;
     bool crtc_initialized;
     bool page_flip_supported;
+    bool flip_pending;
     bool buf_initialized[2];
     sp16_hw_dirty_rect_t prev_rects[SP16_HW_MAX_DIRTY_RECTS];
     size_t prev_rect_count;
@@ -693,6 +694,7 @@ static bool sp16_drm_try_open(const char *drm_path, struct sp16_hw_display *disp
     disp->flip_seq = 0u;
     disp->crtc_initialized = false;
     disp->page_flip_supported = true;
+    disp->flip_pending = false;
 
     /* Preserve previously registered panel fd and crash log path in CrashGuard. */
     sp16_hal_crash_guard_register_fds(
@@ -788,6 +790,28 @@ static bool sp16_drm_wait_flip_event(int fd, uint64_t expected_seq)
     }
 
     return false;
+}
+
+static void sp16_drm_drain_flip_events(int fd)
+{
+    if (fd < 0) {
+        return;
+    }
+    for (int iter = 0; iter < 64; ++iter) {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        const int prc = poll(&pfd, 1, 0);
+        if (prc <= 0 || (pfd.revents & POLLIN) == 0) {
+            break;
+        }
+        uint8_t ev_buf[1024];
+        const ssize_t n = read(fd, ev_buf, sizeof(ev_buf));
+        if (n <= 0) {
+            break;
+        }
+    }
 }
 
 static void sp16_blit_rect_rgba_to_xrgb32(
@@ -1072,6 +1096,11 @@ sp16_hal_status_t sp16_hw_display_present_rgba8888_dirty(
             return SP16_HAL_OK;
         }
 
+        if (disp->flip_pending) {
+            sp16_drm_drain_flip_events(disp->fd);
+            disp->flip_pending = false;
+        }
+
         if (disp->page_flip_supported) {
             struct drm_mode_crtc_page_flip flip;
             memset(&flip, 0, sizeof(flip));
@@ -1087,9 +1116,12 @@ sp16_hal_status_t sp16_hw_display_present_rgba8888_dirty(
 
             if (sp16_hw_ioctl_retry(disp->fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip) >= 0) {
                 if (sp16_drm_wait_flip_event(disp->fd, expected_seq)) {
+                    disp->flip_pending = false;
                     disp->back_idx = idx ^ 1u;
                     return SP16_HAL_OK;
                 }
+                disp->flip_pending = true;
+                sp16_drm_drain_flip_events(disp->fd);
                 if (sp16_drm_set_crtc(disp, buf->fb_id)) {
                     disp->back_idx = idx ^ 1u;
                     return SP16_HAL_OK;
@@ -4113,6 +4145,7 @@ sp16_hal_status_t sp16_hw_sleep_us(uint32_t us)
 #if defined(__linux__)
     struct timespec req;
     struct timespec rem;
+    memset(&rem, 0, sizeof(rem));
     req.tv_sec = (time_t)(us / 1000000u);
     req.tv_nsec = (long)((us % 1000000u) * 1000u);
 
@@ -4126,6 +4159,9 @@ sp16_hal_status_t sp16_hw_sleep_us(uint32_t us)
             continue;
         }
         return SP16_HAL_ERR_SYS;
+    }
+    if (rem.tv_sec > 0 || rem.tv_nsec > 0) {
+        return SP16_HAL_ERR_TIMEOUT;
     }
     return SP16_HAL_OK;
 #else
