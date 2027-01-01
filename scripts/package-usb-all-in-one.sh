@@ -15,6 +15,7 @@ BINARY_PATH=""
 OUT_DIR=""
 ARCHIVE_NAME="sp16live-usb-all-in-one-armhf"
 DEVACCESS_PUBKEY=""
+REQUIRE_DRI=0
 
 NEWKERNEL_REPO="labestiaroot/newkernel"
 NEWKERNEL_REF="${NEWKERNEL_REF:-68b522f}"
@@ -31,10 +32,14 @@ trap cleanup_tmp EXIT
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/package-usb-all-in-one.sh <sp16live-armhf-elf> <output-dir> [--archive-name <base>] [--with-devaccess <pubkey_file>]
+  scripts/package-usb-all-in-one.sh <sp16live-armhf-elf> <output-dir> [--archive-name <base>] [--with-devaccess <pubkey_file>] [--require-dri]
 
 Options:
   --archive-name <base>     Output ZIP basename without .zip (default: sp16live-usb-all-in-one-armhf)
+  --require-dri             Require Mesa etnaviv_dri.so in the bundled sysroot (forwarded to
+                            package-bundle.sh). Disabled by default: SP16:LIVE v3 runs on DRM
+                            dumb-buffer/GC320 (hw_gles2_ready=false) and CI runners without
+                            libgl1-mesa-dri:armhf cannot satisfy it.
   --with-devaccess <file>   Stage SSH dev access using <file> (OpenSSH public key). Copies
                             devaccess.conf.example -> devaccess.conf (ssh=1, http=1,
                             http_port=8080, telnet=0) and stages ssh/authorized_keys (0600).
@@ -61,6 +66,10 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || { echo "package-usb-all-in-one: missing value for $1" >&2; exit 2; }
       DEVACCESS_PUBKEY="$2"
       shift 2
+      ;;
+    --require-dri)
+      REQUIRE_DRI=1
+      shift
       ;;
     -h|--help)
       usage
@@ -471,7 +480,11 @@ echo "package-usb-all-in-one: verified apps/live-kernel/ payloads and SHA256SUMS
 # C. Self-Contained apps/sp16live/ (BOOT-CONTRACT v0.2, QEMU armhf verified)
 # ---------------------------------------------------------------------------
 SP16_STAGE="${WORK_TMP}/sp16live-stage"
-bash "${PACKAGE_BUNDLE}" "${BINARY_PATH}" "${SP16_STAGE}" --auto-sysroot --verify-qemu --require-dri
+BUNDLE_ARGS=(--auto-sysroot --verify-qemu)
+if [ "${REQUIRE_DRI}" -eq 1 ]; then
+  BUNDLE_ARGS+=(--require-dri)
+fi
+bash "${PACKAGE_BUNDLE}" "${BINARY_PATH}" "${SP16_STAGE}" "${BUNDLE_ARGS[@]}"
 
 rm -rf "${USB_ROOT}/apps/sp16live"
 cp -a "${SP16_STAGE}/apps/sp16live" "${USB_ROOT}/apps/sp16live"
