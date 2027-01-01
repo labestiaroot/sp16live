@@ -391,6 +391,18 @@ else
     fi
     chmod 0755 '${REMOTE_DIR}/bin/sp16live.tmp'
     mv -f '${REMOTE_DIR}/bin/sp16live.tmp' '${REMOTE_DIR}/bin/sp16live'
+    if [ -f '${REMOTE_DIR}/SHA256SUMS.txt' ]; then
+      awk -v sha='${ELF_SHA256}' '
+        \$2 == \"bin/sp16live\" || \$2 == \"*bin/sp16live\" || \$2 == \"./bin/sp16live\" {
+          print sha \"  bin/sp16live\"
+          found = 1
+          next
+        }
+        { print }
+        END { if (!found) print sha \"  bin/sp16live\" }
+      ' '${REMOTE_DIR}/SHA256SUMS.txt' > '${REMOTE_DIR}/SHA256SUMS.txt.tmp'
+      mv -f '${REMOTE_DIR}/SHA256SUMS.txt.tmp' '${REMOTE_DIR}/SHA256SUMS.txt'
+    fi
     sync
   "
 fi

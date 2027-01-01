@@ -51,6 +51,10 @@ const O_NOFOLLOW_FLAG: i32 = 0o100000;
 const O_NOFOLLOW_FLAG: i32 = 0o400000;
 #[cfg(all(unix, not(target_os = "linux")))]
 const O_NOFOLLOW_FLAG: i32 = 0o400000;
+#[cfg(target_os = "linux")]
+const O_NONBLOCK_FLAG: i32 = 0x800;
+#[cfg(all(unix, not(target_os = "linux")))]
+const O_NONBLOCK_FLAG: i32 = 0x0004;
 
 /// Immutable backing PCM source streamed by [`DiskStreamer`].
 #[derive(Clone, Debug)]
@@ -104,7 +108,7 @@ impl WavFileStream {
         opts.read(true);
         #[cfg(unix)]
         {
-            opts.custom_flags(O_NOFOLLOW_FLAG);
+            opts.custom_flags(O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG);
         }
         let mut file = opts
             .open(path)

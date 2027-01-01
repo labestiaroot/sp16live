@@ -2139,7 +2139,7 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             let entries = model.active_fx_picker_entries();
             if !entries.is_empty() {
                 let max_idx = entries.len() - 1;
-                let step = (delta_pages as isize) * 8;
+                let step = (delta_pages as isize) * 15;
                 let next = (picker.selected_index as isize + step).clamp(0, max_idx as isize);
                 model.dispatch(Command::SetFxPickerSelectedIndex(next as usize));
             }
@@ -2199,6 +2199,7 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.progress_modal = None;
             ui.confirm_dialog = None;
             ui.fx_presets_open = false;
+            ui.close_extra_popups();
             ui.preset_popup_open = true;
         }
         UiMsg::ClosePresetPopup => {
@@ -2531,6 +2532,7 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.motion_param_popup_open = false;
             ui.progress_modal = None;
             ui.confirm_dialog = None;
+            ui.close_extra_popups();
             ui.bpm_popup_open = true;
         }
         UiMsg::CloseBpmPopup => {
@@ -2570,6 +2572,7 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.motion_param_popup_open = false;
             ui.progress_modal = None;
             ui.confirm_dialog = None;
+            ui.close_extra_popups();
             ui.scale_popup_open = true;
         }
         UiMsg::CloseScalePopup => {
@@ -3740,6 +3743,7 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.progress_modal = None;
             ui.confirm_dialog = None;
             ui.fx_presets_open = false;
+            ui.close_extra_popups();
             ui.project_popup_open = true;
         }
         UiMsg::CloseProjectPopup => {
@@ -3829,6 +3833,7 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.motion_param_popup_open = false;
             ui.progress_modal = None;
             ui.confirm_dialog = None;
+            ui.close_extra_popups();
             ui.sidechain_popup_open = true;
         }
         UiMsg::CloseSidechainPopup => {
@@ -3865,6 +3870,7 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.motion_param_popup_open = false;
             ui.progress_modal = None;
             ui.confirm_dialog = None;
+            ui.close_extra_popups();
             ui.strip_param_popup_open = true;
         }
         UiMsg::CloseStripParamPopup => {
@@ -3915,6 +3921,7 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.slice_grid_popup_open = false;
             ui.motion_param_popup_open = false;
             ui.progress_modal = None;
+            ui.close_extra_popups();
             ui.confirm_dialog = Some(kind);
         }
         UiMsg::CancelConfirmDialog => {
@@ -4213,6 +4220,7 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.motion_param_popup_open = false;
             ui.progress_modal = None;
             ui.confirm_dialog = None;
+            ui.close_extra_popups();
             ui.keyboard.open = true;
             ui.keyboard.target = Some(target);
             ui.keyboard.uppercase = false;
@@ -5838,7 +5846,8 @@ fn apply_surface_action(
 #[cfg(test)]
 mod c20_ui_regressions {
     use super::{
-        update_ui, ActiveDrag, ConfirmDialogKind, CopyTargetKind, DragKind, UiMsg, UiState,
+        update_ui, ActiveDrag, ConfirmDialogKind, CopyTargetKind, DragKind, FxSlotTarget,
+        KeyboardTarget, UiMsg, UiState,
     };
     use crate::RectI16;
     use sp16_core::{RackId, ScreenId, SurfaceAction, TrackId};
@@ -6158,5 +6167,45 @@ mod c20_ui_regressions {
         );
         assert!(ui.active_drag.is_none());
         assert_eq!(*model.xy_fx(), xy_before);
+    }
+
+    #[test]
+    fn c35_scroll_fx_picker_advances_past_page_zero_on_first_next_tap() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::OpenFxPicker(FxSlotTarget::default()),
+        );
+        assert!(model.active_fx_picker_entries().len() > 15);
+        assert_eq!(model.fx_picker().selected_index, 0);
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::ScrollFxPicker(1));
+        assert_eq!(model.fx_picker().selected_index, 15);
+    }
+
+    #[test]
+    fn c35_opening_modal_popup_dismisses_open_extra_popup() {
+        let messages = [
+            UiMsg::OpenPresetPopup,
+            UiMsg::OpenBpmPopup,
+            UiMsg::OpenScalePopup,
+            UiMsg::OpenProjectPopup,
+            UiMsg::OpenSidechainPopup,
+            UiMsg::OpenStripParamPopup,
+            UiMsg::OpenConfirmDialog(ConfirmDialogKind::DeleteTrack),
+            UiMsg::OpenKeyboard(KeyboardTarget::RenameTrack),
+        ];
+        for msg in messages {
+            let mut model = AppModel::new();
+            let mut ui = UiState::new();
+            for idx in 0..6 {
+                open_extra_popup(&mut ui, idx);
+            }
+            assert!(ui.any_extra_popup_open());
+            let _ = update_ui(&mut model, &mut ui, msg);
+            assert!(!ui.any_extra_popup_open());
+        }
     }
 }

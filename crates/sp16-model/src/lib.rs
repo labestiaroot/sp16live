@@ -3105,6 +3105,11 @@ impl AppModel {
                     racks[rack.index()].tracks[track.index()].selected_fx_slot = slot;
                     self.dirty_scenes_mask |= 1u16 << rack.index();
                 }
+                let core_target = target.to_core_target();
+                if self.focus.selected_fx_slot != core_target {
+                    self.focus.selected_fx_slot = core_target;
+                    self.focus.epoch = self.focus.epoch.wrapping_add(1);
+                }
                 self.revision = self.revision.wrapping_add(1);
             }
             Command::CloseFxPicker => {
@@ -3168,10 +3173,25 @@ impl AppModel {
             Command::SelectTrackFxSlot { rack, track, slot } => {
                 let clamped = (slot as usize).min(TRACK_FX_SLOT_COUNT - 1) as u8;
                 let current = self.racks[rack.index()].tracks[track.index()].selected_fx_slot;
+                let mut changed = false;
                 if current != clamped {
                     let racks = Arc::make_mut(&mut self.racks);
                     racks[rack.index()].tracks[track.index()].selected_fx_slot = clamped;
                     self.dirty_scenes_mask |= 1u16 << rack.index();
+                    changed = true;
+                }
+                let core_target = FxSlotTarget::Track {
+                    rack,
+                    track,
+                    slot: clamped,
+                }
+                .to_core_target();
+                if self.focus.selected_fx_slot != core_target {
+                    self.focus.selected_fx_slot = core_target;
+                    self.focus.epoch = self.focus.epoch.wrapping_add(1);
+                    changed = true;
+                }
+                if changed {
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -6867,6 +6887,66 @@ mod tests {
 
         // slot1 stays untouched throughout.
         assert_eq!(model.fx_slot(slot1).and_then(|s| s.descriptor), None);
+    }
+
+    #[test]
+    fn focus_selected_fx_slot_tracks_slot_selection_and_picker_targets() {
+        let mut model = AppModel::new();
+        let r1 = RackId::from_const(1);
+        let t3 = TrackId::from_const(3);
+        assert_eq!(
+            model.focus().selected_fx_slot,
+            sp16_core::FxSlotTarget::Track {
+                rack: RackId::ZERO,
+                track: TrackId::ZERO,
+                slot: sp16_core::FxSlotId::ZERO,
+            }
+        );
+
+        model.dispatch(Command::SelectTrackFxSlot {
+            rack: r1,
+            track: t3,
+            slot: 1,
+        });
+        assert_eq!(
+            model.focus().selected_fx_slot,
+            FxSlotTarget::Track {
+                rack: r1,
+                track: t3,
+                slot: 1,
+            }
+            .to_core_target()
+        );
+
+        model.dispatch(Command::SelectTrackFxSlot {
+            rack: r1,
+            track: t3,
+            slot: 2,
+        });
+        assert_eq!(
+            model.focus().selected_fx_slot,
+            FxSlotTarget::Track {
+                rack: r1,
+                track: t3,
+                slot: 2,
+            }
+            .to_core_target()
+        );
+
+        for target in [
+            FxSlotTarget::Track {
+                rack: r1,
+                track: t3,
+                slot: 1,
+            },
+            FxSlotTarget::Rack { rack: r1, slot: 1 },
+            FxSlotTarget::SendA { slot: 2 },
+            FxSlotTarget::SendB { slot: 1 },
+            FxSlotTarget::Master { slot: 2 },
+        ] {
+            model.dispatch(Command::OpenFxPicker(target));
+            assert_eq!(model.focus().selected_fx_slot, target.to_core_target());
+        }
     }
 
     #[test]

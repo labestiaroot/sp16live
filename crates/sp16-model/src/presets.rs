@@ -10,6 +10,7 @@ use std::io::{ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cbor::{
     decode_cbor_with_limits, encode_cbor, CborError, CborLimits, CborValue, DEFAULT_MAX_INPUT_BYTES,
@@ -282,22 +283,42 @@ pub struct PresetEntry {
 pub struct PresetStore;
 
 #[cfg(unix)]
+const PRESET_O_NONBLOCK_FLAG: i32 = 0o4000;
+
+static PRESET_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_preset_tmp_path(dir: &Path, filename: &str) -> Result<PathBuf, PresetError> {
+    const MAX_PROBES: u32 = 64;
+    let pid = std::process::id();
+    for _ in 0..MAX_PROBES {
+        let seq = PRESET_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!("{filename}.{pid}.{seq}.tmp"));
+        match fs::symlink_metadata(&candidate) {
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(candidate),
+            Ok(_) => continue,
+            Err(err) => return Err(PresetError::from(err)),
+        }
+    }
+    Err(PresetError::Io(ErrorKind::AlreadyExists))
+}
+
+#[cfg(unix)]
 fn open_preset_tmp_no_follow(path: &Path) -> std::io::Result<File> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::from_raw_os_error(crate::ELOOP_CODE));
+        }
+    }
     OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
-        .custom_flags(crate::O_NOFOLLOW_FLAG)
+        .create_new(true)
+        .custom_flags(crate::O_NOFOLLOW_FLAG | PRESET_O_NONBLOCK_FLAG)
         .open(path)
 }
 
 #[cfg(not(unix))]
 fn open_preset_tmp_no_follow(path: &Path) -> std::io::Result<File> {
-    OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)
+    OpenOptions::new().write(true).create_new(true).open(path)
 }
 
 fn open_preset_tmp_no_follow_checked(path: &Path) -> Result<File, PresetError> {
@@ -381,12 +402,34 @@ impl PresetStore {
         }
 
         let bytes = preset.encode_cbor_bytes()?;
-        {
-            let mut file = open_preset_tmp_no_follow_checked(&tmp_path)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
+        let mut chosen_tmp: Option<(PathBuf, File)> = None;
+        for _ in 0..64 {
+            let candidate = unique_preset_tmp_path(dir, &filename)?;
+            match open_preset_tmp_no_follow_checked(&candidate) {
+                Ok(file) => {
+                    chosen_tmp = Some((candidate, file));
+                    break;
+                }
+                Err(PresetError::Io(ErrorKind::AlreadyExists)) => continue,
+                Err(err) => return Err(err),
+            }
         }
-        fs::rename(&tmp_path, &final_path)?;
+        let Some((unique_tmp_path, mut file)) = chosen_tmp else {
+            return Err(PresetError::Io(ErrorKind::AlreadyExists));
+        };
+        let write_result = match file.write_all(&bytes) {
+            Ok(()) => file.sync_all(),
+            Err(err) => Err(err),
+        };
+        drop(file);
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&unique_tmp_path);
+            return Err(PresetError::from(err));
+        }
+        if let Err(err) = fs::rename(&unique_tmp_path, &final_path) {
+            let _ = fs::remove_file(&unique_tmp_path);
+            return Err(PresetError::from(err));
+        }
         let dir_handle = File::open(dir)?;
         dir_handle.sync_all()?;
         Ok(final_path)

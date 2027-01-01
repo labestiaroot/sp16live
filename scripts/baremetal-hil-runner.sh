@@ -209,16 +209,20 @@ collect_remote_file() {
   local rc=0
   ssh "${SSH_OPTS[@]}" "${TARGET}" "${remote_cmd}" > "${target_file}" 2>"${target_file}.err" || rc=$?
   if [ "${rc}" -ne 0 ]; then
-    record_collection_failure "${artifact}" "ssh_failed" "${rc}"
     if [ "${required}" -eq 1 ]; then
+      record_collection_failure "${artifact}" "ssh_failed" "${rc}"
       COLLECT_FAILURES=$((COLLECT_FAILURES + 1))
+    else
+      echo "baremetal-hil-runner: NOTICE: optional artifact ${artifact} unavailable (ssh rc=${rc}); ignoring" >&2
     fi
     return 0
   fi
   if [ "${allow_empty}" -eq 0 ] && [ ! -s "${target_file}" ]; then
-    record_collection_failure "${artifact}" "empty_output" 0
     if [ "${required}" -eq 1 ]; then
+      record_collection_failure "${artifact}" "empty_output" 0
       COLLECT_FAILURES=$((COLLECT_FAILURES + 1))
+    else
+      echo "baremetal-hil-runner: NOTICE: optional artifact ${artifact} was empty; ignoring" >&2
     fi
     return 0
   fi

@@ -21,10 +21,14 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
+#[cfg(target_os = "linux")]
+use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -105,6 +109,10 @@ const O_NOFOLLOW_FLAG: i32 = 0o100000;
 const O_NOFOLLOW_FLAG: i32 = 0o400000;
 #[cfg(all(unix, not(target_os = "linux")))]
 const O_NOFOLLOW_FLAG: i32 = 0o400000;
+#[cfg(target_os = "linux")]
+const O_NONBLOCK_FLAG: i32 = 0x800;
+#[cfg(all(unix, not(target_os = "linux")))]
+const O_NONBLOCK_FLAG: i32 = 0x0004;
 
 // ============================================================================
 // CLAP 1.2.x `#[repr(C)]` ABI Structs
@@ -659,6 +667,31 @@ fn canonical_dso_key(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+#[cfg(target_os = "linux")]
+static CLAP_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
+fn stage_clap_binary(bytes: &[u8]) -> Result<PathBuf, ClapLoadError> {
+    let seq = CLAP_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let staged_path = std::env::temp_dir().join(format!("sp16live-clap-stage-{pid}-{seq}.so"));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true).mode(0o700);
+    opts.custom_flags(O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG);
+    let mut staged_file = opts
+        .open(&staged_path)
+        .map_err(|e| ClapLoadError::IoError(e.to_string()))?;
+    let write_res = staged_file
+        .write_all(bytes)
+        .and_then(|_| staged_file.sync_all());
+    drop(staged_file);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&staged_path);
+        return Err(ClapLoadError::IoError(e.to_string()));
+    }
+    Ok(staged_path)
+}
+
 /// Refcounted handle into the global CLAP DSO registry.
 ///
 /// Guarantees:
@@ -675,7 +708,7 @@ fn open_clap_binary_checked(path: &Path) -> Result<(fs::File, u64), ClapLoadErro
     opts.read(true);
     #[cfg(unix)]
     {
-        opts.custom_flags(O_NOFOLLOW_FLAG);
+        opts.custom_flags(O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG);
     }
     let file = opts
         .open(path)
@@ -736,6 +769,15 @@ impl DsoHandle {
         }
 
         let path_str = path.to_string_lossy();
+        #[cfg(target_os = "linux")]
+        let lib = {
+            let staged_path = stage_clap_binary(&file_bytes)?;
+            let staged_path_str = staged_path.to_string_lossy().into_owned();
+            let open_result = SysDynLib::open(&staged_path_str, false);
+            let _ = fs::remove_file(&staged_path);
+            open_result.map_err(ClapLoadError::DlOpenFailed)?
+        };
+        #[cfg(not(target_os = "linux"))]
         let lib = SysDynLib::open(&path_str, false).map_err(ClapLoadError::DlOpenFailed)?;
         let entry_nn = lib
             .symbol("clap_entry")
@@ -1948,6 +1990,10 @@ impl ClapProcessor for DynClapPlugin {
 
     fn on_quarantined(&mut self) {
         self.dso.inner.quarantined.store(true, Ordering::Release);
+    }
+
+    fn footprint_bytes(&self) -> usize {
+        DynClapPlugin::footprint_bytes(self)
     }
 
     fn process(

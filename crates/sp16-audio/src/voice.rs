@@ -397,6 +397,10 @@ impl Default for SampleBank {
 /// exact `(63, 0x03FF_FFFF)` pair from this code.
 const VOICE_TAG_EDGE_MAX: u32 = u32::MAX - 1;
 
+/// Dedicated non-sentinel code reserved for `(voice 62, seq 0x03FF_FFFF)` so it never collides
+/// with [`VOICE_TAG_EDGE_MAX`]. `unpack_voice_tag` restores the exact `(62, 0x03FF_FFFF)` pair.
+const VOICE_TAG_EDGE_VOICE62_MAX: u32 = 0xC0C0_C0FF;
+
 /// Pack `(voice_index: 0..64, trigger_seq: 26-bit)` into `NoteOffEvent::voice_tag` (`u32`),
 /// reserving `u32::MAX` as sentinel for "no specific voice".
 #[inline]
@@ -405,6 +409,8 @@ pub const fn pack_voice_tag(voice_index: usize, trigger_seq: u64) -> u32 {
     let packed = (seq_26 << 6) | ((voice_index as u32) & 0x3F);
     if packed == u32::MAX {
         VOICE_TAG_EDGE_MAX
+    } else if packed == VOICE_TAG_EDGE_MAX {
+        VOICE_TAG_EDGE_VOICE62_MAX
     } else {
         packed
     }
@@ -417,6 +423,8 @@ pub const fn unpack_voice_tag(voice_tag: u32) -> Option<(usize, u32)> {
         None
     } else if voice_tag == VOICE_TAG_EDGE_MAX {
         Some((63, 0x03FF_FFFF))
+    } else if voice_tag == VOICE_TAG_EDGE_VOICE62_MAX {
+        Some((62, 0x03FF_FFFF))
     } else {
         Some(((voice_tag & 0x3F) as usize, (voice_tag >> 6) & 0x03FF_FFFF))
     }
@@ -2495,5 +2503,27 @@ mod convergence_c19_voice_tests {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod convergence_c35_voice_tag_tests {
+    use super::*;
+
+    #[test]
+    fn pack_voice_tag_voice62_max_roundtrips_without_edge_collision() {
+        let edge = pack_voice_tag(63, 0x03FF_FFFF);
+        let tag62 = pack_voice_tag(62, 0x03FF_FFFF);
+        assert_ne!(edge, u32::MAX);
+        assert_ne!(tag62, u32::MAX);
+        assert_ne!(tag62, edge);
+        assert_ne!(tag62, VOICE_TAG_EDGE_MAX);
+        assert_eq!(unpack_voice_tag(edge), Some((63, 0x03FF_FFFF)));
+        assert_eq!(unpack_voice_tag(tag62), Some((62, 0x03FF_FFFF)));
+        for voice in 0..GLOBAL_VOICE_COUNT {
+            let tag = pack_voice_tag(voice, 0x03FF_FFFF);
+            assert_ne!(tag, u32::MAX);
+            assert_eq!(unpack_voice_tag(tag), Some((voice, 0x03FF_FFFF)));
+        }
     }
 }
