@@ -36,7 +36,7 @@ use crate::theme::{
 };
 use crate::{
     ColorRgba8, DrawCmd, FontSize, RectI16, RenderPlan, TouchTarget, UiIcon, UiMsg, UiTextAlign,
-    UiTextStyle, BODY_H, HEADER_H, SCREEN_W,
+    UiTextStyle, BODY_H, FOOTER_H, HEADER_H, SCREEN_W,
 };
 
 pub(crate) const HEADER_Y: i16 = 0;
@@ -1166,13 +1166,15 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
         || ui.progress_modal.is_some()
         || ui.confirm_dialog.is_some()
         || ui.toast_message.is_some()
-        || snap.fx_picker.open;
+        || snap.fx_picker.open
+        || snap.active_modal().is_some();
     let dirty_rects = if full_redraw {
         vec![RectI16::FULL_SCREEN]
     } else {
         vec![
             RectI16::new(0, 0, SCREEN_W, HEADER_H),
             RectI16::new(0, BODY_Y, SCREEN_W, BODY_H),
+            RectI16::new(0, FOOTER_Y, SCREEN_W, FOOTER_H),
         ]
     };
 
@@ -2609,29 +2611,44 @@ mod c20_view_regressions {
     }
 
     #[test]
-    fn c20_w1_01_incremental_dirty_rects_include_header_and_body_bands() {
+    fn c20_w1_01_incremental_dirty_rects_include_header_body_and_footer_bands() {
         let model = AppModel::new();
         let snap = model.snapshot();
         let ui = UiState::new();
         let tel = TelemetrySnapshot::from_snapshot(&snap);
         let plan = view_ui(&snap, &tel, &ui);
         assert!(!plan.full_redraw);
-        assert_eq!(plan.dirty_rects.len(), 2);
-        assert!(plan.dirty_rects.contains(&crate::RectI16::new(
-            0,
-            0,
-            crate::SCREEN_W,
-            crate::HEADER_H
-        )));
-        assert!(plan.dirty_rects.contains(&crate::RectI16::new(
-            0,
-            super::BODY_Y,
-            crate::SCREEN_W,
-            crate::BODY_H
-        )));
+        assert_eq!(plan.dirty_rects.len(), 3);
         let header = crate::RectI16::new(0, 0, crate::SCREEN_W, crate::HEADER_H);
         let body = crate::RectI16::new(0, super::BODY_Y, crate::SCREEN_W, crate::BODY_H);
-        assert_ne!(plan.dirty_rects[0], body);
+        let footer = crate::RectI16::new(0, super::FOOTER_Y, crate::SCREEN_W, crate::FOOTER_H);
+        assert!(plan.dirty_rects.contains(&header));
+        assert!(plan.dirty_rects.contains(&body));
+        assert!(plan.dirty_rects.contains(&footer));
         assert_eq!(plan.dirty_rects[0], header);
+        assert_eq!(plan.dirty_rects[2], footer);
+        assert_eq!(footer.y, 420);
+        assert_eq!(footer.h, 60);
+        assert_eq!(footer.y as i32 + footer.h as i32, 480);
+        assert_ne!(plan.dirty_rects[0], body);
+    }
+
+    #[test]
+    fn c32_modal_snapshots_force_full_redraw_across_all_bands() {
+        for cmd in [
+            sp16_model::Command::OpenPowerSheet,
+            sp16_model::Command::OpenContextSheet,
+            sp16_model::Command::GlobalPanic,
+        ] {
+            let mut model = AppModel::new();
+            model.dispatch(cmd);
+            let snap = model.snapshot();
+            assert!(snap.active_modal().is_some());
+            let ui = UiState::new();
+            let tel = TelemetrySnapshot::from_snapshot(&snap);
+            let plan = view_ui(&snap, &tel, &ui);
+            assert!(plan.full_redraw);
+            assert_eq!(plan.dirty_rects, vec![crate::RectI16::FULL_SCREEN]);
+        }
     }
 }
