@@ -1961,3 +1961,90 @@ fn alsa_advance_ptr_futex_woken_gc320_pu_stats_and_color_matrix_cover_edges() ->
     }
     Ok(())
 }
+
+#[test]
+fn display_dirty_rect_overflow_and_negative_fields_are_clamped() -> Result<(), String> {
+    let rgba = vec![0xFFu8; 800 * 480 * 4];
+    let wrapped_negative: u16 = 0xFFFC;
+    let extreme = [
+        HwDirtyRect {
+            x: 0,
+            y: 0,
+            w: u16::MAX,
+            h: u16::MAX,
+        },
+        HwDirtyRect {
+            x: wrapped_negative,
+            y: wrapped_negative,
+            w: u16::MAX,
+            h: 1,
+        },
+        HwDirtyRect {
+            x: u16::MAX,
+            y: u16::MAX,
+            w: 1,
+            h: 1,
+        },
+        HwDirtyRect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        },
+        HwDirtyRect {
+            x: 799,
+            y: 479,
+            w: u16::MAX,
+            h: u16::MAX,
+        },
+        HwDirtyRect {
+            x: 799,
+            y: 479,
+            w: 10,
+            h: 10,
+        },
+        HwDirtyRect {
+            x: 0,
+            y: 0,
+            w: 32767,
+            h: 32767,
+        },
+    ];
+    match HwDisplay::open(None, None) {
+        Ok(mut display) => {
+            ensure(
+                matches!(
+                    display.present_rgba8888_dirty(&rgba, &extreme),
+                    Ok(()) | Err(HalStatus::Unsupported) | Err(HalStatus::SysError)
+                ),
+                "extreme dirty rects must not overflow",
+            )?;
+            ensure(
+                matches!(
+                    display.present_rgba8888_dirty(&rgba, &extreme),
+                    Ok(()) | Err(HalStatus::Unsupported) | Err(HalStatus::SysError)
+                ),
+                "repeat extreme dirty rects must not overflow",
+            )?;
+            let mut too_many = Vec::with_capacity(33);
+            for _ in 0..33 {
+                too_many.push(HwDirtyRect {
+                    x: 0,
+                    y: 0,
+                    w: u16::MAX,
+                    h: u16::MAX,
+                });
+            }
+            ensure(
+                matches!(
+                    display.present_rgba8888_dirty(&rgba, &too_many),
+                    Ok(()) | Err(HalStatus::Unsupported) | Err(HalStatus::SysError)
+                ),
+                "more than max dirty rects falls back to full-frame safely",
+            )?;
+        }
+        Err(HalStatus::SysError) => {}
+        Err(err) => return Err(format!("display open unexpected: {err:?}")),
+    }
+    Ok(())
+}

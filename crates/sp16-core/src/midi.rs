@@ -1439,6 +1439,8 @@ impl MidiTrackTxGen {
 }
 
 /// DIN MIDI pacing budget (B3-15). 31,250 baud ~= 3125 bytes/sec.
+const DIN_BYTE_US: u32 = 1_000_000 / 3_125;
+
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct DinBudget {
     capacity_bytes: u16,
@@ -1480,17 +1482,22 @@ impl DinBudget {
             self.last_us = now_us;
             return;
         }
-        let elapsed = elapsed_us_wrap_safe(self.last_us, now_us);
-        if elapsed == 0 {
+        if self.debt_bytes == 0 {
+            self.last_us = now_us;
             return;
         }
-        let replenished = ((u128::from(elapsed) * u128::from(Self::BYTES_PER_SEC)) / 1_000_000u128)
-            .min(u128::from(u16::MAX)) as u16;
-        if replenished > 0 {
-            self.debt_bytes = self.debt_bytes.saturating_sub(replenished);
-            let consumed_us = ((u128::from(replenished) * 1_000_000u128)
-                / u128::from(Self::BYTES_PER_SEC)) as u64;
-            self.last_us = self.last_us.wrapping_add(consumed_us);
+        let elapsed_us = now_us.saturating_sub(self.last_us);
+        let replenished_u64 = elapsed_us / u64::from(DIN_BYTE_US);
+        if replenished_u64 >= u64::from(self.debt_bytes) {
+            self.debt_bytes = 0;
+            self.last_us = now_us;
+            return;
+        }
+        if replenished_u64 > 0 {
+            self.debt_bytes = self.debt_bytes.saturating_sub(replenished_u64 as u16);
+            self.last_us = self
+                .last_us
+                .saturating_add(replenished_u64 * u64::from(DIN_BYTE_US));
         }
     }
 
@@ -1735,5 +1742,31 @@ mod convergence_c39_din_budget_tests {
         assert_eq!(budget.debt_bytes(), u16::MAX);
         assert_eq!(budget.pre_roll_us(1), 320);
         assert_eq!(budget.pre_roll_us(0), 0);
+    }
+
+    #[test]
+    fn din_budget_idle_gap_over_25s_never_leaves_last_us_behind() {
+        let mut budget = DinBudget::new(DinBudget::DEFAULT_CAPACITY_BYTES);
+        budget.reset(1_000);
+        assert!(budget.try_consume(1_000, 96));
+        assert_eq!(budget.debt_bytes(), 96);
+
+        let t_25s = 1_000 + 25_000_000;
+        budget.tick(t_25s);
+        assert_eq!(budget.debt_bytes(), 0);
+
+        // Full budget may be consumed once immediately after the idle gap...
+        assert!(budget.try_consume(t_25s, 96));
+        assert!(!budget.try_consume(t_25s, 1));
+        // ...but no repeated immediate bursts from a stale last_us.
+        budget.tick(t_25s + 320);
+        assert_eq!(budget.debt_bytes(), 95);
+
+        let t_second_idle = t_25s + 320 + 25_000_000;
+        budget.tick(t_second_idle);
+        assert_eq!(budget.debt_bytes(), 0);
+        assert!(budget.try_consume(t_second_idle, 48));
+        assert!(budget.try_consume(t_second_idle, 48));
+        assert!(!budget.try_consume(t_second_idle, 1));
     }
 }

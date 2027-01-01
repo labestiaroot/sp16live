@@ -9397,3 +9397,123 @@ fn ola_d_model_bundle_wal_v1_and_prj_compat_deep_edges() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn c40_c41_presets_and_resume_guard_hardening() -> Result<(), String> {
+    use sp16_model::FreeSpaceChecker;
+
+    let base = temp_dir("c40_c41_hardening");
+    let params = [0.25, 0.5, 0.75, 0.1, 0.9, 0.5];
+
+    // 1. FxPreset::encode_cbor_bytes rejects invalid plugin_id variants.
+    let empty_pid = FxPreset::new("Valid", "Filter", FxDescriptorId::STOCK_FILTER, params)
+        .with_clap_state(String::new(), vec![0x01]);
+    assert_eq!(
+        empty_pid.encode_cbor_bytes(),
+        Err(PresetError::InvalidField("plugin_id"))
+    );
+
+    let long_pid = "p".repeat(129);
+    let long_preset = FxPreset::new("Valid", "Filter", FxDescriptorId::STOCK_FILTER, params)
+        .with_clap_state(long_pid, Vec::new());
+    assert_eq!(
+        long_preset.encode_cbor_bytes(),
+        Err(PresetError::InvalidField("plugin_id"))
+    );
+
+    let nul_preset = FxPreset::new("Valid", "Filter", FxDescriptorId::STOCK_FILTER, params)
+        .with_clap_state("bad\0id".to_owned(), Vec::new());
+    assert_eq!(
+        nul_preset.encode_cbor_bytes(),
+        Err(PresetError::InvalidField("plugin_id"))
+    );
+
+    let max_pid = "p".repeat(128);
+    let max_preset = FxPreset::new("Valid", "Filter", FxDescriptorId::STOCK_FILTER, params)
+        .with_clap_state(max_pid, Vec::new());
+    assert!(max_preset.encode_cbor_bytes().is_ok());
+
+    // 2. delete_preset rejects a symlinked dir without deleting the target preset.
+    let real_presets = base.join("real_presets");
+    fs::create_dir_all(&real_presets).map_err(|e| format!("create real_presets: {e}"))?;
+    let preset = FxPreset::new("Keep Me", "Filter", FxDescriptorId::STOCK_FILTER, params);
+    let saved = PresetStore::save_preset(&real_presets, &preset)
+        .map_err(|e| format!("save preset: {e}"))?;
+    let saved_name = saved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "missing preset filename".to_owned())?
+        .to_owned();
+
+    #[cfg(unix)]
+    {
+        let linked_presets = base.join("linked_presets");
+        std::os::unix::fs::symlink(&real_presets, &linked_presets)
+            .map_err(|e| format!("symlink presets dir: {e}"))?;
+        assert_eq!(
+            PresetStore::delete_preset(&linked_presets, &saved_name),
+            Err(PresetError::SymlinkNotAllowed)
+        );
+        assert!(saved.is_file());
+        assert_eq!(
+            PresetStore::save_preset(&linked_presets, &preset),
+            Err(PresetError::SymlinkNotAllowed)
+        );
+    }
+
+    // 3. ResumeGuard rejects an intermediate symlink at state_root/resuming
+    //    without reading or unlinking the target resume.cbor.
+    #[cfg(unix)]
+    {
+        let state_root = base.join("resume_state");
+        let real_resuming = base.join("real_resuming");
+        fs::create_dir_all(&state_root).map_err(|e| format!("create state_root: {e}"))?;
+        fs::create_dir_all(&real_resuming).map_err(|e| format!("create real_resuming: {e}"))?;
+
+        let target_marker = real_resuming.join("resume.cbor");
+        let marker_bytes = encode_cbor(&CborValue::Map(vec![
+            (
+                CborValue::Text("project_path".to_owned()),
+                CborValue::Text("/tmp/proj.sixteen".to_owned()),
+            ),
+            (
+                CborValue::Text("crash_count".to_owned()),
+                CborValue::Unsigned(1),
+            ),
+            (
+                CborValue::Text("started_unix_ms".to_owned()),
+                CborValue::Unsigned(1234),
+            ),
+        ]))
+        .map_err(|e| format!("encode resume marker: {e}"))?;
+        fs::write(&target_marker, &marker_bytes)
+            .map_err(|e| format!("write resume marker: {e}"))?;
+
+        let resuming_link = state_root.join("resuming");
+        std::os::unix::fs::symlink(&real_resuming, &resuming_link)
+            .map_err(|e| format!("symlink resuming: {e}"))?;
+
+        assert_eq!(
+            ResumeGuard::read_state(&state_root),
+            Err(BundleError::SymlinkNotAllowed)
+        );
+        assert_eq!(
+            ResumeGuard::mark_healthy(&state_root),
+            Err(BundleError::SymlinkNotAllowed)
+        );
+        assert!(target_marker.is_file());
+        assert_eq!(
+            fs::read(&target_marker).map_err(|e| format!("read target marker: {e}"))?,
+            marker_bytes
+        );
+    }
+
+    // 4. SystemFreeSpaceChecker::available_bytes on a real temp directory.
+    let available = sp16_model::SystemFreeSpaceChecker
+        .available_bytes(&base)
+        .map_err(|e| format!("available_bytes: {e}"))?;
+    assert!(available > 0);
+
+    let _ = fs::remove_dir_all(&base);
+    Ok(())
+}
