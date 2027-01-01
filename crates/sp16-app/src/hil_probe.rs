@@ -133,9 +133,10 @@ fn walk_platform(dir: &std::path::Path, depth: usize, snap: &mut KernelAudioTele
             };
             if content.contains("tue0=") || content.contains("roe0=") {
                 if let Some((t, r)) = parse_ssi_fifo_errors(&content) {
-                    snap.fifo_tue0 = Some(t);
-                    snap.fifo_roe0 = Some(r);
-                    snap.fifo_errors = Some((t, r));
+                    snap.fifo_tue0 = Some(snap.fifo_tue0.unwrap_or(0).saturating_add(t));
+                    snap.fifo_roe0 = Some(snap.fifo_roe0.unwrap_or(0).saturating_add(r));
+                    let prev = snap.fifo_errors.unwrap_or((0, 0));
+                    snap.fifo_errors = Some((prev.0.saturating_add(t), prev.1.saturating_add(r)));
                 }
             }
             if content.contains("cyclic_errors") {

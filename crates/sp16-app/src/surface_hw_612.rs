@@ -856,33 +856,57 @@ impl BoardHealth612 {
         Ok(!any_active)
     }
 
-    pub fn is_cpuidle_off(root: &Path) -> Result<bool, BoardHealthError> {
-        let cpuidle_dir = root.join("sys/devices/system/cpu/cpuidle");
-        if !cpuidle_dir.exists() {
-            return Ok(true);
-        }
-        let mut any_state = false;
-        let mut any_enabled = false;
-        let entries = fs::read_dir(&cpuidle_dir)
-            .map_err(|e| BoardHealthError::Io(format!("read {}: {e}", cpuidle_dir.display())))?;
+    fn scan_cpuidle_dir(dir: &Path, any_enabled: &mut bool) -> Result<(), BoardHealthError> {
+        let entries = fs::read_dir(dir)
+            .map_err(|e| BoardHealthError::Io(format!("read {}: {e}", dir.display())))?;
         for entry in entries {
             let entry = entry.map_err(|e| BoardHealthError::Io(e.to_string()))?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with("state") {
-                any_state = true;
-                let disable = entry.path().join("disable");
-                if let Ok(v) = fs::read_to_string(&disable) {
-                    if v.trim() == "0" {
-                        any_enabled = true;
-                    }
-                } else {
+            if !name.starts_with("state") {
+                continue;
+            }
+            let disable = entry.path().join("disable");
+            match fs::read_to_string(&disable) {
+                Ok(v) if v.trim() == "0" => *any_enabled = true,
+                Ok(_) => {}
+                Err(_) => {
                     // no disable knob means we cannot prove off; treat as not off
-                    any_enabled = true;
+                    *any_enabled = true;
                 }
             }
         }
-        let _ = any_state;
+        Ok(())
+    }
+
+    pub fn is_cpuidle_off(root: &Path) -> Result<bool, BoardHealthError> {
+        let mut any_enabled = false;
+
+        // Legacy aggregate path (still present on older kernels).
+        let legacy_dir = root.join("sys/devices/system/cpu/cpuidle");
+        if legacy_dir.is_dir() {
+            Self::scan_cpuidle_dir(&legacy_dir, &mut any_enabled)?;
+        }
+
+        // Linux 6.12 per-CPU sysfs layout: cpu0/cpuidle/state*/disable.
+        let cpu_base = root.join("sys/devices/system/cpu");
+        if cpu_base.is_dir() {
+            let entries = fs::read_dir(&cpu_base)
+                .map_err(|e| BoardHealthError::Io(format!("read {}: {e}", cpu_base.display())))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| BoardHealthError::Io(e.to_string()))?;
+                let name = entry.file_name();
+                let name_s = name.to_string_lossy();
+                if !name_s.starts_with("cpu") || name_s == "cpuidle" || name_s == "cpufreq" {
+                    continue;
+                }
+                let per_cpu_dir = entry.path().join("cpuidle");
+                if per_cpu_dir.is_dir() {
+                    Self::scan_cpuidle_dir(&per_cpu_dir, &mut any_enabled)?;
+                }
+            }
+        }
+
         Ok(!any_enabled)
     }
 
@@ -1476,6 +1500,23 @@ mod tests {
         let st2 = root.join("sys/devices/system/cpu/cpuidle/state1");
         fs::create_dir_all(&st2).unwrap();
         assert!(!BoardHealth612::is_cpuidle_off(&root).unwrap());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cpuidle_per_cpu_sysfs_layout_detected() {
+        let root = temp_dir("cpuidle_percpu");
+        let state0 = root.join("sys/devices/system/cpu/cpu0/cpuidle/state0");
+        write_file(&state0.join("disable"), "0\n");
+        assert_eq!(BoardHealth612::is_cpuidle_off(&root).ok(), Some(false));
+
+        write_file(&state0.join("disable"), "1\n");
+        assert_eq!(BoardHealth612::is_cpuidle_off(&root).ok(), Some(true));
+
+        let cpu1_state0 = root.join("sys/devices/system/cpu/cpu1/cpuidle/state0");
+        write_file(&cpu1_state0.join("disable"), "0\n");
+        assert_eq!(BoardHealth612::is_cpuidle_off(&root).ok(), Some(false));
 
         let _ = fs::remove_dir_all(root);
     }

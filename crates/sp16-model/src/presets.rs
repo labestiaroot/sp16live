@@ -283,7 +283,7 @@ pub struct PresetEntry {
 pub struct PresetStore;
 
 #[cfg(unix)]
-const PRESET_O_NONBLOCK_FLAG: i32 = 0o4000;
+const PRESET_O_NONBLOCK_FLAG: i32 = crate::O_NONBLOCK_FLAG;
 
 static PRESET_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -335,7 +335,7 @@ fn open_preset_tmp_no_follow_checked(path: &Path) -> Result<File, PresetError> {
 fn open_preset_read_no_follow(path: &Path) -> std::io::Result<File> {
     OpenOptions::new()
         .read(true)
-        .custom_flags(crate::O_NOFOLLOW_FLAG)
+        .custom_flags(crate::O_NOFOLLOW_FLAG | crate::O_NONBLOCK_FLAG)
         .open(path)
 }
 

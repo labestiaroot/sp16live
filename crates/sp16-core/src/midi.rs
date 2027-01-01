@@ -502,7 +502,7 @@ impl UsbBContentionGuard {
             return false;
         }
         if let Some(prev) = self.last_tx_us {
-            if now_us.saturating_sub(prev) < u64::from(self.min_sysex_gap_us) {
+            if now_us.wrapping_sub(prev) < u64::from(self.min_sysex_gap_us) {
                 self.stalls = self.stalls.saturating_add(1);
                 return false;
             }
@@ -1444,6 +1444,7 @@ pub struct DinBudget {
     capacity_bytes: u16,
     debt_bytes: u16,
     last_us: u64,
+    initialized: bool,
 }
 
 impl DinBudget {
@@ -1456,6 +1457,7 @@ impl DinBudget {
             capacity_bytes,
             debt_bytes: 0,
             last_us: 0,
+            initialized: false,
         }
     }
 
@@ -1468,11 +1470,13 @@ impl DinBudget {
     pub fn reset(&mut self, now_us: u64) {
         self.debt_bytes = 0;
         self.last_us = now_us;
+        self.initialized = true;
     }
 
     /// Refill budget based on elapsed time.
     pub fn tick(&mut self, now_us: u64) {
-        if self.last_us == 0 {
+        if !self.initialized {
+            self.initialized = true;
             self.last_us = now_us;
             return;
         }
@@ -1677,5 +1681,27 @@ mod h4_midi_rt_tests {
         assert!(g.allow_sysex_tx(at_gap + 1000, 64));
         assert_eq!(g.last_tx_us, Some(at_gap + 1000));
         assert_eq!(g.stalls, 1);
+    }
+
+    #[test]
+    fn usb_b_contention_guard_handles_u64_timestamp_wrap() {
+        let mut g = UsbBContentionGuard::new();
+        let prev = u64::MAX - 100;
+        assert!(g.allow_sysex_tx(prev, 32));
+        assert!(!g.allow_sysex_tx(prev.wrapping_add(499), 32));
+        assert_eq!(g.stalls, 1);
+        assert!(g.allow_sysex_tx(prev.wrapping_add(500), 32));
+        assert_eq!(g.last_tx_us, Some(prev.wrapping_add(500)));
+    }
+
+    #[test]
+    fn din_budget_reset_at_zero_replenishes_after_one_second() {
+        let mut budget = DinBudget::new(DinBudget::DEFAULT_CAPACITY_BYTES);
+        budget.reset(0);
+        assert!(budget.try_consume(0, 96));
+        assert_eq!(budget.debt_bytes(), 96);
+        assert!(!budget.try_consume(0, 1));
+        assert!(budget.try_consume(1_000_000, 1));
+        assert_eq!(budget.debt_bytes(), 1);
     }
 }

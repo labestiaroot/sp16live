@@ -4162,7 +4162,7 @@ fn open_prj_read_no_follow(path: &Path) -> Result<File, PrjError> {
     use std::os::unix::fs::OpenOptionsExt;
     OpenOptions::new()
         .read(true)
-        .custom_flags(crate::O_NOFOLLOW_FLAG)
+        .custom_flags(crate::O_NOFOLLOW_FLAG | crate::O_NONBLOCK_FLAG)
         .open(path)
         .map_err(|err| {
             if crate::is_symlink_loop_error(&err) {
@@ -4185,7 +4185,7 @@ fn open_prj_write_no_follow(path: &Path) -> Result<File, PrjError> {
         .write(true)
         .create(true)
         .truncate(true)
-        .custom_flags(crate::O_NOFOLLOW_FLAG)
+        .custom_flags(crate::O_NOFOLLOW_FLAG | crate::O_NONBLOCK_FLAG)
         .open(path)
         .map_err(|err| {
             if crate::is_symlink_loop_error(&err) {

@@ -640,13 +640,7 @@ impl PlanBuilder {
 
     /// Renders a calm matte hardware button (`#1A1E25` fill + `1 px` `#2A303B` hairline at rest,
     /// `#569DFF29` blue selection tint + `1 px` `#569DFF` border when active).
-    pub(crate) fn matte_button(
-        &mut self,
-        rect: RectI16,
-        text: impl Into<String>,
-        active: bool,
-        action: UiMsg,
-    ) {
+    fn draw_matte_button(&mut self, rect: RectI16, text: impl Into<String>, active: bool) {
         let (fill, border, fg, style) = if active {
             (
                 BG_CARD_SEL,
@@ -671,18 +665,36 @@ impl PlanBuilder {
             rect.h.saturating_sub(4),
         );
         self.styled_text(text_rect, text, style, UiTextAlign::Center, fg);
+    }
+
+    pub(crate) fn matte_button(
+        &mut self,
+        rect: RectI16,
+        text: impl Into<String>,
+        active: bool,
+        action: UiMsg,
+    ) {
+        self.draw_matte_button(rect, text, active);
         self.add_target(rect, action);
     }
 
-    /// Renders a hardware button that stays calm matte `#1A1E25`/`#2A303B` at rest and lights
-    /// up with semantic `active_color` ONLY when `active == true`.
-    pub(crate) fn semantic_button(
+    pub(crate) fn matte_button_compact(
+        &mut self,
+        rect: RectI16,
+        text: impl Into<String>,
+        active: bool,
+        action: UiMsg,
+    ) {
+        self.draw_matte_button(rect, text, active);
+        self.add_compact_target(rect, action);
+    }
+
+    fn draw_semantic_button(
         &mut self,
         rect: RectI16,
         text: impl Into<String>,
         active: bool,
         active_color: ColorRgba8,
-        action: UiMsg,
     ) {
         let (fill, border, fg, style) = if active {
             (
@@ -708,7 +720,32 @@ impl PlanBuilder {
             rect.h.saturating_sub(4),
         );
         self.styled_text(text_rect, text, style, UiTextAlign::Center, fg);
+    }
+
+    /// Renders a hardware button that stays calm matte `#1A1E25`/`#2A303B` at rest and lights
+    /// up with semantic `active_color` ONLY when `active == true`.
+    pub(crate) fn semantic_button(
+        &mut self,
+        rect: RectI16,
+        text: impl Into<String>,
+        active: bool,
+        active_color: ColorRgba8,
+        action: UiMsg,
+    ) {
+        self.draw_semantic_button(rect, text, active, active_color);
         self.add_target(rect, action);
+    }
+
+    pub(crate) fn semantic_button_compact(
+        &mut self,
+        rect: RectI16,
+        text: impl Into<String>,
+        active: bool,
+        active_color: ColorRgba8,
+        action: UiMsg,
+    ) {
+        self.draw_semantic_button(rect, text, active, active_color);
+        self.add_compact_target(rect, action);
     }
 
     #[allow(clippy::too_many_arguments)]

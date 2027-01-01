@@ -374,7 +374,7 @@ fn render_src_pane(
         UiTextAlign::Center,
         if loop_on { ACCENT_BLUE } else { TEXT_SECONDARY },
     );
-    b.add_target(
+    b.add_compact_target(
         RectI16::new(play.x + 6, play.y + row_h as i16 - 34, play.w - 12, 28),
         UiMsg::ToggleTrackLoop,
     );
@@ -728,7 +728,7 @@ fn render_adsr_editor(b: &mut PlanBuilder, trk: &TrackModel, top_y: i16, height:
         UiTextAlign::Center,
         TEXT_PRIMARY,
     );
-    b.add_target(setting_rect, UiMsg::ToggleTrackLoop);
+    b.add_target(setting_rect, UiMsg::OpenAdsrSettingPopup);
 
     let sync_rect = RectI16::new(64, setting_rect.bottom() as i16 + 10, 100, 66);
     b.fill_rounded(
@@ -1507,14 +1507,14 @@ fn render_motion_mod_pane(
         BG_CANVAS,
     );
 
-    b.matte_button(RectI16::new(66, ty, 34, th), "TRK", true, UiMsg::NoOp);
-    b.matte_button(RectI16::new(103, ty, 34, th), "RCK", false, UiMsg::NoOp);
-    b.matte_button(RectI16::new(140, ty, 34, th), "SND", false, UiMsg::NoOp);
-    b.matte_button(RectI16::new(178, ty, 58, th), "BAR 1/1", false, UiMsg::NoOp);
+    b.matte_button_compact(RectI16::new(66, ty, 34, th), "TRK", true, UiMsg::NoOp);
+    b.matte_button_compact(RectI16::new(103, ty, 34, th), "RCK", false, UiMsg::NoOp);
+    b.matte_button_compact(RectI16::new(140, ty, 34, th), "SND", false, UiMsg::NoOp);
+    b.matte_button_compact(RectI16::new(178, ty, 58, th), "BAR 1/1", false, UiMsg::NoOp);
 
     let lane_prev = lane_idx.saturating_sub(1) as u8;
     let lane_next = (lane_idx + 1).min(pat.motion_lanes.len().saturating_sub(1)) as u8;
-    b.matte_button(
+    b.matte_button_compact(
         RectI16::new(240, ty, 24, th),
         "<",
         false,
@@ -1533,7 +1533,7 @@ fn render_motion_mod_pane(
             TEXT_MUTED
         },
     );
-    b.matte_button(
+    b.matte_button_compact(
         RectI16::new(344, ty, 24, th),
         ">",
         false,
@@ -1555,18 +1555,18 @@ fn render_motion_mod_pane(
         UiTextAlign::Center,
         TEXT_PRIMARY,
     );
-    b.add_target(add_rect, UiMsg::OpenMotionParamPopup);
+    b.add_compact_target(add_rect, UiMsg::OpenMotionParamPopup);
 
-    b.matte_button(
+    b.matte_button_compact(
         RectI16::new(466, ty, 78, th),
         "CLR STEP",
         false,
         UiMsg::NoOp,
     );
-    b.matte_button(RectI16::new(548, ty, 70, th), "CLEAR", false, UiMsg::NoOp);
-    b.matte_button(RectI16::new(622, ty, 74, th), "CLR ALL", false, UiMsg::NoOp);
+    b.matte_button_compact(RectI16::new(548, ty, 70, th), "CLEAR", false, UiMsg::NoOp);
+    b.matte_button_compact(RectI16::new(622, ty, 74, th), "CLR ALL", false, UiMsg::NoOp);
 
-    b.semantic_button(
+    b.semantic_button_compact(
         RectI16::new(700, ty, 92, th),
         "● REC",
         snap.motion_rec_armed,
@@ -1742,7 +1742,7 @@ fn render_browse_mod_pane(
         UiTextAlign::Center,
         TEXT_SECONDARY,
     );
-    b.add_target(close, UiMsg::SelectTrackChainNode(TrackChainNode::Src));
+    b.add_compact_target(close, UiMsg::SelectTrackChainNode(TrackChainNode::Src));
     b.fill(
         RectI16::new(win.x + 1, header.bottom() as i16, win.w - 2, 1),
         BORDER_HAIRLINE,
@@ -1879,7 +1879,7 @@ fn render_browse_mod_pane(
             );
         }
         if i < entries.len() {
-            b.add_target(row, UiMsg::SelectBrowserCursor(i));
+            b.add_compact_target(row, UiMsg::SelectBrowserCursor(i));
         }
     }
 }

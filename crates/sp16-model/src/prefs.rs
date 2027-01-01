@@ -129,7 +129,7 @@ fn open_prefs_read_no_follow(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     match OpenOptions::new()
         .read(true)
-        .custom_flags(crate::O_NOFOLLOW_FLAG)
+        .custom_flags(crate::O_NOFOLLOW_FLAG | crate::O_NONBLOCK_FLAG)
         .open(path)
     {
         Ok(file) => Ok(file),

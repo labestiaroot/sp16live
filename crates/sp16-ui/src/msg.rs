@@ -1292,6 +1292,7 @@ pub enum UiMsg {
     AcceptConfirmDialog,
     ShowToast(String, u8),
     DismissToast,
+    OpenAdsrSettingPopup,
     CloseExtraPopups,
 
     // --- PR #7 Remaining Live Floating Popups ---
@@ -1384,7 +1385,14 @@ fn update_ui_inner(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffe
             }
             if let Some(mut active) = ui.active_drag {
                 let fx = apply_drag_point(model, ui, active.rect, active.kind, pt, false);
-                active.last_y = pt.y;
+                if active.kind == DragKind::BrowserListScroll {
+                    let dy = i32::from(pt.y) - i32::from(active.last_y);
+                    if dy.abs() >= 18 {
+                        active.last_y = pt.y;
+                    }
+                } else {
+                    active.last_y = pt.y;
+                }
                 ui.active_drag = Some(active);
                 fx
             } else {
@@ -3993,6 +4001,10 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             ui.toast_message = None;
             ui.toast_kind = 0;
         }
+        UiMsg::OpenAdsrSettingPopup => {
+            dismiss_modal_popups(ui);
+            ui.open_adsr_setting_popup();
+        }
         UiMsg::CloseExtraPopups => {
             ui.close_extra_popups();
         }
@@ -6207,5 +6219,43 @@ mod c20_ui_regressions {
             let _ = update_ui(&mut model, &mut ui, msg);
             assert!(!ui.any_extra_popup_open());
         }
+    }
+
+    #[test]
+    fn c36_slow_browser_list_scroll_accumulates_sub_threshold_moves() {
+        let mut model = AppModel::new();
+        model.dispatch(Command::SetBrowserEntries(vec![
+            sp16_model::BrowserEntry::sample("a.wav", "A.WAV", 100, 44_100, 2),
+            sp16_model::BrowserEntry::sample("b.wav", "B.WAV", 100, 44_100, 2),
+            sp16_model::BrowserEntry::sample("c.wav", "C.WAV", 100, 44_100, 2),
+        ]));
+        model.dispatch(Command::SetBrowserCursor(0));
+        let mut ui = UiState::new();
+        let _ = update_ui(&mut model, &mut ui, UiMsg::OpenSampleBrowser);
+        assert_eq!(model.active_screen(), ScreenId::SampleBrowser);
+
+        let start = sp16_core::TouchPoint::new_clamped(200, 370);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(start));
+        let drag = ui.active_drag;
+        assert!(drag.is_some());
+        assert_eq!(drag.map(|d| d.kind), Some(DragKind::BrowserListScroll));
+
+        // First sub-threshold move: no scroll and baseline remains anchored.
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::TouchMove(sp16_core::TouchPoint::new_clamped(200, 360)),
+        );
+        assert_eq!(model.sample_browser().cursor, 0);
+        assert_eq!(ui.active_drag.map(|d| d.last_y), Some(370));
+
+        // Accumulated 19 px delta crosses the threshold and scrolls one row.
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::TouchMove(sp16_core::TouchPoint::new_clamped(200, 351)),
+        );
+        assert_eq!(model.sample_browser().cursor, 1);
+        assert_eq!(ui.active_drag.map(|d| d.last_y), Some(351));
     }
 }

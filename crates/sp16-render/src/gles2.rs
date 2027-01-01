@@ -989,6 +989,11 @@ fn emit_waveform_quads(
         return Ok(0);
     }
     let mut count = 0usize;
+    let clip_top = f32::from(clamped.y);
+    let clip_bottom = clamped.bottom() as f32;
+    if clip_bottom <= clip_top {
+        return Ok(count);
+    }
     let mid_y = clamped.y + (clamped.h as i16) / 2;
     if zero_color.a > 0 {
         recorder.emit_solid(rect_quad(
@@ -1006,15 +1011,26 @@ fn emit_waveform_quads(
     let col_w = (f32::from(clamped.w) / cols as f32).max(1.0);
     let half_h = f32::from(clamped.h) * 0.48;
     let cy = f32::from(clamped.y) + f32::from(clamped.h) * 0.5;
+    let y0_ceiling = (clip_bottom - 1.0).max(clip_top);
     let mut crest_points: Vec<(f32, f32, f32)> = Vec::with_capacity(cols);
     for (i, chunk) in peaks.chunks(step_bins).enumerate() {
         let lo = chunk.iter().map(|p| p.0).min().unwrap_or(0);
         let hi = chunk.iter().map(|p| p.1).max().unwrap_or(0);
         let x0 = f32::from(clamped.x) + (i as f32) * col_w;
         let x1 = (x0 + col_w).min(clamped.right() as f32);
-        let y0 = (cy - (f32::from(hi) / 127.0) * half_h)
-            .clamp(f32::from(clamped.y), clamped.bottom() as f32);
-        let y1 = (cy - (f32::from(lo) / 127.0) * half_h).clamp(y0 + 1.0, clamped.bottom() as f32);
+        let raw_y0 = cy - (f32::from(hi) / 127.0) * half_h;
+        let y0 = if clip_top <= y0_ceiling {
+            raw_y0.clamp(clip_top, y0_ceiling)
+        } else {
+            clip_top
+        };
+        let raw_y1 = cy - (f32::from(lo) / 127.0) * half_h;
+        let y1_floor = y0 + 1.0;
+        let y1 = if y1_floor <= clip_bottom {
+            raw_y1.clamp(y1_floor, clip_bottom)
+        } else {
+            clip_bottom
+        };
         if fill_color.a > 0 {
             recorder.emit_solid(quad_f32(
                 x0, y0, x1, y1, 0.0, 0.0, 0.0, 0.0, fill_color, fill_color,
@@ -2587,5 +2603,26 @@ impl Gles2Runtime {
 impl Default for Gles2Runtime {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod c36_waveform_guard_tests {
+    use super::{emit_waveform_quads, BatchRecorder, ColorRgba8, RectI16, VboRing};
+
+    #[test]
+    fn c36_waveform_height_one_rect_never_panics() {
+        let mut ring = VboRing::new();
+        let mut recorder = BatchRecorder::new(&mut ring);
+        let peaks = [(-127i8, 127i8), (-90, 90), (0, 127), (-127, 0)];
+        let result = emit_waveform_quads(
+            &mut recorder,
+            RectI16::new(12, 30, 120, 1),
+            &peaks,
+            ColorRgba8::rgba(255, 255, 255, 255),
+            ColorRgba8::rgba(255, 128, 0, 255),
+            ColorRgba8::rgba(0, 0, 0, 128),
+        );
+        assert!(result.is_ok());
     }
 }

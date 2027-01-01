@@ -2,8 +2,8 @@ use sp16_core::StepIdx;
 
 use crate::pattern::{
     clamp_micro_offset, clamp_pitch_semitones, clamp_steps, clamp_velocity, PatternData, StepEvent,
-    StepKind, TrigCondition, DEFAULT_STEP_DIV_PPQ, DEFAULT_VELOCITY, MAX_MICRO_OFFSET_TICKS,
-    MAX_PROBABILITY, MIN_RATCHET, PPQ, STEP_TICKS,
+    StepKind, TrigCondition, DEFAULT_STEP_DIV_PPQ, DEFAULT_VELOCITY, MAX_PROBABILITY, MIN_RATCHET,
+    PPQ, STEP_TICKS,
 };
 
 const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
@@ -100,6 +100,17 @@ const fn clamp_micro_from_i128(raw: i128) -> i16 {
     }
 }
 
+#[inline]
+const fn clamp_i16_from_i128(raw: i128) -> i16 {
+    if raw > (i16::MAX as i128) {
+        i16::MAX
+    } else if raw < (i16::MIN as i128) {
+        i16::MIN
+    } else {
+        raw as i16
+    }
+}
+
 /// Maps an elapsed pattern-relative tick position to `(StepIdx, micro_offset_ticks)` under `quantize`.
 pub const fn quantize_tick_to_step(
     rel_ticks: i64,
@@ -136,15 +147,22 @@ pub const fn quantize_tick_to_step(
             }
             let mut step_i = (snapped / step_div).rem_euclid(len);
             let mut rem = snapped - step_i * step_div;
-            if matches!(quantize, RecordQuantize::ThirtySecond)
-                && rem > MAX_MICRO_OFFSET_TICKS as i128
-            {
+            let half_step_pos = step_div.saturating_sub(1) / 2;
+            if rem > half_step_pos {
                 step_i = (step_i + 1).rem_euclid(len);
                 rem -= step_div;
             }
+            let neg_limit = -(step_div / 2);
+            let clamped_rem = if rem < neg_limit {
+                neg_limit
+            } else if rem > half_step_pos {
+                half_step_pos
+            } else {
+                rem
+            };
             QuantizedStepPos {
                 step: StepIdx::clamped(step_i as u8),
-                micro_offset_ticks: clamp_micro_from_i128(rem),
+                micro_offset_ticks: clamp_i16_from_i128(clamped_rem),
             }
         }
     }
@@ -556,6 +574,22 @@ mod quantize_overflow_tests {
         let q16 = quantize_tick_to_step(0, 16, i64::MAX, RecordQuantize::Sixteenth);
         assert_eq!(q16.step.get(), 0);
         assert_eq!(q16.micro_offset_ticks, 0);
+    }
+
+    #[test]
+    fn quantize_tick_to_step_thirty_second_uses_step_div_relative_micro_offset() {
+        let q = quantize_tick_to_step(120, 16, 480, RecordQuantize::ThirtySecond);
+        assert_eq!(q.step.get(), 0);
+        assert_eq!(q.micro_offset_ticks, 120);
+        let effective_ticks = i64::from(q.step.get()) * 480 + i64::from(q.micro_offset_ticks);
+        assert_eq!(effective_ticks, 120);
+
+        let q_default = quantize_tick_to_step(120, 16, 240, RecordQuantize::ThirtySecond);
+        assert_eq!(q_default.step.get(), 1);
+        assert_eq!(q_default.micro_offset_ticks, -120);
+        let effective_default =
+            i64::from(q_default.step.get()) * 240 + i64::from(q_default.micro_offset_ticks);
+        assert_eq!(effective_default, 120);
     }
 
     #[test]
