@@ -557,6 +557,7 @@ mod tests {
 
         // Populate identical 16-step patterns on R0 and R1 (steps 0, 4, 8, 12).
         for r in [r0, r1] {
+            engine.set_pattern_data(r, t0, sp16_seq::PatternData::new());
             for step in [0u8, 4, 8, 12] {
                 assert!(engine
                     .push_command(RtCommand::ToggleStep {
