@@ -3263,8 +3263,9 @@ static sp16_hal_status_t sp16_alsa_recover_xrun(sp16_alsa_stream_t *s, uint32_t 
     if (s->has_mapped_sc && s->mmap_control != NULL) {
         s->mmap_control->appl_ptr = 0u;
     }
-    if (!s->is_capture) {
-        (void)sp16_alsa_prefill_playback(s);
+    if (!s->is_capture && !sp16_alsa_prefill_playback(s)) {
+        s->started = false;
+        return SP16_HAL_ERR_SYS;
     }
     const int start_rc = sp16_hw_ioctl_u32_retry(s->fd, SNDRV_PCM_IOCTL_START, 0u);
     if (start_rc < 0 && errno != EBADFD && errno != EALREADY) {
@@ -3289,14 +3290,18 @@ static sp16_hal_status_t sp16_alsa_stream_write_mmap_sc(
 
     const snd_pcm_state_t state = s->mmap_status->state;
     if (state == SNDRV_PCM_STATE_XRUN) {
-        const int rc = sp16_alsa_recover_xrun(s, out_xruns);
+        const sp16_hal_status_t rc = sp16_alsa_recover_xrun(s, out_xruns);
         if (rc != SP16_HAL_OK) {
             return rc;
         }
-        return SP16_HAL_OK;
+        atomic_thread_fence(memory_order_acquire);
     }
     if (state == SNDRV_PCM_STATE_PREPARED) {
-        (void)sp16_hw_ioctl_u32_retry(s->fd, SNDRV_PCM_IOCTL_START, 0u);
+        const int start_rc = sp16_hw_ioctl_u32_retry(s->fd, SNDRV_PCM_IOCTL_START, 0u);
+        if (start_rc < 0 && errno != EBADFD && errno != EALREADY) {
+            s->started = false;
+            return SP16_HAL_ERR_SYS;
+        }
         s->started = true;
     }
 
@@ -3355,7 +3360,7 @@ static sp16_hal_status_t sp16_alsa_stream_read_mmap_sc(
 
     const snd_pcm_state_t state = s->mmap_status->state;
     if (state == SNDRV_PCM_STATE_XRUN) {
-        const int rc = sp16_alsa_recover_xrun(s, out_xruns);
+        const sp16_hal_status_t rc = sp16_alsa_recover_xrun(s, out_xruns);
         if (rc != SP16_HAL_OK) {
             return rc;
         }
@@ -3363,7 +3368,11 @@ static sp16_hal_status_t sp16_alsa_stream_read_mmap_sc(
         return SP16_HAL_OK;
     }
     if (state == SNDRV_PCM_STATE_PREPARED) {
-        (void)sp16_hw_ioctl_u32_retry(s->fd, SNDRV_PCM_IOCTL_START, 0u);
+        const int start_rc = sp16_hw_ioctl_u32_retry(s->fd, SNDRV_PCM_IOCTL_START, 0u);
+        if (start_rc < 0 && errno != EBADFD && errno != EALREADY) {
+            s->started = false;
+            return SP16_HAL_ERR_SYS;
+        }
         s->started = true;
     }
 
@@ -3374,7 +3383,7 @@ static sp16_hal_status_t sp16_alsa_stream_read_mmap_sc(
                               : (s->boundary - appl_ptr + hw_ptr);
 
     if (avail > (unsigned long)s->buffer_frames) {
-        const int rc = sp16_alsa_recover_xrun(s, out_xruns);
+        const sp16_hal_status_t rc = sp16_alsa_recover_xrun(s, out_xruns);
         if (rc != SP16_HAL_OK) {
             return rc;
         }
