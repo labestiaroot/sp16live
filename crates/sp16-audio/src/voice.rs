@@ -2029,7 +2029,7 @@ impl GlobalVoicePool {
     pub fn shed_lowest_priority_voice(&mut self) -> bool {
         let mut candidate: Option<(usize, bool, f32, u64)> = None;
         for (i, v) in self.voices.iter().enumerate() {
-            if v.is_idle() || v.sampler.is_fading_out() {
+            if v.is_idle() || v.sampler.is_fading_out() || v.fade_out_16_rem > 0 {
                 continue;
             }
             let is_rel = v.env.stage() == AhdsrStage::Release;
@@ -2433,6 +2433,66 @@ mod convergence_c19_voice_tests {
             return Err(
                 "stale streaming voice was not stopped cleanly on slot replacement".to_string(),
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shed_lowest_priority_voice_skips_voices_already_in_16_sample_fade() -> Result<(), String> {
+        let mut pool = GlobalVoicePool::new();
+        let mut p0 = make_region_params(
+            TrackId::from_const(0),
+            512,
+            PlaybackMode::Loop,
+            SliceRegion::FULL,
+        );
+        p0.base.velocity = 0.6;
+        let mut p1 = make_region_params(
+            TrackId::from_const(1),
+            512,
+            PlaybackMode::Loop,
+            SliceRegion::FULL,
+        );
+        p1.base.velocity = 0.8;
+
+        let a = pool.trigger_voice_region(p0, |_, _| false);
+        let b = pool.trigger_voice_region(p1, |_, _| false);
+        if a.voice_index == b.voice_index {
+            return Err("expected two distinct active voice slots".to_string());
+        }
+        if !pool.shed_lowest_priority_voice() {
+            return Err("first shed_lowest_priority_voice returned false".to_string());
+        }
+        let a_faded = pool
+            .voice(a.voice_index)
+            .is_some_and(|v| v.fade_out_16_rem > 0);
+        let b_faded = pool
+            .voice(b.voice_index)
+            .is_some_and(|v| v.fade_out_16_rem > 0);
+        if a_faded == b_faded {
+            return Err(format!(
+                "expected exactly one shed voice in fade; a_faded={a_faded} b_faded={b_faded}"
+            ));
+        }
+        let (first_idx, second_idx) = if a_faded {
+            (a.voice_index, b.voice_index)
+        } else {
+            (b.voice_index, a.voice_index)
+        };
+        if !pool.shed_lowest_priority_voice() {
+            return Err(
+                "second shed_lowest_priority_voice must shed the other voice before fade drain"
+                    .to_string(),
+            );
+        }
+        let first_still_fading = pool.voice(first_idx).is_some_and(|v| v.fade_out_16_rem > 0);
+        let second_now_fading = pool
+            .voice(second_idx)
+            .is_some_and(|v| v.fade_out_16_rem > 0);
+        if !first_still_fading || !second_now_fading {
+            return Err(format!(
+                "expected two distinct voices shed; first={first_still_fading} second={second_now_fading}"
+            ));
         }
         Ok(())
     }

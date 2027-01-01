@@ -128,7 +128,7 @@ impl TrackSeqState {
     pub const fn pattern_len_ppq(&self) -> i64 {
         let len = clamp_steps(self.length_steps) as i64;
         let div = self.effective_step_div();
-        len * div
+        len.saturating_mul(div)
     }
 
     #[inline]
@@ -1548,5 +1548,17 @@ mod wave3_audit_tests {
         assert_eq!(st.length_steps, 8);
         assert_eq!(st.swing_pct, 55);
         assert_eq!(st.steps_mask, expected_mask);
+    }
+
+    #[test]
+    fn pattern_len_ppq_saturates_on_extreme_step_div() {
+        let mut st = TrackSeqState::new();
+        st.length_steps = 16;
+        st.step_div_ppq = i64::MAX;
+        assert_eq!(st.pattern_len_ppq(), i64::MAX);
+
+        st.length_steps = 255;
+        st.step_div_ppq = i64::MAX;
+        assert_eq!(st.pattern_len_ppq(), i64::MAX);
     }
 }

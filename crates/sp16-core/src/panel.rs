@@ -1415,7 +1415,8 @@ pub struct StripLive {
 impl StripLive {
     #[inline]
     pub fn update(&mut self, touched: bool, pos: u16, now_ms: u64) {
-        self.delta = pos as i16 - self.position as i16;
+        self.delta = (i32::from(pos) - i32::from(self.position))
+            .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
         self.position = pos;
         self.touched = touched;
         if touched {
@@ -1858,5 +1859,27 @@ mod tests {
         s.update(false, 15, 7);
         assert!(!s.touched);
         assert_eq!(s.last_touch_ms, 6);
+    }
+
+    #[test]
+    fn strip_live_update_clamps_extreme_position_jumps() {
+        let mut s = StripLive {
+            position: 1,
+            ..Default::default()
+        };
+        s.update(true, 32768, 1);
+        assert_eq!(s.delta, i16::MAX);
+
+        s.position = 40000;
+        s.update(true, 20000, 2);
+        assert_eq!(s.delta, -20000);
+
+        s.position = 0;
+        s.update(true, 65535, 3);
+        assert_eq!(s.delta, i16::MAX);
+
+        s.position = 65535;
+        s.update(true, 0, 4);
+        assert_eq!(s.delta, i16::MIN);
     }
 }
