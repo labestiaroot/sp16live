@@ -605,12 +605,25 @@ impl StreamerShared {
     ) {
         // Even/odd seqlock on seek_gen: odd = write in progress, even = stable.
         // Readers retry until they observe the same even seq before/after snapshot.
-        let mut seq = self.seek_gen.load(Ordering::Relaxed);
-        if seq % 2 != 0 {
-            seq = seq.wrapping_add(1);
-            self.seek_gen.store(seq, Ordering::Release);
-        }
-        self.seek_gen.store(seq.wrapping_add(1), Ordering::Release);
+        let seq = loop {
+            let cur = self.seek_gen.load(Ordering::Acquire);
+            if cur % 2 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            if self
+                .seek_gen
+                .compare_exchange_weak(
+                    cur,
+                    cur.wrapping_add(1),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                break cur;
+            }
+        };
         self.looping.store(looping, Ordering::Release);
         self.loop_start_frame
             .store(loop_start_frame, Ordering::Release);
@@ -808,8 +821,6 @@ impl DiskStreamer {
         let total = self.shared.total_frames.load(Ordering::Acquire);
         let end = if total == 0 { usize::MAX } else { total };
         let target = frame.min(if end == usize::MAX { frame } else { end });
-        let _ = self.shared.ring_l.discard_available();
-        let _ = self.shared.ring_r.discard_available();
         self.shared.publish_seek_region(target, false, 0, end);
     }
 
@@ -1393,6 +1404,119 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_seek_region_publish_snapshot_is_torn_free_and_seek_preserves_consumer_cursors(
+    ) -> Result<(), String> {
+        let shared = Arc::new(StreamerShared::new(512, false));
+        shared.publish_seek_region(0, true, 4, 8);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer_count = 3usize;
+        let iters = 5_000usize;
+
+        let mut writers = Vec::with_capacity(writer_count);
+        for writer_id in 1..=writer_count {
+            let writer_shared = Arc::clone(&shared);
+            writers.push(std::thread::spawn(move || {
+                for i in 0..iters {
+                    let target = i * 16 + writer_id * 4;
+                    writer_shared.publish_seek_region(
+                        target,
+                        ((target / 16) % 2) == 0,
+                        target + 4,
+                        target + 8,
+                    );
+                }
+            }));
+        }
+
+        let reader_shared = Arc::clone(&shared);
+        let reader_stop = Arc::clone(&stop);
+        let reader = std::thread::spawn(move || -> Result<(), String> {
+            let mut snapshots = 0usize;
+            while !reader_stop.load(Ordering::Acquire) || snapshots < 1024 {
+                let (seq, target, loop_start, end_frame, looping) =
+                    reader_shared.load_seek_region_snapshot();
+                if seq % 2 != 0 {
+                    return Err(format!("odd seqlock sequence observed: {seq}"));
+                }
+                let expected_looping = ((target / 16) % 2) == 0;
+                if loop_start != target + 4
+                    || end_frame != target + 8
+                    || looping != expected_looping
+                {
+                    return Err(format!(
+                        "torn seek snapshot seq={seq} target={target} loop_start={loop_start} end_frame={end_frame} looping={looping}"
+                    ));
+                }
+                snapshots += 1;
+                if snapshots % 256 == 0 {
+                    std::thread::yield_now();
+                }
+            }
+            Ok(())
+        });
+
+        for writer in writers {
+            writer
+                .join()
+                .map_err(|_| "seek writer thread panicked".to_string())?;
+        }
+        stop.store(true, Ordering::Release);
+        reader
+            .join()
+            .map_err(|_| "seek reader thread panicked".to_string())??;
+
+        // Verify seek_frame() never mutates consumer-owned read/ack cursors.
+        let shared = Arc::new(StreamerShared::new(256, false));
+        shared.total_frames.store(4096, Ordering::Release);
+        let src: Vec<f32> = (0..16).map(|i| i as f32).collect();
+        if shared.ring_l.push(&src) != 16 || shared.ring_r.push(&src) != 16 {
+            return Err("failed to prefill test ring".to_string());
+        }
+        let mut tmp_l = [0.0f32; 4];
+        let mut tmp_r = [0.0f32; 4];
+        if shared.ring_l.read(&mut tmp_l) != 4 || shared.ring_r.read(&mut tmp_r) != 4 {
+            return Err("failed to advance consumer read_pos".to_string());
+        }
+        if shared.ring_l.ack(2) != 2 || shared.ring_r.ack(2) != 2 {
+            return Err("failed to advance consumer read_ack".to_string());
+        }
+        let r_l = shared.ring_l.read_pos();
+        let a_l = shared.ring_l.read_ack();
+        let r_r = shared.ring_r.read_pos();
+        let a_r = shared.ring_r.read_ack();
+        let streamer = DiskStreamer {
+            shared: Arc::clone(&shared),
+            worker: None,
+        };
+        streamer.seek_frame(1234);
+        if shared.ring_l.read_pos() != r_l
+            || shared.ring_l.read_ack() != a_l
+            || shared.ring_r.read_pos() != r_r
+            || shared.ring_r.read_ack() != a_r
+        {
+            return Err(format!(
+                "seek_frame corrupted consumer cursors: l=({}->{},{}->{}) r=({}->{},{}->{})",
+                r_l,
+                shared.ring_l.read_pos(),
+                a_l,
+                shared.ring_l.read_ack(),
+                r_r,
+                shared.ring_r.read_pos(),
+                a_r,
+                shared.ring_r.read_ack()
+            ));
+        }
+        let (_, target, loop_start, end_frame, looping) = shared.load_seek_region_snapshot();
+        if target != 1234 || loop_start != 0 || end_frame != 4096 || looping {
+            return Err(format!(
+                "seek_frame snapshot mismatch: target={target} loop_start={loop_start} end_frame={end_frame} looping={looping}"
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn wav_read_src_frames_chunk_realigns_on_partial_non_block_aligned_read() -> Result<(), String>
     {
         // 16-bit stereo PCM, block_align = 4 bytes/frame.
@@ -1628,31 +1752,31 @@ mod tests {
         }
         streamer.stop();
         streamer.seek_frame(1000);
-        let seek_free_l = streamer.shared.ring_l.free_to_write();
-        let seek_free_r = streamer.shared.ring_r.free_to_write();
-        if seek_free_l == 0 || seek_free_r == 0 {
-            streamer.stop();
-            return Err(format!(
-                "seek_frame did not immediately free ring space: free_l={seek_free_l} free_r={seek_free_r}"
-            ));
-        }
         streamer.start(false);
-        if !wait_until(Duration::from_secs(2), || streamer.available_frames() > 0) {
-            streamer.stop();
-            return Err("Core 1 did not prefill available_frames() after seek_frame".to_string());
-        }
-        let n = streamer.read_stereo_block(&mut l[..32], &mut r[..32]);
-        if n == 0 {
-            streamer.stop();
-            return Err("expected readable frames after seek_frame".to_string());
-        }
         let expected = 1000.0f32 * 0.001;
-        if (l[0] - expected).abs() >= 1e-4 {
-            streamer.stop();
-            return Err(format!(
-                "seek_frame first frame mismatch: got {} expected {expected}",
-                l[0]
-            ));
+        loop {
+            if !wait_until(Duration::from_secs(2), || {
+                streamer.available_frames() > 0 || streamer.is_eof()
+            }) {
+                streamer.stop();
+                return Err("timeout draining frames after seek_frame".to_string());
+            }
+            let n = streamer.read_stereo_block(&mut l[..32], &mut r[..32]);
+            if n == 0 {
+                if streamer.is_eof() {
+                    streamer.stop();
+                    return Err("expected readable frames after seek_frame".to_string());
+                }
+                continue;
+            }
+            if (l[0] - expected).abs() >= 1e-4 {
+                streamer.stop();
+                return Err(format!(
+                    "seek_frame first frame mismatch: got {} expected {expected}",
+                    l[0]
+                ));
+            }
+            break;
         }
         streamer.stop();
         Ok(())

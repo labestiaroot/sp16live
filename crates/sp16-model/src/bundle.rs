@@ -736,13 +736,13 @@ impl AtomicFs {
                 let orphan = paths.next_orphan_path()?;
                 fs::rename(&paths.staging, &orphan)?;
                 orphan_paths.push(orphan);
+                remove_commit_marker_and_sync(&paths)?;
                 let mut outcome = RecoveryOutcome::QuarantinedStaging;
                 if old_exists {
                     fs::rename(&paths.old, &paths.live)?;
+                    sync_dir(&paths.parent)?;
                     outcome = RecoveryOutcome::RestoredFromOld;
                 }
-                let _ = fs::remove_file(&paths.commit_marker);
-                sync_dir(&paths.parent)?;
                 return Ok(RecoveryReport {
                     outcome,
                     orphan_paths,
@@ -848,14 +848,14 @@ impl AtomicFs {
                 fs::rename(&paths.live, &live_orphan)?;
                 orphan_paths.push(live_orphan);
                 needs_disk_check = true;
+                remove_commit_marker_and_sync(&paths)?;
                 let outcome = if old_exists {
                     fs::rename(&paths.old, &paths.live)?;
+                    sync_dir(&paths.parent)?;
                     RecoveryOutcome::RestoredFromOld
                 } else {
                     RecoveryOutcome::QuarantinedStaging
                 };
-                let _ = fs::remove_file(&paths.commit_marker);
-                sync_dir(&paths.parent)?;
                 return Ok(RecoveryReport {
                     outcome,
                     orphan_paths,
@@ -865,8 +865,8 @@ impl AtomicFs {
 
             // !staging_exists && !live_exists
             if old_exists {
+                remove_commit_marker_and_sync(&paths)?;
                 fs::rename(&paths.old, &paths.live)?;
-                let _ = fs::remove_file(&paths.commit_marker);
                 sync_dir(&paths.parent)?;
                 return Ok(RecoveryReport {
                     outcome: RecoveryOutcome::RestoredFromOld,
@@ -1777,6 +1777,16 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), BundleError> {
 fn sync_dir(dir: &Path) -> Result<(), BundleError> {
     let d = File::open(dir)?;
     d.sync_all()?;
+    Ok(())
+}
+
+fn remove_commit_marker_and_sync(paths: &BundlePaths) -> Result<(), BundleError> {
+    match fs::remove_file(&paths.commit_marker) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(BundleError::from(err)),
+    }
+    sync_dir(&paths.parent)?;
     Ok(())
 }
 
@@ -7727,6 +7737,115 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn recover_restores_old_after_removing_commit_marker_for_all_rollback_branches(
+    ) -> Result<(), String> {
+        let orphan_names = |root: &Path| -> Vec<String> {
+            let mut names = Vec::new();
+            if let Ok(entries) = fs::read_dir(root) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.contains(".B.orphan-") {
+                        names.push(name);
+                    }
+                }
+            }
+            names.sort();
+            names
+        };
+
+        for branch in 0..3usize {
+            let root = make_temp_dir(&format!("restore_no_stale_commit_{branch}"))
+                .map_err(|err| format!("make_temp_dir: {err}"))?;
+            let bundle_path = root.join("restore.sixteen");
+            let afs = make_fs_with_space(EMMC_MIN_FREE_BYTES * 4);
+
+            let mut v1 = AppModel::new();
+            v1.dispatch(Command::SetBpmX100(12_000));
+            assert!(afs.save_bundle(&v1, &bundle_path).is_ok());
+
+            let mut v2 = AppModel::new();
+            v2.dispatch(Command::SetBpmX100(14_000));
+
+            if branch == 0 {
+                // Corrupt-staging rollback: live is missing, old is valid, staging is corrupt.
+                assert_eq!(
+                    afs.save_bundle_with_fault(
+                        &v2,
+                        &bundle_path,
+                        FaultHook::FailAfterPhase4RenameOld
+                    )
+                    .err(),
+                    Some(BundleError::InjectedFault(
+                        FaultHook::FailAfterPhase4RenameOld
+                    ))
+                );
+                let staging = root.join("restore.sixteen.staging");
+                assert!(fs::write(staging.join("manifest.cbor"), b"corrupt_staging").is_ok());
+            } else if branch == 1 {
+                // Corrupt-live rollback: live v2 fails marker verification, old v1 is valid.
+                assert_eq!(
+                    afs.save_bundle_with_fault(
+                        &v2,
+                        &bundle_path,
+                        FaultHook::FailAfterPhase5RenameNew
+                    )
+                    .err(),
+                    Some(BundleError::InjectedFault(
+                        FaultHook::FailAfterPhase5RenameNew
+                    ))
+                );
+                assert!(fs::write(bundle_path.join("manifest.cbor"), b"corrupt_live").is_ok());
+            } else {
+                // Missing-live rollback: no live, no staging, old v1 is valid.
+                assert_eq!(
+                    afs.save_bundle_with_fault(
+                        &v2,
+                        &bundle_path,
+                        FaultHook::FailAfterPhase4RenameOld
+                    )
+                    .err(),
+                    Some(BundleError::InjectedFault(
+                        FaultHook::FailAfterPhase4RenameOld
+                    ))
+                );
+                let staging = root.join("restore.sixteen.staging");
+                assert!(fs::remove_dir_all(&staging).is_ok());
+            }
+
+            assert!(root.join("restore.sixteen.B.commit").exists());
+
+            let recovery = AtomicFs::recover(&bundle_path);
+            assert!(recovery.is_ok());
+            if let Ok(report) = recovery {
+                assert_eq!(report.outcome, RecoveryOutcome::RestoredFromOld);
+            }
+            assert!(!root.join("restore.sixteen.B.commit").exists());
+            assert!(bundle_path.join("manifest.cbor").is_file());
+
+            let orphans_after_restore = orphan_names(&root);
+
+            let loaded = AtomicFs::load_bundle(&bundle_path);
+            assert!(loaded.is_ok());
+            if let Ok(loaded) = loaded {
+                assert_eq!(loaded.model.bpm_x100(), 12_000);
+            }
+
+            let second_recovery = AtomicFs::recover(&bundle_path);
+            assert!(second_recovery.is_ok());
+            if let Ok(report) = second_recovery {
+                assert_eq!(report.outcome, RecoveryOutcome::NoAction);
+                assert!(report.orphan_paths.is_empty());
+            }
+            assert_eq!(orphan_names(&root), orphans_after_restore);
+            assert!(bundle_path.join("manifest.cbor").is_file());
+            assert!(!root.join("restore.sixteen.B.commit").exists());
+
+            let _ = fs::remove_dir_all(&root);
+        }
         Ok(())
     }
 
