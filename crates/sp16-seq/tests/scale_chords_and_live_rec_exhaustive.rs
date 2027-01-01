@@ -396,7 +396,7 @@ fn live_rec_quantize_erase_precount_and_overdub_edge_cases() -> Result<(), Strin
             started_at = Some(i);
         }
     }
-    assert_eq!(beats, 7);
+    assert_eq!(beats, 8);
     assert!(downbeats >= 2);
     assert_eq!(started_at, Some(7));
     assert!(!rec.is_pre_counting());

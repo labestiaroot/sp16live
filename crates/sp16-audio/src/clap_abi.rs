@@ -672,25 +672,43 @@ fn canonical_dso_key(path: &Path) -> PathBuf {
 static CLAP_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "linux")]
-fn stage_clap_binary(bytes: &[u8]) -> Result<PathBuf, ClapLoadError> {
+fn stage_clap_binary(source_path: &Path, bytes: &[u8]) -> Result<PathBuf, ClapLoadError> {
     let seq = CLAP_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let staged_path = std::env::temp_dir().join(format!("sp16live-clap-stage-{pid}-{seq}.so"));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true).mode(0o700);
-    opts.custom_flags(O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG);
-    let mut staged_file = opts
-        .open(&staged_path)
-        .map_err(|e| ClapLoadError::IoError(e.to_string()))?;
-    let write_res = staged_file
-        .write_all(bytes)
-        .and_then(|_| staged_file.sync_all());
-    drop(staged_file);
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&staged_path);
-        return Err(ClapLoadError::IoError(e.to_string()));
+    let file_name = format!(".sp16live-clap-stage-{pid}-{seq}.so");
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(2);
+    if let Some(parent) = source_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            candidates.push(parent.join(&file_name));
+        }
     }
-    Ok(staged_path)
+    candidates.push(std::env::temp_dir().join(&file_name));
+
+    let mut last_err: Option<String> = None;
+    for staged_path in candidates {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true).mode(0o700);
+        opts.custom_flags(O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG);
+        let mut staged_file = match opts.open(&staged_path) {
+            Ok(file) => file,
+            Err(e) => {
+                last_err = Some(e.to_string());
+                continue;
+            }
+        };
+        let write_res = staged_file
+            .write_all(bytes)
+            .and_then(|_| staged_file.sync_all());
+        drop(staged_file);
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&staged_path);
+            return Err(ClapLoadError::IoError(e.to_string()));
+        }
+        return Ok(staged_path);
+    }
+    Err(ClapLoadError::IoError(last_err.unwrap_or_else(|| {
+        "unable to stage CLAP binary in plugin directory or temp dir".to_string()
+    })))
 }
 
 /// Refcounted handle into the global CLAP DSO registry.
@@ -782,7 +800,7 @@ impl DsoHandle {
         let path_str = path.to_string_lossy();
         #[cfg(target_os = "linux")]
         let lib = {
-            let staged_path = stage_clap_binary(&file_bytes)?;
+            let staged_path = stage_clap_binary(path, &file_bytes)?;
             let staged_path_str = staged_path.to_string_lossy().into_owned();
             let open_result = SysDynLib::open(&staged_path_str, false);
             let _ = fs::remove_file(&staged_path);
@@ -1440,8 +1458,10 @@ pub struct DynClapPlugin {
     path: PathBuf,
     footprint_bytes: usize,
     // Pinned heap allocations so C pointers handed to the plugin never move.
-    host_flags: Box<HostCallbackFlags>,
-    _host: Box<ClapHost>,
+    // Boxed inside `Option` so `Drop` can intentionally leak them via `take()` +
+    // `core::mem::forget` when the DSO is quarantined.
+    host_flags: Option<Box<HostCallbackFlags>>,
+    _host: Option<Box<ClapHost>>,
     plugin: *const ClapPlugin,
     ext_params: *const ClapPluginParams,
     ext_state: *const ClapPluginState,
@@ -1759,8 +1779,8 @@ impl DynClapPlugin {
             descriptor,
             path: path.to_path_buf(),
             footprint_bytes,
-            host_flags,
-            _host: host,
+            host_flags: Some(host_flags),
+            _host: Some(host),
             plugin: plugin_ptr,
             ext_params,
             ext_state,
@@ -1820,12 +1840,16 @@ impl DynClapPlugin {
 
     #[inline]
     pub fn host_log_count(&self) -> u32 {
-        self.host_flags.log_count.load(Ordering::Acquire)
+        self.host_flags
+            .as_ref()
+            .map_or(0, |flags| flags.log_count.load(Ordering::Acquire))
     }
 
     #[inline]
     pub fn host_state_dirty(&self) -> bool {
-        self.host_flags.state_dirty.load(Ordering::Acquire)
+        self.host_flags
+            .as_ref()
+            .is_some_and(|flags| flags.state_dirty.load(Ordering::Acquire))
     }
 
     /// Update transport tempo and playing state for subsequent `process()` calls (zero RT alloc).
@@ -1877,8 +1901,8 @@ impl DynClapPlugin {
         let mut ran = false;
         if self
             .host_flags
-            .callback_requested
-            .swap(false, Ordering::AcqRel)
+            .as_ref()
+            .is_some_and(|flags| flags.callback_requested.swap(false, Ordering::AcqRel))
             && !self.plugin.is_null()
         {
             let _keep = KeepDenormalMode::enter();
@@ -1887,13 +1911,17 @@ impl DynClapPlugin {
                 ran = true;
             }
         }
-        if self.host_flags.tail_changed.swap(false, Ordering::AcqRel) {
+        if self
+            .host_flags
+            .as_ref()
+            .is_some_and(|flags| flags.tail_changed.swap(false, Ordering::AcqRel))
+        {
             self.cached_tail_samples = self.tail_samples();
         }
         if self
             .host_flags
-            .params_flush_requested
-            .swap(false, Ordering::AcqRel)
+            .as_ref()
+            .is_some_and(|flags| flags.params_flush_requested.swap(false, Ordering::AcqRel))
             && !self.processing_started
             && !self.ext_params.is_null()
         {
@@ -2174,37 +2202,47 @@ impl ClapProcessor for DynClapPlugin {
     }
 }
 
+#[inline]
+fn forget_boxed_slot<T>(slot: &mut Option<Box<T>>) {
+    if let Some(boxed) = slot.take() {
+        core::mem::forget(boxed);
+    }
+}
+
 impl Drop for DynClapPlugin {
     fn drop(&mut self) {
         let _keep = KeepDenormalMode::enter();
-        if !self.plugin.is_null() {
-            if self.dso.inner.quarantined.load(Ordering::Acquire) {
-                // Never call any C teardown pointers (`stop_processing`, `deactivate`,
-                // `destroy`) on a faulted/quarantined plugin instance: it may hang or
-                // crash Core 0, and the DSO is permanently pinned (`TM-V3-09`).
-                self.processing_started = false;
-                self.activated = false;
-                self.plugin = ptr::null();
-            } else {
-                if self.processing_started {
-                    if let Some(f) = unsafe { (*self.plugin).stop_processing } {
-                        unsafe { f(self.plugin) };
-                    }
-                    self.processing_started = false;
-                }
-                if self.activated {
-                    if let Some(f) = unsafe { (*self.plugin).deactivate } {
-                        unsafe { f(self.plugin) };
-                    }
-                    self.activated = false;
-                }
-                if let Some(f) = unsafe { (*self.plugin).destroy } {
+        if self.dso.inner.quarantined.load(Ordering::Acquire) {
+            // Never call any C teardown pointers (`stop_processing`, `deactivate`,
+            // `destroy`) on a faulted/quarantined plugin instance: it may hang or
+            // crash Core 0, and the DSO is permanently pinned (`TM-V3-09`).
+            // Intentionally leak the pinned `ClapHost` + `HostCallbackFlags` heap
+            // allocations so the still-pinned C plugin never holds a dangling
+            // `ClapHost*` pointer (eliminates UAF).
+            self.processing_started = false;
+            self.activated = false;
+            self.plugin = ptr::null();
+            forget_boxed_slot(&mut self._host);
+            forget_boxed_slot(&mut self.host_flags);
+        } else if !self.plugin.is_null() {
+            if self.processing_started {
+                if let Some(f) = unsafe { (*self.plugin).stop_processing } {
                     unsafe { f(self.plugin) };
                 }
-                self.plugin = ptr::null();
+                self.processing_started = false;
             }
+            if self.activated {
+                if let Some(f) = unsafe { (*self.plugin).deactivate } {
+                    unsafe { f(self.plugin) };
+                }
+                self.activated = false;
+            }
+            if let Some(f) = unsafe { (*self.plugin).destroy } {
+                unsafe { f(self.plugin) };
+            }
+            self.plugin = ptr::null();
         }
-        // `_dso` drops next, calling `entry.deinit()` + `dlclose()` strictly if refcount == 0
+        // `dso` drops last, calling `entry.deinit()` + `dlclose()` strictly if refcount == 0
         // and no instance from this DSO was ever quarantined!
     }
 }
@@ -3839,5 +3877,156 @@ const clap_plugin_entry_t clap_entry = { { 1, 2, 2 }, e_init, e_deinit, e_get_fa
         })();
         let _ = fs::remove_dir_all(&root);
         outcome
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stage_clap_binary_prefers_source_dir_and_falls_back_to_temp() -> Result<(), String> {
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "sp16_clap_stage_parent_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).map_err(|e| format!("create temp dir: {e}"))?;
+
+        let result = (|| -> Result<(), String> {
+            let source = root.join("plugin.clap");
+            let staged = stage_clap_binary(&source, b"clap-bytes")
+                .map_err(|e| format!("stage in writable parent failed: {e:?}"))?;
+            if staged.parent() != Some(root.as_path()) {
+                let _ = fs::remove_file(&staged);
+                return Err(format!(
+                    "expected staging beside source {:?}, got {:?}",
+                    root, staged
+                ));
+            }
+            let read_back = fs::read(&staged).map_err(|e| format!("read staged: {e}"))?;
+            let _ = fs::remove_file(&staged);
+            if read_back != b"clap-bytes" {
+                return Err("staged bytes mismatch".to_string());
+            }
+
+            let missing_parent = root.join("missing").join("plugin.clap");
+            let fallback = stage_clap_binary(&missing_parent, b"fallback-bytes")
+                .map_err(|e| format!("stage fallback failed: {e:?}"))?;
+            let temp = std::env::temp_dir();
+            if fallback.parent() != Some(temp.as_path()) {
+                let _ = fs::remove_file(&fallback);
+                return Err(format!("expected temp-dir fallback, got {:?}", fallback));
+            }
+            let fallback_bytes = fs::read(&fallback).map_err(|e| format!("read fallback: {e}"))?;
+            let _ = fs::remove_file(&fallback);
+            if fallback_bytes != b"fallback-bytes" {
+                return Err("fallback staged bytes mismatch".to_string());
+            }
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&root);
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stage_clap_binary_read_only_and_relative_parent_paths() -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt;
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "sp16_clap_stage_readonly_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).map_err(|e| format!("create temp dir: {e}"))?;
+
+        let result = (|| -> Result<(), String> {
+            let relative = Path::new("sp16-relative-stage.clap");
+            let staged_rel = stage_clap_binary(relative, b"relative-bytes")
+                .map_err(|e| format!("relative stage failed: {e:?}"))?;
+            let temp_dir = std::env::temp_dir();
+            if staged_rel.parent() != Some(temp_dir.as_path()) {
+                let _ = fs::remove_file(&staged_rel);
+                return Err(format!(
+                    "expected temp-dir staging for empty parent, got {:?}",
+                    staged_rel
+                ));
+            }
+            let rel_bytes = fs::read(&staged_rel).map_err(|e| format!("read relative: {e}"))?;
+            let _ = fs::remove_file(&staged_rel);
+            if rel_bytes != b"relative-bytes" {
+                return Err("relative staged bytes mismatch".to_string());
+            }
+
+            let readonly = root.join("readonly");
+            fs::create_dir_all(&readonly).map_err(|e| format!("create readonly dir: {e}"))?;
+            let source = readonly.join("plugin.clap");
+            fs::set_permissions(&readonly, fs::Permissions::from_mode(0o500))
+                .map_err(|e| format!("chmod readonly: {e}"))?;
+            let staged_result = stage_clap_binary(&source, b"readonly-bytes");
+            let restore = fs::set_permissions(&readonly, fs::Permissions::from_mode(0o700));
+            if let Err(e) = restore {
+                if let Ok(path) = &staged_result {
+                    let _ = fs::remove_file(path);
+                }
+                return Err(format!("restore readonly permissions: {e}"));
+            }
+            let staged =
+                staged_result.map_err(|e| format!("stage read-only parent failed: {e:?}"))?;
+            let parent = staged.parent();
+            let is_temp = parent == Some(temp_dir.as_path());
+            let is_readonly = parent == Some(readonly.as_path());
+            let staged_bytes = fs::read(&staged);
+            let _ = fs::remove_file(&staged);
+            if !is_temp && !is_readonly {
+                return Err(format!(
+                    "unexpected staging parent for read-only source: {:?}",
+                    staged
+                ));
+            }
+            let staged_bytes =
+                staged_bytes.map_err(|e| format!("read staged read-only bytes: {e}"))?;
+            if staged_bytes != b"readonly-bytes" {
+                return Err("read-only staged bytes mismatch".to_string());
+            }
+            Ok(())
+        })();
+        let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
+        let _ = fs::remove_dir_all(&root);
+        result
+    }
+
+    struct LeakDropGuard(Arc<AtomicBool>);
+
+    impl Drop for LeakDropGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn forget_boxed_slot_takes_and_leaks_without_dropping() {
+        let mut slot = Some(Box::new(HostCallbackFlags::new()));
+        forget_boxed_slot(&mut slot);
+        assert!(slot.is_none());
+        let mut host_slot: Option<Box<u32>> = Some(Box::new(42));
+        forget_boxed_slot(&mut host_slot);
+        assert!(host_slot.is_none());
+    }
+
+    #[test]
+    fn forget_boxed_slot_handles_none_and_leaks_drop_guard() {
+        let mut none_slot: Option<Box<LeakDropGuard>> = None;
+        forget_boxed_slot(&mut none_slot);
+        assert!(none_slot.is_none());
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut some_slot: Option<Box<LeakDropGuard>> =
+            Some(Box::new(LeakDropGuard(Arc::clone(&dropped))));
+        forget_boxed_slot(&mut some_slot);
+        assert!(some_slot.is_none());
+        assert!(!dropped.load(Ordering::SeqCst));
     }
 }

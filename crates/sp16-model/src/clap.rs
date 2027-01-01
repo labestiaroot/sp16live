@@ -12,12 +12,13 @@ pub const MAX_CLAP_CATALOG_ENTRIES: usize = 256;
 
 /// Maps a physical knob index to a CLAP remote-control slot.
 ///
-/// Without shift, knobs `0..=6` map to slots `0..=6`.
-/// With shift held, knobs `0..=2` map to slots `6..=8` (second page overlay).
+/// Without shift, knobs `0..=5` map to slots `0..=5`.
+/// With shift held, knobs `0..=2` would map to slots `6..=8`, which are out of
+/// bounds for `CLAP_REMOTE_CONTROL_COUNT == 6`, so they return `None`.
 /// Out-of-range combinations return `None`.
 #[inline]
 pub fn remote_control_slot_for(knob_index: usize, shift_held: bool) -> Option<usize> {
-    if shift_held {
+    let slot = if shift_held {
         match knob_index {
             0 => Some(6),
             1 => Some(7),
@@ -29,6 +30,11 @@ pub fn remote_control_slot_for(knob_index: usize, shift_held: bool) -> Option<us
             0..=6 => Some(knob_index),
             _ => None,
         }
+    }?;
+    if slot < CLAP_REMOTE_CONTROL_COUNT {
+        Some(slot)
+    } else {
+        None
     }
 }
 /// Threat Model §3.1 hard ceiling for a single `.clapstate` opaque blob (`16 MiB`).
@@ -202,21 +208,24 @@ mod tests {
     }
 
     #[test]
-    fn remote_control_slot_for_unshifted_maps_0_to_6() {
-        for knob in 0..=6usize {
+    fn remote_control_slot_for_unshifted_maps_within_remote_control_count() {
+        for knob in 0..CLAP_REMOTE_CONTROL_COUNT {
             assert_eq!(remote_control_slot_for(knob, false), Some(knob));
         }
+        assert_eq!(remote_control_slot_for(6, false), None);
         assert_eq!(remote_control_slot_for(7, false), None);
         assert_eq!(remote_control_slot_for(usize::MAX, false), None);
     }
 
     #[test]
-    fn remote_control_slot_for_shifted_maps_0_to_2() {
-        assert_eq!(remote_control_slot_for(0, true), Some(6));
-        assert_eq!(remote_control_slot_for(1, true), Some(7));
-        assert_eq!(remote_control_slot_for(2, true), Some(8));
-        assert_eq!(remote_control_slot_for(3, true), None);
-        assert_eq!(remote_control_slot_for(6, true), None);
+    fn remote_control_slot_for_never_returns_out_of_bounds_slot() {
+        for knob in 0..=8usize {
+            assert_eq!(remote_control_slot_for(knob, true), None);
+        }
+        assert_eq!(remote_control_slot_for(0, true), None);
+        assert_eq!(remote_control_slot_for(1, true), None);
+        assert_eq!(remote_control_slot_for(2, true), None);
+        assert_eq!(remote_control_slot_for(usize::MAX, true), None);
     }
 
     #[test]

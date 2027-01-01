@@ -1679,4 +1679,131 @@ mod tests {
         assert!(BoardHealth612::read_backlight_step_from_sysfs(&dir, 5).is_err());
         let _ = fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn cpufreq_governor_variants_missing_policy_dir_and_unreadable_root() {
+        let root = temp_dir("cpufreq_variants");
+        // Missing cpufreq directory counts as off.
+        assert_eq!(BoardHealth612::is_cpufreq_off(&root).ok(), Some(true));
+
+        // Existing cpufreq directory with only non-policy entries counts as off.
+        let cpufreq = root.join("sys/devices/system/cpu/cpufreq");
+        assert!(fs::create_dir_all(&cpufreq).is_ok());
+        write_file(&cpufreq.join("stats"), "x\n");
+        assert_eq!(BoardHealth612::is_cpufreq_off(&root).ok(), Some(true));
+
+        let pol0 = cpufreq.join("policy0");
+        write_file(&pol0.join("scaling_governor"), "powersave\n");
+        assert_eq!(BoardHealth612::is_cpufreq_off(&root).ok(), Some(false));
+
+        write_file(&pol0.join("scaling_governor"), "performance\n");
+        assert_eq!(BoardHealth612::is_cpufreq_off(&root).ok(), Some(false));
+
+        // Empty/whitespace governor is treated as inactive.
+        write_file(&pol0.join("scaling_governor"), "   \n");
+        assert_eq!(BoardHealth612::is_cpufreq_off(&root).ok(), Some(true));
+
+        // One policy with "none" plus one with missing scaling_governor => fails closed active.
+        write_file(&pol0.join("scaling_governor"), "none\n");
+        let pol1 = cpufreq.join("policy1");
+        assert!(fs::create_dir_all(&pol1).is_ok());
+        assert_eq!(BoardHealth612::is_cpufreq_off(&root).ok(), Some(false));
+
+        let _ = fs::remove_dir_all(&pol1);
+        write_file(&pol0.join("scaling_governor"), "  none  \n");
+        assert_eq!(BoardHealth612::is_cpufreq_off(&root).ok(), Some(true));
+        let _ = fs::remove_dir_all(&root);
+
+        // A regular file at the cpufreq path causes a directory read error.
+        let bad = temp_dir("cpufreq_not_dir");
+        let bad_cpufreq = bad.join("sys/devices/system/cpu/cpufreq");
+        if let Some(parent) = bad_cpufreq.parent() {
+            assert!(fs::create_dir_all(parent).is_ok());
+        }
+        assert!(fs::write(&bad_cpufreq, b"not-a-dir").is_ok());
+        assert!(BoardHealth612::is_cpufreq_off(&bad).is_err());
+        let _ = fs::remove_dir_all(&bad);
+    }
+
+    #[test]
+    fn cpuidle_variants_empty_legacy_percpu_and_missing_disable() {
+        let root = temp_dir("cpuidle_variants");
+        // Missing directories count as off.
+        assert_eq!(BoardHealth612::is_cpuidle_off(&root).ok(), Some(true));
+
+        let cpu = root.join("sys/devices/system/cpu");
+        let legacy = cpu.join("cpuidle");
+        assert!(fs::create_dir_all(&legacy).is_ok());
+        write_file(&legacy.join("driver"), "acpi_idle\n");
+        // Empty legacy layout (only non-state entry) is off.
+        assert_eq!(BoardHealth612::is_cpuidle_off(&root).ok(), Some(true));
+
+        // Disabled states ("1" and non-binary "2") keep idle off.
+        write_file(&legacy.join("state0/disable"), "1\n");
+        write_file(&legacy.join("state1/disable"), "2\n");
+        assert_eq!(BoardHealth612::is_cpuidle_off(&root).ok(), Some(true));
+
+        // Missing disable knob means we cannot prove idle off.
+        let state2 = legacy.join("state2");
+        assert!(fs::create_dir_all(&state2).is_ok());
+        assert_eq!(BoardHealth612::is_cpuidle_off(&root).ok(), Some(false));
+        let _ = fs::remove_dir_all(&state2);
+
+        // Enabled state (trimmed "0") means idle is active.
+        write_file(&legacy.join("state0/disable"), " 0 \n");
+        assert_eq!(BoardHealth612::is_cpuidle_off(&root).ok(), Some(false));
+        write_file(&legacy.join("state0/disable"), "1\n");
+        assert_eq!(BoardHealth612::is_cpuidle_off(&root).ok(), Some(true));
+
+        // Per-CPU 6.12 layout: empty cpuidle dirs are off, enabled state is not.
+        let cpu0 = cpu.join("cpu0");
+        assert!(fs::create_dir_all(&cpu0).is_ok());
+        assert_eq!(BoardHealth612::is_cpuidle_off(&root).ok(), Some(true));
+        let cpu1_idle = cpu.join("cpu1/cpuidle");
+        assert!(fs::create_dir_all(&cpu1_idle).is_ok());
+        assert_eq!(BoardHealth612::is_cpuidle_off(&root).ok(), Some(true));
+        write_file(&cpu1_idle.join("state0/disable"), "0\n");
+        assert_eq!(BoardHealth612::is_cpuidle_off(&root).ok(), Some(false));
+        write_file(&cpu1_idle.join("state0/disable"), "1\n");
+        assert_eq!(BoardHealth612::is_cpuidle_off(&root).ok(), Some(true));
+
+        // Entries named cpuidle/cpufreq are skipped by the per-CPU scan.
+        let cpufreq = cpu.join("cpufreq");
+        assert!(fs::create_dir_all(&cpufreq).is_ok());
+        write_file(&cpufreq.join("cpuidle/state0/disable"), "0\n");
+        assert_eq!(BoardHealth612::is_cpuidle_off(&root).ok(), Some(true));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn backlight_path_safety_rejects_empty_legacy_and_traversal_variants() {
+        assert!(!BoardHealth612::is_safe_backlight_path(""));
+        assert!(!BoardHealth612::is_safe_backlight_path("/"));
+        assert!(!BoardHealth612::is_safe_backlight_path(
+            "pwm-backlight/brightness"
+        ));
+        assert!(BoardHealth612::is_safe_backlight_path(
+            "/sys/class/backlight/pwm-backlight/brightness"
+        ));
+        assert!(BoardHealth612::is_safe_backlight_path(
+            "/sys/class/backlight/pwm-backlight.0/brightness"
+        ));
+        let legacy = format!("{}/backlight/brightness", "/sys/class/backlight");
+        assert!(!BoardHealth612::is_safe_backlight_path(&legacy));
+        let legacy0 = format!("{}/backlight0/brightness", "/sys/class/backlight");
+        assert!(!BoardHealth612::is_safe_backlight_path(&legacy0));
+        assert!(!BoardHealth612::is_safe_backlight_path(
+            "/sys/class/backlight/pwm-backlight//brightness"
+        ));
+        assert!(!BoardHealth612::is_safe_backlight_path(
+            "/sys/class/backlight/pwm-backlight/../pwm-backlight/brightness"
+        ));
+        assert!(!BoardHealth612::is_safe_backlight_path(
+            "/sys/class/backlight/pwm-backlight/sub/../../brightness"
+        ));
+        assert!(!BoardHealth612::is_safe_backlight_path(
+            "/sys/class/backlight/pwm-backlight/./../brightness"
+        ));
+    }
 }

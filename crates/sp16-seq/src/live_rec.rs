@@ -269,6 +269,7 @@ pub struct LiveRecState {
     pub last_erased_step: Option<StepIdx>,
     pre_count_frac_num: u128,
     pre_count_frac_den: u128,
+    last_emitted_beat: Option<u64>,
 }
 
 impl LiveRecState {
@@ -287,6 +288,7 @@ impl LiveRecState {
             last_erased_step: None,
             pre_count_frac_num: 0,
             pre_count_frac_den: 1,
+            last_emitted_beat: None,
         }
     }
 
@@ -331,6 +333,7 @@ impl LiveRecState {
         self.pre_count_total_ticks = 0;
         self.pre_count_frac_num = 0;
         self.pre_count_frac_den = 1;
+        self.last_emitted_beat = None;
     }
 
     /// Starts a live recording session with `0`, `1`, or `2` bars of pre-count countdown.
@@ -344,6 +347,7 @@ impl LiveRecState {
         };
         self.pre_count_frac_num = 0;
         self.pre_count_frac_den = 1;
+        self.last_emitted_beat = None;
         if bars == 0 {
             self.phase = RecPhase::Recording;
             self.pre_count_elapsed_ticks = 0;
@@ -362,6 +366,7 @@ impl LiveRecState {
         self.pre_count_total_ticks = 0;
         self.pre_count_frac_num = 0;
         self.pre_count_frac_den = 1;
+        self.last_emitted_beat = None;
         self.last_erased_step = None;
     }
 
@@ -413,45 +418,65 @@ impl LiveRecState {
         let prev = self.pre_count_elapsed_ticks;
         let next = prev.saturating_add(delta_ticks);
         let prev_beat = prev / safe_beat;
-        let first_beat = if prev % safe_beat == 0 {
-            prev_beat
+        let beats_per_bar = if safe_bar >= safe_beat {
+            safe_bar / safe_beat
         } else {
-            prev_beat + 1
+            4
         };
 
-        if next >= self.pre_count_total_ticks {
-            let beat_pos = prev_beat;
-            let beats_per_bar = if safe_bar >= safe_beat {
-                safe_bar / safe_beat
+        let recording_started = next >= self.pre_count_total_ticks;
+        let interval_end = if recording_started {
+            self.pre_count_total_ticks
+        } else {
+            next
+        };
+
+        let mut beat_fired = false;
+        let mut beat_pos = prev_beat;
+        if interval_end > prev {
+            let first_beat = if prev % safe_beat == 0 {
+                prev_beat
             } else {
-                4
+                prev_beat.saturating_add(1)
             };
-            let beat_in_bar = (beat_pos % beats_per_bar) as u8;
+            let min_beat = match self.last_emitted_beat {
+                Some(last) => {
+                    let after_last = last.saturating_add(1);
+                    if after_last > first_beat {
+                        after_last
+                    } else {
+                        first_beat
+                    }
+                }
+                None => first_beat,
+            };
+            let last_beat_in_interval = (interval_end - 1) / safe_beat;
+            if min_beat <= last_beat_in_interval {
+                beat_fired = true;
+                beat_pos = last_beat_in_interval;
+                self.last_emitted_beat = Some(last_beat_in_interval);
+            }
+        }
+
+        let beat_in_bar = (beat_pos % beats_per_bar) as u8;
+        if recording_started {
             self.pre_count_elapsed_ticks = self.pre_count_total_ticks;
             self.phase = RecPhase::Recording;
             self.pre_count_frac_num = 0;
             self.pre_count_frac_den = 1;
             return PreCountTickResult {
                 pre_count_active: false,
-                beat_fired: false,
-                is_downbeat: false,
+                beat_fired,
+                is_downbeat: beat_fired && beat_in_bar == 0,
                 beat_in_bar,
                 bars_remaining: 0,
                 recording_started: true,
             };
         }
 
-        let beat_fired = first_beat.saturating_mul(safe_beat) < next;
-        let beat_pos = if beat_fired { first_beat } else { prev_beat };
         self.pre_count_elapsed_ticks = next;
         let remaining = self.pre_count_total_ticks.saturating_sub(next);
         let bars_remaining = remaining.div_ceil(safe_bar) as u8;
-        let beats_per_bar = if safe_bar >= safe_beat {
-            safe_bar / safe_beat
-        } else {
-            4
-        };
-        let beat_in_bar = (beat_pos % beats_per_bar) as u8;
 
         PreCountTickResult {
             pre_count_active: true,
@@ -613,5 +638,48 @@ mod quantize_overflow_tests {
         let tick = tiny.advance_precount(1, 0, u64::MAX);
         assert!(!tick.recording_started);
         assert_eq!(tiny.pre_count_elapsed_ticks, 1);
+    }
+}
+
+#[cfg(test)]
+mod convergence_c39_precount_beat_tests {
+    use super::{LiveRecState, RecPhase};
+
+    #[test]
+    fn precount_final_beat_fires_when_recording_starts() {
+        let mut st = LiveRecState::new();
+        st.set_pre_count_bars(2);
+        st.begin_session(3840);
+        let mut beat_positions = [0u8; 8];
+        for (i, slot) in beat_positions.iter_mut().enumerate() {
+            let res = st.advance_precount(960, 3840, 960);
+            assert!(res.beat_fired, "beat {i} must fire");
+            *slot = res.beat_in_bar;
+        }
+        assert_eq!(beat_positions, [0, 1, 2, 3, 0, 1, 2, 3]);
+        assert_eq!(st.phase, RecPhase::Recording);
+        assert!(st.is_recording_now());
+        assert!(!st.is_pre_counting());
+    }
+
+    #[test]
+    fn precount_multi_beat_step_reports_latest_crossed_beat() {
+        let mut st = LiveRecState::new();
+        st.set_pre_count_bars(2);
+        st.begin_session(3840);
+        let r1 = st.advance_precount(1920, 3840, 960);
+        assert!(r1.beat_fired && r1.pre_count_active && !r1.recording_started);
+        assert_eq!(r1.beat_in_bar, 1);
+        assert_eq!(st.pre_count_elapsed_ticks, 1920);
+
+        let r2 = st.advance_precount(1920, 3840, 960);
+        assert!(r2.beat_fired && r2.pre_count_active);
+        assert_eq!(r2.beat_in_bar, 3);
+
+        let done = st.advance_precount(3840, 3840, 960);
+        assert!(done.recording_started && done.beat_fired);
+        assert_eq!(done.beat_in_bar, 3);
+        assert!(!done.is_downbeat);
+        assert_eq!(st.phase, RecPhase::Recording);
     }
 }

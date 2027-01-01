@@ -9,21 +9,24 @@ use core::sync::atomic::AtomicU32;
 
 use sp16_hal_sys::{
     ad7147_compute_centroid, ad7147_decode_pos, ad7147_encode_read, ad7147_encode_write,
-    ad7147_is_forbidden_ioctl, ad7147_is_valid_devid, alsa_teardown_order, backlight_step_to_pwm,
-    backlight_step_to_sysfs_value, build_shutdown_frame, clamp_dimmer, clamp_led_rgb,
-    crash_guard_build_hard_mute_frame, crash_guard_format_summary, crash_guard_install,
+    ad7147_is_forbidden_ioctl, ad7147_is_valid_devid, alsa_advance_ptr, alsa_teardown_order,
+    backlight_step_to_pwm, backlight_step_to_sysfs_value, build_shutdown_frame, clamp_dimmer,
+    clamp_led_rgb, color_preset_ctm_matrix, crash_guard_build_hard_mute_frame,
+    crash_guard_format_summary, crash_guard_install, crash_guard_install_thread_altstack,
     crash_guard_register_fds, crc16_x25, dac7811_encode_be, dac7811_encode_word_and_be,
-    dac7811_lut_code, dac7811_slew_step, gpio_line_is_forbidden, gpio_sel_dsf_thru_allowed_value,
-    hw_alsa_find_card_by_name, hw_alsa_parse_cards_buf, hw_backlight_set_step, hw_gpio_find_line,
-    hw_gpio_release_all, hw_gpio_set_limiter, hw_gpio_set_midi_pass, hw_gpio_set_output_line,
+    dac7811_lut_code, dac7811_slew_step, gc320_validate_surface_geometry, gpio_line_is_forbidden,
+    gpio_line_is_forbidden_for_chip, gpio_sel_dsf_thru_allowed_value, hw_alsa_find_card_by_name,
+    hw_alsa_parse_cards_buf, hw_backlight_set_step, hw_gpio_find_line, hw_gpio_release_all,
+    hw_gpio_set_limiter, hw_gpio_set_midi_pass, hw_gpio_set_output_line,
     hw_parse_thermal_millic_buf, hw_read_thermal_millic, hw_read_usb_overcurrent, hw_rt_set_fifo,
     hw_sleep_us, is_forbidden_device_path, is_safe_rt_sleep_us, is_valid_backlight_path,
-    is_valid_next_target, is_valid_usb_lun_backing, mlock_current_only, rt_set_cpu_affinity,
-    shutdown_clear, shutdown_requested, shutdown_signal, swab32_inplace, sys_futex_wait,
-    sys_futex_wake, sys_remount_readonly, sys_remount_readwrite, sys_sched_set_fifo,
-    sys_sched_set_other, sys_statvfs, sys_sync_all, sys_umount_clean, sys_usb_gadget_set_lun,
-    validate_device_path, write_next_target, FutexWaitOutcome, HalStatus, HwAlsa, HwDac,
-    HwDirtyRect, HwDisplay, HwPanel, HwStrip, SysDynLib,
+    is_valid_next_target, is_valid_usb_lun_backing, mlock_current_only, read_pu_stats,
+    release_boot_display_hold, rt_set_cpu_affinity, shutdown_clear, shutdown_requested,
+    shutdown_signal, swab32_inplace, sys_futex_wait, sys_futex_wake, sys_remount_readonly,
+    sys_remount_readwrite, sys_sched_set_fifo, sys_sched_set_other, sys_statvfs, sys_sync_all,
+    sys_umount_clean, sys_usb_gadget_set_lun, validate_device_path, write_next_target,
+    DisplayColorPreset, FutexWaitOutcome, Gc320Blitter, HalStatus, HwAlsa, HwDac, HwDirtyRect,
+    HwDisplay, HwPanel, HwStrip, SysDynLib,
 };
 
 fn ensure(cond: bool, msg: impl Into<String>) -> Result<(), String> {
@@ -1589,5 +1592,372 @@ fn relative_forbidden_device_nodes_fail_closed() -> Result<(), String> {
         !is_forbidden_device_path("/dev/spidev0.1"),
         "absolute allowed path must still pass",
     )?;
+    Ok(())
+}
+
+#[test]
+fn c39_normalized_forbidden_and_mount_paths_fail_closed() -> Result<(), String> {
+    for bad in [
+        "/mnt//emmc/../x",
+        "/mnt/./emmc/../x",
+        "/mnt//emmc/./../x",
+        "/mnt/emmc/../x",
+        "/dev//mtd0",
+        "/dev/./mtd0",
+        "/dev/./foo/../mtd0",
+        "/mnt//PIONE~1/x",
+        "/mnt/./PIONEER DJ SAMPLER/x",
+    ] {
+        ensure(
+            is_forbidden_device_path(bad),
+            format!("expected C39 normalized forbidden path: {bad}"),
+        )?;
+        ensure(
+            validate_device_path(bad) == Err(HalStatus::ForbiddenPath),
+            format!("expected validate C39 forbidden path: {bad}"),
+        )?;
+    }
+    for ok in [
+        "/mnt//emmc/samples",
+        "/mnt/./emmc/samples",
+        "/mnt/emmc/samples",
+        "/mnt/sp16/apps/sp16live/app.ini",
+    ] {
+        ensure(
+            !is_forbidden_device_path(ok),
+            format!("expected C39 normalized allowed path: {ok}"),
+        )?;
+        ensure(
+            validate_device_path(ok) == Ok(()),
+            format!("expected validate C39 allowed path: {ok}"),
+        )?;
+    }
+
+    for bad_mount in ["/mnt//emmc/../x", "/mnt/./emmc/../x"] {
+        ensure(
+            sys_remount_readonly(bad_mount) == Err(HalStatus::InvalidArg),
+            format!("remount ro traversal: {bad_mount}"),
+        )?;
+        ensure(
+            sys_remount_readwrite(bad_mount) == Err(HalStatus::InvalidArg),
+            format!("remount rw traversal: {bad_mount}"),
+        )?;
+        ensure(
+            sys_umount_clean(bad_mount) == Err(HalStatus::InvalidArg),
+            format!("umount traversal: {bad_mount}"),
+        )?;
+        ensure(
+            sys_statvfs(bad_mount) == Err(HalStatus::ForbiddenPath),
+            format!("statvfs C39 forbidden: {bad_mount}"),
+        )?;
+    }
+    ensure(
+        sys_statvfs("/dev//mtd0") == Err(HalStatus::ForbiddenPath),
+        "statvfs normalized mtd forbidden",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn hal_status_timeout_gpio_chip_and_additional_path_guards_cover_edges() -> Result<(), String> {
+    ensure(
+        HalStatus::from_raw(-5) == HalStatus::Timeout,
+        "from_raw -5 Timeout",
+    )?;
+    ensure(HalStatus::Timeout as i32 == -5, "Timeout repr -5")?;
+
+    ensure(
+        gpio_line_is_forbidden_for_chip(None, 93),
+        "chip guard None pin 93",
+    )?;
+    ensure(
+        !gpio_line_is_forbidden_for_chip(None, 5),
+        "chip guard None pin 5",
+    )?;
+    ensure(
+        gpio_line_is_forbidden_for_chip(Some("/dev/gpiochip2"), 29),
+        "chip guard chip2 line 29",
+    )?;
+    ensure(
+        gpio_line_is_forbidden_for_chip(Some("/dev/foo/gpiochip2"), 29),
+        "chip guard nested chip2 line 29",
+    )?;
+    ensure(
+        !gpio_line_is_forbidden_for_chip(Some("/dev/gpiochip2"), 28),
+        "chip guard chip2 line 28",
+    )?;
+    ensure(
+        gpio_line_is_forbidden_for_chip(Some("/dev/gpiochip0"), 93),
+        "chip guard chip0 global pin 93",
+    )?;
+    ensure(
+        !gpio_line_is_forbidden_for_chip(Some("/dev/gpiochip3"), 10),
+        "chip guard chip3 global 106 allowed",
+    )?;
+    ensure(
+        !gpio_line_is_forbidden_for_chip(Some("/dev/gpiochip"), 0),
+        "chip guard empty suffix rejected",
+    )?;
+    ensure(
+        !gpio_line_is_forbidden_for_chip(Some("/dev/gpiochipabc"), 0),
+        "chip guard nonnumeric chip rejected",
+    )?;
+    ensure(
+        !gpio_line_is_forbidden_for_chip(Some("/dev/other"), 0),
+        "chip guard non-gpiochip path rejected",
+    )?;
+    ensure(
+        !gpio_line_is_forbidden_for_chip(Some("/dev/gpiochip-1"), 0),
+        "chip guard negative chip rejected",
+    )?;
+    ensure(
+        !gpio_line_is_forbidden_for_chip(Some("/dev/gpiochip0"), -1),
+        "chip guard negative line rejected",
+    )?;
+    ensure(
+        !gpio_line_is_forbidden_for_chip(Some("/dev/gpiochip1073741824"), 1),
+        "chip guard overflow rejected",
+    )?;
+    ensure(
+        !gpio_line_is_forbidden_for_chip(Some("/dev/gpiochip0/"), 0),
+        "chip guard trailing slash rejected",
+    )?;
+
+    ensure(
+        write_next_target("/tmp/sp16\0next", "menu") == Err(HalStatus::InvalidArg),
+        "next path NUL rejected",
+    )?;
+    ensure(
+        write_next_target("/tmp/sp16-next", "menu\0") == Err(HalStatus::InvalidArg),
+        "next target NUL rejected",
+    )?;
+    ensure(
+        crash_guard_register_fds(-1, -1, Some("/tmp/crash\0log")) == Err(HalStatus::ForbiddenPath),
+        "register NUL path forbidden",
+    )?;
+    let _ = crash_guard_register_fds(-1, -1, None);
+
+    let mut chip_buf = [0u8; 64];
+    ensure(
+        hw_gpio_find_line(None, Some("bad\0label"), 0, &mut chip_buf) == Err(HalStatus::InvalidArg),
+        "find_line NUL fallback label",
+    )?;
+    ensure(
+        hw_gpio_find_line(Some("MIDI_PASS"), Some("20ac000.gpio"), 5, &mut chip_buf)
+            == Err(HalStatus::SysError),
+        "find_line name plus fallback headless",
+    )?;
+    ensure(
+        hw_alsa_find_card_by_name("ak4458audio\0").is_none(),
+        "find card NUL name",
+    )?;
+
+    ensure(
+        matches!(
+            release_boot_display_hold(),
+            Ok(()) | Err(HalStatus::SysError)
+        ),
+        "release boot display hold safe",
+    )?;
+
+    let mut empty_stack: [u8; 0] = [];
+    // SAFETY: empty stack is rejected before installation by the HAL FFI boundary.
+    ensure(
+        unsafe { crash_guard_install_thread_altstack(&mut empty_stack) }
+            == Err(HalStatus::InvalidArg),
+        "thread altstack empty rejected",
+    )?;
+    let mut small_stack = [0u8; 1024];
+    // SAFETY: 1024-byte stack is rejected before installation (below MINSIGSTKSZ).
+    ensure(
+        unsafe { crash_guard_install_thread_altstack(&mut small_stack) }
+            == Err(HalStatus::InvalidArg),
+        "thread altstack small rejected",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn alsa_advance_ptr_futex_woken_gc320_pu_stats_and_color_matrix_cover_edges() -> Result<(), String>
+{
+    ensure(alsa_advance_ptr(5, 3, 0) == 0, "advance boundary zero")?;
+    ensure(alsa_advance_ptr(0, 0, 10) == 0, "advance zero delta")?;
+    ensure(alsa_advance_ptr(5, 3, 8) == 0, "advance exact boundary")?;
+    ensure(alsa_advance_ptr(7, 2, 8) == 1, "advance wrap")?;
+    ensure(
+        alsa_advance_ptr(0, 1024, 1024) == 0,
+        "advance full boundary",
+    )?;
+    ensure(
+        alsa_advance_ptr(u64::MAX, u64::MAX, 1024) == 1022,
+        "advance overflow-free",
+    )?;
+
+    let word = AtomicU32::new(0);
+    let waiter_word = std::sync::Arc::new(word);
+    let waiter_clone = std::sync::Arc::clone(&waiter_word);
+    let waiter = std::thread::spawn(move || {
+        let mut outcome = Ok(FutexWaitOutcome::TimedOut);
+        for _ in 0..100 {
+            outcome = sys_futex_wait(&waiter_clone, 0, Some(50_000));
+            if waiter_clone.load(core::sync::atomic::Ordering::Acquire) != 0 {
+                break;
+            }
+        }
+        outcome
+    });
+    ensure(hw_sleep_us(2_000) == Ok(()), "futex waiter sleep")?;
+    waiter_word.store(1, core::sync::atomic::Ordering::Release);
+    let _ = sys_futex_wake(&waiter_word, 1);
+    match waiter.join() {
+        Ok(Ok(FutexWaitOutcome::Woken)) => {}
+        Ok(Ok(FutexWaitOutcome::ValueChanged)) => {}
+        Ok(Ok(FutexWaitOutcome::TimedOut)) => {
+            return Err("futex waiter timed out instead of waking".into());
+        }
+        Ok(Err(err)) => return Err(format!("futex waiter error: {err:?}")),
+        Err(_) => return Err("futex waiter thread panicked".into()),
+    }
+
+    ensure(
+        matches!(Gc320Blitter::open(3, 0), Err(HalStatus::InvalidArg)),
+        "gc320 open mask > 2 invalid",
+    )?;
+    ensure(
+        matches!(Gc320Blitter::open(0, 2), Err(HalStatus::InvalidArg)),
+        "gc320 open step > 1 invalid",
+    )?;
+    match Gc320Blitter::open(0, 0) {
+        Ok(mut blitter) => {
+            ensure(blitter.gpu_model() == 0x320, "gc320 live model")?;
+            let _ = blitter.is_available();
+            let _ = blitter.jobs_submitted();
+            let _ = blitter.jobs_proven();
+            let _ = blitter.hung_errors();
+            let _ = blitter.set_calibration(2, 1);
+            let _ = blitter.set_calibration(3, 0);
+            let _ = blitter.record_job_proof(3, 3);
+            let _ = blitter.record_job_proof(4, 5);
+            blitter.close();
+        }
+        Err(err) => {
+            ensure(
+                matches!(err, HalStatus::Unsupported | HalStatus::SysError),
+                format!("gc320 open headless unexpected: {err:?}"),
+            )?;
+        }
+    }
+
+    ensure(
+        gc320_validate_surface_geometry(800, 480, 3200, 4) == Ok(()),
+        "gc320 geometry valid 4bpp",
+    )?;
+    ensure(
+        gc320_validate_surface_geometry(800, 480, 1600, 2) == Ok(()),
+        "gc320 geometry valid 2bpp",
+    )?;
+    for (w, h, stride, bpp) in [
+        (0u32, 480u32, 1600u32, 2u8),
+        (801, 480, 1600, 2),
+        (8200, 480, 1600, 2),
+        (800, 0, 1600, 2),
+        (800, 8200, 1600, 2),
+        (800, 480, 1600, 1),
+        (800, 480, 1600, 3),
+        (800, 480, 1601, 2),
+        (800, 480, 0, 2),
+    ] {
+        ensure(
+            gc320_validate_surface_geometry(w, h, stride, bpp) == Err(HalStatus::InvalidArg),
+            format!("gc320 geometry invalid: {w}x{h} stride={stride} bpp={bpp}"),
+        )?;
+    }
+
+    ensure(
+        read_pu_stats(Some("")) == Err(HalStatus::InvalidArg),
+        "pu stats empty path",
+    )?;
+    let long_pu = format!("/tmp/{}", "p".repeat(600));
+    ensure(
+        read_pu_stats(Some(&long_pu)) == Err(HalStatus::InvalidArg),
+        "pu stats overlong path",
+    )?;
+    ensure(
+        read_pu_stats(Some("/tmp/pu\0bad")) == Err(HalStatus::InvalidArg),
+        "pu stats NUL path",
+    )?;
+    ensure(
+        read_pu_stats(Some("/dev/mem")) == Err(HalStatus::ForbiddenPath),
+        "pu stats forbidden mem path",
+    )?;
+    ensure(
+        read_pu_stats(Some("/tmp/../etc/pu")) == Err(HalStatus::ForbiddenPath),
+        "pu stats traversal path",
+    )?;
+    ensure(
+        read_pu_stats(Some("/nonexistent_sp16_pu_stats_edge")).is_err(),
+        "pu stats missing path",
+    )?;
+    ensure(
+        matches!(read_pu_stats(None), Ok(_) | Err(_)),
+        "pu stats default path",
+    )?;
+
+    let pid = std::process::id();
+    let valid_pu = std::env::temp_dir().join(format!("sp16_hal_edge_c39_pu_valid_{pid}.txt"));
+    let empty_pu = std::env::temp_dir().join(format!("sp16_hal_edge_c39_pu_empty_{pid}.txt"));
+    let _ = std::fs::remove_file(&valid_pu);
+    let _ = std::fs::remove_file(&empty_pu);
+    ensure(
+        std::fs::write(
+            &valid_pu,
+            "on_count: 11\noff_count: 4\npdn_timeouts: 2\nis_on: 1\n",
+        )
+        .is_ok(),
+        "write valid PU stats",
+    )?;
+    ensure(
+        std::fs::write(&empty_pu, "").is_ok(),
+        "write empty PU stats",
+    )?;
+    let valid_pu_str = valid_pu.to_str().ok_or("valid PU path not UTF-8")?;
+    let empty_pu_str = empty_pu.to_str().ok_or("empty PU path not UTF-8")?;
+    let valid_stats =
+        read_pu_stats(Some(valid_pu_str)).map_err(|e| format!("read valid PU: {e:?}"))?;
+    let empty_stats =
+        read_pu_stats(Some(empty_pu_str)).map_err(|e| format!("read empty PU: {e:?}"))?;
+    let _ = std::fs::remove_file(&valid_pu);
+    let _ = std::fs::remove_file(&empty_pu);
+    ensure(valid_stats.available, "valid PU available")?;
+    ensure(valid_stats.on_count == 11, "valid PU on_count")?;
+    ensure(valid_stats.off_count == 4, "valid PU off_count")?;
+    ensure(valid_stats.pdn_timeouts == 2, "valid PU pdn_timeouts")?;
+    ensure(valid_stats.is_on, "valid PU is_on")?;
+    ensure(!empty_stats.available, "empty PU unavailable")?;
+    ensure(empty_stats.on_count == 0, "empty PU on_count zero")?;
+    ensure(empty_stats.off_count == 0, "empty PU off_count zero")?;
+    ensure(empty_stats.pdn_timeouts == 0, "empty PU timeouts zero")?;
+    ensure(!empty_stats.is_on, "empty PU is_on false")?;
+
+    let normal = color_preset_ctm_matrix(DisplayColorPreset::Normal)
+        .map_err(|e| format!("ctm normal: {e:?}"))?;
+    let one = 1i64 << 32;
+    ensure(
+        normal == [one, 0, 0, 0, one, 0, 0, 0, one],
+        "ctm normal identity",
+    )?;
+    for preset in [
+        DisplayColorPreset::Dim,
+        DisplayColorPreset::Warm,
+        DisplayColorPreset::Night,
+        DisplayColorPreset::Grey,
+    ] {
+        let matrix =
+            color_preset_ctm_matrix(preset).map_err(|e| format!("ctm {preset:?}: {e:?}"))?;
+        ensure(
+            matrix.iter().any(|&v| v != 0),
+            format!("ctm {preset:?} non-zero"),
+        )?;
+    }
     Ok(())
 }

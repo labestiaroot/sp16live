@@ -50,6 +50,16 @@ pub const EF_ARM_EABI_VER5: u32 = 0x0500_0000;
 pub const EF_ARM_EABIMASK: u32 = 0xFF00_0000;
 
 const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+
+const DT_NULL: u32 = 0;
+const DT_HASH: u32 = 4;
+const DT_STRTAB: u32 = 5;
+const DT_SYMTAB: u32 = 6;
+const DT_SYMENT: u32 = 11;
+const DT_GNU_HASH: u32 = 0x6FFF_FEF5;
+
+const MAX_DYNAMIC_SCAN_SYMBOLS: usize = 65_536;
 
 const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
@@ -131,6 +141,222 @@ fn read_cstr(table: &[u8], offset: usize) -> Option<&[u8]> {
     let tail = &table[offset..];
     let nul_pos = tail.iter().position(|&b| b == 0)?;
     Some(&tail[..nul_pos])
+}
+
+fn vaddr_to_file_offset(segments: &[(u32, usize, usize)], vaddr: u32) -> Option<usize> {
+    let v = u64::from(vaddr);
+    for &(seg_vaddr, seg_offset, seg_filesz) in segments {
+        let start = u64::from(seg_vaddr);
+        let end = start.checked_add(seg_filesz as u64)?;
+        if v >= start && v < end {
+            let delta = usize::try_from(v - start).ok()?;
+            return seg_offset.checked_add(delta);
+        }
+    }
+    None
+}
+
+fn gnu_hash_symbol_count(
+    bytes: &[u8],
+    gnu_off: usize,
+    max_symbols_fit: usize,
+) -> Result<usize, ClapPreflightError> {
+    let hdr_end = gnu_off
+        .checked_add(16)
+        .ok_or(ClapPreflightError::MalformedSymbolTable)?;
+    if hdr_end > bytes.len() {
+        return Err(ClapPreflightError::MalformedSymbolTable);
+    }
+    let nbuckets =
+        read_u32_le(bytes, gnu_off).ok_or(ClapPreflightError::MalformedSymbolTable)? as usize;
+    let symoffset =
+        read_u32_le(bytes, gnu_off + 4).ok_or(ClapPreflightError::MalformedSymbolTable)? as usize;
+    let bloom_size =
+        read_u32_le(bytes, gnu_off + 8).ok_or(ClapPreflightError::MalformedSymbolTable)? as usize;
+    let bloom_bytes = bloom_size
+        .checked_mul(4)
+        .ok_or(ClapPreflightError::MalformedSymbolTable)?;
+    let buckets_off = hdr_end
+        .checked_add(bloom_bytes)
+        .ok_or(ClapPreflightError::MalformedSymbolTable)?;
+    let buckets_bytes = nbuckets
+        .checked_mul(4)
+        .ok_or(ClapPreflightError::MalformedSymbolTable)?;
+    let chains_off = buckets_off
+        .checked_add(buckets_bytes)
+        .ok_or(ClapPreflightError::MalformedSymbolTable)?;
+    if chains_off > bytes.len() {
+        return Err(ClapPreflightError::MalformedSymbolTable);
+    }
+    let mut max_bucket = 0usize;
+    for idx in 0..nbuckets {
+        let off = idx
+            .checked_mul(4)
+            .and_then(|delta| buckets_off.checked_add(delta))
+            .ok_or(ClapPreflightError::MalformedSymbolTable)?;
+        let bucket =
+            read_u32_le(bytes, off).ok_or(ClapPreflightError::MalformedSymbolTable)? as usize;
+        if bucket > max_bucket {
+            max_bucket = bucket;
+        }
+    }
+    if max_bucket == 0 || max_bucket < symoffset {
+        return Ok(symoffset.min(max_symbols_fit).min(MAX_DYNAMIC_SCAN_SYMBOLS));
+    }
+    let mut chain_index = max_bucket;
+    let mut guard = 0usize;
+    while chain_index < max_symbols_fit && guard < MAX_DYNAMIC_SCAN_SYMBOLS {
+        let rel = chain_index - symoffset;
+        let chain_off = rel
+            .checked_mul(4)
+            .and_then(|delta| chains_off.checked_add(delta))
+            .ok_or(ClapPreflightError::MalformedSymbolTable)?;
+        let value =
+            read_u32_le(bytes, chain_off).ok_or(ClapPreflightError::MalformedSymbolTable)?;
+        chain_index = chain_index
+            .checked_add(1)
+            .ok_or(ClapPreflightError::MalformedSymbolTable)?;
+        guard = guard.saturating_add(1);
+        if (value & 1) != 0 {
+            break;
+        }
+    }
+    Ok(chain_index
+        .min(max_symbols_fit)
+        .min(MAX_DYNAMIC_SCAN_SYMBOLS))
+}
+
+fn scan_pt_dynamic_forbidden_exports(
+    bytes: &[u8],
+    load_segments: &[(u32, usize, usize)],
+    dynamic_range: Option<(usize, usize)>,
+) -> Result<(), ClapPreflightError> {
+    let Some((dyn_off, dyn_size)) = dynamic_range else {
+        return Ok(());
+    };
+    let dyn_end = dyn_off
+        .checked_add(dyn_size)
+        .ok_or(ClapPreflightError::MalformedSymbolTable)?;
+    if dyn_end > bytes.len() {
+        return Err(ClapPreflightError::MalformedSymbolTable);
+    }
+
+    let mut symtab_va: Option<u32> = None;
+    let mut strtab_va: Option<u32> = None;
+    let mut syment_va: Option<u32> = None;
+    let mut hash_va: Option<u32> = None;
+    let mut gnu_hash_va: Option<u32> = None;
+
+    let mut pos = 0usize;
+    while pos.checked_add(8).is_some_and(|end| end <= dyn_size) {
+        let entry_off = dyn_off
+            .checked_add(pos)
+            .ok_or(ClapPreflightError::MalformedSymbolTable)?;
+        let tag = read_u32_le(bytes, entry_off).ok_or(ClapPreflightError::MalformedSymbolTable)?;
+        let val =
+            read_u32_le(bytes, entry_off + 4).ok_or(ClapPreflightError::MalformedSymbolTable)?;
+        pos = pos.saturating_add(8);
+        match tag {
+            DT_NULL => break,
+            DT_SYMTAB => symtab_va = Some(val),
+            DT_STRTAB => strtab_va = Some(val),
+            DT_SYMENT => syment_va = Some(val),
+            DT_HASH => hash_va = Some(val),
+            DT_GNU_HASH => gnu_hash_va = Some(val),
+            _ => {}
+        }
+    }
+
+    let (symtab_va, strtab_va) = match (symtab_va, strtab_va) {
+        (None, None) => return Ok(()),
+        (Some(sym), Some(strtab)) => (sym, strtab),
+        _ => return Err(ClapPreflightError::MalformedSymbolTable),
+    };
+    let syment = match syment_va {
+        Some(entry_size) if (entry_size as usize) >= ELF32_SYM_SIZE => entry_size as usize,
+        Some(_) => return Err(ClapPreflightError::MalformedSymbolTable),
+        None => ELF32_SYM_SIZE,
+    };
+    let sym_off = vaddr_to_file_offset(load_segments, symtab_va)
+        .ok_or(ClapPreflightError::MalformedSymbolTable)?;
+    let str_off = vaddr_to_file_offset(load_segments, strtab_va)
+        .ok_or(ClapPreflightError::MalformedSymbolTable)?;
+    if sym_off >= bytes.len() || str_off >= bytes.len() {
+        return Err(ClapPreflightError::MalformedSymbolTable);
+    }
+    let max_fit = (bytes.len().saturating_sub(sym_off) / syment).min(MAX_DYNAMIC_SCAN_SYMBOLS);
+
+    let exact_count = if let Some(hash_vaddr) = hash_va {
+        let hash_off = vaddr_to_file_offset(load_segments, hash_vaddr)
+            .ok_or(ClapPreflightError::MalformedSymbolTable)?;
+        let nchain_off = hash_off
+            .checked_add(4)
+            .ok_or(ClapPreflightError::MalformedSymbolTable)?;
+        let nchain = read_u32_le(bytes, nchain_off)
+            .ok_or(ClapPreflightError::MalformedSymbolTable)? as usize;
+        Some(nchain.min(max_fit))
+    } else if let Some(gnu_vaddr) = gnu_hash_va {
+        let gnu_off = vaddr_to_file_offset(load_segments, gnu_vaddr)
+            .ok_or(ClapPreflightError::MalformedSymbolTable)?;
+        Some(gnu_hash_symbol_count(bytes, gnu_off, max_fit)?)
+    } else {
+        None
+    };
+    let count = exact_count.unwrap_or(max_fit);
+    let strtab = bytes
+        .get(str_off..)
+        .ok_or(ClapPreflightError::MalformedSymbolTable)?;
+    for sym_idx in 0..count {
+        let entry_off = sym_idx
+            .checked_mul(syment)
+            .and_then(|delta| sym_off.checked_add(delta))
+            .ok_or(ClapPreflightError::MalformedSymbolTable)?;
+        let sym_end = entry_off
+            .checked_add(ELF32_SYM_SIZE)
+            .ok_or(ClapPreflightError::MalformedSymbolTable)?;
+        if sym_end > bytes.len() {
+            if exact_count.is_some() {
+                return Err(ClapPreflightError::MalformedSymbolTable);
+            }
+            break;
+        }
+        let st_name =
+            read_u32_le(bytes, entry_off).ok_or(ClapPreflightError::MalformedSymbolTable)? as usize;
+        let st_value =
+            read_u32_le(bytes, entry_off + 4).ok_or(ClapPreflightError::MalformedSymbolTable)?;
+        let st_info = *bytes
+            .get(entry_off + 12)
+            .ok_or(ClapPreflightError::MalformedSymbolTable)?;
+        let st_shndx =
+            read_u16_le(bytes, entry_off + 14).ok_or(ClapPreflightError::MalformedSymbolTable)?;
+        if exact_count.is_none()
+            && sym_idx > 0
+            && st_name == 0
+            && st_value == 0
+            && st_info == 0
+            && st_shndx == 0
+        {
+            break;
+        }
+        let bind = st_info >> 4;
+        let is_exported = (bind == STB_GLOBAL || bind == STB_WEAK) && st_shndx != SHN_UNDEF;
+        if !is_exported {
+            continue;
+        }
+        match read_cstr(strtab, st_name) {
+            Some(name) => {
+                if FORBIDDEN_EXPORTS.contains(&name) {
+                    return Err(ClapPreflightError::ForbiddenExportSymbol);
+                }
+            }
+            None => {
+                if exact_count.is_some() {
+                    return Err(ClapPreflightError::MalformedSymbolTable);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Pure-Rust zero-`unsafe` **ELF32 `armhf` CLAP Preflight Parser** (`TM-V3-09`).
@@ -216,6 +442,8 @@ pub fn validate_armhf_clap_elf(bytes: &[u8]) -> Result<ElfPreflightInfo, ClapPre
         return Err(ClapPreflightError::MalformedProgramHeaders);
     }
     let mut has_load_segment = false;
+    let mut load_segments: Vec<(u32, usize, usize)> = Vec::new();
+    let mut dynamic_range: Option<(usize, usize)> = None;
     for idx in 0..e_phnum {
         let base = idx
             .checked_mul(e_phentsize)
@@ -224,6 +452,8 @@ pub fn validate_armhf_clap_elf(bytes: &[u8]) -> Result<ElfPreflightInfo, ClapPre
         let p_type = read_u32_le(bytes, base).ok_or(ClapPreflightError::MalformedProgramHeaders)?;
         let p_offset = read_u32_le(bytes, base + 4)
             .ok_or(ClapPreflightError::MalformedProgramHeaders)? as usize;
+        let p_vaddr =
+            read_u32_le(bytes, base + 8).ok_or(ClapPreflightError::MalformedProgramHeaders)?;
         let p_filesz = read_u32_le(bytes, base + 16)
             .ok_or(ClapPreflightError::MalformedProgramHeaders)? as usize;
         let p_memsz = read_u32_le(bytes, base + 20)
@@ -238,12 +468,16 @@ pub fn validate_armhf_clap_elf(bytes: &[u8]) -> Result<ElfPreflightInfo, ClapPre
             if p_memsz < p_filesz {
                 return Err(ClapPreflightError::MalformedProgramHeaders);
             }
+            load_segments.push((p_vaddr, p_offset, p_filesz));
             has_load_segment = true;
+        } else if p_type == PT_DYNAMIC && dynamic_range.is_none() {
+            dynamic_range = Some((p_offset, p_filesz));
         }
     }
     if !has_load_segment {
         return Err(ClapPreflightError::MalformedProgramHeaders);
     }
+    scan_pt_dynamic_forbidden_exports(bytes, &load_segments, dynamic_range)?;
 
     if e_shoff == 0 || e_shnum == 0 || e_shentsize < ELF32_SHDR_SIZE {
         return Err(ClapPreflightError::MalformedSectionTable);
@@ -2452,5 +2686,748 @@ mod convergence_c19_clap_tests {
         assert_eq!(full_ledger.immortal_handle_count(), 1);
         assert_eq!(full_ledger.total_charged_bytes(), CLAP_POOL_MAX_BYTES);
         assert_eq!(full_budget.used(BudgetPool::Clap), CLAP_POOL_MAX_BYTES);
+    }
+
+    fn build_spoofed_dynamic_elf(dynamic_exports: &[&str]) -> Vec<u8> {
+        let mut elf = build_test_clap_elf(
+            ELF_CLASS_32,
+            ET_DYN,
+            EM_ARM,
+            EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_HARD,
+            &["clap_entry"],
+        );
+
+        let mut dynstr = vec![0u8];
+        let mut name_offsets = Vec::with_capacity(dynamic_exports.len());
+        for sym in dynamic_exports {
+            name_offsets.push(dynstr.len() as u32);
+            dynstr.extend_from_slice(sym.as_bytes());
+            dynstr.push(0);
+        }
+        while dynstr.len() % 4 != 0 {
+            dynstr.push(0);
+        }
+
+        let mut dynsym = vec![0u8; ELF32_SYM_SIZE];
+        for (idx, &name_off) in name_offsets.iter().enumerate() {
+            let mut entry = [0u8; ELF32_SYM_SIZE];
+            entry[0..4].copy_from_slice(&name_off.to_le_bytes());
+            entry[4..8].copy_from_slice(&(0x2000u32.wrapping_add((idx as u32) * 16)).to_le_bytes());
+            entry[8..12].copy_from_slice(&64u32.to_le_bytes());
+            entry[12] = (STB_GLOBAL << 4) | 1;
+            entry[14..16].copy_from_slice(&1u16.to_le_bytes());
+            dynsym.extend_from_slice(&entry);
+        }
+
+        let sym_count = dynamic_exports.len().saturating_add(1) as u32;
+        let mut hash = Vec::new();
+        hash.extend_from_slice(&1u32.to_le_bytes());
+        hash.extend_from_slice(&sym_count.to_le_bytes());
+        hash.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..sym_count {
+            hash.extend_from_slice(&0u32.to_le_bytes());
+        }
+
+        let dynstr_off = elf.len();
+        elf.extend_from_slice(&dynstr);
+        let dynsym_off = elf.len();
+        elf.extend_from_slice(&dynsym);
+        let hash_off = elf.len();
+        elf.extend_from_slice(&hash);
+        let dynamic_off = elf.len();
+        for (tag, val) in [
+            (DT_HASH, hash_off as u32),
+            (DT_STRTAB, dynstr_off as u32),
+            (DT_SYMTAB, dynsym_off as u32),
+            (DT_SYMENT, ELF32_SYM_SIZE as u32),
+            (DT_NULL, 0),
+        ] {
+            elf.extend_from_slice(&tag.to_le_bytes());
+            elf.extend_from_slice(&val.to_le_bytes());
+        }
+        let dynamic_size = 5 * 8usize;
+        let phdr_off = elf.len();
+        let final_len = phdr_off + 2 * ELF32_PHDR_SIZE;
+
+        let mut load = [0u8; ELF32_PHDR_SIZE];
+        load[0..4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        load[4..8].copy_from_slice(&0u32.to_le_bytes());
+        load[8..12].copy_from_slice(&0u32.to_le_bytes());
+        load[12..16].copy_from_slice(&0u32.to_le_bytes());
+        load[16..20].copy_from_slice(&(final_len as u32).to_le_bytes());
+        load[20..24].copy_from_slice(&(final_len as u32).to_le_bytes());
+        load[24..28].copy_from_slice(&5u32.to_le_bytes());
+        load[28..32].copy_from_slice(&0x1000u32.to_le_bytes());
+        elf.extend_from_slice(&load);
+
+        let mut dynp = [0u8; ELF32_PHDR_SIZE];
+        dynp[0..4].copy_from_slice(&PT_DYNAMIC.to_le_bytes());
+        dynp[4..8].copy_from_slice(&(dynamic_off as u32).to_le_bytes());
+        dynp[8..12].copy_from_slice(&(dynamic_off as u32).to_le_bytes());
+        dynp[12..16].copy_from_slice(&(dynamic_off as u32).to_le_bytes());
+        dynp[16..20].copy_from_slice(&(dynamic_size as u32).to_le_bytes());
+        dynp[20..24].copy_from_slice(&(dynamic_size as u32).to_le_bytes());
+        dynp[24..28].copy_from_slice(&6u32.to_le_bytes());
+        dynp[28..32].copy_from_slice(&4u32.to_le_bytes());
+        elf.extend_from_slice(&dynp);
+
+        if elf.len() >= 52 {
+            elf[28..32].copy_from_slice(&(phdr_off as u32).to_le_bytes());
+            elf[44..46].copy_from_slice(&2u16.to_le_bytes());
+        }
+        elf
+    }
+
+    #[test]
+    fn validate_rejects_forbidden_export_hidden_from_sections_via_pt_dynamic() {
+        let clean = build_spoofed_dynamic_elf(&["clap_entry"]);
+        assert!(validate_armhf_clap_elf(&clean).is_ok());
+
+        for forbidden in ["malloc", "dlopen"] {
+            let spoofed = build_spoofed_dynamic_elf(&["clap_entry", forbidden]);
+            assert_eq!(
+                validate_armhf_clap_elf(&spoofed),
+                Err(ClapPreflightError::ForbiddenExportSymbol)
+            );
+        }
+    }
+
+    #[derive(Copy, Clone)]
+    struct DynamicRegionLayout {
+        dynstr_off: usize,
+        dynsym_off: usize,
+        hash_off: usize,
+        gnu_hash_off: usize,
+        dynamic_off: usize,
+    }
+
+    struct BuiltDynamicElf {
+        bytes: Vec<u8>,
+        layout: DynamicRegionLayout,
+        dynamic_entry_count: usize,
+        dynamic_phdr_off: usize,
+    }
+
+    impl BuiltDynamicElf {
+        fn entry_value_offset(&self, idx: usize) -> Option<usize> {
+            if idx >= self.dynamic_entry_count {
+                return None;
+            }
+            Some(self.layout.dynamic_off + idx * 8 + 4)
+        }
+
+        fn patch_entry_value(&mut self, idx: usize, value: u32) {
+            if let Some(off) = self.entry_value_offset(idx) {
+                if let Some(slot) = self.bytes.get_mut(off..off + 4) {
+                    slot.copy_from_slice(&value.to_le_bytes());
+                }
+            }
+        }
+
+        fn patch_dynamic_filesz(&mut self, filesz: u32) {
+            let off = self.dynamic_phdr_off + 16;
+            if let Some(slot) = self.bytes.get_mut(off..off + 4) {
+                slot.copy_from_slice(&filesz.to_le_bytes());
+            }
+        }
+    }
+
+    fn pack_dynstr(names: &[&[u8]]) -> (Vec<u8>, Vec<u32>) {
+        let mut table = vec![0u8];
+        let mut offsets = Vec::with_capacity(names.len());
+        for name in names {
+            offsets.push(table.len() as u32);
+            table.extend_from_slice(name);
+            table.push(0);
+        }
+        (table, offsets)
+    }
+
+    fn encode_symbol(name_off: u32, value: u32, bind: u8, shndx: u16) -> [u8; ELF32_SYM_SIZE] {
+        let mut entry = [0u8; ELF32_SYM_SIZE];
+        entry[0..4].copy_from_slice(&name_off.to_le_bytes());
+        entry[4..8].copy_from_slice(&value.to_le_bytes());
+        entry[8..12].copy_from_slice(&64u32.to_le_bytes());
+        entry[12] = (bind << 4) | 1;
+        entry[14..16].copy_from_slice(&shndx.to_le_bytes());
+        entry
+    }
+
+    fn standard_dynsym(name_offsets: &[u32]) -> Vec<u8> {
+        let mut dynsym = vec![0u8; ELF32_SYM_SIZE];
+        for (idx, &name_off) in name_offsets.iter().enumerate() {
+            let value = 0x2000u32.wrapping_add((idx as u32) * 16);
+            dynsym.extend_from_slice(&encode_symbol(name_off, value, STB_GLOBAL, 1));
+        }
+        dynsym
+    }
+
+    fn build_export_tables(names: &[&[u8]]) -> (Vec<u8>, Vec<u8>) {
+        let (dynstr, offsets) = pack_dynstr(names);
+        (dynstr, standard_dynsym(&offsets))
+    }
+
+    fn build_sysv_hash(nchain: u32) -> Vec<u8> {
+        let mut hash = Vec::new();
+        hash.extend_from_slice(&1u32.to_le_bytes());
+        hash.extend_from_slice(&nchain.to_le_bytes());
+        hash.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..nchain {
+            hash.extend_from_slice(&0u32.to_le_bytes());
+        }
+        hash
+    }
+
+    fn build_gnu_hash(
+        nbuckets: u32,
+        symoffset: u32,
+        bloom_size: u32,
+        buckets: &[u32],
+        chains: &[u32],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&nbuckets.to_le_bytes());
+        out.extend_from_slice(&symoffset.to_le_bytes());
+        out.extend_from_slice(&bloom_size.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..bloom_size {
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+        for &bucket in buckets {
+            out.extend_from_slice(&bucket.to_le_bytes());
+        }
+        for &chain in chains {
+            out.extend_from_slice(&chain.to_le_bytes());
+        }
+        out
+    }
+
+    fn build_dynamic_elf(
+        dynstr: &[u8],
+        dynsym: &[u8],
+        hash: Option<&[u8]>,
+        gnu_hash: Option<&[u8]>,
+        entries_for: impl FnOnce(&DynamicRegionLayout) -> Vec<(u32, u32)>,
+    ) -> BuiltDynamicElf {
+        let mut elf = build_test_clap_elf(
+            ELF_CLASS_32,
+            ET_DYN,
+            EM_ARM,
+            EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_HARD,
+            &["clap_entry"],
+        );
+        let dynstr_off = elf.len();
+        let dynsym_off = dynstr_off + dynstr.len();
+        let hash_off = dynsym_off + dynsym.len();
+        let gnu_hash_off = hash_off + hash.map_or(0, <[u8]>::len);
+        let dynamic_off = gnu_hash_off + gnu_hash.map_or(0, |g| g.len());
+        let layout = DynamicRegionLayout {
+            dynstr_off,
+            dynsym_off,
+            hash_off,
+            gnu_hash_off,
+            dynamic_off,
+        };
+        let entries = entries_for(&layout);
+        elf.extend_from_slice(dynstr);
+        elf.extend_from_slice(dynsym);
+        if let Some(bytes) = hash {
+            elf.extend_from_slice(bytes);
+        }
+        if let Some(bytes) = gnu_hash {
+            elf.extend_from_slice(bytes);
+        }
+        for &(tag, value) in &entries {
+            elf.extend_from_slice(&tag.to_le_bytes());
+            elf.extend_from_slice(&value.to_le_bytes());
+        }
+        let dynamic_size = entries.len() * 8;
+        let phdr_off = elf.len();
+        let dynamic_phdr_off = phdr_off + ELF32_PHDR_SIZE;
+        let final_len = phdr_off + 2 * ELF32_PHDR_SIZE;
+
+        let mut load = [0u8; ELF32_PHDR_SIZE];
+        load[0..4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        load[4..8].copy_from_slice(&0u32.to_le_bytes());
+        load[8..12].copy_from_slice(&0u32.to_le_bytes());
+        load[12..16].copy_from_slice(&0u32.to_le_bytes());
+        load[16..20].copy_from_slice(&(final_len as u32).to_le_bytes());
+        load[20..24].copy_from_slice(&(final_len as u32).to_le_bytes());
+        load[24..28].copy_from_slice(&5u32.to_le_bytes());
+        load[28..32].copy_from_slice(&0x1000u32.to_le_bytes());
+        elf.extend_from_slice(&load);
+
+        let mut dynp = [0u8; ELF32_PHDR_SIZE];
+        dynp[0..4].copy_from_slice(&PT_DYNAMIC.to_le_bytes());
+        dynp[4..8].copy_from_slice(&(dynamic_off as u32).to_le_bytes());
+        dynp[8..12].copy_from_slice(&(dynamic_off as u32).to_le_bytes());
+        dynp[12..16].copy_from_slice(&(dynamic_off as u32).to_le_bytes());
+        dynp[16..20].copy_from_slice(&(dynamic_size as u32).to_le_bytes());
+        dynp[20..24].copy_from_slice(&(dynamic_size as u32).to_le_bytes());
+        dynp[24..28].copy_from_slice(&6u32.to_le_bytes());
+        dynp[28..32].copy_from_slice(&4u32.to_le_bytes());
+        elf.extend_from_slice(&dynp);
+
+        elf[28..32].copy_from_slice(&(phdr_off as u32).to_le_bytes());
+        elf[44..46].copy_from_slice(&2u16.to_le_bytes());
+        BuiltDynamicElf {
+            bytes: elf,
+            layout,
+            dynamic_entry_count: entries.len(),
+            dynamic_phdr_off,
+        }
+    }
+
+    #[test]
+    fn read_cstr_and_vaddr_helpers_cover_boundaries_and_overflow() {
+        let invalid = [b'a', 0xFF, 0u8, b'b'];
+        assert_eq!(read_cstr(&invalid, 0), Some(&invalid[0..2]));
+        assert_eq!(read_cstr(&invalid, 4), None);
+        assert_eq!(read_cstr(b"unterminated", 0), None);
+
+        let segments = [(0x1000u32, 0x40usize, 0x20usize)];
+        assert_eq!(vaddr_to_file_offset(&segments, 0x1008), Some(0x48));
+        assert_eq!(vaddr_to_file_offset(&segments, 0x0FFF), None);
+        assert_eq!(vaddr_to_file_offset(&segments, 0x1020), None);
+        assert_eq!(vaddr_to_file_offset(&[(u32::MAX, 0, usize::MAX)], 0), None);
+        assert_eq!(vaddr_to_file_offset(&[(0, usize::MAX, 2)], 1), None);
+    }
+
+    #[test]
+    fn gnu_hash_symbol_count_handles_empty_multi_chain_and_malformed() {
+        let multi = build_gnu_hash(3, 1, 1, &[0, 2, 1], &[1, 1]);
+        assert_eq!(gnu_hash_symbol_count(&multi, 0, 8), Ok(3));
+
+        let empty = build_gnu_hash(2, 2, 0, &[0, 0], &[]);
+        assert_eq!(gnu_hash_symbol_count(&empty, 0, 8), Ok(2));
+
+        let below_symoffset = build_gnu_hash(1, 3, 0, &[1], &[]);
+        assert_eq!(gnu_hash_symbol_count(&below_symoffset, 0, 8), Ok(3));
+
+        let beyond_fit = build_gnu_hash(1, 1, 0, &[5], &[1]);
+        assert_eq!(gnu_hash_symbol_count(&beyond_fit, 0, 4), Ok(4));
+
+        let truncated_header = build_gnu_hash(1, 1, 0, &[1], &[1]);
+        assert_eq!(
+            gnu_hash_symbol_count(&truncated_header[..8], 0, 8),
+            Err(ClapPreflightError::MalformedSymbolTable)
+        );
+
+        let overflow_buckets = build_gnu_hash(100, 1, 0, &[], &[]);
+        assert_eq!(
+            gnu_hash_symbol_count(&overflow_buckets, 0, 8),
+            Err(ClapPreflightError::MalformedSymbolTable)
+        );
+
+        let truncated_chain = build_gnu_hash(1, 1, 0, &[1], &[]);
+        assert_eq!(
+            gnu_hash_symbol_count(&truncated_chain, 0, 4),
+            Err(ClapPreflightError::MalformedSymbolTable)
+        );
+    }
+
+    #[test]
+    fn pt_dynamic_dt_hash_skips_non_exports_and_rejects_weak_forbidden() {
+        let (dynstr, offsets) = pack_dynstr(&[b"clap_entry", b"malloc"]);
+        let entry_off = offsets[0];
+        let malloc_off = offsets[1];
+        let mut dynsym = vec![0u8; ELF32_SYM_SIZE];
+        dynsym.extend_from_slice(&encode_symbol(entry_off, 0x2000, STB_GLOBAL, 1));
+        dynsym.extend_from_slice(&encode_symbol(malloc_off, 0x2010, 0, 1));
+        dynsym.extend_from_slice(&encode_symbol(malloc_off, 0x2020, STB_GLOBAL, SHN_UNDEF));
+        let hash = build_sysv_hash(4);
+        let clean = build_dynamic_elf(&dynstr, &dynsym, Some(&hash), None, |l| {
+            vec![
+                (DT_SYMTAB, l.dynsym_off as u32),
+                (DT_STRTAB, l.dynstr_off as u32),
+                (DT_HASH, l.hash_off as u32),
+                (DT_SYMENT, ELF32_SYM_SIZE as u32),
+                (0x1234_5678, 0),
+                (DT_NULL, 0),
+                (DT_SYMENT, 8),
+            ]
+        });
+        assert!(validate_armhf_clap_elf(&clean.bytes).is_ok());
+
+        let mut weak_dynsym = vec![0u8; ELF32_SYM_SIZE];
+        weak_dynsym.extend_from_slice(&encode_symbol(entry_off, 0x2000, STB_GLOBAL, 1));
+        weak_dynsym.extend_from_slice(&encode_symbol(malloc_off, 0x2010, STB_WEAK, 1));
+        let weak_hash = build_sysv_hash(3);
+        let weak = build_dynamic_elf(&dynstr, &weak_dynsym, Some(&weak_hash), None, |l| {
+            vec![
+                (DT_SYMTAB, l.dynsym_off as u32),
+                (DT_STRTAB, l.dynstr_off as u32),
+                (DT_HASH, l.hash_off as u32),
+                (DT_NULL, 0),
+            ]
+        });
+        assert_eq!(
+            validate_armhf_clap_elf(&weak.bytes),
+            Err(ClapPreflightError::ForbiddenExportSymbol)
+        );
+    }
+
+    #[test]
+    fn pt_dynamic_dt_gnu_hash_covers_clean_forbidden_empty_and_multi_chain() {
+        let (dynstr, dynsym) = build_export_tables(&[b"clap_entry"]);
+        let gnu = build_gnu_hash(1, 1, 0, &[1], &[1]);
+        let clean = build_dynamic_elf(&dynstr, &dynsym, None, Some(&gnu), |l| {
+            vec![
+                (DT_SYMTAB, l.dynsym_off as u32),
+                (DT_STRTAB, l.dynstr_off as u32),
+                (DT_GNU_HASH, l.gnu_hash_off as u32),
+                (DT_NULL, 0),
+            ]
+        });
+        assert!(validate_armhf_clap_elf(&clean.bytes).is_ok());
+
+        let (forbidden_str, forbidden_sym) = build_export_tables(&[b"clap_entry", b"dlopen"]);
+        let gnu_forbidden = build_gnu_hash(1, 1, 0, &[1], &[0, 1]);
+        let forbidden = build_dynamic_elf(
+            &forbidden_str,
+            &forbidden_sym,
+            None,
+            Some(&gnu_forbidden),
+            |l| {
+                vec![
+                    (DT_SYMTAB, l.dynsym_off as u32),
+                    (DT_STRTAB, l.dynstr_off as u32),
+                    (DT_GNU_HASH, l.gnu_hash_off as u32),
+                    (DT_NULL, 0),
+                ]
+            },
+        );
+        assert_eq!(
+            validate_armhf_clap_elf(&forbidden.bytes),
+            Err(ClapPreflightError::ForbiddenExportSymbol)
+        );
+
+        let empty_gnu = build_gnu_hash(2, 1, 0, &[0, 0], &[]);
+        let empty_buckets = build_dynamic_elf(&dynstr, &dynsym, None, Some(&empty_gnu), |l| {
+            vec![
+                (DT_SYMTAB, l.dynsym_off as u32),
+                (DT_STRTAB, l.dynstr_off as u32),
+                (DT_GNU_HASH, l.gnu_hash_off as u32),
+                (DT_NULL, 0),
+            ]
+        });
+        assert!(validate_armhf_clap_elf(&empty_buckets.bytes).is_ok());
+
+        let (multi_str, multi_sym) = build_export_tables(&[b"clap_entry", b"helper"]);
+        let multi_gnu = build_gnu_hash(3, 1, 0, &[0, 2, 1], &[1, 1]);
+        let multi_clean = build_dynamic_elf(&multi_str, &multi_sym, None, Some(&multi_gnu), |l| {
+            vec![
+                (DT_SYMTAB, l.dynsym_off as u32),
+                (DT_STRTAB, l.dynstr_off as u32),
+                (DT_GNU_HASH, l.gnu_hash_off as u32),
+                (DT_NULL, 0),
+            ]
+        });
+        assert!(validate_armhf_clap_elf(&multi_clean.bytes).is_ok());
+
+        let (multi_forbid_str, multi_forbid_sym) = build_export_tables(&[b"clap_entry", b"calloc"]);
+        let multi_forbidden = build_dynamic_elf(
+            &multi_forbid_str,
+            &multi_forbid_sym,
+            None,
+            Some(&multi_gnu),
+            |l| {
+                vec![
+                    (DT_SYMTAB, l.dynsym_off as u32),
+                    (DT_STRTAB, l.dynstr_off as u32),
+                    (DT_GNU_HASH, l.gnu_hash_off as u32),
+                    (DT_NULL, 0),
+                ]
+            },
+        );
+        assert_eq!(
+            validate_armhf_clap_elf(&multi_forbidden.bytes),
+            Err(ClapPreflightError::ForbiddenExportSymbol)
+        );
+    }
+
+    #[test]
+    fn pt_dynamic_without_hashes_uses_bounded_scan_fallback_and_syment_stride() {
+        let (dynstr, mut dynsym) = build_export_tables(&[b"clap_entry"]);
+        dynsym.extend_from_slice(&[0u8; ELF32_SYM_SIZE]);
+        let fallback_clean = build_dynamic_elf(&dynstr, &dynsym, None, None, |l| {
+            vec![
+                (DT_SYMTAB, l.dynsym_off as u32),
+                (DT_STRTAB, l.dynstr_off as u32),
+                (DT_NULL, 0),
+            ]
+        });
+        assert!(validate_armhf_clap_elf(&fallback_clean.bytes).is_ok());
+
+        let (forbid_str, forbid_sym) = build_export_tables(&[b"clap_entry", b"malloc"]);
+        let fallback_forbidden = build_dynamic_elf(&forbid_str, &forbid_sym, None, None, |l| {
+            vec![
+                (DT_SYMTAB, l.dynsym_off as u32),
+                (DT_STRTAB, l.dynstr_off as u32),
+                (DT_NULL, 0),
+            ]
+        });
+        assert_eq!(
+            validate_armhf_clap_elf(&fallback_forbidden.bytes),
+            Err(ClapPreflightError::ForbiddenExportSymbol)
+        );
+
+        let (bad_name_str, offsets) = pack_dynstr(&[b"clap_entry"]);
+        let mut bad_name_sym = vec![0u8; ELF32_SYM_SIZE];
+        bad_name_sym.extend_from_slice(&encode_symbol(offsets[0], 0x2000, STB_GLOBAL, 1));
+        bad_name_sym.extend_from_slice(&encode_symbol(0xFFFF, 0x2020, STB_GLOBAL, 1));
+        bad_name_sym.extend_from_slice(&[0u8; ELF32_SYM_SIZE]);
+        let ignored_bad_name = build_dynamic_elf(&bad_name_str, &bad_name_sym, None, None, |l| {
+            vec![
+                (DT_SYMTAB, l.dynsym_off as u32),
+                (DT_STRTAB, l.dynstr_off as u32),
+                (DT_NULL, 0),
+            ]
+        });
+        assert!(validate_armhf_clap_elf(&ignored_bad_name.bytes).is_ok());
+
+        let (stride_str, stride_offsets) = pack_dynstr(&[b"clap_entry", b"malloc"]);
+        let mut stride_sym = vec![0u8; 32];
+        stride_sym.extend_from_slice(&encode_symbol(stride_offsets[0], 0x2000, STB_GLOBAL, 1));
+        stride_sym.extend_from_slice(&[0u8; 16]);
+        stride_sym.extend_from_slice(&encode_symbol(stride_offsets[1], 0x2020, STB_GLOBAL, 1));
+        stride_sym.extend_from_slice(&[0u8; 16]);
+        let stride_hash = build_sysv_hash(3);
+        let stride = build_dynamic_elf(&stride_str, &stride_sym, Some(&stride_hash), None, |l| {
+            vec![
+                (DT_SYMTAB, l.dynsym_off as u32),
+                (DT_STRTAB, l.dynstr_off as u32),
+                (DT_HASH, l.hash_off as u32),
+                (DT_SYMENT, 32),
+                (DT_NULL, 0),
+            ]
+        });
+        assert_eq!(
+            validate_armhf_clap_elf(&stride.bytes),
+            Err(ClapPreflightError::ForbiddenExportSymbol)
+        );
+
+        let no_dynamic = build_test_clap_elf(
+            ELF_CLASS_32,
+            ET_DYN,
+            EM_ARM,
+            EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_HARD,
+            &["clap_entry"],
+        );
+        assert!(validate_armhf_clap_elf(&no_dynamic).is_ok());
+    }
+
+    #[test]
+    fn pt_dynamic_error_and_malformed_branches_are_rejected_and_bounded() {
+        let empty = build_dynamic_elf(&[], &[], None, None, |_| vec![(DT_NULL, 0)]);
+        assert!(validate_armhf_clap_elf(&empty.bytes).is_ok());
+
+        let (dynstr, dynsym) = build_export_tables(&[b"clap_entry"]);
+        let partial = build_dynamic_elf(&dynstr, &dynsym, None, None, |l| {
+            vec![(DT_SYMTAB, l.dynsym_off as u32)]
+        });
+        assert_eq!(
+            validate_armhf_clap_elf(&partial.bytes),
+            Err(ClapPreflightError::MalformedSymbolTable)
+        );
+
+        let bad_symtab = build_dynamic_elf(&dynstr, &dynsym, None, None, |l| {
+            vec![
+                (DT_SYMTAB, 0x0F00_0000),
+                (DT_STRTAB, l.dynstr_off as u32),
+                (DT_NULL, 0),
+            ]
+        });
+        assert_eq!(
+            validate_armhf_clap_elf(&bad_symtab.bytes),
+            Err(ClapPreflightError::MalformedSymbolTable)
+        );
+
+        let bad_strtab = build_dynamic_elf(&dynstr, &dynsym, None, None, |l| {
+            vec![
+                (DT_SYMTAB, l.dynsym_off as u32),
+                (DT_STRTAB, 0x0F00_0000),
+                (DT_NULL, 0),
+            ]
+        });
+        assert_eq!(
+            validate_armhf_clap_elf(&bad_strtab.bytes),
+            Err(ClapPreflightError::MalformedSymbolTable)
+        );
+
+        let bad_syment = build_dynamic_elf(&dynstr, &dynsym, None, None, |l| {
+            vec![
+                (DT_SYMTAB, l.dynsym_off as u32),
+                (DT_STRTAB, l.dynstr_off as u32),
+                (DT_SYMENT, 8),
+                (DT_NULL, 0),
+            ]
+        });
+        assert_eq!(
+            validate_armhf_clap_elf(&bad_syment.bytes),
+            Err(ClapPreflightError::MalformedSymbolTable)
+        );
+
+        let bad_hash = build_dynamic_elf(&dynstr, &dynsym, None, None, |l| {
+            vec![
+                (DT_SYMTAB, l.dynsym_off as u32),
+                (DT_STRTAB, l.dynstr_off as u32),
+                (DT_HASH, 0x0F00_0000),
+                (DT_NULL, 0),
+            ]
+        });
+        assert_eq!(
+            validate_armhf_clap_elf(&bad_hash.bytes),
+            Err(ClapPreflightError::MalformedSymbolTable)
+        );
+
+        let bad_gnu_hash = build_dynamic_elf(&dynstr, &dynsym, None, None, |l| {
+            vec![
+                (DT_SYMTAB, l.dynsym_off as u32),
+                (DT_STRTAB, l.dynstr_off as u32),
+                (DT_GNU_HASH, 0x0F00_0000),
+                (DT_NULL, 0),
+            ]
+        });
+        assert_eq!(
+            validate_armhf_clap_elf(&bad_gnu_hash.bytes),
+            Err(ClapPreflightError::MalformedSymbolTable)
+        );
+
+        let hash = build_sysv_hash(2);
+        let mut truncated_hash_read = build_dynamic_elf(&dynstr, &dynsym, Some(&hash), None, |l| {
+            vec![
+                (DT_SYMTAB, l.dynsym_off as u32),
+                (DT_STRTAB, l.dynstr_off as u32),
+                (DT_HASH, l.hash_off as u32),
+                (DT_NULL, 0),
+            ]
+        });
+        let near_end = truncated_hash_read.bytes.len() - 4;
+        truncated_hash_read.patch_entry_value(2, near_end as u32);
+        assert_eq!(
+            validate_armhf_clap_elf(&truncated_hash_read.bytes),
+            Err(ClapPreflightError::MalformedSymbolTable)
+        );
+
+        let mut past_eof = build_dynamic_elf(&dynstr, &dynsym, None, None, |l| {
+            vec![
+                (DT_SYMTAB, l.dynsym_off as u32),
+                (DT_STRTAB, l.dynstr_off as u32),
+                (DT_NULL, 0),
+            ]
+        });
+        let beyond = (past_eof.bytes.len() as u32).saturating_add(1);
+        past_eof.patch_dynamic_filesz(beyond);
+        assert_eq!(
+            validate_armhf_clap_elf(&past_eof.bytes),
+            Err(ClapPreflightError::MalformedProgramHeaders)
+        );
+
+        let mut partial_dynamic = build_dynamic_elf(&dynstr, &dynsym, None, None, |l| {
+            vec![
+                (DT_SYMTAB, l.dynsym_off as u32),
+                (DT_STRTAB, l.dynstr_off as u32),
+                (DT_NULL, 0),
+            ]
+        });
+        partial_dynamic.patch_dynamic_filesz(12);
+        assert_eq!(
+            validate_armhf_clap_elf(&partial_dynamic.bytes),
+            Err(ClapPreflightError::MalformedSymbolTable)
+        );
+
+        let mut tiny_dynamic = build_dynamic_elf(&dynstr, &dynsym, None, None, |l| {
+            vec![(DT_SYMTAB, l.dynsym_off as u32), (DT_NULL, 0)]
+        });
+        tiny_dynamic.patch_dynamic_filesz(4);
+        assert!(validate_armhf_clap_elf(&tiny_dynamic.bytes).is_ok());
+
+        let (invalid_str, invalid_offsets) = pack_dynstr(&[&[0xFFu8, 0xFE][..]]);
+        let invalid_sym = standard_dynsym(&invalid_offsets);
+        let invalid_hash = build_sysv_hash(2);
+        let invalid_utf8 =
+            build_dynamic_elf(&invalid_str, &invalid_sym, Some(&invalid_hash), None, |l| {
+                vec![
+                    (DT_SYMTAB, l.dynsym_off as u32),
+                    (DT_STRTAB, l.dynstr_off as u32),
+                    (DT_HASH, l.hash_off as u32),
+                    (DT_NULL, 0),
+                ]
+            });
+        assert!(validate_armhf_clap_elf(&invalid_utf8.bytes).is_ok());
+
+        let no_nul_str = vec![0u8];
+        let unterminated_sym = standard_dynsym(&[0xFFFF]);
+        let unterminated_hash = build_sysv_hash(2);
+        let unterminated = build_dynamic_elf(
+            &no_nul_str,
+            &unterminated_sym,
+            Some(&unterminated_hash),
+            None,
+            |l| {
+                vec![
+                    (DT_SYMTAB, l.dynsym_off as u32),
+                    (DT_STRTAB, l.dynstr_off as u32),
+                    (DT_HASH, l.hash_off as u32),
+                    (DT_NULL, 0),
+                ]
+            },
+        );
+        assert_eq!(
+            validate_armhf_clap_elf(&unterminated.bytes),
+            Err(ClapPreflightError::MalformedSymbolTable)
+        );
+    }
+
+    #[test]
+    fn scan_pt_dynamic_direct_handles_overflow_unterminated_and_mapped_end() {
+        assert_eq!(scan_pt_dynamic_forbidden_exports(&[], &[], None), Ok(()));
+
+        let bytes = [0u8; 32];
+        let segments = [(0u32, 0usize, bytes.len())];
+        assert_eq!(
+            scan_pt_dynamic_forbidden_exports(&bytes, &segments, Some((1, usize::MAX))),
+            Err(ClapPreflightError::MalformedSymbolTable)
+        );
+        assert_eq!(
+            scan_pt_dynamic_forbidden_exports(&bytes, &segments, Some((0, usize::MAX))),
+            Err(ClapPreflightError::MalformedSymbolTable)
+        );
+        assert_eq!(
+            scan_pt_dynamic_forbidden_exports(&bytes, &segments, Some((0, 4))),
+            Ok(())
+        );
+
+        let mut unterminated = vec![0u8; 56];
+        unterminated[0..4].copy_from_slice(&DT_SYMTAB.to_le_bytes());
+        unterminated[4..8].copy_from_slice(&32u32.to_le_bytes());
+        unterminated[8..12].copy_from_slice(&DT_STRTAB.to_le_bytes());
+        unterminated[12..16].copy_from_slice(&56u32.to_le_bytes());
+        unterminated[16..20].copy_from_slice(&DT_HASH.to_le_bytes());
+        unterminated[20..24].copy_from_slice(&48u32.to_le_bytes());
+        unterminated[24..28].copy_from_slice(&DT_NULL.to_le_bytes());
+        unterminated[32..36].copy_from_slice(&1u32.to_le_bytes());
+        unterminated[40..44].copy_from_slice(&64u32.to_le_bytes());
+        unterminated[44] = (STB_GLOBAL << 4) | 1;
+        unterminated[46..48].copy_from_slice(&1u16.to_le_bytes());
+        unterminated[48..52].copy_from_slice(&1u32.to_le_bytes());
+        unterminated[52..56].copy_from_slice(&1u32.to_le_bytes());
+        unterminated.extend_from_slice(&[0u8, 0xFF, 0xFE]);
+        let unterminated_segments = [(0u32, 0usize, unterminated.len())];
+        assert_eq!(
+            scan_pt_dynamic_forbidden_exports(&unterminated, &unterminated_segments, Some((0, 32))),
+            Err(ClapPreflightError::MalformedSymbolTable)
+        );
+
+        let mut mapped_to_end = vec![0u8; 16];
+        mapped_to_end[0..4].copy_from_slice(&DT_SYMTAB.to_le_bytes());
+        mapped_to_end[8..12].copy_from_slice(&DT_STRTAB.to_le_bytes());
+        let len = mapped_to_end.len();
+        let end_segments = [(0u32, len, 1usize)];
+        assert_eq!(
+            scan_pt_dynamic_forbidden_exports(&mapped_to_end, &end_segments, Some((0, 16))),
+            Err(ClapPreflightError::MalformedSymbolTable)
+        );
     }
 }

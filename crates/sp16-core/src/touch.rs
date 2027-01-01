@@ -330,23 +330,10 @@ impl TouchCalibration {
         shift_x_sq <= max_shift_sq_x && shift_y_sq <= max_shift_sq_y
     }
 
-    /// Composes two calibrations: `after(self(raw))`, returning the combined calibration.
-    pub fn compose(&self, after: &Self) -> Self {
-        // self.matrix is [a b c; d e f] where x' = a*rx + b*ry + c, y' = d*rx + e*ry + f
-        // after.matrix is [a' b' c'; d' e' f']
-        // composition: after ∘ self means first apply self, then after
-        // result.x = after.a * self.x + after.b * self.y + after.c
-        // where self.x = self.a * rx + self.b * ry + self.c
-        //     self.y = self.d * rx + self.e * ry + self.f
-        //
-        // So: result = after ∘ self has matrix:
-        //   result_a = after.a * self.a + after.b * self.d
-        //   result_b = after.a * self.b + after.b * self.e
-        //   result_c = after.a * self.c + after.b * self.f + after.c
-        //   result_d = after.d * self.a + after.e * self.d
-        //   result_e = after.d * self.b + after.e * self.e
-        //   result_f = after.d * self.c + after.e * self.f + after.f
-
+    /// Composes two calibrations: `other(self(raw))`, returning the combined calibration.
+    /// Falls back to `*self` if the composed matrix has any non-finite coefficient or
+    /// a degenerate determinant (`|det| < MIN_CAL_DET`).
+    pub fn compose(&self, other: &Self) -> Self {
         let a = self.matrix[0];
         let b = self.matrix[1];
         let c = self.matrix[2];
@@ -354,23 +341,32 @@ impl TouchCalibration {
         let e = self.matrix[4];
         let f = self.matrix[5];
 
-        let a2 = after.matrix[0];
-        let b2 = after.matrix[1];
-        let c2 = after.matrix[2];
-        let d2 = after.matrix[3];
-        let e2 = after.matrix[4];
-        let f2 = after.matrix[5];
+        let a2 = other.matrix[0];
+        let b2 = other.matrix[1];
+        let c2 = other.matrix[2];
+        let d2 = other.matrix[3];
+        let e2 = other.matrix[4];
+        let f2 = other.matrix[5];
 
-        Self {
-            matrix: [
-                a2 * a + b2 * d,
-                a2 * b + b2 * e,
-                a2 * c + b2 * f + c2,
-                d2 * a + e2 * d,
-                d2 * b + e2 * e,
-                d2 * c + e2 * f + f2,
-            ],
+        let matrix = [
+            a2 * a + b2 * d,
+            a2 * b + b2 * e,
+            a2 * c + b2 * f + c2,
+            d2 * a + e2 * d,
+            d2 * b + e2 * e,
+            d2 * c + e2 * f + f2,
+        ];
+
+        for coeff in matrix {
+            if !coeff.is_finite() {
+                return *self;
+            }
         }
+        let det = matrix[0] * matrix[4] - matrix[1] * matrix[3];
+        if !det.is_finite() || det.abs() < MIN_CAL_DET {
+            return *self;
+        }
+        Self { matrix }
     }
 }
 
@@ -777,5 +773,24 @@ mod tests {
         };
         let composed = cal.compose(&after_shift);
         assert!((composed.matrix[2] - (cal.matrix[2] + 50.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn touch_calibration_compose_falls_back_on_invalid_result() {
+        let base = TouchCalibration::factory_default();
+        let singular = TouchCalibration {
+            matrix: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        };
+        assert_eq!(base.compose(&singular), base);
+
+        let non_finite = TouchCalibration {
+            matrix: [f32::NAN, 0.0, 0.0, 0.0, 1.0, 0.0],
+        };
+        assert_eq!(base.compose(&non_finite), base);
+
+        let tiny_det = TouchCalibration {
+            matrix: [1.0e-7, 0.0, 0.0, 0.0, 1.0, 0.0],
+        };
+        assert_eq!(base.compose(&tiny_det), base);
     }
 }

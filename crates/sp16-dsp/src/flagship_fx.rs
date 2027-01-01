@@ -1142,7 +1142,7 @@ fn deque_push_max_ring(
 ) -> f32 {
     while *head != *tail {
         let age = seq.wrapping_sub(seq_arr[*head]);
-        if age >= LIMITER_LOOKAHEAD_SAMPLES as u32 {
+        if age > LIMITER_LOOKAHEAD_SAMPLES as u32 {
             *head = (*head + 1) & LIMITER_RING_MASK;
         } else {
             break;
@@ -2425,5 +2425,38 @@ mod convergence_c38_master_limiter_tests {
         let delayed_idx = LIMITER_LOOKAHEAD_SAMPLES - BLOCK_FRAMES;
         assert!(left[..delayed_idx].iter().all(|&sample| sample == 0.0));
         assert!((left[delayed_idx] - 0.5).abs() < 1.0e-3);
+    }
+}
+
+#[cfg(test)]
+mod convergence_c39_master_limiter_deque_tests {
+    use super::{deque_push_max_ring, LIMITER_LOOKAHEAD_SAMPLES, LIMITER_RING_LEN};
+
+    #[test]
+    fn limiter_deque_expires_strictly_after_lookahead_age() {
+        let mut seq_arr = [0u32; LIMITER_RING_LEN];
+        let mut val_arr = [0.0f32; LIMITER_RING_LEN];
+        let mut head = 0usize;
+        let mut tail = 0usize;
+        let first = deque_push_max_ring(&mut seq_arr, &mut val_arr, &mut head, &mut tail, 1, 1.0);
+        assert_eq!(first, 1.0);
+        let at_exact_age = deque_push_max_ring(
+            &mut seq_arr,
+            &mut val_arr,
+            &mut head,
+            &mut tail,
+            1 + LIMITER_LOOKAHEAD_SAMPLES as u32,
+            0.0,
+        );
+        assert_eq!(at_exact_age, 1.0);
+        let after_lookahead = deque_push_max_ring(
+            &mut seq_arr,
+            &mut val_arr,
+            &mut head,
+            &mut tail,
+            2 + LIMITER_LOOKAHEAD_SAMPLES as u32,
+            0.0,
+        );
+        assert_eq!(after_lookahead, 0.0);
     }
 }

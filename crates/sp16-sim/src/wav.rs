@@ -125,10 +125,21 @@ pub fn verify_wav_stereo_pcm16(
     expected_rate_hz: u32,
     expected_frames: usize,
 ) -> Result<WavStats, String> {
+    if expected_frames == 0 {
+        return Err("expected WAV frame count must be non-zero".to_owned());
+    }
+    let expected_rate_bytes = expected_rate_hz
+        .checked_mul(4)
+        .ok_or_else(|| "expected WAV byte rate overflow".to_owned())?;
     let expected_data_bytes = expected_frames
         .checked_mul(4)
         .ok_or_else(|| "expected WAV frame count overflow".to_owned())?;
-    let expected_total = WAV_HEADER_BYTES + expected_data_bytes;
+    let expected_total = WAV_HEADER_BYTES
+        .checked_add(expected_data_bytes)
+        .ok_or_else(|| "expected WAV total size overflow".to_owned())?;
+    let expected_riff_size = expected_data_bytes
+        .checked_add(36)
+        .ok_or_else(|| "expected WAV RIFF chunk size overflow".to_owned())?;
     if bytes.len() != expected_total {
         return Err(format!(
             "WAV byte length mismatch: expected {expected_total}, got {}",
@@ -140,7 +151,7 @@ pub fn verify_wav_stereo_pcm16(
         return Err("WAV missing RIFF/WAVE/fmt header".to_owned());
     }
     let riff_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    if riff_size as usize != expected_data_bytes + 36 {
+    if riff_size as usize != expected_riff_size {
         return Err("WAV RIFF chunk size mismatch".to_owned());
     }
     let fmt_size = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
@@ -154,7 +165,7 @@ pub fn verify_wav_stereo_pcm16(
         || audio_fmt != 1
         || channels != WAV_CHANNELS
         || rate != expected_rate_hz
-        || byte_rate != expected_rate_hz * 4
+        || byte_rate != expected_rate_bytes
         || block_align != 4
         || bits_per_sample != WAV_BITS_PER_SAMPLE
     {
@@ -197,6 +208,13 @@ pub fn verify_wav_stereo_pcm16(
 mod tests {
     use super::*;
 
+    fn wav_verify_error(result: Result<WavStats, String>) -> String {
+        match result {
+            Err(err) => err,
+            Ok(_) => String::new(),
+        }
+    }
+
     #[test]
     fn wav_encoder_sanitizes_non_finite_samples_and_emits_valid_header() {
         let samples = [
@@ -230,5 +248,230 @@ mod tests {
         let pos = i16::from_le_bytes([bytes[WAV_HEADER_BYTES + 10], bytes[WAV_HEADER_BYTES + 11]]);
         assert_eq!(neg, -32_767);
         assert_eq!(pos, 32_767);
+    }
+
+    #[test]
+    fn wav_verifier_rejects_zero_frames_and_overflow_inputs() {
+        let encoded = encode_wav_stereo_f32(WAV_SAMPLE_RATE_HZ, &[0.1, -0.1, 0.2, -0.2]);
+        assert!(encoded.is_ok());
+        let Ok((bytes, _)) = encoded else { return };
+
+        assert!(verify_wav_stereo_pcm16(&bytes, WAV_SAMPLE_RATE_HZ, 0).is_err());
+        assert!(verify_wav_stereo_pcm16(&bytes, WAV_SAMPLE_RATE_HZ, usize::MAX).is_err());
+        assert!(verify_wav_stereo_pcm16(&bytes, WAV_SAMPLE_RATE_HZ, usize::MAX / 4).is_err());
+        assert!(verify_wav_stereo_pcm16(&bytes, WAV_SAMPLE_RATE_HZ, usize::MAX / 4 + 1).is_err());
+        assert!(verify_wav_stereo_pcm16(&bytes, u32::MAX, 2).is_err());
+    }
+
+    #[test]
+    fn wav_verify_rejects_each_header_field_violation() {
+        let encoded = encode_wav_stereo_f32(WAV_SAMPLE_RATE_HZ, &[0.25, -0.25, 0.5, -0.5]);
+        let Ok((bytes, _)) = encoded else { return };
+        let frames = 2usize;
+        let expected_rate = WAV_SAMPLE_RATE_HZ;
+        let expected_total = WAV_HEADER_BYTES + frames * 4;
+        assert_eq!(bytes.len(), expected_total);
+
+        // Length mismatches: truncated data and extra trailing byte.
+        let err = wav_verify_error(verify_wav_stereo_pcm16(
+            &bytes[..bytes.len() - 1],
+            expected_rate,
+            frames,
+        ));
+        assert!(err.contains("byte length mismatch"));
+        let mut extra = bytes.clone();
+        extra.push(0);
+        let err = wav_verify_error(verify_wav_stereo_pcm16(&extra, expected_rate, frames));
+        assert!(err.contains("byte length mismatch"));
+
+        // Combined RIFF/WAVE/fmt chunk magic check.
+        for (offset, magic) in [(0usize, b"RIFX"), (8usize, b"AVI "), (12usize, b"data")] {
+            let mut b = bytes.clone();
+            b[offset..offset + 4].copy_from_slice(magic);
+            let err = wav_verify_error(verify_wav_stereo_pcm16(&b, expected_rate, frames));
+            assert_eq!(err, "WAV missing RIFF/WAVE/fmt header");
+        }
+
+        // RIFF chunk size mismatch.
+        let mut b = bytes.clone();
+        b[4..8].copy_from_slice(&0u32.to_le_bytes());
+        let err = wav_verify_error(verify_wav_stereo_pcm16(&b, expected_rate, frames));
+        assert_eq!(err, "WAV RIFF chunk size mismatch");
+
+        // Each fmt field must be rejected independently while earlier fields stay valid.
+        let fmt_cases: [(usize, usize, u32); 7] = [
+            (16, 20, 18),
+            (20, 22, 2),
+            (22, 24, 1),
+            (24, 28, 48_000),
+            (28, 32, 0),
+            (32, 34, 2),
+            (34, 36, 8),
+        ];
+        for (start, end, value) in fmt_cases {
+            let mut b = bytes.clone();
+            let raw = value.to_le_bytes();
+            b[start..end].copy_from_slice(&raw[..end - start]);
+            let err = wav_verify_error(verify_wav_stereo_pcm16(&b, expected_rate, frames));
+            assert_eq!(err, "WAV fmt chunk fields mismatch");
+        }
+
+        // Missing data chunk.
+        let mut b = bytes.clone();
+        b[36..40].copy_from_slice(b"fmt ");
+        let err = wav_verify_error(verify_wav_stereo_pcm16(&b, expected_rate, frames));
+        assert_eq!(err, "WAV missing data chunk");
+
+        // Data chunk size mismatch while header length stays exact.
+        let mut b = bytes.clone();
+        b[40..44].copy_from_slice(&0u32.to_le_bytes());
+        let err = wav_verify_error(verify_wav_stereo_pcm16(&b, expected_rate, frames));
+        assert_eq!(err, "WAV data chunk size mismatch");
+    }
+
+    #[test]
+    fn wav_verify_rms_and_peak_for_sine_and_dc_waveforms() {
+        let frames = 300usize;
+        let amp = 0.8f32;
+        let mut sine = Vec::with_capacity(frames * 2);
+        let mut expected_sum_sq = 0.0f64;
+        let mut expected_peak = 0.0f32;
+        for i in 0..frames {
+            let phase = (i as f32) * 440.0 * std::f32::consts::TAU / (WAV_SAMPLE_RATE_HZ as f32);
+            let left = phase.sin() * amp;
+            let right = -phase.sin() * amp;
+            for sample in [left, right] {
+                expected_sum_sq += f64::from(sample) * f64::from(sample);
+                let abs = sample.abs();
+                if abs > expected_peak {
+                    expected_peak = abs;
+                }
+            }
+            sine.push(left);
+            sine.push(right);
+        }
+        let expected_rms = (expected_sum_sq / ((frames * 2) as f64)).sqrt() as f32;
+
+        let encoded = encode_wav_stereo_f32(WAV_SAMPLE_RATE_HZ, &sine);
+        let Ok((bytes, stats)) = encoded else { return };
+        assert_eq!(stats.sample_rate_hz, WAV_SAMPLE_RATE_HZ);
+        assert_eq!(stats.frames, frames);
+        assert_eq!(stats.bytes_written, WAV_HEADER_BYTES + frames * 4);
+        assert_eq!(stats.non_finite_scrubbed, 0);
+        assert!((stats.peak_abs - expected_peak).abs() < 1e-4);
+        assert!((stats.rms - expected_rms).abs() < 1e-4);
+
+        let verified = verify_wav_stereo_pcm16(&bytes, WAV_SAMPLE_RATE_HZ, frames);
+        let Ok(decoded) = verified else { return };
+        assert_eq!(decoded.frames, frames);
+        assert_eq!(decoded.bytes_written, bytes.len());
+        assert!((decoded.peak_abs - expected_peak).abs() < 1e-3);
+        assert!((decoded.rms - expected_rms).abs() < 1e-3);
+
+        // Multi-chunk DC stereo waveform (> 256 interleaved samples) exercises
+        // chunked encoding and exact peak/RMS calculation on constant magnitude.
+        let dc_frames = 130usize;
+        let mut dc = Vec::with_capacity(dc_frames * 2);
+        for _ in 0..dc_frames {
+            dc.push(0.5f32);
+            dc.push(-0.5f32);
+        }
+        let encoded_dc = encode_wav_stereo_f32(48_000, &dc);
+        let Ok((dc_bytes, dc_stats)) = encoded_dc else {
+            return;
+        };
+        assert_eq!(dc_stats.frames, dc_frames);
+        assert_eq!(dc_stats.bytes_written, WAV_HEADER_BYTES + dc_frames * 4);
+        assert!((dc_stats.peak_abs - 0.5).abs() < 1e-6);
+        assert!((dc_stats.rms - 0.5).abs() < 1e-6);
+        let verified_dc = verify_wav_stereo_pcm16(&dc_bytes, 48_000, dc_frames);
+        let Ok(dc_decoded) = verified_dc else { return };
+        assert!((dc_decoded.peak_abs - 0.5).abs() < 1e-3);
+        assert!((dc_decoded.rms - 0.5).abs() < 1e-3);
+
+        // All-zero stereo keeps peak/RMS at zero.
+        let encoded_zero = encode_wav_stereo_f32(WAV_SAMPLE_RATE_HZ, &[0.0, 0.0, 0.0, 0.0]);
+        let Ok((zero_bytes, zero_stats)) = encoded_zero else {
+            return;
+        };
+        assert_eq!(zero_stats.peak_abs, 0.0);
+        assert_eq!(zero_stats.rms, 0.0);
+        let verified_zero = verify_wav_stereo_pcm16(&zero_bytes, WAV_SAMPLE_RATE_HZ, 2);
+        let Ok(zero_decoded) = verified_zero else {
+            return;
+        };
+        assert_eq!(zero_decoded.peak_abs, 0.0);
+        assert_eq!(zero_decoded.rms, 0.0);
+    }
+
+    #[test]
+    fn wav_encoder_and_writer_reject_invalid_inputs() {
+        assert!(encode_wav_stereo_f32(0, &[0.0, 0.0]).is_err());
+        assert!(encode_wav_stereo_f32(WAV_SAMPLE_RATE_HZ, &[]).is_err());
+        assert!(encode_wav_stereo_f32(WAV_SAMPLE_RATE_HZ, &[0.0]).is_err());
+        assert!(encode_wav_stereo_f32(WAV_SAMPLE_RATE_HZ, &[0.0, 0.0, 0.0]).is_err());
+        assert!(encode_wav_stereo_f32(u32::MAX, &[0.0, 0.0]).is_err());
+    }
+
+    #[test]
+    fn wav_writer_roundtrip_creates_parent_and_reports_io_errors() {
+        let seq = std::sync::atomic::AtomicU64::new(0);
+        let run_id = std::process::id();
+        let dir = std::env::temp_dir().join(format!(
+            "sp16_wav_writer_{run_id}_{}",
+            seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+
+        let nested_dir = dir.join("nested/audio");
+        let path = nested_dir.join("tone.wav");
+        let samples = [0.25f32, -0.25, 0.5, -0.5, 0.75, -0.75];
+        let stats = write_wav_stereo_f32(&path, WAV_SAMPLE_RATE_HZ, &samples);
+        assert!(stats.is_ok());
+        let Ok(written_stats) = stats else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        assert_eq!(written_stats.frames, 3);
+        assert_eq!(written_stats.bytes_written, WAV_HEADER_BYTES + 12);
+        let raw = std::fs::read(&path);
+        let Ok(on_disk) = raw else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        assert_eq!(&on_disk[0..4], b"RIFF");
+        let verified = verify_wav_stereo_pcm16(&on_disk, WAV_SAMPLE_RATE_HZ, 3);
+        let Ok(verified_stats) = verified else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        assert!((verified_stats.peak_abs - 0.75).abs() < 1e-3);
+        assert!((verified_stats.rms - written_stats.rms).abs() < 1e-3);
+
+        // Invalid encode inputs propagate out of the writer before touching disk.
+        assert!(write_wav_stereo_f32(&dir.join("bad.wav"), 0, &[0.0, 0.0]).is_err());
+
+        // Parent path is an existing file => create_dir_all failure branch.
+        let blocker = dir.join("blocker");
+        if std::fs::write(&blocker, b"x").is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        assert!(
+            write_wav_stereo_f32(&blocker.join("out.wav"), WAV_SAMPLE_RATE_HZ, &[0.0, 0.0])
+                .is_err()
+        );
+
+        // Target path is an existing directory => fs::write failure branch.
+        let dir_target = dir.join("existing_dir");
+        if std::fs::create_dir_all(&dir_target).is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        assert!(write_wav_stereo_f32(&dir_target, WAV_SAMPLE_RATE_HZ, &[0.0, 0.0]).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
