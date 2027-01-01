@@ -321,7 +321,17 @@ awk '
     print \$1 \"  \" path
   }
 ' SHA256SUMS.txt.tmp > .SHA256SUMS.verify.tmp || fail_verify 'failed to build staged verification manifest from SHA256SUMS.txt.tmp'
-[ -s .SHA256SUMS.verify.tmp ] || fail_verify 'empty staged verification manifest derived from SHA256SUMS.txt.tmp'
+[ -s .SHA256SUMS.verify.tmp ] || fail_verify 'empty staged verification manifest derived from SHA256SUMS.txt.tmp'"
+  for rel in "${BUNDLE_STAGE_FILES[@]}"; do
+    case "${rel}" in
+      SHA256SUMS.txt)
+        continue
+        ;;
+    esac
+    REMOTE_VERIFY_CMD="${REMOTE_VERIFY_CMD}
+awk '{print \$2}' .SHA256SUMS.verify.tmp | grep -Fqx -- '${rel}.tmp' || fail_verify 'staged file omitted from SHA256SUMS.txt.tmp: ${rel}.tmp'"
+  done
+  REMOTE_VERIFY_CMD="${REMOTE_VERIFY_CMD}
 sha256sum -c .SHA256SUMS.verify.tmp || fail_verify 'staged SHA-256 verification failed; existing live app left untouched'
 rm -f .SHA256SUMS.verify.tmp
 sync

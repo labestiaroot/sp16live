@@ -270,11 +270,12 @@ if [ "${WITH_TRACING}" -eq 1 ]; then
     TRACING_OK=0
   else
     printf '{"status":"ok","rtla":"%s"}\n' "$(cat "${OUT_DIR}/rtla-path.txt")" > "${OUT_DIR}/tracing-status.json"
-    TRACE_ON_RC=0
-    ssh "${SSH_OPTS[@]}" "${TARGET}" 'rtla timerlat -u -d 10s' > "${OUT_DIR}/timerlat-tracing-on.txt" 2>&1 || TRACE_ON_RC=$?
-    ssh "${SSH_OPTS[@]}" "${TARGET}" 'rtla osnoise -d 10s' > "${OUT_DIR}/osnoise-tracing-on.txt" 2>&1 || TRACE_ON_RC=$?
-    if [ "${TRACE_ON_RC}" -ne 0 ]; then
-      echo "baremetal-hil-runner: ERROR: tracing-ON rtla run exited ${TRACE_ON_RC}" >&2
+    TIMERLAT_RC=0
+    ssh "${SSH_OPTS[@]}" "${TARGET}" 'rtla timerlat -u -d 10s' > "${OUT_DIR}/timerlat-tracing-on.txt" 2>&1 || TIMERLAT_RC=$?
+    OSNOISE_RC=0
+    ssh "${SSH_OPTS[@]}" "${TARGET}" 'rtla osnoise -d 10s' > "${OUT_DIR}/osnoise-tracing-on.txt" 2>&1 || OSNOISE_RC=$?
+    if [ "${TIMERLAT_RC}" -ne 0 ] || [ "${OSNOISE_RC}" -ne 0 ]; then
+      echo "baremetal-hil-runner: ERROR: tracing-ON rtla run exited timerlat=${TIMERLAT_RC} osnoise=${OSNOISE_RC}" >&2
       TRACING_OK=0
     fi
     TRACE_OFF_RC=0

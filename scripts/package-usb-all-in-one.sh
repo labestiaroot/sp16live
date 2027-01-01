@@ -221,6 +221,41 @@ with zipfile.ZipFile(archive_path, "r") as zf:
 PY
 }
 
+validate_gh_download_tree() {
+  local dest_dir="$1"
+  local artifact_name="$2"
+
+  local symlink_out find_rc=0
+  symlink_out="$(find "${dest_dir}" -type l -print -quit)" || find_rc=$?
+  if [ "${find_rc}" -ne 0 ]; then
+    die "failed to scan downloaded artifact ${artifact_name} for symlinks (find exited ${find_rc})"
+  fi
+  if [ -n "${symlink_out}" ]; then
+    die "refused symlink in downloaded artifact ${artifact_name}: ${symlink_out}"
+  fi
+
+  local dest_root="${dest_dir%/}"
+  local listing="${WORK_TMP}/gh-download-scan-${artifact_name}.find"
+  rm -f "${listing}"
+  local scan_rc=0
+  find "${dest_dir}" -mindepth 1 -print0 > "${listing}" || scan_rc=$?
+  if [ "${scan_rc}" -ne 0 ]; then
+    rm -f "${listing}"
+    die "failed to scan downloaded artifact ${artifact_name} for unsafe paths (find exited ${scan_rc})"
+  fi
+  local path rel
+  while IFS= read -r -d '' path; do
+    rel="${path#"${dest_root}"/}"
+    case "${rel}" in
+      ""|/*|../*|*/../*|*/..|*\\*)
+        rm -f "${listing}"
+        die "refused unsafe path in downloaded artifact ${artifact_name}: ${path}"
+        ;;
+    esac
+  done < "${listing}"
+  rm -f "${listing}"
+}
+
 download_newkernel_artifact() {
   local artifact_name="$1"
   local dest_dir="$2"
@@ -232,6 +267,7 @@ download_newkernel_artifact() {
   if [ "${SP16LIVE_SKIP_GH_DOWNLOAD:-0}" != "1" ] && [ -n "${run_id}" ] && command -v gh >/dev/null 2>&1; then
     echo "package-usb-all-in-one: downloading ${artifact_name} (run ${run_id}) from ${NEWKERNEL_REPO} via gh..."
     if gh run download "${run_id}" -R "${NEWKERNEL_REPO}" -n "${artifact_name}" -D "${dest_dir}" >/dev/null 2>&1; then
+      validate_gh_download_tree "${dest_dir}" "${artifact_name}"
       return 0
     fi
     echo "package-usb-all-in-one: gh run download unavailable for ${artifact_name}; falling back to nightly.link..." >&2
