@@ -1298,6 +1298,7 @@ pub enum UiMsg {
     // --- PR #7 Remaining Live Floating Popups ---
     OpenCopyPopup(CopyTargetKind),
     CloseCopyPopup,
+    ToggleCopyIncludeSeq,
     SelectCopyDestination(u8),
     OpenTrackTypePopup,
     CloseTrackTypePopup,
@@ -1603,7 +1604,7 @@ fn apply_drag_point(
                 if let Some(active) = ui.active_drag {
                     let dy = (pt.y as i32) - (active.last_y as i32);
                     if dy.abs() >= 18 {
-                        let len = model.sample_browser().entries.len();
+                        let len = sample_browser_filtered_len(model.sample_browser());
                         if len > 0 {
                             let step = if dy > 0 { -1isize } else { 1isize };
                             let cur = model.sample_browser().cursor as isize;
@@ -1700,6 +1701,17 @@ fn next_sort_order(cur: BrowserSortOrder) -> BrowserSortOrder {
         BrowserSortOrder::DurationAsc => BrowserSortOrder::DurationDesc,
         BrowserSortOrder::DurationDesc => BrowserSortOrder::DirsFirst,
     }
+}
+
+pub(crate) fn sample_browser_filtered_len(sb: &sp16_model::SampleBrowserState) -> usize {
+    let q_lower = sb.search_query.to_ascii_lowercase();
+    if q_lower.is_empty() {
+        return sb.entries.len();
+    }
+    sb.entries
+        .iter()
+        .filter(|entry| entry.name.to_ascii_lowercase().contains(&q_lower))
+        .count()
 }
 
 fn apply_track_chain_node(model: &mut AppModel, node: TrackChainNode) {
@@ -2608,7 +2620,7 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             model.dispatch(Command::SetBrowserCursor(cursor));
         }
         UiMsg::ScrollBrowser(delta) => {
-            let len = model.sample_browser().entries.len();
+            let len = sample_browser_filtered_len(model.sample_browser());
             if len > 0 {
                 let cur = model.sample_browser().cursor as isize;
                 let next = (cur + delta as isize).clamp(0, (len - 1) as isize) as usize;
@@ -4019,6 +4031,9 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
         UiMsg::CloseCopyPopup => {
             ui.copy_popup = None;
         }
+        UiMsg::ToggleCopyIncludeSeq => {
+            ui.toggle_copy_include_seq();
+        }
         UiMsg::SelectCopyDestination(idx) => {
             if let Some(kind) = ui.copy_popup.take() {
                 let source_rack = model.focus().focused_rack;
@@ -4108,11 +4123,17 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                     .iter()
                     .any(|slot| slot.descriptor.is_some_and(|desc| desc.is_plugin()));
                 if !has_plugin {
+                    let slot = model
+                        .track(rack, track)
+                        .fx_slots
+                        .iter()
+                        .position(|slot| slot.is_empty())
+                        .unwrap_or_default();
                     model.dispatch(Command::AssignFxSlot {
                         target: FxSlotTarget::Track {
                             rack,
                             track,
-                            slot: 0,
+                            slot: slot as u8,
                         },
                         descriptor: FxDescriptorId::new(FxDescriptorId::PLUGIN_ID_BASE),
                     });
@@ -5064,7 +5085,7 @@ fn apply_turn_knob(model: &mut AppModel, ui: &mut UiState, col: u8, delta: i16) 
                     model.dispatch(Command::SetBrowserPreviewVolume(next));
                 }
                 5 => {
-                    let len = sb.entries.len();
+                    let len = sample_browser_filtered_len(&sb);
                     if len > 0 && delta != 0 {
                         let step: isize = if delta > 0 { 1 } else { -1 };
                         let next =
@@ -5437,7 +5458,7 @@ fn apply_selector_step(model: &mut AppModel, delta: i8) {
             apply_track_chain_node(model, TrackChainNode::from_index(next_idx));
         }
         ScreenId::SampleBrowser => {
-            let len = model.sample_browser().entries.len();
+            let len = sample_browser_filtered_len(model.sample_browser());
             if len > 0 {
                 let next = (model.sample_browser().cursor as isize + delta as isize)
                     .clamp(0, (len - 1) as isize) as usize;
@@ -6285,5 +6306,102 @@ mod c20_ui_regressions {
         );
         assert_eq!(model.sample_browser().cursor, 1);
         assert_eq!(ui.active_drag.map(|d| d.last_y), Some(351));
+    }
+
+    #[test]
+    fn c38_select_clap_track_type_uses_first_empty_fx_slot() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let rack = RackId::from_const(0);
+        let track = TrackId::from_const(0);
+        model.dispatch(Command::AssignFxSlot {
+            target: FxSlotTarget::Track {
+                rack,
+                track,
+                slot: 0,
+            },
+            descriptor: sp16_model::FxDescriptorId::STOCK_TAPE_DELAY,
+        });
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectTrackType(4));
+        let slots = model.track(rack, track).fx_slots;
+        assert_eq!(
+            slots[0].descriptor,
+            Some(sp16_model::FxDescriptorId::STOCK_TAPE_DELAY)
+        );
+        assert!(slots[1].descriptor.is_some_and(|d| d.is_plugin()));
+        assert!(slots[2].is_empty());
+    }
+
+    #[test]
+    fn c38_copy_include_seq_target_toggles_popup_setting() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::OpenCopyPopup(CopyTargetKind::Track),
+        );
+        let snap = model.snapshot();
+        let tel = crate::TelemetrySnapshot::from_snapshot(&snap);
+        let plan = crate::view::view_ui(&snap, &tel, &ui);
+        let inc_pt = sp16_core::TouchPoint::new_clamped(150, 402);
+        assert_eq!(plan.hit_test(inc_pt), Some(UiMsg::ToggleCopyIncludeSeq));
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(inc_pt));
+        assert_eq!(ui.copy_popup, Some(CopyTargetKind::Track));
+        assert!(ui.copy_target_popup.include_seq);
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(inc_pt));
+        assert_eq!(ui.copy_popup, Some(CopyTargetKind::Track));
+        assert!(!ui.copy_target_popup.include_seq);
+    }
+
+    #[test]
+    fn c38_filtered_sample_browser_scroll_clamps_to_filtered_count() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        model.dispatch(Command::SetScreen(sp16_core::ScreenId::SampleBrowser));
+        model.dispatch(Command::SetBrowserEntries(vec![
+            sp16_model::BrowserEntry::sample("kick_a.wav", "KICK_A.WAV", 100, 44_100, 2),
+            sp16_model::BrowserEntry::sample("snare_1.wav", "SNARE_1.WAV", 100, 44_100, 2),
+            sp16_model::BrowserEntry::sample("snare_2.wav", "SNARE_2.WAV", 100, 44_100, 2),
+            sp16_model::BrowserEntry::sample("snare_3.wav", "SNARE_3.WAV", 100, 44_100, 2),
+            sp16_model::BrowserEntry::sample("snare_4.wav", "SNARE_4.WAV", 100, 44_100, 2),
+            sp16_model::BrowserEntry::sample("snare_5.wav", "SNARE_5.WAV", 100, 44_100, 2),
+            sp16_model::BrowserEntry::sample("kick_b.wav", "KICK_B.WAV", 100, 44_100, 2),
+            sp16_model::BrowserEntry::sample("snare_6.wav", "SNARE_6.WAV", 100, 44_100, 2),
+        ]));
+        model.dispatch(Command::SetBrowserSearchQuery("kick".to_owned()));
+        model.dispatch(Command::SetBrowserCursor(7));
+        assert_eq!(
+            super::sample_browser_filtered_len(model.sample_browser()),
+            2
+        );
+
+        let snap = model.snapshot();
+        let tel = crate::TelemetrySnapshot::from_snapshot(&snap);
+        let plan = crate::view::view_ui(&snap, &tel, &ui);
+        let shows_filtered = plan.commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                crate::DrawCmd::StyledText { text, .. } | crate::DrawCmd::TextLabel { text, .. }
+                    if text == "KICK_A.WAV" || text == "KICK_B.WAV"
+            )
+        });
+        assert!(shows_filtered);
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::ScrollBrowser(5));
+        assert_eq!(model.sample_browser().cursor, 1);
+        let snap = model.snapshot();
+        let tel = crate::TelemetrySnapshot::from_snapshot(&snap);
+        let plan = crate::view::view_ui(&snap, &tel, &ui);
+        let still_shows_filtered = plan.commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                crate::DrawCmd::StyledText { text, .. } | crate::DrawCmd::TextLabel { text, .. }
+                    if text == "KICK_A.WAV" || text == "KICK_B.WAV"
+            )
+        });
+        assert!(still_shows_filtered);
     }
 }

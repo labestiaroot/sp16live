@@ -419,6 +419,10 @@ fn probe_safety_guards() -> Result<(), String> {
 /// Returns `Err` ONLY on a fatal safety-guard violation (non-zero exit); absent
 /// hardware is reported informationally and still exits `0`.
 pub fn run_hil_probe() -> Result<(), String> {
+    // Safety guards MUST hold before opening any hardware device or sysfs node;
+    // any regression aborts immediately without touching the device.
+    probe_safety_guards()?;
+
     let mut report: Vec<String> = Vec::new();
     report.push(
         "sp16live --hil-probe: safe non-destructive Linux 6.12 probe (ZERO-FLASH, H-05, no pin 93)"
@@ -478,8 +482,7 @@ pub fn run_hil_probe() -> Result<(), String> {
         push(&mut report, "board612", format!("probe error: {e}"));
     }
 
-    // Safety guards MUST hold; a violation is the only fatal (non-zero exit) condition.
-    probe_safety_guards()?;
+    // Safety guards held before hardware probing; a violation is the only fatal condition.
     push(
         &mut report,
         "safety",

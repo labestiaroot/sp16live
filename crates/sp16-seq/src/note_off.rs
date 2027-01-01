@@ -323,7 +323,8 @@ impl NoteOffScheduler {
         )
     }
 
-    /// Drains all pending Note-Offs in chronological order (for Transport Stop / All Notes Off).
+    /// Drains pending Note-Offs in chronological order up to `out_cancelled.len()` entries.
+    /// Entries that do not fit remain queued for a subsequent drain.
     pub fn drain_all(&mut self, out_cancelled: &mut [NoteOffEvent]) -> usize {
         let mut written = 0usize;
         while written < out_cancelled.len() {
@@ -334,8 +335,6 @@ impl NoteOffScheduler {
                 break;
             }
         }
-        // Clear any remainder if caller's buffer was smaller than `self.len`.
-        self.clear();
         written
     }
 
@@ -360,11 +359,9 @@ impl NoteOffScheduler {
 
         while read < old_len {
             let ev = self.heap[read];
-            if predicate(&ev) {
-                if cancelled < out_cancelled.len() {
-                    out_cancelled[cancelled] = ev;
-                    cancelled += 1;
-                }
+            if cancelled < out_cancelled.len() && predicate(&ev) {
+                out_cancelled[cancelled] = ev;
+                cancelled += 1;
             } else {
                 self.heap[write] = ev;
                 write += 1;
@@ -451,5 +448,50 @@ impl Default for NoteOffScheduler {
     #[inline]
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod convergence_c38_note_off_tests {
+    use super::*;
+
+    #[test]
+    fn drain_all_preserves_overflow_when_output_buffer_is_small() {
+        let mut sched = NoteOffScheduler::new();
+        let rack = RackId::from_const(0);
+        let track = TrackId::from_const(0);
+        let _ = sched.schedule(NoteOffEvent::new(10, rack, track, 60, 1));
+        let _ = sched.schedule(NoteOffEvent::new(20, rack, track, 61, 2));
+        let _ = sched.schedule(NoteOffEvent::new(30, rack, track, 62, 3));
+
+        let mut out = [NoteOffEvent::empty(); 2];
+        assert_eq!(sched.drain_all(&mut out), 2);
+        assert_eq!(out[0].due_sample, 10);
+        assert_eq!(out[1].due_sample, 20);
+        assert_eq!(sched.len(), 1);
+        assert_eq!(sched.peek().map(|ev| ev.due_sample), Some(30));
+
+        let mut rest = [NoteOffEvent::empty(); 2];
+        assert_eq!(sched.drain_all(&mut rest), 1);
+        assert_eq!(rest[0].due_sample, 30);
+        assert!(sched.is_empty());
+    }
+
+    #[test]
+    fn cancel_where_preserves_overflow_entries() {
+        let mut sched = NoteOffScheduler::new();
+        let rack = RackId::from_const(1);
+        let track = TrackId::from_const(2);
+        let _ = sched.schedule(NoteOffEvent::new(10, rack, track, 60, 1));
+        let _ = sched.schedule(NoteOffEvent::new(20, rack, track, 61, 2));
+        let _ = sched.schedule(NoteOffEvent::new(30, rack, track, 62, 3));
+
+        let mut out = [NoteOffEvent::empty(); 1];
+        assert_eq!(sched.cancel_track(rack, track, &mut out), 1);
+        assert_eq!(sched.len(), 2);
+
+        let mut rest = [NoteOffEvent::empty(); 2];
+        assert_eq!(sched.cancel_track(rack, track, &mut rest), 2);
+        assert!(sched.is_empty());
     }
 }

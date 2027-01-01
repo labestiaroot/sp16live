@@ -1488,7 +1488,9 @@ impl DinBudget {
             .min(u128::from(u16::MAX)) as u16;
         if replenished > 0 {
             self.debt_bytes = self.debt_bytes.saturating_sub(replenished);
-            self.last_us = now_us;
+            let consumed_us = ((u128::from(replenished) * 1_000_000u128)
+                / u128::from(Self::BYTES_PER_SEC)) as u64;
+            self.last_us = self.last_us.wrapping_add(consumed_us);
         }
     }
 
@@ -1703,5 +1705,17 @@ mod h4_midi_rt_tests {
         assert!(!budget.try_consume(0, 1));
         assert!(budget.try_consume(1_000_000, 1));
         assert_eq!(budget.debt_bytes(), 1);
+    }
+
+    #[test]
+    fn din_budget_preserves_fractional_credit_across_ticks() {
+        let mut budget = DinBudget::new(DinBudget::DEFAULT_CAPACITY_BYTES);
+        budget.reset(0);
+        assert!(budget.try_consume(0, 96));
+        for tick in 1..=10u64 {
+            budget.tick(tick * 500);
+        }
+        // 10 x 500 us = 5,000 us => 15.625 bytes -> 15 whole bytes credited.
+        assert_eq!(budget.debt_bytes(), 81);
     }
 }

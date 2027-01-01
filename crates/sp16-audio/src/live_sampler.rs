@@ -316,8 +316,13 @@ impl LiveSampler {
 
     /// Copy the most recent `pre_roll` samples from the continuous retro ring into `cap_l/r`.
     fn copy_pre_roll_into_capture(&mut self) {
+        let target_cap = self
+            .target_len_frames
+            .unwrap_or(self.cap_l.len())
+            .min(self.cap_l.len());
         let count = self
             .pre_roll_frames
+            .min(target_cap)
             .min(self.retro_filled)
             .min(self.cap_l.len());
         if count == 0 {
@@ -1247,5 +1252,32 @@ mod convergence_c37_overdub_tests {
             "overdub start of second pass lost fade-in ramp: {}",
             sampler.cap_l[1]
         );
+    }
+
+    #[test]
+    fn pre_roll_copy_respects_fixed_target_len_including_zero() {
+        let marker = [0.25f32; BLOCK_FRAMES];
+        let trigger = [0.8f32; BLOCK_FRAMES];
+        let silent = [0.0f32; BLOCK_FRAMES];
+
+        let mut capped = LiveSampler::with_capacities(1024, 1024);
+        capped.set_pre_roll_frames(200);
+        for _ in 0..4 {
+            capped.process_block(&marker, &marker, &silent, &silent, false);
+        }
+        capped.arm_threshold(0.5, Some(48));
+        capped.process_block(&trigger, &trigger, &silent, &silent, false);
+        assert_eq!(capped.captured_frames(), 48);
+        assert_eq!(capped.state(), LiveSamplerState::Idle);
+
+        let mut zero = LiveSampler::with_capacities(1024, 1024);
+        zero.set_pre_roll_frames(128);
+        for _ in 0..4 {
+            zero.process_block(&marker, &marker, &silent, &silent, false);
+        }
+        zero.arm_threshold(0.5, Some(0));
+        zero.process_block(&trigger, &trigger, &silent, &silent, false);
+        assert_eq!(zero.captured_frames(), 0);
+        assert_eq!(zero.state(), LiveSamplerState::Idle);
     }
 }

@@ -748,6 +748,13 @@ impl BoardHealth612 {
     }
 
     pub fn is_safe_backlight_path(path: &str) -> bool {
+        if path.contains("//")
+            || Path::new(path)
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return false;
+        }
         // INV-MS-BL: reject the legacy non-pwm backlight sysfs node.
         let legacy = ["backlight", "/backlight"].concat();
         if path.contains(&legacy) && !path.contains("pwm-backlight") {
@@ -842,9 +849,15 @@ impl BoardHealth612 {
             if name.starts_with("policy") {
                 any_policy = true;
                 let governor = entry.path().join("scaling_governor");
-                if let Ok(g) = fs::read_to_string(&governor) {
-                    let g = g.trim();
-                    if !g.is_empty() && g != "none" {
+                match fs::read_to_string(&governor) {
+                    Ok(g) => {
+                        let g = g.trim();
+                        if !g.is_empty() && g != "none" {
+                            any_active = true;
+                        }
+                    }
+                    Err(_) => {
+                        // Missing/unreadable governor: cannot prove cpufreq off (fail closed).
                         any_active = true;
                     }
                 }
@@ -1428,6 +1441,33 @@ mod tests {
         let forbidden0 = ["/sys/class", "/backlight/", "backlight0", "/brightness"].concat();
         assert!(!BoardHealth612::is_safe_backlight_path(&forbidden));
         assert!(!BoardHealth612::is_safe_backlight_path(&forbidden0));
+    }
+
+    #[test]
+    fn backlight_safety_rejects_traversal_and_double_slash() {
+        assert!(!BoardHealth612::is_safe_backlight_path(
+            "/sys/class/backlight/pwm-backlight/../backlight/brightness"
+        ));
+        assert!(!BoardHealth612::is_safe_backlight_path(
+            "/sys/class/backlight/pwm-backlight//brightness"
+        ));
+        assert!(!BoardHealth612::is_safe_backlight_path(
+            "/sys/class/backlight/pwm-backlight/./../pwm-backlight/brightness"
+        ));
+        assert!(BoardHealth612::is_safe_backlight_path(
+            "/sys/class/backlight/pwm-backlight/brightness"
+        ));
+    }
+
+    #[test]
+    fn cpufreq_missing_governor_fails_closed_as_active() {
+        let root = temp_dir("cpufreq_fail_closed");
+        let pol = root.join("sys/devices/system/cpu/cpufreq/policy0");
+        assert!(fs::create_dir_all(&pol).is_ok());
+        assert_eq!(BoardHealth612::is_cpufreq_off(&root).ok(), Some(false));
+        write_file(&pol.join("scaling_governor"), "none\n");
+        assert_eq!(BoardHealth612::is_cpufreq_off(&root).ok(), Some(true));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

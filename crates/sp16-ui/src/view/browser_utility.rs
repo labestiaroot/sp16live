@@ -176,7 +176,8 @@ pub(crate) fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot
             TEXT_MUTED,
         );
     } else {
-        let page_start = (sb.cursor / 5) * 5;
+        let last_page_start = (filtered.len().saturating_sub(1) / 5) * 5;
+        let page_start = ((sb.cursor / 5) * 5).min(last_page_start);
         for (row_idx, &(orig_idx, entry)) in filtered.iter().skip(page_start).take(5).enumerate() {
             let y = 135 + (row_idx as i16) * 48;
             let is_sel = orig_idx == sb.cursor;
@@ -423,6 +424,10 @@ pub(crate) fn render_utility_body(
         TEXT_SECONDARY,
     );
     b.add_target(
+        RectI16::new(698, 30, 44, 40),
+        UiMsg::NavScreen(ScreenId::Home),
+    );
+    b.add_target(
         RectI16::new(698, 70, 44, 40),
         UiMsg::NavScreen(ScreenId::Home),
     );
@@ -603,7 +608,7 @@ fn render_util_audio(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16) {
             AlsaBufferFrames::F256 => "256 · 5.8 ms",
         };
         b.matte_button(
-            RectI16::new(v2.x + (idx as i16) * 106, v2.y + 2, 102, 40),
+            RectI16::new(v2.x + (idx as i16) * 98, v2.y + 2, 90, 40),
             lbl,
             snap.config.buffer_frames == *frames,
             UiMsg::SetBufferFrames(*frames),
@@ -3126,6 +3131,10 @@ pub(crate) fn render_copy_target_popup(b: &mut PlanBuilder, ui: &UiState) {
         UiTextAlign::Center,
         TEXT_PRIMARY,
     );
+    b.add_target(
+        RectI16::new(inc_rect.x, 376, inc_rect.w, 40),
+        UiMsg::ToggleCopyIncludeSeq,
+    );
 
     let cancel_rect = RectI16::new(502, 380, 110, 44);
     b.fill_rounded(cancel_rect, 3, SURFACE_2);
@@ -3348,4 +3357,70 @@ pub(crate) fn render_progress_modal(b: &mut PlanBuilder, ui: &UiState) {
         UiTextAlign::Center,
         TEXT_MUTED,
     );
+}
+
+#[cfg(test)]
+mod c38_browser_utility_tests {
+    use crate::{update_ui, view_ui, TelemetrySnapshot, UiMsg, UiState};
+    use sp16_core::{ScreenId, TouchPoint};
+    use sp16_model::{AlsaBufferFrames, AppModel, UtilityTab};
+
+    #[test]
+    fn c38_utility_close_visible_center_hits_home() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Utility));
+        let snap = model.snapshot();
+        let tel = TelemetrySnapshot::from_snapshot(&snap);
+        let plan = view_ui(&snap, &tel, &ui);
+        let visible_center = TouchPoint::new_clamped(720, 60);
+        assert_eq!(
+            plan.hit_test(visible_center),
+            Some(UiMsg::NavScreen(ScreenId::Home))
+        );
+        assert_eq!(
+            plan.hit_test(TouchPoint::new_clamped(720, 74)),
+            Some(UiMsg::NavScreen(ScreenId::Home))
+        );
+        assert_eq!(
+            plan.hit_test(TouchPoint::new_clamped(770, 40)),
+            Some(UiMsg::NavScreen(ScreenId::Utility))
+        );
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(visible_center));
+        assert_eq!(model.active_screen(), ScreenId::Home);
+    }
+
+    #[test]
+    fn c38_utility_audio_buffer_buttons_stay_inside_row_and_card() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Utility));
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::SelectUtilityTab(UtilityTab::Audio),
+        );
+        let snap = model.snapshot();
+        let tel = TelemetrySnapshot::from_snapshot(&snap);
+        let plan = view_ui(&snap, &tel, &ui);
+        let mut rects = Vec::new();
+        for frames in [
+            AlsaBufferFrames::F64,
+            AlsaBufferFrames::F128,
+            AlsaBufferFrames::F256,
+        ] {
+            let action = UiMsg::SetBufferFrames(frames);
+            if let Some(target) = plan.hit_targets.iter().find(|t| t.action == action) {
+                assert!(target.rect.right() <= 730);
+                assert!(target.rect.right() <= 746);
+                assert!(target.rect.w >= 44 && target.rect.h >= 40);
+                rects.push(target.rect);
+            }
+        }
+        assert_eq!(rects.len(), 3);
+        if let (Some(a), Some(b), Some(c)) = (rects.first(), rects.get(1), rects.get(2)) {
+            assert!(a.right() <= b.x as i32);
+            assert!(b.right() <= c.x as i32);
+        }
+    }
 }

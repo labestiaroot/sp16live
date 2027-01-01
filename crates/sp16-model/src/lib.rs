@@ -1367,10 +1367,17 @@ fn estimate_track_bytes(trk: &TrackModel) -> usize {
         .saturating_add(trk.slice_markers.capacity() * core::mem::size_of::<usize>())
         .saturating_add(trk.waveform_peaks.capacity() * core::mem::size_of::<(i8, i8)>());
     for pat in trk.patterns.iter().flatten() {
-        total = total.saturating_add(core::mem::size_of::<TrackPatternData>());
-        let _ = pat;
+        total = total.saturating_add(estimate_pattern_bytes(pat));
     }
     total
+}
+
+fn estimate_pattern_bytes(pat: &TrackPatternData) -> usize {
+    core::mem::size_of::<TrackPatternData>().saturating_add(
+        pat.step_locks
+            .capacity()
+            .saturating_mul(core::mem::size_of::<ModelStepLock>()),
+    )
 }
 
 fn estimate_rack_bytes(rack: &RackModel) -> usize {
@@ -1507,16 +1514,8 @@ impl UndoEntry {
                 .saturating_add(estimate_rack_bytes(before))
                 .saturating_add(estimate_rack_bytes(after)),
             Self::PatternReplace { before, after, .. } => {
-                let b_sz = if before.is_some() {
-                    core::mem::size_of::<TrackPatternData>()
-                } else {
-                    0
-                };
-                let a_sz = if after.is_some() {
-                    core::mem::size_of::<TrackPatternData>()
-                } else {
-                    0
-                };
+                let b_sz = before.as_deref().map_or(0, estimate_pattern_bytes);
+                let a_sz = after.as_deref().map_or(0, estimate_pattern_bytes);
                 base.saturating_add(b_sz).saturating_add(a_sz)
             }
             Self::ClearPattern {
@@ -1524,16 +1523,8 @@ impl UndoEntry {
                 after_pattern,
                 ..
             } => {
-                let b_sz = if before_pattern.is_some() {
-                    core::mem::size_of::<TrackPatternData>()
-                } else {
-                    0
-                };
-                let a_sz = if after_pattern.is_some() {
-                    core::mem::size_of::<TrackPatternData>()
-                } else {
-                    0
-                };
+                let b_sz = before_pattern.as_deref().map_or(0, estimate_pattern_bytes);
+                let a_sz = after_pattern.as_deref().map_or(0, estimate_pattern_bytes);
                 base.saturating_add(b_sz).saturating_add(a_sz)
             }
             Self::FxPresetApplied {
@@ -2784,21 +2775,32 @@ impl AppModel {
     /// `dirty_scenes_mask() == 0`). Call immediately after `AtomicFs::save_bundle` succeeds.
     #[inline]
     pub fn mark_saved(&mut self) {
-        self.dirty_scenes_mask = 0;
-        self.project_dirty = false;
-        self.undo_log.mark_saved();
+        self.mark_saved_at(self.undo_log.state_id());
     }
 
-    /// Marks the active project as cleanly persisted at `bundle_path` with `manifest_sha256`,
-    /// recording the bundle origin so future incremental saves to this exact unmodified bundle
-    /// can safely reuse clean `scene-XX.cbor` files.
-    pub fn mark_saved_at(&mut self, bundle_path: &Path, manifest_sha256: [u8; 32]) {
+    /// Marks the active project as cleanly persisted at `saved_state_id`, clearing
+    /// `dirty_scenes_mask` / `project_dirty` ONLY when no newer edit occurred while the
+    /// save was in flight.
+    pub fn mark_saved_at(&mut self, saved_state_id: u64) {
+        self.undo_log.mark_clean_at(saved_state_id);
+        if self.undo_log.state_id() == saved_state_id {
+            self.dirty_scenes_mask = 0;
+            self.project_dirty = false;
+        }
+    }
+
+    /// Records the saved bundle origin at `bundle_path` with `manifest_sha256` and marks
+    /// clean at `saved_state_id` (race-guarded like [`Self::mark_saved_at`]).
+    pub fn mark_saved_bundle_at(
+        &mut self,
+        bundle_path: &Path,
+        manifest_sha256: [u8; 32],
+        saved_state_id: u64,
+    ) {
         let canon =
             std::fs::canonicalize(bundle_path).unwrap_or_else(|_| bundle_path.to_path_buf());
         self.loaded_bundle_origin = Some((canon, manifest_sha256));
-        self.dirty_scenes_mask = 0;
-        self.project_dirty = false;
-        self.undo_log.mark_saved();
+        self.mark_saved_at(saved_state_id);
     }
 
     /// Returns the canonical path and `manifest.cbor` SHA-256 of the bundle this model was loaded
@@ -8532,5 +8534,114 @@ mod tests {
         assert_eq!(model.dirty_scenes_mask(), (1u16 << 5) | (1u16 << 9));
         assert_eq!(model.snapshot().revision, rev1.wrapping_add(1));
         assert!(model.is_dirty());
+    }
+
+    #[test]
+    fn mark_saved_at_race_guard_keeps_dirty_when_newer_edit_occurred() {
+        let mut model = AppModel::new();
+        model.dispatch(Command::ToggleStep {
+            rack: RackId::ZERO,
+            track: TrackId::ZERO,
+            pattern: 0,
+            step: 0,
+        });
+        let saved_state_id = model.undo_log().state_id();
+        model.mark_saved_at(saved_state_id);
+        assert!(!model.is_dirty());
+        assert_eq!(model.dirty_scenes_mask(), 0);
+
+        model.dispatch(Command::ToggleStep {
+            rack: RackId::ZERO,
+            track: TrackId::ZERO,
+            pattern: 0,
+            step: 1,
+        });
+        let dirty_mask = model.dirty_scenes_mask();
+        assert!(dirty_mask != 0);
+        model.mark_saved_at(saved_state_id);
+        assert!(model.is_dirty());
+        assert_eq!(model.dirty_scenes_mask(), dirty_mask);
+    }
+
+    #[test]
+    fn undo_pattern_byte_accounting_includes_step_locks_heap_capacity() {
+        use sp16_core::LockSlot;
+        use sp16_seq::LockChange;
+
+        let mut with_locks = TrackPatternData::new();
+        for step in 0..16u8 {
+            with_locks.set_step_lock(ModelStepLock {
+                step,
+                slot: LockSlot::TrackVolume,
+                value: 0.5,
+                change: LockChange::Hold,
+            });
+        }
+        let lock_heap = with_locks
+            .step_locks
+            .capacity()
+            .saturating_mul(core::mem::size_of::<ModelStepLock>());
+        assert!(lock_heap > 0);
+
+        let empty_pattern = Arc::new(TrackPatternData::new());
+        let locked_pattern = Arc::new(with_locks);
+        let base_replace = UndoEntry::PatternReplace {
+            rack: RackId::ZERO,
+            track: TrackId::ZERO,
+            pattern: 0,
+            before: Some(Arc::clone(&empty_pattern)),
+            after: None,
+        };
+        let locked_replace = UndoEntry::PatternReplace {
+            rack: RackId::ZERO,
+            track: TrackId::ZERO,
+            pattern: 0,
+            before: Some(Arc::clone(&locked_pattern)),
+            after: None,
+        };
+        assert_eq!(
+            locked_replace.estimated_bytes(),
+            base_replace.estimated_bytes().saturating_add(lock_heap)
+        );
+
+        let base_clear = UndoEntry::ClearPattern {
+            rack: RackId::ZERO,
+            track: TrackId::ZERO,
+            pattern: 0,
+            before_pattern: Some(empty_pattern),
+            after_pattern: None,
+            before_len: 16,
+            after_len: 16,
+            before_queued: None,
+            after_queued: None,
+            before_epoch: 0,
+            after_epoch: 0,
+        };
+        let locked_clear = UndoEntry::ClearPattern {
+            rack: RackId::ZERO,
+            track: TrackId::ZERO,
+            pattern: 0,
+            before_pattern: Some(Arc::clone(&locked_pattern)),
+            after_pattern: None,
+            before_len: 16,
+            after_len: 16,
+            before_queued: None,
+            after_queued: None,
+            before_epoch: 0,
+            after_epoch: 0,
+        };
+        assert_eq!(
+            locked_clear.estimated_bytes(),
+            base_clear.estimated_bytes().saturating_add(lock_heap)
+        );
+
+        let mut trk_empty = TrackModel::new(0);
+        trk_empty.patterns[0] = Some(Arc::new(TrackPatternData::new()));
+        let mut trk_locks = TrackModel::new(0);
+        trk_locks.patterns[0] = Some(locked_pattern);
+        assert_eq!(
+            estimate_track_bytes(&trk_locks),
+            estimate_track_bytes(&trk_empty).saturating_add(lock_heap)
+        );
     }
 }

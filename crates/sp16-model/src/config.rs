@@ -13,7 +13,7 @@
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sp16_core::{TouchCalError, TouchCalibration, SPI_DIMMER_MAX, SPI_DIMMER_MIN};
@@ -594,6 +594,66 @@ pub fn validate_config_path(path: &Path) -> Result<(), ConfigError> {
         }
     }
 
+    validate_config_no_symlink_ancestors(path)?;
+    Ok(())
+}
+
+fn is_allowed_system_symlink_ancestor(prefix: &Path) -> bool {
+    matches!(
+        prefix.to_str(),
+        Some(
+            "/bin"
+                | "/etc"
+                | "/home"
+                | "/lib"
+                | "/lib64"
+                | "/run"
+                | "/sbin"
+                | "/tmp"
+                | "/usr"
+                | "/var"
+                | "/var/lock"
+                | "/var/run"
+                | "/var/tmp"
+        )
+    )
+}
+
+fn is_forbidden_system_prefix(path: &Path) -> bool {
+    path.starts_with("/dev") || path.starts_with("/sys") || path.starts_with("/proc")
+}
+
+fn validate_config_no_symlink_ancestors(path: &Path) -> Result<(), ConfigError> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    let mut prefix = PathBuf::new();
+    for comp in parent.components() {
+        match comp {
+            Component::RootDir | Component::Prefix(_) => prefix.push(comp.as_os_str()),
+            Component::CurDir => continue,
+            Component::ParentDir => return Err(ConfigError::InvalidPath),
+            Component::Normal(seg) => {
+                prefix.push(seg);
+                match fs::symlink_metadata(&prefix) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            if !is_allowed_system_symlink_ancestor(&prefix) {
+                                return Err(ConfigError::SymlinkNotAllowed);
+                            }
+                            let target = fs::canonicalize(&prefix)
+                                .map_err(|_| ConfigError::SymlinkNotAllowed)?;
+                            if is_forbidden_system_prefix(&target) {
+                                return Err(ConfigError::ForbiddenPath);
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+                    Err(err) => return Err(ConfigError::from(err)),
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -857,5 +917,29 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_config_path_rejects_symlink_ancestors() {
+        let Ok(dir) = make_temp_dir("symlink_ancestor") else {
+            return;
+        };
+        let real = dir.join("real");
+        assert!(fs::create_dir_all(&real).is_ok());
+        let link = dir.join("linkdir");
+        assert!(std::os::unix::fs::symlink(&real, &link).is_ok());
+        assert_eq!(
+            validate_config_path(&link.join("sp16live.cbor")),
+            Err(ConfigError::SymlinkNotAllowed)
+        );
+        let dev_link = dir.join("devlink");
+        if std::os::unix::fs::symlink("/dev", &dev_link).is_ok() {
+            assert!(matches!(
+                validate_config_path(&dev_link.join("null")),
+                Err(ConfigError::SymlinkNotAllowed) | Err(ConfigError::ForbiddenPath)
+            ));
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -38,6 +38,12 @@ echo "${HEADER}" | grep -Eq '^[[:space:]]*Class:[[:space:]]+ELF32$' \
 echo "${HEADER}" | grep -Eq '^[[:space:]]*Machine:[[:space:]]+ARM$' \
   || fail "expected Machine: ARM"
 
+echo "${HEADER}" | grep -Eq '^[[:space:]]*Data:.*little endian[[:space:]]*$' \
+  || fail "expected Data: little endian (ELF32 LSB)"
+
+echo "${ATTRS}" | grep -Eq '^[[:space:]]*Tag_CPU_arch:[[:space:]]+v7[[:space:]]*$' \
+  || fail "expected Tag_CPU_arch: v7 (ARMv7 only; ARMv8/non-v7 rejected to avoid SIGILL on Cortex-A9)"
+
 echo "${ATTRS}" | grep -Eq '^[[:space:]]*Tag_ABI_VFP_args:[[:space:]]+VFP registers$' \
   || fail "expected Tag_ABI_VFP_args: VFP registers (hard-float armhf)"
 
@@ -66,4 +72,4 @@ fi
 echo "${PROGS}" | grep -Fq '[Requesting program interpreter: /lib/ld-linux-armhf.so.3]' \
   || fail "expected dynamic linker /lib/ld-linux-armhf.so.3"
 
-echo "verify-armhf-elf: PASS (${ELF_PATH}: ELF32 ARM, VFP registers, no hw-div, ld-linux-armhf.so.3)"
+echo "verify-armhf-elf: PASS (${ELF_PATH}: ELF32 little-endian ARM v7, VFP registers, no hw-div, ld-linux-armhf.so.3)"

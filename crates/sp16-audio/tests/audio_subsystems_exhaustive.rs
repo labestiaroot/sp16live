@@ -273,6 +273,11 @@ fn voice_all_stretch_modes_render_clean_and_panic_releases_stretchers() -> Resul
     }
 
     pool.panic_fade_all();
+    assert_eq!(pool.active_stretch_slot_count(), 2);
+    for track in [t_wsola, t_pvoc] {
+        let (_bl, _br, mixed) = render_track(&mut pool, r0, track, &bank);
+        assert!(mixed >= 1);
+    }
     assert_eq!(pool.active_stretch_slot_count(), 0);
     Ok(())
 }

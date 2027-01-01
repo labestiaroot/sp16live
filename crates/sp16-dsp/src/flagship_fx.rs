@@ -1489,8 +1489,8 @@ impl FxProcessor for MasterLimiterFx {
 
             let lim_l = clamp_f32(del_l * hard_g_l, -ceil, ceil);
             let lim_r = clamp_f32(del_r * hard_g_r, -ceil, ceil);
-            let out_l = raw_l * dry + lim_l * wet;
-            let out_r = raw_r * dry + lim_r * wet;
+            let out_l = del_l * dry + lim_l * wet;
+            let out_r = del_r * dry + lim_r * wet;
 
             let op = abs_f32(out_l).max(abs_f32(out_r));
             if op > blk_out_pk {
@@ -2401,5 +2401,29 @@ mod wave3_audit_tests {
                 "inline vs slice mismatch at {i}: {a} vs {b}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod convergence_c38_master_limiter_tests {
+    use super::*;
+
+    #[test]
+    fn dry_path_is_aligned_with_lookahead_delay() {
+        let mut fx = MasterLimiterFx::new_44k1();
+        fx.set_params(FxParams([0.0, 1.0, 0.2, 0.25, 1.0, 0.5]));
+        let mut left = [0.0f32; BLOCK_FRAMES];
+        let mut right = [0.0f32; BLOCK_FRAMES];
+        left[0] = 0.5;
+
+        fx.process_block(&mut left, &mut right);
+        assert!(left.iter().all(|&sample| sample == 0.0));
+
+        left.fill(0.0);
+        right.fill(0.0);
+        fx.process_block(&mut left, &mut right);
+        let delayed_idx = LIMITER_LOOKAHEAD_SAMPLES - BLOCK_FRAMES;
+        assert!(left[..delayed_idx].iter().all(|&sample| sample == 0.0));
+        assert!((left[delayed_idx] - 0.5).abs() < 1.0e-3);
     }
 }

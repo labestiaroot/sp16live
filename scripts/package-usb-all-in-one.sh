@@ -471,7 +471,7 @@ echo "package-usb-all-in-one: verified apps/live-kernel/ payloads and SHA256SUMS
 # C. Self-Contained apps/sp16live/ (BOOT-CONTRACT v0.2, QEMU armhf verified)
 # ---------------------------------------------------------------------------
 SP16_STAGE="${WORK_TMP}/sp16live-stage"
-bash "${PACKAGE_BUNDLE}" "${BINARY_PATH}" "${SP16_STAGE}" --auto-sysroot --verify-qemu
+bash "${PACKAGE_BUNDLE}" "${BINARY_PATH}" "${SP16_STAGE}" --auto-sysroot --verify-qemu --require-dri
 
 rm -rf "${USB_ROOT}/apps/sp16live"
 cp -a "${SP16_STAGE}/apps/sp16live" "${USB_ROOT}/apps/sp16live"

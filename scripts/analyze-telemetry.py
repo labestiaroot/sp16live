@@ -269,19 +269,45 @@ class Collector:
 
 def collect_from_dir(root: Path) -> Collector:
     c = Collector()
-    if not root.exists():
+    try:
+        root_exists = root.exists()
+        root_is_dir = root.is_dir()
+    except OSError as exc:
+        c.collection_failures.append({"reason": "root_unreadable", "error": type(exc).__name__})
+        for name in REQUIRED_EVIDENCE_FILES:
+            c.missing_required.append(name)
+        return c
+    if not root_exists:
+        for name in REQUIRED_EVIDENCE_FILES:
+            c.missing_required.append(name)
+        return c
+    if not root_is_dir:
+        c.collection_failures.append({"reason": "root_not_directory"})
         for name in REQUIRED_EVIDENCE_FILES:
             c.missing_required.append(name)
         return c
 
-    present = {p.name.lower() for p in root.iterdir() if p.is_file()}
+    try:
+        present = {p.name.lower() for p in root.iterdir() if p.is_file()}
+    except OSError as exc:
+        c.collection_failures.append({"reason": "root_unreadable", "error": type(exc).__name__})
+        for name in REQUIRED_EVIDENCE_FILES:
+            c.missing_required.append(name)
+        return c
     for name in REQUIRED_EVIDENCE_FILES:
         if name not in present:
             c.missing_required.append(name)
 
     failures_path = root / "collection-failures.jsonl"
     if failures_path.is_file():
-        for line in failures_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            failures_text = failures_path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            c.collection_failures.append(
+                {"reason": "collection_failures_unreadable", "error": type(exc).__name__}
+            )
+            failures_text = ""
+        for line in failures_text.splitlines():
             line = line.strip()
             if not line:
                 continue
@@ -299,7 +325,13 @@ def collect_from_dir(root: Path) -> Collector:
         except (json.JSONDecodeError, ValueError, OSError):
             pass
 
-    for path in sorted(root.rglob("*")):
+    try:
+        discovered_paths = sorted(root.rglob("*"))
+    except OSError as exc:
+        c.collection_failures.append({"reason": "root_unreadable", "error": type(exc).__name__})
+        return c
+
+    for path in discovered_paths:
         if not path.is_file():
             continue
         name = path.name.lower()
@@ -593,7 +625,12 @@ def run_analysis(root: Path, json_mode: bool, md_out: Path | None, allow_incompl
     col = collect_from_dir(root)
     summary = build_summary(col, root, allow_incomplete)
     row = markdown_row(summary)
-    md_path = append_markdown(root, row, md_out)
+    md_path = None
+    try:
+        md_path = append_markdown(root, row, md_out)
+    except OSError as exc:
+        if not json_mode:
+            print(f"markdown: unavailable ({type(exc).__name__})", file=sys.stderr)
     try:
         (root / "telemetry-summary.json").write_text(
             json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -604,7 +641,8 @@ def run_analysis(root: Path, json_mode: bool, md_out: Path | None, allow_incompl
         print(json.dumps(summary, sort_keys=True))
     else:
         print(row)
-        print(f"markdown: {md_path}")
+        if md_path is not None:
+            print(f"markdown: {md_path}")
     return summary
 
 

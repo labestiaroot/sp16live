@@ -164,6 +164,31 @@ assert_tree_no_symlinks() {
   fi
 }
 
+assert_no_symlink_destination_ancestors() {
+  local rel_path="$1"
+  local cur="${USB_MOUNT}"
+  if [ -L "${cur}" ]; then
+    die "refused symlink destination root: ${cur}"
+  fi
+  local dir_rel
+  dir_rel="$(dirname -- "${rel_path}")"
+  while [ -n "${dir_rel}" ] && [ "${dir_rel}" != "." ]; do
+    local seg
+    if [ "${dir_rel#*/}" = "${dir_rel}" ]; then
+      seg="${dir_rel}"
+      dir_rel=""
+    else
+      seg="${dir_rel%%/*}"
+      dir_rel="${dir_rel#*/}"
+    fi
+    [ -n "${seg}" ] || continue
+    cur="${cur}/${seg}"
+    if [ -L "${cur}" ]; then
+      die "refused symlink destination ancestor for bootmenu file: ${cur}"
+    fi
+  done
+}
+
 verify_usb_mount() {
   local target="$1"
   assert_safe_path_string "${target}" "--usb-mount"
@@ -173,7 +198,7 @@ verify_usb_mount() {
   local canonical
   canonical="$(cd "${target}" && pwd -P)"
   case "${canonical}" in
-    /|/boot|/boot/*|/dev|/dev/*|/etc|/etc/*|/proc|/proc/*|/sys|/sys/*|/usr|/usr/*|/var|/var/*|/bin|/sbin|/lib|/lib64|/root|/root/*|/home)
+    /|/boot|/boot/*|/dev|/dev/*|/etc|/etc/*|/proc|/proc/*|/sys|/sys/*|/usr|/usr/*|/var|/var/*|/bin|/sbin|/lib|/lib64|/root|/root/*|/home|/home/*)
       die "refused protected system path for --usb-mount: ${canonical}"
       ;;
   esac
@@ -397,6 +422,36 @@ verify_sha256sums_dir() {
   else
     die "neither sha256sum nor shasum found in PATH"
   fi
+
+  # Fail-closed: reject any extra unmanifested regular file in the bundle.
+  local unmanifested
+  if ! unmanifested="$(
+    cd "${bundle_dir}" && find . -type f ! -path './SHA256SUMS.txt' -print | LC_ALL=C awk '
+      BEGIN {
+        while ((getline line < "SHA256SUMS.txt") > 0) {
+          n = split(line, parts, /[[:space:]]+/)
+          if (n < 2) continue
+          path = line
+          sub(/^[0-9a-fA-F]{64}[[:space:]]+\*?/, "", path)
+          sub(/^\.\//, "", path)
+          listed[path] = 1
+        }
+        close("SHA256SUMS.txt")
+      }
+      {
+        rel = $0
+        sub(/^\.\//, "", rel)
+        if (!(rel in listed)) {
+          print rel
+        }
+      }
+    '
+  )"; then
+    die "failed to scan ${bundle_dir} for unmanifested files"
+  fi
+  if [ -n "${unmanifested}" ]; then
+    die "refused unmanifested regular file(s) in ${bundle_dir}: $(printf '%s' "${unmanifested}" | tr '\n' ' ')"
+  fi
 }
 
 copy_tree_merge() {
@@ -480,6 +535,9 @@ if [ -n "${NEWKERNEL_ZIP}" ]; then
     NEWKERNEL_APP_SRC="${NK_EXTRACTED}"
   fi
   assert_tree_no_symlinks "${NEWKERNEL_APP_SRC}"
+  [ -f "${NEWKERNEL_APP_SRC}/SHA256SUMS.txt" ] \
+    || die "--newkernel-zip missing required SHA256SUMS.txt: ${NEWKERNEL_APP_SRC}"
+  verify_sha256sums_dir "${NEWKERNEL_APP_SRC}"
 fi
 
 BOOTMENU_SRC=""
@@ -612,7 +670,12 @@ if [ -n "${BOOTMENU_SRC}" ]; then
         die "refused bootmenu file overlapping managed path: ${rel}"
         ;;
     esac
+    assert_no_symlink_destination_ancestors "${rel}"
+    if [ -L "${USB_MOUNT}/${rel}" ]; then
+      die "refused symlink bootmenu destination file: ${USB_MOUNT}/${rel}"
+    fi
     mkdir -p "${USB_MOUNT}/$(dirname -- "${rel}")"
+    assert_no_symlink_destination_ancestors "${rel}"
     cp -p "${BOOTMENU_SRC}/${rel}" "${USB_MOUNT}/${rel}"
   done < <(cd "${BOOTMENU_SRC}" && find . -type f -print0)
   echo "stage-sp16-usb: staged sp16boot root files into ${USB_MOUNT}/"

@@ -107,6 +107,7 @@ pub enum ClapPreflightError {
     MalformedSymbolTable,
     MissingClapEntry,
     ForbiddenExportSymbol,
+    CachedUnverifiedDso,
 }
 
 #[inline]
@@ -947,6 +948,9 @@ impl ClapSlotRuntime {
 
     /// Snapshot opaque `clap.state` bytes (off-RT). Returns preserved placeholder bytes if missing.
     pub fn snapshot_state(&mut self) -> &[u8] {
+        if self.quarantined {
+            return &self.state_bytes;
+        }
         if let Some(proc_box) = self.processor.as_ref() {
             self.state_bytes.clear();
             proc_box.save_state(&mut self.state_bytes);
@@ -962,6 +966,9 @@ impl ClapSlotRuntime {
 
     /// Load opaque `clap.state` bytes into the live plugin or preserve them in the placeholder (off-RT).
     pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        if self.quarantined {
+            return false;
+        }
         self.state_bytes.clear();
         self.state_bytes.extend_from_slice(bytes);
         if let Some(proc_box) = self.processor.as_mut() {
@@ -998,6 +1005,9 @@ impl ClapSlotRuntime {
     /// Reset internal plugin DSP state (zero heap allocations).
     #[inline]
     pub fn reset(&mut self) {
+        if self.quarantined {
+            return;
+        }
         if let Some(proc_box) = self.processor.as_mut() {
             let _guard = KeepDenormalMode::enter();
             proc_box.reset();
@@ -2098,6 +2108,75 @@ mod convergence_c19_clap_tests {
         fn drop(&mut self) {
             self.dropped.store(true, Ordering::SeqCst);
         }
+    }
+
+    struct QuarantineReentryTracker {
+        reset_calls: Arc<AtomicUsize>,
+        save_calls: Arc<AtomicUsize>,
+        load_calls: Arc<AtomicUsize>,
+    }
+
+    impl ClapProcessor for QuarantineReentryTracker {
+        fn plugin_id(&self) -> &str {
+            "org.test.reentry"
+        }
+
+        fn kind(&self) -> ClapPluginKind {
+            ClapPluginKind::Effect
+        }
+
+        fn process(
+            &mut self,
+            _left: &mut [f32; BLOCK_FRAMES],
+            _right: &mut [f32; BLOCK_FRAMES],
+            _remote_controls: &[f32; 6],
+        ) {
+        }
+
+        fn reset(&mut self) {
+            self.reset_calls.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn save_state(&self, out: &mut Vec<u8>) {
+            self.save_calls.fetch_add(1, Ordering::SeqCst);
+            out.extend_from_slice(b"BAD");
+        }
+
+        fn load_state(&mut self, bytes: &[u8]) -> bool {
+            self.load_calls.fetch_add(1, Ordering::SeqCst);
+            bytes == b"PRE"
+        }
+    }
+
+    #[test]
+    fn quarantined_slot_never_reenters_plugin_on_reset_snapshot_or_restore() {
+        let reset_calls = Arc::new(AtomicUsize::new(0));
+        let save_calls = Arc::new(AtomicUsize::new(0));
+        let load_calls = Arc::new(AtomicUsize::new(0));
+        let mut slot = ClapSlotRuntime::new(Box::new(QuarantineReentryTracker {
+            reset_calls: Arc::clone(&reset_calls),
+            save_calls: Arc::clone(&save_calls),
+            load_calls: Arc::clone(&load_calls),
+        }));
+        assert!(slot.restore_state(b"PRE"));
+        assert_eq!(load_calls.load(Ordering::SeqCst), 1);
+
+        let mut left = [0.1f32; BLOCK_FRAMES];
+        let mut right = [-0.1f32; BLOCK_FRAMES];
+        let outcome =
+            slot.process_block_with_elapsed_us(&mut left, &mut right, CLAP_SINGLE_BLOCK_TIMEOUT_US);
+        assert!(outcome.newly_quarantined);
+        assert!(slot.is_quarantined());
+
+        slot.reset();
+        let snap = slot.snapshot_state().to_vec();
+        let restored = slot.restore_state(b"NEW");
+        assert_eq!(snap.as_slice(), &b"PRE"[..]);
+        assert!(!restored);
+        assert_eq!(slot.state_bytes(), &b"PRE"[..]);
+        assert_eq!(reset_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(save_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(load_calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

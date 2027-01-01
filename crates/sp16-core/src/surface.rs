@@ -249,10 +249,8 @@ impl PadModeHoldState {
         self.held_mode = Some(mode);
         self.hold_ms = 0;
         self.engaged = false;
-        // if pressing a different mode, remember current as previous for hold-restore.
-        if mode != self.active {
-            self.previous = self.active;
-        }
+        // Remember current as previous for hold-restore (including re-pressing active mode).
+        self.previous = self.active;
     }
 
     /// Tick while held. When threshold crossed, temporarily switch to held mode.
@@ -1034,6 +1032,7 @@ pub struct EncoderAccel {
     run_count: u16,
     ema_interval_ms: f32,
     have_ema: bool,
+    initialized: bool,
     current_multiplier: i32,
 }
 
@@ -1056,6 +1055,7 @@ impl EncoderAccel {
             run_count: 0,
             ema_interval_ms: 0.0,
             have_ema: false,
+            initialized: false,
             current_multiplier: 1,
         }
     }
@@ -1080,7 +1080,7 @@ impl EncoderAccel {
         let dir = if delta > 0 { 1i8 } else { -1i8 };
 
         // Idle timeout / direction change resets run.
-        let idle_reset = self.last_turn_ms == 0
+        let idle_reset = !self.initialized
             || now_ms.saturating_sub(self.last_turn_ms) > Self::IDLE_RESET_MS
             || (self.last_direction != 0 && dir != self.last_direction);
 
@@ -1091,7 +1091,7 @@ impl EncoderAccel {
             self.current_multiplier = 1;
         }
 
-        if self.last_turn_ms != 0 && !idle_reset {
+        if self.initialized && !idle_reset {
             let dt = now_ms.saturating_sub(self.last_turn_ms) as f32;
             if self.have_ema {
                 self.ema_interval_ms =
@@ -1104,6 +1104,7 @@ impl EncoderAccel {
 
         self.last_turn_ms = now_ms;
         self.last_direction = dir;
+        self.initialized = true;
         self.run_count = self.run_count.saturating_add(1);
 
         // Warm-up: first 2 detents return 1x.
@@ -1647,6 +1648,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pad_mode_hold_repress_active_keeps_active_on_release() {
+        let mut state = PadModeHoldState::new(PadMode::TrackTrigger);
+        state.press(PadMode::Mute);
+        assert_eq!(state.release(PadMode::Mute), PadMode::Mute);
+        assert_eq!(state.previous(), PadMode::TrackTrigger);
+
+        // Press and hold the already-active mode: release must not restore stale previous.
+        state.press(PadMode::Mute);
+        state.tick((PadModeHoldState::DEFAULT_THRESHOLD_MS + 1) as u16);
+        assert!(state.is_engaged());
+        assert_eq!(state.release(PadMode::Mute), PadMode::Mute);
+        assert_eq!(state.previous(), PadMode::Mute);
+    }
+
+    #[test]
+    fn encoder_accel_zero_timestamp_initializes_and_accelerates() {
+        let mut accel = EncoderAccel::new();
+        assert_eq!(accel.accelerate(1, 0, 1024), 1);
+        assert_eq!(accel.accelerate(1, 4, 1024), 1);
+        assert_eq!(accel.accelerate(1, 8, 1024), 8);
     }
 
     #[test]

@@ -461,7 +461,7 @@ impl Default for TelemetryAggregator {
             rack_hold: [0; RACK_COUNT],
             track_hold: [0; TRACK_COUNT],
             master_hold: 0,
-            thermal_c: 42.5,
+            thermal_c: 0.0,
             ram_used_mib: 0,
             detected_input_bpm: None,
         }
@@ -9192,6 +9192,17 @@ mod tests {
         engine.apply_command(RtCommand::Play);
         assert_eq!(engine.seq.global_tick, 0);
         assert!(engine.seq.playing);
+    }
+
+    #[test]
+    fn telemetry_default_reports_unavailable_zero_thermal() {
+        let agg = TelemetryAggregator::default();
+        assert_eq!(agg.thermal_c, 0.0);
+        let mut agg = TelemetryAggregator::default();
+        let model = AppModel::new();
+        let rt = RtTelemetry::default();
+        let ui = agg.build(&rt, &model);
+        assert_eq!(ui.thermal_c, 0.0);
     }
 
     #[test]

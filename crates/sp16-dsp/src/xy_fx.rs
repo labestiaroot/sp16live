@@ -244,6 +244,12 @@ impl XyFxProcessor {
         } else {
             SAMPLE_RATE_F32
         };
+        if self.svf_l.sample_rate() != sr {
+            self.svf_l.set_sample_rate(sr);
+        }
+        if self.svf_r.sample_rate() != sr {
+            self.svf_r.set_sample_rate(sr);
+        }
         let cx = time_const_coeff(5.0, sr);
         let cy = cx;
         let attack = time_const_coeff(5.0, sr);
@@ -1092,5 +1098,32 @@ mod convergence_c37_xy_fx_tests {
             max_deviation > 0.1,
             "VintagePitch delay was static: max_deviation={max_deviation}"
         );
+    }
+}
+
+#[cfg(test)]
+mod convergence_c38_xy_sample_rate_tests {
+    use super::*;
+
+    #[test]
+    fn process_block_syncs_svf_sample_rate_to_runtime_rate() {
+        let mut proc = XyFxProcessor::new();
+        let params = XyFxParams {
+            mode: XyFxMode::Filter,
+            x: 0.6,
+            y: 0.4,
+            touch: true,
+            bypass: false,
+            mix: 1.0,
+            ..Default::default()
+        };
+        proc.set_params(params);
+        let mut left = [0.25f32; BLOCK_FRAMES];
+        let mut right = [-0.25f32; BLOCK_FRAMES];
+
+        proc.process_block(&mut left, &mut right, 120.0, 48_000.0);
+
+        assert_eq!(proc.svf_l.sample_rate(), 48_000.0);
+        assert_eq!(proc.svf_r.sample_rate(), 48_000.0);
     }
 }

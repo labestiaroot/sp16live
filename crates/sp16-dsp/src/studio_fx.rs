@@ -2082,6 +2082,7 @@ impl StudioMultiDelayFx {
     ) {
         let cap = buf_l.len().min(buf_r.len());
         if cap < 8 {
+            let _ = scrub_stereo_block(left, right);
             return;
         }
         if cap >= DELAY_4S_LEN && !self.use_external_buffer_range {
@@ -3299,5 +3300,45 @@ mod convergence_c37_studio_delay_tests {
         assert!(advanced_sub, "studio cur_sub_tap never advanced");
         assert!(fx.target_delay_l > initial_l);
         assert!(abs_f32(fx.target_sub_tap - fx.cur_sub_tap) <= 0.5 + 1.0e-3);
+    }
+}
+
+#[cfg(test)]
+mod convergence_c38_studio_delay_tiny_cap_tests {
+    use super::*;
+
+    #[test]
+    fn tiny_cap_path_scrubs_non_finite_and_subnormal_inputs() {
+        let mut fx = StudioMultiDelayFx::new_44k1();
+        let mut left = [0.25f32; BLOCK_FRAMES];
+        let mut right = [-0.25f32; BLOCK_FRAMES];
+        left[0] = f32::NAN;
+        left[1] = f32::INFINITY;
+        left[2] = f32::from_bits(0x0000_0001);
+        right[0] = f32::NEG_INFINITY;
+        right[1] = f32::from_bits(0x0000_0003);
+        right[2] = f32::NAN;
+        let mut buf_l = [0.0f32; 4];
+        let mut buf_r = [0.0f32; 4];
+        let mut write_idx = 5usize;
+
+        fx.process_block_with_slices(
+            &mut left,
+            &mut right,
+            &mut buf_l,
+            &mut buf_r,
+            &mut write_idx,
+        );
+
+        assert_eq!(write_idx, 5);
+        assert_eq!(left[0], 0.0);
+        assert_eq!(left[1], 0.0);
+        assert_eq!(left[2], 0.0);
+        assert_eq!(left[3], 0.25);
+        assert_eq!(right[0], 0.0);
+        assert_eq!(right[1], 0.0);
+        assert_eq!(right[2], 0.0);
+        assert_eq!(right[3], -0.25);
+        assert!(left.iter().chain(right.iter()).all(|v| v.is_finite()));
     }
 }
