@@ -9517,3 +9517,30 @@ fn c40_c41_presets_and_resume_guard_hardening() -> Result<(), String> {
     let _ = fs::remove_dir_all(&base);
     Ok(())
 }
+
+#[test]
+fn set_source_prj_bytes_marks_dirty_and_blocks_stale_mark_saved() {
+    let mut model = AppModel::new();
+    model.mark_saved();
+    assert!(!model.is_dirty());
+    let saved_state = model.undo_log().state_id();
+    let saved_rev = model.persisted_revision();
+
+    model.set_source_prj_bytes(Some(b"PRJ_ARCHIVE_BYTES".to_vec()));
+    assert!(model.is_dirty());
+    assert_ne!(model.persisted_revision(), saved_rev);
+
+    model.mark_saved_if_unchanged(saved_state, saved_rev);
+    assert!(model.is_dirty());
+    assert_eq!(
+        model.source_prj_bytes(),
+        Some(b"PRJ_ARCHIVE_BYTES".as_slice())
+    );
+
+    model.mark_saved();
+    assert!(!model.is_dirty());
+
+    model.set_source_prj_bytes(None);
+    assert!(model.is_dirty());
+    assert!(model.source_prj_bytes().is_none());
+}

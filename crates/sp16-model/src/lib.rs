@@ -2874,6 +2874,8 @@ impl AppModel {
 
     pub fn set_source_prj_bytes(&mut self, bytes: Option<Vec<u8>>) {
         self.source_prj_bytes = bytes;
+        self.persisted_revision = self.persisted_revision.wrapping_add(1);
+        self.undo_log.bump_state_id();
     }
 
     #[inline]
