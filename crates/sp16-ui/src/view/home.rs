@@ -505,12 +505,7 @@ fn render_dual_split_panes(
             } else {
                 BORDER_HAIRLINE
             };
-            b.stroke_rounded(
-                rect,
-                3,
-                if is_sel && !left_focused { 2 } else { 1 },
-                border,
-            );
+            b.stroke_rounded(rect, 3, if is_sel && !left_focused { 2 } else { 1 }, border);
 
             let chip_col = if loaded && !trk.mute {
                 rack_color(idx)

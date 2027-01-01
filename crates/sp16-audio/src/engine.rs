@@ -3621,9 +3621,10 @@ impl AudioEngine {
                     XyFxTarget::Rack(rr) if usize::from(rr) < RACK_COUNT => {
                         self.wake_rack(RackId::clamped(rr));
                     }
-                    XyFxTarget::Track { rack: rr, track: tt }
-                        if usize::from(rr) < RACK_COUNT && usize::from(tt) < TRACK_COUNT =>
-                    {
+                    XyFxTarget::Track {
+                        rack: rr,
+                        track: tt,
+                    } if usize::from(rr) < RACK_COUNT && usize::from(tt) < TRACK_COUNT => {
                         self.wake_track(RackId::clamped(rr), TrackId::clamped(tt));
                     }
                     _ => {}
@@ -4647,8 +4648,7 @@ impl AudioEngine {
                 let track_fx_sleeping = self.track_fx.all_track_tails_sleeping(rack_id, track_id);
                 let track_clap_sleeping =
                     self.clap_pool.all_track_tails_sleeping(rack_id, track_id);
-                let track_scratch_busy =
-                    rack_scratch_active && rack_scratch_track == Some(t as u8);
+                let track_scratch_busy = rack_scratch_active && rack_scratch_track == Some(t as u8);
                 let track_owns_p6 = p6_owner == Prophet6Owner::Track(rack_id, track_id);
 
                 if track_quiet
