@@ -672,26 +672,40 @@ fn canonical_dso_key(path: &Path) -> PathBuf {
 static CLAP_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "linux")]
-fn stage_clap_binary(source_path: &Path, bytes: &[u8]) -> Result<PathBuf, ClapLoadError> {
+fn stage_clap_binary(
+    source_path: &Path,
+    bytes: &[u8],
+) -> Result<(PathBuf, PathBuf), ClapLoadError> {
+    use std::os::unix::fs::DirBuilderExt;
     let seq = CLAP_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let file_name = format!(".sp16live-clap-stage-{pid}-{seq}.so");
+    let dir_name = format!(".sp16live-clap-stage-{pid}-{seq}");
+    let file_name = format!("plugin-{pid}-{seq}.so");
     let mut candidates: Vec<PathBuf> = Vec::with_capacity(2);
     if let Some(parent) = source_path.parent() {
         if !parent.as_os_str().is_empty() {
-            candidates.push(parent.join(&file_name));
+            candidates.push(parent.to_path_buf());
         }
     }
-    candidates.push(std::env::temp_dir().join(&file_name));
+    candidates.push(std::env::temp_dir());
 
     let mut last_err: Option<String> = None;
-    for staged_path in candidates {
+    for candidate_parent in candidates {
+        let stage_dir = candidate_parent.join(&dir_name);
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        if let Err(e) = builder.create(&stage_dir) {
+            last_err = Some(e.to_string());
+            continue;
+        }
+        let staged_path = stage_dir.join(&file_name);
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true).mode(0o700);
         opts.custom_flags(O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG);
         let mut staged_file = match opts.open(&staged_path) {
             Ok(file) => file,
             Err(e) => {
+                let _ = fs::remove_dir(&stage_dir);
                 last_err = Some(e.to_string());
                 continue;
             }
@@ -699,12 +713,13 @@ fn stage_clap_binary(source_path: &Path, bytes: &[u8]) -> Result<PathBuf, ClapLo
         let write_res = staged_file
             .write_all(bytes)
             .and_then(|_| staged_file.sync_all());
-        drop(staged_file);
         if let Err(e) = write_res {
+            drop(staged_file);
             let _ = fs::remove_file(&staged_path);
+            let _ = fs::remove_dir(&stage_dir);
             return Err(ClapLoadError::IoError(e.to_string()));
         }
-        return Ok(staged_path);
+        return Ok((stage_dir, staged_path));
     }
     Err(ClapLoadError::IoError(last_err.unwrap_or_else(|| {
         "unable to stage CLAP binary in plugin directory or temp dir".to_string()
@@ -800,10 +815,10 @@ impl DsoHandle {
         let path_str = path.to_string_lossy();
         #[cfg(target_os = "linux")]
         let lib = {
-            let staged_path = stage_clap_binary(path, &file_bytes)?;
-            let staged_path_str = staged_path.to_string_lossy().into_owned();
-            let open_result = SysDynLib::open(&staged_path_str, false);
+            let (stage_dir, staged_path) = stage_clap_binary(path, &file_bytes)?;
+            let open_result = SysDynLib::open(&staged_path.to_string_lossy(), false);
             let _ = fs::remove_file(&staged_path);
+            let _ = fs::remove_dir(&stage_dir);
             open_result.map_err(ClapLoadError::DlOpenFailed)?
         };
         #[cfg(not(target_os = "linux"))]
@@ -3880,6 +3895,53 @@ const clap_plugin_entry_t clap_entry = { { 1, 2, 2 }, e_init, e_deinit, e_get_fa
     }
 
     #[cfg(target_os = "linux")]
+    fn verify_staged_and_cleanup(
+        stage_dir: &Path,
+        staged_path: &Path,
+        expected: &[u8],
+        label: &str,
+    ) -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = fs::metadata(stage_dir)
+            .map(|meta| meta.permissions().mode() & 0o777)
+            .map_err(|e| format!("{label} stage dir metadata: {e}"));
+        let read_back = fs::read(staged_path).map_err(|e| format!("{label} read staged: {e}"));
+        let _ = fs::remove_file(staged_path);
+        let _ = fs::remove_dir(stage_dir);
+        let dir_mode = dir_mode?;
+        if dir_mode != 0o700 {
+            return Err(format!(
+                "{label} stage dir mode expected 0o700, got 0o{dir_mode:o}"
+            ));
+        }
+        let read_back = read_back?;
+        if read_back != expected {
+            return Err(format!("{label} staged bytes mismatch"));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_no_stage_leftovers(dir: &Path, label: &str) -> Result<(), String> {
+        let entries = fs::read_dir(dir).map_err(|e| format!("{label} read dir: {e}"))?;
+        let mut leftovers = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(".sp16live-clap-stage-") {
+                leftovers.push(name.into_owned());
+            }
+        }
+        if !leftovers.is_empty() {
+            leftovers.sort();
+            return Err(format!(
+                "{label} has leftover staged CLAP binaries: {leftovers:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn stage_clap_binary_prefers_source_dir_and_falls_back_to_temp() -> Result<(), String> {
         static SEQ: AtomicU32 = AtomicU32::new(0);
@@ -3894,34 +3956,48 @@ const clap_plugin_entry_t clap_entry = { { 1, 2, 2 }, e_init, e_deinit, e_get_fa
 
         let result = (|| -> Result<(), String> {
             let source = root.join("plugin.clap");
-            let staged = stage_clap_binary(&source, b"clap-bytes")
+            let (stage_dir, staged_path) = stage_clap_binary(&source, b"clap-bytes")
                 .map_err(|e| format!("stage in writable parent failed: {e:?}"))?;
-            if staged.parent() != Some(root.as_path()) {
-                let _ = fs::remove_file(&staged);
+            if stage_dir.parent() != Some(root.as_path()) {
                 return Err(format!(
-                    "expected staging beside source {:?}, got {:?}",
-                    root, staged
+                    "writable parent stage dir not under source parent: {}",
+                    stage_dir.display()
                 ));
             }
-            let read_back = fs::read(&staged).map_err(|e| format!("read staged: {e}"))?;
-            let _ = fs::remove_file(&staged);
-            if read_back != b"clap-bytes" {
-                return Err("staged bytes mismatch".to_string());
+            verify_staged_and_cleanup(&stage_dir, &staged_path, b"clap-bytes", "writable parent")?;
+            if staged_path.exists() || stage_dir.exists() {
+                return Err(format!(
+                    "writable parent cleanup left staged artifacts: path_exists={} dir_exists={}",
+                    staged_path.exists(),
+                    stage_dir.exists()
+                ));
             }
 
             let missing_parent = root.join("missing").join("plugin.clap");
-            let fallback = stage_clap_binary(&missing_parent, b"fallback-bytes")
-                .map_err(|e| format!("stage fallback failed: {e:?}"))?;
-            let temp = std::env::temp_dir();
-            if fallback.parent() != Some(temp.as_path()) {
-                let _ = fs::remove_file(&fallback);
-                return Err(format!("expected temp-dir fallback, got {:?}", fallback));
+            let (fallback_dir, fallback_path) =
+                stage_clap_binary(&missing_parent, b"fallback-bytes")
+                    .map_err(|e| format!("stage fallback failed: {e:?}"))?;
+            if fallback_dir.parent() != Some(std::env::temp_dir().as_path()) {
+                return Err(format!(
+                    "temp fallback stage dir not in temp dir: {}",
+                    fallback_dir.display()
+                ));
             }
-            let fallback_bytes = fs::read(&fallback).map_err(|e| format!("read fallback: {e}"))?;
-            let _ = fs::remove_file(&fallback);
-            if fallback_bytes != b"fallback-bytes" {
-                return Err("fallback staged bytes mismatch".to_string());
+            verify_staged_and_cleanup(
+                &fallback_dir,
+                &fallback_path,
+                b"fallback-bytes",
+                "temp fallback",
+            )?;
+            if fallback_path.exists() || fallback_dir.exists() {
+                return Err(format!(
+                    "temp fallback cleanup left staged artifacts: path_exists={} dir_exists={}",
+                    fallback_path.exists(),
+                    fallback_dir.exists()
+                ));
             }
+
+            assert_no_stage_leftovers(&root, "plugin dir")?;
             Ok(())
         })();
         let _ = fs::remove_dir_all(&root);
@@ -3944,20 +4020,21 @@ const clap_plugin_entry_t clap_entry = { { 1, 2, 2 }, e_init, e_deinit, e_get_fa
 
         let result = (|| -> Result<(), String> {
             let relative = Path::new("sp16-relative-stage.clap");
-            let staged_rel = stage_clap_binary(relative, b"relative-bytes")
+            let (rel_dir, rel_path) = stage_clap_binary(relative, b"relative-bytes")
                 .map_err(|e| format!("relative stage failed: {e:?}"))?;
-            let temp_dir = std::env::temp_dir();
-            if staged_rel.parent() != Some(temp_dir.as_path()) {
-                let _ = fs::remove_file(&staged_rel);
+            if rel_dir.parent() != Some(std::env::temp_dir().as_path()) {
                 return Err(format!(
-                    "expected temp-dir staging for empty parent, got {:?}",
-                    staged_rel
+                    "relative stage dir not in temp dir: {}",
+                    rel_dir.display()
                 ));
             }
-            let rel_bytes = fs::read(&staged_rel).map_err(|e| format!("read relative: {e}"))?;
-            let _ = fs::remove_file(&staged_rel);
-            if rel_bytes != b"relative-bytes" {
-                return Err("relative staged bytes mismatch".to_string());
+            verify_staged_and_cleanup(&rel_dir, &rel_path, b"relative-bytes", "relative")?;
+            if rel_path.exists() || rel_dir.exists() {
+                return Err(format!(
+                    "relative cleanup left staged artifacts: path_exists={} dir_exists={}",
+                    rel_path.exists(),
+                    rel_dir.exists()
+                ));
             }
 
             let readonly = root.join("readonly");
@@ -3968,29 +4045,27 @@ const clap_plugin_entry_t clap_entry = { { 1, 2, 2 }, e_init, e_deinit, e_get_fa
             let staged_result = stage_clap_binary(&source, b"readonly-bytes");
             let restore = fs::set_permissions(&readonly, fs::Permissions::from_mode(0o700));
             if let Err(e) = restore {
-                if let Ok(path) = &staged_result {
-                    let _ = fs::remove_file(path);
-                }
                 return Err(format!("restore readonly permissions: {e}"));
             }
-            let staged =
+            let (ro_dir, ro_path) =
                 staged_result.map_err(|e| format!("stage read-only parent failed: {e:?}"))?;
-            let parent = staged.parent();
-            let is_temp = parent == Some(temp_dir.as_path());
-            let is_readonly = parent == Some(readonly.as_path());
-            let staged_bytes = fs::read(&staged);
-            let _ = fs::remove_file(&staged);
-            if !is_temp && !is_readonly {
+            if ro_dir.parent() != Some(std::env::temp_dir().as_path()) {
                 return Err(format!(
-                    "unexpected staging parent for read-only source: {:?}",
-                    staged
+                    "read-only fallback stage dir not in temp dir: {}",
+                    ro_dir.display()
                 ));
             }
-            let staged_bytes =
-                staged_bytes.map_err(|e| format!("read staged read-only bytes: {e}"))?;
-            if staged_bytes != b"readonly-bytes" {
-                return Err("read-only staged bytes mismatch".to_string());
+            verify_staged_and_cleanup(&ro_dir, &ro_path, b"readonly-bytes", "read-only")?;
+            if ro_path.exists() || ro_dir.exists() {
+                return Err(format!(
+                    "read-only cleanup left staged artifacts: path_exists={} dir_exists={}",
+                    ro_path.exists(),
+                    ro_dir.exists()
+                ));
             }
+
+            assert_no_stage_leftovers(&root, "plugin dir")?;
+            assert_no_stage_leftovers(&readonly, "read-only plugin dir")?;
             Ok(())
         })();
         let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
