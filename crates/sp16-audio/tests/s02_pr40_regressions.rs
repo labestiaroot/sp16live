@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use sp16_audio::{
-    build_test_clap_elf, probe_clap_with_binary, ActiveTrackFxPool, AudioEngine, BusFxSlot,
-    ClapPreflightError, ClapProbeOutcome, FxPoolError, FxSlotProcessor, RackCell,
-    EF_ARM_ABI_FLOAT_HARD, ELF_CLASS_32, EM_ARM, ET_DYN,
+    build_test_clap_elf, probe_clap_with_binary, validate_armhf_clap_elf, ActiveTrackFxPool,
+    AudioEngine, BusFxSlot, ClapPreflightError, ClapProbeOutcome, FxPoolError, FxSlotProcessor,
+    RackCell, EF_ARM_ABI_FLOAT_HARD, EF_ARM_EABI_VER5, ELF_CLASS_32, EM_ARM, ET_DYN,
 };
 use sp16_core::{RackId, TrackId};
 use sp16_dsp::{FxParams, FxProcessor, StockFxKind, StudioFxKind};
@@ -73,6 +73,109 @@ fn s02_09_clap_preflight_enforces_eabi5_and_program_header_bounds() {
     assert_eq!(
         sp16_audio::validate_armhf_clap_elf(&bad_phoff),
         Err(ClapPreflightError::MalformedProgramHeaders)
+    );
+}
+
+fn build_elf_with_dt_syment(syment: u32) -> Vec<u8> {
+    const DT_NULL: u32 = 0;
+    const DT_HASH: u32 = 4;
+    const DT_STRTAB: u32 = 5;
+    const DT_SYMTAB: u32 = 6;
+    const DT_SYMENT: u32 = 11;
+    const PT_LOAD: u32 = 1;
+    const PT_DYNAMIC: u32 = 2;
+    const ELF32_SYM_SIZE: usize = 16;
+    const ELF32_PHDR_SIZE: usize = 32;
+
+    let mut elf = build_test_clap_elf(
+        ELF_CLASS_32,
+        ET_DYN,
+        EM_ARM,
+        EF_ARM_ABI_FLOAT_HARD | EF_ARM_EABI_VER5,
+        &["clap_entry"],
+    );
+
+    let mut dynstr = vec![0u8];
+    let clap_name_off = dynstr.len() as u32;
+    dynstr.extend_from_slice(b"clap_entry");
+    dynstr.push(0);
+    while dynstr.len() % 4 != 0 {
+        dynstr.push(0);
+    }
+
+    let mut dynsym = vec![0u8; ELF32_SYM_SIZE];
+    let mut entry = [0u8; ELF32_SYM_SIZE];
+    entry[0..4].copy_from_slice(&clap_name_off.to_le_bytes());
+    entry[4..8].copy_from_slice(&0x2000u32.to_le_bytes());
+    entry[8..12].copy_from_slice(&64u32.to_le_bytes());
+    entry[12] = (1u8 << 4) | 1;
+    entry[14..16].copy_from_slice(&1u16.to_le_bytes());
+    dynsym.extend_from_slice(&entry);
+
+    let mut hash = Vec::new();
+    hash.extend_from_slice(&1u32.to_le_bytes());
+    hash.extend_from_slice(&2u32.to_le_bytes());
+    hash.extend_from_slice(&0u32.to_le_bytes());
+    hash.extend_from_slice(&0u32.to_le_bytes());
+    hash.extend_from_slice(&0u32.to_le_bytes());
+
+    let dynstr_off = elf.len();
+    elf.extend_from_slice(&dynstr);
+    let dynsym_off = elf.len();
+    elf.extend_from_slice(&dynsym);
+    let hash_off = elf.len();
+    elf.extend_from_slice(&hash);
+    let dynamic_off = elf.len();
+    let entries = [
+        (DT_HASH, hash_off as u32),
+        (DT_STRTAB, dynstr_off as u32),
+        (DT_SYMTAB, dynsym_off as u32),
+        (DT_SYMENT, syment),
+        (DT_NULL, 0u32),
+    ];
+    for (tag, val) in entries {
+        elf.extend_from_slice(&tag.to_le_bytes());
+        elf.extend_from_slice(&val.to_le_bytes());
+    }
+    let dynamic_size = entries.len() * 8;
+    let phdr_off = elf.len();
+    let final_len = phdr_off + 2 * ELF32_PHDR_SIZE;
+
+    let mut load = [0u8; ELF32_PHDR_SIZE];
+    load[0..4].copy_from_slice(&PT_LOAD.to_le_bytes());
+    load[16..20].copy_from_slice(&(final_len as u32).to_le_bytes());
+    load[20..24].copy_from_slice(&(final_len as u32).to_le_bytes());
+    load[24..28].copy_from_slice(&5u32.to_le_bytes());
+    load[28..32].copy_from_slice(&0x1000u32.to_le_bytes());
+    elf.extend_from_slice(&load);
+
+    let mut dynp = [0u8; ELF32_PHDR_SIZE];
+    dynp[0..4].copy_from_slice(&PT_DYNAMIC.to_le_bytes());
+    dynp[4..8].copy_from_slice(&(dynamic_off as u32).to_le_bytes());
+    dynp[8..12].copy_from_slice(&(dynamic_off as u32).to_le_bytes());
+    dynp[12..16].copy_from_slice(&(dynamic_off as u32).to_le_bytes());
+    dynp[16..20].copy_from_slice(&(dynamic_size as u32).to_le_bytes());
+    dynp[20..24].copy_from_slice(&(dynamic_size as u32).to_le_bytes());
+    dynp[24..28].copy_from_slice(&6u32.to_le_bytes());
+    dynp[28..32].copy_from_slice(&4u32.to_le_bytes());
+    elf.extend_from_slice(&dynp);
+
+    elf[28..32].copy_from_slice(&(phdr_off as u32).to_le_bytes());
+    elf[44..46].copy_from_slice(&2u16.to_le_bytes());
+    elf
+}
+
+#[test]
+fn c43_clap_preflight_rejects_nonstandard_dt_syment_stride() {
+    let valid = build_elf_with_dt_syment(16);
+    assert!(
+        validate_armhf_clap_elf(&valid).is_ok(),
+        "control ELF with DT_SYMENT=16 must pass"
+    );
+    let crafted = build_elf_with_dt_syment(32);
+    assert_eq!(
+        validate_armhf_clap_elf(&crafted),
+        Err(ClapPreflightError::MalformedSymbolTable)
     );
 }
 

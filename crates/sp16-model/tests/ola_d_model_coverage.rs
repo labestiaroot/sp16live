@@ -9544,3 +9544,31 @@ fn set_source_prj_bytes_marks_dirty_and_blocks_stale_mark_saved() {
     assert!(model.is_dirty());
     assert!(model.source_prj_bytes().is_none());
 }
+
+#[cfg(unix)]
+#[test]
+fn c43_import_pioneer_prj_rejects_symlinked_intermediate_directory() -> Result<(), String> {
+    let root = temp_dir("prj_symlink_ancestor");
+    let real_dir = root.join("real");
+    fs::create_dir_all(&real_dir).map_err(|e| format!("create real dir: {e}"))?;
+    let real_prj = real_dir.join("sample.prj");
+    sp16_model::export_pioneer_binary_prj(&populated_model(), &real_prj)
+        .map_err(|e| format!("export binary prj: {e}"))?;
+
+    assert!(
+        sp16_model::import_pioneer_prj(&real_prj).is_ok(),
+        "direct non-symlink .prj path must remain importable"
+    );
+
+    let link_dir = root.join("linked");
+    std::os::unix::fs::symlink(&real_dir, &link_dir)
+        .map_err(|e| format!("symlink intermediate dir: {e}"))?;
+    let through_link = link_dir.join("sample.prj");
+    assert_eq!(
+        sp16_model::import_pioneer_prj(&through_link).err(),
+        Some(sp16_model::PrjError::PathTraversal)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
