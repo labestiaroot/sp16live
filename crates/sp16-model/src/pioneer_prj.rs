@@ -4124,7 +4124,10 @@ fn read_regular_bytes_bounded(
         });
     }
 
-    let mut file = File::open(path)?;
+    let mut file = open_prj_read_no_follow(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(PrjError::PathTraversal);
+    }
     let mut bytes = Vec::with_capacity(declared_len.min(65_536));
     let mut chunk = [0u8; READ_CHUNK_BYTES];
     loop {
@@ -4154,17 +4157,64 @@ fn read_regular_utf8_bounded(
     String::from_utf8(bytes).map_err(|_| PrjError::InvalidUtf8)
 }
 
+#[cfg(unix)]
+fn open_prj_read_no_follow(path: &Path) -> Result<File, PrjError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(crate::O_NOFOLLOW_FLAG)
+        .open(path)
+        .map_err(|err| {
+            if crate::is_symlink_loop_error(&err) {
+                PrjError::PathTraversal
+            } else {
+                PrjError::from(err)
+            }
+        })
+}
+
+#[cfg(not(unix))]
+fn open_prj_read_no_follow(path: &Path) -> Result<File, PrjError> {
+    Ok(File::open(path)?)
+}
+
+#[cfg(unix)]
+fn open_prj_write_no_follow(path: &Path) -> Result<File, PrjError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(crate::O_NOFOLLOW_FLAG)
+        .open(path)
+        .map_err(|err| {
+            if crate::is_symlink_loop_error(&err) {
+                PrjError::PathTraversal
+            } else {
+                PrjError::from(err)
+            }
+        })
+}
+
+#[cfg(not(unix))]
+fn open_prj_write_no_follow(path: &Path) -> Result<File, PrjError> {
+    Ok(OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?)
+}
+
 fn write_regular_file_checked(path: &Path, bytes: &[u8]) -> Result<(), PrjError> {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(PrjError::PathTraversal);
         }
     }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)?;
+    let mut file = open_prj_write_no_follow(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(PrjError::PathTraversal);
+    }
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
@@ -4186,6 +4236,56 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prj_read_write_no_follow_rejects_symlink_targets() {
+        let dir = temp_prj_dir("no_follow");
+        assert!(fs::create_dir_all(&dir).is_ok());
+        let real = dir.join("real.prj");
+        let payload = b"SP16PRJ1-test";
+        assert!(write_regular_file_checked(&real, payload).is_ok());
+        let mut total = 0usize;
+        assert!(
+            matches!(
+                read_regular_bytes_bounded(&real, 1024, &mut total),
+                Ok(bytes) if bytes.as_slice() == payload.as_slice()
+            ),
+            "regular read failed"
+        );
+
+        let victim = dir.join("victim.prj");
+        assert!(fs::write(&victim, b"secret").is_ok());
+        let link = dir.join("link.prj");
+        assert!(std::os::unix::fs::symlink(&victim, &link).is_ok());
+
+        let mut total_link = 0usize;
+        assert!(matches!(
+            read_regular_bytes_bounded(&link, 1024, &mut total_link),
+            Err(PrjError::PathTraversal)
+        ));
+        assert!(matches!(
+            open_prj_read_no_follow(&link),
+            Err(PrjError::PathTraversal)
+        ));
+        assert!(matches!(
+            open_prj_read_no_follow(&dir.join("missing.prj")),
+            Err(PrjError::Io(ErrorKind::NotFound))
+        ));
+        assert!(matches!(
+            write_regular_file_checked(&link, b"overwrite"),
+            Err(PrjError::PathTraversal)
+        ));
+        assert!(matches!(
+            open_prj_write_no_follow(&link),
+            Err(PrjError::PathTraversal)
+        ));
+        assert!(
+            matches!(fs::read_to_string(&victim), Ok(content) if content == "secret"),
+            "victim read failed"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

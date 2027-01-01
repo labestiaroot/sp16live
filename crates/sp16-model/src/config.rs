@@ -519,7 +519,10 @@ impl PlatformConfig {
             return Err(ConfigError::FileTooLarge);
         }
 
-        let file = File::open(path)?;
+        let file = open_read_no_follow(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(ConfigError::NotARegularFile);
+        }
         let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_CONFIG_FILE_BYTES));
         file.take((MAX_CONFIG_FILE_BYTES as u64) + 1)
             .read_to_end(&mut buf)?;
@@ -535,6 +538,27 @@ impl Default for PlatformConfig {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[cfg(unix)]
+fn open_read_no_follow(path: &Path) -> Result<File, ConfigError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(crate::O_NOFOLLOW_FLAG)
+        .open(path)
+        .map_err(|err| {
+            if crate::is_symlink_loop_error(&err) {
+                ConfigError::SymlinkNotAllowed
+            } else {
+                ConfigError::from(err)
+            }
+        })
+}
+
+#[cfg(not(unix))]
+fn open_read_no_follow(path: &Path) -> Result<File, ConfigError> {
+    Ok(File::open(path)?)
 }
 
 /// Validates a configuration file path against traversal (`..`), NUL bytes,
@@ -804,6 +828,33 @@ mod tests {
             Err(ConfigError::ForbiddenPath)
         );
 
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_from_file_and_open_read_no_follow_reject_symlink_target() -> Result<(), String> {
+        let dir = make_temp_dir("symlink_target").map_err(|err| format!("tmp: {err}"))?;
+        let real = dir.join("real.cbor");
+        PlatformConfig::default()
+            .save_atomic(&real)
+            .map_err(|err| format!("save: {err}"))?;
+        let link = dir.join("link.cbor");
+        std::os::unix::fs::symlink(&real, &link).map_err(|err| format!("symlink: {err}"))?;
+
+        assert_eq!(
+            PlatformConfig::load_from_file(&link),
+            Err(ConfigError::SymlinkNotAllowed)
+        );
+        assert!(matches!(
+            open_read_no_follow(&link),
+            Err(ConfigError::SymlinkNotAllowed)
+        ));
+        assert!(matches!(
+            open_read_no_follow(&dir.join("missing.cbor")),
+            Err(ConfigError::Io(ErrorKind::NotFound))
+        ));
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
