@@ -2075,4 +2075,20 @@ mod tests {
         }
         Ok(())
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn wav_writer_create_rejects_non_regular_files() -> Result<(), String> {
+        let dev_null = Path::new("/dev/null");
+        if !dev_null.exists() {
+            return Ok(());
+        }
+        match WavFileWriter::create(dev_null, SAMPLE_RATE_HZ, WavBitDepth::Pcm16) {
+            Err(SampleIoError::Io(ref msg)) if msg == "not a regular file" => Ok(()),
+            Err(other) => Err(format!(
+                "expected Io(not a regular file) for /dev/null, got {other:?}"
+            )),
+            Ok(_) => Err("WavFileWriter::create must reject non-regular /dev/null".to_string()),
+        }
+    }
 }

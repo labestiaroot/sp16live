@@ -3928,6 +3928,84 @@ const clap_plugin_entry_t clap_entry = { { 1, 2, 2 }, e_init, e_deinit, e_get_fa
         result
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stage_clap_binary_read_only_and_relative_parent_paths() -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt;
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "sp16_clap_stage_readonly_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).map_err(|e| format!("create temp dir: {e}"))?;
+
+        let result = (|| -> Result<(), String> {
+            let relative = Path::new("sp16-relative-stage.clap");
+            let staged_rel = stage_clap_binary(relative, b"relative-bytes")
+                .map_err(|e| format!("relative stage failed: {e:?}"))?;
+            let temp_dir = std::env::temp_dir();
+            if staged_rel.parent() != Some(temp_dir.as_path()) {
+                let _ = fs::remove_file(&staged_rel);
+                return Err(format!(
+                    "expected temp-dir staging for empty parent, got {:?}",
+                    staged_rel
+                ));
+            }
+            let rel_bytes = fs::read(&staged_rel).map_err(|e| format!("read relative: {e}"))?;
+            let _ = fs::remove_file(&staged_rel);
+            if rel_bytes != b"relative-bytes" {
+                return Err("relative staged bytes mismatch".to_string());
+            }
+
+            let readonly = root.join("readonly");
+            fs::create_dir_all(&readonly).map_err(|e| format!("create readonly dir: {e}"))?;
+            let source = readonly.join("plugin.clap");
+            fs::set_permissions(&readonly, fs::Permissions::from_mode(0o500))
+                .map_err(|e| format!("chmod readonly: {e}"))?;
+            let staged_result = stage_clap_binary(&source, b"readonly-bytes");
+            let restore = fs::set_permissions(&readonly, fs::Permissions::from_mode(0o700));
+            if let Err(e) = restore {
+                if let Ok(path) = &staged_result {
+                    let _ = fs::remove_file(path);
+                }
+                return Err(format!("restore readonly permissions: {e}"));
+            }
+            let staged =
+                staged_result.map_err(|e| format!("stage read-only parent failed: {e:?}"))?;
+            let parent = staged.parent();
+            let is_temp = parent == Some(temp_dir.as_path());
+            let is_readonly = parent == Some(readonly.as_path());
+            let staged_bytes = fs::read(&staged);
+            let _ = fs::remove_file(&staged);
+            if !is_temp && !is_readonly {
+                return Err(format!(
+                    "unexpected staging parent for read-only source: {:?}",
+                    staged
+                ));
+            }
+            let staged_bytes =
+                staged_bytes.map_err(|e| format!("read staged read-only bytes: {e}"))?;
+            if staged_bytes != b"readonly-bytes" {
+                return Err("read-only staged bytes mismatch".to_string());
+            }
+            Ok(())
+        })();
+        let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
+        let _ = fs::remove_dir_all(&root);
+        result
+    }
+
+    struct LeakDropGuard(Arc<AtomicBool>);
+
+    impl Drop for LeakDropGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
     #[test]
     fn forget_boxed_slot_takes_and_leaks_without_dropping() {
         let mut slot = Some(Box::new(HostCallbackFlags::new()));
@@ -3936,5 +4014,19 @@ const clap_plugin_entry_t clap_entry = { { 1, 2, 2 }, e_init, e_deinit, e_get_fa
         let mut host_slot: Option<Box<u32>> = Some(Box::new(42));
         forget_boxed_slot(&mut host_slot);
         assert!(host_slot.is_none());
+    }
+
+    #[test]
+    fn forget_boxed_slot_handles_none_and_leaks_drop_guard() {
+        let mut none_slot: Option<Box<LeakDropGuard>> = None;
+        forget_boxed_slot(&mut none_slot);
+        assert!(none_slot.is_none());
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut some_slot: Option<Box<LeakDropGuard>> =
+            Some(Box::new(LeakDropGuard(Arc::clone(&dropped))));
+        forget_boxed_slot(&mut some_slot);
+        assert!(some_slot.is_none());
+        assert!(!dropped.load(Ordering::SeqCst));
     }
 }

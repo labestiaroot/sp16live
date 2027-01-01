@@ -1378,4 +1378,116 @@ mod convergence_c37_overdub_tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn commit_to_wav_missing_uncreatable_parent_fails_without_tmp_leftovers() -> Result<(), String>
+    {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "sp16_live_sampler_missing_parent_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).map_err(|e| format!("create temp root: {e}"))?;
+
+        let blocked = root.join("blocked");
+        std::fs::write(&blocked, b"block").map_err(|e| format!("write blocked file: {e}"))?;
+        let target = blocked.join("missing_parent").join("take.wav");
+
+        let mut sampler = LiveSampler::with_capacities(64, 64);
+        sampler.captured_len = 16;
+        for idx in 0..16 {
+            sampler.cap_l[idx] = 0.25;
+            sampler.cap_r[idx] = -0.25;
+        }
+        let result = sampler.commit_to_wav(&target);
+        let blocked_bytes = std::fs::read(&blocked).map_err(|e| format!("re-read blocked: {e}"))?;
+        let missing_directory_created = blocked.join("missing_parent").exists();
+        let committed_present = sampler.take_committed_sample().is_some();
+        let mut tmp_leftovers = 0usize;
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().contains(".tmp") {
+                    tmp_leftovers += 1;
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+
+        if result.is_ok() {
+            return Err("commit_to_wav unexpectedly succeeded with uncreatable parent".to_string());
+        }
+        if blocked_bytes != b"block" {
+            return Err("blocked parent file was modified".to_string());
+        }
+        if missing_directory_created {
+            return Err("missing parent directory was unexpectedly created".to_string());
+        }
+        if committed_present {
+            return Err("failed commit_to_wav stored a committed sample".to_string());
+        }
+        if tmp_leftovers != 0 {
+            return Err(format!(
+                "failed commit_to_wav left {tmp_leftovers} .tmp files behind"
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn commit_to_wav_rename_failure_cleans_up_tmp_file() -> Result<(), String> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sp16_live_sampler_rename_fail_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("create temp dir: {e}"))?;
+
+        let target = dir.join("target.wav");
+        std::fs::create_dir_all(&target).map_err(|e| format!("create target directory: {e}"))?;
+
+        let mut sampler = LiveSampler::with_capacities(64, 64);
+        sampler.captured_len = 8;
+        for idx in 0..8 {
+            sampler.cap_l[idx] = 0.5;
+            sampler.cap_r[idx] = 0.5;
+        }
+        let result = sampler.commit_to_wav(&target);
+        let mut tmp_leftovers = 0usize;
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().contains(".tmp") {
+                    tmp_leftovers += 1;
+                }
+            }
+        }
+        let target_still_dir = target.is_dir();
+        let committed_present = sampler.take_committed_sample().is_some();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        if result.is_ok() {
+            return Err("commit_to_wav unexpectedly renamed over a directory".to_string());
+        }
+        if !target_still_dir {
+            return Err("target directory was replaced".to_string());
+        }
+        if committed_present {
+            return Err("failed rename commit stored a committed sample".to_string());
+        }
+        if tmp_leftovers != 0 {
+            return Err(format!(
+                "failed rename commit left {tmp_leftovers} .tmp files behind"
+            ));
+        }
+        Ok(())
+    }
 }
