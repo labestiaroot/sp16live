@@ -1755,17 +1755,19 @@ pub fn load_starter_kit_and_samples(
 // ============================================================================
 
 /// Resolves the storage root path for `SampleBrowser` (`eMMC` `<data_dir>/samples` or mounted USB).
+///
+/// The Pioneer stock sample tree `/mnt/emmc/PIONEER DJ SAMPLER/Samples` is ALWAYS preferred
+/// read-only for `BrowserStorageRoot::Emmc` whenever present, regardless of whether
+/// `<data_dir>/samples` has files. Read-only browser scanning/loading is allowed inside it;
+/// `is_forbidden_pioneer_stock_path` remains enforced on every write/export/mount path.
 pub fn resolve_browser_root(data_dir: &Path, root: BrowserStorageRoot) -> PathBuf {
     match root {
         BrowserStorageRoot::Emmc => {
-            let samples_dir = data_dir.join("samples");
-            if scan_samples_dir(&samples_dir).is_empty() {
-                let stock_samples = Path::new("/mnt/emmc/PIONEER DJ SAMPLER/Samples");
-                if stock_samples.is_dir() {
-                    return stock_samples.to_path_buf();
-                }
+            let stock_samples = Path::new("/mnt/emmc/PIONEER DJ SAMPLER/Samples");
+            if stock_samples.is_dir() {
+                return stock_samples.to_path_buf();
             }
-            samples_dir
+            data_dir.join("samples")
         }
         BrowserStorageRoot::Usb => {
             for candidate in USB_STORAGE_CANDIDATE_ROOTS {
@@ -1813,6 +1815,8 @@ pub fn safe_join_browser_path(root: &Path, rel_subpath: &str) -> Option<PathBuf>
 
 /// Scans a single hierarchical directory level (folders + WAV/AIFF/FLAC samples), applying
 /// case-insensitive search filtering and deterministic sorting (`BrowserSortOrder`).
+/// Strictly READ-ONLY (never creates/writes files); the Pioneer stock tree under
+/// `/mnt/emmc/PIONEER DJ SAMPLER/Samples` is browsable/loadable without modifying it.
 pub fn scan_browser_directory(
     data_dir: &Path,
     root: BrowserStorageRoot,

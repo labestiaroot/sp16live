@@ -9,6 +9,7 @@
 #endif
 #include <dlfcn.h>
 #include <poll.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -45,7 +46,8 @@ enum {
     SP16_GL_TEXTURE_2D = 0x0DE1, SP16_GL_TEXTURE0 = 0x84C0, SP16_GL_TEXTURE_MIN_FILTER = 0x2801, SP16_GL_TEXTURE_MAG_FILTER = 0x2800,
     SP16_GL_LINEAR = 0x2601, SP16_GL_TEXTURE_WRAP_S = 0x2802, SP16_GL_TEXTURE_WRAP_T = 0x2803, SP16_GL_CLAMP_TO_EDGE = 0x812F,
     SP16_GL_UNPACK_ALIGNMENT = 0x0CF5, SP16_GL_PACK_ALIGNMENT = 0x0D05, SP16_GL_ALPHA = 0x1906, SP16_GL_RGBA = 0x1908,
-    SP16_GL_UNSIGNED_BYTE = 0x1401, SP16_GL_SCISSOR_TEST = 0x0C11, SP16_GL_COLOR_BUFFER_BIT = 0x4000, SP16_DRM_PAGE_FLIP_EVENT = 0x01,
+    SP16_GL_UNSIGNED_BYTE = 0x1401, SP16_GL_SCISSOR_TEST = 0x0C11, SP16_GL_COLOR_BUFFER_BIT = 0x4000,
+    SP16_GL_BLEND = 0x0BE2, SP16_GL_SRC_ALPHA = 0x0302, SP16_GL_ONE_MINUS_SRC_ALPHA = 0x0303, SP16_DRM_PAGE_FLIP_EVENT = 0x01,
     SP16_DRM_EVENT_FLIP_COMPLETE = 0x02, SP16_DRM_FLIP_TIMEOUT_MS = 18, SP16_DAMAGE_MAX = 64, SP16_FB_CACHE_MAX = 8
 };
 typedef void *(*gbm_create_device_fn)(int); typedef void (*gbm_device_destroy_fn)(gbm_device *);
@@ -67,7 +69,7 @@ typedef void (*gl_vertex_attrib_ptr_fn)(GLuint, GLint, GLenum, GLboolean, GLsize
 typedef void (*gl_viewport_fn)(GLint, GLint, GLsizei, GLsizei); typedef void (*gl_set4f_fn)(GLfloat, GLfloat, GLfloat, GLfloat); typedef void (*gl_bitfield_fn)(GLbitfield);
 typedef void (*gl_enum_fn)(GLenum); typedef void (*gl_scissor_fn)(GLint, GLint, GLsizei, GLsizei); typedef void (*gl_tex_param_fn)(GLenum, GLenum, GLint);
 typedef void (*gl_tex_image_fn)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *); typedef void (*gl_pixel_store_fn)(GLenum, GLint);
-typedef void (*gl_read_pixels_fn)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *); typedef int (*drm_add_fb_fn)(int, uint32_t, uint32_t, uint8_t, uint8_t, uint32_t, uint32_t, uint32_t *);
+typedef void (*gl_read_pixels_fn)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *); typedef void (*gl_blend_func_fn)(GLenum, GLenum); typedef int (*drm_add_fb_fn)(int, uint32_t, uint32_t, uint8_t, uint8_t, uint32_t, uint32_t, uint32_t *);
 typedef int (*drm_rm_fb_fn)(int, uint32_t); typedef int (*drm_set_crtc_fn)(int, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *, int, sp16_drm_modeinfo *);
 typedef int (*drm_page_flip_fn)(int, uint32_t, uint32_t, uint32_t, void *);
 typedef struct sp16_gbm_api {
@@ -91,6 +93,7 @@ typedef struct sp16_gl_api {
     gl_vertex_attrib_ptr_fn vertex_attrib_ptr; gl_draw_arrays_fn draw_arrays; gl_viewport_fn viewport;
     gl_set4f_fn clear_color; gl_bitfield_fn clear; gl_enum_fn enable, disable, active_texture; gl_scissor_fn scissor;
     gl_tex_param_fn tex_parameter_i; gl_tex_image_fn tex_image_2d; gl_pixel_store_fn pixel_store_i; gl_read_pixels_fn read_pixels;
+    gl_blend_func_fn blend_func;
 } sp16_gl_api_t;
 typedef struct sp16_drm_api {
     drm_add_fb_fn add_fb; drm_rm_fb_fn rm_fb; drm_set_crtc_fn set_crtc; drm_page_flip_fn page_flip;
@@ -102,7 +105,7 @@ struct sp16_hw_gles2 {
     EGLDisplay egl_disp; EGLConfig egl_cfg; EGLContext egl_ctx; EGLSurface egl_surf;
     int drm_fd; uint32_t conn_id, crtc_id, crtc_set; sp16_drm_modeinfo mode;
     uint32_t width, height; GLuint programs[2];
-    GLint loc_size[2], loc_atlas[2], loc_pos[2], loc_uv[2], loc_col[2];
+    GLint loc_atlas[2], loc_pos[2], loc_uv[2], loc_col[2];
     GLuint atlas_tex, vbos[3]; gbm_bo *fb_bo[SP16_FB_CACHE_MAX];
     uint32_t fb_id[SP16_FB_CACHE_MAX], fb_count;
 };
@@ -124,7 +127,7 @@ static uint64_t sp16_gles2_now_ms(void)
 }
 static GLuint sp16_gles2_build_program(
     sp16_hw_gles2_t *ctx, const char *vs_src, const char *fs_src,
-    GLint *loc_size, GLint *loc_atlas, GLint *loc_pos, GLint *loc_uv, GLint *loc_col)
+    GLint *loc_atlas, GLint *loc_pos, GLint *loc_uv, GLint *loc_col)
 {
     sp16_gl_api_t *g = &ctx->gl; GLuint prog; GLint ok = 0;
     GLuint vs = g->create_shader(SP16_GL_VERTEX_SHADER), fs = g->create_shader(SP16_GL_FRAGMENT_SHADER);
@@ -141,10 +144,10 @@ static GLuint sp16_gles2_build_program(
     g->attach_shader(prog, vs); g->attach_shader(prog, fs); g->link_program(prog);
     ok = 0; g->get_program_iv(prog, SP16_GL_LINK_STATUS, &ok); g->delete_shader(vs); g->delete_shader(fs);
     if (ok == 0) { g->delete_program(prog); return 0u; }
-    *loc_size = g->get_uniform_location(prog, "u_size"); *loc_atlas = g->get_uniform_location(prog, "u_atlas");
+    *loc_atlas = g->get_uniform_location(prog, "u_atlas");
     *loc_pos = g->get_attrib_location(prog, "a_pos"); *loc_uv = g->get_attrib_location(prog, "a_uv");
     *loc_col = g->get_attrib_location(prog, "a_color");
-    if (*loc_size < 0 || *loc_pos < 0 || *loc_uv < 0 || *loc_col < 0) { g->delete_program(prog); return 0u; }
+    if (*loc_pos < 0 || *loc_uv < 0 || *loc_col < 0) { g->delete_program(prog); return 0u; }
     return prog;
 }
 static void sp16_gles2_teardown(sp16_hw_gles2_t *ctx)
@@ -181,8 +184,8 @@ sp16_hw_gles2_t *sp16_hw_gles2_open(
 {
     static const char *const vs_common =
         "attribute vec2 a_pos; attribute vec2 a_uv; attribute vec4 a_color;\n"
-        "uniform vec2 u_size; varying vec2 v_uv; varying vec4 v_color;\n"
-        "void main(){ vec2 p=a_pos/u_size; gl_Position=vec4(p.x*2.0-1.0,1.0-p.y*2.0,0.0,1.0);"
+        "varying vec2 v_uv; varying vec4 v_color;\n"
+        "void main(){ gl_Position=vec4(a_pos,0.0,1.0);"
         " v_uv=a_uv; v_color=a_color; }\n";
     static const char *const fs_color =
         "precision mediump float; varying vec4 v_color; void main(){ gl_FragColor=v_color; }\n";
@@ -199,26 +202,51 @@ sp16_hw_gles2_t *sp16_hw_gles2_open(
     uint8_t zero_pixel = 0u;
     uint32_t up_w = atlas_w, up_h = atlas_h;
     const uint8_t *up_pixels = atlas_alpha;
-    if (disp == NULL || width == 0u || height == 0u) return NULL;
-    if (atlas_alpha != NULL && (atlas_w == 0u || atlas_h == 0u)) return NULL;
+    if (disp == NULL || width == 0u || height == 0u) {
+        fprintf(stderr, "sp16_hw_gles2_open: invalid args (disp=%p width=%u height=%u)\n",
+            (const void *)disp, width, height);
+        return NULL;
+    }
+    if (atlas_alpha != NULL && (atlas_w == 0u || atlas_h == 0u)) {
+        fprintf(stderr, "sp16_hw_gles2_open: invalid atlas dimensions %ux%u\n", atlas_w, atlas_h);
+        return NULL;
+    }
     if (atlas_alpha == NULL) { up_w = 1u; up_h = 1u; up_pixels = &zero_pixel; }
     ctx = (sp16_hw_gles2_t *)calloc(1, sizeof(*ctx));
-    if (ctx == NULL) return NULL;
+    if (ctx == NULL) {
+        fprintf(stderr, "sp16_hw_gles2_open: calloc failed for presenter context\n");
+        return NULL;
+    }
     ctx->drm_fd = -1; ctx->width = width; ctx->height = height;
     if (sp16_hw_display_get_drm_target(disp, &ctx->drm_fd, &ctx->conn_id,
-            &ctx->crtc_id, &ctx->mode, (uint32_t)sizeof(ctx->mode)) != 0) { free(ctx); return NULL; }
+            &ctx->crtc_id, &ctx->mode, (uint32_t)sizeof(ctx->mode)) != 0) {
+        fprintf(stderr, "sp16_hw_gles2_open: sp16_hw_display_get_drm_target failed\n");
+        free(ctx);
+        return NULL;
+    }
     ctx->lib_gbm = dlopen("libgbm.so.1", RTLD_LAZY | RTLD_LOCAL);
     ctx->lib_egl = dlopen("libEGL.so.1", RTLD_LAZY | RTLD_LOCAL);
     ctx->lib_gles2 = dlopen("libGLESv2.so.2", RTLD_LAZY | RTLD_LOCAL);
     ctx->lib_drm = dlopen("libdrm.so.2", RTLD_LAZY | RTLD_LOCAL);
     if (ctx->lib_gbm == NULL || ctx->lib_egl == NULL ||
-        ctx->lib_gles2 == NULL || ctx->lib_drm == NULL) { sp16_gles2_teardown(ctx); return NULL; }
-#define SP16_LOAD(lib, field, name) if (!SP16_SYM((lib), (field), (name))) { sp16_gles2_teardown(ctx); return NULL; }
+        ctx->lib_gles2 == NULL || ctx->lib_drm == NULL) {
+        fprintf(stderr, "sp16_hw_gles2_open: dlopen failed (gbm=%s egl=%s gles2=%s drm=%s)\n",
+            ctx->lib_gbm != NULL ? "ok" : "fail", ctx->lib_egl != NULL ? "ok" : "fail",
+            ctx->lib_gles2 != NULL ? "ok" : "fail", ctx->lib_drm != NULL ? "ok" : "fail");
+        sp16_gles2_teardown(ctx);
+        return NULL;
+    }
+#define SP16_LOAD(lib, field, name) \
+    if (!SP16_SYM((lib), (field), (name))) { \
+        fprintf(stderr, "sp16_hw_gles2_open: missing symbol %s\n", (name)); \
+        sp16_gles2_teardown(ctx); \
+        return NULL; \
+    }
     SP16_LOAD(ctx->lib_gbm, ctx->gbm.create_device, "gbm_create_device"); SP16_LOAD(ctx->lib_gbm, ctx->gbm.device_destroy, "gbm_device_destroy");
     SP16_LOAD(ctx->lib_gbm, ctx->gbm.surface_create, "gbm_surface_create"); SP16_LOAD(ctx->lib_gbm, ctx->gbm.surface_destroy, "gbm_surface_destroy");
     SP16_LOAD(ctx->lib_gbm, ctx->gbm.lock_front, "gbm_surface_lock_front_buffer"); SP16_LOAD(ctx->lib_gbm, ctx->gbm.release_buffer, "gbm_surface_release_buffer");
     SP16_LOAD(ctx->lib_gbm, ctx->gbm.bo_get_handle, "gbm_bo_get_handle"); SP16_LOAD(ctx->lib_gbm, ctx->gbm.bo_get_stride, "gbm_bo_get_stride");
-    SP16_LOAD(ctx->lib_egl, ctx->egl.get_platform_display_ext, "eglGetPlatformDisplayEXT"); SP16_LOAD(ctx->lib_egl, ctx->egl.get_display, "eglGetDisplay");
+    SP16_LOAD(ctx->lib_egl, ctx->egl.get_display, "eglGetDisplay");
     SP16_LOAD(ctx->lib_egl, ctx->egl.initialize, "eglInitialize"); SP16_LOAD(ctx->lib_egl, ctx->egl.terminate, "eglTerminate");
     SP16_LOAD(ctx->lib_egl, ctx->egl.bind_api, "eglBindAPI"); SP16_LOAD(ctx->lib_egl, ctx->egl.choose_config, "eglChooseConfig");
     SP16_LOAD(ctx->lib_egl, ctx->egl.create_context, "eglCreateContext"); SP16_LOAD(ctx->lib_egl, ctx->egl.destroy_context, "eglDestroyContext");
@@ -243,39 +271,90 @@ sp16_hw_gles2_t *sp16_hw_gles2_open(
     SP16_LOAD(ctx->lib_gles2, ctx->gl.active_texture, "glActiveTexture"); SP16_LOAD(ctx->lib_gles2, ctx->gl.bind_texture, "glBindTexture");
     SP16_LOAD(ctx->lib_gles2, ctx->gl.tex_parameter_i, "glTexParameteri"); SP16_LOAD(ctx->lib_gles2, ctx->gl.tex_image_2d, "glTexImage2D");
     SP16_LOAD(ctx->lib_gles2, ctx->gl.pixel_store_i, "glPixelStorei"); SP16_LOAD(ctx->lib_gles2, ctx->gl.read_pixels, "glReadPixels");
+    SP16_LOAD(ctx->lib_gles2, ctx->gl.blend_func, "glBlendFunc");
     SP16_LOAD(ctx->lib_drm, ctx->drm.add_fb, "drmModeAddFB"); SP16_LOAD(ctx->lib_drm, ctx->drm.rm_fb, "drmModeRmFB");
     SP16_LOAD(ctx->lib_drm, ctx->drm.set_crtc, "drmModeSetCrtc"); SP16_LOAD(ctx->lib_drm, ctx->drm.page_flip, "drmModePageFlip");
 #undef SP16_LOAD
+    /* EGL extension, NOT a libEGL export: resolve through eglGetProcAddress (optional). */
+    (void)sp16_gles2_bind_proc(ctx->egl.get_proc_address("eglGetPlatformDisplayEXT"),
+        &ctx->egl.get_platform_display_ext, sizeof(ctx->egl.get_platform_display_ext));
     ctx->gbm_dev = (gbm_device *)ctx->gbm.create_device(ctx->drm_fd);
-    if (ctx->gbm_dev == NULL) { sp16_gles2_teardown(ctx); return NULL; }
+    if (ctx->gbm_dev == NULL) {
+        fprintf(stderr, "sp16_hw_gles2_open: gbm_create_device failed (drm_fd=%d)\n", ctx->drm_fd);
+        sp16_gles2_teardown(ctx);
+        return NULL;
+    }
     ctx->gbm_surf = ctx->gbm.surface_create(
         ctx->gbm_dev, width, height, SP16_GBM_FORMAT_XRGB8888, SP16_GBM_FLAGS);
-    if (ctx->gbm_surf == NULL) { sp16_gles2_teardown(ctx); return NULL; }
-    ctx->egl_disp = ctx->egl.get_platform_display_ext(SP16_EGL_PLATFORM_GBM_KHR, ctx->gbm_dev, NULL);
-    if (ctx->egl_disp == NULL) ctx->egl_disp = ctx->egl.get_display((EGLNativeDisplayType)ctx->gbm_dev);
-    if (ctx->egl_disp == NULL || !ctx->egl.initialize(ctx->egl_disp, &major, &minor) ||
-        !ctx->egl.bind_api(SP16_EGL_OPENGL_ES_API)) { sp16_gles2_teardown(ctx); return NULL; }
+    if (ctx->gbm_surf == NULL) {
+        fprintf(stderr, "sp16_hw_gles2_open: gbm_surface_create failed (%ux%u)\n", width, height);
+        sp16_gles2_teardown(ctx);
+        return NULL;
+    }
+    if (ctx->egl.get_platform_display_ext != NULL) {
+        ctx->egl_disp = ctx->egl.get_platform_display_ext(
+            SP16_EGL_PLATFORM_GBM_KHR, ctx->gbm_dev, NULL);
+    }
+    if (ctx->egl_disp == NULL) {
+        ctx->egl_disp = ctx->egl.get_display((EGLNativeDisplayType)ctx->gbm_dev);
+    }
+    if (ctx->egl_disp == NULL) {
+        fprintf(stderr, "sp16_hw_gles2_open: failed to obtain EGLDisplay from EGL platform/GBM\n");
+        sp16_gles2_teardown(ctx);
+        return NULL;
+    }
+    if (!ctx->egl.initialize(ctx->egl_disp, &major, &minor)) {
+        fprintf(stderr, "sp16_hw_gles2_open: eglInitialize failed\n");
+        sp16_gles2_teardown(ctx);
+        return NULL;
+    }
+    if (!ctx->egl.bind_api(SP16_EGL_OPENGL_ES_API)) {
+        fprintf(stderr, "sp16_hw_gles2_open: eglBindAPI(EGL_OPENGL_ES_API) failed\n");
+        sp16_gles2_teardown(ctx);
+        return NULL;
+    }
     if (!ctx->egl.choose_config(ctx->egl_disp, cfg_attribs, &ctx->egl_cfg, 1, &num_cfg) || num_cfg < 1) {
-        sp16_gles2_teardown(ctx); return NULL;
+        fprintf(stderr, "sp16_hw_gles2_open: eglChooseConfig failed (num_cfg=%d)\n", num_cfg);
+        sp16_gles2_teardown(ctx);
+        return NULL;
     }
     ctx->egl_ctx = ctx->egl.create_context(ctx->egl_disp, ctx->egl_cfg, NULL, ctx_attribs);
-    if (ctx->egl_ctx == NULL) { sp16_gles2_teardown(ctx); return NULL; }
+    if (ctx->egl_ctx == NULL) {
+        fprintf(stderr, "sp16_hw_gles2_open: eglCreateContext failed\n");
+        sp16_gles2_teardown(ctx);
+        return NULL;
+    }
     ctx->egl_surf = ctx->egl.create_window_surface(ctx->egl_disp, ctx->egl_cfg,
         (EGLNativeWindowType)ctx->gbm_surf, NULL);
-    if (ctx->egl_surf == NULL || !ctx->egl.make_current(ctx->egl_disp, ctx->egl_surf,
-            ctx->egl_surf, ctx->egl_ctx)) { sp16_gles2_teardown(ctx); return NULL; }
+    if (ctx->egl_surf == NULL) {
+        fprintf(stderr, "sp16_hw_gles2_open: eglCreateWindowSurface failed\n");
+        sp16_gles2_teardown(ctx);
+        return NULL;
+    }
+    if (!ctx->egl.make_current(ctx->egl_disp, ctx->egl_surf, ctx->egl_surf, ctx->egl_ctx)) {
+        fprintf(stderr, "sp16_hw_gles2_open: eglMakeCurrent failed\n");
+        sp16_gles2_teardown(ctx);
+        return NULL;
+    }
     (void)ctx->egl.swap_interval(ctx->egl_disp, 1);
     (void)sp16_gles2_bind_proc(ctx->egl.get_proc_address("eglSwapBuffersWithDamageKHR"),
         &ctx->egl.swap_buffers_damage, sizeof(ctx->egl.swap_buffers_damage));
     ctx->programs[0] = sp16_gles2_build_program(ctx, vs_common, fs_color,
-        &ctx->loc_size[0], &ctx->loc_atlas[0], &ctx->loc_pos[0], &ctx->loc_uv[0], &ctx->loc_col[0]);
+        &ctx->loc_atlas[0], &ctx->loc_pos[0], &ctx->loc_uv[0], &ctx->loc_col[0]);
     ctx->programs[1] = sp16_gles2_build_program(ctx, vs_common, fs_atlas,
-        &ctx->loc_size[1], &ctx->loc_atlas[1], &ctx->loc_pos[1], &ctx->loc_uv[1], &ctx->loc_col[1]);
+        &ctx->loc_atlas[1], &ctx->loc_pos[1], &ctx->loc_uv[1], &ctx->loc_col[1]);
     if (ctx->programs[0] == 0u || ctx->programs[1] == 0u || ctx->loc_atlas[1] < 0) {
-        sp16_gles2_teardown(ctx); return NULL;
+        fprintf(stderr, "sp16_hw_gles2_open: shader program build failed (color=%u atlas=%u)\n",
+            ctx->programs[0], ctx->programs[1]);
+        sp16_gles2_teardown(ctx);
+        return NULL;
     }
     ctx->gl.gen_textures(1, &ctx->atlas_tex);
-    if (ctx->atlas_tex == 0u) { sp16_gles2_teardown(ctx); return NULL; }
+    if (ctx->atlas_tex == 0u) {
+        fprintf(stderr, "sp16_hw_gles2_open: glGenTextures failed for glyph atlas\n");
+        sp16_gles2_teardown(ctx);
+        return NULL;
+    }
     ctx->gl.active_texture(SP16_GL_TEXTURE0);
     ctx->gl.bind_texture(SP16_GL_TEXTURE_2D, ctx->atlas_tex);
     ctx->gl.tex_parameter_i(SP16_GL_TEXTURE_2D, SP16_GL_TEXTURE_MIN_FILTER, SP16_GL_LINEAR);
@@ -286,7 +365,11 @@ sp16_hw_gles2_t *sp16_hw_gles2_open(
     ctx->gl.tex_image_2d(SP16_GL_TEXTURE_2D, 0, SP16_GL_ALPHA, (GLsizei)up_w,
         (GLsizei)up_h, 0, SP16_GL_ALPHA, SP16_GL_UNSIGNED_BYTE, up_pixels);
     ctx->gl.gen_buffers(3, ctx->vbos);
-    if (ctx->vbos[0] == 0u || ctx->vbos[1] == 0u || ctx->vbos[2] == 0u) { sp16_gles2_teardown(ctx); return NULL; }
+    if (ctx->vbos[0] == 0u || ctx->vbos[1] == 0u || ctx->vbos[2] == 0u) {
+        fprintf(stderr, "sp16_hw_gles2_open: glGenBuffers failed for VBO ring\n");
+        sp16_gles2_teardown(ctx);
+        return NULL;
+    }
     return ctx;
 }
 static int32_t sp16_gles2_wait_flip(int drm_fd, uint64_t deadline_ms)
@@ -331,6 +414,8 @@ sp16_hal_status_t sp16_hw_gles2_present(
     ctx->gl.buffer_data(SP16_GL_ARRAY_BUFFER,
         (GLsizeiptr)((size_t)vertex_count * 8u * sizeof(float)),
         vertices_xyuvrgba, SP16_GL_DYNAMIC_DRAW);
+    ctx->gl.enable(SP16_GL_BLEND);
+    ctx->gl.blend_func(SP16_GL_SRC_ALPHA, SP16_GL_ONE_MINUS_SRC_ALPHA);
     for (uint32_t i = 0u; i < run_count; ++i) {
         const sp16_gles2_draw_run_t *run = &runs[i];
         uint32_t pipe = (run->pipeline == 1u) ? 1u : 0u;
@@ -339,7 +424,6 @@ sp16_hal_status_t sp16_hw_gles2_present(
         if (pipe != active_prog) {
             active_prog = pipe;
             ctx->gl.use_program(ctx->programs[pipe]);
-            ctx->gl.uniform_2f(ctx->loc_size[pipe], (GLfloat)ctx->width, (GLfloat)ctx->height);
             if (pipe == 1u) ctx->gl.uniform_1i(ctx->loc_atlas[pipe], 0);
             ctx->gl.enable_attrib((GLuint)ctx->loc_pos[pipe]);
             ctx->gl.enable_attrib((GLuint)ctx->loc_uv[pipe]);
