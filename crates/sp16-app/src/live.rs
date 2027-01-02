@@ -14211,11 +14211,8 @@ mod pr33_regression_tests {
 
         let mut model = AppModel::new();
         let mut ui = UiState::new();
-        let touch_fx = dispatch_dev_ctl_command(
-            DevCtlCommand::Touch { x: 400, y: 240 },
-            &mut model,
-            &mut ui,
-        );
+        let touch_fx =
+            dispatch_dev_ctl_command(DevCtlCommand::Touch { x: 400, y: 240 }, &mut model, &mut ui);
         assert_eq!(touch_fx.len(), 2);
         assert!(ui.last_screen.is_some());
 
@@ -14252,11 +14249,7 @@ mod pr33_regression_tests {
         let mut model = AppModel::new();
         let mut ui = UiState::new();
         for level in 1..=5u8 {
-            let fx = dispatch_dev_ctl_command(
-                DevCtlCommand::Backlight(level),
-                &mut model,
-                &mut ui,
-            );
+            let fx = dispatch_dev_ctl_command(DevCtlCommand::Backlight(level), &mut model, &mut ui);
             assert_eq!(fx.len(), 1);
             assert!(fx[0].save_config);
             assert_eq!(model.config().backlight_level, level);
