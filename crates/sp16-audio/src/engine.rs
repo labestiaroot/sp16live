@@ -5808,4 +5808,109 @@ mod bm01_idle_sleep_tests {
         assert_eq!(engine.active_tracks_mask(target_rack), 0);
         assert_eq!(engine.muted_zero_cost_mask(), 0);
     }
+
+    #[test]
+    fn bm01_wake_helpers_cover_fx_sidechain_prophet6_and_sample_bindings() {
+        let mut engine = AudioEngine::new();
+        for _ in 0..8 {
+            let _ = engine.process_block_with_elapsed_us(300.0);
+        }
+        assert_eq!(engine.active_racks_mask(), 0);
+
+        let rack = RackId::from_const(3);
+        let track = TrackId::from_const(5);
+        let slot = FxSlotId::from_const(0);
+
+        engine.wake_fx_target(FxSlotTarget::Track { rack, track, slot });
+        assert_ne!(engine.active_racks_mask() & (1u16 << rack.index()), 0);
+        assert_ne!(engine.active_tracks_mask(rack) & (1u16 << track.index()), 0);
+        for _ in 0..8 {
+            let _ = engine.process_block_with_elapsed_us(300.0);
+        }
+        assert_eq!(engine.active_racks_mask(), 0);
+
+        engine.wake_fx_target(FxSlotTarget::RackBus { rack, slot });
+        assert_ne!(engine.active_racks_mask() & (1u16 << rack.index()), 0);
+        for _ in 0..8 {
+            let _ = engine.process_block_with_elapsed_us(300.0);
+        }
+        assert_eq!(engine.active_racks_mask(), 0);
+
+        engine.wake_fx_target(FxSlotTarget::SendBus {
+            bus: SendBusId::from_const(0),
+            slot,
+        });
+        engine.wake_fx_target(FxSlotTarget::Master { slot });
+        assert_eq!(engine.active_racks_mask(), 0);
+
+        engine.wake_sidechain_node(SidechainNode::Track { rack, track });
+        assert_ne!(engine.active_racks_mask() & (1u16 << rack.index()), 0);
+        for _ in 0..8 {
+            let _ = engine.process_block_with_elapsed_us(300.0);
+        }
+        assert_eq!(engine.active_racks_mask(), 0);
+
+        engine.wake_sidechain_node(SidechainNode::Rack(rack));
+        assert_ne!(engine.active_racks_mask() & (1u16 << rack.index()), 0);
+        for _ in 0..8 {
+            let _ = engine.process_block_with_elapsed_us(300.0);
+        }
+        assert_eq!(engine.active_racks_mask(), 0);
+
+        engine.wake_sidechain_node(SidechainNode::Send(SendBusId::from_const(1)));
+        engine.wake_sidechain_node(SidechainNode::Master);
+        assert_eq!(engine.active_racks_mask(), 0);
+
+        engine.wake_prophet6_owner(Prophet6Owner::Track(rack, track));
+        assert_ne!(engine.active_racks_mask() & (1u16 << rack.index()), 0);
+        for _ in 0..8 {
+            let _ = engine.process_block_with_elapsed_us(300.0);
+        }
+        assert_eq!(engine.active_racks_mask(), 0);
+
+        engine.wake_prophet6_owner(Prophet6Owner::Rack(rack));
+        assert_ne!(engine.active_racks_mask() & (1u16 << rack.index()), 0);
+        for _ in 0..8 {
+            let _ = engine.process_block_with_elapsed_us(300.0);
+        }
+        assert_eq!(engine.active_racks_mask(), 0);
+
+        engine.wake_prophet6_owner(Prophet6Owner::Master);
+        engine.wake_prophet6_owner(Prophet6Owner::None);
+        assert_eq!(engine.active_racks_mask(), 0);
+
+        let sample_rack = RackId::from_const(2);
+        let sample_track = TrackId::from_const(1);
+        let sample_slot = engine
+            .load_track_sample_mono(sample_rack, sample_track, &[0.0, 0.1, -0.1, 0.0])
+            .unwrap();
+        for _ in 0..8 {
+            let _ = engine.process_block_with_elapsed_us(300.0);
+        }
+        assert_eq!(engine.active_racks_mask(), 0);
+
+        engine.wake_tracks_bound_to_sample(sample_slot);
+        assert_ne!(
+            engine.active_racks_mask() & (1u16 << sample_rack.index()),
+            0
+        );
+        assert_ne!(
+            engine.active_tracks_mask(sample_rack) & (1u16 << sample_track.index()),
+            0
+        );
+        for _ in 0..8 {
+            let _ = engine.process_block_with_elapsed_us(300.0);
+        }
+        assert_eq!(engine.active_racks_mask(), 0);
+
+        engine.apply_command(RtCommand::SetRackSends {
+            rack: sample_rack,
+            send_a: 0.25,
+            send_b: 0.5,
+        });
+        assert_ne!(
+            engine.active_racks_mask() & (1u16 << sample_rack.index()),
+            0
+        );
+    }
 }
