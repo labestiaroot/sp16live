@@ -495,7 +495,9 @@ mod tests {
             assert!(output.pro_batch.is_none());
         }
         let mut expected = SoftwareRasterizer::new();
-        assert!(expected.submit_pro(&update, &[RectI16::FULL_SCREEN]).is_ok());
+        assert!(expected
+            .submit_pro(&update, &[RectI16::FULL_SCREEN])
+            .is_ok());
         assert_eq!(runtime.framebuffer(), expected.framebuffer());
         assert!(runtime
             .framebuffer()

@@ -72,8 +72,7 @@ use sp16_core::{
     PanelTxFrame, PatternId, PowerKeyDebouncer, PowerKeyEvent, ProDjLinkPacket, RackId,
     RawMidiParser, RtFocusWord, ScreenId, SendBusId, StaleMidiFilter, StepDebounce, StepIdx,
     SurfaceAction, SyncGuard, ThermalMonitor, ThermalState, TimedHoldGuard, TouchCalibration,
-    TouchEvent,
-    TouchPoint, TrackId, TrackLengthAnchor, MIB, PANEL_FRAME_LEN, PPQ_PER_QUARTER,
+    TouchEvent, TouchPoint, TrackId, TrackLengthAnchor, MIB, PANEL_FRAME_LEN, PPQ_PER_QUARTER,
     PRO_DJ_LINK_BEAT_LEN, PRO_DJ_LINK_BEAT_PORT, PRO_DJ_LINK_KEEPALIVE_PORT,
     PRO_DJ_LINK_MAX_PACKET_LEN, PRO_DJ_LINK_STATUS_PORT, RACK_COUNT, TRACK_COUNT,
 };
@@ -6821,11 +6820,9 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                                 other => {
                                     model_dirty = true;
                                     visual_dirty = true;
-                                    for fx in dispatch_dev_ctl_command(
-                                        other,
-                                        &mut model,
-                                        &mut ui_state,
-                                    ) {
+                                    for fx in
+                                        dispatch_dev_ctl_command(other, &mut model, &mut ui_state)
+                                    {
                                         handle_ui_effects(
                                             fx,
                                             &opts.data_dir,
@@ -6852,8 +6849,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                     }
                     Err(_) => {
                         let _ = fs::remove_file(cmd_path);
-                        let _ =
-                            write_dev_ctl_ack(0, 0, 1, model.active_screen(), frames_rendered);
+                        let _ = write_dev_ctl_ack(0, 0, 1, model.active_screen(), frames_rendered);
                     }
                 }
             }
@@ -7386,8 +7382,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                         }
                     }
                     Err(_) => {
-                        error_count =
-                            error_count.saturating_add(pending_dev_ctl_screenshots.len());
+                        error_count = error_count.saturating_add(pending_dev_ctl_screenshots.len());
                         pending_dev_ctl_screenshots.clear();
                     }
                 }
