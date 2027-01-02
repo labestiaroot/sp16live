@@ -87,8 +87,8 @@ use sp16_hal_sys::{
     hw_read_thermal_millic, hw_read_usb_overcurrent, hw_rt_set_fifo, hw_sleep_us,
     is_valid_next_target, release_boot_display_hold, rt_set_cpu_affinity, shutdown_clear,
     shutdown_requested, sys_sched_set_other, sys_statvfs, sys_sync_all, validate_device_path,
-    write_next_target, HalStatus, HwAlsa, HwDac, HwDirtyRect, HwDisplay, HwPanel, HwStrip,
-    HW_MAX_DIRTY_RECTS,
+    write_next_target, Gles2DrawRunC, HalStatus, HwAlsa, HwDac, HwDirtyRect, HwDisplay,
+    HwGles2Presenter, HwPanel, HwStrip, GLES2_VBO_SLOTS, HW_DISPLAY_RGBA_BYTES, HW_MAX_DIRTY_RECTS,
 };
 use sp16_model::{
     export_pioneer_prj, export_pioneer_sp16_zip, import_pioneer_prj_into, import_pioneer_sp16_zip,
@@ -105,7 +105,10 @@ use sp16_model::{
     RACK_FX_SLOT_COUNT, SEND_FX_SLOT_COUNT, TRACK_FX_SLOT_COUNT,
 };
 use sp16_render::RenderBackend;
-use sp16_render::{encode_png_rgba8, ActiveRenderBackend, Gles2Capabilities, Gles2Runtime};
+use sp16_render::{
+    encode_png_rgba8, ActiveRenderBackend, Gles2Capabilities, Gles2FrameOutput, Gles2Runtime,
+    GlyphAtlas, ShaderKind, UI_VERTEX_STRIDE_BYTES,
+};
 use sp16_seq::{
     ArrangerRtSection, ChordType, LaunchQuantize, PatternLaunchScope as SeqLaunchScope, ScaleKind,
     StepEvent, StepKind as SeqStepKind, TrigCondition as SeqTrigCondition,
@@ -254,15 +257,16 @@ pub fn resolve_default_data_dir() -> PathBuf {
 
 /// Resolves the requested CLI [`RenderBackend`] into the runtime [`ActiveRenderBackend`].
 ///
-/// Only selects [`ActiveRenderBackend::Gles2Etnaviv`] when both `RenderBackend::Gles2` is
-/// requested and a real GLES2 presenter is ready (`hw_gles2_ready`); otherwise keeps
-/// [`ActiveRenderBackend::SoftwareAa`] synchronized for DRM dumb-buffer presentation and PNG
-/// captures.
+/// Selects [`ActiveRenderBackend::Gles2Etnaviv`] for both `RenderBackend::Auto` and
+/// `RenderBackend::Gles2` when a real Vivante GC2000 `etnaviv` GLES 2.0 presenter is ready
+/// (`hw_gles2_ready`); otherwise keeps [`ActiveRenderBackend::SoftwareAa`] synchronized for
+/// DRM dumb-buffer presentation and PNG captures. `RenderBackend::Software` and
+/// `RenderBackend::Gc320` always use [`ActiveRenderBackend::SoftwareAa`].
 pub(crate) const fn resolve_preferred_render_backend(
     requested: RenderBackend,
     hw_gles2_ready: bool,
 ) -> ActiveRenderBackend {
-    if matches!(requested, RenderBackend::Gles2) && hw_gles2_ready {
+    if hw_gles2_ready && matches!(requested, RenderBackend::Auto | RenderBackend::Gles2) {
         ActiveRenderBackend::Gles2Etnaviv
     } else {
         ActiveRenderBackend::SoftwareAa
@@ -274,6 +278,213 @@ pub(crate) const fn render_backend_status_name(active: ActiveRenderBackend) -> &
     match active {
         ActiveRenderBackend::SoftwareAa => "software",
         ActiveRenderBackend::Gles2Etnaviv => "gles2",
+    }
+}
+
+enum LiveSessionOutcome {
+    Finished,
+    GlesFallback,
+}
+
+trait LiveFramePresenter {
+    fn present_frame(
+        &mut self,
+        runtime: &Gles2Runtime,
+        frame_out: &Gles2FrameOutput,
+    ) -> Result<(), ()>;
+
+    fn capture_rgba(&mut self, runtime: &Gles2Runtime, out: &mut [u8]) -> Result<(), ()>;
+
+    fn screenshot_png(&mut self, runtime: &Gles2Runtime) -> Result<Vec<u8>, ()>;
+}
+
+fn read_f32_le_at(bytes: &[u8], offset: usize) -> f32 {
+    let mut raw = [0u8; 4];
+    if let Some(slice) = bytes.get(offset..offset.saturating_add(4)) {
+        raw.copy_from_slice(slice);
+    }
+    f32::from_le_bytes(raw)
+}
+
+fn append_gles_vertices_xyuvrgba(vertex_bytes: &[u8], out: &mut Vec<f32>) {
+    out.clear();
+    let vertex_count = vertex_bytes.len() / UI_VERTEX_STRIDE_BYTES;
+    out.reserve(vertex_count.saturating_mul(8));
+    for chunk in vertex_bytes.chunks_exact(UI_VERTEX_STRIDE_BYTES) {
+        let x = read_f32_le_at(chunk, 0);
+        let y = read_f32_le_at(chunk, 4);
+        let u = read_f32_le_at(chunk, 8);
+        let v = read_f32_le_at(chunk, 12);
+        let inv = 1.0 / 255.0;
+        let r = f32::from(chunk.get(16).copied().unwrap_or(0)) * inv;
+        let g = f32::from(chunk.get(17).copied().unwrap_or(0)) * inv;
+        let b = f32::from(chunk.get(18).copied().unwrap_or(0)) * inv;
+        let a = f32::from(chunk.get(19).copied().unwrap_or(0)) * inv;
+        out.extend_from_slice(&[x, y, u, v, r, g, b, a]);
+    }
+}
+
+fn copy_software_frame_rgba(runtime: &Gles2Runtime, out: &mut [u8]) -> Result<(), ()> {
+    let fb = runtime.framebuffer();
+    if out.len() != fb.len() {
+        return Err(());
+    }
+    out.copy_from_slice(fb);
+    Ok(())
+}
+
+struct GlesFramePresenter<'a> {
+    hw_gles2: HwGles2Presenter<'a>,
+    vbo_slot: u32,
+}
+
+impl<'a> GlesFramePresenter<'a> {
+    fn new(hw_gles2: HwGles2Presenter<'a>) -> Self {
+        Self {
+            hw_gles2,
+            vbo_slot: 0,
+        }
+    }
+}
+
+impl LiveFramePresenter for GlesFramePresenter<'_> {
+    fn present_frame(
+        &mut self,
+        runtime: &Gles2Runtime,
+        frame_out: &Gles2FrameOutput,
+    ) -> Result<(), ()> {
+        let (draw_runs, egl_damage_rects) = if let Some(pro_batch) = &frame_out.pro_batch {
+            (
+                &pro_batch.draw_runs[..],
+                &pro_batch.base.egl_damage_rects[..],
+            )
+        } else if let Some(batch) = &frame_out.batch {
+            (&batch.draw_runs[..], &batch.egl_damage_rects[..])
+        } else {
+            return Ok(());
+        };
+
+        let mut vertices_xyuvrgba = Vec::new();
+        append_gles_vertices_xyuvrgba(
+            runtime.compiler().vbo_ring().active_bytes(),
+            &mut vertices_xyuvrgba,
+        );
+
+        let mut c_runs = Vec::with_capacity(draw_runs.len());
+        for run in draw_runs {
+            let Ok(first_vertex) = u32::try_from(run.first_vertex) else {
+                return Err(());
+            };
+            let Ok(vertex_count) = u32::try_from(run.vertex_count) else {
+                return Err(());
+            };
+            let pipeline = match run.shader {
+                ShaderKind::GlyphAtlas => 1,
+                ShaderKind::Solid | ShaderKind::SdfRoundedRect | ShaderKind::RgbaImage => 0,
+            };
+            c_runs.push(Gles2DrawRunC {
+                pipeline,
+                first_vertex,
+                vertex_count,
+                scissor_x: 0,
+                scissor_y: 0,
+                scissor_w: 0,
+                scissor_h: 0,
+                has_scissor: 0,
+            });
+        }
+
+        let mut damage_flat = Vec::with_capacity(egl_damage_rects.len().saturating_mul(4));
+        for rect in egl_damage_rects {
+            damage_flat.extend_from_slice(rect);
+        }
+
+        let slot = self.vbo_slot;
+        self.vbo_slot = (self.vbo_slot + 1) % GLES2_VBO_SLOTS;
+        self.hw_gles2
+            .present(&vertices_xyuvrgba, &c_runs, &damage_flat, slot)
+            .map_err(|_| ())
+    }
+
+    fn capture_rgba(&mut self, _runtime: &Gles2Runtime, out: &mut [u8]) -> Result<(), ()> {
+        self.hw_gles2.read_rgba8888(out).map_err(|_| ())
+    }
+
+    fn screenshot_png(&mut self, _runtime: &Gles2Runtime) -> Result<Vec<u8>, ()> {
+        let mut buf = vec![0u8; HW_DISPLAY_RGBA_BYTES];
+        self.hw_gles2.read_rgba8888(&mut buf).map_err(|_| ())?;
+        encode_png_rgba8(u32::from(SCREEN_W), u32::from(SCREEN_H), &buf).map_err(|_| ())
+    }
+}
+
+struct SoftwareFramePresenter<'a> {
+    display: &'a mut HwDisplay,
+}
+
+impl LiveFramePresenter for SoftwareFramePresenter<'_> {
+    fn present_frame(
+        &mut self,
+        runtime: &Gles2Runtime,
+        frame_out: &Gles2FrameOutput,
+    ) -> Result<(), ()> {
+        let damage = frame_out.damage.rects();
+        let full_dirty =
+            damage.len() > HW_MAX_DIRTY_RECTS || damage.contains(&RectI16::FULL_SCREEN);
+        if full_dirty {
+            let _ = self.display.present_rgba8888(runtime.framebuffer());
+        } else {
+            let mut rects = [HwDirtyRect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            }; HW_MAX_DIRTY_RECTS];
+            let mut rect_count = 0usize;
+            for r in damage {
+                if rect_count >= HW_MAX_DIRTY_RECTS {
+                    break;
+                }
+                rects[rect_count] = HwDirtyRect {
+                    x: r.x.max(0) as u16,
+                    y: r.y.max(0) as u16,
+                    w: r.w,
+                    h: r.h,
+                };
+                rect_count += 1;
+            }
+            let _ = self
+                .display
+                .present_rgba8888_dirty(runtime.framebuffer(), &rects[..rect_count]);
+        }
+        Ok(())
+    }
+
+    fn capture_rgba(&mut self, runtime: &Gles2Runtime, out: &mut [u8]) -> Result<(), ()> {
+        copy_software_frame_rgba(runtime, out)
+    }
+
+    fn screenshot_png(&mut self, runtime: &Gles2Runtime) -> Result<Vec<u8>, ()> {
+        runtime.to_png().map_err(|_| ())
+    }
+}
+
+struct NullFramePresenter;
+
+impl LiveFramePresenter for NullFramePresenter {
+    fn present_frame(
+        &mut self,
+        _runtime: &Gles2Runtime,
+        _frame_out: &Gles2FrameOutput,
+    ) -> Result<(), ()> {
+        Ok(())
+    }
+
+    fn capture_rgba(&mut self, runtime: &Gles2Runtime, out: &mut [u8]) -> Result<(), ()> {
+        copy_software_frame_rgba(runtime, out)
+    }
+
+    fn screenshot_png(&mut self, runtime: &Gles2Runtime) -> Result<Vec<u8>, ()> {
+        runtime.to_png().map_err(|_| ())
     }
 }
 
@@ -6731,279 +6942,509 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
         });
     }
 
-    loop {
-        let now_ms = loop_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    let gles2_requested = matches!(
+        opts.render_backend,
+        RenderBackend::Auto | RenderBackend::Gles2
+    );
+    let mut force_software_backend = !gles2_requested;
+    let mut run_main_loop = |presenter: &mut dyn LiveFramePresenter,
+                             runtime: &mut Gles2Runtime|
+     -> LiveSessionOutcome {
+        'main: loop {
+            let now_ms = loop_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
-        // A. Poll clean `SIGTERM` / `SIGINT` termination flag (`sp16_hal_sys::shutdown_requested`).
-        if shutdown_requested() {
-            eprintln!("sp16live: clean termination signal received; initiating graceful shutdown");
-            pending_exit_target = pending_exit_target.or(Some("menu"));
-            break;
-        }
-
-        // B. Mark session healthy after stable live runtime (`>= 10 s`) so `ResumeGuard` clears.
-        if !resume_marked_healthy && now_ms >= RESUME_GOOD_RUNTIME_MS {
-            let _ = ResumeGuard::mark_healthy(&opts.data_dir);
-            resume_marked_healthy = true;
-        }
-
-        // C. Sync Pro DJ Link config & drain telemetry from dedicated `prodjlink-net` thread.
-        let pdjl_cfg = *model.pro_dj_link();
-        shared_pdjl.set_config(pdjl_cfg.enabled, pdjl_cfg.sync_guard, pdjl_cfg.stage_lock);
-        if let Some((peer_count, master_bpm_x100, beat_phase)) = shared_pdjl.take_telemetry() {
-            model.dispatch(Command::UpdateProDjLinkTelemetry {
-                peer_count,
-                master_bpm_x100,
-                beat_phase,
-            });
-            visual_dirty = true;
-            model_dirty = true;
-        }
-        let steered = shared_pdjl.steered_bpm_x100.swap(0, Ordering::AcqRel);
-        if (2_000..=30_000).contains(&steered) {
-            model.dispatch(Command::SetBpmX100(steered as u16));
-            visual_dirty = true;
-            model_dirty = true;
-        }
-
-        // D. Drain completed hardware Prophet-6 ping calibration report from Core 3!
-        while let Some(report) = ping_report_ring.try_pop() {
-            let _ = update_ui(
-                &mut model,
-                &mut ui_state,
-                UiMsg::RunProphet6Calibration {
-                    lag_samples: report.measured_lag_samples.min(usize::from(u16::MAX)) as u16,
-                    signed_corr: report.signed_correlation,
-                    polarity_ok: report.inverted_return_valid,
-                },
-            );
-            visual_dirty = true;
-            model_dirty = true;
-        }
-
-        // E. In headless-live capture mode, tour key live screens so all 4 canonical screenshots
-        //    are genuinely rendered by Core 0 with live Core 3 telemetry!
-        if headless && opts.capture_dir.is_some() {
-            match frames_rendered {
-                4 => {
-                    let _ = update_ui(&mut model, &mut ui_state, UiMsg::NavScreen(ScreenId::Mixer));
-                }
-                8 => {
-                    let _ = update_ui(
-                        &mut model,
-                        &mut ui_state,
-                        UiMsg::NavScreen(ScreenId::TrackView),
-                    );
-                }
-                12 => {
-                    let _ = update_ui(
-                        &mut model,
-                        &mut ui_state,
-                        UiMsg::NavScreen(ScreenId::Arranger),
-                    );
-                }
-                16 => {
-                    let _ = update_ui(&mut model, &mut ui_state, UiMsg::NavScreen(ScreenId::Home));
-                }
-                _ => {}
+            // A. Poll clean `SIGTERM` / `SIGINT` termination flag (`sp16_hal_sys::shutdown_requested`).
+            if shutdown_requested() {
+                eprintln!(
+                    "sp16live: clean termination signal received; initiating graceful shutdown"
+                );
+                pending_exit_target = pending_exit_target.or(Some("menu"));
+                break 'main;
             }
-        }
 
-        // F0. Opt-in remote control channel (`SP16_DEV_CTL=1`; zero overhead when unset).
-        if dev_ctl_enabled {
-            let cmd_path = Path::new(&dev_ctl_cmd_path);
-            if cmd_path.exists() {
-                match fs::read_to_string(cmd_path) {
-                    Ok(content) => {
-                        let _ = fs::remove_file(cmd_path);
-                        let mut ok_count = 0usize;
-                        let mut rejected_count = 0usize;
-                        for line in content.lines() {
-                            let trimmed = line.trim();
-                            if trimmed.is_empty() {
-                                continue;
-                            }
-                            let Some(command) = parse_dev_ctl_line(trimmed) else {
-                                rejected_count = rejected_count.saturating_add(1);
-                                continue;
-                            };
-                            match command {
-                                DevCtlCommand::Screenshot(path) => {
-                                    pending_dev_ctl_screenshots.push(path);
-                                }
-                                other => {
-                                    model_dirty = true;
-                                    visual_dirty = true;
-                                    for fx in
-                                        dispatch_dev_ctl_command(other, &mut model, &mut ui_state)
-                                    {
-                                        handle_ui_effects(
-                                            fx,
-                                            &opts.data_dir,
-                                            &config_path,
-                                            &projects_dir,
-                                            &plugins_dir,
-                                            &mut model,
-                                            &mut ui_state,
-                                            &atomic_fs,
-                                            &budget,
-                                            &ui_audio_ring,
-                                            &shared_touch_cal,
-                                            &mut clap_registry,
-                                            &mut clap_quarantine_ledger,
-                                            &mut pending_exit_target,
-                                            headless,
-                                        );
-                                    }
-                                    ok_count = ok_count.saturating_add(1);
-                                }
-                            }
-                        }
-                        dev_ctl_pending_ack = Some((ok_count, rejected_count, 0));
+            // B. Mark session healthy after stable live runtime (`>= 10 s`) so `ResumeGuard` clears.
+            if !resume_marked_healthy && now_ms >= RESUME_GOOD_RUNTIME_MS {
+                let _ = ResumeGuard::mark_healthy(&opts.data_dir);
+                resume_marked_healthy = true;
+            }
+
+            // C. Sync Pro DJ Link config & drain telemetry from dedicated `prodjlink-net` thread.
+            let pdjl_cfg = *model.pro_dj_link();
+            shared_pdjl.set_config(pdjl_cfg.enabled, pdjl_cfg.sync_guard, pdjl_cfg.stage_lock);
+            if let Some((peer_count, master_bpm_x100, beat_phase)) = shared_pdjl.take_telemetry() {
+                model.dispatch(Command::UpdateProDjLinkTelemetry {
+                    peer_count,
+                    master_bpm_x100,
+                    beat_phase,
+                });
+                visual_dirty = true;
+                model_dirty = true;
+            }
+            let steered = shared_pdjl.steered_bpm_x100.swap(0, Ordering::AcqRel);
+            if (2_000..=30_000).contains(&steered) {
+                model.dispatch(Command::SetBpmX100(steered as u16));
+                visual_dirty = true;
+                model_dirty = true;
+            }
+
+            // D. Drain completed hardware Prophet-6 ping calibration report from Core 3!
+            while let Some(report) = ping_report_ring.try_pop() {
+                let _ = update_ui(
+                    &mut model,
+                    &mut ui_state,
+                    UiMsg::RunProphet6Calibration {
+                        lag_samples: report.measured_lag_samples.min(usize::from(u16::MAX)) as u16,
+                        signed_corr: report.signed_correlation,
+                        polarity_ok: report.inverted_return_valid,
+                    },
+                );
+                visual_dirty = true;
+                model_dirty = true;
+            }
+
+            // E. In headless-live capture mode, tour key live screens so all 4 canonical screenshots
+            //    are genuinely rendered by Core 0 with live Core 3 telemetry!
+            if headless && opts.capture_dir.is_some() {
+                match frames_rendered {
+                    4 => {
+                        let _ =
+                            update_ui(&mut model, &mut ui_state, UiMsg::NavScreen(ScreenId::Mixer));
                     }
-                    Err(_) => {
-                        let _ = fs::remove_file(cmd_path);
-                        let _ = write_dev_ctl_ack(
-                            &dev_ctl_ack_path,
-                            0,
-                            0,
-                            1,
-                            model.active_screen(),
-                            frames_rendered,
+                    8 => {
+                        let _ = update_ui(
+                            &mut model,
+                            &mut ui_state,
+                            UiMsg::NavScreen(ScreenId::TrackView),
                         );
                     }
-                }
-            }
-        }
-
-        // F. Drain incoming Core 2 (`panel-io`) events and execute all `UiEffects`!
-        let mount_point_str = opts.data_dir.to_string_lossy().into_owned();
-        while let Some(ev) = pending_event.take().or_else(|| ui_rx.try_recv().ok()) {
-            visual_dirty = true;
-            model_dirty = true;
-            let (is_browser_load, is_browser_preview, ui_msg) = match &ev {
-                Core2Event::Ui(msg) => (
-                    matches!(msg, UiMsg::BrowserLoadSelected),
-                    matches!(msg, UiMsg::ToggleBrowserPreview),
-                    Some(msg.clone()),
-                ),
-                _ => (false, false, None),
-            };
-
-            // Refresh real on-disk `.preset` entries when opening the Preset Browser.
-            if matches!(ui_msg.as_ref(), Some(UiMsg::OpenPresetPopup)) {
-                let target = focused_track_fx_target(&model);
-                if let Some(desc) = model.fx_slot(target).and_then(|s| s.descriptor) {
-                    refresh_fx_presets(&mut model, &opts.data_dir, &desc.raw().to_string());
+                    12 => {
+                        let _ = update_ui(
+                            &mut model,
+                            &mut ui_state,
+                            UiMsg::NavScreen(ScreenId::Arranger),
+                        );
+                    }
+                    16 => {
+                        let _ =
+                            update_ui(&mut model, &mut ui_state, UiMsg::NavScreen(ScreenId::Home));
+                    }
+                    _ => {}
                 }
             }
 
-            let preset_load_intent = matches!(ui_msg.as_ref(), Some(UiMsg::LoadSelectedPreset))
-                .then(|| {
+            // F0. Opt-in remote control channel (`SP16_DEV_CTL=1`; zero overhead when unset).
+            if dev_ctl_enabled {
+                let cmd_path = Path::new(&dev_ctl_cmd_path);
+                if cmd_path.exists() {
+                    match fs::read_to_string(cmd_path) {
+                        Ok(content) => {
+                            let _ = fs::remove_file(cmd_path);
+                            let mut ok_count = 0usize;
+                            let mut rejected_count = 0usize;
+                            for line in content.lines() {
+                                let trimmed = line.trim();
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                let Some(command) = parse_dev_ctl_line(trimmed) else {
+                                    rejected_count = rejected_count.saturating_add(1);
+                                    continue;
+                                };
+                                match command {
+                                    DevCtlCommand::Screenshot(path) => {
+                                        pending_dev_ctl_screenshots.push(path);
+                                    }
+                                    other => {
+                                        model_dirty = true;
+                                        visual_dirty = true;
+                                        for fx in dispatch_dev_ctl_command(
+                                            other,
+                                            &mut model,
+                                            &mut ui_state,
+                                        ) {
+                                            handle_ui_effects(
+                                                fx,
+                                                &opts.data_dir,
+                                                &config_path,
+                                                &projects_dir,
+                                                &plugins_dir,
+                                                &mut model,
+                                                &mut ui_state,
+                                                &atomic_fs,
+                                                &budget,
+                                                &ui_audio_ring,
+                                                &shared_touch_cal,
+                                                &mut clap_registry,
+                                                &mut clap_quarantine_ledger,
+                                                &mut pending_exit_target,
+                                                headless,
+                                            );
+                                        }
+                                        ok_count = ok_count.saturating_add(1);
+                                    }
+                                }
+                            }
+                            dev_ctl_pending_ack = Some((ok_count, rejected_count, 0));
+                        }
+                        Err(_) => {
+                            let _ = fs::remove_file(cmd_path);
+                            let _ = write_dev_ctl_ack(
+                                &dev_ctl_ack_path,
+                                0,
+                                0,
+                                1,
+                                model.active_screen(),
+                                frames_rendered,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // F. Drain incoming Core 2 (`panel-io`) events and execute all `UiEffects`!
+            let mount_point_str = opts.data_dir.to_string_lossy().into_owned();
+            while let Some(ev) = pending_event.take().or_else(|| ui_rx.try_recv().ok()) {
+                visual_dirty = true;
+                model_dirty = true;
+                let (is_browser_load, is_browser_preview, ui_msg) = match &ev {
+                    Core2Event::Ui(msg) => (
+                        matches!(msg, UiMsg::BrowserLoadSelected),
+                        matches!(msg, UiMsg::ToggleBrowserPreview),
+                        Some(msg.clone()),
+                    ),
+                    _ => (false, false, None),
+                };
+
+                // Refresh real on-disk `.preset` entries when opening the Preset Browser.
+                if matches!(ui_msg.as_ref(), Some(UiMsg::OpenPresetPopup)) {
                     let target = focused_track_fx_target(&model);
+                    if let Some(desc) = model.fx_slot(target).and_then(|s| s.descriptor) {
+                        refresh_fx_presets(&mut model, &opts.data_dir, &desc.raw().to_string());
+                    }
+                }
+
+                let preset_load_intent = matches!(ui_msg.as_ref(), Some(UiMsg::LoadSelectedPreset))
+                    .then(|| {
+                        let target = focused_track_fx_target(&model);
+                        let selected = ui_state.preset_selected_idx;
+                        let entry = if selected > 0 {
+                            model.fx_presets().get(selected - 1).cloned()
+                        } else {
+                            None
+                        };
+                        (target, entry)
+                    });
+                let preset_save_target = matches!(ui_msg.as_ref(), Some(UiMsg::SaveSelectedPreset))
+                    .then(|| focused_track_fx_target(&model));
+                let preset_save_as_intent =
+                    if matches!(ui_msg.as_ref(), Some(UiMsg::KeyboardSubmit))
+                        && ui_state.keyboard.open
+                        && ui_state.keyboard.target == Some(KeyboardTarget::PresetSaveAs)
+                    {
+                        Some((
+                            focused_track_fx_target(&model),
+                            ui_state.keyboard.buffer.trim().to_owned(),
+                        ))
+                    } else {
+                        None
+                    };
+                let preset_delete_entry =
+                    matches!(ui_msg.as_ref(), Some(UiMsg::DeleteSelectedPreset))
+                        .then(|| {
+                            let selected = ui_state.preset_selected_idx;
+                            if selected > 0 {
+                                model.fx_presets().get(selected - 1).cloned()
+                            } else {
+                                None
+                            }
+                        })
+                        .flatten();
+                let preset_rename_intent = if matches!(ui_msg.as_ref(), Some(UiMsg::KeyboardSubmit))
+                    && ui_state.keyboard.open
+                    && ui_state.keyboard.target == Some(KeyboardTarget::PresetRename)
+                {
                     let selected = ui_state.preset_selected_idx;
                     let entry = if selected > 0 {
                         model.fx_presets().get(selected - 1).cloned()
                     } else {
                         None
                     };
-                    (target, entry)
-                });
-            let preset_save_target = matches!(ui_msg.as_ref(), Some(UiMsg::SaveSelectedPreset))
-                .then(|| focused_track_fx_target(&model));
-            let preset_save_as_intent = if matches!(ui_msg.as_ref(), Some(UiMsg::KeyboardSubmit))
-                && ui_state.keyboard.open
-                && ui_state.keyboard.target == Some(KeyboardTarget::PresetSaveAs)
-            {
-                Some((
-                    focused_track_fx_target(&model),
-                    ui_state.keyboard.buffer.trim().to_owned(),
-                ))
-            } else {
-                None
-            };
-            let preset_delete_entry = matches!(ui_msg.as_ref(), Some(UiMsg::DeleteSelectedPreset))
-                .then(|| {
-                    let selected = ui_state.preset_selected_idx;
-                    if selected > 0 {
-                        model.fx_presets().get(selected - 1).cloned()
-                    } else {
-                        None
-                    }
-                })
-                .flatten();
-            let preset_rename_intent = if matches!(ui_msg.as_ref(), Some(UiMsg::KeyboardSubmit))
-                && ui_state.keyboard.open
-                && ui_state.keyboard.target == Some(KeyboardTarget::PresetRename)
-            {
-                let selected = ui_state.preset_selected_idx;
-                let entry = if selected > 0 {
-                    model.fx_presets().get(selected - 1).cloned()
+                    Some((entry, ui_state.keyboard.buffer.trim().to_owned()))
                 } else {
                     None
                 };
-                Some((entry, ui_state.keyboard.buffer.trim().to_owned()))
-            } else {
-                None
-            };
 
-            let fx = apply_core2_event(ev, &mut model, &mut ui_state);
+                let fx = apply_core2_event(ev, &mut model, &mut ui_state);
 
-            if let Some((target, entry)) = preset_load_intent {
-                finish_live_preset_load(&opts.data_dir, &mut model, &mut ui_state, target, entry);
-            }
-            if let Some(target) = preset_save_target {
-                finish_live_preset_save(&opts.data_dir, &mut model, &mut ui_state, target);
-            }
-            if let Some((target, name)) = preset_save_as_intent {
-                if !name.is_empty() {
-                    finish_live_preset_save_as(
+                if let Some((target, entry)) = preset_load_intent {
+                    finish_live_preset_load(
                         &opts.data_dir,
                         &mut model,
                         &mut ui_state,
                         target,
-                        &name,
+                        entry,
                     );
                 }
-            }
-            if fx.request_preset_delete {
-                finish_live_preset_delete(
-                    &opts.data_dir,
-                    &mut model,
-                    &mut ui_state,
-                    preset_delete_entry,
-                );
-            }
-            if let Some((entry, new_name)) = preset_rename_intent {
-                if fx.request_preset_rename {
-                    finish_live_preset_rename(
+                if let Some(target) = preset_save_target {
+                    finish_live_preset_save(&opts.data_dir, &mut model, &mut ui_state, target);
+                }
+                if let Some((target, name)) = preset_save_as_intent {
+                    if !name.is_empty() {
+                        finish_live_preset_save_as(
+                            &opts.data_dir,
+                            &mut model,
+                            &mut ui_state,
+                            target,
+                            &name,
+                        );
+                    }
+                }
+                if fx.request_preset_delete {
+                    finish_live_preset_delete(
                         &opts.data_dir,
                         &mut model,
                         &mut ui_state,
-                        entry,
-                        &new_name,
+                        preset_delete_entry,
                     );
                 }
+                if let Some((entry, new_name)) = preset_rename_intent {
+                    if fx.request_preset_rename {
+                        finish_live_preset_rename(
+                            &opts.data_dir,
+                            &mut model,
+                            &mut ui_state,
+                            entry,
+                            &new_name,
+                        );
+                    }
+                }
+                apply_live_tempo_feedback(
+                    ui_msg.as_ref(),
+                    &mut model,
+                    &mut ui_state,
+                    now_ms,
+                    &mut last_tap_tempo_ms,
+                );
+
+                // Immediate Core 3 sync for sidechain route, preset & tempo edits.
+                let needs_immediate_rt_sync = matches!(
+                    ui_msg.as_ref(),
+                    Some(UiMsg::SelectSidechainSource(_))
+                        | Some(UiMsg::LoadSelectedPreset)
+                        | Some(UiMsg::SaveSelectedPreset)
+                        | Some(UiMsg::TapTempo)
+                        | Some(UiMsg::AdjustBpm(_))
+                        | Some(UiMsg::SetBpmX100(_))
+                );
+                if needs_immediate_rt_sync {
+                    bridge.sync_diff(
+                        &model,
+                        &ui_audio_ring,
+                        &audio_ctrl,
+                        &clap_registry,
+                        &shared_dac_target,
+                        headless,
+                    );
+                }
+
+                if is_browser_load {
+                    load_browser_selection_into_audio(
+                        &opts.data_dir,
+                        &mut model,
+                        &budget,
+                        &audio_ctrl,
+                        &mut disk_streamers,
+                        false,
+                    );
+                }
+                if is_browser_preview && model.sample_browser().preview_active {
+                    load_browser_selection_into_audio(
+                        &opts.data_dir,
+                        &mut model,
+                        &budget,
+                        &audio_ctrl,
+                        &mut disk_streamers,
+                        true,
+                    );
+                }
+
+                // Keep persistent `live_storage_lease` & `LinuxStorageOsBackend` synced across every
+                // phase transition (Utility StorageLease buttons AND physical `UsbStopBtn` eject!).
+                sync_storage_lease_phase(
+                    &model,
+                    &mount_point_str,
+                    &mut live_storage_lease,
+                    &mut storage_os_backend,
+                );
+
+                handle_ui_effects(
+                    fx,
+                    &opts.data_dir,
+                    &config_path,
+                    &projects_dir,
+                    &plugins_dir,
+                    &mut model,
+                    &mut ui_state,
+                    &atomic_fs,
+                    &budget,
+                    &ui_audio_ring,
+                    &shared_touch_cal,
+                    &mut clap_registry,
+                    &mut clap_quarantine_ledger,
+                    &mut pending_exit_target,
+                    headless,
+                );
             }
-            apply_live_tempo_feedback(
-                ui_msg.as_ref(),
-                &mut model,
-                &mut ui_state,
-                now_ms,
-                &mut last_tap_tempo_ms,
+
+            // Also sync persistent `live_storage_lease` even if phase changed outside `ui_rx`.
+            sync_storage_lease_phase(
+                &model,
+                &mount_point_str,
+                &mut live_storage_lease,
+                &mut storage_os_backend,
             );
 
-            // Immediate Core 3 sync for sidechain route, preset & tempo edits.
-            let needs_immediate_rt_sync = matches!(
-                ui_msg.as_ref(),
-                Some(UiMsg::SelectSidechainSource(_))
-                    | Some(UiMsg::LoadSelectedPreset)
-                    | Some(UiMsg::SaveSelectedPreset)
-                    | Some(UiMsg::TapTempo)
-                    | Some(UiMsg::AdjustBpm(_))
-                    | Some(UiMsg::SetBpmX100(_))
+            // Handle pending `ProjectBrowserAction` (New/Open/SaveAs/Rename/Delete).
+            if let Some(proj_action) = model.project_browser().pending_action.clone() {
+                handle_project_browser_action(proj_action, &projects_dir, &mut model, &atomic_fs);
+                visual_dirty = true;
+                model_dirty = true;
+            }
+
+            // Also check pending_exit set by PowerSheet state.
+            if pending_exit_target.is_none() {
+                pending_exit_target = match model.power_sheet().pending_exit {
+                    Some(ExitRequest::ReturnToBootmenu) => Some("menu"),
+                    Some(ExitRequest::SafePowerOff) => Some("poweroff"),
+                    None => None,
+                };
+            }
+
+            // G. Poll thermal sensor (`>= 80 °C` caution) & USB over-current every 2 s (`!headless`),
+            //    and update live `MemoryBudget` usage readout.
+            if now_ms.saturating_sub(last_health_poll_ms) >= HEALTH_POLL_INTERVAL_MS {
+                last_health_poll_ms = now_ms;
+                tel_agg.ram_used_mib =
+                    (budget.total_used() / MIB).min(usize::from(u16::MAX)) as u16;
+                if !headless {
+                    if let Ok(millic) = hw_read_thermal_millic(None) {
+                        tel_agg.thermal_c = (millic as f32) / 1_000.0;
+                        let new_state = thermal_monitor.update(millic);
+                        if new_state != last_thermal_state {
+                            last_thermal_state = new_state;
+                            match new_state {
+                                ThermalState::Caution => eprintln!(
+                                    "sp16live: THERMAL CAUTION {:.1} C (>= 80.0 C)",
+                                    tel_agg.thermal_c
+                                ),
+                                ThermalState::Critical => eprintln!(
+                                    "sp16live: THERMAL CRITICAL {:.1} C (>= 90.0 C)",
+                                    tel_agg.thermal_c
+                                ),
+                                ThermalState::Normal => eprintln!(
+                                    "sp16live: THERMAL NORMAL {:.1} C (<= 75.0 C)",
+                                    tel_agg.thermal_c
+                                ),
+                            }
+                        }
+                    }
+                    if let Ok(true) = hw_read_usb_overcurrent(None, USB_OVERCURRENT_GPIO_LINE) {
+                        eprintln!("sp16live: USB-A OVER-CURRENT FAULT DETECTED (USBPWR_OC)");
+                    }
+                }
+                if live_telemetry_writer.is_some() {
+                    let mut rec = TelemetryRecord::now(TelemetryKind::ThermalRam);
+                    rec.dsp_load_pct = if latest_rt_tel.dsp_load_pct.is_finite() {
+                        latest_rt_tel.dsp_load_pct.clamp(0.0, 100.0) as u8
+                    } else {
+                        0
+                    };
+                    rec.xrun_count = alsa_xruns_counter
+                        .load(Ordering::Relaxed)
+                        .min(u64::from(u32::MAX)) as u32;
+                    rec.temp_mc = thermal_c_to_millicelsius(tel_agg.thermal_c);
+                    rec.ram_used_mib = tel_agg.ram_used_mib;
+                    let _ = live_tel_tx.try_push(rec);
+                }
+            }
+            if let Some(ref mut writer) = live_telemetry_writer {
+                let _ = writer.drain();
+            }
+
+            // H. Periodic background `Autosave` (60 s idle / 5 min playing) when dirty & unlocked!
+            let autosave_interval = if model.is_playing() {
+                AUTOSAVE_PLAYING_INTERVAL_MS
+            } else {
+                AUTOSAVE_IDLE_INTERVAL_MS
+            };
+            if !headless
+                && model.is_dirty()
+                && !model.pro_dj_link().stage_lock
+                && now_ms.saturating_sub(last_autosave_ms) >= autosave_interval
+            {
+                last_autosave_ms = now_ms;
+                if atomic_fs
+                    .save_bundle_and_mark(&mut model, &autosave_path)
+                    .is_ok()
+                {
+                    model.mark_saved();
+                    visual_dirty = true;
+                    eprintln!("sp16live: periodic autosave committed");
+                }
+            }
+
+            // Off-RT drains: retired objects, control payloads, RT latency samples, CLAP callbacks, BPM.
+            while let Some(obj) = core0_retired_ring.try_pop() {
+                drop(obj);
+            }
+            let _ = audio_ctrl.drain_retired();
+            while let Some(us) = core0_rt_latency_ring.try_pop() {
+                if rt_lat_window.len() < 1024 {
+                    rt_lat_window.push(us);
+                } else {
+                    rt_lat_window[rt_lat_cursor] = us;
+                    rt_lat_cursor = (rt_lat_cursor + 1) & 1023;
+                }
+            }
+            let _ = core0_clap_pool.pump_all_main_thread_callbacks();
+            if clap_gui_bridge.poll_frame().is_some() {
+                visual_dirty = true;
+            }
+            let _ = core0_clap_pool.sweep_quarantined(
+                &mut clap_quarantine_ledger,
+                budget.as_ref(),
+                16 * MIB,
             );
-            if needs_immediate_rt_sync {
+            let beat_sync_enabled = model.pro_dj_link().audio_beat_sync_enabled;
+            if beat_sync_was_enabled && !beat_sync_enabled {
+                let _ = ui_audio_ring.try_push(RtCommand::SetDetectedInputBpm(None));
+            }
+            beat_sync_was_enabled = beat_sync_enabled;
+            while let Some(chunk) = core0_bpm_ring.try_pop() {
+                offrt_bpm.push_samples(&chunk);
+                if beat_sync_should_feed(beat_sync_enabled) {
+                    audio_beat_sync.feed(&chunk);
+                }
+            }
+            if beat_sync_should_emit_detected_bpm(model.pro_dj_link().audio_beat_sync_enabled) {
+                if let Some(est) = offrt_bpm.analyze() {
+                    let _ = ui_audio_ring.try_push(RtCommand::SetDetectedInputBpm(Some(est.bpm)));
+                }
+            }
+            if model.pro_dj_link().audio_beat_sync_enabled {
+                if let Some(est) = audio_beat_sync.analyze() {
+                    if est.locked {
+                        let _ =
+                            ui_audio_ring.try_push(RtCommand::SetDetectedInputBpm(Some(est.bpm)));
+                    }
+                }
+            }
+
+            // I. Forward model deltas to Core 3 AudioEngine & publish focus/slice/config to Core 2.
+            if headless {
+                model_dirty = true;
+            }
+            if model_dirty {
                 bridge.sync_diff(
                     &model,
                     &ui_audio_ring,
@@ -7012,493 +7453,329 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                     &shared_dac_target,
                     headless,
                 );
+                model_dirty = false;
             }
-
-            if is_browser_load {
-                load_browser_selection_into_audio(
-                    &opts.data_dir,
-                    &mut model,
-                    &budget,
-                    &audio_ctrl,
-                    &mut disk_streamers,
-                    false,
-                );
-            }
-            if is_browser_preview && model.sample_browser().preview_active {
-                load_browser_selection_into_audio(
-                    &opts.data_dir,
-                    &mut model,
-                    &budget,
-                    &audio_ctrl,
-                    &mut disk_streamers,
-                    true,
-                );
-            }
-
-            // Keep persistent `live_storage_lease` & `LinuxStorageOsBackend` synced across every
-            // phase transition (Utility StorageLease buttons AND physical `UsbStopBtn` eject!).
-            sync_storage_lease_phase(
-                &model,
-                &mount_point_str,
-                &mut live_storage_lease,
-                &mut storage_os_backend,
+            rt_focus.store(model.focus());
+            is_touch_cal_active.store(
+                model.active_screen() == ScreenId::TouchCal,
+                Ordering::Release,
             );
+            let seq_page = (ui_state.seq_selected_step / 16).min(3);
+            shared_panel_cfg.update(&model, seq_page, latest_rt_tel.live_rec_active);
+            shared_panel_cfg.set_rename_or_color_context(is_rename_or_color_context(&ui_state));
+            if let Ok(mut slice_guard) = shared_slice_markers.try_lock() {
+                let cur_track =
+                    model.track(model.focus().focused_rack, model.focus().selected_track);
+                if *slice_guard != cur_track.slice_markers {
+                    *slice_guard = cur_track.slice_markers.clone();
+                }
+            }
 
-            handle_ui_effects(
-                fx,
-                &opts.data_dir,
-                &config_path,
-                &projects_dir,
-                &plugins_dir,
-                &mut model,
-                &mut ui_state,
-                &atomic_fs,
-                &budget,
-                &ui_audio_ring,
-                &shared_touch_cal,
-                &mut clap_registry,
-                &mut clap_quarantine_ledger,
-                &mut pending_exit_target,
-                headless,
-            );
-        }
-
-        // Also sync persistent `live_storage_lease` even if phase changed outside `ui_rx`.
-        sync_storage_lease_phase(
-            &model,
-            &mount_point_str,
-            &mut live_storage_lease,
-            &mut storage_os_backend,
-        );
-
-        // Handle pending `ProjectBrowserAction` (New/Open/SaveAs/Rename/Delete).
-        if let Some(proj_action) = model.project_browser().pending_action.clone() {
-            handle_project_browser_action(proj_action, &projects_dir, &mut model, &atomic_fs);
-            visual_dirty = true;
-            model_dirty = true;
-        }
-
-        // Also check pending_exit set by PowerSheet state.
-        if pending_exit_target.is_none() {
-            pending_exit_target = match model.power_sheet().pending_exit {
-                Some(ExitRequest::ReturnToBootmenu) => Some("menu"),
-                Some(ExitRequest::SafePowerOff) => Some("poweroff"),
-                None => None,
-            };
-        }
-
-        // G. Poll thermal sensor (`>= 80 °C` caution) & USB over-current every 2 s (`!headless`),
-        //    and update live `MemoryBudget` usage readout.
-        if now_ms.saturating_sub(last_health_poll_ms) >= HEALTH_POLL_INTERVAL_MS {
-            last_health_poll_ms = now_ms;
+            // J. Drain latest RT telemetry from Core 3 and build stereo peak-hold `TelemetrySnapshot`.
+            while let Some(tel) = telemetry_ring.try_pop() {
+                if commit_rt_pattern_launches_into_model(
+                    &mut model,
+                    latest_rt_tel.global_tick,
+                    &tel,
+                    &mut last_pattern_launches_seen,
+                ) {
+                    visual_dirty = true;
+                    model_dirty = true;
+                }
+                latest_rt_tel = tel;
+                seen_rt_tel = true;
+            }
             tel_agg.ram_used_mib = (budget.total_used() / MIB).min(usize::from(u16::MAX)) as u16;
-            if !headless {
-                if let Ok(millic) = hw_read_thermal_millic(None) {
-                    tel_agg.thermal_c = (millic as f32) / 1_000.0;
-                    let new_state = thermal_monitor.update(millic);
-                    if new_state != last_thermal_state {
-                        last_thermal_state = new_state;
-                        match new_state {
-                            ThermalState::Caution => eprintln!(
-                                "sp16live: THERMAL CAUTION {:.1} C (>= 80.0 C)",
-                                tel_agg.thermal_c
-                            ),
-                            ThermalState::Critical => eprintln!(
-                                "sp16live: THERMAL CRITICAL {:.1} C (>= 90.0 C)",
-                                tel_agg.thermal_c
-                            ),
-                            ThermalState::Normal => eprintln!(
-                                "sp16live: THERMAL NORMAL {:.1} C (<= 75.0 C)",
-                                tel_agg.thermal_c
-                            ),
-                        }
-                    }
-                }
-                if let Ok(true) = hw_read_usb_overcurrent(None, USB_OVERCURRENT_GPIO_LINE) {
-                    eprintln!("sp16live: USB-A OVER-CURRENT FAULT DETECTED (USBPWR_OC)");
+            let playhead_abs_step = rt_playhead_abs_step(&latest_rt_tel, model.is_playing());
+            let playhead_step = (playhead_abs_step % 64) as u8;
+
+            // K. Render expressive `LampRules` LED choreography and publish to Core 2!
+            for pad_idx in 0..16 {
+                if let Some(vel) = shared_panel_cues.take_pad_hit(pad_idx) {
+                    lamp_rules.trigger_pad_flash(pad_idx, vel, now_ms);
                 }
             }
-            if live_telemetry_writer.is_some() {
-                let mut rec = TelemetryRecord::now(TelemetryKind::ThermalRam);
-                rec.dsp_load_pct = if latest_rt_tel.dsp_load_pct.is_finite() {
-                    latest_rt_tel.dsp_load_pct.clamp(0.0, 100.0) as u8
+            let cue_flags = shared_panel_cues.flags.load(Ordering::Relaxed);
+            let held_step_raw = shared_panel_cues.held_step.load(Ordering::Relaxed);
+            let lamp_ctx = LampDynamicContext {
+                now_ms,
+                playhead_step,
+                playhead_abs_step,
+                seq_page,
+                held_step: if held_step_raw < 16 {
+                    Some(held_step_raw)
                 } else {
-                    0
-                };
-                rec.xrun_count = alsa_xruns_counter
-                    .load(Ordering::Relaxed)
-                    .min(u64::from(u32::MAX)) as u32;
-                rec.temp_mc = thermal_c_to_millicelsius(tel_agg.thermal_c);
-                rec.ram_used_mib = tel_agg.ram_used_mib;
-                let _ = live_tel_tx.try_push(rec);
-            }
-        }
-        if let Some(ref mut writer) = live_telemetry_writer {
-            let _ = writer.drain();
-        }
-
-        // H. Periodic background `Autosave` (60 s idle / 5 min playing) when dirty & unlocked!
-        let autosave_interval = if model.is_playing() {
-            AUTOSAVE_PLAYING_INTERVAL_MS
-        } else {
-            AUTOSAVE_IDLE_INTERVAL_MS
-        };
-        if !headless
-            && model.is_dirty()
-            && !model.pro_dj_link().stage_lock
-            && now_ms.saturating_sub(last_autosave_ms) >= autosave_interval
-        {
-            last_autosave_ms = now_ms;
-            if atomic_fs
-                .save_bundle_and_mark(&mut model, &autosave_path)
-                .is_ok()
-            {
-                model.mark_saved();
-                visual_dirty = true;
-                eprintln!("sp16live: periodic autosave committed");
-            }
-        }
-
-        // Off-RT drains: retired objects, control payloads, RT latency samples, CLAP callbacks, BPM.
-        while let Some(obj) = core0_retired_ring.try_pop() {
-            drop(obj);
-        }
-        let _ = audio_ctrl.drain_retired();
-        while let Some(us) = core0_rt_latency_ring.try_pop() {
-            if rt_lat_window.len() < 1024 {
-                rt_lat_window.push(us);
-            } else {
-                rt_lat_window[rt_lat_cursor] = us;
-                rt_lat_cursor = (rt_lat_cursor + 1) & 1023;
-            }
-        }
-        let _ = core0_clap_pool.pump_all_main_thread_callbacks();
-        if clap_gui_bridge.poll_frame().is_some() {
-            visual_dirty = true;
-        }
-        let _ = core0_clap_pool.sweep_quarantined(
-            &mut clap_quarantine_ledger,
-            budget.as_ref(),
-            16 * MIB,
-        );
-        let beat_sync_enabled = model.pro_dj_link().audio_beat_sync_enabled;
-        if beat_sync_was_enabled && !beat_sync_enabled {
-            let _ = ui_audio_ring.try_push(RtCommand::SetDetectedInputBpm(None));
-        }
-        beat_sync_was_enabled = beat_sync_enabled;
-        while let Some(chunk) = core0_bpm_ring.try_pop() {
-            offrt_bpm.push_samples(&chunk);
-            if beat_sync_should_feed(beat_sync_enabled) {
-                audio_beat_sync.feed(&chunk);
-            }
-        }
-        if beat_sync_should_emit_detected_bpm(model.pro_dj_link().audio_beat_sync_enabled) {
-            if let Some(est) = offrt_bpm.analyze() {
-                let _ = ui_audio_ring.try_push(RtCommand::SetDetectedInputBpm(Some(est.bpm)));
-            }
-        }
-        if model.pro_dj_link().audio_beat_sync_enabled {
-            if let Some(est) = audio_beat_sync.analyze() {
-                if est.locked {
-                    let _ = ui_audio_ring.try_push(RtCommand::SetDetectedInputBpm(Some(est.bpm)));
-                }
-            }
-        }
-
-        // I. Forward model deltas to Core 3 AudioEngine & publish focus/slice/config to Core 2.
-        if headless {
-            model_dirty = true;
-        }
-        if model_dirty {
-            bridge.sync_diff(
-                &model,
-                &ui_audio_ring,
-                &audio_ctrl,
-                &clap_registry,
-                &shared_dac_target,
-                headless,
-            );
-            model_dirty = false;
-        }
-        rt_focus.store(model.focus());
-        is_touch_cal_active.store(
-            model.active_screen() == ScreenId::TouchCal,
-            Ordering::Release,
-        );
-        let seq_page = (ui_state.seq_selected_step / 16).min(3);
-        shared_panel_cfg.update(&model, seq_page, latest_rt_tel.live_rec_active);
-        shared_panel_cfg.set_rename_or_color_context(is_rename_or_color_context(&ui_state));
-        if let Ok(mut slice_guard) = shared_slice_markers.try_lock() {
-            let cur_track = model.track(model.focus().focused_rack, model.focus().selected_track);
-            if *slice_guard != cur_track.slice_markers {
-                *slice_guard = cur_track.slice_markers.clone();
-            }
-        }
-
-        // J. Drain latest RT telemetry from Core 3 and build stereo peak-hold `TelemetrySnapshot`.
-        while let Some(tel) = telemetry_ring.try_pop() {
-            if commit_rt_pattern_launches_into_model(
-                &mut model,
-                latest_rt_tel.global_tick,
-                &tel,
-                &mut last_pattern_launches_seen,
-            ) {
-                visual_dirty = true;
-                model_dirty = true;
-            }
-            latest_rt_tel = tel;
-            seen_rt_tel = true;
-        }
-        tel_agg.ram_used_mib = (budget.total_used() / MIB).min(usize::from(u16::MAX)) as u16;
-        let playhead_abs_step = rt_playhead_abs_step(&latest_rt_tel, model.is_playing());
-        let playhead_step = (playhead_abs_step % 64) as u8;
-
-        // K. Render expressive `LampRules` LED choreography and publish to Core 2!
-        for pad_idx in 0..16 {
-            if let Some(vel) = shared_panel_cues.take_pad_hit(pad_idx) {
-                lamp_rules.trigger_pad_flash(pad_idx, vel, now_ms);
-            }
-        }
-        let cue_flags = shared_panel_cues.flags.load(Ordering::Relaxed);
-        let held_step_raw = shared_panel_cues.held_step.load(Ordering::Relaxed);
-        let lamp_ctx = LampDynamicContext {
-            now_ms,
-            playhead_step,
-            playhead_abs_step,
-            seq_page,
-            held_step: if held_step_raw < 16 {
-                Some(held_step_raw)
-            } else {
-                None
-            },
-            scene_held: (cue_flags & 0x01) != 0,
-            track_held: (cue_flags & 0x02) != 0,
-            pattern_held: (cue_flags & 0x04) != 0,
-            mute_held: (cue_flags & 0x08) != 0,
-            live_rec_active: latest_rt_tel.live_rec_active,
-            afs_overload: afs_overload_flag.load(Ordering::Relaxed),
-            strip_contact: (cue_flags & 0x10) != 0,
-            strip_pos_01: f32::from(shared_panel_cues.strip_pos.load(Ordering::Relaxed)) / 127.0,
-            hard_mute: pending_exit_target.is_some(),
-            // W1-D-01: NEVER assert TX[103]=1 (`standby_req`) during the UI loop before
-            // shutdown persistence finishes. `panel.close_with_standby(true)` transmits the
-            // XREADY2-gated TX[103]=1 Standby ACK frames in Phase 3 after all disk writes sync.
-            standby_req: false,
-        };
-        let choreographed_lamp = lamp_rules.render(&model, &lamp_ctx);
-        if let Ok(mut lamp_guard) = shared_lamp.try_lock() {
-            *lamp_guard = choreographed_lamp;
-        }
-
-        // L. Project RenderPlan via pure `sp16_ui::view_ui` and submit via `FrameDiff` + `Gles2Runtime`!
-        //    In live mode, skip `model.snapshot()` + `view_ui()` + `submit_plan()` completely
-        //    when neither UI state nor quantized telemetry changed and all peak holds are zero.
-        let telemetry_key = QuantizedTelemetryKey::from_state(
-            seen_rt_tel,
-            &latest_rt_tel,
-            model.is_playing(),
-            tel_agg.thermal_c,
-            tel_agg.ram_used_mib,
-            model.pro_dj_link().audio_beat_sync_enabled,
-        );
-        let can_skip_ui_render = !headless
-            && opts.capture_dir.is_none()
-            && !visual_dirty
-            && last_rendered_telemetry_key == Some(telemetry_key)
-            && tel_agg.peak_holds_all_zero();
-
-        if can_skip_ui_render {
-            idle_frames_skipped = idle_frames_skipped.saturating_add(1);
-        } else {
-            let snap = model.snapshot();
-            let ui_tel = if seen_rt_tel {
-                tel_agg.build(&latest_rt_tel, &model)
-            } else {
-                let mut t = TelemetrySnapshot::from_snapshot(&snap);
-                t.ram_used_mib = tel_agg.ram_used_mib;
-                t.thermal_c = tel_agg.thermal_c;
-                t
+                    None
+                },
+                scene_held: (cue_flags & 0x01) != 0,
+                track_held: (cue_flags & 0x02) != 0,
+                pattern_held: (cue_flags & 0x04) != 0,
+                mute_held: (cue_flags & 0x08) != 0,
+                live_rec_active: latest_rt_tel.live_rec_active,
+                afs_overload: afs_overload_flag.load(Ordering::Relaxed),
+                strip_contact: (cue_flags & 0x10) != 0,
+                strip_pos_01: f32::from(shared_panel_cues.strip_pos.load(Ordering::Relaxed))
+                    / 127.0,
+                hard_mute: pending_exit_target.is_some(),
+                // W1-D-01: NEVER assert TX[103]=1 (`standby_req`) during the UI loop before
+                // shutdown persistence finishes. `panel.close_with_standby(true)` transmits the
+                // XREADY2-gated TX[103]=1 Standby ACK frames in Phase 3 after all disk writes sync.
+                standby_req: false,
             };
-            let plan = view_ui(&snap, &ui_tel, &ui_state);
-            if let Ok(frame_out) = gles_runtime.submit_plan(&plan) {
-                if !frame_out.skipped_idle {
-                    if let Some(display) = hw_display.as_mut() {
-                        let damage = frame_out.damage.rects();
-                        let full_dirty = damage.len() > HW_MAX_DIRTY_RECTS
-                            || damage.contains(&RectI16::FULL_SCREEN);
-                        if full_dirty {
-                            // Full-dirty frames take the classic full-frame present path.
-                            let _ = display.present_rgba8888(gles_runtime.framebuffer());
-                        } else {
-                            // Partial damage: convert the validated screen-clamped `RectI16`
-                            // damage list into `HwDirtyRect`s (age-2 double-buffer sync rects
-                            // are added inside the HAL) for a dirty-rect present.
-                            let mut rects = [HwDirtyRect {
-                                x: 0,
-                                y: 0,
-                                w: 0,
-                                h: 0,
-                            }; HW_MAX_DIRTY_RECTS];
-                            let mut rect_count = 0usize;
-                            for r in damage {
-                                if rect_count >= HW_MAX_DIRTY_RECTS {
-                                    break;
-                                }
-                                rects[rect_count] = HwDirtyRect {
-                                    x: r.x.max(0) as u16,
-                                    y: r.y.max(0) as u16,
-                                    w: r.w,
-                                    h: r.h,
-                                };
-                                rect_count += 1;
-                            }
-                            let _ = display.present_rgba8888_dirty(
-                                gles_runtime.framebuffer(),
-                                &rects[..rect_count],
-                            );
-                        }
+            let choreographed_lamp = lamp_rules.render(&model, &lamp_ctx);
+            if let Ok(mut lamp_guard) = shared_lamp.try_lock() {
+                *lamp_guard = choreographed_lamp;
+            }
+
+            // L. Project RenderPlan via pure `sp16_ui::view_ui` and submit via `FrameDiff` + `Gles2Runtime`!
+            //    In live mode, skip `model.snapshot()` + `view_ui()` + `submit_plan()` completely
+            //    when neither UI state nor quantized telemetry changed and all peak holds are zero.
+            let telemetry_key = QuantizedTelemetryKey::from_state(
+                seen_rt_tel,
+                &latest_rt_tel,
+                model.is_playing(),
+                tel_agg.thermal_c,
+                tel_agg.ram_used_mib,
+                model.pro_dj_link().audio_beat_sync_enabled,
+            );
+            let can_skip_ui_render = !headless
+                && opts.capture_dir.is_none()
+                && !visual_dirty
+                && last_rendered_telemetry_key == Some(telemetry_key)
+                && tel_agg.peak_holds_all_zero();
+
+            if can_skip_ui_render {
+                idle_frames_skipped = idle_frames_skipped.saturating_add(1);
+            } else {
+                let snap = model.snapshot();
+                let ui_tel = if seen_rt_tel {
+                    tel_agg.build(&latest_rt_tel, &model)
+                } else {
+                    let mut t = TelemetrySnapshot::from_snapshot(&snap);
+                    t.ram_used_mib = tel_agg.ram_used_mib;
+                    t.thermal_c = tel_agg.thermal_c;
+                    t
+                };
+                let plan = view_ui(&snap, &ui_tel, &ui_state);
+                if let Ok(frame_out) = runtime.submit_plan(&plan) {
+                    if !frame_out.skipped_idle
+                        && presenter.present_frame(runtime, &frame_out).is_err()
+                    {
+                        return LiveSessionOutcome::GlesFallback;
+                    }
+                }
+                last_rendered_telemetry_key = Some(telemetry_key);
+                visual_dirty = false;
+                frames_rendered = frames_rendered.saturating_add(1);
+            }
+
+            // M. Optional real 800×480 PNG screenshot capture (`--capture-dir`).
+            if let Some(cap_dir) = opts.capture_dir.as_deref() {
+                let maybe_cap = match (model.active_screen(), frames_rendered.saturating_sub(1)) {
+                    (ScreenId::Home, f) if !captured_screens[0] && (!headless || f >= 2) => {
+                        Some((0usize, "live-boot-home.png"))
+                    }
+                    (ScreenId::Mixer, _) if !captured_screens[1] => {
+                        Some((1usize, "live-mixer.png"))
+                    }
+                    (ScreenId::TrackView, _) if !captured_screens[2] => {
+                        Some((2usize, "live-track-fx.png"))
+                    }
+                    (ScreenId::Arranger, _) if !captured_screens[3] => {
+                        Some((3usize, "live-arranger.png"))
+                    }
+                    _ => None,
+                };
+                if let Some((slot, fname)) = maybe_cap {
+                    let mut capture_buf = vec![0u8; HW_DISPLAY_RGBA_BYTES];
+                    if presenter.capture_rgba(runtime, &mut capture_buf).is_ok()
+                        && save_capture_png(cap_dir, fname, &capture_buf).is_ok()
+                    {
+                        captured_screens[slot] = true;
+                        captures_written += 1;
                     }
                 }
             }
-            last_rendered_telemetry_key = Some(telemetry_key);
-            visual_dirty = false;
-            frames_rendered = frames_rendered.saturating_add(1);
-        }
 
-        // M. Optional real 800×480 PNG screenshot capture (`--capture-dir`).
-        if let Some(cap_dir) = opts.capture_dir.as_deref() {
-            let maybe_cap = match (model.active_screen(), frames_rendered.saturating_sub(1)) {
-                (ScreenId::Home, f) if !captured_screens[0] && (!headless || f >= 2) => {
-                    Some((0usize, "live-boot-home.png"))
+            // M2. Complete deferred dev-ctl `SCREENSHOT <path>` writes after rendering + ack.
+            if let Some((mut ok_count, rejected_count, mut error_count)) =
+                dev_ctl_pending_ack.take()
+            {
+                if !pending_dev_ctl_screenshots.is_empty() {
+                    match presenter.screenshot_png(runtime) {
+                        Ok(png) => {
+                            for path in pending_dev_ctl_screenshots.drain(..) {
+                                if write_dev_ctl_png_atomic(&path, &png).is_ok() {
+                                    ok_count = ok_count.saturating_add(1);
+                                } else {
+                                    error_count = error_count.saturating_add(1);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            error_count =
+                                error_count.saturating_add(pending_dev_ctl_screenshots.len());
+                            pending_dev_ctl_screenshots.clear();
+                        }
+                    }
                 }
-                (ScreenId::Mixer, _) if !captured_screens[1] => Some((1usize, "live-mixer.png")),
-                (ScreenId::TrackView, _) if !captured_screens[2] => {
-                    Some((2usize, "live-track-fx.png"))
+                let _ = write_dev_ctl_ack(
+                    &dev_ctl_ack_path,
+                    ok_count,
+                    rejected_count,
+                    error_count,
+                    model.active_screen(),
+                    frames_rendered,
+                );
+            }
+
+            if !boot_display_hold_released {
+                let _ = release_boot_display_hold();
+                boot_display_hold_released = true;
+            }
+
+            if last_app_status_write.elapsed() >= Duration::from_secs(1) {
+                last_app_status_write = Instant::now();
+                let rt_p99_us = compute_rt_p99_us(&rt_lat_window);
+                let rt_max_us = core0_rt_max_us.load(Ordering::Relaxed);
+                let audio_probe = crate::hil_probe::probe_kernel_audio_telemetry();
+                let ssi_faults = audio_probe
+                    .fifo_errors
+                    .map(|(tue0, roe0)| tue0.saturating_add(roe0))
+                    .unwrap_or(0);
+                let panel_crc_errors = shared_panel_cues.panel_crc_errors.load(Ordering::Relaxed);
+                let status_snap = AppStatusSnapshot {
+                    app: "sp16live".to_owned(),
+                    version: env!("CARGO_PKG_VERSION").to_owned(),
+                    unit: std::env::var("BOOTMENU_UNIT").unwrap_or_default(),
+                    screen: format!("{:?}", model.active_screen()),
+                    render_backend: render_backend_status_name(runtime.active_backend()).to_owned(),
+                    audio_rate: AUDIO_SAMPLE_RATE_HZ,
+                    audio_period: u32::from(cfg.buffer_frames.frames()),
+                    xruns: alsa_xruns_counter
+                        .load(Ordering::Relaxed)
+                        .max(u64::from(latest_rt_tel.xrun_count)),
+                    ssi_faults,
+                    rt_p99_us,
+                    rt_max_us,
+                    rss_mib: read_self_rss_mib().unwrap_or(u64::from(tel_agg.ram_used_mib)),
+                    budget_mib: 832,
+                    soc_temp_c: f64::from(tel_agg.thermal_c),
+                    uptime_s: now_ms / 1000,
+                    panel_crc_errors,
+                    thermal_status: crate::surface_hw_612::ThermalZoneStatus::from_celsius(
+                        tel_agg.thermal_c,
+                    )
+                    .as_str()
+                    .to_owned(),
+                    eth0_carrier: read_eth0_carrier(),
+                };
+                let _ = write_app_status_json(Path::new("/run/sp16-app-status.json"), &status_snap);
+            }
+
+            if pending_exit_target.is_some() {
+                break 'main;
+            }
+            if let Some(max_frames) = opts.headless_frames {
+                if frames_rendered >= max_frames {
+                    break 'main;
                 }
-                (ScreenId::Arranger, _) if !captured_screens[3] => {
-                    Some((3usize, "live-arranger.png"))
-                }
-                _ => None,
-            };
-            if let Some((slot, fname)) = maybe_cap {
-                if save_capture_png(cap_dir, fname, gles_runtime.framebuffer()).is_ok() {
-                    captured_screens[slot] = true;
-                    captures_written += 1;
+            }
+
+            // Pace Core 0 UI loop:
+            // - Headless: ~60 Hz (`16 ms`) so bounded headless capture/verification finishes swiftly.
+            // - Live active/playing/animating: ~30 Hz (`33 ms`) with `< 1 ms` wake on Core 2 input.
+            // - Live idle (stopped, zero active racks/voices, zero VU/peak holds, no overlay,
+            //   `!visual_dirty`): `100 ms` (`10 Hz`) with `< 1 ms` wake on Core 2 input via
+            //   `ui_rx.recv_timeout(...)`.
+            if headless {
+                thread::sleep(Duration::from_millis(16));
+            } else {
+                let is_idle = !model.is_playing()
+                    && latest_rt_tel.active_racks_mask == 0
+                    && latest_rt_tel.active_voices == 0
+                    && tel_agg.peak_holds_all_zero()
+                    && telemetry_key.vu_all_zero()
+                    && !ui_has_active_overlay(&ui_state)
+                    && !visual_dirty;
+                let sleep_ms = if is_idle { 100 } else { 33 };
+                match ui_rx.recv_timeout(Duration::from_millis(sleep_ms)) {
+                    Ok(ev) => {
+                        pending_event = Some(ev);
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        thread::sleep(Duration::from_millis(sleep_ms));
+                    }
                 }
             }
         }
+        LiveSessionOutcome::Finished
+    };
 
-        // M2. Complete deferred dev-ctl `SCREENSHOT <path>` writes after rendering + ack.
-        if let Some((mut ok_count, rejected_count, mut error_count)) = dev_ctl_pending_ack.take() {
-            if !pending_dev_ctl_screenshots.is_empty() {
-                match gles_runtime.software_rasterizer().to_png() {
-                    Ok(png) => {
-                        for path in pending_dev_ctl_screenshots.drain(..) {
-                            if write_dev_ctl_png_atomic(&path, &png).is_ok() {
-                                ok_count = ok_count.saturating_add(1);
-                            } else {
-                                error_count = error_count.saturating_add(1);
+    'backend: loop {
+        if !force_software_backend {
+            if let Some(display) = hw_display.as_ref() {
+                let atlas = GlyphAtlas::global();
+                match HwGles2Presenter::open(
+                    display,
+                    u32::from(SCREEN_W),
+                    u32::from(SCREEN_H),
+                    atlas.alpha_pixels(),
+                    u32::from(atlas.width()),
+                    u32::from(atlas.height()),
+                ) {
+                    Ok(hw_gles2) => {
+                        eprintln!(
+                            "sp16live: hw gles2 etnaviv presenter active (Vivante GC2000, 3-slot VBO ring)"
+                        );
+                        let mut gles_caps = Gles2Capabilities::probe();
+                        gles_caps.preferred_backend =
+                            resolve_preferred_render_backend(opts.render_backend, true);
+                        gles_runtime = Gles2Runtime::with_capabilities(gles_caps);
+                        let mut presenter = GlesFramePresenter::new(hw_gles2);
+                        match run_main_loop(&mut presenter, &mut gles_runtime) {
+                            LiveSessionOutcome::Finished => break 'backend,
+                            LiveSessionOutcome::GlesFallback => {
+                                eprintln!(
+                                    "sp16live: hw gles2 present failed; falling back to SoftwareAa DRM dumb-buffer"
+                                );
+                                let mut gles_caps = Gles2Capabilities::probe();
+                                gles_caps.preferred_backend = ActiveRenderBackend::SoftwareAa;
+                                gles_runtime = Gles2Runtime::with_capabilities(gles_caps);
+                                force_software_backend = true;
+                                continue 'backend;
                             }
                         }
                     }
                     Err(_) => {
-                        error_count = error_count.saturating_add(pending_dev_ctl_screenshots.len());
-                        pending_dev_ctl_screenshots.clear();
+                        eprintln!(
+                            "sp16live: hw gles2 unavailable, using SoftwareAa DRM dumb-buffer"
+                        );
+                        force_software_backend = true;
+                        continue 'backend;
                     }
                 }
-            }
-            let _ = write_dev_ctl_ack(
-                &dev_ctl_ack_path,
-                ok_count,
-                rejected_count,
-                error_count,
-                model.active_screen(),
-                frames_rendered,
-            );
-        }
-
-        if !boot_display_hold_released {
-            let _ = release_boot_display_hold();
-            boot_display_hold_released = true;
-        }
-
-        if last_app_status_write.elapsed() >= Duration::from_secs(1) {
-            last_app_status_write = Instant::now();
-            let rt_p99_us = compute_rt_p99_us(&rt_lat_window);
-            let rt_max_us = core0_rt_max_us.load(Ordering::Relaxed);
-            let audio_probe = crate::hil_probe::probe_kernel_audio_telemetry();
-            let ssi_faults = audio_probe
-                .fifo_errors
-                .map(|(tue0, roe0)| tue0.saturating_add(roe0))
-                .unwrap_or(0);
-            let panel_crc_errors = shared_panel_cues.panel_crc_errors.load(Ordering::Relaxed);
-            let status_snap = AppStatusSnapshot {
-                app: "sp16live".to_owned(),
-                version: env!("CARGO_PKG_VERSION").to_owned(),
-                unit: std::env::var("BOOTMENU_UNIT").unwrap_or_default(),
-                screen: format!("{:?}", model.active_screen()),
-                render_backend: render_backend_status_name(gles_runtime.active_backend())
-                    .to_owned(),
-                audio_rate: AUDIO_SAMPLE_RATE_HZ,
-                audio_period: u32::from(cfg.buffer_frames.frames()),
-                xruns: alsa_xruns_counter
-                    .load(Ordering::Relaxed)
-                    .max(u64::from(latest_rt_tel.xrun_count)),
-                ssi_faults,
-                rt_p99_us,
-                rt_max_us,
-                rss_mib: read_self_rss_mib().unwrap_or(u64::from(tel_agg.ram_used_mib)),
-                budget_mib: 832,
-                soc_temp_c: f64::from(tel_agg.thermal_c),
-                uptime_s: now_ms / 1000,
-                panel_crc_errors,
-                thermal_status: crate::surface_hw_612::ThermalZoneStatus::from_celsius(
-                    tel_agg.thermal_c,
-                )
-                .as_str()
-                .to_owned(),
-                eth0_carrier: read_eth0_carrier(),
-            };
-            let _ = write_app_status_json(Path::new("/run/sp16-app-status.json"), &status_snap);
-        }
-
-        if pending_exit_target.is_some() {
-            break;
-        }
-        if let Some(max_frames) = opts.headless_frames {
-            if frames_rendered >= max_frames {
-                break;
+            } else {
+                eprintln!("sp16live: hw gles2 unavailable, using SoftwareAa DRM dumb-buffer");
+                force_software_backend = true;
+                continue 'backend;
             }
         }
 
-        // Pace Core 0 UI loop:
-        // - Headless: ~60 Hz (`16 ms`) so bounded headless capture/verification finishes swiftly.
-        // - Live active/playing/animating: ~30 Hz (`33 ms`) with `< 1 ms` wake on Core 2 input.
-        // - Live idle (stopped, zero active racks/voices, zero VU/peak holds, no overlay,
-        //   `!visual_dirty`): `100 ms` (`10 Hz`) with `< 1 ms` wake on Core 2 input via
-        //   `ui_rx.recv_timeout(...)`.
-        if headless {
-            thread::sleep(Duration::from_millis(16));
-        } else {
-            let is_idle = !model.is_playing()
-                && latest_rt_tel.active_racks_mask == 0
-                && latest_rt_tel.active_voices == 0
-                && tel_agg.peak_holds_all_zero()
-                && telemetry_key.vu_all_zero()
-                && !ui_has_active_overlay(&ui_state)
-                && !visual_dirty;
-            let sleep_ms = if is_idle { 100 } else { 33 };
-            match ui_rx.recv_timeout(Duration::from_millis(sleep_ms)) {
-                Ok(ev) => {
-                    pending_event = Some(ev);
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    thread::sleep(Duration::from_millis(sleep_ms));
-                }
+        match hw_display.as_mut() {
+            Some(display) => {
+                let mut presenter = SoftwareFramePresenter { display };
+                let _ = run_main_loop(&mut presenter, &mut gles_runtime);
+            }
+            None => {
+                let mut presenter = NullFramePresenter;
+                let _ = run_main_loop(&mut presenter, &mut gles_runtime);
             }
         }
+        break 'backend;
     }
+    drop(run_main_loop);
 
     // 13. Clean Shutdown Sequence (`W1-D-01` — 3-phase bare-metal durability invariant):
     //     Phase 1: Stop non-panel workers (`RED-09` slave-first ALSA close, Core 2 `sp16-midi`,
@@ -13720,7 +13997,7 @@ mod pr33_regression_tests {
         );
         assert_eq!(
             resolve_preferred_render_backend(RenderBackend::Auto, true),
-            ActiveRenderBackend::SoftwareAa
+            ActiveRenderBackend::Gles2Etnaviv
         );
 
         assert_eq!(
