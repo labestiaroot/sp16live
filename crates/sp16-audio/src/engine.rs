@@ -5881,9 +5881,14 @@ mod bm01_idle_sleep_tests {
 
         let sample_rack = RackId::from_const(2);
         let sample_track = TrackId::from_const(1);
-        let sample_slot = engine
-            .load_track_sample_mono(sample_rack, sample_track, &[0.0, 0.1, -0.1, 0.0])
-            .unwrap();
+        let sample_slot = match engine.load_track_sample_mono(
+            sample_rack,
+            sample_track,
+            &[0.0, 0.1, -0.1, 0.0],
+        ) {
+            Ok(slot) => slot,
+            Err(_) => unreachable!(),
+        };
         for _ in 0..8 {
             let _ = engine.process_block_with_elapsed_us(300.0);
         }
