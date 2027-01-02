@@ -5063,7 +5063,10 @@ fn bm01_clap_fx_pool_and_engine_2d_sleep_coverage() {
         track: t1,
     };
     assert!(clap_pool
-        .insert(inst0, ClapSlotRuntime::new(Box::new(ClapSynthOsc::default())))
+        .insert(
+            inst0,
+            ClapSlotRuntime::new(Box::new(ClapSynthOsc::default()))
+        )
         .is_some());
     assert!(clap_pool
         .insert(
@@ -5083,7 +5086,8 @@ fn bm01_clap_fx_pool_and_engine_2d_sleep_coverage() {
             rt.note_on(60, 0.9);
             let mut l = [0.25f32; BLOCK_FRAMES];
             let mut r = [-0.25f32; BLOCK_FRAMES];
-            rt.process_block_with_elapsed_us(&mut l, &mut r, 40).processed
+            rt.process_block_with_elapsed_us(&mut l, &mut r, 40)
+                .processed
         }),
         Some(true)
     );
@@ -5091,7 +5095,8 @@ fn bm01_clap_fx_pool_and_engine_2d_sleep_coverage() {
         clap_pool.with_slot_lockfree(rack_fx, |rt| {
             let mut l = [0.5f32; BLOCK_FRAMES];
             let mut r = [-0.5f32; BLOCK_FRAMES];
-            rt.process_block_with_elapsed_us(&mut l, &mut r, 40).processed
+            rt.process_block_with_elapsed_us(&mut l, &mut r, 40)
+                .processed
         }),
         Some(true)
     );
@@ -5100,7 +5105,8 @@ fn bm01_clap_fx_pool_and_engine_2d_sleep_coverage() {
             rt.note_on(64, 0.8);
             let mut l = [0.25f32; BLOCK_FRAMES];
             let mut r = [-0.25f32; BLOCK_FRAMES];
-            rt.process_block_with_elapsed_us(&mut l, &mut r, 40).processed
+            rt.process_block_with_elapsed_us(&mut l, &mut r, 40)
+                .processed
         }),
         Some(true)
     );
@@ -5137,7 +5143,10 @@ fn bm01_clap_fx_pool_and_engine_2d_sleep_coverage() {
         send_a: 0.2,
         send_b: 0.1,
     });
-    engine.apply_command(RtCommand::SetRackGain { rack: r0, gain: 0.9 });
+    engine.apply_command(RtCommand::SetRackGain {
+        rack: r0,
+        gain: 0.9,
+    });
     engine.apply_command(RtCommand::SetRackPan { rack: r0, pan: 0.2 });
     engine.apply_command(RtCommand::SetRackSends {
         rack: r0,
