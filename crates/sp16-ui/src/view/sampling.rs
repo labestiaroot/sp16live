@@ -995,16 +995,16 @@ fn render_buses_tracks_matrix(
         );
     }
 
-    // 16-row T01..T16 x FX1 | FX2 | FX3 matrix (y = 111..414, 16 rows x 18px + 1px gap = 303px)
-    let start_y = BODY_Y + 59;
+    // 16-row T01..T16 x FX1 | FX2 | FX3 matrix (y = 126..413, 16 rows x 17px + 1px gap = 287px)
+    let start_y = BODY_Y + 56;
     for (idx, trk) in rack.tracks.iter().enumerate() {
-        let y = start_y + (idx as i16) * 19;
+        let y = start_y + (idx as i16) * 18;
         let is_sel = idx == selected_track.index();
         let tid = sp16_core::TrackId::new(idx as u8).unwrap_or(selected_track);
         let accent = rack_color(idx);
 
         // Left track cell
-        let trk_rect = RectI16::new(6, y, 136, 18);
+        let trk_rect = RectI16::new(6, y, 136, 17);
         b.fill_rounded(trk_rect, 2, if is_sel { BG_CARD_SEL } else { BG_PANEL });
         b.stroke_rounded(
             trk_rect,
@@ -1012,7 +1012,7 @@ fn render_buses_tracks_matrix(
             1,
             if is_sel { ACCENT_BLUE } else { BORDER_HAIRLINE },
         );
-        b.fill(RectI16::new(trk_rect.x + 1, trk_rect.y + 1, 3, 16), accent);
+        b.fill(RectI16::new(trk_rect.x + 1, trk_rect.y + 1, 3, 15), accent);
         let trk_prefix = format!("T{:02}", idx + 1);
         let trk_name = trk.name.trim();
         let trk_custom =
@@ -1038,7 +1038,7 @@ fn render_buses_tracks_matrix(
         // 3 FX slot cells
         for (s_idx, slot) in trk.fx_slots.iter().enumerate() {
             let sx = 148 + (s_idx as i16) * 214;
-            let cell = RectI16::new(sx, y, 210, 18);
+            let cell = RectI16::new(sx, y, 210, 17);
             let occupied = !slot.is_empty();
             let active_slot = is_sel && usize::from(trk.selected_fx_slot) == s_idx;
             b.fill_rounded(cell, 2, if occupied { SURFACE_2 } else { BG_CANVAS });
@@ -1100,8 +1100,8 @@ fn render_buses_tracks_matrix(
         }
     }
 
-    // Subtle right scrollbar track
-    b.fill(RectI16::new(792, start_y, 2, 300), BORDER_HAIRLINE);
+    // Subtle right scrollbar track (stays inside body band y = 126..413)
+    b.fill(RectI16::new(792, start_y, 2, 287), BORDER_HAIRLINE);
 }
 
 fn render_buses_racks_matrix(b: &mut PlanBuilder, snap: &AppSnapshot, focused_rack: RackId) {
@@ -1124,14 +1124,15 @@ fn render_buses_racks_matrix(b: &mut PlanBuilder, snap: &AppSnapshot, focused_ra
         );
     }
 
-    let start_y = BODY_Y + 59;
+    // 16-row R01..R16 x FX1 | FX2 | FX3 matrix (y = 126..413, 16 rows x 17px + 1px gap = 287px)
+    let start_y = BODY_Y + 56;
     for (idx, rack) in snap.racks.iter().enumerate() {
-        let y = start_y + (idx as i16) * 19;
+        let y = start_y + (idx as i16) * 18;
         let is_sel = idx == focused_rack.index();
         let rid = RackId::new(idx as u8).unwrap_or(focused_rack);
         let accent = rack_color(idx);
 
-        let rack_rect = RectI16::new(6, y, 136, 18);
+        let rack_rect = RectI16::new(6, y, 136, 17);
         b.fill_rounded(rack_rect, 2, if is_sel { BG_CARD_SEL } else { BG_PANEL });
         b.stroke_rounded(
             rack_rect,
@@ -1140,7 +1141,7 @@ fn render_buses_racks_matrix(b: &mut PlanBuilder, snap: &AppSnapshot, focused_ra
             if is_sel { ACCENT_BLUE } else { BORDER_HAIRLINE },
         );
         b.fill(
-            RectI16::new(rack_rect.x + 1, rack_rect.y + 1, 3, 16),
+            RectI16::new(rack_rect.x + 1, rack_rect.y + 1, 3, 15),
             accent,
         );
         let rack_prefix = format!("R{:02}", idx + 1);
@@ -1167,7 +1168,7 @@ fn render_buses_racks_matrix(b: &mut PlanBuilder, snap: &AppSnapshot, focused_ra
 
         for (s_idx, slot) in rack.fx_slots.iter().enumerate() {
             let sx = 148 + (s_idx as i16) * 214;
-            let cell = RectI16::new(sx, y, 210, 18);
+            let cell = RectI16::new(sx, y, 210, 17);
             let occupied = !slot.is_empty();
             b.fill_rounded(cell, 2, if occupied { SURFACE_2 } else { BG_CANVAS });
             b.stroke_rounded(cell, 2, 1, BORDER_HAIRLINE);
@@ -1218,7 +1219,7 @@ fn render_buses_racks_matrix(b: &mut PlanBuilder, snap: &AppSnapshot, focused_ra
         }
     }
 
-    b.fill(RectI16::new(792, start_y, 2, 300), BORDER_HAIRLINE);
+    b.fill(RectI16::new(792, start_y, 2, 287), BORDER_HAIRLINE);
 }
 
 fn render_buses_global_and_afs(
