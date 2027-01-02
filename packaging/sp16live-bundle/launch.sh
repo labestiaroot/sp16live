@@ -74,6 +74,16 @@ if [ -z "${EGL_PLATFORM:-}" ]; then
   export EGL_PLATFORM
 fi
 
+if [ -z "${GBM_BACKENDS_PATH:-}" ] && [ -d "${APP_DIR}/lib/gbm" ]; then
+  GBM_BACKENDS_PATH="${APP_DIR}/lib/gbm"
+  export GBM_BACKENDS_PATH
+fi
+
+if [ -z "${__EGL_VENDOR_LIBRARY_FILENAMES:-}" ] && [ -f "${APP_DIR}/share/glvnd/egl_vendor.d/50_mesa.json" ]; then
+  __EGL_VENDOR_LIBRARY_FILENAMES="${APP_DIR}/share/glvnd/egl_vendor.d/50_mesa.json"
+  export __EGL_VENDOR_LIBRARY_FILENAMES
+fi
+
 if [ -z "${ALSA_CONFIG_PATH:-}" ] && [ -f "${APP_DIR}/share/alsa/alsa.conf" ]; then
   ALSA_CONFIG_PATH="${APP_DIR}/share/alsa/alsa.conf"
   export ALSA_CONFIG_PATH

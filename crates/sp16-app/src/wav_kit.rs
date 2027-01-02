@@ -1757,7 +1757,16 @@ pub fn load_starter_kit_and_samples(
 /// Resolves the storage root path for `SampleBrowser` (`eMMC` `<data_dir>/samples` or mounted USB).
 pub fn resolve_browser_root(data_dir: &Path, root: BrowserStorageRoot) -> PathBuf {
     match root {
-        BrowserStorageRoot::Emmc => data_dir.join("samples"),
+        BrowserStorageRoot::Emmc => {
+            let samples_dir = data_dir.join("samples");
+            if scan_samples_dir(&samples_dir).is_empty() {
+                let stock_samples = Path::new("/mnt/emmc/PIONEER DJ SAMPLER/Samples");
+                if stock_samples.is_dir() {
+                    return stock_samples.to_path_buf();
+                }
+            }
+            samples_dir
+        }
         BrowserStorageRoot::Usb => {
             for candidate in USB_STORAGE_CANDIDATE_ROOTS {
                 let p = Path::new(candidate);
