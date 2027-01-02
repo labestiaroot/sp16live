@@ -1554,13 +1554,7 @@ fn pure_math_backlight_dac_touch_thermal_crc_and_clamp_contracts() {
         assert_eq!(backlight_step_to_sysfs_value(step, 248), expected);
         assert_eq!(backlight_step_to_sysfs_value(step, 249), expected);
         assert_eq!(backlight_step_to_sysfs_value(255, 255), 0xF8);
-        let expected_dt5 = if step == 0 {
-            1
-        } else if step > 5 {
-            5
-        } else {
-            step
-        };
+        let expected_dt5 = step.clamp(1, 5);
         assert_eq!(backlight_step_to_sysfs_value(step, 5), expected_dt5);
     }
     let steps = [1u8, 2, 3, 4, 5];
