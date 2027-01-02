@@ -630,7 +630,7 @@ fn render_util_audio(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16) {
 
     let v3 = draw_util_row_shell(b, pane, 3, 52, "ANALOG LIMITER");
     b.matte_button(
-        RectI16::new(v3.x, v3.y + 2, 314, 40),
+        RectI16::new(v3.x, v3.y + 2, v3.w.saturating_sub(4), 40),
         if snap.config.analog_limiter {
             "ANALOG LIMITER: ON"
         } else {
@@ -642,7 +642,7 @@ fn render_util_audio(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI16) {
 
     let v4 = draw_util_row_shell(b, pane, 4, 52, "MIDI THRU");
     b.matte_button(
-        RectI16::new(v4.x, v4.y + 2, 314, 40),
+        RectI16::new(v4.x, v4.y + 2, v4.w.saturating_sub(4), 40),
         if snap.config.midi_pass {
             "MIDI THRU: ON"
         } else {
