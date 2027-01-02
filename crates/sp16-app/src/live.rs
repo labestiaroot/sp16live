@@ -4574,6 +4574,7 @@ fn write_dev_ctl_png_atomic(path_str: &str, png_bytes: &[u8]) -> Result<(), Stri
 }
 
 fn write_dev_ctl_ack(
+    ack_path: &str,
     ok_count: usize,
     rejected_count: usize,
     error_count: usize,
@@ -4590,11 +4591,11 @@ fn write_dev_ctl_ack(
     let line = format!(
         "{status} ok={ok_count} bad={rejected_count} err={error_count} screen={screen:?} frames={frames}\n"
     );
-    let tmp = format!("{DEV_CTL_ACK_PATH}.tmp");
+    let tmp = format!("{ack_path}.tmp");
     fs::write(&tmp, line.as_bytes())
         .map_err(|e| format!("failed to write dev-ctl ack temp {tmp}: {e}"))?;
-    fs::rename(&tmp, DEV_CTL_ACK_PATH)
-        .map_err(|e| format!("failed to commit dev-ctl ack {DEV_CTL_ACK_PATH}: {e}"))?;
+    fs::rename(&tmp, ack_path)
+        .map_err(|e| format!("failed to commit dev-ctl ack {ack_path}: {e}"))?;
     Ok(())
 }
 
@@ -5242,6 +5243,19 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
     let headless = opts.headless_frames.is_some();
     // Opt-in remote control channel (`SP16_DEV_CTL=1`), checked once at startup.
     let dev_ctl_enabled = std::env::var("SP16_DEV_CTL").is_ok_and(|v| v == "1");
+    let (dev_ctl_cmd_path, dev_ctl_ack_path) = if dev_ctl_enabled {
+        let cmd = std::env::var("SP16_DEV_CTL_CMD")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEV_CTL_CMD_PATH.to_owned());
+        let ack = std::env::var("SP16_DEV_CTL_ACK")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEV_CTL_ACK_PATH.to_owned());
+        (cmd, ack)
+    } else {
+        (String::new(), String::new())
+    };
 
     // D-01: Pin Core 0 `ui-main` before any UI/autosave/FAT32 work begins.
     let _ = pin_ui_main_to_core0(headless, rt_set_cpu_affinity);
@@ -6797,7 +6811,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
 
         // F0. Opt-in remote control channel (`SP16_DEV_CTL=1`; zero overhead when unset).
         if dev_ctl_enabled {
-            let cmd_path = Path::new(DEV_CTL_CMD_PATH);
+            let cmd_path = Path::new(&dev_ctl_cmd_path);
             if cmd_path.exists() {
                 match fs::read_to_string(cmd_path) {
                     Ok(content) => {
@@ -6849,7 +6863,14 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                     }
                     Err(_) => {
                         let _ = fs::remove_file(cmd_path);
-                        let _ = write_dev_ctl_ack(0, 0, 1, model.active_screen(), frames_rendered);
+                        let _ = write_dev_ctl_ack(
+                            &dev_ctl_ack_path,
+                            0,
+                            0,
+                            1,
+                            model.active_screen(),
+                            frames_rendered,
+                        );
                     }
                 }
             }
@@ -7387,6 +7408,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                 }
             }
             let _ = write_dev_ctl_ack(
+                &dev_ctl_ack_path,
                 ok_count,
                 rejected_count,
                 error_count,
