@@ -13,6 +13,7 @@ VERSION="${SP16LIVE_VERSION:-2.0.0}"
 BINARY_PATH=""
 OUT_DIR=""
 SYSROOT_LIB="${SP16LIVE_SYSROOT_LIB:-}"
+MESA_SYSROOT=""
 AUTO_SYSROOT=0
 REQUIRE_DRI=0
 VERIFY_QEMU=0
@@ -41,6 +42,9 @@ Options:
                              (or --sysroot-lib if provided) into apps/sp16live/lib/
       --sysroot-lib <dir>    Explicit armhf lib/ directory containing ld-linux-armhf.so.3, libc.so.6,
                              libm.so.6, libgcc_s.so.1, and libstdc++.so.6
+      --mesa-sysroot <dir>   Optional armhf sysroot containing Mesa etnaviv/kmsro DRI drivers and
+                             GLES 2.0 runtime libraries (libgbm.so.1, libEGL.so.1, libGLESv2.so.2,
+                             libdrm.so.2) plus recursive DT_NEEDED dependencies
       --require-dri          Fail closed if lib/dri/etnaviv_dri.so is absent from the sysroot
                              (otherwise warn cleanly when staging without the DRI driver)
       --verify-qemu          Verify staged bundle via qemu-arm using ONLY its bundled lib/ld-linux-armhf.so.3
@@ -75,6 +79,11 @@ while [ "$#" -gt 0 ]; do
     --sysroot-lib)
       [ "$#" -ge 2 ] || { echo "package-bundle: missing value for $1" >&2; exit 2; }
       SYSROOT_LIB="$2"
+      shift 2
+      ;;
+    --mesa-sysroot)
+      [ "$#" -ge 2 ] || { echo "package-bundle: missing value for $1" >&2; exit 2; }
+      MESA_SYSROOT="$2"
       shift 2
       ;;
     --require-dri)
@@ -185,6 +194,11 @@ fi
 
 if [ -n "${SYSROOT_LIB}" ] && [ ! -d "${SYSROOT_LIB}" ]; then
   echo "package-bundle: sysroot lib directory not found: ${SYSROOT_LIB}" >&2
+  exit 1
+fi
+
+if [ -n "${MESA_SYSROOT}" ] && [ ! -d "${MESA_SYSROOT}" ]; then
+  echo "package-bundle: Mesa sysroot directory not found: ${MESA_SYSROOT}" >&2
   exit 1
 fi
 
@@ -302,9 +316,15 @@ if [ -n "${SYSROOT_LIB}" ]; then
   done
 fi
 
-# Stage the optional Mesa etnaviv DRI driver (lib/dri/etnaviv_dri.so) when present.
+# Stage the optional Mesa etnaviv/kmsro DRI drivers and GLES 2.0 runtime closure when present.
 DRI_SRC=""
 DRI_CANDIDATES=()
+if [ -n "${MESA_SYSROOT}" ]; then
+  DRI_CANDIDATES+=("${MESA_SYSROOT}/usr/lib/arm-linux-gnueabihf/dri/etnaviv_dri.so")
+  DRI_CANDIDATES+=("${MESA_SYSROOT}/lib/arm-linux-gnueabihf/dri/etnaviv_dri.so")
+  DRI_CANDIDATES+=("${MESA_SYSROOT}/usr/lib/dri/etnaviv_dri.so")
+  DRI_CANDIDATES+=("${MESA_SYSROOT}/dri/etnaviv_dri.so")
+fi
 if [ -n "${SYSROOT_LIB}" ]; then
   DRI_CANDIDATES+=("${SYSROOT_LIB}/dri/etnaviv_dri.so")
   DRI_CANDIDATES+=("${SYSROOT_LIB}/../dri/etnaviv_dri.so")
@@ -316,15 +336,116 @@ for cand_dri in "${DRI_CANDIDATES[@]}"; do
     break
   fi
 done
+
+MESA_LIB_SEARCH_DIRS=()
+if [ -n "${MESA_SYSROOT}" ]; then
+  MESA_LIB_SEARCH_DIRS+=("${MESA_SYSROOT}/usr/lib/arm-linux-gnueabihf")
+  MESA_LIB_SEARCH_DIRS+=("${MESA_SYSROOT}/lib/arm-linux-gnueabihf")
+  MESA_LIB_SEARCH_DIRS+=("${MESA_SYSROOT}/usr/lib")
+  MESA_LIB_SEARCH_DIRS+=("${MESA_SYSROOT}/lib")
+fi
+if [ -n "${SYSROOT_LIB}" ]; then
+  MESA_LIB_SEARCH_DIRS+=("${SYSROOT_LIB}")
+  MESA_LIB_SEARCH_DIRS+=("${SYSROOT_LIB}/arm-linux-gnueabihf")
+  MESA_LIB_SEARCH_DIRS+=("${SYSROOT_LIB}/../lib/arm-linux-gnueabihf")
+fi
+MESA_LIB_SEARCH_DIRS+=("/usr/lib/arm-linux-gnueabihf" "/lib/arm-linux-gnueabihf")
+
+READELF_BIN=""
+if command -v arm-linux-gnueabihf-readelf >/dev/null 2>&1; then
+  READELF_BIN="arm-linux-gnueabihf-readelf"
+elif command -v readelf >/dev/null 2>&1; then
+  READELF_BIN="readelf"
+fi
+
+find_mesa_lib() {
+  local lib_name="$1" search_dir
+  for search_dir in "${MESA_LIB_SEARCH_DIRS[@]}"; do
+    if [ -e "${search_dir}/${lib_name}" ]; then
+      printf '%s\n' "${search_dir}/${lib_name}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+enqueue_mesa_lib() {
+  local candidate="$1"
+  case "${candidate}" in
+    ""|*/*|ld-linux*|libc.so*|libm.so*|libpthread.so*|libdl.so*|librt.so*|libgcc_s.so*|libstdc++.so*|linux-vdso.so*)
+      return 0
+      ;;
+  esac
+  if [ -n "${MESA_LIBS_SEEN[${candidate}]:-}" ]; then
+    return 0
+  fi
+  MESA_LIBS_SEEN["${candidate}"]=1
+  MESA_LIB_QUEUE+=("${candidate}")
+}
+
+enqueue_readelf_needed() {
+  local elf_path="$1" needed
+  [ -n "${READELF_BIN}" ] || return 0
+  while IFS= read -r needed; do
+    [ -n "${needed}" ] || continue
+    enqueue_mesa_lib "${needed}"
+  done < <("${READELF_BIN}" -d "${elf_path}" 2>/dev/null | sed -n 's/.*(NEEDED).*Shared library: \[\(.*\)\].*/\1/p')
+}
+
 if [ -n "${DRI_SRC}" ]; then
   mkdir -p "${APP_DIR}/lib/dri"
   cp -L "${DRI_SRC}" "${APP_DIR}/lib/dri/etnaviv_dri.so"
   chmod 0644 "${APP_DIR}/lib/dri/etnaviv_dri.so"
   dri_sha="$(sha256sum "${APP_DIR}/lib/dri/etnaviv_dri.so" | awk '{print $1}')"
   BUNDLED_RUNTIME_SPECS+=("dri/etnaviv_dri.so:${dri_sha}")
+
+  DRI_SRC_DIR="$(dirname "${DRI_SRC}")"
+  IMX_DRI_SRC="${DRI_SRC_DIR}/imx-drm_dri.so"
+  if [ -f "${IMX_DRI_SRC}" ]; then
+    cp -L "${IMX_DRI_SRC}" "${APP_DIR}/lib/dri/imx-drm_dri.so"
+    echo "package-bundle: staged DRI kmsro driver lib/dri/imx-drm_dri.so from sysroot"
+  else
+    cp -L "${DRI_SRC}" "${APP_DIR}/lib/dri/imx-drm_dri.so"
+    echo "package-bundle: staged DRI kmsro alias lib/dri/imx-drm_dri.so (copy of etnaviv_dri.so)"
+  fi
+  chmod 0644 "${APP_DIR}/lib/dri/imx-drm_dri.so"
+  imx_dri_sha="$(sha256sum "${APP_DIR}/lib/dri/imx-drm_dri.so" | awk '{print $1}')"
+  BUNDLED_RUNTIME_SPECS+=("dri/imx-drm_dri.so:${imx_dri_sha}")
   echo "package-bundle: staged DRI driver lib/dri/etnaviv_dri.so from sysroot"
+
+  if [ -z "${READELF_BIN}" ]; then
+    echo "package-bundle: WARNING: readelf not found; cannot resolve Mesa GLES2 DT_NEEDED closure" >&2
+  fi
+
+  declare -A MESA_LIBS_SEEN=()
+  MESA_LIB_QUEUE=()
+  for root_mesa_lib in libgbm.so.1 libEGL.so.1 libGLESv2.so.2 libdrm.so.2; do
+    enqueue_mesa_lib "${root_mesa_lib}"
+  done
+  enqueue_readelf_needed "${APP_DIR}/lib/dri/etnaviv_dri.so"
+  enqueue_readelf_needed "${APP_DIR}/lib/dri/imx-drm_dri.so"
+
+  MESA_RUNTIME_STAGED=0
+  while [ "${#MESA_LIB_QUEUE[@]}" -gt 0 ]; do
+    dep_lib="${MESA_LIB_QUEUE[0]}"
+    MESA_LIB_QUEUE=("${MESA_LIB_QUEUE[@]:1}")
+    if ! dep_src="$(find_mesa_lib "${dep_lib}")"; then
+      echo "package-bundle: WARNING: Mesa GLES2 dependency not found in sysroot: ${dep_lib}" >&2
+      continue
+    fi
+    if ! cp -L "${dep_src}" "${APP_DIR}/lib/${dep_lib}"; then
+      echo "package-bundle: WARNING: failed to stage Mesa GLES2 library ${dep_lib} from ${dep_src}" >&2
+      continue
+    fi
+    chmod 0644 "${APP_DIR}/lib/${dep_lib}"
+    dep_sha="$(sha256sum "${APP_DIR}/lib/${dep_lib}" | awk '{print $1}')"
+    BUNDLED_RUNTIME_SPECS+=("${dep_lib}:${dep_sha}")
+    MESA_RUNTIME_STAGED=$((MESA_RUNTIME_STAGED + 1))
+    enqueue_readelf_needed "${APP_DIR}/lib/${dep_lib}"
+  done
+  echo "package-bundle: staged ${MESA_RUNTIME_STAGED} Mesa GLES2/kmsro runtime libraries"
 elif [ "${REQUIRE_DRI}" -eq 1 ]; then
-  echo "package-bundle: --require-dri requested but lib/dri/etnaviv_dri.so was not found in sysroot (${SYSROOT_LIB:-<unset>}) or /usr/lib/arm-linux-gnueabihf/dri" >&2
+  echo "package-bundle: --require-dri requested but lib/dri/etnaviv_dri.so was not found in sysroot (${MESA_SYSROOT:-<unset>}, ${SYSROOT_LIB:-<unset>}) or /usr/lib/arm-linux-gnueabihf/dri" >&2
   exit 1
 else
   echo "package-bundle: WARNING: lib/dri/etnaviv_dri.so not found; staging bundle without etnaviv DRI driver (pass --require-dri to fail closed)" >&2
@@ -484,6 +605,36 @@ RUNTIME_LIB_META: dict[str, tuple[str, str, str, str]] = {
         "Organization: Mesa 3D / etnaviv",
         "Bundled armhf etnaviv DRI GPU driver (lib/dri/etnaviv_dri.so) for GLES2/DRM rendering",
     ),
+    "dri/imx-drm_dri.so": (
+        "SPDXRef-Package-runtime-imx-drm-dri",
+        "MIT",
+        "Organization: Mesa 3D / kmsro imx-drm",
+        "Bundled armhf Mesa kmsro imx-drm DRI driver (lib/dri/imx-drm_dri.so) for /dev/dri/card0 GLES2",
+    ),
+    "libgbm.so.1": (
+        "SPDXRef-Package-runtime-libgbm1",
+        "MIT",
+        "Organization: Mesa 3D / libgbm",
+        "Bundled armhf Mesa Generic Buffer Management runtime (libgbm.so.1)",
+    ),
+    "libEGL.so.1": (
+        "SPDXRef-Package-runtime-libegl1",
+        "MIT",
+        "Organization: Mesa 3D / libglvnd",
+        "Bundled armhf EGL runtime loader (libEGL.so.1) for GLES 2.0 rendering",
+    ),
+    "libGLESv2.so.2": (
+        "SPDXRef-Package-runtime-libglesv2",
+        "MIT",
+        "Organization: Mesa 3D / libglvnd",
+        "Bundled armhf OpenGL ES 2.0 runtime (libGLESv2.so.2)",
+    ),
+    "libdrm.so.2": (
+        "SPDXRef-Package-runtime-libdrm2",
+        "MIT",
+        "Organization: libdrm",
+        "Bundled armhf Direct Rendering Manager userspace runtime (libdrm.so.2)",
+    ),
 }
 
 packages: list[dict[str, object]] = [
@@ -562,7 +713,15 @@ for spdx_id, lib_name, rel_dir, summary in NATIVE_LIBS:
 runtime_rels: list[tuple[str, str, str]] = []
 for spec in bundled_runtime_specs:
     lib_name, lib_sha256 = spec.split(":", 1)
-    spdx_id, lib_license, lib_supplier, lib_summary = RUNTIME_LIB_META[lib_name]
+    meta = RUNTIME_LIB_META.get(lib_name)
+    if meta is not None:
+        spdx_id, lib_license, lib_supplier, lib_summary = meta
+    else:
+        safe_name = re.sub(r"[^A-Za-z0-9.-]", "-", lib_name)
+        spdx_id = f"SPDXRef-Package-runtime-{safe_name}"
+        lib_license = "MIT"
+        lib_supplier = "Organization: Mesa 3D / Ubuntu armhf runtime sysroot"
+        lib_summary = f"Bundled armhf Mesa GLES2/kmsro runtime dependency ({lib_name})"
     packages.append(
         {
             "SPDXID": spdx_id,

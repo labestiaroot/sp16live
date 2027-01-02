@@ -255,6 +255,42 @@ jobs:
           name: sp16live-armhf
           path: dist/bin
 
+      - name: Stage armhf Mesa etnaviv/kmsro runtime sysroot
+        run: |
+          set -euo pipefail
+          MESA_SYSROOT="/tmp/armhf-mesa-sysroot"
+          MESA_DEBS="/tmp/armhf-mesa-debs"
+          rm -rf "${MESA_SYSROOT}" "${MESA_DEBS}"
+          mkdir -p "${MESA_SYSROOT}" "${MESA_DEBS}"
+          sudo dpkg --add-architecture armhf
+          cat <<'EOF' | sudo tee /etc/apt/sources.list.d/ubuntu-ports-armhf.sources >/dev/null
+          Types: deb
+          URIs: http://ports.ubuntu.com/ubuntu-ports
+          Suites: noble noble-updates noble-security
+          Components: main universe
+          Architectures: armhf
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+          sudo apt-get update -o Acquire::AllowInsecureRepositories=false || true
+          cd "${MESA_DEBS}"
+          for pkg in \
+            libgbm1:armhf libegl-mesa0:armhf libegl1:armhf libgles2:armhf \
+            libgl1-mesa-dri:armhf libdrm2:armhf libdrm-etnaviv1:armhf \
+            libglapi-mesa:armhf libexpat1:armhf libzstd1:armhf libelf1t64:armhf \
+            libwayland-server0:armhf libxcb1:armhf libxcb-dri3-0:armhf \
+            libxcb-present0:armhf libxcb-sync1:armhf libxshmfence1:armhf \
+            libxcb-dri2-0:armhf libxcb-glx0:armhf libxcb-randr0:armhf \
+            libxcb-shm0:armhf libxcb-xfixes0:armhf libx11-6:armhf \
+            libx11-xcb1:armhf libxau6:armhf libxdmcp6:armhf \
+            libsensors5:armhf zlib1g:armhf libtinfo6:armhf libz3-4:armhf \
+            libllvm17t64:armhf libllvm19:armhf libllvm20:armhf; do
+            apt-get download "${pkg}" >/dev/null 2>&1 || true
+          done
+          for deb in *.deb; do
+            [ -f "${deb}" ] && dpkg-deb -x "${deb}" "${MESA_SYSROOT}"
+          done
+          ls -la "${MESA_SYSROOT}/usr/lib/arm-linux-gnueabihf/dri/" 2>/dev/null || true
+
       - name: Stage self-contained apps/sp16live bundle and build archives
         run: |
           set -euo pipefail
@@ -264,6 +300,7 @@ jobs:
             dist/bin/sp16live \
             dist/staging \
             --auto-sysroot \
+            --mesa-sysroot /tmp/armhf-mesa-sysroot \
             --verify-qemu \
             --archive \
             --archive-name sp16live-nightly-v3-612-armhf
