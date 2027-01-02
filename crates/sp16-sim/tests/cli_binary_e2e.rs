@@ -400,7 +400,10 @@ fn expect_empty_stderr(out: &Output, label: &str) -> Result<(), String> {
     if out.stderr.is_empty() {
         return Ok(());
     }
-    Err(format!("{label}: unexpected stderr: {}", String::from_utf8_lossy(&out.stderr)))
+    Err(format!(
+        "{label}: unexpected stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    ))
 }
 
 fn verify_nonempty_file(path: &Path, label: &str) -> Result<(), String> {
