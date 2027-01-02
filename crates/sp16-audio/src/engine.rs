@@ -4678,7 +4678,8 @@ impl AudioEngine {
                 p6_owner,
                 Prophet6Owner::Rack(pr) | Prophet6Owner::Track(pr, _) if pr == rack_id
             );
-            let xy_active_on_rack = apply_xy && !self.xy_fx.is_idle();
+            let xy_active_on_rack =
+                apply_xy && self.seq.is_rack_audible(rack_id) && !self.xy_fx.is_idle();
 
             if quiet_enough
                 && voices_done
