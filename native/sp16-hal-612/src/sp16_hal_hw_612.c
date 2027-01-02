@@ -1362,6 +1362,43 @@ void sp16_hw_display_close(sp16_hw_display_t *disp)
     sp16_hw_release_slot(&disp->in_use);
 }
 
+int sp16_hw_display_get_drm_target(
+    const sp16_hw_display_t *disp,
+    int *out_fd,
+    uint32_t *out_conn_id,
+    uint32_t *out_crtc_id,
+    void *out_mode_info,
+    uint32_t mode_info_cap)
+{
+#if defined(__linux__)
+    if (disp == NULL || out_fd == NULL || out_conn_id == NULL || out_crtc_id == NULL) {
+        return -1;
+    }
+    if (!atomic_load(&disp->in_use) || !disp->is_drm || disp->fd < 0 ||
+        disp->conn_id == 0u || disp->crtc_id == 0u) {
+        return -1;
+    }
+    if (out_mode_info != NULL && mode_info_cap < (uint32_t)sizeof(disp->mode)) {
+        return -1;
+    }
+    *out_fd = (int)disp->fd;
+    *out_conn_id = disp->conn_id;
+    *out_crtc_id = disp->crtc_id;
+    if (out_mode_info != NULL) {
+        memcpy(out_mode_info, &disp->mode, sizeof(disp->mode));
+    }
+    return 0;
+#else
+    (void)disp;
+    (void)out_fd;
+    (void)out_conn_id;
+    (void)out_crtc_id;
+    (void)out_mode_info;
+    (void)mode_info_cap;
+    return -1;
+#endif
+}
+
 /* -------------------------------------------------------------------------
  * 2. GPIO_V2 Chip-Label / Line-Name Resolution (H-05 & ERR-11 Enforced)
  * ------------------------------------------------------------------------- */

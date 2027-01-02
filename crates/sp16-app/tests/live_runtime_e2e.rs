@@ -741,3 +741,286 @@ fn wave2_dev_ctl_e2e_navigation_and_screenshot() -> Result<(), Box<dyn std::erro
 
     Ok(())
 }
+
+#[test]
+fn wave2_dev_ctl_e2e_partial_ack_batch_and_screenshot_jail(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDirGuard::create("wave2_dev_ctl_batch")?;
+    let data_dir = temp.path().join("data");
+    fs::create_dir_all(&data_dir)?;
+    let cmd_path = temp.path().join("dev_ctl_batch.cmd");
+    let ack_path = temp.path().join("dev_ctl_batch.ack");
+    let screenshot = format!("/tmp/sp16_e2e_devctl_batch_{}.png", std::process::id());
+    let screenshot_path = PathBuf::from(&screenshot);
+    let screenshot_tmp = format!("{screenshot}.tmp");
+    let _ = fs::remove_file(&screenshot_path);
+    let _ = fs::remove_file(&screenshot_tmp);
+
+    let commands = format!(
+        "\
+NAV Mixer
+
+   
+TOUCH 200 200
+KNOB 6 -2
+SEL -128
+PAD 15 127
+PAD 0
+BACKLIGHT 5
+BTN PLAY
+BTN STOP
+BTN REC
+BTN UNDO
+BTN REDO
+BTN BACK
+BTN CONTEXT
+BTN FX_PICKER
+BTN POWER_SHEET
+BTN RACK_LAYER
+BTN HOME_DUAL
+SCREENSHOT {screenshot}
+# comment
+BOGUS
+NAV UNKNOWN
+TOUCH 1 2 3
+KNOB 0 1
+KNOB 7 1
+PAD 16
+PAD 0 0
+BACKLIGHT 0
+BACKLIGHT 6
+BTN UNKNOWN
+SCREENSHOT /etc/passwd
+SCREENSHOT /tmp/../x.png
+SCREENSHOT /tmp/x.jpg
+"
+    );
+    fs::write(&cmd_path, commands)?;
+
+    let output = Command::new(BIN_PATH)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--headless-live-frames")
+        .arg("8")
+        .env("SP16_DEV_CTL", "1")
+        .env("SP16_DEV_CTL_CMD", &cmd_path)
+        .env("SP16_DEV_CTL_ACK", &ack_path)
+        .output()?;
+
+    let png_bytes = fs::read(&screenshot_path).ok();
+    let ack_bytes = fs::read(&ack_path).ok();
+    let cmd_still_exists = cmd_path.exists();
+    let ack_tmp_exists = PathBuf::from(format!("{}.tmp", ack_path.display())).exists();
+    let screenshot_tmp_exists = PathBuf::from(&screenshot_tmp).exists();
+    let _ = fs::remove_file(&screenshot_path);
+    let _ = fs::remove_file(&screenshot_tmp);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "dev-ctl batch run failed (status={:?})\nstdout: {stdout}\nstderr: {stderr}",
+        output.status
+    );
+    assert!(
+        stdout.contains("sp16live --headless-live-frames: PASS") && stdout.contains("frames=8"),
+        "missing PASS/frames=8 banner\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        !cmd_still_exists,
+        "dev-ctl command file must be consumed and removed"
+    );
+    assert!(
+        !screenshot_tmp_exists,
+        "dev-ctl screenshot temp file must be cleaned up"
+    );
+
+    let png = match png_bytes {
+        Some(bytes) => bytes,
+        None => {
+            return Err(format!(
+                "expected dev-ctl screenshot at {}",
+                screenshot_path.display()
+            )
+            .into());
+        }
+    };
+    validate_png_800x480(&png, "wave2_dev_ctl_batch.png");
+
+    let ack = match ack_bytes {
+        Some(bytes) => String::from_utf8(bytes)?,
+        None => return Err("expected dev-ctl batch ack file to exist".into()),
+    };
+    assert!(
+        ack.starts_with("PARTIAL ok=19 bad=14 err=0 screen=Home frames="),
+        "unexpected dev-ctl PARTIAL ack: {ack:?}"
+    );
+    assert!(ack.ends_with('\n'), "ack must be LF-terminated: {ack:?}");
+    assert!(
+        !ack_tmp_exists,
+        "dev-ctl ack temp file must be cleaned up after commit"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn live_runtime_config_fallback_and_dev_ctl_error_ack() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDirGuard::create("dev_ctl_err_config_fallback")?;
+    let data_dir = temp.path().join("data");
+    let config_dir = data_dir.join("config");
+    fs::create_dir_all(&config_dir)?;
+    let config_path = config_dir.join("sp16live.cbor");
+    // Corrupt persisted config must fall back to defaults and be rewritten cleanly.
+    fs::write(&config_path, b"not-valid-cbor-config")?;
+
+    let cmd_path = temp.path().join("dev_ctl_err.cmd");
+    let ack_path = temp.path().join("dev_ctl_err.ack");
+    let collision_dir = format!("/tmp/sp16_e2e_devctl_dir_{}.png", std::process::id());
+    let collision_tmp = format!("{collision_dir}.tmp");
+    let _ = fs::remove_dir_all(&collision_dir);
+    let _ = fs::remove_file(&collision_tmp);
+    fs::create_dir_all(&collision_dir)?;
+
+    let commands = format!("NAV Utility\nBOGUS\nSCREENSHOT {collision_dir}\n");
+    fs::write(&cmd_path, commands)?;
+
+    let output = Command::new(BIN_PATH)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--headless-live-frames")
+        .arg("4")
+        .env("SP16_DEV_CTL", "1")
+        .env("SP16_DEV_CTL_CMD", &cmd_path)
+        .env("SP16_DEV_CTL_ACK", &ack_path)
+        .output()?;
+
+    let ack_bytes = fs::read(&ack_path).ok();
+    let cmd_still_exists = cmd_path.exists();
+    let collision_tmp_exists = PathBuf::from(&collision_tmp).exists();
+    let collision_still_dir = PathBuf::from(&collision_dir).is_dir();
+    let _ = fs::remove_dir_all(&collision_dir);
+    let _ = fs::remove_file(&collision_tmp);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "config fallback run failed (status={:?})\nstdout: {stdout}\nstderr: {stderr}",
+        output.status
+    );
+    assert!(
+        stdout.contains("sp16live --headless-live-frames: PASS"),
+        "missing PASS banner\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("sp16live: config initialized with defaults"),
+        "expected config fallback log in stderr, got: {stderr}"
+    );
+
+    let loaded = PlatformConfig::load_from_file(&config_path)?;
+    assert_eq!(loaded.validate(), Ok(()));
+    assert_eq!(loaded, PlatformConfig::default());
+    assert!((1..=5).contains(&loaded.backlight_level));
+    assert!(!cmd_still_exists, "dev-ctl command file must be removed");
+    assert!(
+        collision_still_dir,
+        "screenshot collision directory must remain untouched"
+    );
+    assert!(
+        !collision_tmp_exists,
+        "failed screenshot write must clean up its temp file"
+    );
+
+    let ack = match ack_bytes {
+        Some(bytes) => String::from_utf8(bytes)?,
+        None => return Err("expected dev-ctl ERR ack file to exist".into()),
+    };
+    assert!(
+        ack.starts_with("ERR ok=1 bad=1 err=1 screen=Utility frames="),
+        "unexpected dev-ctl ERR ack: {ack:?}"
+    );
+    assert!(ack.ends_with('\n'), "ack must be LF-terminated: {ack:?}");
+
+    Ok(())
+}
+
+#[test]
+fn live_runtime_dev_ctl_missing_ack_dir_and_disabled_channel(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDirGuard::create("dev_ctl_missing_ack")?;
+    let data_dir = temp.path().join("data");
+    fs::create_dir_all(&data_dir)?;
+    let cmd_path = temp.path().join("dev_ctl_missing_ack.cmd");
+    let missing_ack = temp.path().join("missing_ack_dir").join("ack.txt");
+    fs::write(&cmd_path, "NAV HOME\nBOGUS\n")?;
+
+    let output = Command::new(BIN_PATH)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--headless-live-frames")
+        .arg("3")
+        .env("SP16_DEV_CTL", "1")
+        .env("SP16_DEV_CTL_CMD", &cmd_path)
+        .env("SP16_DEV_CTL_ACK", &missing_ack)
+        .output()?;
+
+    let cmd_still_exists = cmd_path.exists();
+    let ack_exists = missing_ack.exists();
+    let ack_parent_exists = missing_ack.parent().is_some_and(|parent| parent.exists());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "missing ack dir run failed (status={:?})\nstdout: {stdout}\nstderr: {stderr}",
+        output.status
+    );
+    assert!(
+        stdout.contains("sp16live --headless-live-frames: PASS"),
+        "missing PASS banner\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        !cmd_still_exists,
+        "dev-ctl cmd file must still be consumed even if ack dir is missing"
+    );
+    assert!(!ack_exists, "ack file must not be created in missing dir");
+    assert!(
+        !ack_parent_exists,
+        "ack writer must not create missing parent directories"
+    );
+
+    // With `SP16_DEV_CTL` unset, the command file must be ignored and untouched.
+    let disabled_cmd = temp.path().join("dev_ctl_disabled.cmd");
+    let disabled_ack = temp.path().join("dev_ctl_disabled.ack");
+    fs::write(&disabled_cmd, "NAV MIXER\n")?;
+    let output_disabled = Command::new(BIN_PATH)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--headless-live-frames")
+        .arg("2")
+        .env_remove("SP16_DEV_CTL")
+        .env("SP16_DEV_CTL_CMD", &disabled_cmd)
+        .env("SP16_DEV_CTL_ACK", &disabled_ack)
+        .output()?;
+    let stdout_disabled = String::from_utf8_lossy(&output_disabled.stdout);
+    let stderr_disabled = String::from_utf8_lossy(&output_disabled.stderr);
+    assert_eq!(
+        output_disabled.status.code(),
+        Some(0),
+        "disabled dev-ctl run failed (status={:?})\nstdout: {stdout_disabled}\nstderr: {stderr_disabled}",
+        output_disabled.status
+    );
+    assert!(
+        disabled_cmd.exists(),
+        "disabled dev-ctl channel must not consume the command file"
+    );
+    assert!(
+        !disabled_ack.exists(),
+        "disabled dev-ctl channel must not write an ack file"
+    );
+
+    Ok(())
+}

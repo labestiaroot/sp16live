@@ -2464,3 +2464,1972 @@ fn ola_d_live_effects_gestures_and_core2_events_coverage() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn dev_ctl_parser_exhaustive_matrix_and_executor_rejections() {
+    // 1. Every ScreenId alias, case-insensitive NAV, and unknown screen.
+    let screens = [
+        ("HOME", ScreenId::Home, DevCtlCommand::Nav(ScreenId::Home)),
+        (
+            "TRACKVIEW",
+            ScreenId::TrackView,
+            DevCtlCommand::Nav(ScreenId::TrackView),
+        ),
+        (
+            "MIXER",
+            ScreenId::Mixer,
+            DevCtlCommand::Nav(ScreenId::Mixer),
+        ),
+        (
+            "FXBUSES",
+            ScreenId::FxBuses,
+            DevCtlCommand::Nav(ScreenId::FxBuses),
+        ),
+        (
+            "SEQUENCER",
+            ScreenId::Sequencer,
+            DevCtlCommand::Nav(ScreenId::Sequencer),
+        ),
+        (
+            "ARRANGER",
+            ScreenId::Arranger,
+            DevCtlCommand::Nav(ScreenId::Arranger),
+        ),
+        (
+            "SAMPLING",
+            ScreenId::Sampling,
+            DevCtlCommand::Nav(ScreenId::Sampling),
+        ),
+        (
+            "UTILITY",
+            ScreenId::Utility,
+            DevCtlCommand::Nav(ScreenId::Utility),
+        ),
+        (
+            "SAMPLEBROWSER",
+            ScreenId::SampleBrowser,
+            DevCtlCommand::Nav(ScreenId::SampleBrowser),
+        ),
+        (
+            "TOUCHCAL",
+            ScreenId::TouchCal,
+            DevCtlCommand::Nav(ScreenId::TouchCal),
+        ),
+    ];
+    for (token, screen, expected) in screens {
+        assert_eq!(parse_dev_ctl_screen(token), Some(screen));
+        assert_eq!(
+            parse_dev_ctl_screen(&token.to_ascii_lowercase()),
+            Some(screen)
+        );
+        assert_eq!(
+            parse_dev_ctl_line(&format!("NAV {token}")),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            parse_dev_ctl_line(&format!("  nav {}  ", token.to_ascii_lowercase())),
+            Some(expected)
+        );
+    }
+    let screen_aliases = [
+        ("TRACK_VIEW", ScreenId::TrackView),
+        ("FX_BUSES", ScreenId::FxBuses),
+        ("SEQ", ScreenId::Sequencer),
+        ("SAMPLE_BROWSER", ScreenId::SampleBrowser),
+        ("TOUCH_CAL", ScreenId::TouchCal),
+    ];
+    for (token, screen) in screen_aliases {
+        assert_eq!(parse_dev_ctl_screen(token), Some(screen));
+        assert_eq!(
+            parse_dev_ctl_line(&format!("NAV {token}")),
+            Some(DevCtlCommand::Nav(screen))
+        );
+    }
+    assert_eq!(parse_dev_ctl_screen("UNKNOWN"), None);
+    assert_eq!(parse_dev_ctl_screen(""), None);
+
+    // 2. TOUCH valid bounds, out-of-range values, and malformed args.
+    for (line, x, y) in [
+        ("TOUCH 0 0", 0u16, 0u16),
+        ("TOUCH 400 240", 400, 240),
+        ("TOUCH 799 479", 799, 479),
+        ("touch 65535 65535", 65_535, 65_535),
+        ("\tTOUCH\t1\t2\r", 1, 2),
+    ] {
+        assert_eq!(
+            parse_dev_ctl_line(line),
+            Some(DevCtlCommand::Touch { x, y })
+        );
+    }
+    for bad in [
+        "TOUCH",
+        "TOUCH 1",
+        "TOUCH -1 2",
+        "TOUCH 1 -2",
+        "TOUCH 65536 0",
+        "TOUCH 0 65536",
+        "TOUCH x 1",
+        "TOUCH 1 x",
+        "TOUCH 1 2 3",
+    ] {
+        assert_eq!(parse_dev_ctl_line(bad), None, "bad touch: {bad}");
+    }
+
+    // 3. KNOB 1..=6 every valid column and invalid 0/7/out-of-range/i16 overflow.
+    for col in 1..=6u8 {
+        for delta in [0i16, 1, -1, 7, i16::MIN, i16::MAX] {
+            let line = format!("KNOB {col} {delta}");
+            assert_eq!(
+                parse_dev_ctl_line(&line),
+                Some(DevCtlCommand::Knob {
+                    col: col - 1,
+                    delta,
+                })
+            );
+        }
+    }
+    for bad in [
+        "KNOB",
+        "KNOB 1",
+        "KNOB 0 1",
+        "KNOB 7 1",
+        "KNOB 255 1",
+        "KNOB -1 1",
+        "KNOB 1 x",
+        "KNOB x 1",
+        "KNOB 1 32768",
+        "KNOB 1 -32769",
+        "KNOB 1 2 3",
+    ] {
+        assert_eq!(parse_dev_ctl_line(bad), None, "bad knob: {bad}");
+    }
+
+    // 4. SEL full i8 range boundaries and malformed input.
+    for delta in [-128i8, -1, 0, 1, 127] {
+        assert_eq!(
+            parse_dev_ctl_line(&format!("sel {delta}")),
+            Some(DevCtlCommand::Sel(delta))
+        );
+    }
+    for bad in [
+        "SEL", "SEL 1 2", "SEL abc", "SEL 128", "SEL -129", "SEL 999",
+    ] {
+        assert_eq!(parse_dev_ctl_line(bad), None, "bad sel: {bad}");
+    }
+
+    // 5. PAD indices 0..=15 valid with/without velocity, 16+ invalid.
+    for index in 0..=15u8 {
+        assert_eq!(
+            parse_dev_ctl_line(&format!("PAD {index}")),
+            Some(DevCtlCommand::Pad {
+                index,
+                velocity: 100,
+            })
+        );
+        for velocity in [1u8, 64, 127] {
+            assert_eq!(
+                parse_dev_ctl_line(&format!("PAD {index} {velocity}")),
+                Some(DevCtlCommand::Pad { index, velocity })
+            );
+        }
+    }
+    for bad in [
+        "PAD",
+        "PAD 16",
+        "PAD 17",
+        "PAD 255",
+        "PAD -1",
+        "PAD x",
+        "PAD 0 0",
+        "PAD 0 128",
+        "PAD 0 255",
+        "PAD 0 x",
+        "PAD 0 127 1",
+    ] {
+        assert_eq!(parse_dev_ctl_line(bad), None, "bad pad: {bad}");
+    }
+
+    // 6. BACKLIGHT 0..=6 (1..=5 accepted, 0/6 rejected).
+    for level in 1..=5u8 {
+        assert_eq!(
+            parse_dev_ctl_line(&format!("backlight {level}")),
+            Some(DevCtlCommand::Backlight(level))
+        );
+    }
+    for bad in [
+        "BACKLIGHT",
+        "BACKLIGHT 0",
+        "BACKLIGHT 6",
+        "BACKLIGHT 255",
+        "BACKLIGHT -1",
+        "BACKLIGHT x",
+        "BACKLIGHT 1 2",
+    ] {
+        assert_eq!(parse_dev_ctl_line(bad), None, "bad backlight: {bad}");
+    }
+
+    // 7. BTN every token plus unknown, direct helper and mixed case.
+    let buttons = [
+        ("PLAY", DevCtlButton::Play),
+        ("STOP", DevCtlButton::Stop),
+        ("REC", DevCtlButton::Rec),
+        ("UNDO", DevCtlButton::Undo),
+        ("REDO", DevCtlButton::Redo),
+        ("BACK", DevCtlButton::Back),
+        ("CONTEXT", DevCtlButton::Context),
+        ("FX_PICKER", DevCtlButton::FxPicker),
+        ("POWER_SHEET", DevCtlButton::PowerSheet),
+        ("RACK_LAYER", DevCtlButton::RackLayer),
+        ("HOME_DUAL", DevCtlButton::HomeDual),
+    ];
+    for (token, button) in buttons {
+        assert_eq!(parse_dev_ctl_button(token), Some(button));
+        assert_eq!(
+            parse_dev_ctl_button(&token.to_ascii_lowercase()),
+            Some(button)
+        );
+        assert_eq!(
+            parse_dev_ctl_line(&format!("BTN {token}")),
+            Some(DevCtlCommand::Btn(button))
+        );
+        assert_eq!(
+            parse_dev_ctl_line(&format!("btn {}", token.to_ascii_lowercase())),
+            Some(DevCtlCommand::Btn(button))
+        );
+    }
+    assert_eq!(parse_dev_ctl_button("UNKNOWN"), None);
+    assert_eq!(parse_dev_ctl_button(""), None);
+    for bad in ["BTN", "BTN UNKNOWN", "BTN PLAY EXTRA", "BTN PLAY STOP"] {
+        assert_eq!(parse_dev_ctl_line(bad), None, "bad btn: {bad}");
+    }
+
+    // 8. SCREENSHOT jail: valid /tmp/*.png and rejected traversal/non-/tmp paths.
+    for ok in [
+        "/tmp/a.png",
+        "/tmp/sp16-capture.png",
+        "/tmp/frame_0123456789.png",
+        "/tmp/sp16.devctl.png",
+    ] {
+        assert!(is_dev_ctl_screenshot_path(ok));
+        assert_eq!(
+            parse_dev_ctl_line(&format!("SCREENSHOT {ok}")),
+            Some(DevCtlCommand::Screenshot(ok.to_owned()))
+        );
+        assert_eq!(
+            parse_dev_ctl_line(&format!("screenshot {ok}")),
+            Some(DevCtlCommand::Screenshot(ok.to_owned()))
+        );
+    }
+    for bad_path in [
+        "",
+        "/etc/passwd",
+        "/tmp/../etc/x.png",
+        "/tmp/./x.png",
+        "/tmp/nested/x.png",
+        "/tmp//x.png",
+        "/mnt/sp16/a.png",
+        "tmp/x.png",
+        "/tmp/x.jpg",
+        "/tmp/x.PNG",
+        "/tmp/.png",
+        "/tmp/a\\b.png",
+        "/tmp/x.png.tmp",
+        "/tmp/x\0.png",
+    ] {
+        assert!(
+            !is_dev_ctl_screenshot_path(bad_path),
+            "bad path: {bad_path:?}"
+        );
+    }
+    for bad in [
+        "SCREENSHOT",
+        "SCREENSHOT /etc/passwd",
+        "SCREENSHOT /tmp/../etc/x.png",
+        "SCREENSHOT /tmp/nested/x.png",
+        "SCREENSHOT /tmp/x.jpg",
+        "SCREENSHOT /tmp/x.png extra",
+    ] {
+        assert_eq!(parse_dev_ctl_line(bad), None, "bad screenshot: {bad}");
+    }
+
+    // 9. Blank/comment/malformed lines.
+    for bad in [
+        "",
+        "   ",
+        "\t",
+        "# comment",
+        "// comment",
+        "; comment",
+        "BOGUS",
+        "NAV",
+        "NAV UNKNOWN",
+        "NAV MIXER EXTRA",
+        "NAVX MIXER",
+        "TOUCHX 1 2",
+        "KNO 1 1",
+        "PADD 0",
+    ] {
+        assert_eq!(parse_dev_ctl_line(bad), None, "bad line: {bad}");
+    }
+
+    // 10. Executor: every parsed command string dispatches cleanly; invalid never dispatches.
+    let valid_commands = [
+        "NAV HOME",
+        "NAV TRACKVIEW",
+        "NAV MIXER",
+        "NAV FXBUSES",
+        "NAV SEQUENCER",
+        "NAV ARRANGER",
+        "NAV SAMPLING",
+        "NAV UTILITY",
+        "NAV SAMPLEBROWSER",
+        "NAV TOUCHCAL",
+        "TOUCH 0 0",
+        "TOUCH 400 240",
+        "TOUCH 799 479",
+        "TOUCH 65535 65535",
+        "KNOB 1 0",
+        "KNOB 2 1",
+        "KNOB 3 -1",
+        "KNOB 4 10",
+        "KNOB 5 -10",
+        "KNOB 6 32767",
+        "SEL -128",
+        "SEL 0",
+        "SEL 127",
+        "PAD 0",
+        "PAD 15 127",
+        "BACKLIGHT 1",
+        "BACKLIGHT 5",
+        "BTN PLAY",
+        "BTN STOP",
+        "BTN REC",
+        "BTN UNDO",
+        "BTN REDO",
+        "BTN BACK",
+        "BTN CONTEXT",
+        "BTN FX_PICKER",
+        "BTN POWER_SHEET",
+        "BTN RACK_LAYER",
+        "BTN HOME_DUAL",
+        "SCREENSHOT /tmp/sp16_dispatch_noop.png",
+    ];
+    for line in valid_commands {
+        let Some(command) = parse_dev_ctl_line(line) else {
+            panic!("expected command to parse: {line}");
+        };
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let effects = dispatch_dev_ctl_command(command.clone(), &mut model, &mut ui);
+        match command {
+            DevCtlCommand::Screenshot(_) => assert!(effects.is_empty()),
+            DevCtlCommand::Nav(screen) => {
+                assert_eq!(effects.len(), 1);
+                assert_eq!(model.active_screen(), screen);
+            }
+            DevCtlCommand::Touch { .. } => assert_eq!(effects.len(), 2),
+            DevCtlCommand::Backlight(_) => {
+                assert_eq!(effects.len(), 1);
+                assert!(effects[0].save_config);
+            }
+            DevCtlCommand::Btn(DevCtlButton::HomeDual) => assert_eq!(effects.len(), 2),
+            _ => assert_eq!(effects.len(), 1),
+        }
+    }
+    for line in [
+        "NAV UNKNOWN",
+        "TOUCH 1",
+        "KNOB 0 1",
+        "PAD 16",
+        "BACKLIGHT 0",
+        "BTN NOPE",
+        "SCREENSHOT /tmp/../x.png",
+    ] {
+        assert!(parse_dev_ctl_line(line).is_none());
+    }
+}
+
+#[test]
+fn dev_ctl_ack_and_atomic_png_write_error_paths() {
+    let dir = tmp_dir("dev_ctl_ack_png");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(std::fs::create_dir_all(&dir).is_ok());
+
+    // OK / PARTIAL / ERR ack classification + exact wire format.
+    let ack = dir.join("ack.txt");
+    let ack_str = ack.to_string_lossy().into_owned();
+    assert!(write_dev_ctl_ack(&ack_str, 2, 0, 0, ScreenId::Mixer, 7).is_ok());
+    assert_eq!(
+        std::fs::read_to_string(&ack).unwrap_or_default(),
+        "OK ok=2 bad=0 err=0 screen=Mixer frames=7\n"
+    );
+    assert!(write_dev_ctl_ack(&ack_str, 3, 1, 0, ScreenId::Home, 8).is_ok());
+    assert_eq!(
+        std::fs::read_to_string(&ack).unwrap_or_default(),
+        "PARTIAL ok=3 bad=1 err=0 screen=Home frames=8\n"
+    );
+    assert!(write_dev_ctl_ack(&ack_str, 1, 2, 1, ScreenId::Utility, 9).is_ok());
+    assert_eq!(
+        std::fs::read_to_string(&ack).unwrap_or_default(),
+        "ERR ok=1 bad=2 err=1 screen=Utility frames=9\n"
+    );
+    assert!(!Path::new(&format!("{ack_str}.tmp")).exists());
+
+    // Missing ack parent directory fails cleanly without creating a file.
+    let missing = dir.join("missing").join("ack.txt");
+    assert!(write_dev_ctl_ack(&missing.to_string_lossy(), 0, 0, 0, ScreenId::Home, 1).is_err());
+
+    // Atomic PNG writer: stale temp cleanup, overwrite, symlink/temp/commit failures.
+    let pid = std::process::id();
+    let base_path = format!("/tmp/sp16_ola_devctl_{pid}");
+    let png_path = format!("{base_path}.png");
+    let tmp_path = format!("{png_path}.tmp");
+    let _ = std::fs::remove_file(&png_path);
+    let _ = std::fs::remove_file(&tmp_path);
+    let _ = std::fs::remove_dir_all(&png_path);
+
+    // Stale regular temp file is removed before a fresh atomic write.
+    assert!(std::fs::write(&tmp_path, b"stale").is_ok());
+    assert!(write_dev_ctl_png_atomic(&png_path, b"\x89PNG\r\n\x1a\npayload").is_ok());
+    assert!(!Path::new(&tmp_path).exists());
+    assert_eq!(
+        std::fs::read(&png_path).unwrap_or_default(),
+        b"\x89PNG\r\n\x1a\npayload".to_vec()
+    );
+    // Overwrite an existing regular destination.
+    assert!(write_dev_ctl_png_atomic(&png_path, b"\x89PNG\r\n\x1a\nsecond").is_ok());
+    assert_eq!(
+        std::fs::read(&png_path).unwrap_or_default(),
+        b"\x89PNG\r\n\x1a\nsecond".to_vec()
+    );
+
+    // Rejected paths fail before opening any temp file.
+    for bad in [
+        "",
+        "/etc/x.png",
+        "/tmp/../x.png",
+        "/tmp/sub/x.png",
+        "/tmp/x.jpg",
+    ] {
+        assert!(write_dev_ctl_png_atomic(bad, b"data").is_err());
+    }
+
+    // Commit failure: destination is a directory -> tmp removed, Err returned.
+    let commit_dir = format!("{base_path}_commitdir.png");
+    let commit_tmp = format!("{commit_dir}.tmp");
+    let _ = std::fs::remove_file(&commit_tmp);
+    let _ = std::fs::remove_dir_all(&commit_dir);
+    assert!(std::fs::create_dir_all(&commit_dir).is_ok());
+    assert!(write_dev_ctl_png_atomic(&commit_dir, b"\x89PNG\r\n\x1a\nx").is_err());
+    assert!(!Path::new(&commit_tmp).exists());
+    let _ = std::fs::remove_dir_all(&commit_dir);
+
+    // Symlink destination and symlink temp are refused without touching targets.
+    #[cfg(unix)]
+    {
+        let victim = dir.join("victim.bin");
+        assert!(std::fs::write(&victim, b"untouched").is_ok());
+        let sym_dest = format!("{base_path}_symdest.png");
+        let _ = std::fs::remove_file(&sym_dest);
+        assert!(std::os::unix::fs::symlink(&victim, &sym_dest).is_ok());
+        assert!(write_dev_ctl_png_atomic(&sym_dest, b"data").is_err());
+        assert_eq!(
+            std::fs::read(&victim).unwrap_or_default(),
+            b"untouched".to_vec()
+        );
+        let _ = std::fs::remove_file(&sym_dest);
+
+        let sym_tmp_dest = format!("{base_path}_symtmp.png");
+        let sym_tmp = format!("{sym_tmp_dest}.tmp");
+        let _ = std::fs::remove_file(&sym_tmp_dest);
+        let _ = std::fs::remove_file(&sym_tmp);
+        assert!(std::os::unix::fs::symlink(&victim, &sym_tmp).is_ok());
+        assert!(write_dev_ctl_png_atomic(&sym_tmp_dest, b"data").is_err());
+        assert_eq!(
+            std::fs::read(&victim).unwrap_or_default(),
+            b"untouched".to_vec()
+        );
+        let _ = std::fs::remove_file(&sym_tmp);
+    }
+
+    let _ = std::fs::remove_file(&png_path);
+    let _ = std::fs::remove_file(&tmp_path);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn quantized_telemetry_key_idle_jitter_and_gating_matrix() {
+    let mut rt = RtTelemetry {
+        muted_zero_cost_mask: 0x1234,
+        active_voices: 0,
+        active_racks_mask: 0,
+        xrun_count: 7,
+        live_rec_active: true,
+        global_tick: SEQ_STEP_TICKS * 12,
+        dsp_load_pct: 42.9,
+        detected_input_bpm: Some(124.5),
+        focused_fx_visual: sp16_dsp::FxVisualSnapshot {
+            lfo_phase: 0.37,
+            comp_gr_db: 7.5,
+            ..RtTelemetry::default().focused_fx_visual
+        },
+        ..RtTelemetry::default()
+    };
+    rt.master_vu.peak_l = 0.8;
+    rt.master_vu.peak_r = 0.4;
+    rt.rack_vu[2].peak_l = 0.25;
+    rt.active_rack_track_vu[5].peak_r = 0.75;
+
+    let idle = QuantizedTelemetryKey::from_state(true, &rt, false, 51.2, 384, true);
+    assert!(idle.seen_rt_tel);
+    assert!(!idle.playing);
+    assert_eq!(idle.playhead_abs_step, 0);
+    assert_eq!(idle.dsp_load_pct, 40);
+    assert_eq!(idle.muted_zero_cost_mask, 0x1234);
+    assert_eq!(idle.active_voices, 0);
+    assert_eq!(idle.xrun_count, 7);
+    assert_eq!(idle.master_vu_l, 80);
+    assert_eq!(idle.master_vu_r, 40);
+    assert_eq!(idle.rack_vu[2], (25, 0));
+    assert_eq!(idle.track_vu[5], (0, 75));
+    assert_eq!(idle.temp_tenths_c, 510);
+    assert_eq!(idle.ram_used_mib, 384);
+    assert_eq!(idle.detected_input_bpm_x10, 1245);
+    assert!(idle.live_rec_active);
+    // Idle visualizer gating suppresses lfo/comp when stopped with zero voices.
+    assert_eq!(idle.lfo_phase_pct, 0);
+    assert_eq!(idle.comp_gr_pct, 0);
+    assert!(!idle.vu_all_zero());
+
+    // Thermal rounding jitter suppression and range clamps.
+    let key = |rt: &RtTelemetry, playing: bool, thermal: f32, bpm: bool| {
+        QuantizedTelemetryKey::from_state(true, rt, playing, thermal, 0, bpm)
+    };
+    assert_eq!(key(&rt, false, 51.2, false).temp_tenths_c, 510);
+    assert_eq!(key(&rt, false, 51.4, false).temp_tenths_c, 510);
+    assert_eq!(key(&rt, false, 51.6, false).temp_tenths_c, 520);
+    assert_eq!(key(&rt, false, -1.6, false).temp_tenths_c, -20);
+    assert_eq!(key(&rt, false, -300.0, false).temp_tenths_c, -1000);
+    assert_eq!(key(&rt, false, 300.0, false).temp_tenths_c, 2000);
+    assert_eq!(key(&rt, false, f32::NAN, false).temp_tenths_c, 0);
+    assert_eq!(key(&rt, false, f32::INFINITY, false).temp_tenths_c, 0);
+    assert_eq!(key(&rt, false, f32::NEG_INFINITY, false).temp_tenths_c, 0);
+
+    // DSP load bucket (idle 5% steps) vs fine-grained active/playing paths.
+    assert_eq!(key(&rt, false, 0.0, false).dsp_load_pct, 40);
+    rt.dsp_load_pct = 47.9;
+    assert_eq!(key(&rt, false, 0.0, false).dsp_load_pct, 45);
+    rt.dsp_load_pct = 4.99;
+    assert_eq!(key(&rt, false, 0.0, false).dsp_load_pct, 0);
+    rt.dsp_load_pct = 100.0;
+    assert_eq!(key(&rt, false, 0.0, false).dsp_load_pct, 100);
+    rt.dsp_load_pct = 142.0;
+    assert_eq!(key(&rt, false, 0.0, false).dsp_load_pct, 100);
+    rt.dsp_load_pct = -3.0;
+    assert_eq!(key(&rt, false, 0.0, false).dsp_load_pct, 0);
+    rt.dsp_load_pct = f32::NAN;
+    assert_eq!(key(&rt, false, 0.0, false).dsp_load_pct, 0);
+    rt.dsp_load_pct = f32::INFINITY;
+    assert_eq!(key(&rt, false, 0.0, false).dsp_load_pct, 0);
+    rt.dsp_load_pct = 42.9;
+    assert_eq!(key(&rt, true, 0.0, false).dsp_load_pct, 42);
+    rt.active_racks_mask = 1;
+    assert_eq!(key(&rt, false, 0.0, false).dsp_load_pct, 42);
+    rt.active_racks_mask = 0;
+    rt.active_voices = 1;
+    assert_eq!(key(&rt, false, 0.0, false).dsp_load_pct, 42);
+    rt.active_voices = 0;
+
+    // Playhead advances only while playing.
+    assert_eq!(key(&rt, true, 0.0, false).playhead_abs_step, 12);
+    assert_eq!(key(&rt, false, 0.0, false).playhead_abs_step, 0);
+
+    // Detected BPM gating, clamping, and non-finite fallbacks.
+    assert_eq!(key(&rt, false, 0.0, true).detected_input_bpm_x10, 1245);
+    assert_eq!(key(&rt, false, 0.0, false).detected_input_bpm_x10, 0);
+    rt.detected_input_bpm = Some(1234.5);
+    assert_eq!(key(&rt, false, 0.0, true).detected_input_bpm_x10, 9999);
+    rt.detected_input_bpm = Some(-10.0);
+    assert_eq!(key(&rt, false, 0.0, true).detected_input_bpm_x10, 0);
+    rt.detected_input_bpm = Some(f32::NAN);
+    assert_eq!(key(&rt, false, 0.0, true).detected_input_bpm_x10, 0);
+    rt.detected_input_bpm = Some(f32::INFINITY);
+    assert_eq!(key(&rt, false, 0.0, true).detected_input_bpm_x10, 0);
+    rt.detected_input_bpm = None;
+    assert_eq!(key(&rt, false, 0.0, true).detected_input_bpm_x10, 0);
+
+    // LFO/comp gating: active while playing OR while voices are active.
+    let playing = key(&rt, true, 0.0, false);
+    assert_eq!(playing.lfo_phase_pct, 37);
+    assert_eq!(playing.comp_gr_pct, 30);
+    rt.active_voices = 2;
+    let voiced = key(&rt, false, 0.0, false);
+    assert_eq!(voiced.lfo_phase_pct, 37);
+    assert_eq!(voiced.comp_gr_pct, 30);
+    rt.active_voices = 0;
+    rt.focused_fx_visual.lfo_phase = 1.5;
+    rt.focused_fx_visual.comp_gr_db = 30.0;
+    let clamped = key(&rt, true, 0.0, false);
+    assert_eq!(clamped.lfo_phase_pct, 100);
+    assert_eq!(clamped.comp_gr_pct, 96);
+    rt.focused_fx_visual.lfo_phase = -0.5;
+    rt.focused_fx_visual.comp_gr_db = -3.0;
+    let low = key(&rt, true, 0.0, false);
+    assert_eq!(low.lfo_phase_pct, 0);
+    assert_eq!(low.comp_gr_pct, 0);
+    rt.focused_fx_visual.lfo_phase = f32::NAN;
+    rt.focused_fx_visual.comp_gr_db = f32::INFINITY;
+    let nonfinite = key(&rt, true, 0.0, false);
+    assert_eq!(nonfinite.lfo_phase_pct, 0);
+    assert_eq!(nonfinite.comp_gr_pct, 0);
+    assert_ne!(idle, clamped);
+
+    // VU zero detection across master/rack/track channels.
+    let mut clear = RtTelemetry::default();
+    assert!(key(&clear, false, 0.0, false).vu_all_zero());
+    clear.master_vu.peak_l = 0.25;
+    assert!(!key(&clear, false, 0.0, false).vu_all_zero());
+    clear.master_vu.peak_l = 0.0;
+    clear.master_vu.peak_r = 0.25;
+    assert!(!key(&clear, false, 0.0, false).vu_all_zero());
+    clear.master_vu.peak_r = 0.0;
+    clear.rack_vu[7].peak_r = 0.25;
+    assert!(!key(&clear, false, 0.0, false).vu_all_zero());
+    clear.rack_vu[7].peak_r = 0.0;
+    clear.active_rack_track_vu[15].peak_l = 0.25;
+    assert!(!key(&clear, false, 0.0, false).vu_all_zero());
+
+    // peak_to_pct / db_to_unit_level boundary and non-finite branches.
+    assert_eq!(peak_to_pct(f32::NAN), 0);
+    assert_eq!(peak_to_pct(f32::INFINITY), 0);
+    assert_eq!(peak_to_pct(-0.5), 0);
+    assert_eq!(peak_to_pct(0.0), 0);
+    assert_eq!(peak_to_pct(0.5), 50);
+    assert_eq!(peak_to_pct(1.0), 100);
+    assert_eq!(peak_to_pct(2.5), 100);
+    assert_eq!(db_to_unit_level(f32::NAN), 0.0);
+    assert_eq!(db_to_unit_level(f32::INFINITY), 0.0);
+    assert_eq!(db_to_unit_level(-60.0), 0.0);
+    assert_eq!(db_to_unit_level(-61.0), 0.0);
+    assert!((db_to_unit_level(-30.0) - 0.5).abs() < 1e-6);
+    assert_eq!(db_to_unit_level(0.0), 1.0);
+    assert_eq!(db_to_unit_level(12.0), 1.0);
+}
+
+#[test]
+fn telemetry_aggregator_conversion_and_overlay_guards() {
+    let mut rt = RtTelemetry {
+        global_tick: SEQ_STEP_TICKS * 20,
+        dsp_load_pct: 42.9,
+        muted_zero_cost_mask: 0x0055,
+        detected_input_bpm: Some(128.0),
+        live_rec_active: true,
+        xrun_count: 3,
+        ..RtTelemetry::default()
+    };
+    rt.master_vu.peak_l = 0.8;
+    rt.master_vu.peak_r = 0.4;
+    rt.rack_vu[0].peak_l = 0.5;
+    rt.active_rack_track_vu[2].peak_r = 0.25;
+
+    let mut model = AppModel::new();
+    model.dispatch(Command::TogglePlay);
+    let mut agg = TelemetryAggregator::default();
+    assert!(agg.peak_holds_all_zero());
+    let ui = agg.build(&rt, &model);
+    assert_eq!(ui.master_vu, 80);
+    assert_eq!(ui.master_vu_r, 40);
+    assert_eq!(ui.master_peak_hold, 80);
+    assert_eq!(ui.rack_vu[0], 50);
+    assert_eq!(ui.rack_peak_hold[0], 50);
+    assert_eq!(ui.track_vu_r[2], 25);
+    assert_eq!(ui.track_peak_hold[2], 25);
+    assert_eq!(ui.muted_zero_cost_mask, 0x0055);
+    assert_eq!(ui.dsp_load_pct, 42);
+    assert_eq!(ui.playhead_step, 20);
+    assert_eq!(ui.bar, 2);
+    assert_eq!(ui.beat, 2);
+    assert_eq!(ui.step, 1);
+    assert_eq!(ui.ram_budget_mib, 832);
+    assert_eq!(ui.detected_input_bpm, Some(128.0));
+    assert!(!agg.peak_holds_all_zero());
+
+    // Peak holds decay by 2 per frame and never go negative.
+    rt.master_vu = sp16_audio::VuMeter::SILENT;
+    rt.rack_vu[0] = sp16_audio::VuMeter::SILENT;
+    rt.active_rack_track_vu[2] = sp16_audio::VuMeter::SILENT;
+    let decayed = agg.build(&rt, &model);
+    assert_eq!(decayed.master_peak_hold, 78);
+    assert_eq!(decayed.rack_peak_hold[0], 48);
+    assert_eq!(decayed.track_peak_hold[2], 23);
+    for _ in 0..40 {
+        let _ = agg.build(&rt, &model);
+    }
+    assert!(agg.peak_holds_all_zero());
+
+    // Detected input BPM is hidden when audio beat sync is disabled.
+    let mut ui_state = UiState::new();
+    let _ = update_ui(&mut model, &mut ui_state, UiMsg::ToggleAudioBeatSync);
+    let hidden = agg.build(&rt, &model);
+    assert_eq!(hidden.detected_input_bpm, None);
+
+    // Bar readout clamps to 999 on very large tick positions.
+    let mut far = RtTelemetry {
+        global_tick: SEQ_STEP_TICKS * 16 * 1500,
+        ..RtTelemetry::default()
+    };
+    far.master_vu.peak_l = f32::NAN;
+    let clamped = agg.build(&far, &model);
+    assert_eq!(clamped.bar, 999);
+    assert_eq!(clamped.master_vu, 0);
+
+    // rt_to_ui_telemetry finite and non-finite visualizer/telemetry branches.
+    let mut conv = RtTelemetry {
+        dsp_load_pct: 55.5,
+        muted_zero_cost_mask: 0x00AA,
+        ..RtTelemetry::default()
+    };
+    conv.last_eq_spectrum[3] = 0.75;
+    conv.master_vu.peak_l = 0.9;
+    conv.focused_fx_visual.comp_in_db = 0.0;
+    conv.focused_fx_visual.comp_out_db = -30.0;
+    conv.focused_fx_visual.comp_gr_db = 6.0;
+    conv.focused_fx_visual.lfo_phase = 0.5;
+    conv.focused_fx_visual.stereo_correlation = -0.5;
+    let finite_ui = rt_to_ui_telemetry(&conv);
+    assert_eq!(finite_ui.dsp_load_pct, 55);
+    assert_eq!(finite_ui.muted_zero_cost_mask, 0x00AA);
+    assert_eq!(finite_ui.master_vu, 90);
+    assert_eq!(finite_ui.eq_spectrum[3], 0.75);
+    assert!((finite_ui.fx_visual.input_level - 1.0).abs() < 1e-6);
+    assert!((finite_ui.fx_visual.output_level - 0.5).abs() < 1e-6);
+    assert!((finite_ui.fx_visual.gain_reduction_db - 6.0).abs() < 1e-6);
+    assert!((finite_ui.fx_visual.lfo_phase_01 - 0.5).abs() < 1e-6);
+    assert!((finite_ui.fx_visual.stereo_corr + 0.5).abs() < 1e-6);
+    assert!((finite_ui.fx_visual.sidechain_env - 0.25).abs() < 1e-6);
+
+    conv.dsp_load_pct = f32::NAN;
+    conv.focused_fx_visual.comp_in_db = f32::NAN;
+    conv.focused_fx_visual.comp_out_db = f32::NEG_INFINITY;
+    conv.focused_fx_visual.comp_gr_db = f32::NAN;
+    conv.focused_fx_visual.lfo_phase = f32::INFINITY;
+    conv.focused_fx_visual.stereo_correlation = f32::NAN;
+    let fallback_ui = rt_to_ui_telemetry(&conv);
+    assert_eq!(fallback_ui.dsp_load_pct, 0);
+    assert_eq!(fallback_ui.fx_visual.input_level, 0.0);
+    assert_eq!(fallback_ui.fx_visual.output_level, 0.0);
+    assert_eq!(fallback_ui.fx_visual.gain_reduction_db, 0.0);
+    assert_eq!(fallback_ui.fx_visual.lfo_phase_01, 0.0);
+    assert!((fallback_ui.fx_visual.stereo_corr - 0.85).abs() < 1e-6);
+    assert_eq!(fallback_ui.fx_visual.sidechain_env, 0.0);
+
+    // ui_has_active_overlay covers every overlay source independently.
+    let mut ui = UiState::new();
+    assert!(!ui_has_active_overlay(&ui));
+    ui.progress_modal = Some(("Saving".to_owned(), 50));
+    assert!(ui_has_active_overlay(&ui));
+    ui.progress_modal = None;
+    ui.confirm_dialog = Some(sp16_ui::ConfirmDialogKind::DeleteTrack);
+    assert!(ui_has_active_overlay(&ui));
+    ui.confirm_dialog = None;
+    ui.toast_message = Some("Toast".to_owned());
+    assert!(ui_has_active_overlay(&ui));
+    ui.toast_message = None;
+    ui.keyboard.open = true;
+    assert!(ui_has_active_overlay(&ui));
+    ui.keyboard.open = false;
+    ui.active_drag = Some(sp16_ui::ActiveDrag {
+        rect: RectI16::FULL_SCREEN,
+        kind: sp16_ui::DragKind::TouchStripBar,
+        last_y: 0,
+        down_y: 0,
+    });
+    assert!(ui_has_active_overlay(&ui));
+    ui.active_drag = None;
+    ui.clap_gui = Some(sp16_ui::ClapGuiFrame {
+        target: FxSlotTarget::default(),
+        width: 1,
+        height: 1,
+        pixels: vec![],
+    });
+    assert!(ui_has_active_overlay(&ui));
+
+    // commit_rt_pattern_launches_into_model no-op and guard branches.
+    let mut model = AppModel::new();
+    let mut last_seen = 0u32;
+    let tel = RtTelemetry::default();
+    assert!(!commit_rt_pattern_launches_into_model(
+        &mut model,
+        0,
+        &tel,
+        &mut last_seen
+    ));
+    let tel = RtTelemetry {
+        pattern_launches_committed: 2,
+        ..RtTelemetry::default()
+    };
+    assert!(!commit_rt_pattern_launches_into_model(
+        &mut model,
+        0,
+        &tel,
+        &mut last_seen
+    ));
+    assert_eq!(last_seen, 2);
+    model.dispatch(Command::QueuePattern {
+        rack: RackId::ZERO,
+        pattern: 4,
+    });
+    assert!(!commit_rt_pattern_launches_into_model(
+        &mut model,
+        0,
+        &tel,
+        &mut last_seen
+    ));
+    let crossed = RtTelemetry {
+        pattern_launches_committed: 2,
+        global_tick: (PPQ_PER_QUARTER as u64) * 4,
+        ..RtTelemetry::default()
+    };
+    assert!(commit_rt_pattern_launches_into_model(
+        &mut model,
+        0,
+        &crossed,
+        &mut last_seen
+    ));
+    assert_eq!(model.rack(RackId::ZERO).active_pattern, 4);
+}
+
+#[test]
+fn misc_helpers_config_parsing_and_error_recovery() {
+    // hal_statvfs_hook error mapping and success path.
+    let forbidden = hal_statvfs_hook(Path::new("/dev/mtd0"));
+    assert!(matches!(forbidden, Err(BundleError::ForbiddenPath)));
+    let unsupported = hal_statvfs_hook(Path::new(""));
+    assert!(matches!(
+        unsupported,
+        Err(BundleError::Io(ErrorKind::Unsupported))
+    ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bad = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/\xFF"));
+        let non_utf8 = hal_statvfs_hook(&bad);
+        assert!(matches!(non_utf8, Err(BundleError::InvalidPath)));
+    }
+    let temp = std::env::temp_dir();
+    let stats = hal_statvfs_hook(&temp);
+    assert!(stats.is_ok());
+    if let Ok(avail) = stats {
+        assert!(avail > 0);
+    }
+
+    // Timestamp, micro-timing converter, tap tempo, project stem/path guards.
+    assert!(current_unix_ms() > 1_000_000_000_000);
+    assert_eq!(model_micro_offset_to_ticks(-128), -120);
+    assert_eq!(model_micro_offset_to_ticks(-24), -120);
+    assert_eq!(model_micro_offset_to_ticks(-23), -115);
+    assert_eq!(model_micro_offset_to_ticks(0), 0);
+    assert_eq!(model_micro_offset_to_ticks(23), 115);
+    assert_eq!(model_micro_offset_to_ticks(24), 119);
+    assert_eq!(model_micro_offset_to_ticks(127), 119);
+
+    assert_eq!(tap_tempo_bpm_x100(0), None);
+    assert_eq!(tap_tempo_bpm_x100(199), None);
+    assert_eq!(tap_tempo_bpm_x100(200), Some(30_000));
+    assert_eq!(tap_tempo_bpm_x100(500), Some(12_000));
+    assert_eq!(tap_tempo_bpm_x100(2_000), Some(3_000));
+    assert_eq!(tap_tempo_bpm_x100(2_001), None);
+
+    for bad in ["", "   ", "a/b", "a\\b", "/abs", ".", "..", "a\0b", "!!!"] {
+        assert_eq!(sanitize_project_stem(bad), None, "bad stem: {bad:?}");
+    }
+    assert_eq!(
+        sanitize_project_stem("  My Song!!  "),
+        Some("MySong".to_owned())
+    );
+    assert_eq!(
+        sanitize_project_stem("safe_name-01"),
+        Some("safe_name-01".to_owned())
+    );
+    let long = "a".repeat(80);
+    assert_eq!(sanitize_project_stem(&long), Some("a".repeat(48)));
+
+    let root_base = tmp_dir("project_parent_guard");
+    let root = root_base.join("root");
+    let sub = root.join("sub");
+    let outside = root_base.join("outside");
+    assert!(std::fs::create_dir_all(&sub).is_ok());
+    assert!(std::fs::create_dir_all(&outside).is_ok());
+    assert!(project_parent_within_root(
+        &root.join("child.sixteen"),
+        &root
+    ));
+    assert!(project_parent_within_root(&sub.join("new.sixteen"), &root));
+    assert!(!project_parent_within_root(
+        &outside.join("x.sixteen"),
+        &root
+    ));
+    assert!(!project_parent_within_root(
+        &root.join("missing").join("x"),
+        &root
+    ));
+    assert!(!project_parent_within_root(
+        &root.join("child"),
+        &root_base.join("absent")
+    ));
+    assert!(!project_parent_within_root(
+        Path::new("relative.sixteen"),
+        &root
+    ));
+    assert!(!project_parent_within_root(Path::new("/"), &root));
+    let _ = std::fs::remove_dir_all(&root_base);
+
+    // Host /proc and /sys helpers plus MIDI domain classification.
+    assert!(read_self_rss_mib().is_some_and(|mib| mib < 1_048_576));
+    let carrier = read_eth0_carrier();
+    if let Ok(raw) = fs::read_to_string("/sys/class/net/eth0/carrier") {
+        assert_eq!(carrier, raw.trim() == "1");
+    } else {
+        assert!(!carrier);
+    }
+    assert!(rawmidi_disconnect_error(&std::io::Error::new(
+        ErrorKind::BrokenPipe,
+        "gone"
+    )));
+    for code in [19, 5, 108] {
+        assert!(rawmidi_disconnect_error(
+            &std::io::Error::from_raw_os_error(code)
+        ));
+    }
+    assert!(!rawmidi_disconnect_error(
+        &std::io::Error::from_raw_os_error(11)
+    ));
+    assert!(!rawmidi_disconnect_error(&std::io::Error::new(
+        ErrorKind::WouldBlock,
+        "again"
+    )));
+    assert_eq!(
+        rawmidi_port_domain(Path::new("/")),
+        sp16_core::midi::MidiPortDomain::UsbHost
+    );
+    assert_eq!(
+        rawmidi_port_domain(Path::new("/dev/snd/notmidi")),
+        sp16_core::midi::MidiPortDomain::UsbHost
+    );
+    assert_eq!(
+        rawmidi_port_domain(Path::new("/dev/snd/midiC99D0")),
+        sp16_core::midi::MidiPortDomain::UsbHost
+    );
+
+    // rescan_rawmidi_ports removes stale handles not present under /dev/snd.
+    let scan_base = tmp_dir("midi_scan");
+    let fake_path = scan_base.join("midiC99D0");
+    if let Ok(file) = File::create(&fake_path) {
+        let mut ports = vec![MidiPortHandle {
+            path: fake_path.clone(),
+            is_usb: true,
+            domain: sp16_core::midi::MidiPortDomain::UsbHost,
+            file,
+            writable: false,
+            dead: false,
+        }];
+        rescan_rawmidi_ports(&mut ports);
+        assert!(!ports.iter().any(|h| h.path == fake_path));
+    }
+    let _ = std::fs::remove_dir_all(&scan_base);
+
+    // Preset directory helpers and refresh/load error/success paths.
+    let base = tmp_dir("preset_helpers_extra");
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(
+        fx_presets_dir(&base, "7").to_string_lossy(),
+        base.join("presets").join("fx").join("7").to_string_lossy()
+    );
+    assert_eq!(
+        clap_presets_dir(&base, "org.x").to_string_lossy(),
+        base.join("presets")
+            .join("clap")
+            .join("org.x")
+            .to_string_lossy()
+    );
+    let mut model = AppModel::new();
+    let mut ui = UiState::new();
+    refresh_fx_presets(&mut model, &base, "999");
+    let missing = load_and_apply_fx_preset(
+        &base,
+        &mut model,
+        "999",
+        "missing.preset",
+        FxSlotTarget::default(),
+    );
+    assert!(missing.is_err());
+
+    let target = focused_track_fx_target(&model);
+    model.dispatch(Command::AssignFxSlot {
+        target,
+        descriptor: FxDescriptorId::STOCK_FILTER,
+    });
+    model.dispatch(Command::SetFxSlotParam {
+        target,
+        param_idx: 0,
+        value: 0.4,
+    });
+    finish_live_preset_save(&base, &mut model, &mut ui, target);
+    assert_eq!(ui.toast_message.as_deref(), Some("PRESET SAVED: INIT"));
+    assert_eq!(model.fx_presets().len(), 1);
+    ui.preset_selected_idx = 1;
+    model.dispatch(Command::SetFxSlotParam {
+        target,
+        param_idx: 0,
+        value: 0.9,
+    });
+    finish_live_preset_save(&base, &mut model, &mut ui, target);
+    assert_eq!(ui.toast_message.as_deref(), Some("PRESET SAVED: INIT"));
+    ui.preset_selected_idx = 99;
+    finish_live_preset_save(&base, &mut model, &mut ui, target);
+    assert_eq!(
+        ui.toast_message.as_deref(),
+        Some("PRESET SAVED: USER PRESET")
+    );
+
+    // CLAP slot `finish_live_preset_save` carries opaque state.
+    let clap_target = FxSlotTarget::Track {
+        rack: RackId::ZERO,
+        track: TrackId::from_const(1),
+        slot: 0,
+    };
+    model.dispatch(Command::SetClapSlotOpaqueState {
+        target: clap_target,
+        plugin_id: "org.sp16live.cover.fx".to_owned(),
+        state: vec![1, 2, 3, 4],
+        missing: false,
+    });
+    ui.preset_selected_idx = 0;
+    finish_live_preset_save(&base, &mut model, &mut ui, clap_target);
+    assert_eq!(ui.toast_message.as_deref(), Some("PRESET SAVED: INIT"));
+
+    // Invalid target (out of range) returns silently for both save helpers.
+    ui.toast_message = None;
+    let invalid_target = FxSlotTarget::Master { slot: 99 };
+    finish_live_preset_save(&base, &mut model, &mut ui, invalid_target);
+    finish_live_preset_save_as(&base, &mut model, &mut ui, invalid_target, "Nope");
+    assert!(ui.toast_message.is_none());
+
+    // Save failure path: presets path is a regular file.
+    let bad_base = base.join("bad_save_base");
+    assert!(std::fs::create_dir_all(&bad_base).is_ok());
+    assert!(std::fs::write(bad_base.join("presets"), b"block").is_ok());
+    finish_live_preset_save(&bad_base, &mut model, &mut ui, target);
+    assert_eq!(ui.toast_message.as_deref(), Some("PRESET SAVE FAILED"));
+    assert_eq!(ui.toast_kind, 3);
+
+    // Delete clamps out-of-range preset selection index back into range.
+    let entry = model.fx_presets().first().cloned();
+    ui.preset_selected_idx = 99;
+    finish_live_preset_delete(&base, &mut model, &mut ui, entry);
+    assert!(ui
+        .toast_message
+        .as_deref()
+        .is_some_and(|t| t.starts_with("PRESET DELETED:")));
+    assert!(ui.preset_selected_idx <= model.fx_presets().len());
+    finish_live_preset_delete(&base, &mut model, &mut ui, None);
+    finish_live_preset_load(&base, &mut model, &mut ui, target, None);
+    finish_live_preset_rename(&base, &mut model, &mut ui, None, "Ignored");
+    let _ = std::fs::remove_dir_all(&base);
+
+    // Shutdown HardMute assertion atomically mutates shared LampFrame.
+    let lamp = Mutex::new(LampFrame::new());
+    assert_shutdown_hard_mute(&lamp);
+    let Ok(guard) = lamp.lock() else {
+        panic!("lamp mutex poisoned");
+    };
+    assert!(guard.hard_mute);
+}
+
+#[test]
+fn storage_lease_sync_error_and_recovery_branches() {
+    let mount = "/tmp/sp16_fake_mount";
+
+    // 1. LiveMounted -> Quiescing sync_all failure faults the lease.
+    let mut model = AppModel::new();
+    model.dispatch(Command::StorageLeaseBegin);
+    let mut live = StorageLease::new();
+    let mut backend = fake_backend(true, true);
+    backend.sync_ok = false;
+    sync_storage_lease_phase(&model, mount, &mut live, &mut backend);
+    assert_eq!(live.phase(), StorageLeasePhase::Faulted);
+    assert!(live
+        .fault_reason()
+        .is_some_and(|r| r.contains("sync_all failed")));
+
+    // 2. Quiescing -> Synced remount_readonly failure faults the lease.
+    let mut model = AppModel::new();
+    model.dispatch(Command::StorageLeaseBegin);
+    model.dispatch(Command::StorageLeaseAdvance);
+    let mut live = StorageLease::new();
+    let _ = live.begin_quiesce();
+    let mut backend = fake_backend(true, false);
+    backend.remount_ro_ok = false;
+    sync_storage_lease_phase(&model, mount, &mut live, &mut backend);
+    assert_eq!(live.phase(), StorageLeasePhase::Faulted);
+    assert!(live
+        .fault_reason()
+        .is_some_and(|r| r.contains("remount_readonly failed")));
+
+    // 3. Synced -> Unmounted unmount failure faults the lease.
+    let mut model = AppModel::new();
+    for _ in 0..3 {
+        model.dispatch(Command::StorageLeaseAdvance);
+    }
+    let mut live = StorageLease::new();
+    let _ = live.begin_quiesce();
+    let _ = live.mark_synced();
+    let mut backend = fake_backend(true, false);
+    backend.unmount_ok = false;
+    sync_storage_lease_phase(&model, mount, &mut live, &mut backend);
+    assert_eq!(live.phase(), StorageLeasePhase::Faulted);
+    assert!(live
+        .fault_reason()
+        .is_some_and(|r| r.contains("unmount failed")));
+
+    // 4. Unmounted -> UsbExported bind_usb_lun failure faults the lease.
+    let mut model = AppModel::new();
+    for _ in 0..4 {
+        model.dispatch(Command::StorageLeaseAdvance);
+    }
+    let mut live = StorageLease::new();
+    let _ = live.begin_quiesce();
+    let _ = live.mark_synced();
+    let _ = live.unmount(StorageUnmountFlags::clean());
+    let mut backend = fake_backend(true, false);
+    backend.bind_ok = false;
+    sync_storage_lease_phase(&model, mount, &mut live, &mut backend);
+    assert_eq!(live.phase(), StorageLeasePhase::Faulted);
+    assert!(live
+        .fault_reason()
+        .is_some_and(|r| r.contains("bind_usb_lun failed")));
+
+    // 5. UsbExported/Unmounted -> Reclaiming unbind_usb_lun failure faults the lease.
+    let mut model = AppModel::new();
+    for _ in 0..5 {
+        model.dispatch(Command::StorageLeaseAdvance);
+    }
+    let mut live = StorageLease::new();
+    let _ = live.begin_quiesce();
+    let _ = live.mark_synced();
+    let _ = live.unmount(StorageUnmountFlags::clean());
+    let mut backend = fake_backend(true, false);
+    backend.disable_ok = false;
+    sync_storage_lease_phase(&model, mount, &mut live, &mut backend);
+    assert_eq!(live.phase(), StorageLeasePhase::Faulted);
+    assert!(live
+        .fault_reason()
+        .is_some_and(|r| r.contains("unbind_usb_lun failed")));
+
+    // 6. Direct reclaim failure on remount_readwrite faults the lease.
+    let model = AppModel::new();
+    let mut live = StorageLease::new();
+    let _ = live.begin_quiesce();
+    let _ = live.mark_synced();
+    let _ = live.unmount(StorageUnmountFlags::clean());
+    let mut backend = fake_backend(true, false);
+    backend.remount_rw_ok = false;
+    sync_storage_lease_phase(&model, mount, &mut live, &mut backend);
+    assert_eq!(live.phase(), StorageLeasePhase::Faulted);
+    assert!(live
+        .fault_reason()
+        .is_some_and(|r| r.contains("remount_readwrite failed")));
+
+    // 7. Cancel-quiesce and fault-recovery ignore remount failure and still recover.
+    let model = AppModel::new();
+    let mut live = StorageLease::new();
+    let _ = live.begin_quiesce();
+    let mut backend = fake_backend(true, false);
+    backend.remount_rw_ok = false;
+    sync_storage_lease_phase(&model, mount, &mut live, &mut backend);
+    assert_eq!(live.phase(), StorageLeasePhase::LiveMounted);
+
+    let mut live = StorageLease::new();
+    live.fail_closed("boom");
+    sync_storage_lease_phase(&model, mount, &mut live, &mut backend);
+    assert_eq!(live.phase(), StorageLeasePhase::LiveMounted);
+    assert!(live.fault_reason().is_none());
+
+    // 8. Direct LiveMounted -> Unmounted safe eject failure path (sync error).
+    let mut model = AppModel::new();
+    for _ in 0..3 {
+        model.dispatch(Command::StorageLeaseAdvance);
+    }
+    let mut live = StorageLease::new();
+    let mut backend = fake_backend(true, true);
+    backend.sync_ok = false;
+    sync_storage_lease_phase(&model, mount, &mut live, &mut backend);
+    assert_eq!(live.phase(), StorageLeasePhase::Faulted);
+
+    // 9. LiveMounted -> UsbExported direct export with backend bind failure.
+    let mut model = AppModel::new();
+    for _ in 0..4 {
+        model.dispatch(Command::StorageLeaseAdvance);
+    }
+    let mut live = StorageLease::new();
+    let mut backend = fake_backend(true, true);
+    backend.bind_ok = false;
+    sync_storage_lease_phase(&model, mount, &mut live, &mut backend);
+    assert_eq!(live.phase(), StorageLeasePhase::Faulted);
+    assert!(live
+        .fault_reason()
+        .is_some_and(|r| r.contains("bind_usb_lun failed")));
+
+    // 10. Equal phases short-circuit with zero backend calls.
+    let model = AppModel::new();
+    let mut live = StorageLease::new();
+    let mut backend = fake_backend(true, false);
+    sync_storage_lease_phase(&model, mount, &mut live, &mut backend);
+    assert_eq!(backend.sync_calls + backend.ro_calls + backend.rw_calls, 0);
+    assert_eq!(live.phase(), StorageLeasePhase::LiveMounted);
+}
+
+#[test]
+fn panel_config_cues_gesture_pad_and_midi_dispatch_branches() {
+    // SharedPanelConfig from_model / update / midi_config / rename context.
+    let mut model = AppModel::new();
+    model.dispatch(Command::TrackSendA {
+        rack: RackId::ZERO,
+        track: TrackId::from_const(1),
+        send_a: 0.3,
+    });
+    model.dispatch(Command::TrackSendB {
+        rack: RackId::ZERO,
+        track: TrackId::from_const(1),
+        send_b: 0.7,
+    });
+    let panel_cfg = SharedPanelConfig::from_model(&model);
+    let sends = snapshot_track_sends(&model);
+    assert_eq!(
+        paired_track_sends(&sends, RackId::ZERO, TrackId::from_const(1)),
+        (0.3, 0.7)
+    );
+    assert_eq!(panel_cfg.midi_config(), *model.midi());
+    panel_cfg.update(&model, 9, true);
+    assert_eq!(panel_cfg.seq_page.load(Ordering::Relaxed), 3);
+    assert!(panel_cfg.live_rec_armed.load(Ordering::Relaxed));
+    panel_cfg.set_rename_or_color_context(true);
+    assert!(panel_cfg.rename_or_color_ctx.load(Ordering::Relaxed));
+    panel_cfg.set_rename_or_color_context(false);
+    assert!(!panel_cfg.rename_or_color_ctx.load(Ordering::Relaxed));
+    panel_cfg.midi_flags.store(0xFF, Ordering::Relaxed);
+    let all_on = panel_cfg.midi_config();
+    assert!(
+        all_on.din_in
+            && all_on.din_out
+            && all_on.usb_b_in
+            && all_on.usb_b_out
+            && all_on.clock_tx
+            && all_on.clock_rx
+            && all_on.transport_rx
+            && all_on.transport_tx
+    );
+    panel_cfg.midi_flags.store(0x00, Ordering::Relaxed);
+    let all_off = panel_cfg.midi_config();
+    assert!(
+        !all_off.din_in
+            && !all_off.din_out
+            && !all_off.usb_b_in
+            && !all_off.usb_b_out
+            && !all_off.clock_tx
+            && !all_off.clock_rx
+            && !all_off.transport_rx
+            && !all_off.transport_tx
+    );
+
+    // SharedPanelCues CRC counter, pad masking, clamping, and drained reads.
+    let cues = SharedPanelCues::new();
+    assert_eq!(cues.take_pad_hit(0), None);
+    assert_eq!(cues.take_pad_hit(99), None);
+    cues.record_panel_crc_error();
+    cues.record_panel_crc_error();
+    assert_eq!(cues.panel_crc_errors.load(Ordering::Relaxed), 2);
+    cues.record_pad_hit(3, 80);
+    assert_eq!(cues.take_pad_hit(3), Some(80));
+    assert_eq!(cues.take_pad_hit(3), None);
+    cues.record_pad_hit(19, 200);
+    assert_eq!(cues.take_pad_hit(3), Some(127));
+    cues.record_pad_hit(4, 0);
+    assert_eq!(cues.take_pad_hit(4), Some(0));
+
+    // parse_panel_rx_pots clamps raw ADC > 1023 to full scale before inversion.
+    let mut rx = [0u8; PANEL_FRAME_LEN];
+    rx[0x26..=0x27].copy_from_slice(&0xFFFFu16.to_be_bytes());
+    rx[0x28..=0x29].copy_from_slice(&0xFFFFu16.to_be_bytes());
+    rx[0x2A..=0x2B].copy_from_slice(&0xFFFFu16.to_be_bytes());
+    let Some(pots) = parse_panel_rx_pots(&rx) else {
+        panic!("expected pot readings");
+    };
+    assert_eq!(pots.dsf_drive_raw, 0);
+    assert_eq!(pots.main_volume_raw, 1023);
+    assert_eq!(pots.dsf_hp_cutoff_raw, 0);
+
+    // dispatch_panel_gesture LongPress fallback no-op and SelectorPush suppression.
+    let router = InputRouter::new();
+    let (ui_tx, ui_rx) = mpsc::sync_channel::<Core2Event>(16);
+    dispatch_panel_gesture(
+        PanelGestureEvent::LongPress(ControlId::PowerKey),
+        &router,
+        modifier::NONE,
+        PadMode::TrackTrigger,
+        false,
+        0,
+        RackId::ZERO,
+        &ui_tx,
+    );
+    assert!(ui_rx.try_recv().is_err());
+    dispatch_panel_gesture(
+        PanelGestureEvent::Tap(ControlId::SelectorPush),
+        &router,
+        modifier::SHIFT,
+        PadMode::TrackTrigger,
+        true,
+        0,
+        RackId::ZERO,
+        &ui_tx,
+    );
+    assert!(matches!(
+        ui_rx.try_recv(),
+        Ok(Core2Event::Ui(UiMsg::Surface(
+            sp16_core::SurfaceAction::OpenContextActionSheet
+        )))
+    ));
+    dispatch_panel_gesture(
+        PanelGestureEvent::Tap(ControlId::HomeBtn),
+        &router,
+        modifier::NONE,
+        PadMode::TrackTrigger,
+        false,
+        0,
+        RackId::ZERO,
+        &ui_tx,
+    );
+    assert!(matches!(
+        ui_rx.try_recv(),
+        Ok(Core2Event::Ui(UiMsg::Surface(
+            sp16_core::SurfaceAction::OpenScreen(ScreenId::Home)
+        )))
+    ));
+
+    // dispatch_pad_aftertouch_or_noteoff remaining branches.
+    let cmd_ring = RtRing::<RtCommand, 128>::new();
+    let rack = RackId::clamped(2);
+    let selected = TrackId::clamped(5);
+    // Aftertouch suppressed in rack layer view.
+    dispatch_pad_aftertouch_or_noteoff(
+        PadEvent::Aftertouch {
+            pad: 3,
+            pressure: 100,
+        },
+        rack,
+        selected,
+        PadMode::TrackTrigger,
+        true,
+        false,
+        false,
+        &cmd_ring,
+    );
+    assert!(cmd_ring.try_pop().is_none());
+    // Aftertouch in non-TrackTrigger mode targets selected track and clamps >127.
+    dispatch_pad_aftertouch_or_noteoff(
+        PadEvent::Aftertouch {
+            pad: 3,
+            pressure: 255,
+        },
+        rack,
+        selected,
+        PadMode::Chromatic,
+        false,
+        false,
+        false,
+        &cmd_ring,
+    );
+    assert!(matches!(
+        cmd_ring.try_pop(),
+        Some(RtCommand::SetTrackModSources { track, inputs, .. })
+            if track == selected && (inputs.macro1 - 1.0).abs() < 1e-6
+    ));
+    assert!(matches!(
+        cmd_ring.try_pop(),
+        Some(RtCommand::SetTrackAftertouch { track, pressure, .. })
+            if track == selected && (pressure - 1.0).abs() < 1e-6
+    ));
+    // NoteOff TrackTrigger releases the pad's own track; Slice releases selected.
+    dispatch_pad_aftertouch_or_noteoff(
+        PadEvent::NoteOff { pad: 7 },
+        rack,
+        selected,
+        PadMode::TrackTrigger,
+        false,
+        false,
+        false,
+        &cmd_ring,
+    );
+    assert!(matches!(
+        cmd_ring.try_pop(),
+        Some(RtCommand::ReleaseTrack { track, .. }) if track == TrackId::clamped(7)
+    ));
+    dispatch_pad_aftertouch_or_noteoff(
+        PadEvent::NoteOff { pad: 7 },
+        rack,
+        selected,
+        PadMode::Slice,
+        false,
+        false,
+        false,
+        &cmd_ring,
+    );
+    assert!(matches!(
+        cmd_ring.try_pop(),
+        Some(RtCommand::ReleaseTrack { track, .. }) if track == selected
+    ));
+    // rack_layer_view and pads_silent suppress NoteOff; NoteOn is a no-op.
+    for (rack_layer, silent, event) in [
+        (true, false, PadEvent::NoteOff { pad: 1 }),
+        (false, true, PadEvent::NoteOff { pad: 1 }),
+        (
+            false,
+            false,
+            PadEvent::NoteOn {
+                pad: 1,
+                velocity: 90,
+            },
+        ),
+    ] {
+        dispatch_pad_aftertouch_or_noteoff(
+            event,
+            rack,
+            selected,
+            PadMode::TrackTrigger,
+            rack_layer,
+            false,
+            silent,
+            &cmd_ring,
+        );
+        assert!(cmd_ring.try_pop().is_none());
+    }
+
+    // Touch strip target non-finite sanitization and paired-send preservation.
+    let mut target = sp16_model::TouchStripTarget {
+        enabled: true,
+        dest: LfoDest::Pitch,
+        rack,
+        track: selected,
+        min: f32::NAN,
+        max: f32::INFINITY,
+        label: String::new(),
+    };
+    assert!(matches!(
+        touch_strip_target_command(&target, f32::NAN, (0.1, 0.2)),
+        Some(RtCommand::SetTrackPitch { semitones, fine_cents, .. })
+            if semitones.abs() < 1e-4 && fine_cents == 0.0
+    ));
+    target.dest = LfoDest::SendA;
+    target.min = 0.0;
+    target.max = 1.0;
+    assert!(matches!(
+        touch_strip_target_command(&target, 0.7, (0.1, 0.2)),
+        Some(RtCommand::SetTrackSends { send_a, send_b, .. })
+            if (send_a - 0.7).abs() < 1e-6 && (send_b - 0.2).abs() < 1e-6
+    ));
+    target.dest = LfoDest::SendB;
+    assert!(matches!(
+        touch_strip_target_command(&target, 0.7, (0.1, 0.2)),
+        Some(RtCommand::SetTrackSends { send_a, send_b, .. })
+            if (send_a - 0.1).abs() < 1e-6 && (send_b - 0.7).abs() < 1e-6
+    ));
+    target.dest = LfoDest::Volume;
+    target.min = 0.2;
+    target.max = 0.8;
+    assert!(matches!(
+        touch_strip_target_command(&target, 0.5, (0.1, 0.2)),
+        Some(RtCommand::SetTrackGain { gain, .. }) if (gain - 0.5).abs() < 1e-6
+    ));
+
+    // dispatch_ui_touch_strip User2 mode emits enabled target commands.
+    let ts_model = AppModel::new();
+    let ring = RtRing::<RtCommand, 256>::new();
+    let mut ts = ts_model.touch_strip().clone();
+    ts.mode = TouchStripMode::User2;
+    ts.position = 0.6;
+    ts.user_targets[0] = sp16_model::TouchStripTarget {
+        enabled: true,
+        dest: LfoDest::Volume,
+        rack: RackId::ZERO,
+        track: TrackId::ZERO,
+        min: 0.0,
+        max: 1.0,
+        label: "VOL2".to_owned(),
+    };
+    ts.user_targets[1].enabled = false;
+    dispatch_ui_touch_strip(&ts_model, &ts, &ring);
+    assert!(matches!(
+        ring.try_pop(),
+        Some(RtCommand::SetTrackGain { gain, .. }) if (gain - 0.6).abs() < 1e-4
+    ));
+    assert!(ring.try_pop().is_none());
+
+    // MIDI profile + transport gating, no-op messages, and default CC macro mapping.
+    let cmd_ring = RtRing::<RtCommand, 128>::new();
+    let mut clk_prev = 0u64;
+    let mut clk_ema = 0.0f64;
+    let mut rack_sends = [(0.0f32, 0.0f32); RACK_COUNT];
+    let sel = TrackId::clamped(4);
+    let default_profile = ExternalControllerProfile::default();
+    route_incoming_midi_with_profile_and_transport(
+        MidiMessage::PolyAftertouch {
+            channel: 1,
+            note: 60,
+            pressure: 100,
+        },
+        sel,
+        true,
+        true,
+        1_000,
+        &mut clk_prev,
+        &mut clk_ema,
+        &mut rack_sends,
+        &cmd_ring,
+        &default_profile,
+    );
+    route_incoming_midi_with_profile_and_transport(
+        MidiMessage::PitchBend {
+            channel: 1,
+            value: 0,
+        },
+        sel,
+        true,
+        true,
+        1_100,
+        &mut clk_prev,
+        &mut clk_ema,
+        &mut rack_sends,
+        &cmd_ring,
+        &default_profile,
+    );
+    assert!(cmd_ring.try_pop().is_none());
+    // Default generic profile maps CC 1/2 to macro1/macro2.
+    route_incoming_midi_with_profile_and_transport(
+        MidiMessage::ControlChange {
+            ch: 0,
+            cc: 1,
+            val: 127,
+        },
+        sel,
+        true,
+        true,
+        1_200,
+        &mut clk_prev,
+        &mut clk_ema,
+        &mut rack_sends,
+        &cmd_ring,
+        &default_profile,
+    );
+    assert!(matches!(
+        cmd_ring.try_pop(),
+        Some(RtCommand::SetTrackModSources { inputs, .. })
+            if (inputs.macro1 - 1.0).abs() < 1e-6
+    ));
+    route_incoming_midi_with_profile_and_transport(
+        MidiMessage::ControlChange {
+            ch: 0,
+            cc: 2,
+            val: 64,
+        },
+        sel,
+        true,
+        true,
+        1_300,
+        &mut clk_prev,
+        &mut clk_ema,
+        &mut rack_sends,
+        &cmd_ring,
+        &default_profile,
+    );
+    assert!(matches!(
+        cmd_ring.try_pop(),
+        Some(RtCommand::SetTrackModSources { inputs, .. })
+            if (inputs.macro2 - (64.0 / 127.0)).abs() < 1e-4
+    ));
+    // Unknown CC on default profile emits nothing.
+    route_incoming_midi_with_profile_and_transport(
+        MidiMessage::ControlChange {
+            ch: 0,
+            cc: 55,
+            val: 64,
+        },
+        sel,
+        true,
+        true,
+        1_400,
+        &mut clk_prev,
+        &mut clk_ema,
+        &mut rack_sends,
+        &cmd_ring,
+        &default_profile,
+    );
+    assert!(cmd_ring.try_pop().is_none());
+    // CC 91 / 93 update paired rack sends.
+    route_incoming_midi_with_profile_and_transport(
+        MidiMessage::ControlChange {
+            ch: 0,
+            cc: 91,
+            val: 64,
+        },
+        sel,
+        true,
+        true,
+        1_500,
+        &mut clk_prev,
+        &mut clk_ema,
+        &mut rack_sends,
+        &cmd_ring,
+        &default_profile,
+    );
+    assert!(matches!(
+        cmd_ring.try_pop(),
+        Some(RtCommand::SetTrackSends { send_a, send_b, .. })
+            if (send_a - (64.0 / 127.0)).abs() < 1e-4 && send_b == 0.0
+    ));
+    route_incoming_midi_with_profile_and_transport(
+        MidiMessage::ControlChange {
+            ch: 0,
+            cc: 93,
+            val: 127,
+        },
+        sel,
+        true,
+        true,
+        1_600,
+        &mut clk_prev,
+        &mut clk_ema,
+        &mut rack_sends,
+        &cmd_ring,
+        &default_profile,
+    );
+    assert!(matches!(
+        cmd_ring.try_pop(),
+        Some(RtCommand::SetTrackSends { send_a, send_b, .. })
+            if (send_a - (64.0 / 127.0)).abs() < 1e-4 && (send_b - 1.0).abs() < 1e-6
+    ));
+    // Low NoteOn clamps pitch to -48 and clamps rack channel.
+    route_incoming_midi_with_profile_and_transport(
+        MidiMessage::NoteOn {
+            ch: 255,
+            note: 0,
+            vel: 1,
+        },
+        sel,
+        true,
+        true,
+        1_700,
+        &mut clk_prev,
+        &mut clk_ema,
+        &mut rack_sends,
+        &cmd_ring,
+        &default_profile,
+    );
+    assert!(matches!(
+        cmd_ring.try_pop(),
+        Some(RtCommand::TriggerTrack {
+            rack,
+            pitch_semitones: -48,
+            velocity: 1,
+            ..
+        }) if rack == RackId::clamped(255)
+    ));
+    // transport_rx=false suppresses Start/Continue/Stop/SPP; clock_rx=false suppresses clock.
+    for msg in [
+        MidiMessage::Start,
+        MidiMessage::Continue,
+        MidiMessage::Stop,
+        MidiMessage::SongPositionPointer { beats_16th: 4 },
+        MidiMessage::Clock,
+    ] {
+        route_incoming_midi_with_profile_and_transport(
+            msg,
+            sel,
+            false,
+            false,
+            2_000,
+            &mut clk_prev,
+            &mut clk_ema,
+            &mut rack_sends,
+            &cmd_ring,
+            &default_profile,
+        );
+    }
+    assert!(cmd_ring.try_pop().is_none());
+}
+
+#[test]
+fn wave_edit_validation_silence_and_audio_control_retirement_branches() {
+    let base = tmp_dir("wave_edit_extra");
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(std::fs::create_dir_all(&base).is_ok());
+    let mut model = AppModel::new();
+    let rack = RackId::ZERO;
+    let track = TrackId::ZERO;
+    let input = [0.25f32, -0.5, 0.75, -0.25];
+
+    // validate_safe_wave_bundle_root rejection branches.
+    assert!(validate_safe_wave_bundle_root(Path::new("")).is_err());
+    assert!(validate_safe_wave_bundle_root(Path::new("bad\0path")).is_err());
+    assert!(validate_safe_wave_bundle_root(Path::new("/dev/null")).is_err());
+    assert!(validate_safe_wave_bundle_root(Path::new("/sys/kernel")).is_err());
+    assert!(validate_safe_wave_bundle_root(Path::new("/proc/self")).is_err());
+    let file_root = base.join("not_a_dir");
+    assert!(std::fs::write(&file_root, b"file").is_ok());
+    assert!(validate_safe_wave_bundle_root(&file_root).is_err());
+    #[cfg(unix)]
+    {
+        let real = base.join("real");
+        assert!(std::fs::create_dir_all(&real).is_ok());
+        let link = base.join("link");
+        assert!(std::os::unix::fs::symlink(&real, &link).is_ok());
+        assert!(validate_safe_wave_bundle_root(&link).is_err());
+        assert!(validate_safe_wave_bundle_root(&link.join("sub")).is_err());
+    }
+
+    // Non-directory and symlink samples dir rejection.
+    let non_dir_bundle = base.join("non_dir_bundle");
+    assert!(std::fs::create_dir_all(&non_dir_bundle).is_ok());
+    assert!(std::fs::write(non_dir_bundle.join("samples"), b"block").is_ok());
+    assert!(apply_destructive_wave_edit_to_track(
+        &mut model,
+        rack,
+        track,
+        DestructiveWaveEdit::Silence,
+        &input,
+        &non_dir_bundle
+    )
+    .is_err());
+    #[cfg(unix)]
+    {
+        let sym_bundle = base.join("sym_bundle");
+        let real_samples = base.join("real_samples");
+        assert!(std::fs::create_dir_all(&sym_bundle).is_ok());
+        assert!(std::fs::create_dir_all(&real_samples).is_ok());
+        assert!(std::os::unix::fs::symlink(&real_samples, sym_bundle.join("samples")).is_ok());
+        assert!(apply_destructive_wave_edit_to_track(
+            &mut model,
+            rack,
+            track,
+            DestructiveWaveEdit::Silence,
+            &input,
+            &sym_bundle
+        )
+        .is_err());
+    }
+
+    // wav target / temp path non-regular rejection branches.
+    let wav_dir_bundle = base.join("wav_dir_bundle");
+    assert!(std::fs::create_dir_all(wav_dir_bundle.join("samples").join("track-0-0.wav")).is_ok());
+    assert!(apply_destructive_wave_edit_to_track(
+        &mut model,
+        rack,
+        track,
+        DestructiveWaveEdit::Silence,
+        &input,
+        &wav_dir_bundle
+    )
+    .is_err());
+
+    let tmp_dir_bundle = base.join("tmp_dir_bundle");
+    assert!(
+        std::fs::create_dir_all(tmp_dir_bundle.join("samples").join("track-0-0.wav.tmp")).is_ok()
+    );
+    assert!(apply_destructive_wave_edit_to_track(
+        &mut model,
+        rack,
+        track,
+        DestructiveWaveEdit::Silence,
+        &input,
+        &tmp_dir_bundle
+    )
+    .is_err());
+
+    #[cfg(unix)]
+    {
+        let sym_tmp_bundle = base.join("sym_tmp_bundle");
+        assert!(std::fs::create_dir_all(sym_tmp_bundle.join("samples")).is_ok());
+        let sentinel = sym_tmp_bundle.join("sentinel");
+        assert!(std::fs::write(&sentinel, b"keep").is_ok());
+        assert!(std::os::unix::fs::symlink(
+            &sentinel,
+            sym_tmp_bundle.join("samples").join("track-0-0.wav.tmp")
+        )
+        .is_ok());
+        assert!(apply_destructive_wave_edit_to_track(
+            &mut model,
+            rack,
+            track,
+            DestructiveWaveEdit::Silence,
+            &input,
+            &sym_tmp_bundle
+        )
+        .is_err());
+        assert_eq!(
+            std::fs::read(&sentinel).unwrap_or_default(),
+            b"keep".to_vec()
+        );
+    }
+
+    // Stale regular temp cleaned + Silence zeroes output; Trim end<=start is a no-op.
+    let ok_bundle = base.join("ok_bundle");
+    let samples_dir = ok_bundle.join("samples");
+    assert!(std::fs::create_dir_all(&samples_dir).is_ok());
+    let stale_tmp = samples_dir.join("track-0-0.wav.tmp");
+    assert!(std::fs::write(&stale_tmp, b"stale").is_ok());
+    let rel = apply_destructive_wave_edit_to_track(
+        &mut model,
+        rack,
+        track,
+        DestructiveWaveEdit::Silence,
+        &input,
+        &ok_bundle,
+    );
+    assert_eq!(rel.as_deref(), Ok("samples/track-0-0.wav"));
+    assert!(!stale_tmp.exists());
+    let decoded = std::fs::read(samples_dir.join("track-0-0.wav"))
+        .ok()
+        .and_then(|b| sp16_audio::decode_wav_bytes(&b).ok());
+    assert!(decoded.is_some());
+    if let Some(dec) = decoded {
+        assert_eq!(dec.left.len(), input.len());
+        assert!(dec.left.iter().all(|&s| s == 0.0));
+    }
+
+    let mut trim_model = AppModel::new();
+    trim_model.dispatch(Command::WaveEditLoadBuffer {
+        rack,
+        track,
+        total_frames: input.len(),
+    });
+    trim_model.dispatch(Command::WaveEditTrim { start: 0, end: 0 });
+    let trim_rel = apply_destructive_wave_edit_to_track(
+        &mut trim_model,
+        rack,
+        track,
+        DestructiveWaveEdit::Trim,
+        &input,
+        &ok_bundle,
+    );
+    assert!(trim_rel.is_ok());
+    if let Ok(rel) = trim_rel {
+        let dec = std::fs::read(ok_bundle.join(&rel))
+            .ok()
+            .and_then(|b| sp16_audio::decode_wav_bytes(&b).ok());
+        assert!(dec.is_some_and(|d| d.left.len() == input.len()));
+    }
+
+    // AudioControlChannel displaced/rejected retirement, preview restore, CLAP,
+    // arranger, and retirement-ring overflow drop branches.
+    let chan = AudioControlChannel::new();
+    let mut engine = AudioEngine::new();
+    let sample_a = sp16_audio::SampleBuffer::from_mono(&[0.1, -0.1]);
+    let sample_a_bytes = sample_a.resident_bytes();
+    let sample_b = sp16_audio::SampleBuffer::from_mono(&[0.2, -0.2]);
+    chan.push(AudioControlMsg::InsertSample {
+        slot: 5,
+        buffer: sample_a,
+        assign_to: Some((RackId::ZERO, TrackId::from_const(2))),
+        trigger_preview: false,
+    });
+    chan.drain_into(&mut engine);
+    assert!(engine.samples.get(5).is_some());
+    assert_eq!(engine.samples.total_resident_bytes(), sample_a_bytes);
+    assert_eq!(
+        engine
+            .track_config(RackId::ZERO, TrackId::from_const(2))
+            .sample_slot,
+        Some(5)
+    );
+    assert_eq!(chan.drain_retired(), 0);
+
+    chan.push(AudioControlMsg::InsertSample {
+        slot: 5,
+        buffer: sample_b,
+        assign_to: None,
+        trigger_preview: false,
+    });
+    chan.drain_into(&mut engine);
+    assert_eq!(chan.drain_retired(), 1);
+
+    chan.push(AudioControlMsg::InsertSample {
+        slot: 5000,
+        buffer: sp16_audio::SampleBuffer::from_mono(&[0.0]),
+        assign_to: None,
+        trigger_preview: false,
+    });
+    chan.drain_into(&mut engine);
+    assert_eq!(chan.drain_retired(), 1);
+
+    // Preview path sets track 15 temporarily then restores prior assignment.
+    engine.apply_command(RtCommand::SetTrackSampleSlot {
+        rack: RackId::ZERO,
+        track: TrackId::from_const(15),
+        sample_slot: Some(42),
+    });
+    chan.push(AudioControlMsg::InsertSample {
+        slot: 7,
+        buffer: sp16_audio::SampleBuffer::from_mono(&[0.3, -0.3]),
+        assign_to: None,
+        trigger_preview: true,
+    });
+    chan.drain_into(&mut engine);
+    assert_eq!(
+        engine
+            .track_config(RackId::ZERO, TrackId::from_const(15))
+            .sample_slot,
+        Some(42)
+    );
+
+    // CLAP load/remove retirement path.
+    let target = sp16_core::FxSlotTarget::Master {
+        slot: FxSlotId::clamped(0),
+    };
+    let runtime = sp16_audio::ClapSlotRuntime::missing_placeholder(
+        "org.sp16live.cover.clap",
+        sp16_audio::ClapPluginKind::Effect,
+        [0.5; 6],
+        vec![1, 2, 3],
+    );
+    chan.push(AudioControlMsg::LoadClapFx { target, runtime });
+    chan.drain_into(&mut engine);
+    chan.push(AudioControlMsg::RemoveClapFx { target });
+    chan.drain_into(&mut engine);
+    assert_eq!(chan.drain_retired(), 1);
+    // Removing a missing CLAP slot does not retire anything.
+    chan.push(AudioControlMsg::RemoveClapFx { target });
+    chan.drain_into(&mut engine);
+    assert_eq!(chan.drain_retired(), 0);
+
+    // Arranger sync retires its owned section list.
+    chan.push(AudioControlMsg::SyncArrangerSections {
+        sections: vec![ArrangerRtSection::with_config(4, 1, 0xFFFF, [0; 16], None)],
+    });
+    chan.drain_into(&mut engine);
+    assert_eq!(chan.drain_retired(), 1);
+
+    // Retirement ring overflow fallback drops excess payloads cleanly.
+    for _ in 0..260 {
+        chan.retire(RetiredControlPayload::TrackSteps(Box::new(
+            [sp16_seq::StepEvent::empty(); 64],
+        )));
+    }
+    assert_eq!(chan.drain_retired(), 256);
+
+    // save_capture_png rejects a non-directory capture root.
+    let cap_file = base.join("capture_is_file");
+    assert!(std::fs::write(&cap_file, b"not a dir").is_ok());
+    let rgba = vec![0x11u8; usize::from(SCREEN_W) * usize::from(SCREEN_H) * 4];
+    assert!(save_capture_png(&cap_file, "frame.png", &rgba).is_err());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
