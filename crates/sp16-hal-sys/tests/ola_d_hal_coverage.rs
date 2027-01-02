@@ -683,17 +683,17 @@ fn path_guard_matrix_forbidden_backlight_next_target_and_usb_lun() {
         "/dev/mmcblk1rpmb",
         "/dev/subucom_spi0.0",
         "/dev/ttymxc1",
-        "/dev/watchdog",                              // safety-guard-literal
-        "/dev/watchdog0",                             // safety-guard-literal
+        "/dev/watchdog",  // safety-guard-literal
+        "/dev/watchdog0", // safety-guard-literal
         "/dev/mem",
         "/dev/kmem",
         "/dev/port",
-        "/dev/gpiodrv",                               // safety-guard-literal
+        "/dev/gpiodrv", // safety-guard-literal
         "/dev/sda",
         "/dev/sdz",
         "/dev/sdaa",
         "/dev/sdzz",
-        "/sys/class/backlight/backlight/brightness",  // safety-guard-literal
+        "/sys/class/backlight/backlight/brightness", // safety-guard-literal
         "/sys/class/backlight/backlight.0/brightness", // safety-guard-literal
         "/sys/block/mmcblk0",
         "/sys/block/mmcblk0boot0",
@@ -720,7 +720,10 @@ fn path_guard_matrix_forbidden_backlight_next_target_and_usb_lun() {
 
     let nul_path = "spidev0.1\0evil";
     assert!(is_forbidden_device_path(nul_path));
-    assert_eq!(validate_device_path(nul_path), Err(HalStatus::ForbiddenPath));
+    assert_eq!(
+        validate_device_path(nul_path),
+        Err(HalStatus::ForbiddenPath)
+    );
     let long_600 = "a".repeat(600);
     assert!(is_forbidden_device_path(&long_600));
     assert_eq!(
@@ -770,7 +773,7 @@ fn path_guard_matrix_forbidden_backlight_next_target_and_usb_lun() {
     }
     let invalid_bl = [
         "",
-        "/sys/class/backlight/backlight/brightness",   // safety-guard-literal
+        "/sys/class/backlight/backlight/brightness", // safety-guard-literal
         "/sys/class/backlight/backlight.0/brightness", // safety-guard-literal
         "/sys/class/backlight/pwm-backlight.1/../backlight/brightness",
         "/sys/class/backlight/pwm-backlight..1/brightness",
@@ -1122,10 +1125,7 @@ fn host_safe_hw_gpio_thermal_usb_rt_and_sys_wrappers() {
     ));
     hw_gpio_release_all();
 
-    assert_eq!(
-        hw_read_thermal_millic(Some("")),
-        Err(HalStatus::InvalidArg)
-    );
+    assert_eq!(hw_read_thermal_millic(Some("")), Err(HalStatus::InvalidArg));
     assert_eq!(
         hw_read_thermal_millic(Some("/dev/mtd0")),
         Err(HalStatus::ForbiddenPath)
@@ -1145,15 +1145,9 @@ fn host_safe_hw_gpio_thermal_usb_rt_and_sys_wrappers() {
     let therm_path = std::env::temp_dir().join(format!("sp16_hal_cov2_therm_{pid}"));
     let therm_str = therm_path.to_string_lossy().into_owned();
     assert!(std::fs::write(&therm_path, "51250\n").is_ok());
-    assert_eq!(
-        hw_read_thermal_millic(Some(therm_str.as_str())),
-        Ok(51_250)
-    );
+    assert_eq!(hw_read_thermal_millic(Some(therm_str.as_str())), Ok(51_250));
     assert!(std::fs::write(&therm_path, "46\n").is_ok());
-    assert_eq!(
-        hw_read_thermal_millic(Some(therm_str.as_str())),
-        Ok(46_000)
-    );
+    assert_eq!(hw_read_thermal_millic(Some(therm_str.as_str())), Ok(46_000));
     assert!(std::fs::write(&therm_path, "not-a-number\n").is_ok());
     assert_eq!(
         hw_read_thermal_millic(Some(therm_str.as_str())),
@@ -1385,10 +1379,7 @@ fn host_safe_usb_lun_dlopen_next_target_and_crash_guard_wrappers() {
         sys_usb_gadget_set_lun("/tmp/sp16_hal_cov2_missing_lun", "/dev/mmcblk0p1"),
         Err(HalStatus::SysError)
     );
-    assert_eq!(
-        sys_usb_gadget_set_lun(&lun_str, "/dev/mmcblk0p1"),
-        Ok(())
-    );
+    assert_eq!(sys_usb_gadget_set_lun(&lun_str, "/dev/mmcblk0p1"), Ok(()));
     assert_eq!(
         std::fs::read_to_string(&lun_path).ok().as_deref(),
         Some("/dev/mmcblk0p1\n")
@@ -1446,10 +1437,7 @@ fn host_safe_usb_lun_dlopen_next_target_and_crash_guard_wrappers() {
         write_next_target(long_path.as_str(), "menu"),
         Err(HalStatus::InvalidArg)
     );
-    assert_eq!(
-        write_next_target(&next_str, ""),
-        Err(HalStatus::InvalidArg)
-    );
+    assert_eq!(write_next_target(&next_str, ""), Err(HalStatus::InvalidArg));
     assert_eq!(
         write_next_target(&next_str, long_token.as_str()),
         Err(HalStatus::InvalidArg)
@@ -1526,10 +1514,7 @@ fn host_safe_usb_lun_dlopen_next_target_and_crash_guard_wrappers() {
 
     assert_eq!(Gc320Blitter::open(3, 0).err(), Some(HalStatus::InvalidArg));
     assert_eq!(Gc320Blitter::open(0, 2).err(), Some(HalStatus::InvalidArg));
-    assert_eq!(
-        gc320_validate_surface_geometry(800, 480, 1600, 2),
-        Ok(())
-    );
+    assert_eq!(gc320_validate_surface_geometry(800, 480, 1600, 2), Ok(()));
     assert_eq!(
         gc320_validate_surface_geometry(801, 480, 1600, 2),
         Err(HalStatus::InvalidArg)
@@ -1538,17 +1523,7 @@ fn host_safe_usb_lun_dlopen_next_target_and_crash_guard_wrappers() {
         gc320_validate_surface_geometry(800, 480, 1600, 3),
         Err(HalStatus::InvalidArg)
     );
-    let normal_expected: [i64; 9] = [
-        1i64 << 32,
-        0,
-        0,
-        0,
-        1i64 << 32,
-        0,
-        0,
-        0,
-        1i64 << 32,
-    ];
+    let normal_expected: [i64; 9] = [1i64 << 32, 0, 0, 0, 1i64 << 32, 0, 0, 0, 1i64 << 32];
     assert_eq!(
         color_preset_ctm_matrix(DisplayColorPreset::Normal),
         Ok(normal_expected)
@@ -1590,17 +1565,11 @@ fn pure_math_backlight_dac_touch_thermal_crc_and_clamp_contracts() {
     }
     let steps = [1u8, 2, 3, 4, 5];
     let max100: [u8; 5] = [7, 17, 35, 61, 97];
-    assert_eq!(
-        steps.map(|s| backlight_step_to_sysfs_value(s, 100)),
-        max100
-    );
+    assert_eq!(steps.map(|s| backlight_step_to_sysfs_value(s, 100)), max100);
     let max10: [u8; 5] = [1, 1, 3, 6, 9];
     assert_eq!(steps.map(|s| backlight_step_to_sysfs_value(s, 10)), max10);
     let max247: [u8; 5] = [18, 42, 88, 153, 240];
-    assert_eq!(
-        steps.map(|s| backlight_step_to_sysfs_value(s, 247)),
-        max247
-    );
+    assert_eq!(steps.map(|s| backlight_step_to_sysfs_value(s, 247)), max247);
     let max1: [u8; 5] = [1, 1, 1, 1, 1];
     assert_eq!(steps.map(|s| backlight_step_to_sysfs_value(s, 1)), max1);
     let pwm_steps: [u8; 5] = [0x13, 0x2C, 0x5B, 0x9E, 0xF8];
@@ -1651,10 +1620,7 @@ fn pure_math_backlight_dac_touch_thermal_crc_and_clamp_contracts() {
         500.0
     );
     assert_eq!(dac7811_slew_step(123.0, f32::NAN, 50.0, 50.0), 123.0);
-    assert_eq!(
-        dac7811_slew_step(123.0, f32::INFINITY, 50.0, 50.0),
-        123.0
-    );
+    assert_eq!(dac7811_slew_step(123.0, f32::INFINITY, 50.0, 50.0), 123.0);
     assert_eq!(
         dac7811_slew_step(123.0, f32::NEG_INFINITY, 50.0, 50.0),
         123.0
@@ -1750,10 +1716,7 @@ fn pure_math_backlight_dac_touch_thermal_crc_and_clamp_contracts() {
         hw_parse_thermal_millic_buf("999"),
         Err(HalStatus::InvalidArg)
     );
-    assert_eq!(
-        hw_parse_thermal_millic_buf(""),
-        Err(HalStatus::InvalidArg)
-    );
+    assert_eq!(hw_parse_thermal_millic_buf(""), Err(HalStatus::InvalidArg));
     assert_eq!(
         hw_parse_thermal_millic_buf("not-a-number"),
         Err(HalStatus::InvalidArg)

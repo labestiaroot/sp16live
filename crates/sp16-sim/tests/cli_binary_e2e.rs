@@ -400,10 +400,7 @@ fn expect_empty_stderr(out: &Output, label: &str) -> Result<(), String> {
     if out.stderr.is_empty() {
         return Ok(());
     }
-    Err(format!(
-        "{label}: unexpected stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    ))
+    Err(format!("{label}: unexpected stderr: {}", String::from_utf8_lossy(&out.stderr)))
 }
 
 fn verify_nonempty_file(path: &Path, label: &str) -> Result<(), String> {
@@ -773,7 +770,11 @@ fn run_all_scope_case(dir: &Path) -> Result<(), String> {
     )?;
     verify_nonempty_file(&dir.join("wf18-stock-bin.prj"), "all/bin prj")?;
     verify_nonempty_file(&dir.join("wf18-stock.sp16"), "all/sp16 zip")?;
-    for name in ["w2g-m1-report.json", "w2g-m2-report.json", "w2g-v1-report.json"] {
+    for name in [
+        "w2g-m1-report.json",
+        "w2g-m2-report.json",
+        "w2g-v1-report.json",
+    ] {
         let report_path = dir.join(name);
         let report = verify_report_json(&report_path, "all", "WF-01..WF-22", 22, 1..=22, name)?;
         require_text(&report, name, "\"config_path\": \"")?;
@@ -795,10 +796,14 @@ fn sp16_sim_binary_scoped_filters_and_all_emit_verified_artifacts() -> Result<()
         let m2 = scope.spawn(|| run_m2_filter_case(m2_dir.path()));
         let w3 = scope.spawn(|| run_w3_filter_case(w3_dir.path()));
         let all = scope.spawn(|| run_all_scope_case(all_dir.path()));
-        m1.join().map_err(|_| "m1 worker thread panicked".to_owned())??;
-        m2.join().map_err(|_| "m2 worker thread panicked".to_owned())??;
-        w3.join().map_err(|_| "w3 worker thread panicked".to_owned())??;
-        all.join().map_err(|_| "all worker thread panicked".to_owned())??;
+        m1.join()
+            .map_err(|_| "m1 worker thread panicked".to_owned())??;
+        m2.join()
+            .map_err(|_| "m2 worker thread panicked".to_owned())??;
+        w3.join()
+            .map_err(|_| "w3 worker thread panicked".to_owned())??;
+        all.join()
+            .map_err(|_| "all worker thread panicked".to_owned())??;
         Ok(())
     })
 }

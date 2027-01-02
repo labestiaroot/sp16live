@@ -2237,12 +2237,7 @@ fn wave2_software_pro_cmd_bounds_all_variants_and_culling() {
     });
     plan.push(ProDrawCmd::PolylineAa {
         bounds: RectI16::new(20, 160, 140, 60),
-        points: vec![
-            (22.0, 210.0),
-            (60.0, 170.0),
-            (100.0, 200.0),
-            (150.0, 175.0),
-        ],
+        points: vec![(22.0, 210.0), (60.0, 170.0), (100.0, 200.0), (150.0, 175.0)],
         thickness: 1.5,
         color: ColorRgba8::rgb(120, 220, 255),
         fill_under_color: Some(ColorRgba8::rgba(120, 220, 255, 40)),
@@ -2351,10 +2346,7 @@ fn wave2_software_pro_cmd_bounds_all_variants_and_culling() {
     }
 
     let full_clip = [RectI16::FULL_SCREEN];
-    let split_clips = [
-        RectI16::new(0, 0, 400, 480),
-        RectI16::new(400, 0, 400, 480),
-    ];
+    let split_clips = [RectI16::new(0, 0, 400, 480), RectI16::new(400, 0, 400, 480)];
     let mut full = SoftwareRasterizer::new();
     let mut split = SoftwareRasterizer::new();
     assert_eq!(
