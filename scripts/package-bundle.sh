@@ -318,6 +318,7 @@ fi
 
 # Stage the optional Mesa etnaviv/kmsro DRI drivers and GLES 2.0 runtime closure when present.
 DRI_SRC=""
+DRI_SRC_DIR=""
 DRI_CANDIDATES=()
 if [ -n "${MESA_SYSROOT}" ]; then
   DRI_CANDIDATES+=("${MESA_SYSROOT}/usr/lib/arm-linux-gnueabihf/dri/etnaviv_dri.so")
@@ -333,6 +334,43 @@ DRI_CANDIDATES+=("/usr/lib/arm-linux-gnueabihf/dri/etnaviv_dri.so")
 for cand_dri in "${DRI_CANDIDATES[@]}"; do
   if [ -f "${cand_dri}" ]; then
     DRI_SRC="${cand_dri}"
+    DRI_SRC_DIR="$(dirname "${cand_dri}")"
+    break
+  fi
+done
+
+GBM_SRC=""
+GBM_CANDIDATES=()
+if [ -n "${MESA_SYSROOT}" ]; then
+  GBM_CANDIDATES+=("${MESA_SYSROOT}/usr/lib/arm-linux-gnueabihf/gbm/dri_gbm.so")
+  GBM_CANDIDATES+=("${MESA_SYSROOT}/lib/arm-linux-gnueabihf/gbm/dri_gbm.so")
+  GBM_CANDIDATES+=("${MESA_SYSROOT}/usr/lib/gbm/dri_gbm.so")
+  GBM_CANDIDATES+=("${MESA_SYSROOT}/gbm/dri_gbm.so")
+fi
+if [ -n "${SYSROOT_LIB}" ]; then
+  GBM_CANDIDATES+=("${SYSROOT_LIB}/gbm/dri_gbm.so")
+  GBM_CANDIDATES+=("${SYSROOT_LIB}/../gbm/dri_gbm.so")
+fi
+if [ -n "${DRI_SRC_DIR}" ]; then
+  GBM_CANDIDATES+=("${DRI_SRC_DIR}/../gbm/dri_gbm.so")
+fi
+for cand_gbm in ${GBM_CANDIDATES[@]+"${GBM_CANDIDATES[@]}"}; do
+  if [ -f "${cand_gbm}" ]; then
+    GBM_SRC="${cand_gbm}"
+    break
+  fi
+done
+
+EGL_VENDOR_JSON_SRC=""
+EGL_VENDOR_JSON_CANDIDATES=()
+if [ -n "${MESA_SYSROOT}" ]; then
+  EGL_VENDOR_JSON_CANDIDATES+=("${MESA_SYSROOT}/usr/share/glvnd/egl_vendor.d/50_mesa.json")
+  EGL_VENDOR_JSON_CANDIDATES+=("${MESA_SYSROOT}/share/glvnd/egl_vendor.d/50_mesa.json")
+  EGL_VENDOR_JSON_CANDIDATES+=("${MESA_SYSROOT}/etc/glvnd/egl_vendor.d/50_mesa.json")
+fi
+for cand_json in ${EGL_VENDOR_JSON_CANDIDATES[@]+"${EGL_VENDOR_JSON_CANDIDATES[@]}"}; do
+  if [ -f "${cand_json}" ]; then
+    EGL_VENDOR_JSON_SRC="${cand_json}"
     break
   fi
 done
@@ -392,43 +430,109 @@ enqueue_readelf_needed() {
   done < <("${READELF_BIN}" -d "${elf_path}" 2>/dev/null | sed -n 's/.*(NEEDED).*Shared library: \[\(.*\)\].*/\1/p')
 }
 
-if [ -n "${DRI_SRC}" ]; then
-  mkdir -p "${APP_DIR}/lib/dri"
-  cp -L "${DRI_SRC}" "${APP_DIR}/lib/dri/etnaviv_dri.so"
-  chmod 0644 "${APP_DIR}/lib/dri/etnaviv_dri.so"
-  dri_sha="$(sha256sum "${APP_DIR}/lib/dri/etnaviv_dri.so" | awk '{print $1}')"
-  BUNDLED_RUNTIME_SPECS+=("dri/etnaviv_dri.so:${dri_sha}")
+if [ -z "${DRI_SRC}" ] && [ "${REQUIRE_DRI}" -eq 1 ]; then
+  echo "package-bundle: --require-dri requested but lib/dri/etnaviv_dri.so was not found in sysroot (${MESA_SYSROOT:-<unset>}, ${SYSROOT_LIB:-<unset>}) or /usr/lib/arm-linux-gnueabihf/dri" >&2
+  exit 1
+fi
 
-  DRI_SRC_DIR="$(dirname "${DRI_SRC}")"
-  IMX_DRI_SRC="${DRI_SRC_DIR}/imx-drm_dri.so"
-  if [ -f "${IMX_DRI_SRC}" ]; then
-    cp -L "${IMX_DRI_SRC}" "${APP_DIR}/lib/dri/imx-drm_dri.so"
-    echo "package-bundle: staged DRI kmsro driver lib/dri/imx-drm_dri.so from sysroot"
-  else
-    cp -L "${DRI_SRC}" "${APP_DIR}/lib/dri/imx-drm_dri.so"
-    echo "package-bundle: staged DRI kmsro alias lib/dri/imx-drm_dri.so (copy of etnaviv_dri.so)"
+if [ -n "${DRI_SRC}" ] || [ -n "${MESA_SYSROOT}" ]; then
+  declare -A MESA_LIBS_SEEN=()
+  declare -A MESA_LIB_STAGED=()
+  MESA_LIB_QUEUE=()
+  MESA_RUNTIME_STAGED=0
+
+  if [ -n "${DRI_SRC}" ]; then
+    mkdir -p "${APP_DIR}/lib/dri"
+    cp -L "${DRI_SRC}" "${APP_DIR}/lib/dri/etnaviv_dri.so"
+    chmod 0644 "${APP_DIR}/lib/dri/etnaviv_dri.so"
+    dri_sha="$(sha256sum "${APP_DIR}/lib/dri/etnaviv_dri.so" | awk '{print $1}')"
+    BUNDLED_RUNTIME_SPECS+=("dri/etnaviv_dri.so:${dri_sha}")
+
+    IMX_DRI_SRC="${DRI_SRC_DIR}/imx-drm_dri.so"
+    if [ -f "${IMX_DRI_SRC}" ]; then
+      cp -L "${IMX_DRI_SRC}" "${APP_DIR}/lib/dri/imx-drm_dri.so"
+      echo "package-bundle: staged DRI kmsro driver lib/dri/imx-drm_dri.so from sysroot"
+    else
+      cp -L "${DRI_SRC}" "${APP_DIR}/lib/dri/imx-drm_dri.so"
+      echo "package-bundle: staged DRI kmsro alias lib/dri/imx-drm_dri.so (copy of etnaviv_dri.so)"
+    fi
+    chmod 0644 "${APP_DIR}/lib/dri/imx-drm_dri.so"
+    imx_dri_sha="$(sha256sum "${APP_DIR}/lib/dri/imx-drm_dri.so" | awk '{print $1}')"
+    BUNDLED_RUNTIME_SPECS+=("dri/imx-drm_dri.so:${imx_dri_sha}")
+    echo "package-bundle: staged DRI driver lib/dri/etnaviv_dri.so from sysroot"
   fi
-  chmod 0644 "${APP_DIR}/lib/dri/imx-drm_dri.so"
-  imx_dri_sha="$(sha256sum "${APP_DIR}/lib/dri/imx-drm_dri.so" | awk '{print $1}')"
-  BUNDLED_RUNTIME_SPECS+=("dri/imx-drm_dri.so:${imx_dri_sha}")
-  echo "package-bundle: staged DRI driver lib/dri/etnaviv_dri.so from sysroot"
 
   if [ -z "${READELF_BIN}" ]; then
     echo "package-bundle: WARNING: readelf not found; cannot resolve Mesa GLES2 DT_NEEDED closure" >&2
   fi
 
-  declare -A MESA_LIBS_SEEN=()
-  MESA_LIB_QUEUE=()
-  for root_mesa_lib in libgbm.so.1 libEGL.so.1 libGLESv2.so.2 libdrm.so.2; do
+  if [ -n "${GBM_SRC}" ]; then
+    mkdir -p "${APP_DIR}/lib/gbm"
+    if cp -L "${GBM_SRC}" "${APP_DIR}/lib/gbm/dri_gbm.so"; then
+      chmod 0644 "${APP_DIR}/lib/gbm/dri_gbm.so"
+      gbm_sha="$(sha256sum "${APP_DIR}/lib/gbm/dri_gbm.so" | awk '{print $1}')"
+      BUNDLED_RUNTIME_SPECS+=("gbm/dri_gbm.so:${gbm_sha}")
+      echo "package-bundle: staged GBM backend lib/gbm/dri_gbm.so from sysroot"
+      enqueue_readelf_needed "${APP_DIR}/lib/gbm/dri_gbm.so"
+    else
+      echo "package-bundle: WARNING: failed to stage Mesa GBM backend from ${GBM_SRC}" >&2
+    fi
+  fi
+
+  if [ -n "${EGL_VENDOR_JSON_SRC}" ]; then
+    mkdir -p "${APP_DIR}/share/glvnd/egl_vendor.d"
+    if cp -L "${EGL_VENDOR_JSON_SRC}" "${APP_DIR}/share/glvnd/egl_vendor.d/50_mesa.json"; then
+      chmod 0644 "${APP_DIR}/share/glvnd/egl_vendor.d/50_mesa.json"
+      echo "package-bundle: staged EGL vendor manifest share/glvnd/egl_vendor.d/50_mesa.json from sysroot"
+    else
+      echo "package-bundle: WARNING: failed to stage EGL vendor manifest from ${EGL_VENDOR_JSON_SRC}" >&2
+    fi
+  fi
+
+  # Stage every libgallium-*.so* implementation found in the Mesa search path.
+  for gallium_dir in "${MESA_LIB_SEARCH_DIRS[@]}"; do
+    [ -d "${gallium_dir}" ] || continue
+    for gallium_path in "${gallium_dir}"/libgallium-*.so*; do
+      [ -e "${gallium_path}" ] || continue
+      gallium_name="$(basename "${gallium_path}")"
+      if [ -n "${MESA_LIB_STAGED[${gallium_name}]:-}" ]; then
+        continue
+      fi
+      if cp -L "${gallium_path}" "${APP_DIR}/lib/${gallium_name}"; then
+        chmod 0644 "${APP_DIR}/lib/${gallium_name}"
+        gallium_sha="$(sha256sum "${APP_DIR}/lib/${gallium_name}" | awk '{print $1}')"
+        BUNDLED_RUNTIME_SPECS+=("${gallium_name}:${gallium_sha}")
+        MESA_LIB_STAGED["${gallium_name}"]=1
+        MESA_RUNTIME_STAGED=$((MESA_RUNTIME_STAGED + 1))
+        enqueue_readelf_needed "${APP_DIR}/lib/${gallium_name}"
+      else
+        echo "package-bundle: WARNING: failed to stage Mesa Gallium library ${gallium_name} from ${gallium_path}" >&2
+      fi
+    done
+  done
+
+  for root_mesa_lib in \
+    libgbm.so.1 \
+    libEGL.so.1 \
+    libGLESv2.so.2 \
+    libdrm.so.2 \
+    libEGL_mesa.so.0 \
+    libGLdispatch.so.0 \
+    libglapi.so.0 \
+    libdrm_etnaviv.so.1; do
     enqueue_mesa_lib "${root_mesa_lib}"
   done
-  enqueue_readelf_needed "${APP_DIR}/lib/dri/etnaviv_dri.so"
-  enqueue_readelf_needed "${APP_DIR}/lib/dri/imx-drm_dri.so"
+  if [ -n "${DRI_SRC}" ]; then
+    enqueue_readelf_needed "${APP_DIR}/lib/dri/etnaviv_dri.so"
+    enqueue_readelf_needed "${APP_DIR}/lib/dri/imx-drm_dri.so"
+  fi
 
-  MESA_RUNTIME_STAGED=0
   while [ "${#MESA_LIB_QUEUE[@]}" -gt 0 ]; do
     dep_lib="${MESA_LIB_QUEUE[0]}"
     MESA_LIB_QUEUE=("${MESA_LIB_QUEUE[@]:1}")
+    if [ -n "${MESA_LIB_STAGED[${dep_lib}]:-}" ]; then
+      continue
+    fi
     if ! dep_src="$(find_mesa_lib "${dep_lib}")"; then
       echo "package-bundle: WARNING: Mesa GLES2 dependency not found in sysroot: ${dep_lib}" >&2
       continue
@@ -440,13 +544,11 @@ if [ -n "${DRI_SRC}" ]; then
     chmod 0644 "${APP_DIR}/lib/${dep_lib}"
     dep_sha="$(sha256sum "${APP_DIR}/lib/${dep_lib}" | awk '{print $1}')"
     BUNDLED_RUNTIME_SPECS+=("${dep_lib}:${dep_sha}")
+    MESA_LIB_STAGED["${dep_lib}"]=1
     MESA_RUNTIME_STAGED=$((MESA_RUNTIME_STAGED + 1))
     enqueue_readelf_needed "${APP_DIR}/lib/${dep_lib}"
   done
   echo "package-bundle: staged ${MESA_RUNTIME_STAGED} Mesa GLES2/kmsro runtime libraries"
-elif [ "${REQUIRE_DRI}" -eq 1 ]; then
-  echo "package-bundle: --require-dri requested but lib/dri/etnaviv_dri.so was not found in sysroot (${MESA_SYSROOT:-<unset>}, ${SYSROOT_LIB:-<unset>}) or /usr/lib/arm-linux-gnueabihf/dri" >&2
-  exit 1
 else
   echo "package-bundle: WARNING: lib/dri/etnaviv_dri.so not found; staging bundle without etnaviv DRI driver (pass --require-dri to fail closed)" >&2
 fi

@@ -2305,10 +2305,10 @@ pub(crate) fn fx_param_labels(snap: &AppSnapshot, desc: Option<FxDescriptorId>) 
             | FxDescriptorId::STUDIO_REVERB
             | FxDescriptorId::STOCK_SHIMMER_REVERB
             | FxDescriptorId::STUDIO_SHIMMER_REVERB => [
+                "DECAY",
                 "PRE DELAY",
-                "ROOM SIZE",
-                "TIME",
                 "DAMPING",
+                "ROOM SIZE",
                 "SPREAD",
                 "MIX RATIO",
             ],

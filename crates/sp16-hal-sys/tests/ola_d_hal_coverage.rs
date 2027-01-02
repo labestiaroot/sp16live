@@ -1774,3 +1774,242 @@ fn pure_math_backlight_dac_touch_thermal_crc_and_clamp_contracts() {
     assert_eq!(alsa_advance_ptr(u64::MAX, 1, 1024), 0);
     assert_eq!(alsa_advance_ptr(u64::MAX, u64::MAX, 1024), 1022);
 }
+
+#[test]
+#[allow(clippy::clone_on_copy)]
+fn gles2_draw_run_and_presenter_open_unavailable_paths_contract() {
+    let run = Gles2DrawRunC {
+        pipeline: 1,
+        first_vertex: 4,
+        vertex_count: 6,
+        scissor_x: -12,
+        scissor_y: 34,
+        scissor_w: 800,
+        scissor_h: 480,
+        has_scissor: 1,
+    };
+    assert_eq!(run.pipeline, 1);
+    assert_eq!(run.first_vertex, 4);
+    assert_eq!(run.vertex_count, 6);
+    assert_eq!(run.scissor_x, -12);
+    assert_eq!(run.scissor_y, 34);
+    assert_eq!(run.scissor_w, 800);
+    assert_eq!(run.scissor_h, 480);
+    assert_eq!(run.has_scissor, 1);
+    assert_eq!(core::mem::size_of::<Gles2DrawRunC>(), 32);
+
+    let copied = run;
+    assert_eq!(copied, run);
+    let cloned: Gles2DrawRunC = core::clone::Clone::clone(&run);
+    assert_eq!(cloned, run);
+    assert_eq!(
+        format!("{run:?}"),
+        "Gles2DrawRunC { pipeline: 1, first_vertex: 4, vertex_count: 6, scissor_x: -12, scissor_y: 34, scissor_w: 800, scissor_h: 480, has_scissor: 1 }"
+    );
+
+    let default_run = Gles2DrawRunC::default();
+    assert_eq!(default_run.pipeline, 0);
+    assert_eq!(default_run.first_vertex, 0);
+    assert_eq!(default_run.vertex_count, 0);
+    assert_eq!(default_run.scissor_x, 0);
+    assert_eq!(default_run.scissor_y, 0);
+    assert_eq!(default_run.scissor_w, 0);
+    assert_eq!(default_run.scissor_h, 0);
+    assert_eq!(default_run.has_scissor, 0);
+    assert_ne!(run, default_run);
+
+    let mut field_mut = run;
+    field_mut.pipeline = 0;
+    assert_ne!(field_mut, run);
+    field_mut = run;
+    field_mut.first_vertex = 0;
+    assert_ne!(field_mut, run);
+    field_mut = run;
+    field_mut.vertex_count = 0;
+    assert_ne!(field_mut, run);
+    field_mut = run;
+    field_mut.scissor_x = 0;
+    assert_ne!(field_mut, run);
+    field_mut = run;
+    field_mut.scissor_y = 0;
+    assert_ne!(field_mut, run);
+    field_mut = run;
+    field_mut.scissor_w = 0;
+    assert_ne!(field_mut, run);
+    field_mut = run;
+    field_mut.scissor_h = 0;
+    assert_ne!(field_mut, run);
+    field_mut = run;
+    field_mut.has_scissor = 0;
+    assert_ne!(field_mut, run);
+    assert_eq!(GLES2_VBO_SLOTS, 3);
+
+    // HalStatus raw-code mapping is fail-closed: unknown codes, including -6,
+    // collapse to SysError, and Debug/equality stay stable across copies.
+    let unknown = HalStatus::from_raw(-6);
+    assert_eq!(unknown, HalStatus::SysError);
+    assert_eq!(unknown as i32, -4);
+    assert_eq!(format!("{unknown:?}"), "SysError");
+    assert_eq!(HalStatus::from_raw(-4096), HalStatus::SysError);
+    assert_ne!(HalStatus::from_raw(-6), HalStatus::Timeout);
+
+    // HwDisplay path guards reject empty, forbidden, malformed, and missing nodes
+    // without touching hardware or opening flash/watchdog nodes.
+    assert_eq!(
+        HwDisplay::open(Some(""), None).err(),
+        Some(HalStatus::InvalidArg)
+    );
+    assert_eq!(
+        HwDisplay::open(None, Some("")).err(),
+        Some(HalStatus::InvalidArg)
+    );
+    assert_eq!(
+        HwDisplay::open(Some("/dev/mtd0"), None).err(),
+        Some(HalStatus::ForbiddenPath)
+    );
+    assert_eq!(
+        HwDisplay::open(None, Some("/dev/watchdog")).err(), // safety-guard-literal
+        Some(HalStatus::ForbiddenPath)
+    );
+    assert_eq!(
+        HwDisplay::open(Some("/dev/dri/card0\0junk"), None).err(),
+        Some(HalStatus::ForbiddenPath)
+    );
+    assert_eq!(
+        HwDisplay::open(
+            Some("/dev/sp16_missing_gles2_drm"),
+            Some("/dev/sp16_missing_gles2_fb")
+        )
+        .err(),
+        Some(HalStatus::SysError)
+    );
+    let long_drm = format!("/dev/{}", "x".repeat(512));
+    assert_eq!(
+        HwDisplay::open(Some(&long_drm), None).err(),
+        Some(HalStatus::ForbiddenPath)
+    );
+
+    // On hosts without DRM/fb this exercises the unavailable-display path. When
+    // a display handle exists, exercise argument rejection before the FFI open and
+    // tolerate either Mesa-unavailable (SysError) or a fully available GPU path.
+    match HwDisplay::open(None, None) {
+        Ok(display) => {
+            let empty_atlas = [0u8; 0];
+            let one_atlas = [0xAAu8; 1];
+            let four_atlas = [0x55u8; 4];
+            assert_eq!(
+                HwGles2Presenter::open(&display, 0, 480, &one_atlas, 1, 1).err(),
+                Some(HalStatus::InvalidArg)
+            );
+            assert_eq!(
+                HwGles2Presenter::open(&display, 800, 0, &one_atlas, 1, 1).err(),
+                Some(HalStatus::InvalidArg)
+            );
+            assert_eq!(
+                HwGles2Presenter::open(&display, 800, 480, &one_atlas, 0, 1).err(),
+                Some(HalStatus::InvalidArg)
+            );
+            assert_eq!(
+                HwGles2Presenter::open(&display, 800, 480, &one_atlas, 1, 0).err(),
+                Some(HalStatus::InvalidArg)
+            );
+            assert_eq!(
+                HwGles2Presenter::open(
+                    &display,
+                    (i32::MAX as u32).wrapping_add(1),
+                    480,
+                    &one_atlas,
+                    1,
+                    1
+                )
+                .err(),
+                Some(HalStatus::InvalidArg)
+            );
+            assert_eq!(
+                HwGles2Presenter::open(
+                    &display,
+                    800,
+                    (i32::MAX as u32).wrapping_add(1),
+                    &one_atlas,
+                    1,
+                    1
+                )
+                .err(),
+                Some(HalStatus::InvalidArg)
+            );
+            assert_eq!(
+                HwGles2Presenter::open(
+                    &display,
+                    800,
+                    480,
+                    &one_atlas,
+                    (i32::MAX as u32).wrapping_add(1),
+                    1
+                )
+                .err(),
+                Some(HalStatus::InvalidArg)
+            );
+            assert_eq!(
+                HwGles2Presenter::open(
+                    &display,
+                    800,
+                    480,
+                    &one_atlas,
+                    1,
+                    (i32::MAX as u32).wrapping_add(1)
+                )
+                .err(),
+                Some(HalStatus::InvalidArg)
+            );
+            assert_eq!(
+                HwGles2Presenter::open(&display, 800, 480, &empty_atlas, 1, 1).err(),
+                Some(HalStatus::InvalidArg)
+            );
+            assert_eq!(
+                HwGles2Presenter::open(&display, 800, 480, &one_atlas, 2, 2).err(),
+                Some(HalStatus::InvalidArg)
+            );
+            match HwGles2Presenter::open(&display, 800, 480, &four_atlas, 2, 2) {
+                Ok(presenter) => presenter.close(),
+                Err(err) => assert_eq!(err, HalStatus::SysError),
+            }
+            assert_eq!(
+                HwGles2Presenter::open(
+                    &display,
+                    i32::MAX as u32,
+                    i32::MAX as u32,
+                    &one_atlas,
+                    1,
+                    1
+                )
+                .err(),
+                Some(HalStatus::InvalidArg)
+            );
+
+            match HwGles2Presenter::open(&display, 800, 480, &one_atlas, 1, 1) {
+                Ok(mut presenter) => {
+                    assert_eq!(
+                        presenter.present(&[], &[run], &[], GLES2_VBO_SLOTS).err(),
+                        Some(HalStatus::InvalidArg)
+                    );
+                    assert_eq!(
+                        presenter.present(&[0.0; 7], &[], &[], 0).err(),
+                        Some(HalStatus::InvalidArg)
+                    );
+                    assert_eq!(
+                        presenter.present(&[], &[run], &[0; 3], 0).err(),
+                        Some(HalStatus::InvalidArg)
+                    );
+                    let mut tiny_rgba = [0u8; 4];
+                    assert!(matches!(
+                        presenter.read_rgba8888(&mut tiny_rgba),
+                        Ok(()) | Err(HalStatus::InvalidArg) | Err(HalStatus::SysError)
+                    ));
+                    presenter.close();
+                }
+                Err(err) => assert_eq!(err, HalStatus::SysError),
+            }
+        }
+        Err(err) => assert_eq!(err, HalStatus::SysError),
+    }
+}
