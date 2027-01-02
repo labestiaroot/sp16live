@@ -728,16 +728,20 @@ fn render_util_touch_cal(b: &mut PlanBuilder, _snap: &AppSnapshot, pane: RectI16
 
     // Row 1 (y=188..228, button y=192..232): covers (300, 200) for WF-02 TouchCal tests.
     let v1 = draw_util_row_shell_with_label_w(b, pane, 1, 52, "CAL", 56);
+    let cal_x = pane.x + 74;
+    let cal_w = (v1.right() as i16 - cal_x).max(240) as u16;
     b.matte_button(
-        RectI16::new(v1.x + 4, v1.y + 4, v1.w.saturating_sub(8), 40),
+        RectI16::new(cal_x, v1.y, cal_w, 40),
         "START 5-POINT CALIBRATION",
         true,
         UiMsg::StartTouchCal,
     );
 
     let v2 = draw_util_row_shell_with_label_w(b, pane, 2, 52, "RESET", 80);
+    let rst_x = pane.x + 98;
+    let rst_w = (v2.right() as i16 - rst_x).max(240) as u16;
     b.matte_button(
-        RectI16::new(v2.x + 4, v2.y + 4, v2.w.saturating_sub(8), 40),
+        RectI16::new(rst_x, v2.y, rst_w, 40),
         "RESET TO DEFAULT",
         false,
         UiMsg::ResetTouchCalDefault,
