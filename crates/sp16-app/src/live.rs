@@ -14204,17 +14204,19 @@ mod pr33_regression_tests {
         for screen in screens {
             let mut model = AppModel::new();
             let mut ui = UiState::new();
-            let effects =
-                dispatch_dev_ctl_command(DevCtlCommand::Nav(screen), &mut model, &mut ui);
-            assert_eq!(effects.len(), 1);
+            let fx = dispatch_dev_ctl_command(DevCtlCommand::Nav(screen), &mut model, &mut ui);
+            assert_eq!(fx.len(), 1);
             assert_eq!(model.active_screen(), screen);
         }
 
         let mut model = AppModel::new();
         let mut ui = UiState::new();
-        let effects =
-            dispatch_dev_ctl_command(DevCtlCommand::Touch { x: 400, y: 240 }, &mut model, &mut ui);
-        assert_eq!(effects.len(), 2);
+        let touch_fx = dispatch_dev_ctl_command(
+            DevCtlCommand::Touch { x: 400, y: 240 },
+            &mut model,
+            &mut ui,
+        );
+        assert_eq!(touch_fx.len(), 2);
         assert!(ui.last_screen.is_some());
 
         let mut model = AppModel::new();
@@ -14250,10 +14252,13 @@ mod pr33_regression_tests {
         let mut model = AppModel::new();
         let mut ui = UiState::new();
         for level in 1..=5u8 {
-            let effects =
-                dispatch_dev_ctl_command(DevCtlCommand::Backlight(level), &mut model, &mut ui);
-            assert_eq!(effects.len(), 1);
-            assert!(effects[0].save_config);
+            let fx = dispatch_dev_ctl_command(
+                DevCtlCommand::Backlight(level),
+                &mut model,
+                &mut ui,
+            );
+            assert_eq!(fx.len(), 1);
+            assert!(fx[0].save_config);
             assert_eq!(model.config().backlight_level, level);
         }
 
@@ -14283,43 +14288,31 @@ mod pr33_regression_tests {
             match button {
                 DevCtlButton::Play => {
                     assert!(!model.is_playing());
-                    let effects = dispatch_dev_ctl_command(
-                        DevCtlCommand::Btn(button),
-                        &mut model,
-                        &mut ui,
-                    );
+                    let effects =
+                        dispatch_dev_ctl_command(DevCtlCommand::Btn(button), &mut model, &mut ui);
                     assert_eq!(effects.len(), 1);
                     assert!(model.is_playing());
                 }
                 DevCtlButton::Stop => {
                     model.dispatch(Command::TogglePlay);
                     assert!(model.is_playing());
-                    let effects = dispatch_dev_ctl_command(
-                        DevCtlCommand::Btn(button),
-                        &mut model,
-                        &mut ui,
-                    );
+                    let effects =
+                        dispatch_dev_ctl_command(DevCtlCommand::Btn(button), &mut model, &mut ui);
                     assert_eq!(effects.len(), 1);
                     assert!(!model.is_playing());
                 }
                 DevCtlButton::Rec => {
                     assert!(!model.wave_edit().recording);
-                    let effects = dispatch_dev_ctl_command(
-                        DevCtlCommand::Btn(button),
-                        &mut model,
-                        &mut ui,
-                    );
+                    let effects =
+                        dispatch_dev_ctl_command(DevCtlCommand::Btn(button), &mut model, &mut ui);
                     assert_eq!(effects.len(), 1);
                     assert!(model.wave_edit().recording);
                 }
                 DevCtlButton::Undo => {
                     model.dispatch(Command::SetScreen(ScreenId::Mixer));
                     assert_eq!(model.active_screen(), ScreenId::Mixer);
-                    let effects = dispatch_dev_ctl_command(
-                        DevCtlCommand::Btn(button),
-                        &mut model,
-                        &mut ui,
-                    );
+                    let effects =
+                        dispatch_dev_ctl_command(DevCtlCommand::Btn(button), &mut model, &mut ui);
                     assert_eq!(effects.len(), 1);
                     assert_eq!(model.active_screen(), ScreenId::Home);
                 }
@@ -14327,11 +14320,8 @@ mod pr33_regression_tests {
                     model.dispatch(Command::SetScreen(ScreenId::Mixer));
                     model.dispatch(Command::Undo);
                     assert_eq!(model.active_screen(), ScreenId::Home);
-                    let effects = dispatch_dev_ctl_command(
-                        DevCtlCommand::Btn(button),
-                        &mut model,
-                        &mut ui,
-                    );
+                    let effects =
+                        dispatch_dev_ctl_command(DevCtlCommand::Btn(button), &mut model, &mut ui);
                     assert_eq!(effects.len(), 1);
                     assert_eq!(model.active_screen(), ScreenId::Mixer);
                 }
@@ -14343,62 +14333,44 @@ mod pr33_regression_tests {
                     );
                     assert_eq!(nav.len(), 1);
                     assert_eq!(model.active_screen(), ScreenId::Mixer);
-                    let effects = dispatch_dev_ctl_command(
-                        DevCtlCommand::Btn(button),
-                        &mut model,
-                        &mut ui,
-                    );
+                    let effects =
+                        dispatch_dev_ctl_command(DevCtlCommand::Btn(button), &mut model, &mut ui);
                     assert_eq!(effects.len(), 1);
                     assert_eq!(model.active_screen(), ScreenId::Home);
                 }
                 DevCtlButton::Context => {
                     assert!(!model.context_sheet().open);
-                    let effects = dispatch_dev_ctl_command(
-                        DevCtlCommand::Btn(button),
-                        &mut model,
-                        &mut ui,
-                    );
+                    let effects =
+                        dispatch_dev_ctl_command(DevCtlCommand::Btn(button), &mut model, &mut ui);
                     assert_eq!(effects.len(), 1);
                     assert!(model.context_sheet().open);
                 }
                 DevCtlButton::FxPicker => {
                     assert!(!model.fx_picker().open);
-                    let effects = dispatch_dev_ctl_command(
-                        DevCtlCommand::Btn(button),
-                        &mut model,
-                        &mut ui,
-                    );
+                    let effects =
+                        dispatch_dev_ctl_command(DevCtlCommand::Btn(button), &mut model, &mut ui);
                     assert_eq!(effects.len(), 1);
                     assert!(model.fx_picker().open);
                 }
                 DevCtlButton::PowerSheet => {
                     assert!(!model.power_sheet().visible);
-                    let effects = dispatch_dev_ctl_command(
-                        DevCtlCommand::Btn(button),
-                        &mut model,
-                        &mut ui,
-                    );
+                    let effects =
+                        dispatch_dev_ctl_command(DevCtlCommand::Btn(button), &mut model, &mut ui);
                     assert_eq!(effects.len(), 1);
                     assert!(model.power_sheet().visible);
                 }
                 DevCtlButton::RackLayer => {
                     let before = model.rack_layer_view();
-                    let effects = dispatch_dev_ctl_command(
-                        DevCtlCommand::Btn(button),
-                        &mut model,
-                        &mut ui,
-                    );
+                    let effects =
+                        dispatch_dev_ctl_command(DevCtlCommand::Btn(button), &mut model, &mut ui);
                     assert_eq!(effects.len(), 1);
                     assert_eq!(model.rack_layer_view(), !before);
                 }
                 DevCtlButton::HomeDual => {
                     model.dispatch(Command::SetScreen(ScreenId::Mixer));
                     ui.home_mode = HomeViewMode::Tracks4x4;
-                    let effects = dispatch_dev_ctl_command(
-                        DevCtlCommand::Btn(button),
-                        &mut model,
-                        &mut ui,
-                    );
+                    let effects =
+                        dispatch_dev_ctl_command(DevCtlCommand::Btn(button), &mut model, &mut ui);
                     assert_eq!(effects.len(), 2);
                     assert_eq!(ui.home_mode, HomeViewMode::DualSplit);
                     assert_eq!(model.active_screen(), ScreenId::Home);
@@ -14468,16 +14440,10 @@ mod pr33_regression_tests {
             ("TOUCH_CAL", ScreenId::TouchCal),
         ];
         for (token, screen) in screen_aliases {
-            let upper = format!("NAV {token}");
-            assert_eq!(
-                parse_dev_ctl_line(&upper),
-                Some(DevCtlCommand::Nav(screen))
-            );
-            let lower = format!("nav {}", token.to_ascii_lowercase());
-            assert_eq!(
-                parse_dev_ctl_line(&lower),
-                Some(DevCtlCommand::Nav(screen))
-            );
+            let s = format!("NAV {token}");
+            assert_eq!(parse_dev_ctl_line(&s), Some(DevCtlCommand::Nav(screen)));
+            let s = format!("nav {}", token.to_ascii_lowercase());
+            assert_eq!(parse_dev_ctl_line(&s), Some(DevCtlCommand::Nav(screen)));
         }
 
         let button_aliases = [
@@ -14494,16 +14460,10 @@ mod pr33_regression_tests {
             ("HOME_DUAL", DevCtlButton::HomeDual),
         ];
         for (token, button) in button_aliases {
-            let upper = format!("BTN {token}");
-            assert_eq!(
-                parse_dev_ctl_line(&upper),
-                Some(DevCtlCommand::Btn(button))
-            );
-            let lower = format!("btn {}", token.to_ascii_lowercase());
-            assert_eq!(
-                parse_dev_ctl_line(&lower),
-                Some(DevCtlCommand::Btn(button))
-            );
+            let s = format!("BTN {token}");
+            assert_eq!(parse_dev_ctl_line(&s), Some(DevCtlCommand::Btn(button)));
+            let s = format!("btn {}", token.to_ascii_lowercase());
+            assert_eq!(parse_dev_ctl_line(&s), Some(DevCtlCommand::Btn(button)));
         }
 
         let bad_lines = [
@@ -14575,7 +14535,10 @@ mod pr33_regression_tests {
                 delta: -32768,
             })
         );
-        assert_eq!(parse_dev_ctl_line("SEL -128"), Some(DevCtlCommand::Sel(-128)));
+        assert_eq!(
+            parse_dev_ctl_line("SEL -128"),
+            Some(DevCtlCommand::Sel(-128))
+        );
         assert_eq!(
             parse_dev_ctl_line("PAD 15 127"),
             Some(DevCtlCommand::Pad {
