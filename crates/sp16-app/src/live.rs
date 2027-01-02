@@ -14046,12 +14046,17 @@ mod pr33_regression_tests {
 
     #[test]
     fn bm08_idle_jitter_suppression_buckets_thermal_dsp_and_visualizers() {
-        let mut rt = RtTelemetry::default();
-        rt.active_voices = 0;
-        rt.active_racks_mask = 0;
-        rt.dsp_load_pct = 42.9;
-        rt.focused_fx_visual.lfo_phase = 0.37;
-        rt.focused_fx_visual.comp_gr_db = 7.5;
+        let mut rt = RtTelemetry {
+            active_voices: 0,
+            active_racks_mask: 0,
+            dsp_load_pct: 42.9,
+            focused_fx_visual: sp16_dsp::FxVisualSnapshot {
+                lfo_phase: 0.37,
+                comp_gr_db: 7.5,
+                ..RtTelemetry::default().focused_fx_visual
+            },
+            ..RtTelemetry::default()
+        };
 
         let a = QuantizedTelemetryKey::from_state(true, &rt, false, 51.2, 200, false);
         let b = QuantizedTelemetryKey::from_state(true, &rt, false, 51.4, 200, false);
