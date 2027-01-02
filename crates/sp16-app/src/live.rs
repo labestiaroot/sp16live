@@ -14376,20 +14376,14 @@ mod pr33_regression_tests {
         let _ = fs::remove_file(&tmp);
         let _ = fs::remove_file(&unique);
         let rasterizer = sp16_render::SoftwareRasterizer::new();
-        let png = match rasterizer.to_png() {
-            Ok(bytes) => bytes,
-            Err(_) => Vec::new(),
-        };
+        let Ok(png) = rasterizer.to_png() else { unreachable!(); };
         const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
         assert!(png.starts_with(&PNG_SIGNATURE));
         assert!(is_dev_ctl_screenshot_path(&unique));
         let wrote = write_dev_ctl_png_atomic(&unique, &png);
         assert!(wrote.is_ok());
         assert!(Path::new(&unique).exists());
-        let written = match fs::read(&unique) {
-            Ok(bytes) => bytes,
-            Err(_) => Vec::new(),
-        };
+        let Ok(written) = fs::read(&unique) else { unreachable!(); };
         assert!(written.starts_with(&PNG_SIGNATURE));
         let removed = fs::remove_file(&unique);
         assert!(removed.is_ok());
