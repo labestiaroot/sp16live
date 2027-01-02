@@ -2086,11 +2086,7 @@ fn render_lfo_pane(b: &mut PlanBuilder, trk: &TrackModel, telemetry: &TelemetryS
             label,
             UiTextStyle::Caption,
             UiTextAlign::Center,
-            if is_rate {
-                ACCENT_BLUE
-            } else {
-                ACCENT_GREEN
-            },
+            if is_rate { ACCENT_BLUE } else { ACCENT_GREEN },
         );
         b.add_compact_target(r, action);
     }
@@ -2240,11 +2236,7 @@ fn render_lfo_pane(b: &mut PlanBuilder, trk: &TrackModel, telemetry: &TelemetryS
                 lbl,
                 UiTextStyle::Caption,
                 UiTextAlign::Center,
-                if ms.enabled {
-                    ACCENT_GREEN
-                } else {
-                    TEXT_MUTED
-                },
+                if ms.enabled { ACCENT_GREEN } else { TEXT_MUTED },
             );
             b.add_compact_target(
                 r,
