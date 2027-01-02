@@ -874,11 +874,11 @@ pub fn render_parity_suite(out_dir: &Path) -> Result<ParitySuiteReport, String> 
 fn make_valid_rx(power_pressed: bool, hard_mute_echo: bool) -> [u8; PANEL_FRAME_LEN] {
     let mut raw = [0u8; PANEL_FRAME_LEN];
     raw[0] = PANEL_RX_HEADER;
-    raw[1] = 0xFF;
-    raw[2] = 0xFF;
-    raw[3] = 0xFF;
-    raw[4] = 0xFF;
-    raw[5] = if power_pressed { !0x10u8 } else { 0xFF };
+    raw[1] = 0x00;
+    raw[2] = 0x00;
+    raw[3] = 0x00;
+    raw[4] = 0x00;
+    raw[5] = if power_pressed { 0x00 } else { 0x10 };
     raw[62] = u8::from(hard_mute_echo);
     let crc = crc16_x25(&raw[..PANEL_CRC_LEN]);
     raw[124..=125].copy_from_slice(&crc.to_le_bytes());

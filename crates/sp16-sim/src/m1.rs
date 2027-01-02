@@ -191,7 +191,7 @@ pub fn telemetry_from_rt(rt: &RtTelemetry) -> TelemetrySnapshot {
             (rt.active_rack_track_vu[t].max_peak().clamp(0.0, 1.0) * 100.0).round() as u8;
     }
     snap.master_vu = (rt.master_vu.max_peak().clamp(0.0, 1.0) * 100.0).round() as u8;
-    snap.muted_zero_cost_mask = !rt.active_racks_mask;
+    snap.muted_zero_cost_mask = rt.muted_zero_cost_mask;
     snap.dsp_load_pct = rt.dsp_load_pct.clamp(0.0, 100.0).round() as u8;
     snap.eq_spectrum = rt.last_eq_spectrum;
     snap.detected_input_bpm = rt.detected_input_bpm;
@@ -1473,8 +1473,8 @@ fn run_wf10(out_dir: &Path, wavs: &mut Vec<WavArtifactReport>) -> Result<Workflo
     let r2 = RackId::from_const(1);
     let t1 = TrackId::from_const(0);
 
-    let r1_pulse = make_sine_sample(220.0, 1_024, 0.45, 16);
-    let r2_pulse = make_sine_sample(550.0, 1_024, 0.45, 16);
+    let r1_pulse = make_sine_sample(220.0, 22_050, 0.45, 16);
+    let r2_pulse = make_sine_sample(550.0, 22_050, 0.45, 16);
     engine
         .load_track_sample_mono(r1, t1, &r1_pulse)
         .map_err(|err| format!("WF-10: load R1 failed: {err:?}"))?;
@@ -1483,11 +1483,15 @@ fn run_wf10(out_dir: &Path, wavs: &mut Vec<WavArtifactReport>) -> Result<Workflo
         .map_err(|err| format!("WF-10: load R2 failed: {err:?}"))?;
 
     for rack in [r1, r2] {
+        engine.set_pattern_data(rack, t1, sp16_seq::PatternData::new());
         for step in [0u8, 4, 8, 12] {
-            engine.apply_command(RtCommand::ToggleStep {
+            let mut step_ev = sp16_seq::StepEvent::trigger(100);
+            step_ev.gate_ticks = 0;
+            engine.apply_command(RtCommand::SetStepEvent {
                 rack,
                 track: t1,
                 step: StepIdx::from_const(step),
+                event: step_ev,
             });
         }
     }

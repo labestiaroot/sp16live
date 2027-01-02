@@ -2057,6 +2057,12 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                 model.dispatch(Command::SelectBrowserSoundTarget { rack, track });
             } else {
                 model.dispatch(Command::SelectRack(rack));
+                if model.active_screen() == ScreenId::Home
+                    && ui.home_mode == HomeViewMode::DualSplit
+                    && !model.rack_layer_view()
+                {
+                    model.dispatch(Command::ToggleRackLayerView);
+                }
                 if model.active_screen() == ScreenId::Mixer
                     && matches!(model.mixer_level(), MixerLevel::RackTracks(_))
                 {
@@ -2085,6 +2091,17 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                     let muted = !model.track_muted(rack, track);
                     model.dispatch(Command::TrackMute { rack, track, muted });
                 }
+            } else if model.active_screen() == ScreenId::Home
+                && ui.home_mode == HomeViewMode::DualSplit
+            {
+                // In DualSplit, TapMatrixCell is emitted by the right-pane 4x4 Tracks grid.
+                // Selecting a Track focuses the Tracks plane while remaining in DualSplit.
+                if let Some(track) = TrackId::new(cell) {
+                    if model.rack_layer_view() {
+                        model.dispatch(Command::ToggleRackLayerView);
+                    }
+                    model.dispatch(Command::SelectTrack(track));
+                }
             } else if model.rack_layer_view() {
                 if let Some(rack) = RackId::new(cell) {
                     model.dispatch(Command::SelectRack(rack));
@@ -2095,26 +2112,30 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
         }
         UiMsg::ToggleRackLayerView => {
             model.dispatch(Command::ToggleRackLayerView);
-            ui.home_mode = if model.rack_layer_view() {
-                HomeViewMode::Racks4x4
-            } else {
-                HomeViewMode::Tracks4x4
-            };
+            if ui.home_mode != HomeViewMode::DualSplit {
+                ui.home_mode = if model.rack_layer_view() {
+                    HomeViewMode::Racks4x4
+                } else {
+                    HomeViewMode::Tracks4x4
+                };
+            }
         }
         UiMsg::SetRackLayerView(enabled) => {
             if model.rack_layer_view() != enabled {
                 model.dispatch(Command::ToggleRackLayerView);
             }
-            ui.home_mode = if enabled {
-                HomeViewMode::Racks4x4
-            } else {
-                HomeViewMode::Tracks4x4
-            };
+            if ui.home_mode != HomeViewMode::DualSplit {
+                ui.home_mode = if enabled {
+                    HomeViewMode::Racks4x4
+                } else {
+                    HomeViewMode::Tracks4x4
+                };
+            }
         }
         UiMsg::SetHomeViewMode(mode) => {
             ui.home_mode = mode;
             match mode {
-                HomeViewMode::Tracks4x4 | HomeViewMode::DualSplit => {
+                HomeViewMode::Tracks4x4 => {
                     if model.rack_layer_view() {
                         model.dispatch(Command::ToggleRackLayerView);
                     }
@@ -2124,7 +2145,7 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                         model.dispatch(Command::ToggleRackLayerView);
                     }
                 }
-                HomeViewMode::PerfStrip => {}
+                HomeViewMode::DualSplit | HomeViewMode::PerfStrip => {}
             }
         }
         UiMsg::OpenTouchStripScreen => {
@@ -2139,6 +2160,12 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                 let rack = model.sample_browser().target.rack;
                 model.dispatch(Command::SelectBrowserSoundTarget { rack, track });
             } else {
+                if model.active_screen() == ScreenId::Home
+                    && ui.home_mode == HomeViewMode::DualSplit
+                    && model.rack_layer_view()
+                {
+                    model.dispatch(Command::ToggleRackLayerView);
+                }
                 model.dispatch(Command::SelectTrack(track));
             }
         }
@@ -5828,11 +5855,13 @@ fn apply_surface_action(
         }
         SurfaceAction::ToggleRackLayer => {
             model.dispatch(Command::ToggleRackLayerView);
-            ui.home_mode = if model.rack_layer_view() {
-                HomeViewMode::Racks4x4
-            } else {
-                HomeViewMode::Tracks4x4
-            };
+            if ui.home_mode != HomeViewMode::DualSplit {
+                ui.home_mode = if model.rack_layer_view() {
+                    HomeViewMode::Racks4x4
+                } else {
+                    HomeViewMode::Tracks4x4
+                };
+            }
         }
         SurfaceAction::ToggleSilentTrackMode => {
             let mut next = *model.focus();
@@ -5918,6 +5947,12 @@ fn apply_surface_action(
                 let rack = model.sample_browser().target.rack;
                 model.dispatch(Command::SelectBrowserSoundTarget { rack, track });
             } else {
+                if model.active_screen() == ScreenId::Home
+                    && ui.home_mode == HomeViewMode::DualSplit
+                    && model.rack_layer_view()
+                {
+                    model.dispatch(Command::ToggleRackLayerView);
+                }
                 model.dispatch(Command::SelectTrack(track));
             }
         }
@@ -5927,6 +5962,12 @@ fn apply_surface_action(
                 model.dispatch(Command::SelectBrowserSoundTarget { rack, track });
             } else {
                 model.dispatch(Command::SelectRack(rack));
+                if model.active_screen() == ScreenId::Home
+                    && ui.home_mode == HomeViewMode::DualSplit
+                    && !model.rack_layer_view()
+                {
+                    model.dispatch(Command::ToggleRackLayerView);
+                }
                 if model.active_screen() == ScreenId::Mixer
                     && matches!(model.mixer_level(), MixerLevel::RackTracks(_))
                 {
@@ -6123,6 +6164,7 @@ mod c20_ui_regressions {
         sample_browser_selected_orig_index, update_ui, ActiveDrag, ConfirmDialogKind,
         CopyTargetKind, DragKind, FxSlotTarget, KeyboardTarget, UiMsg, UiState,
     };
+    use crate::HomeViewMode;
     use crate::RectI16;
     use sp16_core::{RackId, ScreenId, SurfaceAction, TrackId};
     use sp16_model::{AppModel, Command, FxCategoryChip, MixerLevel};
@@ -6827,5 +6869,141 @@ mod c20_ui_regressions {
         let _ = update_ui(&mut model, &mut ui, UiMsg::OpenScalePopup);
         assert!(ui.scale_popup_open);
         assert!(!ui.fx_presets_open);
+    }
+
+    #[test]
+    fn bm04_dualsplit_toggle_rack_layer_keeps_dualsplit_and_switches_selector_target() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        assert_eq!(model.active_screen(), ScreenId::Home);
+        assert_eq!(ui.home_mode, HomeViewMode::DualSplit);
+        assert!(!model.rack_layer_view());
+
+        // Initially Tracks 4x4 is focused: SelectorStep moves selected_track.
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectorStep(2));
+        assert_eq!(model.focus().selected_track, TrackId::from_const(2));
+        assert_eq!(model.focus().focused_rack, RackId::from_const(0));
+
+        // Toggling rack_layer_view in DualSplit keeps DualSplit and focuses Racks 4x4.
+        let _ = update_ui(&mut model, &mut ui, UiMsg::ToggleRackLayerView);
+        assert_eq!(ui.home_mode, HomeViewMode::DualSplit);
+        assert!(model.rack_layer_view());
+
+        // Visual focus indicator highlights left Racks pane (x=6) with 2px ACCENT_BLUE border & header.
+        let snap_racks = model.snapshot();
+        let tel_racks = crate::TelemetrySnapshot::from_snapshot(&snap_racks);
+        let plan_racks = crate::view::view_ui(&snap_racks, &tel_racks, &ui);
+        assert!(plan_racks.commands.iter().any(|cmd| matches!(
+            cmd,
+            crate::DrawCmd::StrokeRoundedRect { rect, stroke_width: 2, color, .. }
+                if rect.x == 6 && *color == crate::theme::ACCENT_BLUE
+        )));
+        assert!(plan_racks.commands.iter().any(|cmd| matches!(
+            cmd,
+            crate::DrawCmd::StyledText { rect, color, .. }
+                if rect.x == 14 && *color == crate::theme::ACCENT_BLUE
+        )));
+
+        // SelectorStep now navigates focused_rack (R01..R16) while selected_track stays unchanged.
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectorStep(3));
+        assert_eq!(model.focus().focused_rack, RackId::from_const(3));
+        assert_eq!(model.focus().selected_track, TrackId::from_const(2));
+
+        // SurfaceAction::ToggleRackLayer toggles back to Tracks while staying in DualSplit.
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::Surface(SurfaceAction::ToggleRackLayer),
+        );
+        assert_eq!(ui.home_mode, HomeViewMode::DualSplit);
+        assert!(!model.rack_layer_view());
+
+        // Visual focus indicator now highlights right Tracks pane (x=404) with 2px ACCENT_BLUE border & header.
+        let snap_tracks = model.snapshot();
+        let tel_tracks = crate::TelemetrySnapshot::from_snapshot(&snap_tracks);
+        let plan_tracks = crate::view::view_ui(&snap_tracks, &tel_tracks, &ui);
+        assert!(plan_tracks.commands.iter().any(|cmd| matches!(
+            cmd,
+            crate::DrawCmd::StrokeRoundedRect { rect, stroke_width: 2, color, .. }
+                if rect.x == 404 && *color == crate::theme::ACCENT_BLUE
+        )));
+        assert!(plan_tracks.commands.iter().any(|cmd| matches!(
+            cmd,
+            crate::DrawCmd::StyledText { rect, color, .. }
+                if rect.x == 412 && *color == crate::theme::ACCENT_BLUE
+        )));
+
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectorStep(1));
+        assert_eq!(model.focus().selected_track, TrackId::from_const(3));
+        assert_eq!(model.focus().focused_rack, RackId::from_const(3));
+
+        // Explicit SetHomeViewMode(Racks4x4) zooms to Racks with rack_layer_view=true,
+        // and SetHomeViewMode(DualSplit) preserves rack_layer_view=true.
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::SetHomeViewMode(HomeViewMode::Racks4x4),
+        );
+        assert_eq!(ui.home_mode, HomeViewMode::Racks4x4);
+        assert!(model.rack_layer_view());
+
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::SetHomeViewMode(HomeViewMode::DualSplit),
+        );
+        assert_eq!(ui.home_mode, HomeViewMode::DualSplit);
+        assert!(model.rack_layer_view());
+    }
+
+    #[test]
+    fn bm04_dualsplit_tapping_rack_or_track_cell_switches_selector_focus_plane() {
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        assert_eq!(ui.home_mode, HomeViewMode::DualSplit);
+        assert!(!model.rack_layer_view());
+
+        // Tapping a Rack cell in DualSplit focuses Racks 4x4 while staying in DualSplit.
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::SelectMiniRack(RackId::from_const(4)),
+        );
+        assert_eq!(ui.home_mode, HomeViewMode::DualSplit);
+        assert!(model.rack_layer_view());
+        assert_eq!(model.focus().focused_rack, RackId::from_const(4));
+
+        // SelectorStep now moves focused_rack.
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectorStep(2));
+        assert_eq!(model.focus().focused_rack, RackId::from_const(6));
+        assert_eq!(model.focus().selected_track, TrackId::from_const(0));
+
+        // Tapping a Track cell in DualSplit (TapMatrixCell) focuses Tracks 4x4 while staying in DualSplit.
+        let _ = update_ui(&mut model, &mut ui, UiMsg::TapMatrixCell(5));
+        assert_eq!(ui.home_mode, HomeViewMode::DualSplit);
+        assert!(!model.rack_layer_view());
+        assert_eq!(model.focus().selected_track, TrackId::from_const(5));
+        assert_eq!(model.focus().focused_rack, RackId::from_const(6));
+
+        // SelectorStep now moves selected_track.
+        let _ = update_ui(&mut model, &mut ui, UiMsg::SelectorStep(2));
+        assert_eq!(model.focus().selected_track, TrackId::from_const(7));
+        assert_eq!(model.focus().focused_rack, RackId::from_const(6));
+
+        // Explicit UiMsg::SelectTrack also focuses Tracks when rack_layer_view is true in DualSplit.
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::SelectMiniRack(RackId::from_const(1)),
+        );
+        assert!(model.rack_layer_view());
+        let _ = update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::SelectTrack(TrackId::from_const(3)),
+        );
+        assert_eq!(ui.home_mode, HomeViewMode::DualSplit);
+        assert!(!model.rack_layer_view());
+        assert_eq!(model.focus().selected_track, TrackId::from_const(3));
     }
 }

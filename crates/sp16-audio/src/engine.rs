@@ -318,6 +318,7 @@ impl TrackLiveModState {
 struct RackDspUnit {
     rack_id: RackId,
     // Staged snapshots populated by Core 3 before dispatch and synced back after dispatch.
+    active_tracks_mask: u16,
     tracks_cfg: [TrackAudioConfig; TRACK_COUNT],
     route_fades: [SelectorFade; TRACK_COUNT],
     staged_voices: [VoiceSlot; GLOBAL_VOICE_COUNT],
@@ -365,6 +366,7 @@ struct RackDspUnit {
     buf_r: [f32; BLOCK_FRAMES],
     gain: f32,
     pan: f32,
+    track_peaks: [f32; TRACK_COUNT],
     max_track_peak: f32,
     vu: VuMeter,
     last_eq_spectrum: Option<[f32; 32]>,
@@ -375,6 +377,7 @@ impl RackDspUnit {
     fn new(rack_id: RackId) -> Self {
         Self {
             rack_id,
+            active_tracks_mask: 0xFFFF,
             tracks_cfg: core::array::from_fn(|t| {
                 TrackAudioConfig::with_default_slot((rack_id.index() * TRACK_COUNT + t) as u16)
             }),
@@ -419,6 +422,7 @@ impl RackDspUnit {
             buf_r: [0.0; BLOCK_FRAMES],
             gain: 1.0,
             pan: 0.0,
+            track_peaks: [0.0; TRACK_COUNT],
             max_track_peak: 0.0,
             vu: VuMeter::SILENT,
             last_eq_spectrum: None,
@@ -654,6 +658,7 @@ impl ForkJoinTask for RackParallelTask {
         unit.local_send_b_l.fill(0.0);
         unit.local_send_b_r.fill(0.0);
         unit.local_direct.clear();
+        unit.track_peaks = [0.0; TRACK_COUNT];
         unit.max_track_peak = 0.0;
         unit.mod_evals_this_block = 0;
         unit.last_eq_spectrum = None;
@@ -672,6 +677,23 @@ impl ForkJoinTask for RackParallelTask {
                                 let _ = self.sidechain_taps_postinsert_ref.with_slice(
                                     |global_sc_taps_postinsert| {
                                         for t in 0..TRACK_COUNT {
+                                            // 2D Idle-Sleep: skip sleeping tracks cleanly (zero stale taps/VUs).
+                                            if (unit.active_tracks_mask & (1u16 << t)) == 0
+                                                && p6_track_in_this_rack != Some(t as u8)
+                                            {
+                                                unit.last_mod_eval[t] = ModEvalOutput::ZERO;
+                                                if is_focused_rack {
+                                                    unit.track_vus[t] = VuMeter::SILENT;
+                                                }
+                                                if has_sc {
+                                                    unit.track_taps[t] = Block64Stereo::silent();
+                                                    unit.track_taps_pre[t] =
+                                                        Block64Stereo::silent();
+                                                    unit.track_taps_postinsert[t] =
+                                                        Block64Stereo::silent();
+                                                }
+                                                continue;
+                                            }
                                             let track_id = TrackId::clamped(t as u8);
                                             let tcfg = unit.tracks_cfg[t];
 
@@ -1128,6 +1150,7 @@ impl ForkJoinTask for RackParallelTask {
                                             }
 
                                             let t_peak = stereo_peak(&unit.track_l, &unit.track_r);
+                                            unit.track_peaks[t] = t_peak;
                                             if t_peak > unit.max_track_peak {
                                                 unit.max_track_peak = t_peak;
                                             }
@@ -1327,6 +1350,8 @@ pub struct AudioEngine {
     focused_fx_target: FxSlotTarget,
     active_racks_mask: u16,
     silent_blocks: [u8; RACK_COUNT],
+    active_tracks_mask: [u16; RACK_COUNT],
+    track_silent_blocks: [[u8; TRACK_COUNT]; RACK_COUNT],
     blocks_processed: u64,
     sample_clock: u64,
     pattern_launches_committed: u32,
@@ -1498,6 +1523,8 @@ impl AudioEngine {
             },
             active_racks_mask: 0xFFFF,
             silent_blocks: [0; RACK_COUNT],
+            active_tracks_mask: [0xFFFF; RACK_COUNT],
+            track_silent_blocks: [[0; TRACK_COUNT]; RACK_COUNT],
             blocks_processed: 0,
             sample_clock: 0,
             pattern_launches_committed: 0,
@@ -1717,6 +1744,27 @@ impl AudioEngine {
     }
 
     #[inline]
+    pub const fn active_tracks_mask(&self, rack: RackId) -> u16 {
+        self.active_tracks_mask[rack.index()]
+    }
+
+    /// Bitmask (`bit r`) of racks that are genuinely non-audible (`!is_rack_audible(r)`)
+    /// AND currently sleeping (`(active_racks_mask & (1 << r)) == 0`).
+    #[inline]
+    pub fn muted_zero_cost_mask(&self) -> u16 {
+        let mut mask = 0u16;
+        for r in 0..RACK_COUNT {
+            let bit = 1u16 << r;
+            if (self.active_racks_mask & bit) == 0
+                && !self.seq.is_rack_audible(RackId::clamped(r as u8))
+            {
+                mask |= bit;
+            }
+        }
+        mask
+    }
+
+    #[inline]
     pub const fn silent_blocks(&self) -> &[u8; RACK_COUNT] {
         &self.silent_blocks
     }
@@ -1930,12 +1978,7 @@ impl AudioEngine {
         if let Some(old) = old_opt {
             self.retire_object(RetiredObject::ClapSlot(old));
         }
-        match target {
-            FxSlotTarget::Track { rack, .. } | FxSlotTarget::RackBus { rack, .. } => {
-                self.wake_rack(rack);
-            }
-            _ => {}
-        }
+        self.wake_fx_target(target);
         Ok(pool_idx)
     }
 
@@ -1960,12 +2003,13 @@ impl AudioEngine {
         if let Some(old) = old_opt {
             self.retire_object(RetiredObject::ClapSlot(old));
         }
-        self.wake_rack(rack);
+        self.wake_track(rack, track);
         Ok(pool_idx)
     }
 
     /// Remove a hosted CLAP FX plugin from `target` (off-RT).
     pub fn remove_clap_fx(&mut self, target: FxSlotTarget) -> Option<ClapSlotRuntime> {
+        self.wake_fx_target(target);
         self.clap_pool.remove(ClapSlotBinding::Fx(target))
     }
 
@@ -1975,6 +2019,7 @@ impl AudioEngine {
         rack: RackId,
         track: TrackId,
     ) -> Option<ClapSlotRuntime> {
+        self.wake_track(rack, track);
         self.clap_pool
             .remove(ClapSlotBinding::TrackInstrument { rack, track })
     }
@@ -1997,12 +2042,19 @@ impl AudioEngine {
         dst: SidechainNode,
     ) -> Result<(), AudioEngineError> {
         self.sidechain.connect(src, dst)?;
+        self.wake_sidechain_node(src);
+        self.wake_sidechain_node(dst);
         Ok(())
     }
 
     /// Remove a directed sidechain route `src -> dst`.
     pub fn disconnect_sidechain(&mut self, src: SidechainNode, dst: SidechainNode) -> bool {
-        self.sidechain.disconnect(src, dst)
+        let removed = self.sidechain.disconnect(src, dst);
+        if removed {
+            self.wake_sidechain_node(src);
+            self.wake_sidechain_node(dst);
+        }
+        removed
     }
 
     #[inline]
@@ -2022,13 +2074,19 @@ impl AudioEngine {
         depth: f32,
         enabled: bool,
     ) -> bool {
-        self.mod_matrix
-            .set_slot(rack, track, slot_idx, source, dest, depth, enabled)
+        let ok = self
+            .mod_matrix
+            .set_slot(rack, track, slot_idx, source, dest, depth, enabled);
+        if ok {
+            self.wake_track(rack, track);
+        }
+        ok
     }
 
     /// Clear one slot (`0..16`) of `(rack, track)`'s `ModMatrixGrid`.
     pub fn clear_mod_slot(&mut self, rack: RackId, track: TrackId, slot_idx: usize) {
         self.mod_matrix.clear_slot(rack, track, slot_idx);
+        self.wake_track(rack, track);
     }
 
     /// Set explicit modulation source sample values for `(rack, track)` (enables deterministic
@@ -2040,6 +2098,7 @@ impl AudioEngine {
             lm.manual_override = true;
             lm.manual_inputs = inputs;
         }
+        self.wake_track(rack, track);
     }
 
     /// Update live pad aftertouch / poly-pressure (`0.0..=1.0` -> `Macro1`) WITHOUT toggling
@@ -2050,6 +2109,7 @@ impl AudioEngine {
             let lm = &mut unit.live_mods[track.index()];
             lm.manual_inputs.macro1 = scrub_f32(pressure).clamp(0.0, 1.0);
         }
+        self.wake_track(rack, track);
     }
 
     /// Configure one of the two live per-track 8-shape tempo-synced `Lfo`s (`lfo_index` `0` or `1`)
@@ -2080,6 +2140,7 @@ impl AudioEngine {
             lfo.set_rate_hz(rate_hz);
             lfo.set_tempo_sync(tempo_sync, bpm, beats_per_cycle);
         }
+        self.wake_track(rack, track);
     }
 
     /// Inspect the last evaluated modulation deltas for `(rack, track)`.
@@ -2093,26 +2154,29 @@ impl AudioEngine {
 
     /// Claim exclusive Prophet-6 AFS ownership (`maxActive = 1`, `256`-sample handoff fade).
     pub fn claim_prophet6(&mut self, owner: Prophet6Owner) {
+        let prev = self.prophet6.owner();
         self.prophet6.claim(owner);
-        match owner {
-            Prophet6Owner::Rack(r) | Prophet6Owner::Track(r, _) => self.wake_rack(r),
-            Prophet6Owner::Master | Prophet6Owner::None => {}
-        }
+        self.wake_prophet6_owner(prev);
+        self.wake_prophet6_owner(owner);
     }
 
     /// Release exclusive Prophet-6 AFS ownership back to [`Prophet6Owner::None`].
     pub fn release_prophet6(&mut self) {
+        let prev = self.prophet6.owner();
         self.prophet6.release();
+        self.wake_prophet6_owner(prev);
     }
 
     /// Toggle digital bypass on Prophet-6 AFS (never touches `GPIO5_IO05` pin `133`, `ERR-11`).
     pub fn set_prophet6_bypass(&mut self, bypassed: bool) {
         self.prophet6.set_bypass(bypassed);
+        self.wake_prophet6_owner(self.prophet6.owner());
     }
 
     /// Set normalized physical Prophet-6 `DRIVE` pot (`0.0..=1.0` -> `1.0..=4.0` send gain).
     pub fn set_prophet6_drive(&mut self, norm: f32) {
         self.prophet6.set_drive(norm);
+        self.wake_prophet6_owner(self.prophet6.owner());
     }
 
     /// Start live real-time hardware ping calibration on the `p6_send`/`p6_ret` streams.
@@ -2140,9 +2204,13 @@ impl AudioEngine {
         match self.samples.replace(slot, sample) {
             Ok(Some(old)) => {
                 self.retire_object(RetiredObject::Sample(old));
+                self.wake_tracks_bound_to_sample(slot);
                 Ok(())
             }
-            Ok(None) => Ok(()),
+            Ok(None) => {
+                self.wake_tracks_bound_to_sample(slot);
+                Ok(())
+            }
             Err(returned) => {
                 self.retire_object(RetiredObject::Sample(returned));
                 Err(AudioEngineError::InvalidSampleSlot)
@@ -2176,6 +2244,7 @@ impl AudioEngine {
         let slot = (rack.index() * TRACK_COUNT + track.index()) as u16;
         self.load_sample_mono(slot, samples)?;
         self.tracks[rack.index()][track.index()].sample_slot = Some(slot);
+        self.wake_track(rack, track);
         Ok(slot)
     }
 
@@ -2247,7 +2316,7 @@ impl AudioEngine {
         match target {
             FxSlotTarget::Track { rack, track, slot } => {
                 self.track_fx.assign_slot(rack, track, slot.get(), kind)?;
-                self.wake_rack(rack);
+                self.wake_track(rack, track);
                 Ok(())
             }
             other => {
@@ -2282,7 +2351,7 @@ impl AudioEngine {
             FxSlotTarget::Track { rack, track, slot } => {
                 self.track_fx
                     .assign_studio_slot(rack, track, slot.get(), kind)?;
-                self.wake_rack(rack);
+                self.wake_track(rack, track);
                 Ok(())
             }
             other => {
@@ -2306,7 +2375,7 @@ impl AudioEngine {
 
     /// Update normalized `K1..K6` parameters on a bound FX slot.
     pub fn set_fx_params(&mut self, target: FxSlotTarget, params: FxParams) -> bool {
-        match target {
+        let ok = match target {
             FxSlotTarget::Track { rack, track, slot } => {
                 self.track_fx
                     .set_slot_params(rack, track, slot.get(), params)
@@ -2314,7 +2383,11 @@ impl AudioEngine {
             other => self
                 .with_bus_fx_slot_mut(other, |slot_ref, _| slot_ref.set_params(params))
                 .unwrap_or(false),
+        };
+        if ok {
+            self.wake_fx_target(target);
         }
+        ok
     }
 
     /// Configure tempo sync (`enabled`, `division`) on any FX slot.
@@ -2326,7 +2399,7 @@ impl AudioEngine {
     ) -> bool {
         let bpm = (self.seq.effective_bpm_x100() as f32) * 0.01;
         let phase = ((self.seq.global_tick % u64::from(PPQ)) as f32) / (PPQ as f32);
-        match target {
+        let ok = match target {
             FxSlotTarget::Track { rack, track, slot } => {
                 self.track_fx
                     .set_slot_tempo_sync(rack, track, slot.get(), enabled, division)
@@ -2337,12 +2410,16 @@ impl AudioEngine {
                     true
                 })
                 .unwrap_or(false),
+        };
+        if ok {
+            self.wake_fx_target(target);
         }
+        ok
     }
 
     /// Configure delay topology (`Digital` or `Tape`) on any FX slot.
     pub fn set_fx_delay_mode(&mut self, target: FxSlotTarget, mode: DelayMode) -> bool {
-        match target {
+        let ok = match target {
             FxSlotTarget::Track { rack, track, slot } => {
                 self.track_fx
                     .set_slot_delay_mode(rack, track, slot.get(), mode)
@@ -2353,12 +2430,16 @@ impl AudioEngine {
                     true
                 })
                 .unwrap_or(false),
+        };
+        if ok {
+            self.wake_fx_target(target);
         }
+        ok
     }
 
     /// Configure `StudioCompFx` look-ahead time (`0.0..=2.0 ms`, up to `88` samples @ `44.1 kHz`).
     pub fn set_fx_comp_lookahead_ms(&mut self, target: FxSlotTarget, lookahead_ms: f32) -> bool {
-        match target {
+        let ok = match target {
             FxSlotTarget::Track { rack, track, slot } => {
                 self.track_fx
                     .set_slot_comp_lookahead_ms(rack, track, slot.get(), lookahead_ms)
@@ -2368,12 +2449,16 @@ impl AudioEngine {
                     slot_ref.set_comp_lookahead_ms(lookahead_ms)
                 })
                 .unwrap_or(false),
+        };
+        if ok {
+            self.wake_fx_target(target);
         }
+        ok
     }
 
     /// Bypass or re-enable a specific FX slot without touching sibling slots.
     pub fn set_fx_bypass(&mut self, target: FxSlotTarget, bypassed: bool) -> bool {
-        match target {
+        let ok = match target {
             FxSlotTarget::Track { rack, track, slot } => {
                 self.track_fx
                     .set_slot_bypass(rack, track, slot.get(), bypassed)
@@ -2381,12 +2466,16 @@ impl AudioEngine {
             other => self
                 .with_bus_fx_slot_mut(other, |slot_ref, _| slot_ref.set_bypass(bypassed))
                 .unwrap_or(false),
+        };
+        if ok {
+            self.wake_fx_target(target);
         }
+        ok
     }
 
     /// Remove a specific FX slot without touching sibling slots.
     pub fn remove_fx(&mut self, target: FxSlotTarget) -> bool {
-        match target {
+        let ok = match target {
             FxSlotTarget::Track { rack, track, slot } => {
                 self.track_fx.remove_slot(rack, track, slot.get())
             }
@@ -2398,7 +2487,11 @@ impl AudioEngine {
                     slot_ref.remove()
                 })
                 .unwrap_or(false),
+        };
+        if ok {
+            self.wake_fx_target(target);
         }
+        ok
     }
 
     /// Clicklessly swap two Track FX slots (`0..=2`) over a 441-sample (`10 ms`) equal-power fade.
@@ -2411,7 +2504,7 @@ impl AudioEngine {
     ) -> Result<(), AudioEngineError> {
         self.track_fx
             .swap_track_fx_slots(rack, track, slot_a, slot_b)?;
-        self.wake_rack(rack);
+        self.wake_track(rack, track);
         Ok(())
     }
 
@@ -2469,10 +2562,60 @@ impl AudioEngine {
     }
 
     #[inline]
+    fn wake_track(&mut self, rack: RackId, track: TrackId) {
+        let r = rack.index();
+        let t = track.index();
+        self.active_tracks_mask[r] |= 1u16 << t;
+        self.active_racks_mask |= 1u16 << r;
+        self.track_silent_blocks[r][t] = 0;
+        self.silent_blocks[r] = 0;
+    }
+
+    #[inline]
     fn wake_rack(&mut self, rack: RackId) {
         let r = rack.index();
+        self.active_tracks_mask[r] = 0xFFFF;
         self.active_racks_mask |= 1u16 << r;
+        self.track_silent_blocks[r] = [0; TRACK_COUNT];
         self.silent_blocks[r] = 0;
+    }
+
+    #[inline]
+    fn wake_fx_target(&mut self, target: FxSlotTarget) {
+        match target {
+            FxSlotTarget::Track { rack, track, .. } => self.wake_track(rack, track),
+            FxSlotTarget::RackBus { rack, .. } => self.wake_rack(rack),
+            FxSlotTarget::SendBus { .. } | FxSlotTarget::Master { .. } => {}
+        }
+    }
+
+    #[inline]
+    fn wake_sidechain_node(&mut self, node: SidechainNode) {
+        match node {
+            SidechainNode::Track { rack, track } => self.wake_track(rack, track),
+            SidechainNode::Rack(rack) => self.wake_rack(rack),
+            SidechainNode::Send(_) | SidechainNode::Master => {}
+        }
+    }
+
+    #[inline]
+    fn wake_prophet6_owner(&mut self, owner: Prophet6Owner) {
+        match owner {
+            Prophet6Owner::Track(r, t) => self.wake_track(r, t),
+            Prophet6Owner::Rack(r) => self.wake_rack(r),
+            Prophet6Owner::Master | Prophet6Owner::None => {}
+        }
+    }
+
+    #[inline]
+    fn wake_tracks_bound_to_sample(&mut self, slot: u16) {
+        for r in 0..RACK_COUNT {
+            for t in 0..TRACK_COUNT {
+                if self.tracks[r][t].sample_slot == Some(slot) {
+                    self.wake_track(RackId::clamped(r as u8), TrackId::clamped(t as u8));
+                }
+            }
+        }
     }
 
     #[inline]
@@ -2678,7 +2821,7 @@ impl AudioEngine {
         let midi_note =
             (i16::from(cfg.midi_base_note) + i16::from(pitch_offset_semitones)).clamp(0, 127) as u8;
 
-        self.wake_rack(rack);
+        self.wake_track(rack, track);
 
         // Update track's live ModSource::Velocity & trigger Trigger/OneShot LFOs.
         if let Some(mut unit) = self.rack_parallel.units[rack.index()].borrow_mut_lockfree() {
@@ -2796,6 +2939,9 @@ impl AudioEngine {
     fn apply_step_plocks_and_motion(&mut self, trig: &SeqTrigger) {
         let r = trig.rack.index();
         let t = trig.track.index();
+        if trig.plock_mask != 0 || trig.motion_values.iter().any(|&v| v > 0) {
+            self.wake_track(trig.rack, trig.track);
+        }
         let cfg = &mut self.tracks[r][t];
         let mask = trig.plock_mask;
         if mask != 0 {
@@ -3036,6 +3182,7 @@ impl AudioEngine {
                 }
             }
             RtCommand::ReleaseTrack { rack, track } => {
+                self.wake_track(rack, track);
                 self.voices.release_track(rack, track);
                 let cfg = self.tracks[rack.index()][track.index()];
                 let mut notes = [0u8; 4];
@@ -3069,12 +3216,15 @@ impl AudioEngine {
             }
             RtCommand::SetTrackGain { rack, track, gain } => {
                 self.tracks[rack.index()][track.index()].gain = clean_gain(gain, 2.0);
+                self.wake_track(rack, track);
             }
             RtCommand::SetTrackPan { rack, track, pan } => {
                 self.tracks[rack.index()][track.index()].pan = clean_pan(pan);
+                self.wake_track(rack, track);
             }
             RtCommand::SetTrackMute { rack, track, muted } => {
                 self.seq.set_track_muted(rack, track, muted);
+                self.wake_track(rack, track);
                 if muted {
                     self.voices.fade_out_track(rack, track);
                     let cancelled = self.note_off_scheduler.cancel_track(
@@ -3087,11 +3237,13 @@ impl AudioEngine {
             }
             RtCommand::SetTrackSolo { rack, track, solo } => {
                 self.seq.set_track_solo(rack, track, solo);
+                self.wake_rack(rack);
             }
             RtCommand::SetTrackChokeGroup { rack, track, group } => {
                 let g = group.min(MAX_CHOKE_GROUP);
                 self.tracks[rack.index()][track.index()].choke_group = g;
                 self.seq.set_track_choke_group(rack, track, g);
+                self.wake_track(rack, track);
             }
             RtCommand::SetTrackSends {
                 rack,
@@ -3102,6 +3254,7 @@ impl AudioEngine {
                 let cfg = &mut self.tracks[rack.index()][track.index()];
                 cfg.send_a = clean_gain(send_a, 1.0);
                 cfg.send_b = clean_gain(send_b, 1.0);
+                self.wake_track(rack, track);
             }
             RtCommand::SetSendPrePost {
                 send_a_post,
@@ -3112,6 +3265,7 @@ impl AudioEngine {
             }
             RtCommand::SetTrackOutputRoute { rack, track, route } => {
                 self.router.set_route(rack, track, route);
+                self.wake_track(rack, track);
             }
             RtCommand::SetTrackEnv {
                 rack,
@@ -3119,6 +3273,7 @@ impl AudioEngine {
                 params,
             } => {
                 self.tracks[rack.index()][track.index()].env_params = params;
+                self.wake_track(rack, track);
             }
             RtCommand::SetTrackFilter {
                 rack,
@@ -3136,9 +3291,11 @@ impl AudioEngine {
                 // Propagate live filter sweep immediately to all currently sounding voices!
                 self.voices
                     .update_track_filter(rack, track, mode, cutoff, res);
+                self.wake_track(rack, track);
             }
             RtCommand::SetTrackPlaybackMode { rack, track, mode } => {
                 self.tracks[rack.index()][track.index()].playback_mode = mode;
+                self.wake_track(rack, track);
             }
             RtCommand::SetTrackPitch {
                 rack,
@@ -3153,6 +3310,7 @@ impl AudioEngine {
                 cfg.fine_cents = fc;
                 // Propagate live pitch sweep immediately to all currently sounding voices!
                 self.voices.update_track_pitch(rack, track, st, fc);
+                self.wake_track(rack, track);
             }
             RtCommand::SetTrackSampleSlot {
                 rack,
@@ -3160,6 +3318,7 @@ impl AudioEngine {
                 sample_slot,
             } => {
                 self.tracks[rack.index()][track.index()].sample_slot = sample_slot;
+                self.wake_track(rack, track);
             }
             RtCommand::SetTrackRegion {
                 rack,
@@ -3167,6 +3326,7 @@ impl AudioEngine {
                 region,
             } => {
                 self.tracks[rack.index()][track.index()].slice_region = region;
+                self.wake_track(rack, track);
             }
             RtCommand::SetTrackSamplerQuality {
                 rack,
@@ -3174,6 +3334,7 @@ impl AudioEngine {
                 quality,
             } => {
                 self.tracks[rack.index()][track.index()].sampler_quality = quality;
+                self.wake_track(rack, track);
             }
             RtCommand::SetTrackStretch {
                 rack,
@@ -3184,6 +3345,7 @@ impl AudioEngine {
                 let cfg = &mut self.tracks[rack.index()][track.index()];
                 cfg.stretch_mode = mode;
                 cfg.time_stretch_ratio = scrub_f32(ratio).clamp(0.25, 4.0);
+                self.wake_track(rack, track);
             }
             RtCommand::SetTrackLfo {
                 rack,
@@ -3211,6 +3373,7 @@ impl AudioEngine {
                 {
                     unit.live_mods[track.index()].touch_strip = scrub_f32(value).clamp(-1.0, 1.0);
                 }
+                self.wake_track(rack, track);
             }
             RtCommand::ScratchTouchDown {
                 rack,
@@ -3232,7 +3395,7 @@ impl AudioEngine {
                             unit.scratch_track = Some(track.get());
                             unit.scratch_active = true;
                         }
-                        self.wake_rack(rack);
+                        self.wake_track(rack, track);
                     }
                 }
             }
@@ -3247,6 +3410,7 @@ impl AudioEngine {
                         unit.scratch.touch_move(norm_pos, BLOCK_FRAMES as f32);
                     }
                 }
+                self.wake_track(rack, track);
             }
             RtCommand::ScratchTouchRelease { rack, track } => {
                 if let Some(mut unit) = self.rack_parallel.units[rack.index()].borrow_mut_lockfree()
@@ -3256,12 +3420,15 @@ impl AudioEngine {
                         unit.scratch_active = false;
                     }
                 }
+                self.wake_track(rack, track);
             }
             RtCommand::SetRackGain { rack, gain } => {
                 self.racks[rack.index()].gain = clean_gain(gain, 2.0);
+                self.wake_rack(rack);
             }
             RtCommand::SetRackPan { rack, pan } => {
                 self.racks[rack.index()].pan = clean_pan(pan);
+                self.wake_rack(rack);
             }
             RtCommand::SetRackMute { rack, muted } => {
                 let before = self.rack_audibility_mask();
@@ -3283,6 +3450,7 @@ impl AudioEngine {
                 let cfg = &mut self.racks[rack.index()];
                 cfg.send_a = clean_gain(send_a, 1.0);
                 cfg.send_b = clean_gain(send_b, 1.0);
+                self.wake_rack(rack);
             }
             RtCommand::AssignFx { target, kind } => {
                 let _ = self.assign_fx(target, kind);
@@ -3331,16 +3499,19 @@ impl AudioEngine {
                 let _ = self
                     .clap_pool
                     .set_param(ClapSlotBinding::Fx(target), knob, value);
+                self.wake_fx_target(target);
             }
             RtCommand::SetClapParams { target, values } => {
                 let _ = self
                     .clap_pool
                     .set_params(ClapSlotBinding::Fx(target), values);
+                self.wake_fx_target(target);
             }
             RtCommand::SetClapBypass { target, bypassed } => {
                 let _ = self
                     .clap_pool
                     .set_bypass(ClapSlotBinding::Fx(target), bypassed);
+                self.wake_fx_target(target);
             }
             RtCommand::SetClapInstrumentParam {
                 rack,
@@ -3353,6 +3524,7 @@ impl AudioEngine {
                     knob,
                     value,
                 );
+                self.wake_track(rack, track);
             }
             RtCommand::SetClapInstrumentBypass {
                 rack,
@@ -3362,6 +3534,7 @@ impl AudioEngine {
                 let _ = self
                     .clap_pool
                     .set_bypass(ClapSlotBinding::TrackInstrument { rack, track }, bypassed);
+                self.wake_track(rack, track);
             }
             RtCommand::ConnectSidechain { src, dst } => {
                 let _ = self.connect_sidechain(src, dst);
@@ -3444,6 +3617,18 @@ impl AudioEngine {
             RtCommand::SetXyFx(params) => {
                 self.xy_fx_params = params;
                 self.xy_fx.set_params(params);
+                match params.target {
+                    XyFxTarget::Rack(rr) if usize::from(rr) < RACK_COUNT => {
+                        self.wake_rack(RackId::clamped(rr));
+                    }
+                    XyFxTarget::Track {
+                        rack: rr,
+                        track: tt,
+                    } if usize::from(rr) < RACK_COUNT && usize::from(tt) < TRACK_COUNT => {
+                        self.wake_track(RackId::clamped(rr), TrackId::clamped(tt));
+                    }
+                    _ => {}
+                }
             }
             RtCommand::ToggleStep { rack, track, step } => {
                 let p = self.current_pattern_index(rack, track);
@@ -3837,6 +4022,7 @@ impl AudioEngine {
             .pop_due(block_end_sample, &mut self.due_note_offs_scratch);
         for i in 0..due_count {
             let ev = self.due_note_offs_scratch[i];
+            self.wake_track(ev.rack, ev.track);
             if let Some((v_idx, seq_26)) = unpack_voice_tag(ev.voice_tag) {
                 let _ = self
                     .voices
@@ -4063,6 +4249,7 @@ impl AudioEngine {
             let Some(mut unit) = self.rack_parallel.units[r].borrow_mut_lockfree() else {
                 continue;
             };
+            unit.active_tracks_mask = self.active_tracks_mask[r];
             unit.tracks_cfg = self.tracks[r];
             unit.route_fades = self.router.rack_fades(r);
             unit.gain = self.racks[r].gain;
@@ -4111,28 +4298,31 @@ impl AudioEngine {
 
         // 5B. Full Per-Rack Parallel Execution across Core 3 & Core 1 via lock-free futex ForkJoin
         //     inside closure-scoped SeqCst `ScopedReadPtr::scope` barriers (zero UB / zero UAF!).
-        let fork_join = &self.fork_join;
-        let rp = &self.rack_parallel;
-        rp.samples_ref.scope(&self.samples, || {
-            rp.mod_matrix_ref.scope(&self.mod_matrix, || {
-                rp.sidechain_ref.scope(&self.sidechain, || {
-                    rp.sidechain_taps_ref
-                        .scope_slice(&self.prev_sidechain_taps, || {
-                            rp.sidechain_taps_pre_ref.scope_slice(
-                                &self.prev_sidechain_taps_pre,
-                                || {
-                                    rp.sidechain_taps_postinsert_ref.scope_slice(
-                                        &self.prev_sidechain_taps_postinsert,
-                                        || {
-                                            let _fj_report = fork_join.dispatch_mask(dispatch_mask);
-                                        },
-                                    );
-                                },
-                            );
-                        });
+        if dispatch_mask != 0 {
+            let fork_join = &self.fork_join;
+            let rp = &self.rack_parallel;
+            rp.samples_ref.scope(&self.samples, || {
+                rp.mod_matrix_ref.scope(&self.mod_matrix, || {
+                    rp.sidechain_ref.scope(&self.sidechain, || {
+                        rp.sidechain_taps_ref
+                            .scope_slice(&self.prev_sidechain_taps, || {
+                                rp.sidechain_taps_pre_ref.scope_slice(
+                                    &self.prev_sidechain_taps_pre,
+                                    || {
+                                        rp.sidechain_taps_postinsert_ref.scope_slice(
+                                            &self.prev_sidechain_taps_postinsert,
+                                            || {
+                                                let _fj_report =
+                                                    fork_join.dispatch_mask(dispatch_mask);
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+                    });
                 });
             });
-        });
+        }
 
         // 5C. Deterministically collect all active racks in order `0..16` on Core 3!
         let hw_p6_ret = hw_io.map(|(_, _, p6l, p6r)| (p6l, p6r));
@@ -4178,7 +4368,17 @@ impl AudioEngine {
             }
             let rack_id = RackId::clamped(r as u8);
 
-            let (mut buf_l, mut buf_r, mut rack_vu, rack_eq_spec, rack_vis, max_track_peak) = {
+            let (
+                mut buf_l,
+                mut buf_r,
+                mut rack_vu,
+                rack_eq_spec,
+                rack_vis,
+                max_track_peak,
+                track_peaks,
+                rack_scratch_active,
+                rack_scratch_track,
+            ) = {
                 let Some(mut unit) = self.rack_parallel.units[r].borrow_mut_lockfree() else {
                     self.last_rack_blocks[r] = Block64Stereo::silent();
                     continue;
@@ -4235,6 +4435,7 @@ impl AudioEngine {
                         };
                     }
                     let tp = stereo_peak(&tl, &tr);
+                    unit.track_peaks[t_idx] = tp;
                     if tp > unit.max_track_peak {
                         unit.max_track_peak = tp;
                     }
@@ -4320,6 +4521,9 @@ impl AudioEngine {
                     unit.last_eq_spectrum,
                     unit.focused_visual,
                     unit.max_track_peak,
+                    unit.track_peaks,
+                    unit.scratch_active,
+                    unit.scratch_track,
                 )
             };
 
@@ -4409,41 +4613,89 @@ impl AudioEngine {
             mix_add_gain(&mut self.master_l, &buf_l, 1.0);
             mix_add_gain(&mut self.master_r, &buf_r, 1.0);
 
-            // Muted-Rack Zero-Cost Gate state update (INV-V3-02 / WF-05 / WF-10),
-            // including active hosted CLAP tails so muted racks never cut ringing CLAP reverbs!
-            if !self.seq.is_rack_audible(rack_id) {
-                if has_sidechain_edges {
-                    self.next_sidechain_taps[SidechainNode::Rack(rack_id).index()] =
-                        Block64Stereo::silent();
-                    for t in 0..TRACK_COUNT {
-                        let track_node = SidechainNode::Track {
-                            rack: rack_id,
-                            track: TrackId::clamped(t as u8),
-                        };
-                        let idx = track_node.index();
-                        self.next_sidechain_taps[idx] = Block64Stereo::silent();
-                        self.next_sidechain_taps_pre[idx] = Block64Stereo::silent();
-                        self.next_sidechain_taps_postinsert[idx] = Block64Stereo::silent();
-                    }
+            // 2D Idle-Sleep & Muted-Rack Zero-Cost Gate state update (BM-01 / INV-V3-02 / WF-05 / WF-10),
+            // covering BOTH muted and unmuted silent racks/tracks while preserving ringing FX/CLAP tails,
+            // active voices, scratch scrubber, selector fades, XY FX, and Prophet-6 AFS ownership.
+            if !self.seq.is_rack_audible(rack_id) && has_sidechain_edges {
+                self.next_sidechain_taps[SidechainNode::Rack(rack_id).index()] =
+                    Block64Stereo::silent();
+                for t in 0..TRACK_COUNT {
+                    let track_node = SidechainNode::Track {
+                        rack: rack_id,
+                        track: TrackId::clamped(t as u8),
+                    };
+                    let idx = track_node.index();
+                    self.next_sidechain_taps[idx] = Block64Stereo::silent();
+                    self.next_sidechain_taps_pre[idx] = Block64Stereo::silent();
+                    self.next_sidechain_taps_postinsert[idx] = Block64Stereo::silent();
                 }
-                let quiet_enough = rack_energy_peak < MUTED_RACK_SILENCE_THRESHOLD;
-                let voices_done = !self.voices.has_active_voice_for_rack(rack_id);
-                let track_tails_sleeping = self.track_fx.all_rack_tails_sleeping(rack_id);
-                let rack_tails_sleeping = self.all_rack_bus_fx_sleeping(r);
-                let clap_tails_sleeping = self.clap_pool.all_rack_tails_sleeping(rack_id);
+            }
 
-                if quiet_enough
-                    && voices_done
-                    && track_tails_sleeping
-                    && rack_tails_sleeping
-                    && clap_tails_sleeping
+            let p6_owner = self.prophet6.owner();
+            let mut rack_has_active_fades = false;
+            for t in 0..TRACK_COUNT {
+                let track_id = TrackId::clamped(t as u8);
+                let is_fading = self.router.is_fading(rack_id, track_id);
+                if is_fading {
+                    rack_has_active_fades = true;
+                }
+                let track_bit = 1u16 << t;
+                if (self.active_tracks_mask[r] & track_bit) == 0 {
+                    continue;
+                }
+                let track_quiet = track_peaks[t] < MUTED_RACK_SILENCE_THRESHOLD;
+                let track_voices_done = !self.voices.has_active_voice_for_track(rack_id, track_id);
+                let track_fx_sleeping = self.track_fx.all_track_tails_sleeping(rack_id, track_id);
+                let track_clap_sleeping =
+                    self.clap_pool.all_track_tails_sleeping(rack_id, track_id);
+                let track_scratch_busy = rack_scratch_active && rack_scratch_track == Some(t as u8);
+                let track_owns_p6 = p6_owner == Prophet6Owner::Track(rack_id, track_id);
+
+                if track_quiet
+                    && track_voices_done
+                    && track_fx_sleeping
+                    && track_clap_sleeping
+                    && !track_scratch_busy
+                    && !is_fading
+                    && !track_owns_p6
                 {
-                    self.silent_blocks[r] = self.silent_blocks[r].saturating_add(1);
-                    if self.silent_blocks[r] >= MUTED_RACK_SILENT_BLOCKS_REQUIRED {
-                        self.active_racks_mask &= !rack_bit;
+                    self.track_silent_blocks[r][t] =
+                        self.track_silent_blocks[r][t].saturating_add(1);
+                    if self.track_silent_blocks[r][t] >= MUTED_RACK_SILENT_BLOCKS_REQUIRED {
+                        self.active_tracks_mask[r] &= !track_bit;
                     }
                 } else {
-                    self.silent_blocks[r] = 0;
+                    self.track_silent_blocks[r][t] = 0;
+                }
+            }
+
+            let quiet_enough = rack_energy_peak < MUTED_RACK_SILENCE_THRESHOLD;
+            let voices_done = !self.voices.has_active_voice_for_rack(rack_id);
+            let track_tails_sleeping = self.track_fx.all_rack_tails_sleeping(rack_id);
+            let rack_tails_sleeping = self.all_rack_bus_fx_sleeping(r);
+            let clap_tails_sleeping = self.clap_pool.all_rack_tails_sleeping(rack_id);
+            let rack_owns_p6 = matches!(
+                p6_owner,
+                Prophet6Owner::Rack(pr) | Prophet6Owner::Track(pr, _) if pr == rack_id
+            );
+            let xy_active_on_rack =
+                apply_xy && self.seq.is_rack_audible(rack_id) && !self.xy_fx.is_idle();
+
+            if quiet_enough
+                && voices_done
+                && track_tails_sleeping
+                && rack_tails_sleeping
+                && clap_tails_sleeping
+                && !rack_scratch_active
+                && !rack_has_active_fades
+                && !rack_owns_p6
+                && !xy_active_on_rack
+            {
+                self.silent_blocks[r] = self.silent_blocks[r].saturating_add(1);
+                if self.silent_blocks[r] >= MUTED_RACK_SILENT_BLOCKS_REQUIRED
+                    && self.active_tracks_mask[r] == 0
+                {
+                    self.active_racks_mask &= !rack_bit;
                 }
             } else {
                 self.silent_blocks[r] = 0;
@@ -4779,6 +5031,7 @@ impl AudioEngine {
             active_voices: self.voices.active_voice_count().min(u16::MAX as usize) as u16,
             active_fx_count: self.active_fx_count(),
             active_racks_mask: self.active_racks_mask,
+            muted_zero_cost_mask: self.muted_zero_cost_mask(),
             dsp_load_pct: self.governor.dsp_load_pct(),
             xrun_count: self.governor.xrun_count(),
             budget_state: self.governor.state(),
@@ -5421,5 +5674,248 @@ mod convergence_c37_empty_trigger_tests {
 
         let _ = engine.process_block();
         assert_eq!(engine.voices.active_voice_count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod bm01_idle_sleep_tests {
+    use super::*;
+
+    #[test]
+    fn idle_unmuted_engine_sleeps_all_racks_and_separates_muted_zero_cost_mask() {
+        let mut engine = AudioEngine::new();
+        assert_eq!(engine.active_racks_mask(), 0xFFFF);
+
+        // Run up to 8 idle blocks (transport stopped, 0 voices, 0 FX).
+        for _ in 0..8 {
+            let _ = engine.process_block();
+        }
+        assert_eq!(
+            engine.active_racks_mask(),
+            0,
+            "all 16 idle unmuted racks must enter 2D Idle-Sleep within <= 8 blocks"
+        );
+        for r in 0..RACK_COUNT {
+            assert_eq!(
+                engine.active_tracks_mask(RackId::clamped(r as u8)),
+                0,
+                "all 16 tracks on idle rack {r} must sleep"
+            );
+        }
+        // Unmuted silent racks must NOT set muted_zero_cost_mask!
+        assert_eq!(engine.muted_zero_cost_mask(), 0);
+        assert_eq!(engine.last_telemetry().muted_zero_cost_mask, 0);
+
+        // ForkJoin worker wakes and racks_processed_blocks must completely stop incrementing!
+        let wakes_before = engine.fork_join_worker_wakes();
+        let racks_before = engine.racks_processed_blocks();
+        for _ in 0..32 {
+            let _ = engine.process_block();
+        }
+        assert_eq!(
+            engine.fork_join_worker_wakes(),
+            wakes_before,
+            "ForkJoin Core 1 worker must not wake when all racks are sleeping"
+        );
+        assert_eq!(
+            engine.racks_processed_blocks(),
+            racks_before,
+            "no rack DSP blocks may run when all racks are sleeping"
+        );
+
+        // Now mute racks 2 and 5 while silent -> muted_zero_cost_mask must reflect ONLY muted sleeping racks!
+        let r2 = RackId::from_const(2);
+        let r5 = RackId::from_const(5);
+        assert!(engine
+            .push_command(RtCommand::SetRackMute {
+                rack: r2,
+                muted: true,
+            })
+            .is_ok());
+        assert!(engine
+            .push_command(RtCommand::SetRackMute {
+                rack: r5,
+                muted: true,
+            })
+            .is_ok());
+        let _ = engine.process_block();
+        let expected_muted = (1u16 << 2) | (1u16 << 5);
+        assert_eq!(engine.active_racks_mask(), 0);
+        assert_eq!(engine.muted_zero_cost_mask(), expected_muted);
+        assert_eq!(engine.last_telemetry().muted_zero_cost_mask, expected_muted);
+    }
+
+    #[test]
+    fn trigger_track_from_all_sleep_wakes_only_target_rack_and_track_and_renders_audio() {
+        let mut engine = AudioEngine::new();
+        let target_rack = RackId::from_const(3);
+        let target_track = TrackId::from_const(7);
+
+        let tone = [0.6f32; 256];
+        assert!(engine
+            .load_track_sample_mono(target_rack, target_track, &tone)
+            .is_ok());
+
+        // Settle completely into all-sleep.
+        for _ in 0..8 {
+            let _ = engine.process_block();
+        }
+        assert_eq!(engine.active_racks_mask(), 0);
+        assert_eq!(engine.active_tracks_mask(target_rack), 0);
+
+        // Trigger ONLY (target_rack, target_track) via RtCommand::TriggerTrack.
+        assert!(engine
+            .push_command(RtCommand::TriggerTrack {
+                rack: target_rack,
+                track: target_track,
+                velocity: 127,
+                pitch_semitones: 0,
+                sample_offset: 0,
+            })
+            .is_ok());
+
+        let out = engine.process_block();
+        let main_peak = stereo_peak(&out.main_l, &out.main_r);
+        assert!(
+            main_peak > 0.1,
+            "TriggerTrack from all-sleep must render audible signal in block 1, got peak={main_peak}"
+        );
+        assert_eq!(
+            engine.active_racks_mask(),
+            1u16 << target_rack.index(),
+            "only the triggered rack may wake"
+        );
+        assert_eq!(
+            engine.active_tracks_mask(target_rack),
+            1u16 << target_track.index(),
+            "only the triggered track on the target rack may wake"
+        );
+        for r in 0..RACK_COUNT {
+            if r != target_rack.index() {
+                assert_eq!(
+                    engine.active_tracks_mask(RackId::clamped(r as u8)),
+                    0,
+                    "unrelated rack {r} must stay completely asleep"
+                );
+            }
+        }
+
+        // After sample finishes (4 blocks) + 4 silent blocks, engine returns cleanly to all-sleep.
+        for _ in 0..12 {
+            let _ = engine.process_block();
+        }
+        assert_eq!(engine.active_racks_mask(), 0);
+        assert_eq!(engine.active_tracks_mask(target_rack), 0);
+        assert_eq!(engine.muted_zero_cost_mask(), 0);
+    }
+
+    #[test]
+    fn bm01_wake_helpers_cover_fx_sidechain_prophet6_and_sample_bindings() {
+        let mut engine = AudioEngine::new();
+        for _ in 0..8 {
+            let _ = engine.process_block_with_elapsed_us(300.0);
+        }
+        assert_eq!(engine.active_racks_mask(), 0);
+
+        let rack = RackId::from_const(3);
+        let track = TrackId::from_const(5);
+        let slot = FxSlotId::from_const(0);
+
+        engine.wake_fx_target(FxSlotTarget::Track { rack, track, slot });
+        assert_ne!(engine.active_racks_mask() & (1u16 << rack.index()), 0);
+        assert_ne!(engine.active_tracks_mask(rack) & (1u16 << track.index()), 0);
+        for _ in 0..8 {
+            let _ = engine.process_block_with_elapsed_us(300.0);
+        }
+        assert_eq!(engine.active_racks_mask(), 0);
+
+        engine.wake_fx_target(FxSlotTarget::RackBus { rack, slot });
+        assert_ne!(engine.active_racks_mask() & (1u16 << rack.index()), 0);
+        for _ in 0..8 {
+            let _ = engine.process_block_with_elapsed_us(300.0);
+        }
+        assert_eq!(engine.active_racks_mask(), 0);
+
+        engine.wake_fx_target(FxSlotTarget::SendBus {
+            bus: SendBusId::from_const(0),
+            slot,
+        });
+        engine.wake_fx_target(FxSlotTarget::Master { slot });
+        assert_eq!(engine.active_racks_mask(), 0);
+
+        engine.wake_sidechain_node(SidechainNode::Track { rack, track });
+        assert_ne!(engine.active_racks_mask() & (1u16 << rack.index()), 0);
+        for _ in 0..8 {
+            let _ = engine.process_block_with_elapsed_us(300.0);
+        }
+        assert_eq!(engine.active_racks_mask(), 0);
+
+        engine.wake_sidechain_node(SidechainNode::Rack(rack));
+        assert_ne!(engine.active_racks_mask() & (1u16 << rack.index()), 0);
+        for _ in 0..8 {
+            let _ = engine.process_block_with_elapsed_us(300.0);
+        }
+        assert_eq!(engine.active_racks_mask(), 0);
+
+        engine.wake_sidechain_node(SidechainNode::Send(SendBusId::from_const(1)));
+        engine.wake_sidechain_node(SidechainNode::Master);
+        assert_eq!(engine.active_racks_mask(), 0);
+
+        engine.wake_prophet6_owner(Prophet6Owner::Track(rack, track));
+        assert_ne!(engine.active_racks_mask() & (1u16 << rack.index()), 0);
+        for _ in 0..8 {
+            let _ = engine.process_block_with_elapsed_us(300.0);
+        }
+        assert_eq!(engine.active_racks_mask(), 0);
+
+        engine.wake_prophet6_owner(Prophet6Owner::Rack(rack));
+        assert_ne!(engine.active_racks_mask() & (1u16 << rack.index()), 0);
+        for _ in 0..8 {
+            let _ = engine.process_block_with_elapsed_us(300.0);
+        }
+        assert_eq!(engine.active_racks_mask(), 0);
+
+        engine.wake_prophet6_owner(Prophet6Owner::Master);
+        engine.wake_prophet6_owner(Prophet6Owner::None);
+        assert_eq!(engine.active_racks_mask(), 0);
+
+        let sample_rack = RackId::from_const(2);
+        let sample_track = TrackId::from_const(1);
+        let sample_slot = match engine.load_track_sample_mono(
+            sample_rack,
+            sample_track,
+            &[0.0, 0.1, -0.1, 0.0],
+        ) {
+            Ok(slot) => slot,
+            Err(_) => unreachable!(),
+        };
+        for _ in 0..8 {
+            let _ = engine.process_block_with_elapsed_us(300.0);
+        }
+        assert_eq!(engine.active_racks_mask(), 0);
+
+        engine.wake_tracks_bound_to_sample(sample_slot);
+        assert_ne!(
+            engine.active_racks_mask() & (1u16 << sample_rack.index()),
+            0
+        );
+        assert_ne!(
+            engine.active_tracks_mask(sample_rack) & (1u16 << sample_track.index()),
+            0
+        );
+        for _ in 0..8 {
+            let _ = engine.process_block_with_elapsed_us(300.0);
+        }
+        assert_eq!(engine.active_racks_mask(), 0);
+
+        engine.apply_command(RtCommand::SetRackSends {
+            rack: sample_rack,
+            send_a: 0.25,
+            send_b: 0.5,
+        });
+        assert_ne!(
+            engine.active_racks_mask() & (1u16 << sample_rack.index()),
+            0
+        );
     }
 }

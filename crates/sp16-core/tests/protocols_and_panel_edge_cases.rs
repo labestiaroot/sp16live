@@ -28,9 +28,7 @@ fn seal_rx(raw: &mut [u8; PANEL_FRAME_LEN]) {
 
 fn idle_rx() -> [u8; PANEL_FRAME_LEN] {
     let mut raw = [0u8; PANEL_FRAME_LEN];
-    for b in &mut raw[1..=5] {
-        *b = 0xFF;
-    }
+    raw[1..=5].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x10]);
     seal_rx(&mut raw);
     raw
 }
@@ -55,10 +53,10 @@ fn swab32(bytes: &[u8; PANEL_FRAME_LEN]) -> [u32; PANEL_FRAME_WORDS] {
 }
 
 #[test]
-fn panel_rx_active_low_edges_crc_and_tx_bank_clamping() -> Result<(), String> {
-    // Idle frame: active-LOW buttons all released, POWER released, zero touch idle.
+fn panel_rx_active_high_edges_crc_and_tx_bank_clamping() -> Result<(), String> {
+    // Idle frame: active-HIGH buttons all released (0x00), POWER active-LOW released (0x10), zero touch idle.
     let idle = parse_rx(&mut idle_rx()).map_err(|e| format!("{e:?}"))?;
-    assert_eq!(idle.buttons(), [0xFF; 5]);
+    assert_eq!(idle.buttons(), [0x00, 0x00, 0x00, 0x00, 0x10]);
     assert!(!idle.power_pressed());
     assert!(!idle.is_shift_pressed());
     assert!(!idle.is_button_pressed(0, 0));
@@ -75,26 +73,33 @@ fn panel_rx_active_low_edges_crc_and_tx_bank_clamping() -> Result<(), String> {
     for byte_idx in 1..=5usize {
         for bit in 0..8u8 {
             let mut raw = idle_rx();
-            raw[byte_idx] &= !(1u8 << bit);
+            if byte_idx == 5 && bit == 4 {
+                raw[byte_idx] &= !(1u8 << bit);
+            } else {
+                raw[byte_idx] |= 1u8 << bit;
+            }
             let rx = parse_rx(&mut raw).map_err(|e| format!("{e:?}"))?;
             assert!(rx.is_button_pressed(byte_idx, bit));
             assert!(!rx.is_button_pressed(byte_idx, (bit + 1) & 7));
-            assert_eq!(rx.buttons()[byte_idx - 1], !(1u8 << bit));
             if byte_idx == 5 && bit == 4 {
+                assert_eq!(rx.buttons()[byte_idx - 1], 0x00);
                 assert!(rx.power_pressed());
-            } else if byte_idx == 5 && bit != 4 {
+            } else if byte_idx == 5 {
+                assert_eq!(rx.buttons()[byte_idx - 1], 0x10 | (1u8 << bit));
                 assert!(!rx.power_pressed());
+            } else {
+                assert_eq!(rx.buttons()[byte_idx - 1], 1u8 << bit);
             }
         }
     }
 
-    // Active-LOW transition matrix: idle -> press -> release for key mapped controls.
+    // Active-HIGH transition matrix: idle -> press -> release for key mapped controls.
     let mut raw = idle_rx();
-    raw[1] = !(0x02 | 0x08 | 0x80); // SelectorPush, Home, Scale
-    raw[2] = !(0x01 | 0x08 | 0x40); // Shift, Play, Scene
-    raw[3] = !0x01; // Step 1
-    raw[4] = !0x80; // Step 16
-    raw[5] = !(0x01 | 0x20); // Bar 1, AfsActive, POWER released (bit4 stays 1)
+    raw[1] = 0x02 | 0x08 | 0x80; // SelectorPush, Home, Scale
+    raw[2] = 0x01 | 0x08 | 0x40; // Shift, Play, Scene
+    raw[3] = 0x01; // Step 1
+    raw[4] = 0x80; // Step 16
+    raw[5] = 0x10 | 0x01 | 0x20; // Bar 1, AfsActive, POWER released (bit 4 stays 1)
     let rx = parse_rx(&mut raw).map_err(|e| format!("{e:?}"))?;
     assert!(rx.is_shift_pressed());
     assert!(!rx.power_pressed());

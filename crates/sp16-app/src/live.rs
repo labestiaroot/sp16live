@@ -517,6 +517,123 @@ impl TelemetryAggregator {
         };
         ui
     }
+
+    #[inline]
+    fn peak_holds_all_zero(&self) -> bool {
+        self.master_hold == 0
+            && self.rack_hold.iter().all(|&v| v == 0)
+            && self.track_hold.iter().all(|&v| v == 0)
+    }
+}
+
+/// Compact `Copy + Eq` quantized telemetry key for Core 0 idle frame skipping.
+/// Any change in a visible readout (VU meters, DSP load, muted-zero-cost badges, playhead,
+/// voices, XRUNs, thermal/RAM, detected BPM, live-rec, or FX visualizers) alters this key.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct QuantizedTelemetryKey {
+    seen_rt_tel: bool,
+    playing: bool,
+    playhead_abs_step: u64,
+    dsp_load_pct: u8,
+    muted_zero_cost_mask: u16,
+    active_voices: u16,
+    xrun_count: u32,
+    master_vu_l: u8,
+    master_vu_r: u8,
+    rack_vu: [(u8, u8); RACK_COUNT],
+    track_vu: [(u8, u8); TRACK_COUNT],
+    temp_tenths_c: i16,
+    ram_used_mib: u16,
+    detected_input_bpm_x10: u16,
+    live_rec_active: bool,
+    lfo_phase_pct: u8,
+    comp_gr_pct: u8,
+}
+
+impl QuantizedTelemetryKey {
+    fn from_state(
+        seen_rt_tel: bool,
+        rt: &RtTelemetry,
+        playing: bool,
+        thermal_c: f32,
+        ram_used_mib: u16,
+        audio_beat_sync_enabled: bool,
+    ) -> Self {
+        let mut rack_vu = [(0u8, 0u8); RACK_COUNT];
+        for (i, meter) in rt.rack_vu.iter().enumerate() {
+            rack_vu[i] = (peak_to_pct(meter.peak_l), peak_to_pct(meter.peak_r));
+        }
+        let mut track_vu = [(0u8, 0u8); TRACK_COUNT];
+        for (i, meter) in rt.active_rack_track_vu.iter().enumerate() {
+            track_vu[i] = (peak_to_pct(meter.peak_l), peak_to_pct(meter.peak_r));
+        }
+        let dsp_load_pct = if rt.dsp_load_pct.is_finite() {
+            rt.dsp_load_pct.clamp(0.0, 100.0) as u8
+        } else {
+            0
+        };
+        let temp_tenths_c = if thermal_c.is_finite() {
+            (thermal_c * 10.0).round().clamp(-1000.0, 2000.0) as i16
+        } else {
+            0
+        };
+        let detected_input_bpm_x10 = if audio_beat_sync_enabled {
+            match rt.detected_input_bpm {
+                Some(bpm) if bpm.is_finite() => (bpm.clamp(0.0, 999.9) * 10.0).round() as u16,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        let fv = &rt.focused_fx_visual;
+        let lfo_phase_pct = if fv.lfo_phase.is_finite() {
+            (fv.lfo_phase.clamp(0.0, 1.0) * 100.0).round() as u8
+        } else {
+            0
+        };
+        let comp_gr_pct = if fv.comp_gr_db.is_finite() {
+            (fv.comp_gr_db.clamp(0.0, 24.0) * 4.0).round() as u8
+        } else {
+            0
+        };
+        Self {
+            seen_rt_tel,
+            playing,
+            playhead_abs_step: rt_playhead_abs_step(rt, playing),
+            dsp_load_pct,
+            muted_zero_cost_mask: rt.muted_zero_cost_mask,
+            active_voices: rt.active_voices,
+            xrun_count: rt.xrun_count,
+            master_vu_l: peak_to_pct(rt.master_vu.peak_l),
+            master_vu_r: peak_to_pct(rt.master_vu.peak_r),
+            rack_vu,
+            track_vu,
+            temp_tenths_c,
+            ram_used_mib,
+            detected_input_bpm_x10,
+            live_rec_active: rt.live_rec_active,
+            lfo_phase_pct,
+            comp_gr_pct,
+        }
+    }
+
+    #[inline]
+    fn vu_all_zero(&self) -> bool {
+        self.master_vu_l == 0
+            && self.master_vu_r == 0
+            && self.rack_vu.iter().all(|&(l, r)| l == 0 && r == 0)
+            && self.track_vu.iter().all(|&(l, r)| l == 0 && r == 0)
+    }
+}
+
+#[inline]
+fn ui_has_active_overlay(ui_state: &UiState) -> bool {
+    ui_state.progress_modal.is_some()
+        || ui_state.confirm_dialog.is_some()
+        || ui_state.toast_message.is_some()
+        || ui_state.keyboard.open
+        || ui_state.active_drag.is_some()
+        || ui_state.clap_gui.is_some()
 }
 
 /// Reflects a quantized Core 3 pattern launch back into `AppModel` so UI/model
@@ -527,7 +644,7 @@ fn commit_rt_pattern_launches_into_model(
     prev_tick: u64,
     telemetry: &RtTelemetry,
     last_launches_seen: &mut u32,
-) {
+) -> bool {
     let launches_changed = telemetry.pattern_launches_committed != *last_launches_seen;
     *last_launches_seen = telemetry.pattern_launches_committed;
     let bar_ticks = (PPQ_PER_QUARTER as u64).saturating_mul(4).max(1);
@@ -539,7 +656,9 @@ fn commit_rt_pattern_launches_into_model(
             .any(|rack| rack.queued_pattern.is_some())
     {
         model.dispatch(Command::CommitQueuedPatterns);
+        return true;
     }
+    false
 }
 
 /// Converts degrees Celsius to millicelsius without the legacy `65 °C` clamp, preserving
@@ -580,7 +699,7 @@ pub fn rt_to_ui_telemetry(rt: &RtTelemetry) -> TelemetrySnapshot {
     ui.master_vu = peak_to_pct(rt.master_vu.peak_l);
     ui.master_vu_r = peak_to_pct(rt.master_vu.peak_r);
     ui.master_peak_hold = peak_to_pct(rt.master_vu.max_peak());
-    ui.muted_zero_cost_mask = !rt.active_racks_mask;
+    ui.muted_zero_cost_mask = rt.muted_zero_cost_mask;
     ui.dsp_load_pct = if rt.dsp_load_pct.is_finite() {
         rt.dsp_load_pct.clamp(0.0, 100.0) as u8
     } else {
@@ -6206,6 +6325,10 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
     let mut beat_sync_was_enabled = model.pro_dj_link().audio_beat_sync_enabled;
     let mut clap_gui_bridge = sp16_audio::ClapGuiBridge::new(320, 240);
     let mut last_tap_tempo_ms: Option<u64> = None;
+    let mut pending_event: Option<Core2Event> = None;
+    let mut visual_dirty = true;
+    let mut last_rendered_telemetry_key: Option<QuantizedTelemetryKey> = None;
+    let mut idle_frames_skipped: u64 = 0;
     let loop_start = Instant::now();
 
     // In headless-live mode, engage playback on frame 0 so Core 3 renders live Starter Kit audio
@@ -6261,10 +6384,12 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                 master_bpm_x100,
                 beat_phase,
             });
+            visual_dirty = true;
         }
         let steered = shared_pdjl.steered_bpm_x100.swap(0, Ordering::AcqRel);
         if (2_000..=30_000).contains(&steered) {
             model.dispatch(Command::SetBpmX100(steered as u16));
+            visual_dirty = true;
         }
 
         // D. Drain completed hardware Prophet-6 ping calibration report from Core 3!
@@ -6278,6 +6403,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                     polarity_ok: report.inverted_return_valid,
                 },
             );
+            visual_dirty = true;
         }
 
         // E. In headless-live capture mode, tour key live screens so all 4 canonical screenshots
@@ -6310,7 +6436,8 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
 
         // F. Drain incoming Core 2 (`panel-io`) events and execute all `UiEffects`!
         let mount_point_str = opts.data_dir.to_string_lossy().into_owned();
-        while let Ok(ev) = ui_rx.try_recv() {
+        while let Some(ev) = pending_event.take().or_else(|| ui_rx.try_recv().ok()) {
+            visual_dirty = true;
             let (is_browser_load, is_browser_preview, ui_msg) = match &ev {
                 Core2Event::Ui(msg) => (
                     matches!(msg, UiMsg::BrowserLoadSelected),
@@ -6504,6 +6631,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
         // Handle pending `ProjectBrowserAction` (New/Open/SaveAs/Rename/Delete).
         if let Some(proj_action) = model.project_browser().pending_action.clone() {
             handle_project_browser_action(proj_action, &projects_dir, &mut model, &atomic_fs);
+            visual_dirty = true;
         }
 
         // Also check pending_exit set by PowerSheet state.
@@ -6582,6 +6710,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                 .is_ok()
             {
                 model.mark_saved();
+                visual_dirty = true;
                 eprintln!("sp16live: periodic autosave committed");
             }
         }
@@ -6600,7 +6729,9 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
             }
         }
         let _ = core0_clap_pool.pump_all_main_thread_callbacks();
-        let _ = clap_gui_bridge.poll_frame();
+        if clap_gui_bridge.poll_frame().is_some() {
+            visual_dirty = true;
+        }
         let _ = core0_clap_pool.sweep_quarantined(
             &mut clap_quarantine_ledger,
             budget.as_ref(),
@@ -6656,25 +6787,20 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
 
         // J. Drain latest RT telemetry from Core 3 and build stereo peak-hold `TelemetrySnapshot`.
         while let Some(tel) = telemetry_ring.try_pop() {
-            commit_rt_pattern_launches_into_model(
+            if commit_rt_pattern_launches_into_model(
                 &mut model,
                 latest_rt_tel.global_tick,
                 &tel,
                 &mut last_pattern_launches_seen,
-            );
+            ) {
+                visual_dirty = true;
+            }
             latest_rt_tel = tel;
             seen_rt_tel = true;
         }
         tel_agg.ram_used_mib = (budget.total_used() / MIB).min(usize::from(u16::MAX)) as u16;
-        let snap = model.snapshot();
-        let ui_tel = if seen_rt_tel {
-            tel_agg.build(&latest_rt_tel, &model)
-        } else {
-            let mut t = TelemetrySnapshot::from_snapshot(&snap);
-            t.ram_used_mib = tel_agg.ram_used_mib;
-            t.thermal_c = tel_agg.thermal_c;
-            t
-        };
+        let playhead_abs_step = rt_playhead_abs_step(&latest_rt_tel, model.is_playing());
+        let playhead_step = (playhead_abs_step % 64) as u8;
 
         // K. Render expressive `LampRules` LED choreography and publish to Core 2!
         for pad_idx in 0..16 {
@@ -6686,8 +6812,8 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
         let held_step_raw = shared_panel_cues.held_step.load(Ordering::Relaxed);
         let lamp_ctx = LampDynamicContext {
             now_ms,
-            playhead_step: ui_tel.playhead_step,
-            playhead_abs_step: rt_playhead_abs_step(&latest_rt_tel, model.is_playing()),
+            playhead_step,
+            playhead_abs_step,
             seq_page,
             held_step: if held_step_raw < 16 {
                 Some(held_step_raw)
@@ -6714,53 +6840,83 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
         }
 
         // L. Project RenderPlan via pure `sp16_ui::view_ui` and submit via `FrameDiff` + `Gles2Runtime`!
-        //    Zero-damage idle frames are skipped completely (NO present call on idle!), and
-        //    partial-damage frames present ONLY their dirty rectangles to the DRM dumb buffer.
-        let plan = view_ui(&snap, &ui_tel, &ui_state);
-        if let Ok(frame_out) = gles_runtime.submit_plan(&plan) {
-            if !frame_out.skipped_idle {
-                if let Some(display) = hw_display.as_mut() {
-                    let damage = frame_out.damage.rects();
-                    let full_dirty =
-                        damage.len() > HW_MAX_DIRTY_RECTS || damage.contains(&RectI16::FULL_SCREEN);
-                    if full_dirty {
-                        // Full-dirty frames take the classic full-frame present path.
-                        let _ = display.present_rgba8888(gles_runtime.framebuffer());
-                    } else {
-                        // Partial damage: convert the validated screen-clamped `RectI16`
-                        // damage list into `HwDirtyRect`s (age-2 double-buffer sync rects
-                        // are added inside the HAL) for a dirty-rect present.
-                        let mut rects = [HwDirtyRect {
-                            x: 0,
-                            y: 0,
-                            w: 0,
-                            h: 0,
-                        }; HW_MAX_DIRTY_RECTS];
-                        let mut rect_count = 0usize;
-                        for r in damage {
-                            if rect_count >= HW_MAX_DIRTY_RECTS {
-                                break;
+        //    In live mode, skip `model.snapshot()` + `view_ui()` + `submit_plan()` completely
+        //    when neither UI state nor quantized telemetry changed and all peak holds are zero.
+        let telemetry_key = QuantizedTelemetryKey::from_state(
+            seen_rt_tel,
+            &latest_rt_tel,
+            model.is_playing(),
+            tel_agg.thermal_c,
+            tel_agg.ram_used_mib,
+            model.pro_dj_link().audio_beat_sync_enabled,
+        );
+        let can_skip_ui_render = !headless
+            && opts.capture_dir.is_none()
+            && !visual_dirty
+            && last_rendered_telemetry_key == Some(telemetry_key)
+            && tel_agg.peak_holds_all_zero();
+
+        if can_skip_ui_render {
+            idle_frames_skipped = idle_frames_skipped.saturating_add(1);
+        } else {
+            let snap = model.snapshot();
+            let ui_tel = if seen_rt_tel {
+                tel_agg.build(&latest_rt_tel, &model)
+            } else {
+                let mut t = TelemetrySnapshot::from_snapshot(&snap);
+                t.ram_used_mib = tel_agg.ram_used_mib;
+                t.thermal_c = tel_agg.thermal_c;
+                t
+            };
+            let plan = view_ui(&snap, &ui_tel, &ui_state);
+            if let Ok(frame_out) = gles_runtime.submit_plan(&plan) {
+                if !frame_out.skipped_idle {
+                    if let Some(display) = hw_display.as_mut() {
+                        let damage = frame_out.damage.rects();
+                        let full_dirty = damage.len() > HW_MAX_DIRTY_RECTS
+                            || damage.contains(&RectI16::FULL_SCREEN);
+                        if full_dirty {
+                            // Full-dirty frames take the classic full-frame present path.
+                            let _ = display.present_rgba8888(gles_runtime.framebuffer());
+                        } else {
+                            // Partial damage: convert the validated screen-clamped `RectI16`
+                            // damage list into `HwDirtyRect`s (age-2 double-buffer sync rects
+                            // are added inside the HAL) for a dirty-rect present.
+                            let mut rects = [HwDirtyRect {
+                                x: 0,
+                                y: 0,
+                                w: 0,
+                                h: 0,
+                            }; HW_MAX_DIRTY_RECTS];
+                            let mut rect_count = 0usize;
+                            for r in damage {
+                                if rect_count >= HW_MAX_DIRTY_RECTS {
+                                    break;
+                                }
+                                rects[rect_count] = HwDirtyRect {
+                                    x: r.x.max(0) as u16,
+                                    y: r.y.max(0) as u16,
+                                    w: r.w,
+                                    h: r.h,
+                                };
+                                rect_count += 1;
                             }
-                            rects[rect_count] = HwDirtyRect {
-                                x: r.x.max(0) as u16,
-                                y: r.y.max(0) as u16,
-                                w: r.w,
-                                h: r.h,
-                            };
-                            rect_count += 1;
+                            let _ = display.present_rgba8888_dirty(
+                                gles_runtime.framebuffer(),
+                                &rects[..rect_count],
+                            );
                         }
-                        let _ = display.present_rgba8888_dirty(
-                            gles_runtime.framebuffer(),
-                            &rects[..rect_count],
-                        );
                     }
                 }
             }
+            last_rendered_telemetry_key = Some(telemetry_key);
+            visual_dirty = false;
+            frames_rendered = frames_rendered.saturating_add(1);
         }
 
         // M. Optional real 800×480 PNG screenshot capture (`--capture-dir`).
         if let Some(cap_dir) = opts.capture_dir.as_deref() {
-            let maybe_cap = match (snap.active_screen, frames_rendered) {
+            let maybe_cap = match (model.active_screen(), frames_rendered.saturating_sub(1)) {
                 (ScreenId::Home, f) if !captured_screens[0] && (!headless || f >= 2) => {
                     Some((0usize, "live-boot-home.png"))
                 }
@@ -6800,7 +6956,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                 app: "sp16live".to_owned(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 unit: std::env::var("BOOTMENU_UNIT").unwrap_or_default(),
-                screen: format!("{:?}", snap.active_screen),
+                screen: format!("{:?}", model.active_screen()),
                 render_backend: render_backend_status_name(gles_runtime.active_backend())
                     .to_owned(),
                 audio_rate: AUDIO_SAMPLE_RATE_HZ,
@@ -6826,8 +6982,6 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
             let _ = write_app_status_json(Path::new("/run/sp16-app-status.json"), &status_snap);
         }
 
-        frames_rendered = frames_rendered.saturating_add(1);
-
         if pending_exit_target.is_some() {
             break;
         }
@@ -6837,9 +6991,33 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
             }
         }
 
-        // Pace Core 0 UI loop (~30 Hz live, ~60 Hz headless so 20 frames finishes swiftly).
-        let sleep_ms = if headless { 16 } else { 33 };
-        thread::sleep(Duration::from_millis(sleep_ms));
+        // Pace Core 0 UI loop:
+        // - Headless: ~60 Hz (`16 ms`) so bounded headless capture/verification finishes swiftly.
+        // - Live active/playing/animating: ~30 Hz (`33 ms`) with `< 1 ms` wake on Core 2 input.
+        // - Live idle (stopped, zero active racks/voices, zero VU/peak holds, no overlay,
+        //   `!visual_dirty`): `100 ms` (`10 Hz`) with `< 1 ms` wake on Core 2 input via
+        //   `ui_rx.recv_timeout(...)`.
+        if headless {
+            thread::sleep(Duration::from_millis(16));
+        } else {
+            let is_idle = !model.is_playing()
+                && latest_rt_tel.active_racks_mask == 0
+                && latest_rt_tel.active_voices == 0
+                && tel_agg.peak_holds_all_zero()
+                && telemetry_key.vu_all_zero()
+                && !ui_has_active_overlay(&ui_state)
+                && !visual_dirty;
+            let sleep_ms = if is_idle { 100 } else { 33 };
+            match ui_rx.recv_timeout(Duration::from_millis(sleep_ms)) {
+                Ok(ev) => {
+                    pending_event = Some(ev);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    thread::sleep(Duration::from_millis(sleep_ms));
+                }
+            }
+        }
     }
 
     // 13. Clean Shutdown Sequence (`W1-D-01` — 3-phase bare-metal durability invariant):
@@ -6945,7 +7123,9 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
         summary.alsa_xruns,
         summary.captures_written,
         summary.autosaved,
-        gles_runtime.idle_frames_skipped()
+        gles_runtime
+            .idle_frames_skipped()
+            .saturating_add(idle_frames_skipped)
     );
 
     Ok(summary)
@@ -13328,6 +13508,81 @@ mod pr33_regression_tests {
         assert!(shutdown.load(Ordering::Acquire));
         assert!(panel_shutdown.load(Ordering::Acquire));
         assert!(!standby_ack.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn bm03_quantized_telemetry_and_overlay_guards() {
+        let mut rt = RtTelemetry::default();
+        let mut model = AppModel::new();
+        let mut aggregator = TelemetryAggregator::default();
+        assert!(aggregator.peak_holds_all_zero());
+        rt.master_vu.peak_l = 0.5;
+        let _ = aggregator.build(&rt, &model);
+        assert!(!aggregator.peak_holds_all_zero());
+
+        rt.master_vu.peak_l = 0.0;
+        rt.dsp_load_pct = 42.5;
+        rt.detected_input_bpm = Some(124.5);
+        rt.focused_fx_visual.lfo_phase = 0.25;
+        rt.focused_fx_visual.comp_gr_db = 6.0;
+        rt.global_tick = 3 * SEQ_STEP_TICKS;
+        let finite = QuantizedTelemetryKey::from_state(true, &rt, true, 51.25, 384, true);
+        assert!(finite.seen_rt_tel);
+        assert_eq!(finite.playhead_abs_step, 3);
+        assert_eq!(finite.dsp_load_pct, 42);
+        assert_eq!(finite.temp_tenths_c, 513);
+        assert_eq!(finite.ram_used_mib, 384);
+        assert_eq!(finite.detected_input_bpm_x10, 1_245);
+        assert_eq!(finite.lfo_phase_pct, 25);
+        assert_eq!(finite.comp_gr_pct, 24);
+
+        let key =
+            |rt: &RtTelemetry| QuantizedTelemetryKey::from_state(true, rt, false, 0.0, 0, true);
+        assert!(key(&RtTelemetry::default()).vu_all_zero());
+        rt.master_vu.peak_r = 0.5;
+        assert!(!key(&rt).vu_all_zero());
+        rt.master_vu.peak_r = 0.0;
+        rt.rack_vu[0].peak_l = 0.25;
+        assert!(!key(&rt).vu_all_zero());
+        rt.rack_vu[0].peak_l = 0.0;
+        rt.active_rack_track_vu[0].peak_r = 0.75;
+        assert!(!key(&rt).vu_all_zero());
+        rt.active_rack_track_vu[0].peak_r = 0.0;
+
+        rt.dsp_load_pct = f32::NAN;
+        rt.detected_input_bpm = Some(f32::INFINITY);
+        rt.focused_fx_visual.lfo_phase = f32::NAN;
+        rt.focused_fx_visual.comp_gr_db = f32::INFINITY;
+        let non_finite =
+            QuantizedTelemetryKey::from_state(false, &rt, false, f32::INFINITY, 0, false);
+        assert!(!non_finite.seen_rt_tel);
+        assert_eq!(non_finite.playhead_abs_step, 0);
+        assert_eq!(non_finite.dsp_load_pct, 0);
+        assert_eq!(non_finite.temp_tenths_c, 0);
+        assert_eq!(non_finite.detected_input_bpm_x10, 0);
+        assert_eq!(non_finite.lfo_phase_pct, 0);
+        assert_eq!(non_finite.comp_gr_pct, 0);
+        assert!(non_finite.vu_all_zero());
+
+        let mut ui = UiState::new();
+        assert!(!ui_has_active_overlay(&ui));
+        assert!(!ui.any_modal_open(&model.snapshot()));
+        ui.toast_message = Some("BM03".to_owned());
+        assert!(ui_has_active_overlay(&ui));
+        ui.toast_message = None;
+
+        // Model-owned sheets use the snapshot-aware modal guard rather than UiState-only state.
+        model.dispatch(Command::OpenContextSheet);
+        assert!(model.context_sheet().open);
+        assert!(ui.any_modal_open(&model.snapshot()));
+        model.dispatch(Command::CloseContextSheet);
+        model.dispatch(Command::OpenFxPicker(FxSlotTarget::default()));
+        assert!(model.fx_picker().open);
+        assert!(ui.any_modal_open(&model.snapshot()));
+        model.dispatch(Command::CloseFxPicker);
+        model.dispatch(Command::OpenPowerSheet);
+        assert!(model.power_sheet().visible);
+        assert!(ui.any_modal_open(&model.snapshot()));
     }
 }
 

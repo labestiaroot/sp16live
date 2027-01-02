@@ -5003,3 +5003,192 @@ __attribute__((visibility("default"))) const clap_plugin_entry_t clap_entry = { 
     let _ = std::fs::remove_dir_all(&cdir);
     let _ = std::fs::remove_dir_all(&cdir2);
 }
+
+#[test]
+fn bm01_clap_fx_pool_and_engine_2d_sleep_coverage() {
+    use sp16_audio::{
+        ActiveTrackFxPool, ClapGainFx, ClapHostPool, ClapSlotBinding, ClapSlotRuntime,
+        ClapSynthOsc, Prophet6Owner, RtCommand,
+    };
+    use sp16_core::{FxSlotId, FxSlotTarget};
+    use sp16_dsp::StockFxKind;
+
+    let r0 = RackId::ZERO;
+    let r1 = RackId::from_const(1);
+    let r2 = RackId::from_const(2);
+    let t0 = TrackId::ZERO;
+    let t1 = TrackId::from_const(1);
+
+    // 1. ActiveTrackFxPool::new() + tail wake / sleep transitions.
+    let mut track_fx = ActiveTrackFxPool::new();
+    assert!(track_fx.all_track_tails_sleeping(r0, t0));
+    assert!(track_fx.all_rack_tails_sleeping(r0));
+    assert!(track_fx.assign_slot(r0, t0, 0, StockFxKind::Delay).is_ok());
+    assert!(track_fx.assign_slot(r0, t0, 1, StockFxKind::Reverb).is_ok());
+    assert!(track_fx.all_track_tails_sleeping(r0, t0));
+    assert!(track_fx.all_rack_tails_sleeping(r0));
+
+    let mut left = [0.5f32; BLOCK_FRAMES];
+    let mut right = [-0.5f32; BLOCK_FRAMES];
+    track_fx.process_track_block(r0, t0, &mut left, &mut right);
+    assert!(!track_fx.all_track_tails_sleeping(r0, t0));
+    assert!(!track_fx.all_rack_tails_sleeping(r0));
+    assert!(track_fx.all_track_tails_sleeping(r0, t1));
+    assert!(track_fx.all_track_tails_sleeping(r1, t0));
+    assert!(track_fx.all_rack_tails_sleeping(r1));
+
+    track_fx.reset_all_tails();
+    assert!(track_fx.all_track_tails_sleeping(r0, t0));
+    assert!(track_fx.all_rack_tails_sleeping(r0));
+
+    // 2. ClapHostPool::new() + TrackInstrument / RackBus FX tail tracking.
+    let clap_pool = ClapHostPool::new();
+    assert!(clap_pool.all_track_tails_sleeping(r0, t0));
+    assert!(clap_pool.all_rack_tails_sleeping(r0));
+    assert!(clap_pool.all_rack_tails_sleeping(r1));
+    assert!(clap_pool.all_rack_tails_sleeping(r2));
+
+    let inst0 = ClapSlotBinding::TrackInstrument {
+        rack: r0,
+        track: t0,
+    };
+    let rack_fx = ClapSlotBinding::Fx(FxSlotTarget::RackBus {
+        rack: r1,
+        slot: FxSlotId::ZERO,
+    });
+    // ClapGainFx itself has no sustaining tail; pair r1 with an active TrackInstrument so the
+    // rack-level sleeping gate observes an active tail on r1 while the RackBus FX slot is hosted.
+    let inst_r1 = ClapSlotBinding::TrackInstrument {
+        rack: r1,
+        track: t1,
+    };
+    assert!(clap_pool
+        .insert(
+            inst0,
+            ClapSlotRuntime::new(Box::new(ClapSynthOsc::default()))
+        )
+        .is_some());
+    assert!(clap_pool
+        .insert(
+            rack_fx,
+            ClapSlotRuntime::new(Box::new(ClapGainFx::default()))
+        )
+        .is_some());
+    assert!(clap_pool
+        .insert(
+            inst_r1,
+            ClapSlotRuntime::new(Box::new(ClapSynthOsc::default()))
+        )
+        .is_some());
+
+    assert_eq!(
+        clap_pool.with_slot_lockfree(inst0, |rt| {
+            rt.note_on(60, 0.9);
+            let mut l = [0.25f32; BLOCK_FRAMES];
+            let mut r = [-0.25f32; BLOCK_FRAMES];
+            rt.process_block_with_elapsed_us(&mut l, &mut r, 40)
+                .processed
+        }),
+        Some(true)
+    );
+    assert_eq!(
+        clap_pool.with_slot_lockfree(rack_fx, |rt| {
+            let mut l = [0.5f32; BLOCK_FRAMES];
+            let mut r = [-0.5f32; BLOCK_FRAMES];
+            rt.process_block_with_elapsed_us(&mut l, &mut r, 40)
+                .processed
+        }),
+        Some(true)
+    );
+    assert_eq!(
+        clap_pool.with_slot_lockfree(inst_r1, |rt| {
+            rt.note_on(64, 0.8);
+            let mut l = [0.25f32; BLOCK_FRAMES];
+            let mut r = [-0.25f32; BLOCK_FRAMES];
+            rt.process_block_with_elapsed_us(&mut l, &mut r, 40)
+                .processed
+        }),
+        Some(true)
+    );
+
+    assert!(!clap_pool.all_track_tails_sleeping(r0, t0));
+    assert!(!clap_pool.all_rack_tails_sleeping(r0));
+    assert!(!clap_pool.all_rack_tails_sleeping(r1));
+    assert!(clap_pool.all_track_tails_sleeping(r0, t1));
+    assert!(clap_pool.all_rack_tails_sleeping(r2));
+
+    // 3. AudioEngine::new() all-sleep settle + RT command coverage.
+    let mut engine = AudioEngine::new();
+    for _ in 0..8 {
+        let _ = engine.process_block_with_elapsed_us(300.0);
+    }
+    assert_eq!(engine.active_racks_mask(), 0);
+    assert_eq!(engine.active_tracks_mask(r0), 0);
+    assert_eq!(engine.muted_zero_cost_mask(), 0);
+
+    engine.apply_command(RtCommand::SetTrackGain {
+        rack: r0,
+        track: t0,
+        gain: 0.85,
+    });
+    assert_ne!(engine.active_tracks_mask(r0) & 1, 0);
+    engine.apply_command(RtCommand::SetTrackPan {
+        rack: r0,
+        track: t0,
+        pan: -0.1,
+    });
+    engine.apply_command(RtCommand::SetTrackSends {
+        rack: r0,
+        track: t0,
+        send_a: 0.2,
+        send_b: 0.1,
+    });
+    engine.apply_command(RtCommand::SetRackGain {
+        rack: r0,
+        gain: 0.9,
+    });
+    engine.apply_command(RtCommand::SetRackPan { rack: r0, pan: 0.2 });
+    engine.apply_command(RtCommand::SetRackSends {
+        rack: r0,
+        send_a: 0.3,
+        send_b: 0.15,
+    });
+    engine.apply_command(RtCommand::AssignFx {
+        target: FxSlotTarget::Track {
+            rack: r0,
+            track: t0,
+            slot: FxSlotId::ZERO,
+        },
+        kind: StockFxKind::Delay,
+    });
+    engine.apply_command(RtCommand::AssignFx {
+        target: FxSlotTarget::RackBus {
+            rack: r0,
+            slot: FxSlotId::ZERO,
+        },
+        kind: StockFxKind::Reverb,
+    });
+    engine.apply_command(RtCommand::ClaimProphet6(Prophet6Owner::Track(r0, t0)));
+    engine.apply_command(RtCommand::ClaimProphet6(Prophet6Owner::Rack(r0)));
+    engine.apply_command(RtCommand::ClaimProphet6(Prophet6Owner::Master));
+    engine.apply_command(RtCommand::ClaimProphet6(Prophet6Owner::None));
+    assert_ne!(engine.active_tracks_mask(r0) & 1, 0);
+
+    engine.apply_command(RtCommand::SetRackMute {
+        rack: r0,
+        muted: true,
+    });
+    for _ in 0..8 {
+        let _ = engine.process_block_with_elapsed_us(300.0);
+    }
+    assert_eq!(engine.active_racks_mask() & 1, 0);
+    assert_ne!(engine.muted_zero_cost_mask() & 1, 0);
+    assert_eq!(engine.muted_zero_cost_mask(), 1);
+
+    engine.apply_command(RtCommand::SetRackMute {
+        rack: r0,
+        muted: false,
+    });
+    assert_eq!(engine.muted_zero_cost_mask() & 1, 0);
+    let _ = engine.process_block_with_elapsed_us(300.0);
+}

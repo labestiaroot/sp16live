@@ -36,9 +36,7 @@ use sp16_core::ControlId;
 fn make_rx(power_pressed: bool) -> [u8; PANEL_FRAME_LEN] {
     let mut raw = [0u8; PANEL_FRAME_LEN];
     raw[0] = 0x01;
-    for b in &mut raw[1..=5] {
-        *b = 0xFF;
-    }
+    raw[1..=5].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, PANEL_POWER_BIT_MASK]);
     if power_pressed {
         raw[PANEL_POWER_RX_BYTE] &= !PANEL_POWER_BIT_MASK;
     }
@@ -722,12 +720,12 @@ fn panel_frame_encoding_crc_and_rx_decode() {
 
     // power/shift and control mapping
     let mut r2 = make_rx(true);
-    r2[PANEL_SHIFT_RX_BYTE] &= !PANEL_SHIFT_BIT_MASK; // shift pressed
-                                                      // press SelectorPush (rx1 bit1), StepBtn(0) (rx3 bit0), BarBtn(2) (rx5 bit2), AfsActiveBtn (rx5 bit5)
-    r2[1] &= !(1 << 1);
-    r2[3] &= !(1 << 0);
-    r2[5] &= !(1 << 2);
-    r2[5] &= !(1 << 5);
+    r2[PANEL_SHIFT_RX_BYTE] |= PANEL_SHIFT_BIT_MASK; // shift pressed (active-HIGH)
+                                                     // press SelectorPush (rx1 bit1), StepBtn(0) (rx3 bit0), BarBtn(2) (rx5 bit2), AfsActiveBtn (rx5 bit5)
+    r2[1] |= 1 << 1;
+    r2[3] |= 1 << 0;
+    r2[5] |= 1 << 2;
+    r2[5] |= 1 << 5;
     seal_rx(&mut r2);
     let rx2 = PanelRxFrame::parse(&r2).expect("rx2");
     assert!(rx2.power_pressed());
@@ -760,9 +758,9 @@ fn panel_decoders_edge_hysteresis_and_power_debounce() {
     assert_eq!(shift_change, Some(false));
     assert!(tracker.is_initialized());
 
-    // press selector push (rx1 bit1) and shift
-    raw[1] &= !(1 << 1);
-    raw[PANEL_SHIFT_RX_BYTE] &= !PANEL_SHIFT_BIT_MASK;
+    // press selector push (rx1 bit1) and shift (active-HIGH)
+    raw[1] |= 1 << 1;
+    raw[PANEL_SHIFT_RX_BYTE] |= PANEL_SHIFT_BIT_MASK;
     seal_rx(&mut raw);
     let rx2 = PanelRxFrame::parse(&raw).expect("rx2");
     let (n2, shift2) = tracker.update(&rx2, &mut edges);

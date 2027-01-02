@@ -10,8 +10,9 @@
 //!   all strictly clamped `<= 74` (`0x4A`).
 //! - `TX[97..=101]` = monochrome LED bitfields (active-HIGH); `TX[105..=107]` = DIM flags.
 //! - `TX[110]` dimmer strictly clamped `1..=4`; `TX[119]` (`0x77`) sync marker fixed to `0xAA`.
-//! - `RX[1..=5]` tactile buttons are ACTIVE-LOW (`0 = pressed`, `1 = released`, idle `0xFF`),
-//!   including `POWER` (`RX[5] bit 4 == 0`, NEVER `RX[62]`).
+//! - `RX[1..=5]` tactile buttons are ACTIVE-HIGH (`1 = pressed`, `0 = released`, idle `0x00`),
+//!   EXCEPT `POWER / STANDBY` (`RX[5] bit 4`, `0x10`), which is ACTIVE-LOW
+//!   (`0 = pressed`, `1 = released`, idle `RX[1..=5] = [0x00, 0x00, 0x00, 0x00, 0x10]`, NEVER `RX[62]`).
 //! - `RX[0x30..=0x3D]` = 7 cumulative big-endian `i16` encoder counters (compute wrapping delta).
 
 use crate::hardware::{
@@ -43,7 +44,7 @@ pub const PANEL_TX_SYNC_MARKER: u8 = 0xAA;
 pub const PANEL_TICK_MS: u16 = 3;
 pub const POWER_DEBOUNCE_FRAMES: u16 = 17; // >= 50 ms at 3 ms tick (51 ms)
 
-/// Verified `SHIFT` modifier bit position in RX frame (`RX[2] bit 0`, active-LOW).
+/// Verified `SHIFT` modifier bit position in RX frame (`RX[2] bit 0`, active-HIGH: `1 = pressed`).
 pub const PANEL_SHIFT_RX_BYTE: usize = 2;
 pub const PANEL_SHIFT_BIT_MASK: u8 = 0x01;
 
@@ -66,7 +67,8 @@ pub const POT_ADC_MAX: u16 = 1023;
 pub const POT_DEADBAND_LSB: u16 = 4;
 pub const POT_ENDZONE_LSB: u16 = 2;
 
-/// One tactile button bit position inside `RX[1..=5]` (all active-LOW: `0 = pressed`).
+/// One tactile button bit position inside `RX[1..=5]` (all tactile buttons in `PANEL_BUTTON_MAP`
+/// are active-HIGH: `1 = pressed`; only `POWER` at `RX[5] bit 4` is active-LOW).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub struct PanelButtonMapping {
     /// 1-based byte offset in the 128-byte RX frame (`1..=5`).
@@ -100,10 +102,11 @@ impl PanelButtonMapping {
     }
 }
 
-/// Complete verified SP-16 active-LOW tactile button map across `RX[1..=5]`.
+/// Complete verified SP-16 active-HIGH tactile button map across `RX[1..=5]`.
 ///
-/// `SHIFT` (`RX[2] bit 0`) is handled as a live modifier via `PanelRxFrame::is_shift_pressed()`,
-/// and `POWER` (`RX[5] bit 4`, active-LOW) is handled strictly by `PowerKeyDebouncer`.
+/// `SHIFT` (`RX[2] bit 0`, active-HIGH) is handled as a live modifier via
+/// `PanelRxFrame::is_shift_pressed()`, and `POWER` (`RX[5] bit 4`, the ONLY active-LOW key)
+/// is handled strictly by `PowerKeyDebouncer`.
 pub const PANEL_BUTTON_MAP: &[PanelButtonMapping] = &[
     // RX[1]: Navigation & Pad Mode keys
     PanelButtonMapping::new(1, 1, ControlId::SelectorPush),
@@ -572,16 +575,17 @@ impl PanelRxFrame {
         (self.buf[PANEL_POWER_RX_BYTE] & PANEL_POWER_BIT_MASK) == 0
     }
 
-    /// Physical `SHIFT` modifier key state from `RX[2] bit 0` (active-LOW: `0 = pressed`).
+    /// Physical `SHIFT` modifier key state from `RX[2] bit 0` (active-HIGH: `1 = pressed`).
     #[inline]
     pub const fn is_shift_pressed(&self) -> bool {
-        (self.buf[PANEL_SHIFT_RX_BYTE] & PANEL_SHIFT_BIT_MASK) == 0
+        (self.buf[PANEL_SHIFT_RX_BYTE] & PANEL_SHIFT_BIT_MASK) != 0
     }
 
     /// Raw tactile button bitfield bytes `RX[1..=5]`.
     ///
-    /// Tactile buttons are ACTIVE-LOW (`0 = pressed`, idle `0xFF`), including `POWER`
-    /// (`RX[5] bit 4 == 0`).
+    /// All tactile buttons in `RX[1..=5]` are ACTIVE-HIGH (`1 = pressed`, `0 = released`,
+    /// idle `0x00`), EXCEPT `POWER / STANDBY` (`RX[5] bit 4`, `0x10`) which is ACTIVE-LOW
+    /// (`0 = pressed`, `1 = released`, so idle `RX[1..=5] = [0x00, 0x00, 0x00, 0x00, 0x10]`).
     #[inline]
     pub const fn buttons(&self) -> [u8; 5] {
         [
@@ -594,14 +598,20 @@ impl PanelRxFrame {
     }
 
     /// Returns whether the tactile button at `(rx_byte, bit)` (`rx_byte` in `1..=5`, `bit`
-    /// in `0..=7`) is pressed (all `RX[1..=5]` tactile buttons are active-LOW).
+    /// in `0..=7`) is pressed.
+    ///
+    /// Only `POWER / STANDBY` (`rx_byte == 5 && bit == 4`) is active-LOW (`== 0`); all other
+    /// tactile buttons in `RX[1..=5]` are active-HIGH (`!= 0`).
     #[inline]
     pub const fn is_button_pressed(&self, rx_byte: usize, bit: u8) -> bool {
         if rx_byte < 1 || rx_byte > 5 || bit > 7 {
             return false;
         }
+        if rx_byte == PANEL_POWER_RX_BYTE && bit == 4 {
+            return self.power_pressed();
+        }
         let mask = 1u8 << bit;
-        (self.buf[rx_byte] & mask) == 0
+        (self.buf[rx_byte] & mask) != 0
     }
 
     /// Returns whether a mapped physical `ControlId` button is currently pressed.
@@ -631,16 +641,16 @@ impl PanelRxFrame {
         }
     }
 
-    /// Active-pressed 16-bit mask of Step buttons 1..=16 (`RX[3]` = bits `0..=7`, `RX[4]` = bits `8..=15`).
+    /// Active-pressed 16-bit mask of Step buttons 1..=16 (`RX[3]` = bits `0..=7`, `RX[4]` = bits `8..=15`, active-HIGH).
     #[inline]
     pub const fn step_buttons_mask(&self) -> u16 {
-        !u16::from_le_bytes([self.buf[3], self.buf[4]])
+        u16::from_le_bytes([self.buf[3], self.buf[4]])
     }
 
-    /// Active-pressed 4-bit mask of Bar buttons 1..=4 (`RX[5]` bits `0..=3`).
+    /// Active-pressed 4-bit mask of Bar buttons 1..=4 (`RX[5]` bits `0..=3`, active-HIGH).
     #[inline]
     pub const fn bar_buttons_mask(&self) -> u8 {
-        (!self.buf[5]) & 0x0F
+        self.buf[5] & 0x0F
     }
 
     /// Raw `DSX1128` 10-bit resistive touch coordinates from big-endian `RX[0x2C..=0x2F]`.
@@ -706,37 +716,44 @@ impl PanelRxFrame {
     }
 }
 
-/// Edge event emitted by `ButtonEdgeTracker` for active-LOW tactile buttons.
+/// Edge event emitted by `ButtonEdgeTracker` for active-HIGH tactile buttons.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub struct ButtonEdge {
     pub control: ControlId,
     pub pressed: bool,
 }
 
-/// `#![no_std]` rising/falling edge detector for all active-LOW buttons in `PANEL_BUTTON_MAP`
+/// `#![no_std]` rising/falling edge detector for all active-HIGH buttons in `PANEL_BUTTON_MAP`
 /// plus live `SHIFT` modifier tracking.
 ///
 /// Captures baseline button state on the first frame so keys held during boot never generate
 /// phantom edges. `POWER` (`RX[5] bit 4`, active-LOW) is intentionally excluded and handled
 /// solely by `PowerKeyDebouncer`.
-#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct ButtonEdgeTracker {
     prev_buttons: [u8; 5],
     initialized: bool,
+}
+
+impl Default for ButtonEdgeTracker {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ButtonEdgeTracker {
     #[inline]
     pub const fn new() -> Self {
         Self {
-            prev_buttons: [0xFF; 5],
+            prev_buttons: [0x00, 0x00, 0x00, 0x00, PANEL_POWER_BIT_MASK],
             initialized: false,
         }
     }
 
     #[inline]
     pub fn reset(&mut self) {
-        self.prev_buttons = [0xFF; 5];
+        self.prev_buttons = [0x00, 0x00, 0x00, 0x00, PANEL_POWER_BIT_MASK];
         self.initialized = false;
     }
 
@@ -745,7 +762,7 @@ impl ButtonEdgeTracker {
         self.initialized
     }
 
-    /// Processes a CRC-verified RX frame, writing active-LOW button transitions into `out` and
+    /// Processes a CRC-verified RX frame, writing active-HIGH button transitions into `out` and
     /// returning `(edge_count, shift_changed_to)`.
     pub fn update(
         &mut self,
@@ -762,8 +779,8 @@ impl ButtonEdgeTracker {
             return (0, Some(rx.is_shift_pressed()));
         }
 
-        let prev_shift = (self.prev_buttons[PANEL_SHIFT_RX_BYTE - 1] & PANEL_SHIFT_BIT_MASK) == 0;
-        let cur_shift = (cur[PANEL_SHIFT_RX_BYTE - 1] & PANEL_SHIFT_BIT_MASK) == 0;
+        let prev_shift = (self.prev_buttons[PANEL_SHIFT_RX_BYTE - 1] & PANEL_SHIFT_BIT_MASK) != 0;
+        let cur_shift = (cur[PANEL_SHIFT_RX_BYTE - 1] & PANEL_SHIFT_BIT_MASK) != 0;
         let shift_change = if cur_shift != prev_shift {
             Some(cur_shift)
         } else {
@@ -774,8 +791,8 @@ impl ButtonEdgeTracker {
         for &mapping in PANEL_BUTTON_MAP {
             let idx = mapping.buttons_index();
             let mask = mapping.mask();
-            let was_down = (self.prev_buttons[idx] & mask) == 0;
-            let is_down = (cur[idx] & mask) == 0;
+            let was_down = (self.prev_buttons[idx] & mask) != 0;
+            let is_down = (cur[idx] & mask) != 0;
             if was_down != is_down && count < out.len() {
                 out[count] = Some(ButtonEdge {
                     control: mapping.control,
@@ -1439,12 +1456,17 @@ mod tests {
     fn make_valid_rx(power_pressed: bool, hard_mute_echo: bool) -> [u8; PANEL_FRAME_LEN] {
         let mut raw = [0u8; PANEL_FRAME_LEN];
         raw[0] = PANEL_RX_HEADER;
-        // All active-LOW tactile buttons released (1 = idle, bytes 0xFF); POWER is bit 4 of RX[5].
-        raw[1] = 0xFF;
-        raw[2] = 0xFF;
-        raw[3] = 0xFF;
-        raw[4] = 0xFF;
-        raw[5] = if power_pressed { !0x10 } else { 0xFF };
+        // All tactile buttons are active-HIGH (0 = released, idle 0x00);
+        // ONLY POWER (RX[5] bit 4, 0x10) is active-LOW (1 = released, 0 = pressed).
+        raw[1] = 0x00;
+        raw[2] = 0x00;
+        raw[3] = 0x00;
+        raw[4] = 0x00;
+        raw[5] = if power_pressed {
+            0x00
+        } else {
+            PANEL_POWER_BIT_MASK
+        };
         raw[62] = u8::from(hard_mute_echo);
         seal_rx(&mut raw);
         raw
@@ -1516,11 +1538,11 @@ mod tests {
     }
 
     #[test]
-    fn panel_rx_button_map_is_active_low_and_tx_banks_swapped() {
-        // Test every single mapped tactile button in RX[1..=5] individually.
+    fn panel_rx_button_map_is_active_high_except_power_and_tx_banks_swapped() {
+        // Test every single mapped tactile button in RX[1..=5] individually (active-HIGH).
         for &m in PANEL_BUTTON_MAP {
             let mut raw = make_valid_rx(false, false);
-            raw[m.rx_byte as usize] &= !m.mask();
+            raw[m.rx_byte as usize] |= m.mask();
             seal_rx(&mut raw);
             let parsed = PanelRxFrame::parse(&raw);
             assert!(parsed.is_ok());
@@ -1532,27 +1554,29 @@ mod tests {
             }
         }
 
-        // Shift = RX[2] bit 0 (active-LOW: 0 = pressed).
+        // Shift = RX[2] bit 0 (active-HIGH: 1 = pressed).
         let mut raw_shift = make_valid_rx(false, false);
-        raw_shift[2] &= !0x01;
+        raw_shift[2] |= 0x01;
         seal_rx(&mut raw_shift);
         if let Ok(rx) = PanelRxFrame::parse(&raw_shift) {
             assert!(rx.is_shift_pressed());
+            assert!(rx.is_button_pressed(2, 0));
             assert!(!rx.power_pressed());
         }
 
         // Specific spot checks matching hardware truth:
         let mut raw = make_valid_rx(true, false);
-        raw[1] = !(0x02 | 0x08 | 0x80); // SelectorPush, Home, Scale
-        raw[2] = !(0x01 | 0x08 | 0x40); // Shift, Play, Scene
-        raw[3] = !0x01; // Step 1
-        raw[4] = !0x80; // Step 16
-        raw[5] = !(0x01 | 0x20 | 0x10); // Bar 1 + AfsActive + POWER pressed (bit 4 == 0)
+        raw[1] = 0x02 | 0x08 | 0x80; // SelectorPush, Home, Scale
+        raw[2] = 0x01 | 0x08 | 0x40; // Shift, Play, Scene
+        raw[3] = 0x01; // Step 1
+        raw[4] = 0x80; // Step 16
+        raw[5] = 0x01 | 0x20; // Bar 1 + AfsActive (active-HIGH) + POWER pressed (bit 4 == 0)
         seal_rx(&mut raw);
         let parsed = PanelRxFrame::parse(&raw);
         assert!(parsed.is_ok());
         if let Ok(rx) = parsed {
             assert!(rx.power_pressed());
+            assert!(rx.is_button_pressed(5, 4));
             assert!(rx.is_shift_pressed());
             assert!(rx.is_control_pressed(ControlId::SelectorPush));
             assert!(rx.is_control_pressed(ControlId::HomeBtn));
@@ -1578,8 +1602,8 @@ mod tests {
             assert_eq!(shift0, Some(false));
         }
         let mut pressed = make_valid_rx(false, false);
-        pressed[1] = !0x08; // Home (active-LOW)
-        pressed[2] = !(0x01 | 0x08); // Shift + Play (active-LOW)
+        pressed[1] = 0x08; // Home (active-HIGH)
+        pressed[2] = 0x01 | 0x08; // Shift + Play (active-HIGH)
         seal_rx(&mut pressed);
         if let Ok(rx1) = PanelRxFrame::parse(&pressed) {
             let (cnt1, shift1) = tracker.update(&rx1, &mut edges);
@@ -1599,6 +1623,50 @@ mod tests {
                     pressed: true
                 })
             );
+        }
+    }
+
+    #[test]
+    fn panel_rx_idle_baseline_and_shift_active_high_regression() {
+        // Real hardware idle RX[1..=5] = [0x00, 0x00, 0x00, 0x00, 0x10].
+        let mut idle_raw = [0u8; PANEL_FRAME_LEN];
+        idle_raw[1..=5].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x10]);
+        seal_rx(&mut idle_raw);
+        let idle_rx = PanelRxFrame::parse(&idle_raw);
+        assert!(idle_rx.is_ok());
+        if let Ok(rx) = idle_rx {
+            assert_eq!(rx.buttons(), [0x00, 0x00, 0x00, 0x00, 0x10]);
+            assert!(!rx.is_shift_pressed());
+            assert!(!rx.power_pressed());
+            assert!(!rx.is_button_pressed(5, 4));
+            assert_eq!(rx.step_buttons_mask(), 0);
+            assert_eq!(rx.bar_buttons_mask(), 0);
+            for &m in PANEL_BUTTON_MAP {
+                assert!(!rx.is_control_pressed(m.control));
+                assert!(!rx.is_button_pressed(m.rx_byte as usize, m.bit));
+            }
+
+            let mut tracker = ButtonEdgeTracker::new();
+            let mut edges = [None; 36];
+            let (cnt0, shift0) = tracker.update(&rx, &mut edges);
+            assert_eq!(cnt0, 0);
+            assert_eq!(shift0, Some(false));
+            // Second identical idle frame must emit 0 edges and no shift change.
+            let (cnt1, shift1) = tracker.update(&rx, &mut edges);
+            assert_eq!(cnt1, 0);
+            assert_eq!(shift1, None);
+        }
+
+        // Setting RX[2] = 0x01 asserts SHIFT (active-HIGH) without triggering POWER.
+        let mut shift_raw = [0u8; PANEL_FRAME_LEN];
+        shift_raw[1..=5].copy_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x10]);
+        seal_rx(&mut shift_raw);
+        let shift_rx = PanelRxFrame::parse(&shift_raw);
+        assert!(shift_rx.is_ok());
+        if let Ok(rx) = shift_rx {
+            assert!(rx.is_shift_pressed());
+            assert!(rx.is_button_pressed(2, 0));
+            assert!(!rx.power_pressed());
         }
     }
 
