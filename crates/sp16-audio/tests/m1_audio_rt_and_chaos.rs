@@ -520,22 +520,27 @@ fn m1_chaos_domain_3_fx_pool_64_saturation_and_wf07_441_sample_clickless_swap() 
 
 #[test]
 fn m1_muted_rack_zero_cost_gate_skips_rack_2_and_resumes_phase_locked_wf10() {
+    const TEST_BLOCK_US: f32 = 300.0;
     let mut engine = AudioEngine::new();
     let r0 = RackId::from_const(0); // Rack 1
     let r1 = RackId::from_const(1); // Rack 2
     let t0 = TrackId::from_const(0);
 
-    let hit = make_sine(440.0, 256, 0.75);
+    let hit = make_sine(440.0, 22_050, 0.75);
     assert!(engine.load_track_sample_mono(r0, t0, &hit).is_ok());
     assert!(engine.load_track_sample_mono(r1, t0, &hit).is_ok());
 
     for r in [r0, r1] {
+        engine.set_pattern_data(r, t0, sp16_seq::PatternData::new());
         for step in [0u8, 4, 8, 12] {
+            let mut step_ev = sp16_seq::StepEvent::trigger(100);
+            step_ev.gate_ticks = 0;
             assert!(engine
-                .push_command(RtCommand::ToggleStep {
+                .push_command(RtCommand::SetStepEvent {
                     rack: r,
                     track: t0,
                     step: StepIdx::from_const(step),
+                    event: step_ev,
                 })
                 .is_ok());
         }
@@ -554,7 +559,7 @@ fn m1_muted_rack_zero_cost_gate_skips_rack_2_and_resumes_phase_locked_wf10() {
 
     // Settle Racks 3..16 into MutedZeroCost (4 silent blocks).
     for _ in 0..8 {
-        assert_block_output_clean(engine.process_block());
+        assert_block_output_clean(engine.process_block_with_elapsed_us(TEST_BLOCK_US));
     }
     assert_eq!(engine.active_racks_mask(), 0b11);
 
@@ -566,7 +571,7 @@ fn m1_muted_rack_zero_cost_gate_skips_rack_2_and_resumes_phase_locked_wf10() {
         })
         .is_ok());
     for _ in 0..16 {
-        assert_block_output_clean(engine.process_block());
+        assert_block_output_clean(engine.process_block_with_elapsed_us(TEST_BLOCK_US));
     }
     assert_eq!(engine.active_racks_mask() & (1 << 1), 0);
     assert_eq!(engine.active_racks_mask(), 0b01);
@@ -575,7 +580,7 @@ fn m1_muted_rack_zero_cost_gate_skips_rack_2_and_resumes_phase_locked_wf10() {
     // (proving Rack 2 processed 0 blocks while muted!).
     let start_rack_blocks = engine.racks_processed_blocks();
     for _ in 0..200 {
-        assert_block_output_clean(engine.process_block());
+        assert_block_output_clean(engine.process_block_with_elapsed_us(TEST_BLOCK_US));
         assert_eq!(engine.last_telemetry().rack_vu[1].max_peak(), 0.0);
     }
     assert_eq!(engine.racks_processed_blocks() - start_rack_blocks, 200);
@@ -601,12 +606,12 @@ fn m1_muted_rack_zero_cost_gate_skips_rack_2_and_resumes_phase_locked_wf10() {
             muted: false,
         })
         .is_ok());
-    let _ = engine.process_block();
+    let _ = engine.process_block_with_elapsed_us(TEST_BLOCK_US);
     assert_eq!(engine.active_racks_mask(), 0b11);
 
     let mut r1_peak = 0.0f32;
     for _ in 0..600 {
-        assert_block_output_clean(engine.process_block());
+        assert_block_output_clean(engine.process_block_with_elapsed_us(TEST_BLOCK_US));
         r1_peak = r1_peak.max(engine.last_telemetry().rack_vu[1].max_peak());
     }
     assert!(r1_peak > 0.05, "unmuted Rack 2 produced no audible peak");
