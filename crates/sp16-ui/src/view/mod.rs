@@ -1105,20 +1105,15 @@ pub fn view_ui(snap: &AppSnapshot, telemetry: &TelemetrySnapshot, ui: &UiState) 
         || ui.progress_modal.is_some()
         || ui.confirm_dialog.is_some()
         || snap.active_modal().is_some();
-    let r_idx = snap.focus.focused_rack.index();
-    let t_idx = snap.focus.selected_track.index();
-    let trk = &snap.racks[r_idx].tracks[t_idx];
-    let node = TrackChainNode::from_focus(snap.focus.rack_layer, trk.selected_fx_slot);
     let xy_open =
         ui.xy_fx_open || ui.show_xy_fx || ui.xy_fx_view || ui.xy_fx_active || ui.xy_fx_screen;
     let is_buses_outputs = snap.active_screen == ScreenId::FxBuses
         && !xy_open
         && ui.buses_tab == crate::BusesTab::Outputs;
-    let is_track_menu = snap.active_screen == ScreenId::TrackView && node == TrackChainNode::Src;
     if !(is_buses_outputs && !popup_or_modal_open) {
         render_encoder_footer(&mut b, snap, ui);
     }
-    if !popup_or_modal_open && (snap.active_screen == ScreenId::Utility || is_track_menu) {
+    if !popup_or_modal_open && snap.active_screen == ScreenId::Utility {
         b.fill(RectI16::new(0, FOOTER_Y, SCREEN_W, 60), BG_CANVAS);
     }
 

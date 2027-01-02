@@ -467,7 +467,7 @@ fn render_step_lane(
     );
 
     let bars_y = panel.y + 24;
-    let bars_h: u16 = 74;
+    let bars_h: u16 = 60;
     for i in 0..16usize {
         let x = step_col_x(i);
         let rect = RectI16::new(x, bars_y, 44, bars_h);

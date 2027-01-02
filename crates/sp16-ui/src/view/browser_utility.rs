@@ -39,16 +39,19 @@ pub(crate) fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot
         ColorRgba8::rgba(0, 0, 0, 120),
     );
 
-    // Floating console overlay window (x = 28..772, y = 56..412, w = 744, h = 356)
-    let win = RectI16::new(28, 56, 744, 356);
+    // Floating console overlay window (x = 28..772, y = 72..418, w = 744, h = 346)
+    let win = RectI16::new(28, BODY_Y + 2, 744, BODY_H - 4);
     b.shadow(win, 6, 10, SHADOW_MODAL);
     b.fill_rounded(win, 6, OVERLAY_CARD_BG);
     b.stroke_rounded(win, 6, 1, BORDER_STRONG);
 
-    // Header bar (y = 56..99)
-    b.fill(RectI16::new(29, 99, 742, 1), BORDER_HAIRLINE);
+    // Header bar (y = 72..116)
+    b.fill(
+        RectI16::new(win.x + 1, BODY_Y + 46, win.w.saturating_sub(2), 1),
+        BORDER_HAIRLINE,
+    );
     b.styled_text(
-        RectI16::new(40, 61, 198, 18),
+        RectI16::new(40, BODY_Y + 8, 198, 18),
         "SAMPLE BROWSER",
         UiTextStyle::BodyStrong,
         UiTextAlign::Left,
@@ -60,28 +63,28 @@ pub(crate) fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot
         format!("{}:/{}", sb.root.label(), sb.current_path)
     };
     b.styled_text(
-        RectI16::new(40, BODY_Y + 10, 200, 14),
+        RectI16::new(40, BODY_Y + 26, 200, 14),
         path_str,
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_MUTED,
     );
 
-    // Header controls (all >= 44x40, y = 57..97, zero overlap)
+    // Header controls (all >= 44x40, y = 74..114, zero overlap)
     b.matte_button(
-        RectI16::new(246, BODY_Y, 56, 40),
+        RectI16::new(246, BODY_Y + 4, 56, 40),
         "INT",
         sb.root == BrowserStorageRoot::Emmc,
         UiMsg::SetBrowserStorageRoot(BrowserStorageRoot::Emmc),
     );
     b.matte_button(
-        RectI16::new(306, BODY_Y, 54, 40),
+        RectI16::new(306, BODY_Y + 4, 54, 40),
         "USB",
         sb.root == BrowserStorageRoot::Usb,
         UiMsg::SetBrowserStorageRoot(BrowserStorageRoot::Usb),
     );
     b.matte_button(
-        RectI16::new(364, BODY_Y, 58, 40),
+        RectI16::new(364, BODY_Y + 4, 58, 40),
         ".. UP",
         false,
         UiMsg::BrowserNavigateUp,
@@ -94,19 +97,23 @@ pub(crate) fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot
         BrowserSortOrder::DurationDesc => "LONG",
     };
     b.matte_button(
-        RectI16::new(426, BODY_Y, 72, 40),
+        RectI16::new(426, BODY_Y + 4, 72, 40),
         sort_lbl,
         false,
         UiMsg::CycleBrowserSortOrder,
     );
 
     // Live Kit-Build Target Badge (preserves exact "TARGET: R{:02} · T{:02}" contract)
-    let tgt_rect = RectI16::new(504, BODY_Y, 186, 40);
+    let tgt_rect = RectI16::new(504, BODY_Y + 4, 186, 40);
     b.fill_rounded(tgt_rect, 4, SURFACE_2);
     b.stroke_rounded(tgt_rect, 4, 1, BORDER_HAIRLINE);
-    b.fill_rounded(RectI16::new(506, 60, 3, 34), 1, rc);
+    b.fill_rounded(
+        RectI16::new(tgt_rect.x + 2, tgt_rect.y + 4, 3, tgt_rect.h - 8),
+        1,
+        rc,
+    );
     b.label(
-        RectI16::new(514, 67, 170, 20),
+        RectI16::new(tgt_rect.x + 10, tgt_rect.y + 8, 170, 20),
         format!(
             "TARGET: R{:02} · T{:02}",
             t_rack.get() + 1,
@@ -125,7 +132,7 @@ pub(crate) fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot
     );
 
     b.matte_button(
-        RectI16::new(696, BODY_Y, 68, 40),
+        RectI16::new(696, BODY_Y + 4, 68, 40),
         "X CLOSE",
         false,
         UiMsg::NavigateBack,
@@ -140,17 +147,17 @@ pub(crate) fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot
         .filter(|(_, e)| q_lower.is_empty() || e.name.to_ascii_lowercase().contains(&q_lower))
         .collect();
 
-    // Left 2/3 Pane: Scrollable File/Folder List (x = 40..520, y = 106..384)
-    let list_box = RectI16::new(40, 106, 480, 278);
+    // Left 2/3 Pane: Scrollable File/Folder List (x = 40..520, y = 122..384)
+    let list_box = RectI16::new(40, 122, 480, 262);
     b.fill_rounded(list_box, 4, BG_GRAPH);
     b.stroke_rounded(list_box, 4, 1, BORDER_HAIRLINE);
     b.add_drag_target(list_box, DragKind::BrowserListScroll);
 
     // List header strip
-    b.fill(RectI16::new(41, 107, 478, 22), SURFACE_2);
-    b.fill(RectI16::new(41, 129, 478, 1), BORDER_HAIRLINE);
+    b.fill(RectI16::new(41, 123, 478, 22), SURFACE_2);
+    b.fill(RectI16::new(41, 145, 478, 1), BORDER_HAIRLINE);
     b.styled_text(
-        RectI16::new(50, 111, 310, 14),
+        RectI16::new(50, 127, 310, 14),
         if sb.search_query.is_empty() {
             "FILES & FOLDERS".to_owned()
         } else {
@@ -161,7 +168,7 @@ pub(crate) fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot
         TEXT_SECONDARY,
     );
     b.styled_text(
-        RectI16::new(370, 111, 140, 14),
+        RectI16::new(370, 127, 140, 14),
         format!("{} ITEMS", filtered.len()),
         UiTextStyle::Caption,
         UiTextAlign::Right,
@@ -170,7 +177,7 @@ pub(crate) fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot
 
     if filtered.is_empty() {
         b.styled_text(
-            RectI16::new(56, 228, 448, 24),
+            RectI16::new(56, 244, 448, 24),
             "EMPTY FOLDER OR NO MATCHES · TAP [.. UP] OR [INT/USB]",
             UiTextStyle::Body,
             UiTextAlign::Center,
@@ -181,7 +188,7 @@ pub(crate) fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot
         let page_start = ((sb.cursor / 5) * 5).min(last_page_start);
         let selected_orig = sample_browser_selected_orig_index(sb);
         for (row_idx, &(orig_idx, entry)) in filtered.iter().skip(page_start).take(5).enumerate() {
-            let y = 135 + (row_idx as i16) * 48;
+            let y = 151 + (row_idx as i16) * 46;
             let is_sel = selected_orig == Some(orig_idx);
             let row_rect = RectI16::new(46, y, 468, 44);
             let fill = if is_sel {
@@ -257,12 +264,12 @@ pub(crate) fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot
         }
     }
 
-    // Right 1/3 Pane: SELECTED SAMPLE Preview Card + Action Deck (x = 532..760, y = 106..384)
-    let preview_card = RectI16::new(532, 106, 228, 86);
+    // Right 1/3 Pane: SELECTED SAMPLE Preview Card + Action Deck (x = 532..760, y = 122..384)
+    let preview_card = RectI16::new(532, 122, 228, 86);
     b.fill_rounded(preview_card, 4, SURFACE_2);
     b.stroke_rounded(preview_card, 4, 1, BORDER_HAIRLINE);
     b.styled_text(
-        RectI16::new(544, 113, 204, 14),
+        RectI16::new(544, 129, 204, 14),
         "SELECTED SAMPLE",
         UiTextStyle::Caption,
         UiTextAlign::Left,
@@ -276,21 +283,21 @@ pub(crate) fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot
         None => "Select an item to load".to_owned(),
     };
     b.styled_text(
-        RectI16::new(544, 131, 204, 20),
+        RectI16::new(544, 147, 204, 20),
         sel_name,
         UiTextStyle::BodyStrong,
         UiTextAlign::Left,
         TEXT_PRIMARY,
     );
     b.styled_text(
-        RectI16::new(544, 154, 204, 14),
+        RectI16::new(544, 170, 204, 14),
         sel_meta,
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
     );
     b.styled_text(
-        RectI16::new(544, 172, 204, 14),
+        RectI16::new(544, 188, 204, 14),
         "Live kit-build · stays open",
         UiTextStyle::Caption,
         UiTextAlign::Left,
@@ -299,7 +306,7 @@ pub(crate) fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot
 
     // Primary bright blue [LOAD] / [OPEN FOLDER] button
     let sel_is_dir = sel_entry.is_some_and(|e| e.is_dir);
-    let load_rect = RectI16::new(532, 200, 228, 44);
+    let load_rect = RectI16::new(532, 216, 228, 44);
     b.fill_rounded(load_rect, 4, OVERLAY_PRIMARY_BLUE);
     b.styled_text(
         load_rect,
@@ -312,7 +319,7 @@ pub(crate) fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot
 
     // [AUDITION] toggle button
     b.semantic_button(
-        RectI16::new(532, 250, 228, 40),
+        RectI16::new(532, 266, 228, 40),
         if sb.preview_active {
             "AUDITION: PLAYING"
         } else {
@@ -330,7 +337,7 @@ pub(crate) fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot
         format!("Q: {}", sb.search_query)
     };
     b.icon_button(
-        RectI16::new(532, 296, 228, 40),
+        RectI16::new(532, 312, 228, 40),
         UiIcon::Search,
         search_txt,
         !sb.search_query.is_empty(),
@@ -340,28 +347,28 @@ pub(crate) fn render_sample_browser_body(b: &mut PlanBuilder, snap: &AppSnapshot
 
     // Bottom page navigation row
     b.matte_button(
-        RectI16::new(532, 342, 110, 40),
+        RectI16::new(532, 358, 110, 40),
         "PG UP",
         false,
         UiMsg::ScrollBrowser(-5),
     );
     b.matte_button(
-        RectI16::new(650, 342, 110, 40),
+        RectI16::new(650, 358, 110, 40),
         "PG DN",
         false,
         UiMsg::ScrollBrowser(5),
     );
 
-    // Bottom hint strip inside floating overlay (y = 390..406)
+    // Bottom hint strip inside floating overlay (y = 402..416)
     b.styled_text(
-        RectI16::new(40, 390, 560, 14),
+        RectI16::new(40, 402, 560, 14),
         "Turn: browse · push/tap: load · pads: switch target · BACK: close",
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_MUTED,
     );
     b.styled_text(
-        RectI16::new(610, 390, 150, 14),
+        RectI16::new(610, 402, 150, 14),
         format!("VOL {}%", (sb.preview_volume * 100.0).round() as u16),
         UiTextStyle::Caption,
         UiTextAlign::Right,
@@ -390,14 +397,14 @@ pub(crate) fn render_utility_body(
     telemetry: &TelemetrySnapshot,
     ui: &UiState,
 ) {
-    // Full-screen dim scrim over the whole 800x480 frame (dims header like util-hub.png).
+    // Dim scrim confined to the 350 px body band (never dims header or footer).
     b.fill(
-        RectI16::new(0, 0, SCREEN_W, 480),
+        RectI16::new(0, BODY_Y, SCREEN_W, BODY_H),
         with_alpha(BG_CANVAS, 220),
     );
 
-    // Centered UTILITY modal card (x=54, y=42, w=692, h=400).
-    let win = RectI16::new(54, 42, 692, 400);
+    // Centered UTILITY modal card inside the body band (x=54..746, y=72..418, w=692, h=346).
+    let win = RectI16::new(54, BODY_Y + 2, 692, BODY_H - 4);
     b.shadow(win, 4, 10, SHADOW_MODAL);
     b.fill_rounded(win, 4, SURFACE_2);
     b.stroke_rounded(win, 4, 1, BORDER_STRONG);
@@ -407,15 +414,15 @@ pub(crate) fn render_utility_body(
         ACCENT_BLUE,
     );
 
-    // Modal header (y=44..78, h=34): 'UTILITY' title left + 'X' close + divider below.
+    // Modal header (y=72..114): 'UTILITY' title left + 'X' close + divider below.
     b.styled_text(
-        RectI16::new(70, 48, 260, 20),
+        RectI16::new(70, win.y + 8, 260, 20),
         "UTILITY",
         UiTextStyle::BodyStrong,
         UiTextAlign::Left,
         TEXT_PRIMARY,
     );
-    let close_rect = RectI16::new(698, 44, 44, 32);
+    let close_rect = RectI16::new(698, win.y + 4, 44, 32);
     b.fill_rounded(close_rect, 3, SURFACE_2);
     b.stroke_rounded(close_rect, 3, 1, BORDER_HAIRLINE);
     b.styled_text(
@@ -426,22 +433,19 @@ pub(crate) fn render_utility_body(
         TEXT_SECONDARY,
     );
     b.add_target(
-        RectI16::new(698, 30, 44, 40),
-        UiMsg::NavScreen(ScreenId::Home),
-    );
-    b.add_target(
-        RectI16::new(698, 70, 44, 40),
+        RectI16::new(698, win.y + 2, 44, 40),
         UiMsg::NavScreen(ScreenId::Home),
     );
     b.fill(
-        RectI16::new(win.x + 1, 78, win.w.saturating_sub(2), 1),
+        RectI16::new(win.x + 1, win.y + 37, win.w.saturating_sub(2), 1),
         BORDER_HAIRLINE,
     );
 
-    // Left category sidebar (x=62..212, w=150, y=86..432).
+    // Left category sidebar (x=62..212, w=150): 7 tabs x 42 px step starting at win.y+38.
+    let tabs_y = win.y + 38;
     for (idx, tab) in UtilityTab::ALL.iter().enumerate() {
-        let y = 86 + (idx as i16) * 48;
-        let tab_rect = RectI16::new(62, y, 150, 42);
+        let y = tabs_y + (idx as i16) * 42;
+        let tab_rect = RectI16::new(62, y, 150, 40);
         let active = snap.utility_tab == *tab;
         b.fill_rounded(tab_rect, 3, if active { BG_CARD_SEL } else { SURFACE_1 });
         b.stroke_rounded(
@@ -463,11 +467,11 @@ pub(crate) fn render_utility_body(
         }
         b.icon(
             utility_tab_icon(*tab),
-            RectI16::new(tab_rect.x + 10, tab_rect.y + 14, 14, 14),
+            RectI16::new(tab_rect.x + 10, tab_rect.y + 13, 14, 14),
             if active { ACCENT_BLUE } else { TEXT_SECONDARY },
         );
         b.styled_text(
-            RectI16::new(tab_rect.x + 30, tab_rect.y + 2, tab_rect.w - 36, 38),
+            RectI16::new(tab_rect.x + 30, tab_rect.y + 2, tab_rect.w - 36, 36),
             tab.label(),
             if active {
                 UiTextStyle::BodyStrong
@@ -479,10 +483,13 @@ pub(crate) fn render_utility_body(
         );
         b.add_target(tab_rect, UiMsg::SelectUtilityTab(*tab));
     }
-    b.fill(RectI16::new(218, 86, 1, 346), BORDER_HAIRLINE);
+    b.fill(
+        RectI16::new(218, tabs_y, 1, win.h.saturating_sub(38 + 10)),
+        BORDER_HAIRLINE,
+    );
 
-    // Right settings content panel (x=222..736, w=514, y=86..432).
-    let pane = RectI16::new(222, 86, 514, 346);
+    // Right settings content panel (x=222..736, w=514, y=114..408).
+    let pane = RectI16::new(222, win.y + 42, 514, win.h.saturating_sub(42 + 10));
     let hdr = RectI16::new(pane.x + 6, pane.y, pane.w - 12, 28);
     b.fill_rounded(hdr, 3, SURFACE_2);
     b.stroke_rounded(hdr, 3, 1, BORDER_HAIRLINE);
@@ -522,20 +529,24 @@ pub(crate) fn render_utility_body(
     }
 }
 
+fn util_row_rect(pane: RectI16, row: i16) -> RectI16 {
+    let y = pane.y + 32 + row * 42;
+    RectI16::new(pane.x + 6, y, pane.w.saturating_sub(12), 40)
+}
+
 fn util_row_frame_with_label_w(
     pane: RectI16,
     row: i16,
     _h: u16,
     label_w: u16,
 ) -> (RectI16, RectI16, RectI16, i16) {
-    let y = pane.y + 32 + row * 42;
-    let row_h: u16 = 40;
-    let row_rect = RectI16::new(pane.x + 6, y, pane.w.saturating_sub(12), row_h);
+    let row_rect = util_row_rect(pane, row);
+    let y = row_rect.y;
     let label = RectI16::new(pane.x + 12, y + 10, label_w, 18);
     let divider_x = pane.x + 210;
     let value_x = pane.x + 218;
     let value_w = (row_rect.x + row_rect.w as i16 - value_x).max(0) as u16;
-    let value = RectI16::new(value_x, y, value_w, row_h);
+    let value = RectI16::new(value_x, y, value_w, row_rect.h);
     (row_rect, label, value, divider_x)
 }
 
@@ -715,18 +726,22 @@ fn render_util_touch_cal(b: &mut PlanBuilder, _snap: &AppSnapshot, pane: RectI16
         TEXT_PRIMARY,
     );
 
-    // Row 1 (y=172..212): covers (300, 200) for WF-02 TouchCal tests.
+    // Row 1 (y=188..228, button y=192..232): covers (300, 200) for WF-02 TouchCal tests.
     let v1 = draw_util_row_shell_with_label_w(b, pane, 1, 52, "CAL", 56);
+    let cal_x = pane.x + 74;
+    let cal_w = (v1.right() as i16 - cal_x).max(240) as u16;
     b.matte_button(
-        RectI16::new(pane.x + 70, v1.y.max(166), 380, 40),
+        RectI16::new(cal_x, v1.y, cal_w, 40),
         "START 5-POINT CALIBRATION",
         true,
         UiMsg::StartTouchCal,
     );
 
     let v2 = draw_util_row_shell_with_label_w(b, pane, 2, 52, "RESET", 80);
+    let rst_x = pane.x + 98;
+    let rst_w = (v2.right() as i16 - rst_x).max(240) as u16;
     b.matte_button(
-        RectI16::new(pane.x + 100, v2.y.max(210), 360, 40),
+        RectI16::new(rst_x, v2.y, rst_w, 40),
         "RESET TO DEFAULT",
         false,
         UiMsg::ResetTouchCalDefault,
@@ -735,7 +750,7 @@ fn render_util_touch_cal(b: &mut PlanBuilder, _snap: &AppSnapshot, pane: RectI16
     let v3 = draw_util_row_shell(b, pane, 3, 40, "TOUCH FILTER");
     b.styled_text(
         RectI16::new(v3.x + 6, v3.y + 8, v3.w - 12, 16),
-        "SMOOTHING ON · MOVE GUARD ON · ACCURACY CHECK ON",
+        "SMOOTH ON - MOVE GUARD - ACCURACY CHK",
         UiTextStyle::Caption,
         UiTextAlign::Left,
         TEXT_SECONDARY,
@@ -1313,22 +1328,22 @@ fn render_util_plugins_clap(b: &mut PlanBuilder, snap: &AppSnapshot, pane: RectI
         );
     } else {
         for (idx, desc) in snap.clap_catalog.iter().take(5).enumerate() {
-            let y = v1.y + 6 + (idx as i16) * 52;
-            let card = RectI16::new(v1.x + 4, y, v1.w - 8, 46);
+            let y = v1.y + 4 + (idx as i16) * 43;
+            let card = RectI16::new(v1.x + 4, y, v1.w - 8, 40);
             b.studio_card(card, false, BORDER_HAIRLINE);
             let kind = match desc.kind {
                 ClapPluginKind::Instrument => "INST",
                 ClapPluginKind::Effect => "FX",
             };
             b.styled_text(
-                RectI16::new(card.x + 10, card.y + 6, 290, 18),
+                RectI16::new(card.x + 10, card.y + 5, 290, 18),
                 format!("{} · {} [{}]", desc.name, desc.vendor, kind),
                 UiTextStyle::BodyStrong,
                 UiTextAlign::Left,
                 TEXT_PRIMARY,
             );
             b.styled_text(
-                RectI16::new(card.x + 10, card.y + 25, 290, 15),
+                RectI16::new(card.x + 10, card.y + 23, 290, 15),
                 format!(
                     "ID: {} · {}",
                     desc.id,
@@ -3379,7 +3394,7 @@ mod c38_browser_utility_tests {
         let snap = model.snapshot();
         let tel = TelemetrySnapshot::from_snapshot(&snap);
         let plan = view_ui(&snap, &tel, &ui);
-        let visible_center = TouchPoint::new_clamped(720, 60);
+        let visible_center = TouchPoint::new_clamped(720, 92);
         assert_eq!(
             plan.hit_test(visible_center),
             Some(UiMsg::NavScreen(ScreenId::Home))

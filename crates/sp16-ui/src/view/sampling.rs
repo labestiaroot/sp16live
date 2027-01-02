@@ -357,7 +357,7 @@ pub(crate) fn render_sampling_body(
 
     if we.recording {
         b.styled_text(
-            RectI16::new(wave_box.x + 8, wave_box.y + 8, 84, 16),
+            RectI16::new(wave_box.x + 36, wave_box.y + 8, 84, 16),
             "REC: ON",
             UiTextStyle::Caption,
             UiTextAlign::Left,
@@ -366,7 +366,7 @@ pub(crate) fn render_sampling_body(
     }
     if we.resample_armed {
         b.styled_text(
-            RectI16::new(wave_box.x + 96, wave_box.y + 8, 112, 16),
+            RectI16::new(wave_box.x + 124, wave_box.y + 8, 112, 16),
             "RESAMPLE: ON",
             UiTextStyle::Caption,
             UiTextAlign::Left,
@@ -375,7 +375,7 @@ pub(crate) fn render_sampling_body(
     }
     if !we.slice_markers.is_empty() {
         b.styled_text(
-            RectI16::new(wave_box.x + 216, wave_box.y + 8, 96, 16),
+            RectI16::new(wave_box.x + 244, wave_box.y + 8, 96, 16),
             format!("SLICES: {}", we.slice_markers.len()),
             UiTextStyle::Caption,
             UiTextAlign::Left,
@@ -384,7 +384,7 @@ pub(crate) fn render_sampling_body(
     }
     if we.reversed {
         b.styled_text(
-            RectI16::new(wave_box.x + 8, wave_box.y + 26, 64, 16),
+            RectI16::new(wave_box.x + 36, wave_box.y + 26, 64, 16),
             "[REV]",
             UiTextStyle::Caption,
             UiTextAlign::Left,
@@ -393,7 +393,7 @@ pub(crate) fn render_sampling_body(
     }
     if we.scale_pct != 100 {
         b.styled_text(
-            RectI16::new(wave_box.x + 76, wave_box.y + 26, 96, 16),
+            RectI16::new(wave_box.x + 104, wave_box.y + 26, 96, 16),
             format!("SCALE {}%", we.scale_pct),
             UiTextStyle::Caption,
             UiTextAlign::Left,
