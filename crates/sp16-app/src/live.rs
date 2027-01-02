@@ -6991,7 +6991,6 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                     &shared_dac_target,
                     headless,
                 );
-                model_dirty = false;
             }
 
             if is_browser_load {
@@ -14106,14 +14105,14 @@ mod pr33_regression_tests {
             parse_dev_ctl_line("PAD 15"),
             Some(DevCtlCommand::Pad {
                 index: 15,
-                velocity: 100
+                velocity: 100,
             })
         );
         assert_eq!(
             parse_dev_ctl_line("PAD 0 127"),
             Some(DevCtlCommand::Pad {
                 index: 0,
-                velocity: 127
+                velocity: 127,
             })
         );
         assert_eq!(
@@ -14167,7 +14166,7 @@ mod pr33_regression_tests {
         assert_eq!(
             parse_dev_ctl_line("SCREENSHOT /tmp/sp16-capture.png"),
             Some(DevCtlCommand::Screenshot(
-                "/tmp/sp16-capture.png".to_owned()
+                "/tmp/sp16-capture.png".to_owned(),
             ))
         );
 
@@ -14186,6 +14185,412 @@ mod pr33_regression_tests {
         assert_eq!(parse_dev_ctl_line("SCREENSHOT /mnt/sp16/a.png"), None);
         assert_eq!(parse_dev_ctl_line("SCREENSHOT /tmp/nested/x.png"), None);
         assert_eq!(parse_dev_ctl_line("SCREENSHOT /tmp/x.jpg"), None);
+    }
+
+    #[test]
+    fn wave2_dev_ctl_dispatch_and_io_coverage() {
+        let screens = [
+            ScreenId::Home,
+            ScreenId::TrackView,
+            ScreenId::Mixer,
+            ScreenId::FxBuses,
+            ScreenId::Sequencer,
+            ScreenId::Arranger,
+            ScreenId::Sampling,
+            ScreenId::Utility,
+            ScreenId::SampleBrowser,
+            ScreenId::TouchCal,
+        ];
+        for screen in screens {
+            let mut model = AppModel::new();
+            let mut ui = UiState::new();
+            let effects =
+                dispatch_dev_ctl_command(DevCtlCommand::Nav(screen), &mut model, &mut ui);
+            assert_eq!(effects.len(), 1);
+            assert_eq!(model.active_screen(), screen);
+        }
+
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let effects =
+            dispatch_dev_ctl_command(DevCtlCommand::Touch { x: 400, y: 240 }, &mut model, &mut ui);
+        assert_eq!(effects.len(), 2);
+        assert!(ui.last_screen.is_some());
+
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let knob_before = model.knobs()[0].value;
+        let effects = dispatch_dev_ctl_command(
+            DevCtlCommand::Knob { col: 0, delta: 1 },
+            &mut model,
+            &mut ui,
+        );
+        assert_eq!(effects.len(), 1);
+        assert_ne!(model.knobs()[0].value, knob_before);
+
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let effects = dispatch_dev_ctl_command(DevCtlCommand::Sel(2), &mut model, &mut ui);
+        assert_eq!(effects.len(), 1);
+        assert_eq!(model.focus().selected_track, TrackId::from_const(2));
+
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let effects = dispatch_dev_ctl_command(
+            DevCtlCommand::Pad {
+                index: 3,
+                velocity: 100,
+            },
+            &mut model,
+            &mut ui,
+        );
+        assert_eq!(effects.len(), 1);
+        assert_eq!(model.focus().selected_track, TrackId::from_const(3));
+
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        for level in 1..=5u8 {
+            let effects =
+                dispatch_dev_ctl_command(DevCtlCommand::Backlight(level), &mut model, &mut ui);
+            assert_eq!(effects.len(), 1);
+            assert!(effects[0].save_config);
+            assert_eq!(model.config().backlight_level, level);
+        }
+
+        let screenshot_effects = dispatch_dev_ctl_command(
+            DevCtlCommand::Screenshot("/tmp/sp16_noop.png".to_owned()),
+            &mut model,
+            &mut ui,
+        );
+        assert!(screenshot_effects.is_empty());
+
+        let buttons = [
+            DevCtlButton::Play,
+            DevCtlButton::Stop,
+            DevCtlButton::Rec,
+            DevCtlButton::Undo,
+            DevCtlButton::Redo,
+            DevCtlButton::Back,
+            DevCtlButton::Context,
+            DevCtlButton::FxPicker,
+            DevCtlButton::PowerSheet,
+            DevCtlButton::RackLayer,
+            DevCtlButton::HomeDual,
+        ];
+        for button in buttons {
+            let mut model = AppModel::new();
+            let mut ui = UiState::new();
+            match button {
+                DevCtlButton::Play => {
+                    assert!(!model.is_playing());
+                    let effects = dispatch_dev_ctl_command(
+                        DevCtlCommand::Btn(button),
+                        &mut model,
+                        &mut ui,
+                    );
+                    assert_eq!(effects.len(), 1);
+                    assert!(model.is_playing());
+                }
+                DevCtlButton::Stop => {
+                    model.dispatch(Command::TogglePlay);
+                    assert!(model.is_playing());
+                    let effects = dispatch_dev_ctl_command(
+                        DevCtlCommand::Btn(button),
+                        &mut model,
+                        &mut ui,
+                    );
+                    assert_eq!(effects.len(), 1);
+                    assert!(!model.is_playing());
+                }
+                DevCtlButton::Rec => {
+                    assert!(!model.wave_edit().recording);
+                    let effects = dispatch_dev_ctl_command(
+                        DevCtlCommand::Btn(button),
+                        &mut model,
+                        &mut ui,
+                    );
+                    assert_eq!(effects.len(), 1);
+                    assert!(model.wave_edit().recording);
+                }
+                DevCtlButton::Undo => {
+                    model.dispatch(Command::SetScreen(ScreenId::Mixer));
+                    assert_eq!(model.active_screen(), ScreenId::Mixer);
+                    let effects = dispatch_dev_ctl_command(
+                        DevCtlCommand::Btn(button),
+                        &mut model,
+                        &mut ui,
+                    );
+                    assert_eq!(effects.len(), 1);
+                    assert_eq!(model.active_screen(), ScreenId::Home);
+                }
+                DevCtlButton::Redo => {
+                    model.dispatch(Command::SetScreen(ScreenId::Mixer));
+                    model.dispatch(Command::Undo);
+                    assert_eq!(model.active_screen(), ScreenId::Home);
+                    let effects = dispatch_dev_ctl_command(
+                        DevCtlCommand::Btn(button),
+                        &mut model,
+                        &mut ui,
+                    );
+                    assert_eq!(effects.len(), 1);
+                    assert_eq!(model.active_screen(), ScreenId::Mixer);
+                }
+                DevCtlButton::Back => {
+                    let nav = dispatch_dev_ctl_command(
+                        DevCtlCommand::Nav(ScreenId::Mixer),
+                        &mut model,
+                        &mut ui,
+                    );
+                    assert_eq!(nav.len(), 1);
+                    assert_eq!(model.active_screen(), ScreenId::Mixer);
+                    let effects = dispatch_dev_ctl_command(
+                        DevCtlCommand::Btn(button),
+                        &mut model,
+                        &mut ui,
+                    );
+                    assert_eq!(effects.len(), 1);
+                    assert_eq!(model.active_screen(), ScreenId::Home);
+                }
+                DevCtlButton::Context => {
+                    assert!(!model.context_sheet().open);
+                    let effects = dispatch_dev_ctl_command(
+                        DevCtlCommand::Btn(button),
+                        &mut model,
+                        &mut ui,
+                    );
+                    assert_eq!(effects.len(), 1);
+                    assert!(model.context_sheet().open);
+                }
+                DevCtlButton::FxPicker => {
+                    assert!(!model.fx_picker().open);
+                    let effects = dispatch_dev_ctl_command(
+                        DevCtlCommand::Btn(button),
+                        &mut model,
+                        &mut ui,
+                    );
+                    assert_eq!(effects.len(), 1);
+                    assert!(model.fx_picker().open);
+                }
+                DevCtlButton::PowerSheet => {
+                    assert!(!model.power_sheet().visible);
+                    let effects = dispatch_dev_ctl_command(
+                        DevCtlCommand::Btn(button),
+                        &mut model,
+                        &mut ui,
+                    );
+                    assert_eq!(effects.len(), 1);
+                    assert!(model.power_sheet().visible);
+                }
+                DevCtlButton::RackLayer => {
+                    let before = model.rack_layer_view();
+                    let effects = dispatch_dev_ctl_command(
+                        DevCtlCommand::Btn(button),
+                        &mut model,
+                        &mut ui,
+                    );
+                    assert_eq!(effects.len(), 1);
+                    assert_eq!(model.rack_layer_view(), !before);
+                }
+                DevCtlButton::HomeDual => {
+                    model.dispatch(Command::SetScreen(ScreenId::Mixer));
+                    ui.home_mode = HomeViewMode::Tracks4x4;
+                    let effects = dispatch_dev_ctl_command(
+                        DevCtlCommand::Btn(button),
+                        &mut model,
+                        &mut ui,
+                    );
+                    assert_eq!(effects.len(), 2);
+                    assert_eq!(ui.home_mode, HomeViewMode::DualSplit);
+                    assert_eq!(model.active_screen(), ScreenId::Home);
+                }
+            }
+        }
+
+        let unique = format!("/tmp/sp16_test_devctl_{}.png", std::process::id());
+        let tmp = format!("{unique}.tmp");
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&unique);
+        let rasterizer = sp16_render::SoftwareRasterizer::new();
+        let png = match rasterizer.to_png() {
+            Ok(bytes) => bytes,
+            Err(_) => Vec::new(),
+        };
+        assert!(png.starts_with(&PNG_SIGNATURE));
+        assert!(is_dev_ctl_screenshot_path(&unique));
+        let wrote = write_dev_ctl_png_atomic(&unique, &png);
+        assert!(wrote.is_ok());
+        assert!(Path::new(&unique).exists());
+        let written = match fs::read(&unique) {
+            Ok(bytes) => bytes,
+            Err(_) => Vec::new(),
+        };
+        assert!(written.starts_with(&PNG_SIGNATURE));
+        let removed = fs::remove_file(&unique);
+        assert!(removed.is_ok());
+        assert!(!Path::new(&unique).exists());
+
+        let bad_paths = [
+            "",
+            "/etc/x.png",
+            "/tmp/../x.png",
+            "/tmp/./x.png",
+            "/tmp/nested/x.png",
+            "/tmp//x.png",
+            "/mnt/sp16/x.png",
+            "/tmp/x.jpg",
+            "/tmp/.png",
+            "/tmp/a\\b.png",
+            "tmp/x.png",
+            "/tmp/x.png.tmp",
+            "/tmp/x\0.png",
+        ];
+        for bad in bad_paths {
+            assert!(!is_dev_ctl_screenshot_path(bad));
+            let rejected = write_dev_ctl_png_atomic(bad, &png);
+            assert!(rejected.is_err());
+        }
+
+        let screen_aliases = [
+            ("HOME", ScreenId::Home),
+            ("TRACKVIEW", ScreenId::TrackView),
+            ("TRACK_VIEW", ScreenId::TrackView),
+            ("MIXER", ScreenId::Mixer),
+            ("FXBUSES", ScreenId::FxBuses),
+            ("FX_BUSES", ScreenId::FxBuses),
+            ("SEQUENCER", ScreenId::Sequencer),
+            ("SEQ", ScreenId::Sequencer),
+            ("ARRANGER", ScreenId::Arranger),
+            ("SAMPLING", ScreenId::Sampling),
+            ("UTILITY", ScreenId::Utility),
+            ("SAMPLEBROWSER", ScreenId::SampleBrowser),
+            ("SAMPLE_BROWSER", ScreenId::SampleBrowser),
+            ("TOUCHCAL", ScreenId::TouchCal),
+            ("TOUCH_CAL", ScreenId::TouchCal),
+        ];
+        for (token, screen) in screen_aliases {
+            let upper = format!("NAV {token}");
+            assert_eq!(
+                parse_dev_ctl_line(&upper),
+                Some(DevCtlCommand::Nav(screen))
+            );
+            let lower = format!("nav {}", token.to_ascii_lowercase());
+            assert_eq!(
+                parse_dev_ctl_line(&lower),
+                Some(DevCtlCommand::Nav(screen))
+            );
+        }
+
+        let button_aliases = [
+            ("PLAY", DevCtlButton::Play),
+            ("STOP", DevCtlButton::Stop),
+            ("REC", DevCtlButton::Rec),
+            ("UNDO", DevCtlButton::Undo),
+            ("REDO", DevCtlButton::Redo),
+            ("BACK", DevCtlButton::Back),
+            ("CONTEXT", DevCtlButton::Context),
+            ("FX_PICKER", DevCtlButton::FxPicker),
+            ("POWER_SHEET", DevCtlButton::PowerSheet),
+            ("RACK_LAYER", DevCtlButton::RackLayer),
+            ("HOME_DUAL", DevCtlButton::HomeDual),
+        ];
+        for (token, button) in button_aliases {
+            let upper = format!("BTN {token}");
+            assert_eq!(
+                parse_dev_ctl_line(&upper),
+                Some(DevCtlCommand::Btn(button))
+            );
+            let lower = format!("btn {}", token.to_ascii_lowercase());
+            assert_eq!(
+                parse_dev_ctl_line(&lower),
+                Some(DevCtlCommand::Btn(button))
+            );
+        }
+
+        let bad_lines = [
+            "",
+            "   ",
+            "# comment",
+            "// comment",
+            "; comment",
+            "BOGUS",
+            "NAV",
+            "NAV UNKNOWN",
+            "NAV MIXER EXTRA",
+            "TOUCH",
+            "TOUCH 1",
+            "TOUCH 1 2 3",
+            "TOUCH abc 1",
+            "TOUCH 1 abc",
+            "TOUCH 65536 0",
+            "KNOB",
+            "KNOB 1",
+            "KNOB 0 1",
+            "KNOB 7 1",
+            "KNOB 1 2 3",
+            "KNOB x 1",
+            "KNOB 1 x",
+            "KNOB 255 1",
+            "SEL",
+            "SEL 1 2",
+            "SEL abc",
+            "SEL 128",
+            "SEL -129",
+            "PAD",
+            "PAD 16",
+            "PAD 255",
+            "PAD 0 0",
+            "PAD 0 128",
+            "PAD 0 127 1",
+            "PAD x",
+            "PAD -1",
+            "BACKLIGHT",
+            "BACKLIGHT 0",
+            "BACKLIGHT 6",
+            "BACKLIGHT 1 2",
+            "BACKLIGHT x",
+            "BTN",
+            "BTN UNKNOWN",
+            "BTN PLAY EXTRA",
+            "BTN PLAY STOP",
+            "SCREENSHOT",
+            "SCREENSHOT /etc/passwd",
+            "SCREENSHOT /tmp/../x.png",
+            "SCREENSHOT /tmp/nested/x.png",
+            "SCREENSHOT /tmp/x.jpg",
+            "SCREENSHOT /tmp/x.png extra",
+            "SCREENSHOT /mnt/x.png",
+        ];
+        for bad in bad_lines {
+            assert_eq!(parse_dev_ctl_line(bad), None);
+        }
+
+        assert_eq!(
+            parse_dev_ctl_line("TOUCH 0 479"),
+            Some(DevCtlCommand::Touch { x: 0, y: 479 })
+        );
+        assert_eq!(
+            parse_dev_ctl_line("KNOB 1 -32768"),
+            Some(DevCtlCommand::Knob {
+                col: 0,
+                delta: -32768,
+            })
+        );
+        assert_eq!(parse_dev_ctl_line("SEL -128"), Some(DevCtlCommand::Sel(-128)));
+        assert_eq!(
+            parse_dev_ctl_line("PAD 15 127"),
+            Some(DevCtlCommand::Pad {
+                index: 15,
+                velocity: 127,
+            })
+        );
+        assert_eq!(
+            parse_dev_ctl_line("BACKLIGHT 5"),
+            Some(DevCtlCommand::Backlight(5))
+        );
+        assert_eq!(
+            parse_dev_ctl_line("SCREENSHOT /tmp/ok.png"),
+            Some(DevCtlCommand::Screenshot("/tmp/ok.png".to_owned()))
+        );
     }
 }
 
