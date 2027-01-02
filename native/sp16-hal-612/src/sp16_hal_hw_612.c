@@ -57,7 +57,7 @@
 #define SP16_HW_XREADY2_POLL_MAX_STEPS (11u) /* Stock subucom_spi / djs_panel: 11 * 100 us = 1.1 ms */
 #define SP16_HW_PANEL_TICK_US (3000u)
 #define SP16_HW_PANEL_SHUTDOWN_FRAMES (4u) /* >= 4 XREADY2-gated frames (>= 12 ms Trap C hold) */
-#define SP16_HW_DRM_FLIP_TIMEOUT_MS (50)
+#define SP16_HW_DRM_FLIP_TIMEOUT_MS (18)
 #define SP16_HW_AD7147_REG_PWR_CONTROL (0x0000u)
 #define SP16_HW_AD7147_REG_STAGE_CAL_EN (0x0001u)
 #define SP16_HW_AD7147_REG_AMB_COMP_CTRL0 (0x0002u)
