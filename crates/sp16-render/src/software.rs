@@ -8,7 +8,7 @@ use sp16_ui::{DrawCmd, RectI16, RenderPlan, SCREEN_H, SCREEN_W};
 
 use crate::font_atlas::{TextAlign, TextStyle};
 use crate::primitives::RgbaFramebuffer;
-use crate::pro::{execute_pro_cmd, validate_pro_plan_and_damage, ProRenderPlan};
+use crate::pro::{execute_pro_cmd, validate_pro_plan_and_damage, ProDrawCmd, ProRenderPlan};
 use crate::{validate_plan_and_damage, RenderError, RendererBackend};
 
 pub const FRAMEBUFFER_BYTES: usize = (SCREEN_W as usize) * (SCREEN_H as usize) * 4;
@@ -97,6 +97,11 @@ impl SoftwareRasterizer {
             }
             self.surface.set_clip(clip);
             for cmd in &plan.commands {
+                if let Some(bounds) = pro_cmd_bounds(cmd) {
+                    if !rects_intersect(bounds, clip) {
+                        continue;
+                    }
+                }
                 execute_pro_cmd(&mut self.surface, cmd);
             }
         }
@@ -114,6 +119,50 @@ impl Default for SoftwareRasterizer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn pro_cmd_bounds(cmd: &ProDrawCmd) -> Option<RectI16> {
+    match cmd {
+        ProDrawCmd::Clear { .. } | ProDrawCmd::PushClip { .. } | ProDrawCmd::PopClip => None,
+        ProDrawCmd::FillRect { .. }
+        | ProDrawCmd::StrokeRect { .. }
+        | ProDrawCmd::FillRoundedRect { .. }
+        | ProDrawCmd::StrokeRoundedRect { .. }
+        | ProDrawCmd::FillVerticalGradient { .. }
+        | ProDrawCmd::DropShadow { .. }
+        | ProDrawCmd::LineAa { .. }
+        | ProDrawCmd::PolylineAa { .. }
+        | ProDrawCmd::ArcAa { .. }
+        | ProDrawCmd::KnobArc { .. }
+        | ProDrawCmd::Waveform { .. }
+        | ProDrawCmd::Icon { .. }
+        | ProDrawCmd::Text { .. }
+        | ProDrawCmd::Crosshair { .. }
+        | ProDrawCmd::BlitRgba { .. }
+        | ProDrawCmd::DocumentIcon { .. }
+        | ProDrawCmd::ConsoleFader { .. }
+        | ProDrawCmd::LedMeter { .. }
+        | ProDrawCmd::MiniRingKnob { .. }
+        | ProDrawCmd::FooterSlider { .. } => Some(expand_for_cull(cmd.bounds(), 4)),
+    }
+}
+
+fn expand_for_cull(rect: RectI16, pad: i32) -> RectI16 {
+    if rect.is_empty() {
+        return RectI16::new(0, 0, 0, 0);
+    }
+    let x0 = (i32::from(rect.x) - pad).max(0);
+    let y0 = (i32::from(rect.y) - pad).max(0);
+    let x1 = (rect.right() + pad).min(i32::from(SCREEN_W));
+    let y1 = (rect.bottom() + pad).min(i32::from(SCREEN_H));
+    if x1 <= x0 || y1 <= y0 {
+        return RectI16::new(0, 0, 0, 0);
+    }
+    RectI16::new(x0 as i16, y0 as i16, (x1 - x0) as u16, (y1 - y0) as u16)
+}
+
+fn rects_intersect(a: RectI16, b: RectI16) -> bool {
+    a.intersects(b)
 }
 
 impl RendererBackend for SoftwareRasterizer {
@@ -373,5 +422,86 @@ impl RendererBackend for SoftwareRasterizer {
         self.commands_executed = self.commands_executed.saturating_add(cmd_count as u64);
         self.last_revision = plan.frame_revision;
         Ok(cmd_count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::font_atlas::{TextAlign, TextStyle};
+    use crate::gles2::{Gles2Capabilities, Gles2Runtime};
+    use crate::pro::ProDrawCmd;
+    use sp16_core::ScreenId;
+    use sp16_ui::ColorRgba8;
+
+    #[test]
+    fn pro_damage_culling_is_pixel_identical_and_software_runtime_skips_batch() {
+        let mut base = ProRenderPlan::new(1, ScreenId::Home);
+        base.push(ProDrawCmd::Clear {
+            color: ColorRgba8::rgb(11, 14, 20),
+        });
+
+        let mut update = ProRenderPlan::new(2, ScreenId::Home);
+        update.push(ProDrawCmd::FillRoundedRect {
+            rect: RectI16::new(20, 20, 120, 80),
+            radius_px: 8.0,
+            color: ColorRgba8::rgb(28, 35, 49),
+        });
+        update.push(ProDrawCmd::StrokeRoundedRect {
+            rect: RectI16::new(30, 30, 90, 50),
+            radius_px: 6.0,
+            stroke_px: 2.0,
+            color: ColorRgba8::rgb(86, 157, 255),
+        });
+        update.push(ProDrawCmd::DropShadow {
+            rect: RectI16::new(420, 180, 120, 80),
+            radius_px: 6.0,
+            blur_px: 8.0,
+            color: ColorRgba8::rgba(0, 0, 0, 160),
+        });
+        update.push(ProDrawCmd::FillRect {
+            rect: RectI16::new(600, 40, 140, 60),
+            color: ColorRgba8::rgb(240, 120, 40),
+        });
+        update.push(ProDrawCmd::Text {
+            rect: RectI16::new(600, 52, 140, 24),
+            text: "SP16 Wave 2A".to_owned(),
+            color: ColorRgba8::rgb(240, 246, 252),
+            style: TextStyle::BodyStrong,
+            align: TextAlign::Left,
+            ellipsis: true,
+        });
+
+        let damage = [
+            RectI16::new(0, 0, 200, 140),
+            RectI16::new(380, 140, 200, 160),
+            RectI16::new(560, 0, 240, 120),
+        ];
+
+        let mut full = SoftwareRasterizer::new();
+        let mut damaged = SoftwareRasterizer::new();
+        assert!(full.submit_pro(&base, &[RectI16::FULL_SCREEN]).is_ok());
+        assert!(damaged.submit_pro(&base, &[RectI16::FULL_SCREEN]).is_ok());
+        assert!(full.submit_pro(&update, &[RectI16::FULL_SCREEN]).is_ok());
+        assert!(damaged.submit_pro(&update, &damage).is_ok());
+        assert_eq!(damaged.framebuffer(), full.framebuffer());
+
+        let mut runtime = Gles2Runtime::with_capabilities(Gles2Capabilities::software_only());
+        let output = runtime.submit_pro_plan(&update);
+        assert!(output.is_ok());
+        if let Ok(output) = output {
+            assert!(!output.skipped_idle);
+            assert!(output.batch.is_none());
+            assert!(output.pro_batch.is_none());
+        }
+        let mut expected = SoftwareRasterizer::new();
+        assert!(expected
+            .submit_pro(&update, &[RectI16::FULL_SCREEN])
+            .is_ok());
+        assert_eq!(runtime.framebuffer(), expected.framebuffer());
+        assert!(runtime
+            .framebuffer()
+            .chunks_exact(4)
+            .any(|px| px.iter().any(|&byte| byte != 0)));
     }
 }

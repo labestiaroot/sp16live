@@ -2521,30 +2521,35 @@ impl Gles2Runtime {
             });
         }
 
-        let batch = if self.active_backend == ActiveRenderBackend::SoftwareAa {
-            None
-        } else {
-            match self.compiler.compile(plan, damage.rects()) {
-                Ok(batch) => Some(batch),
-                Err(err) => {
-                    self.diff.reset();
-                    return Err(err);
-                }
-            }
-        };
         if self.active_backend == ActiveRenderBackend::SoftwareAa {
             if let Err(err) = self.software.submit(plan, damage.rects()) {
                 self.diff.reset();
                 return Err(err);
             }
+            self.frames_presented = self.frames_presented.saturating_add(1);
+            return Ok(Gles2FrameOutput {
+                backend: self.active_backend,
+                skipped_idle: false,
+                damage,
+                batch: None,
+                pro_batch: None,
+            });
         }
+
+        let batch = match self.compiler.compile(plan, damage.rects()) {
+            Ok(batch) => batch,
+            Err(err) => {
+                self.diff.reset();
+                return Err(err);
+            }
+        };
         self.frames_presented = self.frames_presented.saturating_add(1);
 
         Ok(Gles2FrameOutput {
             backend: self.active_backend,
             skipped_idle: false,
             damage,
-            batch,
+            batch: Some(batch),
             pro_batch: None,
         })
     }
@@ -2567,6 +2572,21 @@ impl Gles2Runtime {
             });
         }
 
+        if self.active_backend == ActiveRenderBackend::SoftwareAa {
+            if let Err(err) = self.software.submit_pro(plan, damage.rects()) {
+                self.diff.reset();
+                return Err(err);
+            }
+            self.frames_presented = self.frames_presented.saturating_add(1);
+            return Ok(Gles2FrameOutput {
+                backend: self.active_backend,
+                skipped_idle: false,
+                damage,
+                batch: None,
+                pro_batch: None,
+            });
+        }
+
         let pro_batch = match self.compiler.compile_pro(plan, damage.rects()) {
             Ok(batch) => batch,
             Err(err) => {
@@ -2574,12 +2594,6 @@ impl Gles2Runtime {
                 return Err(err);
             }
         };
-        if self.active_backend == ActiveRenderBackend::SoftwareAa {
-            if let Err(err) = self.software.submit_pro(plan, damage.rects()) {
-                self.diff.reset();
-                return Err(err);
-            }
-        }
         self.frames_presented = self.frames_presented.saturating_add(1);
 
         Ok(Gles2FrameOutput {

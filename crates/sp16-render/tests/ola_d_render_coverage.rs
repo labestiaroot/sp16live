@@ -2183,3 +2183,179 @@ fn render_maps_damage_tracker_and_headless_basics() {
         [4, 432, 176, 44]
     );
 }
+
+#[test]
+fn wave2_software_pro_cmd_bounds_all_variants_and_culling() {
+    use sp16_render::SoftwareRasterizer;
+
+    let mut plan = ProRenderPlan::new(11, ScreenId::Home);
+    plan.push(ProDrawCmd::Clear {
+        color: ColorRgba8::rgb(10, 12, 16),
+    });
+    plan.push(ProDrawCmd::PushClip {
+        rect: RectI16::new(20, 20, 280, 440),
+    });
+    plan.push(ProDrawCmd::FillRect {
+        rect: RectI16::new(20, 20, 60, 30),
+        color: ColorRgba8::rgb(220, 60, 40),
+    });
+    plan.push(ProDrawCmd::StrokeRect {
+        rect: RectI16::new(24, 24, 52, 22),
+        color: ColorRgba8::rgb(255, 200, 60),
+        thickness: 2,
+    });
+    plan.push(ProDrawCmd::FillRoundedRect {
+        rect: RectI16::new(20, 60, 80, 40),
+        radius_px: 8.0,
+        color: ColorRgba8::rgb(40, 90, 160),
+    });
+    plan.push(ProDrawCmd::StrokeRoundedRect {
+        rect: RectI16::new(110, 60, 80, 40),
+        radius_px: 8.0,
+        stroke_px: 2.0,
+        color: ColorRgba8::rgb(255, 220, 120),
+    });
+    plan.push(ProDrawCmd::FillVerticalGradient {
+        rect: RectI16::new(200, 20, 80, 50),
+        radius_px: 6.0,
+        top_color: ColorRgba8::rgb(90, 40, 20),
+        bottom_color: ColorRgba8::rgb(20, 10, 10),
+    });
+    plan.push(ProDrawCmd::DropShadow {
+        rect: RectI16::new(200, 80, 70, 40),
+        radius_px: 6.0,
+        blur_px: 6.0,
+        color: ColorRgba8::rgba(0, 0, 0, 120),
+    });
+    plan.push(ProDrawCmd::LineAa {
+        x0: 20.0,
+        y0: 130.0,
+        x1: 180.0,
+        y1: 150.0,
+        thickness: 2.0,
+        color: ColorRgba8::rgb(255, 255, 255),
+    });
+    plan.push(ProDrawCmd::PolylineAa {
+        bounds: RectI16::new(20, 160, 140, 60),
+        points: vec![(22.0, 210.0), (60.0, 170.0), (100.0, 200.0), (150.0, 175.0)],
+        thickness: 1.5,
+        color: ColorRgba8::rgb(120, 220, 255),
+        fill_under_color: Some(ColorRgba8::rgba(120, 220, 255, 40)),
+    });
+    plan.push(ProDrawCmd::ArcAa {
+        cx: 210.0,
+        cy: 180.0,
+        radius: 24.0,
+        thickness: 3.0,
+        start_deg: 0.0,
+        end_deg: 270.0,
+        color: ColorRgba8::rgb(255, 120, 60),
+    });
+    plan.push(ProDrawCmd::KnobArc {
+        cx: 260.0,
+        cy: 180.0,
+        radius: 20.0,
+        value_01: 0.6,
+        bipolar: true,
+        accent: ColorRgba8::rgb(255, 160, 60),
+        track_bg: ColorRgba8::rgb(50, 55, 62),
+    });
+    plan.push(ProDrawCmd::Waveform {
+        rect: RectI16::new(20, 230, 160, 60),
+        peaks: vec![(-80, 80), (-40, 60), (-100, 100), (-20, 40)],
+        fill_color: ColorRgba8::rgb(40, 120, 220),
+        crest_color: ColorRgba8::rgb(140, 220, 255),
+        zero_color: ColorRgba8::rgb(90, 95, 100),
+    });
+    plan.push(ProDrawCmd::Icon {
+        icon: VectorIcon::Play,
+        rect: RectI16::new(190, 230, 24, 24),
+        color: ColorRgba8::rgb(240, 240, 240),
+    });
+    plan.push(ProDrawCmd::Text {
+        rect: RectI16::new(220, 230, 70, 22),
+        text: "PRO".to_owned(),
+        color: ColorRgba8::rgb(255, 255, 255),
+        style: TextStyle::BodyStrong,
+        align: TextAlign::Center,
+        ellipsis: false,
+    });
+    plan.push(ProDrawCmd::Crosshair {
+        cx: 280,
+        cy: 275,
+        radius: 10,
+        color: ColorRgba8::rgb(0, 255, 128),
+    });
+    plan.push(ProDrawCmd::BlitRgba {
+        dst_rect: RectI16::new(20, 300, 16, 16),
+        src_w: 2,
+        src_h: 2,
+        rgba: vec![255u8; 16],
+    });
+    plan.push(ProDrawCmd::DocumentIcon {
+        rect: RectI16::new(50, 300, 20, 24),
+        color: ColorRgba8::rgb(220, 220, 230),
+    });
+    plan.push(ProDrawCmd::ConsoleFader {
+        rect: RectI16::new(80, 290, 16, 60),
+        value_01: 0.65,
+        active: true,
+    });
+    plan.push(ProDrawCmd::LedMeter {
+        rect: RectI16::new(105, 290, 12, 60),
+        level_01: 0.8,
+        peak_01: 0.9,
+        low_color: ColorRgba8::rgb(80, 220, 120),
+        mid_color: ColorRgba8::rgb(240, 210, 70),
+        high_color: ColorRgba8::rgb(255, 90, 80),
+    });
+    plan.push(ProDrawCmd::MiniRingKnob {
+        cx: 150.0,
+        cy: 320.0,
+        radius: 16.0,
+        value_01: 0.4,
+        bipolar: false,
+        letter: 'F',
+        active_arc: ColorRgba8::rgb(120, 200, 255),
+        bg: ColorRgba8::rgb(30, 34, 40),
+    });
+    plan.push(ProDrawCmd::FooterSlider {
+        rect: RectI16::new(190, 320, 100, 20),
+        value_01: 0.5,
+        bipolar: true,
+        stepped_enum: false,
+        active_color: ColorRgba8::rgb(120, 200, 255),
+        track_color: ColorRgba8::rgb(50, 55, 62),
+    });
+    plan.push(ProDrawCmd::PopClip);
+
+    let disjoint_clip = [RectI16::new(500, 0, 280, 480)];
+    let mut disjoint = SoftwareRasterizer::new();
+    assert_eq!(
+        disjoint.submit_pro(&plan, &disjoint_clip).ok(),
+        Some(plan.commands.len())
+    );
+    let clear_px = [10u8, 12, 16, 255];
+    for (idx, px) in disjoint.framebuffer().chunks_exact(4).enumerate() {
+        let x = idx % usize::from(SCREEN_W);
+        if (500..780).contains(&x) {
+            assert_eq!(px, &clear_px[..]);
+        } else {
+            assert!(px.iter().all(|&b| b == 0));
+        }
+    }
+
+    let full_clip = [RectI16::FULL_SCREEN];
+    let split_clips = [RectI16::new(0, 0, 400, 480), RectI16::new(400, 0, 400, 480)];
+    let mut full = SoftwareRasterizer::new();
+    let mut split = SoftwareRasterizer::new();
+    assert_eq!(
+        full.submit_pro(&plan, &full_clip).ok(),
+        Some(plan.commands.len())
+    );
+    assert_eq!(
+        split.submit_pro(&plan, &split_clips).ok(),
+        Some(plan.commands.len())
+    );
+    assert_eq!(split.framebuffer(), full.framebuffer());
+}

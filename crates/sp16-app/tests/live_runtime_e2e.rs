@@ -669,3 +669,75 @@ fn w1_d01_c7_render_backend_gles2_produces_non_black_capture_png(
 
     Ok(())
 }
+
+#[test]
+fn wave2_dev_ctl_e2e_navigation_and_screenshot() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDirGuard::create("wave2_dev_ctl")?;
+    let data_dir = temp.path().join("data");
+    fs::create_dir_all(&data_dir)?;
+    let cmd_path = temp.path().join("dev_ctl.cmd");
+    let ack_path = temp.path().join("dev_ctl.ack");
+    let screenshot = format!("/tmp/sp16_e2e_devctl_{}.png", std::process::id());
+    let screenshot_path = PathBuf::from(&screenshot);
+
+    let commands = format!("NAV Sequencer\nTOUCH 400 240\nBTN PLAY\nSCREENSHOT {screenshot}\n");
+    fs::write(&cmd_path, commands)?;
+
+    let output = Command::new(BIN_PATH)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--headless-live-frames")
+        .arg("8")
+        .env("SP16_DEV_CTL", "1")
+        .env("SP16_DEV_CTL_CMD", &cmd_path)
+        .env("SP16_DEV_CTL_ACK", &ack_path)
+        .output()?;
+
+    let png_bytes = fs::read(&screenshot_path).ok();
+    let ack_bytes = fs::read(&ack_path).ok();
+
+    // Clean up temp artifacts before asserting.
+    let _ = fs::remove_file(&screenshot_path);
+    let _ = fs::remove_file(format!("{screenshot}.tmp"));
+    let _ = fs::remove_file(&cmd_path);
+    let _ = fs::remove_file(&ack_path);
+    let _ = fs::remove_file(format!("{}.tmp", ack_path.display()));
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "dev-ctl run failed (status={:?})\nstdout: {stdout}\nstderr: {stderr}",
+        output.status
+    );
+
+    let png = match png_bytes {
+        Some(bytes) => bytes,
+        None => {
+            return Err(format!(
+                "expected dev-ctl screenshot at {}",
+                screenshot_path.display()
+            )
+            .into());
+        }
+    };
+    assert!(
+        png.len() >= PNG_SIGNATURE.len(),
+        "dev-ctl screenshot too small ({} bytes)",
+        png.len()
+    );
+    assert_eq!(
+        &png[..PNG_SIGNATURE.len()],
+        &PNG_SIGNATURE,
+        "dev-ctl screenshot missing PNG signature"
+    );
+
+    let ack = match ack_bytes {
+        Some(bytes) => bytes,
+        None => return Err("expected dev-ctl ack file to exist".into()),
+    };
+    assert!(!ack.is_empty(), "dev-ctl ack file must be non-empty");
+
+    Ok(())
+}

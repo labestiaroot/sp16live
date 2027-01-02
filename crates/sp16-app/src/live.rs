@@ -71,8 +71,8 @@ use sp16_core::{
     LampFrame, LampSchedule, MemoryBudget, MidiMessage, PadMode, PadModeHoldState, PanelRxFrame,
     PanelTxFrame, PatternId, PowerKeyDebouncer, PowerKeyEvent, ProDjLinkPacket, RackId,
     RawMidiParser, RtFocusWord, ScreenId, SendBusId, StaleMidiFilter, StepDebounce, StepIdx,
-    SyncGuard, ThermalMonitor, ThermalState, TimedHoldGuard, TouchCalibration, TouchEvent,
-    TouchPoint, TrackId, TrackLengthAnchor, MIB, PANEL_FRAME_LEN, PPQ_PER_QUARTER,
+    SurfaceAction, SyncGuard, ThermalMonitor, ThermalState, TimedHoldGuard, TouchCalibration,
+    TouchEvent, TouchPoint, TrackId, TrackLengthAnchor, MIB, PANEL_FRAME_LEN, PPQ_PER_QUARTER,
     PRO_DJ_LINK_BEAT_LEN, PRO_DJ_LINK_BEAT_PORT, PRO_DJ_LINK_KEEPALIVE_PORT,
     PRO_DJ_LINK_MAX_PACKET_LEN, PRO_DJ_LINK_STATUS_PORT, RACK_COUNT, TRACK_COUNT,
 };
@@ -111,8 +111,8 @@ use sp16_seq::{
     StepEvent, StepKind as SeqStepKind, TrigCondition as SeqTrigCondition,
 };
 use sp16_ui::{
-    update_ui, view_ui, FxVisualSnapshot as UiFxVisualSnapshot, KeyboardTarget, RectI16,
-    TelemetrySnapshot, UiEffects, UiMsg, UiState, SCREEN_H, SCREEN_W,
+    update_ui, view_ui, FxVisualSnapshot as UiFxVisualSnapshot, HomeViewMode, KeyboardTarget,
+    RectI16, TelemetrySnapshot, UiEffects, UiMsg, UiState, SCREEN_H, SCREEN_W,
 };
 
 pub const AUDIO_BLOCK_FRAMES: usize = 64;
@@ -567,13 +567,18 @@ impl QuantizedTelemetryKey {
         for (i, meter) in rt.active_rack_track_vu.iter().enumerate() {
             track_vu[i] = (peak_to_pct(meter.peak_l), peak_to_pct(meter.peak_r));
         }
-        let dsp_load_pct = if rt.dsp_load_pct.is_finite() {
+        let raw_dsp_load_pct = if rt.dsp_load_pct.is_finite() {
             rt.dsp_load_pct.clamp(0.0, 100.0) as u8
         } else {
             0
         };
+        let dsp_load_pct = if !playing && rt.active_racks_mask == 0 && rt.active_voices == 0 {
+            (raw_dsp_load_pct / 5) * 5
+        } else {
+            raw_dsp_load_pct
+        };
         let temp_tenths_c = if thermal_c.is_finite() {
-            (thermal_c * 10.0).round().clamp(-1000.0, 2000.0) as i16
+            thermal_c.round().clamp(-100.0, 200.0) as i16 * 10
         } else {
             0
         };
@@ -586,12 +591,17 @@ impl QuantizedTelemetryKey {
             0
         };
         let fv = &rt.focused_fx_visual;
-        let lfo_phase_pct = if fv.lfo_phase.is_finite() {
+        let idle_silent = !playing && rt.active_voices == 0;
+        let lfo_phase_pct = if idle_silent {
+            0
+        } else if fv.lfo_phase.is_finite() {
             (fv.lfo_phase.clamp(0.0, 1.0) * 100.0).round() as u8
         } else {
             0
         };
-        let comp_gr_pct = if fv.comp_gr_db.is_finite() {
+        let comp_gr_pct = if idle_silent {
+            0
+        } else if fv.comp_gr_db.is_finite() {
             (fv.comp_gr_db.clamp(0.0, 24.0) * 4.0).round() as u8
         } else {
             0
@@ -4245,6 +4255,350 @@ fn save_capture_png(capture_dir: &Path, filename: &str, rgba: &[u8]) -> Result<P
     Ok(dest)
 }
 
+// ============================================================================
+// Opt-in `SP16_DEV_CTL=1` Remote Control Channel (Pure Parse + Jailed Screenshot)
+// ============================================================================
+
+const DEV_CTL_CMD_PATH: &str = "/run/sp16-ctl.cmd";
+const DEV_CTL_ACK_PATH: &str = "/run/sp16-ctl.ack";
+const DEV_CTL_DEFAULT_PAD_VELOCITY: u8 = 100;
+
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+enum DevCtlButton {
+    Play,
+    Stop,
+    Rec,
+    Undo,
+    Redo,
+    Back,
+    Context,
+    FxPicker,
+    PowerSheet,
+    RackLayer,
+    HomeDual,
+}
+
+#[derive(Clone, Eq, PartialEq, Debug)]
+enum DevCtlCommand {
+    Nav(ScreenId),
+    Touch { x: u16, y: u16 },
+    Knob { col: u8, delta: i16 },
+    Sel(i8),
+    Pad { index: u8, velocity: u8 },
+    Backlight(u8),
+    Btn(DevCtlButton),
+    Screenshot(String),
+}
+
+fn parse_dev_ctl_screen(token: &str) -> Option<ScreenId> {
+    let upper = token.to_ascii_uppercase();
+    match upper.as_str() {
+        "HOME" => Some(ScreenId::Home),
+        "TRACKVIEW" | "TRACK_VIEW" => Some(ScreenId::TrackView),
+        "MIXER" => Some(ScreenId::Mixer),
+        "FXBUSES" | "FX_BUSES" => Some(ScreenId::FxBuses),
+        "SEQUENCER" | "SEQ" => Some(ScreenId::Sequencer),
+        "ARRANGER" => Some(ScreenId::Arranger),
+        "SAMPLING" => Some(ScreenId::Sampling),
+        "UTILITY" => Some(ScreenId::Utility),
+        "SAMPLEBROWSER" | "SAMPLE_BROWSER" => Some(ScreenId::SampleBrowser),
+        "TOUCHCAL" | "TOUCH_CAL" => Some(ScreenId::TouchCal),
+        _ => None,
+    }
+}
+
+fn parse_dev_ctl_button(token: &str) -> Option<DevCtlButton> {
+    if token.eq_ignore_ascii_case("PLAY") {
+        Some(DevCtlButton::Play)
+    } else if token.eq_ignore_ascii_case("STOP") {
+        Some(DevCtlButton::Stop)
+    } else if token.eq_ignore_ascii_case("REC") {
+        Some(DevCtlButton::Rec)
+    } else if token.eq_ignore_ascii_case("UNDO") {
+        Some(DevCtlButton::Undo)
+    } else if token.eq_ignore_ascii_case("REDO") {
+        Some(DevCtlButton::Redo)
+    } else if token.eq_ignore_ascii_case("BACK") {
+        Some(DevCtlButton::Back)
+    } else if token.eq_ignore_ascii_case("CONTEXT") {
+        Some(DevCtlButton::Context)
+    } else if token.eq_ignore_ascii_case("FX_PICKER") {
+        Some(DevCtlButton::FxPicker)
+    } else if token.eq_ignore_ascii_case("POWER_SHEET") {
+        Some(DevCtlButton::PowerSheet)
+    } else if token.eq_ignore_ascii_case("RACK_LAYER") {
+        Some(DevCtlButton::RackLayer)
+    } else if token.eq_ignore_ascii_case("HOME_DUAL") {
+        Some(DevCtlButton::HomeDual)
+    } else {
+        None
+    }
+}
+
+/// Strict `/tmp/*.png` jail: reject `..`, NUL, backslash, non-`/tmp/` prefixes,
+/// non-`.png` suffixes, empty stems, and nested subdirectories.
+fn is_dev_ctl_screenshot_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.contains("..")
+        || path.contains('\0')
+        || path.contains('\\')
+        || !path.starts_with("/tmp/")
+        || !path.ends_with(".png")
+    {
+        return false;
+    }
+    let stem_start = "/tmp/".len();
+    let stem_end = path.len().saturating_sub(".png".len());
+    if stem_end <= stem_start {
+        return false;
+    }
+    let stem = &path[stem_start..stem_end];
+    !stem.is_empty() && !stem.contains('/') && stem != "."
+}
+
+/// Pure parser for one `/run/sp16-ctl.cmd` line. Returns `None` for blank, malformed,
+/// unknown, out-of-range, or path-jail-rejected commands.
+fn parse_dev_ctl_line(line: &str) -> Option<DevCtlCommand> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let mut parts = line.split_whitespace();
+    let verb = parts.next()?;
+    if verb.eq_ignore_ascii_case("NAV") {
+        let screen = parse_dev_ctl_screen(parts.next()?)?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(DevCtlCommand::Nav(screen))
+    } else if verb.eq_ignore_ascii_case("TOUCH") {
+        let x = parts.next()?.parse::<u16>().ok()?;
+        let y = parts.next()?.parse::<u16>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(DevCtlCommand::Touch { x, y })
+    } else if verb.eq_ignore_ascii_case("KNOB") {
+        let col_1_based = parts.next()?.parse::<u8>().ok()?;
+        if !(1..=6).contains(&col_1_based) {
+            return None;
+        }
+        let delta = parts.next()?.parse::<i16>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(DevCtlCommand::Knob {
+            col: col_1_based - 1,
+            delta,
+        })
+    } else if verb.eq_ignore_ascii_case("SEL") {
+        let delta = parts.next()?.parse::<i8>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(DevCtlCommand::Sel(delta))
+    } else if verb.eq_ignore_ascii_case("PAD") {
+        let index = parts.next()?.parse::<u8>().ok()?;
+        if index > 15 {
+            return None;
+        }
+        let velocity = match parts.next() {
+            Some(tok) => {
+                let v = tok.parse::<u8>().ok()?;
+                if v == 0 || v > 127 {
+                    return None;
+                }
+                v
+            }
+            None => DEV_CTL_DEFAULT_PAD_VELOCITY,
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(DevCtlCommand::Pad { index, velocity })
+    } else if verb.eq_ignore_ascii_case("BACKLIGHT") {
+        let level = parts.next()?.parse::<u8>().ok()?;
+        if !(1..=5).contains(&level) {
+            return None;
+        }
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(DevCtlCommand::Backlight(level))
+    } else if verb.eq_ignore_ascii_case("BTN") {
+        let button = parse_dev_ctl_button(parts.next()?)?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(DevCtlCommand::Btn(button))
+    } else if verb.eq_ignore_ascii_case("SCREENSHOT") {
+        let path = parts.next()?;
+        if parts.next().is_some() || !is_dev_ctl_screenshot_path(path) {
+            return None;
+        }
+        Some(DevCtlCommand::Screenshot(path.to_owned()))
+    } else {
+        None
+    }
+}
+
+fn dispatch_dev_ctl_command(
+    command: DevCtlCommand,
+    model: &mut AppModel,
+    ui_state: &mut UiState,
+) -> Vec<UiEffects> {
+    let mut effects = Vec::new();
+    match command {
+        DevCtlCommand::Screenshot(_) => {}
+        DevCtlCommand::Nav(screen) => {
+            effects.push(update_ui(model, ui_state, UiMsg::NavScreen(screen)));
+        }
+        DevCtlCommand::Touch { x, y } => {
+            let pt = TouchPoint::new_clamped(x, y);
+            effects.push(update_ui(model, ui_state, UiMsg::TouchDown(pt)));
+            effects.push(update_ui(model, ui_state, UiMsg::TouchUp(pt)));
+        }
+        DevCtlCommand::Knob { col, delta } => {
+            effects.push(update_ui(model, ui_state, UiMsg::TurnKnob { col, delta }));
+        }
+        DevCtlCommand::Sel(delta) => {
+            effects.push(update_ui(model, ui_state, UiMsg::SelectorStep(delta)));
+        }
+        DevCtlCommand::Pad { index, velocity } => {
+            effects.push(update_ui(
+                model,
+                ui_state,
+                UiMsg::Surface(SurfaceAction::TriggerPad { index, velocity }),
+            ));
+        }
+        DevCtlCommand::Backlight(level) => {
+            effects.push(update_ui(model, ui_state, UiMsg::SetBacklight(level)));
+        }
+        DevCtlCommand::Btn(button) => match button {
+            DevCtlButton::Play => {
+                effects.push(update_ui(model, ui_state, UiMsg::TogglePlay));
+            }
+            DevCtlButton::Stop => {
+                effects.push(update_ui(
+                    model,
+                    ui_state,
+                    UiMsg::Surface(SurfaceAction::TransportStop),
+                ));
+            }
+            DevCtlButton::Rec => {
+                effects.push(update_ui(
+                    model,
+                    ui_state,
+                    UiMsg::Surface(SurfaceAction::RecordArmToggle),
+                ));
+            }
+            DevCtlButton::Undo => {
+                effects.push(update_ui(model, ui_state, UiMsg::GlobalUndo));
+            }
+            DevCtlButton::Redo => {
+                effects.push(update_ui(model, ui_state, UiMsg::GlobalRedo));
+            }
+            DevCtlButton::Back => {
+                effects.push(update_ui(model, ui_state, UiMsg::NavigateBack));
+            }
+            DevCtlButton::Context => {
+                effects.push(update_ui(model, ui_state, UiMsg::OpenContextSheet));
+            }
+            DevCtlButton::FxPicker => {
+                let target = focused_track_fx_target(model);
+                effects.push(update_ui(model, ui_state, UiMsg::OpenFxPicker(target)));
+            }
+            DevCtlButton::PowerSheet => {
+                effects.push(update_ui(model, ui_state, UiMsg::OpenPowerSheet));
+            }
+            DevCtlButton::RackLayer => {
+                effects.push(update_ui(model, ui_state, UiMsg::ToggleRackLayerView));
+            }
+            DevCtlButton::HomeDual => {
+                effects.push(update_ui(
+                    model,
+                    ui_state,
+                    UiMsg::SetHomeViewMode(HomeViewMode::DualSplit),
+                ));
+                effects.push(update_ui(model, ui_state, UiMsg::NavScreen(ScreenId::Home)));
+            }
+        },
+    }
+    effects
+}
+
+fn write_dev_ctl_png_atomic(path_str: &str, png_bytes: &[u8]) -> Result<(), String> {
+    if !is_dev_ctl_screenshot_path(path_str) {
+        return Err(format!("screenshot path rejected: {path_str:?}"));
+    }
+    let dest = PathBuf::from(path_str);
+    let tmp = PathBuf::from(format!("{path_str}.tmp"));
+    if let Ok(meta) = fs::symlink_metadata(&dest) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to overwrite symlink {}", dest.display()));
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(&tmp) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to use symlink temp file {}",
+                tmp.display()
+            ));
+        }
+        if meta.file_type().is_file() {
+            fs::remove_file(&tmp)
+                .map_err(|e| format!("failed to remove stale temp {}: {e}", tmp.display()))?;
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    opts.custom_flags(O_NOFOLLOW_FLAG);
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("failed to open screenshot temp {}: {e}", tmp.display()))?;
+    if let Err(e) = file.write_all(png_bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to write screenshot {}: {e}", tmp.display()));
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp, &dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "failed to commit screenshot {}: {e}",
+            dest.display()
+        ));
+    }
+    Ok(())
+}
+
+fn write_dev_ctl_ack(
+    ack_path: &str,
+    ok_count: usize,
+    rejected_count: usize,
+    error_count: usize,
+    screen: ScreenId,
+    frames: u32,
+) -> Result<(), String> {
+    let status = if error_count == 0 && rejected_count == 0 {
+        "OK"
+    } else if error_count == 0 {
+        "PARTIAL"
+    } else {
+        "ERR"
+    };
+    let line = format!(
+        "{status} ok={ok_count} bad={rejected_count} err={error_count} screen={screen:?} frames={frames}\n"
+    );
+    let tmp = format!("{ack_path}.tmp");
+    fs::write(&tmp, line.as_bytes())
+        .map_err(|e| format!("failed to write dev-ctl ack temp {tmp}: {e}"))?;
+    fs::rename(&tmp, ack_path)
+        .map_err(|e| format!("failed to commit dev-ctl ack {ack_path}: {e}"))?;
+    Ok(())
+}
+
 fn execute_offline_render(
     data_dir: &Path,
     model: &mut AppModel,
@@ -4887,6 +5241,21 @@ where
 /// `--headless-live-frames N` live-boot verification on host / QEMU `armhf`).
 pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
     let headless = opts.headless_frames.is_some();
+    // Opt-in remote control channel (`SP16_DEV_CTL=1`), checked once at startup.
+    let dev_ctl_enabled = std::env::var("SP16_DEV_CTL").is_ok_and(|v| v == "1");
+    let (dev_ctl_cmd_path, dev_ctl_ack_path) = if dev_ctl_enabled {
+        let cmd = std::env::var("SP16_DEV_CTL_CMD")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEV_CTL_CMD_PATH.to_owned());
+        let ack = std::env::var("SP16_DEV_CTL_ACK")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEV_CTL_ACK_PATH.to_owned());
+        (cmd, ack)
+    } else {
+        (String::new(), String::new())
+    };
 
     // D-01: Pin Core 0 `ui-main` before any UI/autosave/FAT32 work begins.
     let _ = pin_ui_main_to_core0(headless, rt_set_cpu_affinity);
@@ -6327,8 +6696,11 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
     let mut last_tap_tempo_ms: Option<u64> = None;
     let mut pending_event: Option<Core2Event> = None;
     let mut visual_dirty = true;
+    let mut model_dirty = true;
     let mut last_rendered_telemetry_key: Option<QuantizedTelemetryKey> = None;
     let mut idle_frames_skipped: u64 = 0;
+    let mut pending_dev_ctl_screenshots: Vec<String> = Vec::new();
+    let mut dev_ctl_pending_ack: Option<(usize, usize, usize)> = None;
     let loop_start = Instant::now();
 
     // In headless-live mode, engage playback on frame 0 so Core 3 renders live Starter Kit audio
@@ -6385,11 +6757,13 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                 beat_phase,
             });
             visual_dirty = true;
+            model_dirty = true;
         }
         let steered = shared_pdjl.steered_bpm_x100.swap(0, Ordering::AcqRel);
         if (2_000..=30_000).contains(&steered) {
             model.dispatch(Command::SetBpmX100(steered as u16));
             visual_dirty = true;
+            model_dirty = true;
         }
 
         // D. Drain completed hardware Prophet-6 ping calibration report from Core 3!
@@ -6404,6 +6778,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                 },
             );
             visual_dirty = true;
+            model_dirty = true;
         }
 
         // E. In headless-live capture mode, tour key live screens so all 4 canonical screenshots
@@ -6434,10 +6809,78 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
             }
         }
 
+        // F0. Opt-in remote control channel (`SP16_DEV_CTL=1`; zero overhead when unset).
+        if dev_ctl_enabled {
+            let cmd_path = Path::new(&dev_ctl_cmd_path);
+            if cmd_path.exists() {
+                match fs::read_to_string(cmd_path) {
+                    Ok(content) => {
+                        let _ = fs::remove_file(cmd_path);
+                        let mut ok_count = 0usize;
+                        let mut rejected_count = 0usize;
+                        for line in content.lines() {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let Some(command) = parse_dev_ctl_line(trimmed) else {
+                                rejected_count = rejected_count.saturating_add(1);
+                                continue;
+                            };
+                            match command {
+                                DevCtlCommand::Screenshot(path) => {
+                                    pending_dev_ctl_screenshots.push(path);
+                                }
+                                other => {
+                                    model_dirty = true;
+                                    visual_dirty = true;
+                                    for fx in
+                                        dispatch_dev_ctl_command(other, &mut model, &mut ui_state)
+                                    {
+                                        handle_ui_effects(
+                                            fx,
+                                            &opts.data_dir,
+                                            &config_path,
+                                            &projects_dir,
+                                            &plugins_dir,
+                                            &mut model,
+                                            &mut ui_state,
+                                            &atomic_fs,
+                                            &budget,
+                                            &ui_audio_ring,
+                                            &shared_touch_cal,
+                                            &mut clap_registry,
+                                            &mut clap_quarantine_ledger,
+                                            &mut pending_exit_target,
+                                            headless,
+                                        );
+                                    }
+                                    ok_count = ok_count.saturating_add(1);
+                                }
+                            }
+                        }
+                        dev_ctl_pending_ack = Some((ok_count, rejected_count, 0));
+                    }
+                    Err(_) => {
+                        let _ = fs::remove_file(cmd_path);
+                        let _ = write_dev_ctl_ack(
+                            &dev_ctl_ack_path,
+                            0,
+                            0,
+                            1,
+                            model.active_screen(),
+                            frames_rendered,
+                        );
+                    }
+                }
+            }
+        }
+
         // F. Drain incoming Core 2 (`panel-io`) events and execute all `UiEffects`!
         let mount_point_str = opts.data_dir.to_string_lossy().into_owned();
         while let Some(ev) = pending_event.take().or_else(|| ui_rx.try_recv().ok()) {
             visual_dirty = true;
+            model_dirty = true;
             let (is_browser_load, is_browser_preview, ui_msg) = match &ev {
                 Core2Event::Ui(msg) => (
                     matches!(msg, UiMsg::BrowserLoadSelected),
@@ -6632,6 +7075,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
         if let Some(proj_action) = model.project_browser().pending_action.clone() {
             handle_project_browser_action(proj_action, &projects_dir, &mut model, &atomic_fs);
             visual_dirty = true;
+            model_dirty = true;
         }
 
         // Also check pending_exit set by PowerSheet state.
@@ -6762,14 +7206,20 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
         }
 
         // I. Forward model deltas to Core 3 AudioEngine & publish focus/slice/config to Core 2.
-        bridge.sync_diff(
-            &model,
-            &ui_audio_ring,
-            &audio_ctrl,
-            &clap_registry,
-            &shared_dac_target,
-            headless,
-        );
+        if headless {
+            model_dirty = true;
+        }
+        if model_dirty {
+            bridge.sync_diff(
+                &model,
+                &ui_audio_ring,
+                &audio_ctrl,
+                &clap_registry,
+                &shared_dac_target,
+                headless,
+            );
+            model_dirty = false;
+        }
         rt_focus.store(model.focus());
         is_touch_cal_active.store(
             model.active_screen() == ScreenId::TouchCal,
@@ -6794,6 +7244,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                 &mut last_pattern_launches_seen,
             ) {
                 visual_dirty = true;
+                model_dirty = true;
             }
             latest_rt_tel = tel;
             seen_rt_tel = true;
@@ -6935,6 +7386,35 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                     captures_written += 1;
                 }
             }
+        }
+
+        // M2. Complete deferred dev-ctl `SCREENSHOT <path>` writes after rendering + ack.
+        if let Some((mut ok_count, rejected_count, mut error_count)) = dev_ctl_pending_ack.take() {
+            if !pending_dev_ctl_screenshots.is_empty() {
+                match gles_runtime.software_rasterizer().to_png() {
+                    Ok(png) => {
+                        for path in pending_dev_ctl_screenshots.drain(..) {
+                            if write_dev_ctl_png_atomic(&path, &png).is_ok() {
+                                ok_count = ok_count.saturating_add(1);
+                            } else {
+                                error_count = error_count.saturating_add(1);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        error_count = error_count.saturating_add(pending_dev_ctl_screenshots.len());
+                        pending_dev_ctl_screenshots.clear();
+                    }
+                }
+            }
+            let _ = write_dev_ctl_ack(
+                &dev_ctl_ack_path,
+                ok_count,
+                rejected_count,
+                error_count,
+                model.active_screen(),
+                frames_rendered,
+            );
         }
 
         if !boot_display_hold_released {
@@ -13530,7 +14010,7 @@ mod pr33_regression_tests {
         assert!(finite.seen_rt_tel);
         assert_eq!(finite.playhead_abs_step, 3);
         assert_eq!(finite.dsp_load_pct, 42);
-        assert_eq!(finite.temp_tenths_c, 513);
+        assert_eq!(finite.temp_tenths_c, 510);
         assert_eq!(finite.ram_used_mib, 384);
         assert_eq!(finite.detected_input_bpm_x10, 1_245);
         assert_eq!(finite.lfo_phase_pct, 25);
@@ -13583,6 +14063,511 @@ mod pr33_regression_tests {
         model.dispatch(Command::OpenPowerSheet);
         assert!(model.power_sheet().visible);
         assert!(ui.any_modal_open(&model.snapshot()));
+    }
+
+    #[test]
+    fn bm08_idle_jitter_suppression_buckets_thermal_dsp_and_visualizers() {
+        let mut rt = RtTelemetry {
+            active_voices: 0,
+            active_racks_mask: 0,
+            dsp_load_pct: 42.9,
+            focused_fx_visual: sp16_dsp::FxVisualSnapshot {
+                lfo_phase: 0.37,
+                comp_gr_db: 7.5,
+                ..RtTelemetry::default().focused_fx_visual
+            },
+            ..RtTelemetry::default()
+        };
+
+        let a = QuantizedTelemetryKey::from_state(true, &rt, false, 51.2, 200, false);
+        let b = QuantizedTelemetryKey::from_state(true, &rt, false, 51.4, 200, false);
+        assert_eq!(a, b);
+        assert_eq!(a.temp_tenths_c, 510);
+        assert_eq!(a.dsp_load_pct, 40);
+        assert_eq!(a.lfo_phase_pct, 0);
+        assert_eq!(a.comp_gr_pct, 0);
+
+        rt.dsp_load_pct = 47.9;
+        let c = QuantizedTelemetryKey::from_state(true, &rt, false, 50.6, 200, false);
+        assert_eq!(c.dsp_load_pct, 45);
+        assert_eq!(c.temp_tenths_c, 510);
+
+        // An active voice keeps fine-grained DSP load and FX visualizer telemetry.
+        rt.active_voices = 1;
+        let active = QuantizedTelemetryKey::from_state(true, &rt, false, 51.2, 200, false);
+        assert_eq!(active.dsp_load_pct, 47);
+        assert!(active.lfo_phase_pct > 0);
+        assert!(active.comp_gr_pct > 0);
+    }
+
+    #[test]
+    fn dev_ctl_parse_valid_commands_and_screenshot_jail() {
+        assert_eq!(
+            parse_dev_ctl_line("NAV MIXER"),
+            Some(DevCtlCommand::Nav(ScreenId::Mixer))
+        );
+        assert_eq!(
+            parse_dev_ctl_line("nav trackview"),
+            Some(DevCtlCommand::Nav(ScreenId::TrackView))
+        );
+        assert_eq!(
+            parse_dev_ctl_line("TOUCH 100 200"),
+            Some(DevCtlCommand::Touch { x: 100, y: 200 })
+        );
+        assert_eq!(
+            parse_dev_ctl_line("KNOB 1 5"),
+            Some(DevCtlCommand::Knob { col: 0, delta: 5 })
+        );
+        assert_eq!(
+            parse_dev_ctl_line("KNOB 6 -3"),
+            Some(DevCtlCommand::Knob { col: 5, delta: -3 })
+        );
+        assert_eq!(parse_dev_ctl_line("SEL -2"), Some(DevCtlCommand::Sel(-2)));
+        assert_eq!(
+            parse_dev_ctl_line("PAD 15"),
+            Some(DevCtlCommand::Pad {
+                index: 15,
+                velocity: 100,
+            })
+        );
+        assert_eq!(
+            parse_dev_ctl_line("PAD 0 127"),
+            Some(DevCtlCommand::Pad {
+                index: 0,
+                velocity: 127,
+            })
+        );
+        assert_eq!(
+            parse_dev_ctl_line("BACKLIGHT 3"),
+            Some(DevCtlCommand::Backlight(3))
+        );
+        assert_eq!(
+            parse_dev_ctl_line("BTN PLAY"),
+            Some(DevCtlCommand::Btn(DevCtlButton::Play))
+        );
+        assert_eq!(
+            parse_dev_ctl_line("BTN STOP"),
+            Some(DevCtlCommand::Btn(DevCtlButton::Stop))
+        );
+        assert_eq!(
+            parse_dev_ctl_line("BTN REC"),
+            Some(DevCtlCommand::Btn(DevCtlButton::Rec))
+        );
+        assert_eq!(
+            parse_dev_ctl_line("BTN UNDO"),
+            Some(DevCtlCommand::Btn(DevCtlButton::Undo))
+        );
+        assert_eq!(
+            parse_dev_ctl_line("BTN REDO"),
+            Some(DevCtlCommand::Btn(DevCtlButton::Redo))
+        );
+        assert_eq!(
+            parse_dev_ctl_line("BTN BACK"),
+            Some(DevCtlCommand::Btn(DevCtlButton::Back))
+        );
+        assert_eq!(
+            parse_dev_ctl_line("BTN CONTEXT"),
+            Some(DevCtlCommand::Btn(DevCtlButton::Context))
+        );
+        assert_eq!(
+            parse_dev_ctl_line("BTN FX_PICKER"),
+            Some(DevCtlCommand::Btn(DevCtlButton::FxPicker))
+        );
+        assert_eq!(
+            parse_dev_ctl_line("BTN POWER_SHEET"),
+            Some(DevCtlCommand::Btn(DevCtlButton::PowerSheet))
+        );
+        assert_eq!(
+            parse_dev_ctl_line("BTN RACK_LAYER"),
+            Some(DevCtlCommand::Btn(DevCtlButton::RackLayer))
+        );
+        assert_eq!(
+            parse_dev_ctl_line("BTN HOME_DUAL"),
+            Some(DevCtlCommand::Btn(DevCtlButton::HomeDual))
+        );
+        assert_eq!(
+            parse_dev_ctl_line("SCREENSHOT /tmp/sp16-capture.png"),
+            Some(DevCtlCommand::Screenshot(
+                "/tmp/sp16-capture.png".to_owned(),
+            ))
+        );
+
+        assert_eq!(parse_dev_ctl_line(""), None);
+        assert_eq!(parse_dev_ctl_line("   "), None);
+        assert_eq!(parse_dev_ctl_line("KNOB 0 1"), None);
+        assert_eq!(parse_dev_ctl_line("KNOB 7 1"), None);
+        assert_eq!(parse_dev_ctl_line("PAD 16"), None);
+        assert_eq!(parse_dev_ctl_line("BACKLIGHT 0"), None);
+        assert_eq!(parse_dev_ctl_line("BACKLIGHT 6"), None);
+        assert_eq!(parse_dev_ctl_line("BTN UNKNOWN"), None);
+
+        // Strict `/tmp/*.png` screenshot jail.
+        assert_eq!(parse_dev_ctl_line("SCREENSHOT /etc/passwd"), None);
+        assert_eq!(parse_dev_ctl_line("SCREENSHOT /tmp/../etc/x.png"), None);
+        assert_eq!(parse_dev_ctl_line("SCREENSHOT /mnt/sp16/a.png"), None);
+        assert_eq!(parse_dev_ctl_line("SCREENSHOT /tmp/nested/x.png"), None);
+        assert_eq!(parse_dev_ctl_line("SCREENSHOT /tmp/x.jpg"), None);
+    }
+
+    #[test]
+    fn wave2_dev_ctl_dispatch_and_io_coverage() {
+        let screens = [
+            ScreenId::Home,
+            ScreenId::TrackView,
+            ScreenId::Mixer,
+            ScreenId::FxBuses,
+            ScreenId::Sequencer,
+            ScreenId::Arranger,
+            ScreenId::Sampling,
+            ScreenId::Utility,
+            ScreenId::SampleBrowser,
+            ScreenId::TouchCal,
+        ];
+        for screen in screens {
+            let mut model = AppModel::new();
+            let mut ui = UiState::new();
+            let fx = dispatch_dev_ctl_command(DevCtlCommand::Nav(screen), &mut model, &mut ui);
+            assert_eq!(fx.len(), 1);
+            assert_eq!(model.active_screen(), screen);
+        }
+
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let touch_fx =
+            dispatch_dev_ctl_command(DevCtlCommand::Touch { x: 400, y: 240 }, &mut model, &mut ui);
+        assert_eq!(touch_fx.len(), 2);
+        assert!(ui.last_screen.is_some());
+
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let knob_before = model.knobs()[0].value;
+        let effects = dispatch_dev_ctl_command(
+            DevCtlCommand::Knob { col: 0, delta: 1 },
+            &mut model,
+            &mut ui,
+        );
+        assert_eq!(effects.len(), 1);
+        assert_ne!(model.knobs()[0].value, knob_before);
+
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let effects = dispatch_dev_ctl_command(DevCtlCommand::Sel(2), &mut model, &mut ui);
+        assert_eq!(effects.len(), 1);
+        assert_eq!(model.focus().selected_track, TrackId::from_const(2));
+
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        let effects = dispatch_dev_ctl_command(
+            DevCtlCommand::Pad {
+                index: 3,
+                velocity: 100,
+            },
+            &mut model,
+            &mut ui,
+        );
+        assert_eq!(effects.len(), 1);
+        assert_eq!(model.focus().selected_track, TrackId::from_const(3));
+
+        let mut model = AppModel::new();
+        let mut ui = UiState::new();
+        for level in 1..=5u8 {
+            let fx = dispatch_dev_ctl_command(DevCtlCommand::Backlight(level), &mut model, &mut ui);
+            assert_eq!(fx.len(), 1);
+            assert!(fx[0].save_config);
+            assert_eq!(model.config().backlight_level, level);
+        }
+
+        let screenshot_effects = dispatch_dev_ctl_command(
+            DevCtlCommand::Screenshot("/tmp/sp16_noop.png".to_owned()),
+            &mut model,
+            &mut ui,
+        );
+        assert!(screenshot_effects.is_empty());
+
+        let buttons = [
+            DevCtlButton::Play,
+            DevCtlButton::Stop,
+            DevCtlButton::Rec,
+            DevCtlButton::Undo,
+            DevCtlButton::Redo,
+            DevCtlButton::Back,
+            DevCtlButton::Context,
+            DevCtlButton::FxPicker,
+            DevCtlButton::PowerSheet,
+            DevCtlButton::RackLayer,
+            DevCtlButton::HomeDual,
+        ];
+        for button in buttons {
+            let mut model = AppModel::new();
+            let mut ui = UiState::new();
+            match button {
+                DevCtlButton::Play => {
+                    assert!(!model.is_playing());
+                    let effects =
+                        dispatch_dev_ctl_command(DevCtlCommand::Btn(button), &mut model, &mut ui);
+                    assert_eq!(effects.len(), 1);
+                    assert!(model.is_playing());
+                }
+                DevCtlButton::Stop => {
+                    model.dispatch(Command::TogglePlay);
+                    assert!(model.is_playing());
+                    let effects =
+                        dispatch_dev_ctl_command(DevCtlCommand::Btn(button), &mut model, &mut ui);
+                    assert_eq!(effects.len(), 1);
+                    assert!(!model.is_playing());
+                }
+                DevCtlButton::Rec => {
+                    assert!(!model.wave_edit().recording);
+                    let effects =
+                        dispatch_dev_ctl_command(DevCtlCommand::Btn(button), &mut model, &mut ui);
+                    assert_eq!(effects.len(), 1);
+                    assert!(model.wave_edit().recording);
+                }
+                DevCtlButton::Undo => {
+                    model.dispatch(Command::SetScreen(ScreenId::Mixer));
+                    assert_eq!(model.active_screen(), ScreenId::Mixer);
+                    let effects =
+                        dispatch_dev_ctl_command(DevCtlCommand::Btn(button), &mut model, &mut ui);
+                    assert_eq!(effects.len(), 1);
+                    assert_eq!(model.active_screen(), ScreenId::Home);
+                }
+                DevCtlButton::Redo => {
+                    model.dispatch(Command::SetScreen(ScreenId::Mixer));
+                    model.dispatch(Command::Undo);
+                    assert_eq!(model.active_screen(), ScreenId::Home);
+                    let effects =
+                        dispatch_dev_ctl_command(DevCtlCommand::Btn(button), &mut model, &mut ui);
+                    assert_eq!(effects.len(), 1);
+                    assert_eq!(model.active_screen(), ScreenId::Mixer);
+                }
+                DevCtlButton::Back => {
+                    let nav = dispatch_dev_ctl_command(
+                        DevCtlCommand::Nav(ScreenId::Mixer),
+                        &mut model,
+                        &mut ui,
+                    );
+                    assert_eq!(nav.len(), 1);
+                    assert_eq!(model.active_screen(), ScreenId::Mixer);
+                    let effects =
+                        dispatch_dev_ctl_command(DevCtlCommand::Btn(button), &mut model, &mut ui);
+                    assert_eq!(effects.len(), 1);
+                    assert_eq!(model.active_screen(), ScreenId::Home);
+                }
+                DevCtlButton::Context => {
+                    assert!(!model.context_sheet().open);
+                    let effects =
+                        dispatch_dev_ctl_command(DevCtlCommand::Btn(button), &mut model, &mut ui);
+                    assert_eq!(effects.len(), 1);
+                    assert!(model.context_sheet().open);
+                }
+                DevCtlButton::FxPicker => {
+                    assert!(!model.fx_picker().open);
+                    let effects =
+                        dispatch_dev_ctl_command(DevCtlCommand::Btn(button), &mut model, &mut ui);
+                    assert_eq!(effects.len(), 1);
+                    assert!(model.fx_picker().open);
+                }
+                DevCtlButton::PowerSheet => {
+                    assert!(!model.power_sheet().visible);
+                    let effects =
+                        dispatch_dev_ctl_command(DevCtlCommand::Btn(button), &mut model, &mut ui);
+                    assert_eq!(effects.len(), 1);
+                    assert!(model.power_sheet().visible);
+                }
+                DevCtlButton::RackLayer => {
+                    let before = model.rack_layer_view();
+                    let effects =
+                        dispatch_dev_ctl_command(DevCtlCommand::Btn(button), &mut model, &mut ui);
+                    assert_eq!(effects.len(), 1);
+                    assert_eq!(model.rack_layer_view(), !before);
+                }
+                DevCtlButton::HomeDual => {
+                    model.dispatch(Command::SetScreen(ScreenId::Mixer));
+                    ui.home_mode = HomeViewMode::Tracks4x4;
+                    let effects =
+                        dispatch_dev_ctl_command(DevCtlCommand::Btn(button), &mut model, &mut ui);
+                    assert_eq!(effects.len(), 2);
+                    assert_eq!(ui.home_mode, HomeViewMode::DualSplit);
+                    assert_eq!(model.active_screen(), ScreenId::Home);
+                }
+            }
+        }
+
+        let unique = format!("/tmp/sp16_test_devctl_{}.png", std::process::id());
+        let tmp = format!("{unique}.tmp");
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&unique);
+        let rasterizer = sp16_render::SoftwareRasterizer::new();
+        let Ok(png) = rasterizer.to_png() else {
+            unreachable!();
+        };
+        const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+        assert!(png.starts_with(&PNG_SIGNATURE));
+        assert!(is_dev_ctl_screenshot_path(&unique));
+        let wrote = write_dev_ctl_png_atomic(&unique, &png);
+        assert!(wrote.is_ok());
+        assert!(Path::new(&unique).exists());
+        let Ok(written) = fs::read(&unique) else {
+            unreachable!();
+        };
+        assert!(written.starts_with(&PNG_SIGNATURE));
+        let removed = fs::remove_file(&unique);
+        assert!(removed.is_ok());
+        assert!(!Path::new(&unique).exists());
+
+        let bad_paths = [
+            "",
+            "/etc/x.png",
+            "/tmp/../x.png",
+            "/tmp/./x.png",
+            "/tmp/nested/x.png",
+            "/tmp//x.png",
+            "/mnt/sp16/x.png",
+            "/tmp/x.jpg",
+            "/tmp/.png",
+            "/tmp/a\\b.png",
+            "tmp/x.png",
+            "/tmp/x.png.tmp",
+            "/tmp/x\0.png",
+        ];
+        for bad in bad_paths {
+            assert!(!is_dev_ctl_screenshot_path(bad));
+            let rejected = write_dev_ctl_png_atomic(bad, &png);
+            assert!(rejected.is_err());
+        }
+
+        let screen_aliases = [
+            ("HOME", ScreenId::Home),
+            ("TRACKVIEW", ScreenId::TrackView),
+            ("TRACK_VIEW", ScreenId::TrackView),
+            ("MIXER", ScreenId::Mixer),
+            ("FXBUSES", ScreenId::FxBuses),
+            ("FX_BUSES", ScreenId::FxBuses),
+            ("SEQUENCER", ScreenId::Sequencer),
+            ("SEQ", ScreenId::Sequencer),
+            ("ARRANGER", ScreenId::Arranger),
+            ("SAMPLING", ScreenId::Sampling),
+            ("UTILITY", ScreenId::Utility),
+            ("SAMPLEBROWSER", ScreenId::SampleBrowser),
+            ("SAMPLE_BROWSER", ScreenId::SampleBrowser),
+            ("TOUCHCAL", ScreenId::TouchCal),
+            ("TOUCH_CAL", ScreenId::TouchCal),
+        ];
+        for (token, screen) in screen_aliases {
+            let s = format!("NAV {token}");
+            assert_eq!(parse_dev_ctl_line(&s), Some(DevCtlCommand::Nav(screen)));
+            let s = format!("nav {}", token.to_ascii_lowercase());
+            assert_eq!(parse_dev_ctl_line(&s), Some(DevCtlCommand::Nav(screen)));
+        }
+
+        let button_aliases = [
+            ("PLAY", DevCtlButton::Play),
+            ("STOP", DevCtlButton::Stop),
+            ("REC", DevCtlButton::Rec),
+            ("UNDO", DevCtlButton::Undo),
+            ("REDO", DevCtlButton::Redo),
+            ("BACK", DevCtlButton::Back),
+            ("CONTEXT", DevCtlButton::Context),
+            ("FX_PICKER", DevCtlButton::FxPicker),
+            ("POWER_SHEET", DevCtlButton::PowerSheet),
+            ("RACK_LAYER", DevCtlButton::RackLayer),
+            ("HOME_DUAL", DevCtlButton::HomeDual),
+        ];
+        for (token, button) in button_aliases {
+            let s = format!("BTN {token}");
+            assert_eq!(parse_dev_ctl_line(&s), Some(DevCtlCommand::Btn(button)));
+            let s = format!("btn {}", token.to_ascii_lowercase());
+            assert_eq!(parse_dev_ctl_line(&s), Some(DevCtlCommand::Btn(button)));
+        }
+
+        let bad_lines = [
+            "",
+            "   ",
+            "# comment",
+            "// comment",
+            "; comment",
+            "BOGUS",
+            "NAV",
+            "NAV UNKNOWN",
+            "NAV MIXER EXTRA",
+            "TOUCH",
+            "TOUCH 1",
+            "TOUCH 1 2 3",
+            "TOUCH abc 1",
+            "TOUCH 1 abc",
+            "TOUCH 65536 0",
+            "KNOB",
+            "KNOB 1",
+            "KNOB 0 1",
+            "KNOB 7 1",
+            "KNOB 1 2 3",
+            "KNOB x 1",
+            "KNOB 1 x",
+            "KNOB 255 1",
+            "SEL",
+            "SEL 1 2",
+            "SEL abc",
+            "SEL 128",
+            "SEL -129",
+            "PAD",
+            "PAD 16",
+            "PAD 255",
+            "PAD 0 0",
+            "PAD 0 128",
+            "PAD 0 127 1",
+            "PAD x",
+            "PAD -1",
+            "BACKLIGHT",
+            "BACKLIGHT 0",
+            "BACKLIGHT 6",
+            "BACKLIGHT 1 2",
+            "BACKLIGHT x",
+            "BTN",
+            "BTN UNKNOWN",
+            "BTN PLAY EXTRA",
+            "BTN PLAY STOP",
+            "SCREENSHOT",
+            "SCREENSHOT /etc/passwd",
+            "SCREENSHOT /tmp/../x.png",
+            "SCREENSHOT /tmp/nested/x.png",
+            "SCREENSHOT /tmp/x.jpg",
+            "SCREENSHOT /tmp/x.png extra",
+            "SCREENSHOT /mnt/x.png",
+        ];
+        for bad in bad_lines {
+            assert_eq!(parse_dev_ctl_line(bad), None);
+        }
+
+        assert_eq!(
+            parse_dev_ctl_line("TOUCH 0 479"),
+            Some(DevCtlCommand::Touch { x: 0, y: 479 })
+        );
+        assert_eq!(
+            parse_dev_ctl_line("KNOB 1 -32768"),
+            Some(DevCtlCommand::Knob {
+                col: 0,
+                delta: -32768,
+            })
+        );
+        assert_eq!(
+            parse_dev_ctl_line("SEL -128"),
+            Some(DevCtlCommand::Sel(-128))
+        );
+        assert_eq!(
+            parse_dev_ctl_line("PAD 15 127"),
+            Some(DevCtlCommand::Pad {
+                index: 15,
+                velocity: 127,
+            })
+        );
+        assert_eq!(
+            parse_dev_ctl_line("BACKLIGHT 5"),
+            Some(DevCtlCommand::Backlight(5))
+        );
+        assert_eq!(
+            parse_dev_ctl_line("SCREENSHOT /tmp/ok.png"),
+            Some(DevCtlCommand::Screenshot("/tmp/ok.png".to_owned()))
+        );
     }
 }
 

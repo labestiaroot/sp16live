@@ -991,8 +991,21 @@ mod tests {
         assert!(f1.is_ok());
         let Ok(out1) = f1 else { return };
         assert!(!out1.skipped_idle);
-        assert!(out1.pro_batch.is_some());
-        if let Some(pb) = out1.pro_batch {
+        assert!(out1.pro_batch.is_none());
+        assert!(out1.batch.is_none());
+
+        let hw_caps = Gles2Capabilities {
+            hardware_gles2_ready: true,
+            preferred_backend: ActiveRenderBackend::Gles2Etnaviv,
+            ..Gles2Capabilities::software_only()
+        };
+        let mut hw_runtime = Gles2Runtime::with_capabilities(hw_caps);
+        let hw_frame = hw_runtime.submit_pro_plan(&pro_plan);
+        assert!(hw_frame.is_ok());
+        let Ok(hw_out) = hw_frame else { return };
+        assert!(!hw_out.skipped_idle);
+        assert!(hw_out.pro_batch.is_some());
+        if let Some(pb) = hw_out.pro_batch {
             assert!(pb.glyph_quad_count >= 11);
             assert_eq!(pb.sdf_quad_count, 1);
             assert_eq!(pb.image_quad_count, 1);
