@@ -275,14 +275,17 @@ jobs:
           cd "${MESA_DEBS}"
           for pkg in \
             libgbm1:armhf libegl-mesa0:armhf libegl1:armhf libgles2:armhf \
-            libgl1-mesa-dri:armhf libdrm2:armhf libdrm-etnaviv1:armhf \
-            libglapi-mesa:armhf libexpat1:armhf libzstd1:armhf libelf1t64:armhf \
-            libwayland-server0:armhf libxcb1:armhf libxcb-dri3-0:armhf \
+            libgl1-mesa-dri:armhf mesa-libgallium:armhf libgldispatch0:armhf \
+            libdrm2:armhf libdrm-etnaviv1:armhf libglapi-mesa:armhf \
+            libexpat1:armhf libzstd1:armhf libelf1t64:armhf \
+            libwayland-server0:armhf libwayland-client0:armhf libffi8:armhf \
+            libxcb1:armhf libxcb-dri3-0:armhf \
             libxcb-present0:armhf libxcb-sync1:armhf libxshmfence1:armhf \
             libxcb-dri2-0:armhf libxcb-glx0:armhf libxcb-randr0:armhf \
             libxcb-shm0:armhf libxcb-xfixes0:armhf libx11-6:armhf \
             libx11-xcb1:armhf libxau6:armhf libxdmcp6:armhf \
             libsensors5:armhf zlib1g:armhf libtinfo6:armhf libz3-4:armhf \
+            libedit2:armhf libbsd0:armhf libmd0:armhf \
             libllvm17t64:armhf libllvm19:armhf libllvm20:armhf; do
             apt-get download "${pkg}" >/dev/null 2>&1 || true
           done
