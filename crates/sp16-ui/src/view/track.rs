@@ -21,7 +21,7 @@ use crate::view::{
     compact_sample_name, fx_descriptor_display_name, fx_param_labels, fx_slot_label,
     lfo_dest_label, PlanBuilder, TelemetrySnapshot, BODY_Y,
 };
-use crate::{ColorRgba8, RectI16, UiIcon, UiMsg, UiTextAlign, UiTextStyle, SCREEN_W};
+use crate::{ColorRgba8, RectI16, UiIcon, UiMsg, UiTextAlign, UiTextStyle, BODY_H, SCREEN_W};
 
 pub(crate) fn render_track_view_body(
     b: &mut PlanBuilder,
