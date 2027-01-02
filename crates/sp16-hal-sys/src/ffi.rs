@@ -30,6 +30,11 @@ pub(crate) struct Sp16HwAlsaRaw {
 }
 
 #[repr(C)]
+pub(crate) struct Sp16HwGles2Raw {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct Sp16Gc320Ctx {
     pub drm_fd: i32,
@@ -62,6 +67,19 @@ pub struct HwDirtyRect {
     pub y: u16,
     pub w: u16,
     pub h: u16,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub struct Gles2DrawRunC {
+    pub pipeline: u32,
+    pub first_vertex: u32,
+    pub vertex_count: u32,
+    pub scissor_x: i32,
+    pub scissor_y: i32,
+    pub scissor_w: i32,
+    pub scissor_h: i32,
+    pub has_scissor: u32,
 }
 
 extern "C" {
@@ -141,6 +159,31 @@ extern "C" {
     ) -> c_int;
     fn sp16_hw_display_fd(disp: *const Sp16HwDisplayRaw) -> i32;
     fn sp16_hw_display_close(disp: *mut Sp16HwDisplayRaw);
+
+    fn sp16_hw_gles2_open(
+        disp: *mut Sp16HwDisplayRaw,
+        width: u32,
+        height: u32,
+        atlas_alpha: *const u8,
+        atlas_w: u32,
+        atlas_h: u32,
+    ) -> *mut Sp16HwGles2Raw;
+    fn sp16_hw_gles2_present(
+        ctx: *mut Sp16HwGles2Raw,
+        vertices_xyuvrgba: *const f32,
+        vertex_count: u32,
+        runs: *const Gles2DrawRunC,
+        run_count: u32,
+        damage_rects_xywh: *const i32,
+        damage_count: u32,
+        vbo_slot: u32,
+    ) -> c_int;
+    fn sp16_hw_gles2_read_rgba8888(
+        ctx: *mut Sp16HwGles2Raw,
+        out_rgba: *mut u8,
+        byte_len: u32,
+    ) -> c_int;
+    fn sp16_hw_gles2_close(ctx: *mut Sp16HwGles2Raw);
 
     fn sp16_hw_panel_open(
         spidev_path: *const c_char,
@@ -618,12 +661,116 @@ impl HwDisplayHandle {
         // SAFETY: self.ptr is a live handle.
         unsafe { sp16_hw_display_fd(self.ptr.as_ptr()) }
     }
+
+    pub(crate) fn raw_ptr(&self) -> *mut Sp16HwDisplayRaw {
+        self.ptr.as_ptr()
+    }
 }
 
 impl Drop for HwDisplayHandle {
     fn drop(&mut self) {
         // SAFETY: self.ptr is uniquely owned and closed exactly once on Drop.
         unsafe { sp16_hw_display_close(self.ptr.as_ptr()) }
+    }
+}
+
+pub(crate) struct HwGles2Handle {
+    ptr: NonNull<Sp16HwGles2Raw>,
+}
+
+// SAFETY: HwGles2Handle uniquely owns the GLES2 presenter and its EGL/GBM/DRM
+// objects; all mutating operations require &mut self.
+unsafe impl Send for HwGles2Handle {}
+
+impl HwGles2Handle {
+    pub(crate) fn open(
+        display: &HwDisplayHandle,
+        width: u32,
+        height: u32,
+        atlas_alpha: &[u8],
+        atlas_w: u32,
+        atlas_h: u32,
+    ) -> Option<Self> {
+        if width == 0 || height == 0 || atlas_w == 0 || atlas_h == 0 {
+            return None;
+        }
+        let required = (atlas_w as usize).checked_mul(atlas_h as usize)?;
+        if atlas_alpha.len() < required {
+            return None;
+        }
+        // SAFETY: display owns a live DRM handle; atlas_alpha is readable for at
+        // least atlas_w * atlas_h bytes; the C side copies all data before return.
+        let raw = unsafe {
+            sp16_hw_gles2_open(
+                display.raw_ptr(),
+                width,
+                height,
+                atlas_alpha.as_ptr(),
+                atlas_w,
+                atlas_h,
+            )
+        };
+        NonNull::new(raw).map(|ptr| Self { ptr })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn present(
+        &mut self,
+        vertices_xyuvrgba: &[f32],
+        vertex_count: u32,
+        runs: &[Gles2DrawRunC],
+        run_count: u32,
+        damage_rects_xywh: &[i32],
+        damage_count: u32,
+        vbo_slot: u32,
+    ) -> c_int {
+        let vertices_ptr = if vertices_xyuvrgba.is_empty() {
+            ptr::null()
+        } else {
+            vertices_xyuvrgba.as_ptr()
+        };
+        let runs_ptr = if runs.is_empty() {
+            ptr::null()
+        } else {
+            runs.as_ptr()
+        };
+        let damage_ptr = if damage_rects_xywh.is_empty() {
+            ptr::null()
+        } else {
+            damage_rects_xywh.as_ptr()
+        };
+        // SAFETY: self.ptr is a live handle; optional pointers are NULL when the
+        // corresponding count is zero and valid for their counts otherwise.
+        unsafe {
+            sp16_hw_gles2_present(
+                self.ptr.as_ptr(),
+                vertices_ptr,
+                vertex_count,
+                runs_ptr,
+                run_count,
+                damage_ptr,
+                damage_count,
+                vbo_slot,
+            )
+        }
+    }
+
+    pub(crate) fn read_rgba8888(&mut self, out_rgba: &mut [u8], byte_len: u32) -> c_int {
+        let out_ptr = if out_rgba.is_empty() {
+            ptr::null_mut()
+        } else {
+            out_rgba.as_mut_ptr()
+        };
+        // SAFETY: self.ptr is a live handle; out_ptr is NULL or writable for
+        // byte_len bytes as validated by the safe wrapper before calling.
+        unsafe { sp16_hw_gles2_read_rgba8888(self.ptr.as_ptr(), out_ptr, byte_len) }
+    }
+}
+
+impl Drop for HwGles2Handle {
+    fn drop(&mut self) {
+        // SAFETY: self.ptr is uniquely owned and closed exactly once on Drop.
+        unsafe { sp16_hw_gles2_close(self.ptr.as_ptr()) }
     }
 }
 

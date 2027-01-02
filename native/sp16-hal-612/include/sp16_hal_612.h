@@ -320,6 +320,43 @@ sp16_hal_status_t sp16_hw_display_present_rgba8888_dirty(
     size_t rect_count);
 int32_t sp16_hw_display_fd(const sp16_hw_display_t *disp);
 void sp16_hw_display_close(sp16_hw_display_t *disp);
+typedef struct sp16_hw_gles2 sp16_hw_gles2_t;
+
+typedef struct sp16_gles2_draw_run {
+    uint32_t pipeline;
+    uint32_t first_vertex;
+    uint32_t vertex_count;
+    int32_t scissor_x;
+    int32_t scissor_y;
+    int32_t scissor_w;
+    int32_t scissor_h;
+    uint32_t has_scissor;
+} sp16_gles2_draw_run_t;
+
+sp16_hw_gles2_t *sp16_hw_gles2_open(
+    sp16_hw_display_t *disp,
+    uint32_t width,
+    uint32_t height,
+    const uint8_t *atlas_alpha,
+    uint32_t atlas_w,
+    uint32_t atlas_h);
+
+sp16_hal_status_t sp16_hw_gles2_present(
+    sp16_hw_gles2_t *ctx,
+    const float *vertices_xyuvrgba,
+    uint32_t vertex_count,
+    const sp16_gles2_draw_run_t *runs,
+    uint32_t run_count,
+    const int32_t *damage_rects_xywh,
+    uint32_t damage_count,
+    uint32_t vbo_slot);
+
+sp16_hal_status_t sp16_hw_gles2_read_rgba8888(
+    sp16_hw_gles2_t *ctx,
+    uint8_t *out_rgba,
+    uint32_t byte_len);
+
+void sp16_hw_gles2_close(sp16_hw_gles2_t *ctx);
 
 /* 2. Front Panel SPI (/dev/spidev0.1) + XREADY2 GPIO_V2 (resolved by line name / chip label). */
 sp16_hw_panel_t *sp16_hw_panel_open(

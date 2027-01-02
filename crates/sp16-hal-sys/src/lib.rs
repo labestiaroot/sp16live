@@ -3,6 +3,8 @@
 
 mod ffi;
 
+use core::marker::PhantomData;
+
 const MAX_STACK_PATH_LEN: usize = 511;
 const MAX_STACK_TOKEN_LEN: usize = 127;
 
@@ -407,6 +409,8 @@ pub const HW_DISPLAY_WIDTH: usize = 800;
 pub const HW_DISPLAY_HEIGHT: usize = 480;
 /// Expected RGBA8888 frame size in bytes (`800 * 480 * 4`).
 pub const HW_DISPLAY_RGBA_BYTES: usize = HW_DISPLAY_WIDTH * HW_DISPLAY_HEIGHT * 4;
+/// Triple-buffered streaming VBO ring slot count for the GLES2 presenter.
+pub const GLES2_VBO_SLOTS: u32 = 3;
 /// Maximum dirty rectangles tracked per double-buffered `HwDisplay::present_rgba8888_dirty` call.
 pub const HW_MAX_DIRTY_RECTS: usize = 32;
 /// TDM256 channel count on `hw:ak4458audio,0`.
@@ -418,7 +422,7 @@ pub const HW_ALSA_CAPTURE_LINEIN: u32 = 0;
 /// Capture stream selector for `HwAlsa::forward_capture`: `hw:ak4452audio,1c` (Prophet-6 Return).
 pub const HW_ALSA_CAPTURE_P6_RETURN: u32 = 1;
 
-pub use ffi::HwDirtyRect;
+pub use ffi::{Gles2DrawRunC, HwDirtyRect};
 
 fn validate_optional_path<const N: usize>(
     opt: Option<&str>,
@@ -444,6 +448,110 @@ fn validate_optional_path<const N: usize>(
 /// Live Mainline Linux 6.12 display handle (`DRM/KMS` dumb-buffer with `/dev/fb0` fallback).
 pub struct HwDisplay {
     inner: ffi::HwDisplayHandle,
+}
+
+/// Live Mesa `etnaviv` + `kmsro` GBM/EGL/GLES 2.0 presenter borrowing an open
+/// [`HwDisplay`]'s DRM master fd, connector, CRTC, and mode.
+pub struct HwGles2Presenter<'a> {
+    inner: ffi::HwGles2Handle,
+    _display: PhantomData<&'a HwDisplay>,
+}
+
+impl<'a> HwGles2Presenter<'a> {
+    /// Open a `width x height` GBM/EGL/GLES 2.0 presenter reusing `display`
+    /// and upload `atlas_alpha` (`atlas_w x atlas_h` 8-bit alpha) as `GL_ALPHA`.
+    pub fn open(
+        display: &'a HwDisplay,
+        width: u32,
+        height: u32,
+        atlas_alpha: &[u8],
+        atlas_w: u32,
+        atlas_h: u32,
+    ) -> Result<Self, HalStatus> {
+        if width == 0
+            || height == 0
+            || atlas_w == 0
+            || atlas_h == 0
+            || width > i32::MAX as u32
+            || height > i32::MAX as u32
+            || atlas_w > i32::MAX as u32
+            || atlas_h > i32::MAX as u32
+        {
+            return Err(HalStatus::InvalidArg);
+        }
+        let Some(required_atlas) = (atlas_w as usize).checked_mul(atlas_h as usize) else {
+            return Err(HalStatus::InvalidArg);
+        };
+        if atlas_alpha.len() < required_atlas {
+            return Err(HalStatus::InvalidArg);
+        }
+        let Some(pixel_bytes) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+        else {
+            return Err(HalStatus::InvalidArg);
+        };
+        if u32::try_from(pixel_bytes).is_err() {
+            return Err(HalStatus::InvalidArg);
+        }
+        ffi::HwGles2Handle::open(&display.inner, width, height, atlas_alpha, atlas_w, atlas_h)
+            .map(|inner| Self {
+                inner,
+                _display: PhantomData,
+            })
+            .ok_or(HalStatus::SysError)
+    }
+
+    /// Draw `vertices_xyuvrgba` (8 floats per vertex: `x,y,u,v,r,g,b,a`) using
+    /// the supplied draw runs, optional damage rects (`x,y,w,h` quads), and
+    /// rotating VBO slot `0..GLES2_VBO_SLOTS`, then flip the front buffer.
+    pub fn present(
+        &mut self,
+        vertices_xyuvrgba: &[f32],
+        runs: &[Gles2DrawRunC],
+        damage_rects_xywh: &[i32],
+        vbo_slot: u32,
+    ) -> Result<(), HalStatus> {
+        if vbo_slot >= GLES2_VBO_SLOTS {
+            return Err(HalStatus::InvalidArg);
+        }
+        if vertices_xyuvrgba.len() % 8 != 0 || damage_rects_xywh.len() % 4 != 0 {
+            return Err(HalStatus::InvalidArg);
+        }
+        let Ok(vertex_count) = u32::try_from(vertices_xyuvrgba.len() / 8) else {
+            return Err(HalStatus::InvalidArg);
+        };
+        let Ok(run_count) = u32::try_from(runs.len()) else {
+            return Err(HalStatus::InvalidArg);
+        };
+        let Ok(damage_count) = u32::try_from(damage_rects_xywh.len() / 4) else {
+            return Err(HalStatus::InvalidArg);
+        };
+        HalStatus::from_raw(self.inner.present(
+            vertices_xyuvrgba,
+            vertex_count,
+            runs,
+            run_count,
+            damage_rects_xywh,
+            damage_count,
+            vbo_slot,
+        ))
+        .into_result()
+    }
+
+    /// Read the current RGBA8888 framebuffer and flip it to top-down row order.
+    pub fn read_rgba8888(&mut self, out_rgba: &mut [u8]) -> Result<(), HalStatus> {
+        let Ok(byte_len) = u32::try_from(out_rgba.len()) else {
+            return Err(HalStatus::InvalidArg);
+        };
+        HalStatus::from_raw(self.inner.read_rgba8888(out_rgba, byte_len)).into_result()
+    }
+
+    /// Explicitly close the EGL/GBM presenter and release DRM framebuffer IDs.
+    #[inline]
+    pub fn close(self) {
+        drop(self);
+    }
 }
 
 impl HwDisplay {
