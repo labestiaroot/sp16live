@@ -2014,9 +2014,8 @@ fn c39_open_bpm_and_scale_popup_clear_fx_presets() {
 fn bm04_home_dual_split_focus_and_selector_routing() {
     let mut model = AppModel::new();
     let mut ui = UiState::new();
-    let build_pro_render_plan = |model: &AppModel, ui: &UiState| -> RenderPlan {
-        render_plan(model, ui)
-    };
+    let build_pro_render_plan =
+        |model: &AppModel, ui: &UiState| -> RenderPlan { render_plan(model, ui) };
 
     // 1) Switch Home into DualSplit; default focus is the Tracks pane.
     let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Home));

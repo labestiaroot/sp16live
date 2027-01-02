@@ -13536,9 +13536,8 @@ mod pr33_regression_tests {
         assert_eq!(finite.lfo_phase_pct, 25);
         assert_eq!(finite.comp_gr_pct, 24);
 
-        let key = |rt: &RtTelemetry| {
-            QuantizedTelemetryKey::from_state(true, rt, false, 0.0, 0, true)
-        };
+        let key =
+            |rt: &RtTelemetry| QuantizedTelemetryKey::from_state(true, rt, false, 0.0, 0, true);
         assert!(key(&RtTelemetry::default()).vu_all_zero());
         rt.master_vu.peak_r = 0.5;
         assert!(!key(&rt).vu_all_zero());
