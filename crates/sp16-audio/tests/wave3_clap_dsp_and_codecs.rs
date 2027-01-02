@@ -969,7 +969,7 @@ fn wave3_64_slices_lfo_modmatrix_arranger_note_off_and_live_sampler() -> Result<
     {
         let _rt_guard = rt_audit::RtScopeGuard::enter();
         for _ in 0..80 {
-            let out = engine.process_block();
+            let out = engine.process_block_with_elapsed_us(300.0);
             assert_slice_clean(&out.main_l);
             let eval = engine.last_mod_eval(r0, t0);
             mod_min = mod_min.min(eval.cutoff);
