@@ -319,7 +319,7 @@ fn render_dual_split_panes(
                 if badge_active { BG_CANVAS } else { TEXT_MUTED },
             );
 
-            let show_play = !staged && !rack.mute && snap.playing;
+            let show_play = has_content && !staged && !rack.mute && snap.playing;
             if staged {
                 let stg = RectI16::new(x + 50, y + 4, 36, 15);
                 b.fill_rounded(stg, 2, SURFACE_3);
