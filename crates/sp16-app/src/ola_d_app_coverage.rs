@@ -1700,7 +1700,7 @@ fn ola_d_app_wav_kit_storage_roots_and_safe_join_coverage() {
     use crate::wav_kit::USB_STORAGE_CANDIDATE_ROOTS;
 
     assert!(USB_STORAGE_CANDIDATE_ROOTS.contains(&"/mnt/sp16"));
-    assert!(USB_STORAGE_CANDIDATE_ROOTS.contains(&"/mnt/emmc"));
+    assert!(!USB_STORAGE_CANDIDATE_ROOTS.contains(&"/mnt/emmc"));
     assert!(USB_STORAGE_CANDIDATE_ROOTS.contains(&"/mnt/usb"));
     assert!(USB_STORAGE_CANDIDATE_ROOTS.contains(&"/media/usb"));
     assert!(USB_STORAGE_CANDIDATE_ROOTS.contains(&"/run/media"));

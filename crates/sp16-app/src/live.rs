@@ -59,7 +59,7 @@ use sp16_audio::{
     Prophet6Owner as AudioProphet6Owner, Prophet6PingReport, RetiredObject, RtCommand, RtRing,
     RtTelemetry, RtThreadConfig, RtThreadRole, SampleBuffer, SliceRegion,
     StretchMode as AudioStretchMode, TrackAudioConfig, BPM_ANALYSIS_RING_CHUNKS,
-    BPM_BLOCK_DOWNSAMPLED_SAMPLES, MAX_SAMPLE_SLOTS, TDM_CHANNELS,
+    BPM_BLOCK_DOWNSAMPLED_SAMPLES, TDM_CHANNELS,
 };
 use sp16_core::panel::{
     ButtonEdge, ButtonEdgeTracker, EncoderDeltaTracker, PadEvent, PadVelocityTracker,
@@ -211,8 +211,9 @@ const GESTURE_HOLD_MS: u64 = 300;
 const GESTURE_DOUBLE_TAP_MS: u64 = 280;
 const GESTURE_LONG_PRESS_MS: u64 = 600;
 
-// Preview sample slot reserved at top of `SampleBank` (`MAX_SAMPLE_SLOTS - 1`, slot 255).
-const PREVIEW_SAMPLE_SLOT: u16 = (MAX_SAMPLE_SLOTS - 1) as u16;
+// Dedicated preview sample slot at the top of `SampleBank` (slot 256), separate from the
+// 16 Racks x 16 Tracks (`0..=255`) so SampleBrowser audition never overwrites Rack 16 Track 16.
+const PREVIEW_SAMPLE_SLOT: u16 = 256;
 
 /// Runtime configuration parsed from CLI flags or environment defaults.
 #[derive(Clone, Eq, PartialEq, Debug)]
@@ -4473,6 +4474,8 @@ fn save_capture_png(capture_dir: &Path, filename: &str, rgba: &[u8]) -> Result<P
 const DEV_CTL_CMD_PATH: &str = "/run/sp16-ctl.cmd";
 const DEV_CTL_ACK_PATH: &str = "/run/sp16-ctl.ack";
 const DEV_CTL_DEFAULT_PAD_VELOCITY: u8 = 100;
+/// Hard ceiling for the optional `SP16_DEV_CTL` command file (`64 KiB`).
+const DEV_CTL_MAX_CMD_BYTES: u64 = 64 * 1024;
 
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 enum DevCtlButton {
@@ -4736,6 +4739,41 @@ fn dispatch_dev_ctl_command(
         },
     }
     effects
+}
+
+/// Reads the opt-in `SP16_DEV_CTL` command file safely:
+/// - on Unix opens with `O_NOFOLLOW | O_NONBLOCK` (symlinks fail, FIFOs never block);
+/// - rejects anything that is not a regular file (`S_ISREG`);
+/// - rejects oversized files and reads at most `DEV_CTL_MAX_CMD_BYTES` via `Read::take`.
+fn read_dev_ctl_cmd_bounded(path: &Path) -> Result<String, String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(O_NOFOLLOW_FLAG | O_NONBLOCK_LINUX);
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("failed to open dev ctl command {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat dev ctl command {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "dev ctl command {} is not a regular file",
+            path.display()
+        ));
+    }
+    if meta.len() > DEV_CTL_MAX_CMD_BYTES {
+        return Err(format!(
+            "dev ctl command {} exceeds {} byte limit",
+            path.display(),
+            DEV_CTL_MAX_CMD_BYTES
+        ));
+    }
+    let mut content = String::new();
+    file.take(DEV_CTL_MAX_CMD_BYTES)
+        .read_to_string(&mut content)
+        .map_err(|e| format!("failed to read dev ctl command {}: {e}", path.display()))?;
+    Ok(content)
 }
 
 fn write_dev_ctl_png_atomic(path_str: &str, png_bytes: &[u8]) -> Result<(), String> {
@@ -7036,7 +7074,7 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
             if dev_ctl_enabled {
                 let cmd_path = Path::new(&dev_ctl_cmd_path);
                 if cmd_path.exists() {
-                    match fs::read_to_string(cmd_path) {
+                    match read_dev_ctl_cmd_bounded(cmd_path) {
                         Ok(content) => {
                             let _ = fs::remove_file(cmd_path);
                             let mut ok_count = 0usize;
