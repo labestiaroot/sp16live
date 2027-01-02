@@ -2009,3 +2009,75 @@ fn c39_open_bpm_and_scale_popup_clear_fx_presets() {
     assert!(ui.scale_popup_open);
     assert!(!ui.fx_presets_open);
 }
+
+#[test]
+fn bm04_home_dual_split_focus_and_selector_routing() {
+    let mut model = AppModel::new();
+    let mut ui = UiState::new();
+    let build_pro_render_plan = |model: &AppModel, ui: &UiState| -> RenderPlan {
+        render_plan(model, ui)
+    };
+
+    // 1) Switch Home into DualSplit; default focus is the Tracks pane.
+    let _ = update_ui(&mut model, &mut ui, UiMsg::NavScreen(ScreenId::Home));
+    let _ = update_ui(
+        &mut model,
+        &mut ui,
+        UiMsg::SetHomeViewMode(HomeViewMode::DualSplit),
+    );
+    assert_eq!(model.active_screen(), ScreenId::Home);
+    assert_eq!(ui.home_mode, HomeViewMode::DualSplit);
+    assert!(!model.rack_layer_view());
+    assert_eq!(model.focus().focused_rack, RackId::ZERO);
+    assert_eq!(model.focus().selected_track, TrackId::ZERO);
+
+    // 2) Toggle HomePanelFocus via UiMsg::ToggleRackLayerView ...
+    let _ = update_ui(&mut model, &mut ui, UiMsg::ToggleRackLayerView);
+    assert_eq!(ui.home_mode, HomeViewMode::DualSplit);
+    assert!(model.rack_layer_view());
+
+    // ... and via touch coordinates on the Tracks pane vs the Racks pane.
+    let tracks_pt = TouchPoint::new_clamped(454, 360);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(tracks_pt));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::TouchUp(tracks_pt));
+    assert_eq!(ui.home_mode, HomeViewMode::DualSplit);
+    assert!(!model.rack_layer_view());
+    assert_eq!(model.focus().selected_track, TrackId::ZERO);
+
+    let racks_pt = TouchPoint::new_clamped(250, 350);
+    let _ = update_ui(&mut model, &mut ui, UiMsg::TouchDown(racks_pt));
+    let _ = update_ui(&mut model, &mut ui, UiMsg::TouchUp(racks_pt));
+    assert_eq!(ui.home_mode, HomeViewMode::DualSplit);
+    assert!(model.rack_layer_view());
+    assert_eq!(model.focus().focused_rack, RackId::from_const(2));
+
+    // 3) Rotate the Selector knob in Racks focus: focused_rack moves, track stays.
+    let rack_before = model.focus().focused_rack;
+    let track_before = model.focus().selected_track;
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SelectorStep(2));
+    assert_eq!(model.focus().focused_rack, RackId::from_const(4));
+    assert_ne!(model.focus().focused_rack, rack_before);
+    assert_eq!(model.focus().selected_track, track_before);
+
+    // Switch to Tracks focus via ToggleRackLayerView and rotate the Selector knob:
+    // selected_track moves while focused_rack stays unchanged.
+    let _ = update_ui(&mut model, &mut ui, UiMsg::ToggleRackLayerView);
+    assert_eq!(ui.home_mode, HomeViewMode::DualSplit);
+    assert!(!model.rack_layer_view());
+
+    let rack_before = model.focus().focused_rack;
+    let track_before = model.focus().selected_track;
+    let _ = update_ui(&mut model, &mut ui, UiMsg::SelectorStep(3));
+    assert_eq!(model.focus().selected_track, TrackId::from_const(3));
+    assert_ne!(model.focus().selected_track, track_before);
+    assert_eq!(model.focus().focused_rack, rack_before);
+
+    // 4) Render both focus states and verify non-empty commands.
+    let tracks_plan = build_pro_render_plan(&model, &ui);
+    assert!(!tracks_plan.commands.is_empty());
+
+    let _ = update_ui(&mut model, &mut ui, UiMsg::ToggleRackLayerView);
+    assert!(model.rack_layer_view());
+    let racks_plan = build_pro_render_plan(&model, &ui);
+    assert!(!racks_plan.commands.is_empty());
+}

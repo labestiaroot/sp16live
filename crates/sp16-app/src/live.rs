@@ -13509,6 +13509,82 @@ mod pr33_regression_tests {
         assert!(panel_shutdown.load(Ordering::Acquire));
         assert!(!standby_ack.load(Ordering::Acquire));
     }
+
+    #[test]
+    fn bm03_quantized_telemetry_and_overlay_guards() {
+        let mut rt = RtTelemetry::default();
+        let mut model = AppModel::new();
+        let mut aggregator = TelemetryAggregator::default();
+        assert!(aggregator.peak_holds_all_zero());
+        rt.master_vu.peak_l = 0.5;
+        let _ = aggregator.build(&rt, &model);
+        assert!(!aggregator.peak_holds_all_zero());
+
+        rt.master_vu.peak_l = 0.0;
+        rt.dsp_load_pct = 42.5;
+        rt.detected_input_bpm = Some(124.5);
+        rt.focused_fx_visual.lfo_phase = 0.25;
+        rt.focused_fx_visual.comp_gr_db = 6.0;
+        rt.global_tick = 3 * SEQ_STEP_TICKS;
+        let finite = QuantizedTelemetryKey::from_state(true, &rt, true, 51.25, 384, true);
+        assert!(finite.seen_rt_tel);
+        assert_eq!(finite.playhead_abs_step, 3);
+        assert_eq!(finite.dsp_load_pct, 42);
+        assert_eq!(finite.temp_tenths_c, 513);
+        assert_eq!(finite.ram_used_mib, 384);
+        assert_eq!(finite.detected_input_bpm_x10, 1_245);
+        assert_eq!(finite.lfo_phase_pct, 25);
+        assert_eq!(finite.comp_gr_pct, 24);
+
+        let key = |rt: &RtTelemetry| {
+            QuantizedTelemetryKey::from_state(true, rt, false, 0.0, 0, true)
+        };
+        assert!(key(&RtTelemetry::default()).vu_all_zero());
+        rt.master_vu.peak_r = 0.5;
+        assert!(!key(&rt).vu_all_zero());
+        rt.master_vu.peak_r = 0.0;
+        rt.rack_vu[0].peak_l = 0.25;
+        assert!(!key(&rt).vu_all_zero());
+        rt.rack_vu[0].peak_l = 0.0;
+        rt.active_rack_track_vu[0].peak_r = 0.75;
+        assert!(!key(&rt).vu_all_zero());
+        rt.active_rack_track_vu[0].peak_r = 0.0;
+
+        rt.dsp_load_pct = f32::NAN;
+        rt.detected_input_bpm = Some(f32::INFINITY);
+        rt.focused_fx_visual.lfo_phase = f32::NAN;
+        rt.focused_fx_visual.comp_gr_db = f32::INFINITY;
+        let non_finite =
+            QuantizedTelemetryKey::from_state(false, &rt, false, f32::INFINITY, 0, false);
+        assert!(!non_finite.seen_rt_tel);
+        assert_eq!(non_finite.playhead_abs_step, 0);
+        assert_eq!(non_finite.dsp_load_pct, 0);
+        assert_eq!(non_finite.temp_tenths_c, 0);
+        assert_eq!(non_finite.detected_input_bpm_x10, 0);
+        assert_eq!(non_finite.lfo_phase_pct, 0);
+        assert_eq!(non_finite.comp_gr_pct, 0);
+        assert!(non_finite.vu_all_zero());
+
+        let mut ui = UiState::new();
+        assert!(!ui_has_active_overlay(&ui));
+        assert!(!ui.any_modal_open(&model.snapshot()));
+        ui.toast_message = Some("BM03".to_owned());
+        assert!(ui_has_active_overlay(&ui));
+        ui.toast_message = None;
+
+        // Model-owned sheets use the snapshot-aware modal guard rather than UiState-only state.
+        model.dispatch(Command::OpenContextSheet);
+        assert!(model.context_sheet().open);
+        assert!(ui.any_modal_open(&model.snapshot()));
+        model.dispatch(Command::CloseContextSheet);
+        model.dispatch(Command::OpenFxPicker(FxSlotTarget::default()));
+        assert!(model.fx_picker().open);
+        assert!(ui.any_modal_open(&model.snapshot()));
+        model.dispatch(Command::CloseFxPicker);
+        model.dispatch(Command::OpenPowerSheet);
+        assert!(model.power_sheet().visible);
+        assert!(ui.any_modal_open(&model.snapshot()));
+    }
 }
 
 #[cfg(test)]
