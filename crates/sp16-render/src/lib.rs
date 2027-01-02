@@ -994,7 +994,12 @@ mod tests {
         assert!(out1.pro_batch.is_none());
         assert!(out1.batch.is_none());
 
-        let mut hw_runtime = Gles2Runtime::new();
+        let hw_caps = Gles2Capabilities {
+            hardware_gles2_ready: true,
+            preferred_backend: ActiveRenderBackend::Gles2Etnaviv,
+            ..Gles2Capabilities::software_only()
+        };
+        let mut hw_runtime = Gles2Runtime::with_capabilities(hw_caps);
         let hw_frame = hw_runtime.submit_pro_plan(&pro_plan);
         assert!(hw_frame.is_ok());
         let Ok(hw_out) = hw_frame else { return };
