@@ -59,7 +59,7 @@ use sp16_audio::{
     Prophet6Owner as AudioProphet6Owner, Prophet6PingReport, RetiredObject, RtCommand, RtRing,
     RtTelemetry, RtThreadConfig, RtThreadRole, SampleBuffer, SliceRegion,
     StretchMode as AudioStretchMode, TrackAudioConfig, BPM_ANALYSIS_RING_CHUNKS,
-    BPM_BLOCK_DOWNSAMPLED_SAMPLES, TDM_CHANNELS,
+    BPM_BLOCK_DOWNSAMPLED_SAMPLES, MAX_SAMPLE_SLOTS, TDM_CHANNELS,
 };
 use sp16_core::panel::{
     ButtonEdge, ButtonEdgeTracker, EncoderDeltaTracker, PadEvent, PadVelocityTracker,
@@ -211,8 +211,8 @@ const GESTURE_HOLD_MS: u64 = 300;
 const GESTURE_DOUBLE_TAP_MS: u64 = 280;
 const GESTURE_LONG_PRESS_MS: u64 = 600;
 
-// Preview sample slot reserved at top of `SampleBank` (slot 511).
-const PREVIEW_SAMPLE_SLOT: u16 = 511;
+// Preview sample slot reserved at top of `SampleBank` (`MAX_SAMPLE_SLOTS - 1`, slot 255).
+const PREVIEW_SAMPLE_SLOT: u16 = (MAX_SAMPLE_SLOTS - 1) as u16;
 
 /// Runtime configuration parsed from CLI flags or environment defaults.
 #[derive(Clone, Eq, PartialEq, Debug)]
@@ -7057,6 +7057,18 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                                     other => {
                                         model_dirty = true;
                                         visual_dirty = true;
+                                        let browser_target_before = model.sample_browser().target;
+                                        let selected_entry_before = model
+                                            .sample_browser()
+                                            .selected_entry()
+                                            .map(|entry| entry.id.clone());
+                                        let track_sample_before = model
+                                            .track(
+                                                browser_target_before.rack,
+                                                browser_target_before.track,
+                                            )
+                                            .sample_id
+                                            .clone();
                                         for fx in dispatch_dev_ctl_command(
                                             other,
                                             &mut model,
@@ -7078,6 +7090,35 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                                                 &mut clap_quarantine_ledger,
                                                 &mut pending_exit_target,
                                                 headless,
+                                            );
+                                        }
+                                        let browser_load_happened = {
+                                            let browser = model.sample_browser();
+                                            let target = browser.target;
+                                            target == browser_target_before
+                                                && browser
+                                                    .selected_entry()
+                                                    .filter(|entry| !entry.is_dir)
+                                                    .is_some_and(|entry| {
+                                                        selected_entry_before.as_deref()
+                                                            == Some(entry.id.as_str())
+                                                            && track_sample_before.as_deref()
+                                                                != Some(entry.id.as_str())
+                                                            && model
+                                                                .track(target.rack, target.track)
+                                                                .sample_id
+                                                                .as_deref()
+                                                                == Some(entry.id.as_str())
+                                                    })
+                                        };
+                                        if browser_load_happened {
+                                            load_browser_selection_into_audio(
+                                                &opts.data_dir,
+                                                &mut model,
+                                                &budget,
+                                                &audio_ctrl,
+                                                &mut disk_streamers,
+                                                false,
                                             );
                                         }
                                         ok_count = ok_count.saturating_add(1);
@@ -7684,7 +7725,9 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
 
             // Pace Core 0 UI loop:
             // - Headless: ~60 Hz (`16 ms`) so bounded headless capture/verification finishes swiftly.
-            // - Live active/playing/animating: ~30 Hz (`33 ms`) with `< 1 ms` wake on Core 2 input.
+            // - Live playing or `Gles2Etnaviv` active: `8 ms` (`~125 Hz` cap) so GLES2 is not capped
+            //   to ~20 fps, with `< 1 ms` wake on Core 2 input.
+            // - Live active/animating (software): ~30 Hz (`33 ms`) with `< 1 ms` wake on Core 2 input.
             // - Live idle (stopped, zero active racks/voices, zero VU/peak holds, no overlay,
             //   `!visual_dirty`): `100 ms` (`10 Hz`) with `< 1 ms` wake on Core 2 input via
             //   `ui_rx.recv_timeout(...)`.
@@ -7698,7 +7741,14 @@ pub fn run_live(opts: &LiveOptions) -> Result<LiveRunSummary, String> {
                     && telemetry_key.vu_all_zero()
                     && !ui_has_active_overlay(&ui_state)
                     && !visual_dirty;
-                let sleep_ms = if is_idle { 100 } else { 33 };
+                let gles2_active = runtime.active_backend() == ActiveRenderBackend::Gles2Etnaviv;
+                let sleep_ms = if model.is_playing() || gles2_active {
+                    8
+                } else if is_idle {
+                    100
+                } else {
+                    33
+                };
                 match ui_rx.recv_timeout(Duration::from_millis(sleep_ms)) {
                     Ok(ev) => {
                         pending_event = Some(ev);
