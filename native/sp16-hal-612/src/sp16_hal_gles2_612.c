@@ -409,7 +409,10 @@ sp16_hal_status_t sp16_hw_gles2_present(
         runs == NULL || run_count == 0u) return SP16_HAL_ERR_INVALID_ARG;
     if (damage_count > 0u && damage_rects_xywh == NULL) return SP16_HAL_ERR_INVALID_ARG;
     ctx->gl.viewport(0, 0, (GLsizei)ctx->width, (GLsizei)ctx->height);
-    ctx->gl.clear_color(0.0f, 0.0f, 0.0f, 1.0f); ctx->gl.clear(SP16_GL_COLOR_BUFFER_BIT);
+    if (damage_count == 0u) {
+        ctx->gl.clear_color(0.0f, 0.0f, 0.0f, 1.0f);
+        ctx->gl.clear(SP16_GL_COLOR_BUFFER_BIT);
+    }
     ctx->gl.bind_buffer(SP16_GL_ARRAY_BUFFER, ctx->vbos[vbo_slot % 3u]);
     ctx->gl.buffer_data(SP16_GL_ARRAY_BUFFER,
         (GLsizeiptr)((size_t)vertex_count * 8u * sizeof(float)),

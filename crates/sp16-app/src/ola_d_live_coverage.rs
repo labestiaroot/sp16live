@@ -4433,3 +4433,102 @@ fn wave_edit_validation_silence_and_audio_control_retirement_branches() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn inv23_read_dev_ctl_cmd_bounded_valid_missing_oversized_directory_and_symlink() {
+    let base = tmp_dir("inv23_dev_ctl_bounded");
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::create_dir_all(&base);
+
+    // Valid small regular file read.
+    let small = base.join("small.cmd");
+    let small_body = "NAV MIXER\nTOUCH 10 20\n";
+    assert!(std::fs::write(&small, small_body).is_ok());
+    assert_eq!(read_dev_ctl_cmd_bounded(&small), Ok(small_body.to_owned()));
+
+    // Exact 64 KiB ceiling is accepted (strict `>` rejection only).
+    let exact = base.join("exact.cmd");
+    let exact_body = "A".repeat(DEV_CTL_MAX_CMD_BYTES as usize);
+    assert!(std::fs::write(&exact, &exact_body).is_ok());
+    assert_eq!(read_dev_ctl_cmd_bounded(&exact), Ok(exact_body));
+
+    // Missing file returns an open error.
+    let missing = base.join("missing.cmd");
+    let missing_err = read_dev_ctl_cmd_bounded(&missing);
+    assert!(missing_err.is_err());
+    if let Err(msg) = missing_err {
+        assert!(msg.contains("failed to open dev ctl command"));
+    }
+
+    // Oversized file (> 64 KiB) is rejected before reading.
+    let oversized = base.join("oversized.cmd");
+    let oversized_body = vec![b'A'; DEV_CTL_MAX_CMD_BYTES as usize + 1];
+    assert!(std::fs::write(&oversized, &oversized_body).is_ok());
+    let oversized_err = read_dev_ctl_cmd_bounded(&oversized);
+    assert!(oversized_err.is_err());
+    if let Err(msg) = oversized_err {
+        assert!(msg.contains("exceeds"));
+        assert!(msg.contains(&DEV_CTL_MAX_CMD_BYTES.to_string()));
+    }
+
+    // Directory is not a regular file.
+    let directory = base.join("cmd_dir");
+    assert!(std::fs::create_dir_all(&directory).is_ok());
+    let directory_err = read_dev_ctl_cmd_bounded(&directory);
+    assert!(directory_err.is_err());
+    if let Err(msg) = directory_err {
+        assert!(msg.contains("not a regular file"));
+    }
+
+    // Invalid UTF-8 in a regular file surfaces as a read error.
+    let invalid_utf8 = base.join("invalid_utf8.cmd");
+    assert!(std::fs::write(&invalid_utf8, [0xFFu8, 0xFE, 0xFD]).is_ok());
+    let invalid_err = read_dev_ctl_cmd_bounded(&invalid_utf8);
+    assert!(invalid_err.is_err());
+    if let Err(msg) = invalid_err {
+        assert!(msg.contains("failed to read dev ctl command"));
+    }
+
+    // Unix O_NOFOLLOW rejects a symlink to a regular command file.
+    #[cfg(unix)]
+    {
+        let symlink = base.join("symlink.cmd");
+        assert!(std::os::unix::fs::symlink(&small, &symlink).is_ok());
+        let symlink_err = read_dev_ctl_cmd_bounded(&symlink);
+        assert!(symlink_err.is_err());
+        if let Err(msg) = symlink_err {
+            assert!(msg.contains("failed to open dev ctl command"));
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn inv23_preview_sample_slot_256_is_dedicated_and_does_not_collide_with_rack16_track16() {
+    assert_eq!(PREVIEW_SAMPLE_SLOT, 256);
+    assert_eq!(sp16_audio::MAX_SAMPLE_SLOTS, 257);
+    assert_eq!(
+        usize::from(PREVIEW_SAMPLE_SLOT),
+        sp16_audio::MAX_SAMPLE_SLOTS - 1
+    );
+
+    let rack16 = RackId::from_const(15);
+    let track16 = TrackId::from_const(15);
+    let rack16_track16_slot = (rack16.index() * TRACK_COUNT + track16.index()) as u16;
+    assert_eq!(rack16_track16_slot, 255);
+    assert_ne!(rack16_track16_slot, PREVIEW_SAMPLE_SLOT);
+    assert!(usize::from(rack16_track16_slot) < sp16_audio::MAX_SAMPLE_SLOTS);
+    assert!(usize::from(PREVIEW_SAMPLE_SLOT) < sp16_audio::MAX_SAMPLE_SLOTS);
+
+    let mut bank = sp16_audio::SampleBank::new();
+    let track_sample = sp16_audio::SampleBuffer::from_mono(&[0.5; 4]);
+    let preview_sample = sp16_audio::SampleBuffer::from_mono(&[0.25; 2]);
+    assert!(bank.insert(rack16_track16_slot, track_sample));
+    assert!(bank.insert(PREVIEW_SAMPLE_SLOT, preview_sample));
+    assert_eq!(bank.get(rack16_track16_slot).map(|s| s.len()), Some(4));
+    assert_eq!(bank.get(PREVIEW_SAMPLE_SLOT).map(|s| s.len()), Some(2));
+    assert!(bank.get(255).is_some());
+    assert!(bank.get(256).is_some());
+    assert!(bank.get(257).is_none());
+}

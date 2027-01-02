@@ -60,7 +60,13 @@ fn render_modal_chrome(b: &mut PlanBuilder, modal: RectI16, title: &str, subtitl
     b.add_target(close_rect, UiMsg::CloseExtraPopups);
 }
 
-fn render_option_row(b: &mut PlanBuilder, rect: RectI16, label: &str, selected: bool) {
+fn render_option_row(
+    b: &mut PlanBuilder,
+    rect: RectI16,
+    label: &str,
+    selected: bool,
+    action: Option<UiMsg>,
+) {
     let bg = if selected { SURFACE_3 } else { SURFACE_2 };
     let fg = if selected {
         TEXT_PRIMARY
@@ -81,6 +87,9 @@ fn render_option_row(b: &mut PlanBuilder, rect: RectI16, label: &str, selected: 
         UiTextAlign::Center,
         fg,
     );
+    if let Some(action) = action {
+        b.add_target(rect, action);
+    }
 }
 
 pub(crate) fn render_extra_popups(b: &mut PlanBuilder, ui: &UiState) {
@@ -119,7 +128,7 @@ fn render_pitch_range_popup(b: &mut PlanBuilder, ui: &UiState) {
         let col = (i % 3) as i16;
         let row = (i / 3) as i16;
         let rect = RectI16::new(modal.x + 16 + col * 112, modal.y + 60 + row * 56, 100, 44);
-        render_option_row(b, rect, label, ui.pitch_range_popup.semitones == *val);
+        render_option_row(b, rect, label, ui.pitch_range_popup.semitones == *val, None);
     }
 }
 
@@ -142,7 +151,13 @@ fn render_input_sources_popup(b: &mut PlanBuilder, ui: &UiState) {
         let col = (i % 2) as i16;
         let row = (i / 2) as i16;
         let rect = RectI16::new(modal.x + 16 + col * 184, modal.y + 60 + row * 56, 168, 44);
-        render_option_row(b, rect, label, ui.input_sources_popup.selected == *val);
+        render_option_row(
+            b,
+            rect,
+            label,
+            ui.input_sources_popup.selected == *val,
+            None,
+        );
     }
 }
 
@@ -187,7 +202,13 @@ fn render_midi_channels_popup(b: &mut PlanBuilder, ui: &UiState) {
         let col = (i % 5) as i16;
         let row = (i / 5) as i16;
         let rect = RectI16::new(modal.x + 16 + col * 84, modal.y + 66 + row * 42, 76, 40);
-        render_option_row(b, rect, label, ui.midi_channels_popup.in_channel == *val);
+        render_option_row(
+            b,
+            rect,
+            label,
+            ui.midi_channels_popup.in_channel == *val,
+            None,
+        );
     }
 
     // OUT row: 1..8
@@ -205,7 +226,13 @@ fn render_midi_channels_popup(b: &mut PlanBuilder, ui: &UiState) {
         let col = (i % 5) as i16;
         let row = (i / 5) as i16;
         let rect = RectI16::new(modal.x + 16 + col * 84, modal.y + 170 + row * 42, 76, 40);
-        render_option_row(b, rect, label, ui.midi_channels_popup.out_channel == *val);
+        render_option_row(
+            b,
+            rect,
+            label,
+            ui.midi_channels_popup.out_channel == *val,
+            None,
+        );
     }
 }
 
@@ -229,7 +256,16 @@ fn render_adsr_setting_popup(b: &mut PlanBuilder, ui: &UiState) {
     let attack_labels: [(u8, &str); 3] = [(0, "LIN"), (1, "LOG"), (2, "EXP")];
     for (i, (val, label)) in attack_labels.iter().enumerate() {
         let rect = RectI16::new(modal.x + 16 + (i as i16) * 104, modal.y + 70, 96, 40);
-        render_option_row(b, rect, label, ui.adsr_setting_popup.attack_curve == *val);
+        render_option_row(
+            b,
+            rect,
+            label,
+            ui.adsr_setting_popup.attack_curve == *val,
+            Some(UiMsg::AdjustTrackAdsr {
+                field: 6,
+                delta: f32::from(*val),
+            }),
+        );
     }
 
     b.styled_text(
@@ -242,7 +278,16 @@ fn render_adsr_setting_popup(b: &mut PlanBuilder, ui: &UiState) {
     let release_labels: [(u8, &str); 3] = [(0, "LIN"), (1, "LOG"), (2, "EXP")];
     for (i, (val, label)) in release_labels.iter().enumerate() {
         let rect = RectI16::new(modal.x + 16 + (i as i16) * 104, modal.y + 142, 96, 40);
-        render_option_row(b, rect, label, ui.adsr_setting_popup.release_curve == *val);
+        render_option_row(
+            b,
+            rect,
+            label,
+            ui.adsr_setting_popup.release_curve == *val,
+            Some(UiMsg::AdjustTrackAdsr {
+                field: 7,
+                delta: f32::from(*val),
+            }),
+        );
     }
 
     b.styled_text(
@@ -255,7 +300,16 @@ fn render_adsr_setting_popup(b: &mut PlanBuilder, ui: &UiState) {
     let retrigger_labels: [(bool, &str); 2] = [(true, "ON"), (false, "OFF")];
     for (i, (val, label)) in retrigger_labels.iter().enumerate() {
         let rect = RectI16::new(modal.x + 16 + (i as i16) * 104, modal.y + 214, 96, 40);
-        render_option_row(b, rect, label, ui.adsr_setting_popup.retrigger == *val);
+        render_option_row(
+            b,
+            rect,
+            label,
+            ui.adsr_setting_popup.retrigger == *val,
+            Some(UiMsg::AdjustTrackAdsr {
+                field: 8,
+                delta: if *val { 1.0 } else { 0.0 },
+            }),
+        );
     }
 }
 
@@ -279,7 +333,13 @@ fn render_lfo_setting_popup(b: &mut PlanBuilder, ui: &UiState) {
     let mode_labels: [(u8, &str); 3] = [(0, "FREE"), (1, "SYNC"), (2, "1-SHOT")];
     for (i, (val, label)) in mode_labels.iter().enumerate() {
         let rect = RectI16::new(modal.x + 16 + (i as i16) * 104, modal.y + 70, 96, 40);
-        render_option_row(b, rect, label, ui.lfo_setting_popup.trigger_mode == *val);
+        render_option_row(
+            b,
+            rect,
+            label,
+            ui.lfo_setting_popup.trigger_mode == *val,
+            Some(UiMsg::AdjustLfoRate(f32::from(*val))),
+        );
     }
 
     b.styled_text(
@@ -292,7 +352,13 @@ fn render_lfo_setting_popup(b: &mut PlanBuilder, ui: &UiState) {
     let on_labels: [(bool, &str); 2] = [(true, "ON"), (false, "OFF")];
     for (i, (val, label)) in on_labels.iter().enumerate() {
         let rect = RectI16::new(modal.x + 16 + (i as i16) * 104, modal.y + 142, 96, 40);
-        render_option_row(b, rect, label, ui.lfo_setting_popup.trigger_on == *val);
+        render_option_row(
+            b,
+            rect,
+            label,
+            ui.lfo_setting_popup.trigger_on == *val,
+            Some(UiMsg::AdjustLfoDepth(if *val { 1.0 } else { 0.0 })),
+        );
     }
 
     b.styled_text(
@@ -305,7 +371,13 @@ fn render_lfo_setting_popup(b: &mut PlanBuilder, ui: &UiState) {
     let rs_labels: [(bool, &str); 2] = [(true, "ON"), (false, "OFF")];
     for (i, (val, label)) in rs_labels.iter().enumerate() {
         let rect = RectI16::new(modal.x + 16 + (i as i16) * 104, modal.y + 214, 96, 40);
-        render_option_row(b, rect, label, ui.lfo_setting_popup.random_start == *val);
+        render_option_row(
+            b,
+            rect,
+            label,
+            ui.lfo_setting_popup.random_start == *val,
+            Some(UiMsg::AdjustLfoDepth(if *val { 3.0 } else { 2.0 })),
+        );
     }
 }
 
@@ -333,7 +405,13 @@ fn render_lfo_shape_popup(b: &mut PlanBuilder, ui: &UiState) {
         let col = (i % 4) as i16;
         let row = (i / 4) as i16;
         let rect = RectI16::new(modal.x + 16 + col * 112, modal.y + 60 + row * 60, 100, 48);
-        render_option_row(b, rect, label, ui.lfo_shape_popup.selected_shape == *val);
+        render_option_row(
+            b,
+            rect,
+            label,
+            ui.lfo_shape_popup.selected_shape == *val,
+            Some(UiMsg::AdjustLfoRate(f32::from(*val))),
+        );
     }
 }
 
@@ -554,5 +632,78 @@ mod tests {
         let mut b2 = PlanBuilder::new();
         render_extra_popups(&mut b2, &ui);
         assert!(b2.touch_targets.is_empty());
+    }
+
+    #[test]
+    fn adsr_and_lfo_popup_option_rows_apply_selection_and_stay_open() {
+        let mut model = sp16_model::AppModel::new();
+        let mut ui = UiState::new();
+
+        ui.open_adsr_setting_popup();
+        let mut adsr_b = PlanBuilder::new();
+        render_extra_popups(&mut adsr_b, &ui);
+        assert!(adsr_b
+            .hit_targets
+            .iter()
+            .any(|t| matches!(t.action, UiMsg::AdjustTrackAdsr { field: 6, .. })));
+        assert!(adsr_b
+            .hit_targets
+            .iter()
+            .any(|t| matches!(t.action, UiMsg::AdjustTrackAdsr { field: 7, .. })));
+        assert!(adsr_b
+            .hit_targets
+            .iter()
+            .any(|t| matches!(t.action, UiMsg::AdjustTrackAdsr { field: 8, .. })));
+        let _ = crate::msg::update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::AdjustTrackAdsr {
+                field: 7,
+                delta: 2.0,
+            },
+        );
+        let _ = crate::msg::update_ui(
+            &mut model,
+            &mut ui,
+            UiMsg::AdjustTrackAdsr {
+                field: 8,
+                delta: 1.0,
+            },
+        );
+        assert_eq!(ui.adsr_setting_popup.release_curve, 2);
+        assert!(ui.adsr_setting_popup.retrigger);
+        assert!(ui.adsr_setting_popup.open);
+
+        ui.close_adsr_setting_popup();
+        ui.open_lfo_setting_popup();
+        let mut lfo_b = PlanBuilder::new();
+        render_extra_popups(&mut lfo_b, &ui);
+        assert!(lfo_b
+            .hit_targets
+            .iter()
+            .any(|t| matches!(t.action, UiMsg::AdjustLfoRate(_))));
+        assert!(lfo_b
+            .hit_targets
+            .iter()
+            .any(|t| matches!(t.action, UiMsg::AdjustLfoDepth(_))));
+        let _ = crate::msg::update_ui(&mut model, &mut ui, UiMsg::AdjustLfoRate(1.0));
+        let _ = crate::msg::update_ui(&mut model, &mut ui, UiMsg::AdjustLfoDepth(3.0));
+        let _ = crate::msg::update_ui(&mut model, &mut ui, UiMsg::AdjustLfoDepth(0.0));
+        assert_eq!(ui.lfo_setting_popup.trigger_mode, 1);
+        assert!(ui.lfo_setting_popup.random_start);
+        assert!(!ui.lfo_setting_popup.trigger_on);
+        assert!(ui.lfo_setting_popup.open);
+
+        ui.close_lfo_setting_popup();
+        ui.open_lfo_shape_popup();
+        let mut shape_b = PlanBuilder::new();
+        render_extra_popups(&mut shape_b, &ui);
+        assert!(shape_b
+            .hit_targets
+            .iter()
+            .any(|t| matches!(t.action, UiMsg::AdjustLfoRate(_))));
+        let _ = crate::msg::update_ui(&mut model, &mut ui, UiMsg::AdjustLfoRate(5.0));
+        assert_eq!(ui.lfo_shape_popup.selected_shape, 5);
+        assert!(ui.lfo_shape_popup.open);
     }
 }

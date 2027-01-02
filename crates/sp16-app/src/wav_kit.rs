@@ -81,14 +81,10 @@ const WAV_FORMAT_PCM: u16 = 1;
 const WAV_FORMAT_IEEE_FLOAT: u16 = 3;
 const WAV_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
-/// Canonical candidate USB-A mount roots checked on Mainline Linux 6.12.
-pub const USB_STORAGE_CANDIDATE_ROOTS: &[&str] = &[
-    "/mnt/sp16",
-    "/mnt/emmc",
-    "/mnt/usb",
-    "/media/usb",
-    "/run/media",
-];
+/// Canonical candidate USB-A mount roots checked on Mainline Linux 6.12
+/// (never `/mnt/emmc`, which is internal eMMC and must not shadow `/mnt/usb`).
+pub const USB_STORAGE_CANDIDATE_ROOTS: &[&str] =
+    &["/mnt/sp16", "/mnt/usb", "/media/usb", "/run/media"];
 
 /// Errors returned by pure-Rust audio decoding and budgeted sample loading.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]

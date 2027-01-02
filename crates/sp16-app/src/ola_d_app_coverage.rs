@@ -1700,7 +1700,7 @@ fn ola_d_app_wav_kit_storage_roots_and_safe_join_coverage() {
     use crate::wav_kit::USB_STORAGE_CANDIDATE_ROOTS;
 
     assert!(USB_STORAGE_CANDIDATE_ROOTS.contains(&"/mnt/sp16"));
-    assert!(USB_STORAGE_CANDIDATE_ROOTS.contains(&"/mnt/emmc"));
+    assert!(!USB_STORAGE_CANDIDATE_ROOTS.contains(&"/mnt/emmc"));
     assert!(USB_STORAGE_CANDIDATE_ROOTS.contains(&"/mnt/usb"));
     assert!(USB_STORAGE_CANDIDATE_ROOTS.contains(&"/media/usb"));
     assert!(USB_STORAGE_CANDIDATE_ROOTS.contains(&"/run/media"));
@@ -1733,4 +1733,32 @@ fn ola_d_app_wav_kit_storage_roots_and_safe_join_coverage() {
     assert!(crate::wav_kit::safe_join_browser_path(&root, "a\\b").is_none());
     assert!(crate::wav_kit::safe_join_browser_path(&root, "a/./b").is_none());
     assert!(crate::wav_kit::safe_join_browser_path(&root, "a/../b").is_none());
+}
+
+#[test]
+fn inv23_preview_slot_256_is_dedicated_and_never_collides_with_rack16_track16_slot_255() {
+    use sp16_core::{RackId, TrackId, RACK_COUNT, TRACK_COUNT};
+
+    const PREVIEW_SLOT: u16 = 256;
+    assert_eq!(sp16_audio::MAX_SAMPLE_SLOTS, 257);
+    assert_eq!(PREVIEW_SLOT, 256);
+    assert_eq!(usize::from(PREVIEW_SLOT), sp16_audio::MAX_SAMPLE_SLOTS - 1);
+    assert_eq!(RACK_COUNT * TRACK_COUNT, 256);
+
+    let rack16 = RackId::from_const(15);
+    let track16 = TrackId::from_const(15);
+    let rack16_track16_slot = (rack16.index() * TRACK_COUNT + track16.index()) as u16;
+    assert_eq!(rack16_track16_slot, 255);
+    assert_ne!(rack16_track16_slot, PREVIEW_SLOT);
+    assert!(usize::from(rack16_track16_slot) < sp16_audio::MAX_SAMPLE_SLOTS);
+    assert!(usize::from(PREVIEW_SLOT) < sp16_audio::MAX_SAMPLE_SLOTS);
+
+    let mut bank = sp16_audio::SampleBank::new();
+    let track_sample = sp16_audio::SampleBuffer::from_mono(&[0.5; 4]);
+    let preview_sample = sp16_audio::SampleBuffer::from_mono(&[0.25; 2]);
+    assert!(bank.insert(rack16_track16_slot, track_sample));
+    assert!(bank.insert(PREVIEW_SLOT, preview_sample));
+    assert_eq!(bank.get(rack16_track16_slot).map(|s| s.len()), Some(4));
+    assert_eq!(bank.get(PREVIEW_SLOT).map(|s| s.len()), Some(2));
+    assert!(bank.get(257).is_none());
 }

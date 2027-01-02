@@ -23,8 +23,9 @@ pub const GLOBAL_VOICE_COUNT: usize = 64;
 /// Fixed pool of 16-sample anti-click dying tails for stolen voices (zero heap).
 pub const DYING_TAIL_COUNT: usize = 16;
 
-/// Maximum pre-loaded sample buffers addressable by `sample_slot`.
-pub const MAX_SAMPLE_SLOTS: usize = 256;
+/// Maximum pre-loaded sample buffers addressable by `sample_slot` (`0..=255` track slots
+/// plus dedicated `256` preview-audition slot so preview never collides with Rack 16 Track 16).
+pub const MAX_SAMPLE_SLOTS: usize = 257;
 
 /// Maximum valid per-rack choke group (`0` = disabled, `1..=8` = isolated per rack).
 pub const MAX_CHOKE_GROUP: u8 = 8;
@@ -301,7 +302,7 @@ impl SampleBuffer {
     }
 }
 
-/// Fixed 256-slot sample library read lock-free by `GlobalVoicePool`.
+/// Fixed 257-slot sample library read lock-free by `GlobalVoicePool`.
 #[derive(Clone, Debug)]
 pub struct SampleBank {
     slots: Box<[Option<SampleBuffer>]>,

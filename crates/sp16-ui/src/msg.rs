@@ -2661,6 +2661,21 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
                 2 => adsr.decay_ms = (adsr.decay_ms + delta).clamp(0.0, 10_000.0),
                 3 => adsr.sustain = (adsr.sustain + delta).clamp(0.0, 1.0),
                 4 => adsr.release_ms = (adsr.release_ms + delta).clamp(0.0, 10_000.0),
+                6 => {
+                    let curve = delta.round().clamp(0.0, 2.0) as u8;
+                    adsr.attack_curve = f32::from(curve) * 0.5;
+                    ui.adsr_setting_popup.attack_curve = curve;
+                }
+                7 => {
+                    let curve = delta.round().clamp(0.0, 2.0) as u8;
+                    adsr.release_curve = f32::from(curve) * 0.5;
+                    ui.adsr_setting_popup.release_curve = curve;
+                }
+                8 => {
+                    let retrigger = delta >= 0.5;
+                    adsr.retrigger = retrigger;
+                    ui.adsr_setting_popup.retrigger = retrigger;
+                }
                 _ => adsr.curve = (adsr.curve + delta).clamp(-1.0, 1.0),
             }
             model.dispatch(Command::SetTrackAdsr { rack, track, adsr });
@@ -2697,10 +2712,47 @@ fn apply_direct(model: &mut AppModel, ui: &mut UiState, msg: UiMsg) -> UiEffects
             let rack = model.focus().focused_rack;
             let track = model.focus().selected_track;
             let mut lfo = model.track(rack, track).lfo;
+            if ui.lfo_shape_popup.open {
+                let shape = delta.round().clamp(0.0, 7.0) as u8;
+                ui.lfo_shape_popup.selected_shape = shape;
+                lfo.shape = LfoShape::from_u8(shape);
+                model.dispatch(Command::SetTrackLfo { rack, track, lfo });
+                return effects;
+            }
+            if ui.lfo_setting_popup.open {
+                let mode = delta.round().clamp(0.0, 2.0) as u8;
+                ui.lfo_setting_popup.trigger_mode = mode;
+                lfo.mode = match mode {
+                    1 => LfoMode::Sync,
+                    2 => LfoMode::OneShot,
+                    _ => LfoMode::Free,
+                };
+                model.dispatch(Command::SetTrackLfo { rack, track, lfo });
+                return effects;
+            }
             lfo.rate_hz = (lfo.rate_hz + delta).clamp(0.05, 40.0);
             model.dispatch(Command::SetTrackLfo { rack, track, lfo });
         }
         UiMsg::AdjustLfoDepth(delta) => {
+            if ui.lfo_setting_popup.open {
+                let code = delta.round() as i32;
+                match code {
+                    0 | 1 => {
+                        let on = code == 1;
+                        ui.lfo_setting_popup.trigger_on = on;
+                        let rack = model.focus().focused_rack;
+                        let track = model.focus().selected_track;
+                        let mut lfo = model.track(rack, track).lfo;
+                        lfo.trigger_on = on;
+                        model.dispatch(Command::SetTrackLfo { rack, track, lfo });
+                    }
+                    2 | 3 => {
+                        ui.lfo_setting_popup.random_start = code == 3;
+                    }
+                    _ => {}
+                }
+                return effects;
+            }
             let rack = model.focus().focused_rack;
             let track = model.focus().selected_track;
             let mut lfo = model.track(rack, track).lfo;
