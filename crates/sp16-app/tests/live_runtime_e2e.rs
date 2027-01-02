@@ -743,8 +743,8 @@ fn wave2_dev_ctl_e2e_navigation_and_screenshot() -> Result<(), Box<dyn std::erro
 }
 
 #[test]
-fn wave2_dev_ctl_e2e_partial_ack_batch_and_screenshot_jail() -> Result<(), Box<dyn std::error::Error>>
-{
+fn wave2_dev_ctl_e2e_partial_ack_batch_and_screenshot_jail(
+) -> Result<(), Box<dyn std::error::Error>> {
     let temp = TempDirGuard::create("wave2_dev_ctl_batch")?;
     let data_dir = temp.path().join("data");
     fs::create_dir_all(&data_dir)?;
@@ -824,8 +824,7 @@ SCREENSHOT /tmp/x.jpg
         output.status
     );
     assert!(
-        stdout.contains("sp16live --headless-live-frames: PASS")
-            && stdout.contains("frames=8"),
+        stdout.contains("sp16live --headless-live-frames: PASS") && stdout.contains("frames=8"),
         "missing PASS/frames=8 banner\nstdout: {stdout}\nstderr: {stderr}"
     );
     assert!(
@@ -970,9 +969,7 @@ fn live_runtime_dev_ctl_missing_ack_dir_and_disabled_channel(
 
     let cmd_still_exists = cmd_path.exists();
     let ack_exists = missing_ack.exists();
-    let ack_parent_exists = missing_ack
-        .parent()
-        .is_some_and(|parent| parent.exists());
+    let ack_parent_exists = missing_ack.parent().is_some_and(|parent| parent.exists());
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(

@@ -2475,7 +2475,11 @@ fn dev_ctl_parser_exhaustive_matrix_and_executor_rejections() {
             ScreenId::TrackView,
             DevCtlCommand::Nav(ScreenId::TrackView),
         ),
-        ("MIXER", ScreenId::Mixer, DevCtlCommand::Nav(ScreenId::Mixer)),
+        (
+            "MIXER",
+            ScreenId::Mixer,
+            DevCtlCommand::Nav(ScreenId::Mixer),
+        ),
         (
             "FXBUSES",
             ScreenId::FxBuses,
@@ -2518,7 +2522,10 @@ fn dev_ctl_parser_exhaustive_matrix_and_executor_rejections() {
             parse_dev_ctl_screen(&token.to_ascii_lowercase()),
             Some(screen)
         );
-        assert_eq!(parse_dev_ctl_line(&format!("NAV {token}")), Some(expected.clone()));
+        assert_eq!(
+            parse_dev_ctl_line(&format!("NAV {token}")),
+            Some(expected.clone())
+        );
         assert_eq!(
             parse_dev_ctl_line(&format!("  nav {}  ", token.to_ascii_lowercase())),
             Some(expected)
@@ -2604,7 +2611,9 @@ fn dev_ctl_parser_exhaustive_matrix_and_executor_rejections() {
             Some(DevCtlCommand::Sel(delta))
         );
     }
-    for bad in ["SEL", "SEL 1 2", "SEL abc", "SEL 128", "SEL -129", "SEL 999"] {
+    for bad in [
+        "SEL", "SEL 1 2", "SEL abc", "SEL 128", "SEL -129", "SEL 999",
+    ] {
         assert_eq!(parse_dev_ctl_line(bad), None, "bad sel: {bad}");
     }
 
@@ -2727,7 +2736,10 @@ fn dev_ctl_parser_exhaustive_matrix_and_executor_rejections() {
         "/tmp/x.png.tmp",
         "/tmp/x\0.png",
     ] {
-        assert!(!is_dev_ctl_screenshot_path(bad_path), "bad path: {bad_path:?}");
+        assert!(
+            !is_dev_ctl_screenshot_path(bad_path),
+            "bad path: {bad_path:?}"
+        );
     }
     for bad in [
         "SCREENSHOT",
@@ -2804,8 +2816,7 @@ fn dev_ctl_parser_exhaustive_matrix_and_executor_rejections() {
     ];
     for line in valid_commands {
         let Some(command) = parse_dev_ctl_line(line) else {
-            assert!(false, "expected command to parse: {line}");
-            continue;
+            panic!("expected command to parse: {line}");
         };
         let mut model = AppModel::new();
         let mut ui = UiState::new();
@@ -2866,15 +2877,7 @@ fn dev_ctl_ack_and_atomic_png_write_error_paths() {
 
     // Missing ack parent directory fails cleanly without creating a file.
     let missing = dir.join("missing").join("ack.txt");
-    assert!(write_dev_ctl_ack(
-        &missing.to_string_lossy(),
-        0,
-        0,
-        0,
-        ScreenId::Home,
-        1
-    )
-    .is_err());
+    assert!(write_dev_ctl_ack(&missing.to_string_lossy(), 0, 0, 0, ScreenId::Home, 1).is_err());
 
     // Atomic PNG writer: stale temp cleanup, overwrite, symlink/temp/commit failures.
     let pid = std::process::id();
@@ -2901,7 +2904,13 @@ fn dev_ctl_ack_and_atomic_png_write_error_paths() {
     );
 
     // Rejected paths fail before opening any temp file.
-    for bad in ["", "/etc/x.png", "/tmp/../x.png", "/tmp/sub/x.png", "/tmp/x.jpg"] {
+    for bad in [
+        "",
+        "/etc/x.png",
+        "/tmp/../x.png",
+        "/tmp/sub/x.png",
+        "/tmp/x.jpg",
+    ] {
         assert!(write_dev_ctl_png_atomic(bad, b"data").is_err());
     }
 
@@ -3296,7 +3305,10 @@ fn misc_helpers_config_parsing_and_error_recovery() {
     let forbidden = hal_statvfs_hook(Path::new("/dev/mtd0"));
     assert!(matches!(forbidden, Err(BundleError::ForbiddenPath)));
     let unsupported = hal_statvfs_hook(Path::new(""));
-    assert!(matches!(unsupported, Err(BundleError::Io(ErrorKind::Unsupported))));
+    assert!(matches!(
+        unsupported,
+        Err(BundleError::Io(ErrorKind::Unsupported))
+    ));
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -3348,12 +3360,27 @@ fn misc_helpers_config_parsing_and_error_recovery() {
     let outside = root_base.join("outside");
     assert!(std::fs::create_dir_all(&sub).is_ok());
     assert!(std::fs::create_dir_all(&outside).is_ok());
-    assert!(project_parent_within_root(&root.join("child.sixteen"), &root));
+    assert!(project_parent_within_root(
+        &root.join("child.sixteen"),
+        &root
+    ));
     assert!(project_parent_within_root(&sub.join("new.sixteen"), &root));
-    assert!(!project_parent_within_root(&outside.join("x.sixteen"), &root));
-    assert!(!project_parent_within_root(&root.join("missing").join("x"), &root));
-    assert!(!project_parent_within_root(&root.join("child"), &root_base.join("absent")));
-    assert!(!project_parent_within_root(Path::new("relative.sixteen"), &root));
+    assert!(!project_parent_within_root(
+        &outside.join("x.sixteen"),
+        &root
+    ));
+    assert!(!project_parent_within_root(
+        &root.join("missing").join("x"),
+        &root
+    ));
+    assert!(!project_parent_within_root(
+        &root.join("child"),
+        &root_base.join("absent")
+    ));
+    assert!(!project_parent_within_root(
+        Path::new("relative.sixteen"),
+        &root
+    ));
     assert!(!project_parent_within_root(Path::new("/"), &root));
     let _ = std::fs::remove_dir_all(&root_base);
 
@@ -3370,13 +3397,13 @@ fn misc_helpers_config_parsing_and_error_recovery() {
         "gone"
     )));
     for code in [19, 5, 108] {
-        assert!(rawmidi_disconnect_error(&std::io::Error::from_raw_os_error(
-            code
-        )));
+        assert!(rawmidi_disconnect_error(
+            &std::io::Error::from_raw_os_error(code)
+        ));
     }
-    assert!(!rawmidi_disconnect_error(&std::io::Error::from_raw_os_error(
-        11
-    )));
+    assert!(!rawmidi_disconnect_error(
+        &std::io::Error::from_raw_os_error(11)
+    ));
     assert!(!rawmidi_disconnect_error(&std::io::Error::new(
         ErrorKind::WouldBlock,
         "again"
@@ -3514,8 +3541,7 @@ fn misc_helpers_config_parsing_and_error_recovery() {
     let lamp = Mutex::new(LampFrame::new());
     assert_shutdown_hard_mute(&lamp);
     let Ok(guard) = lamp.lock() else {
-        assert!(false, "lamp mutex poisoned");
-        return;
+        panic!("lamp mutex poisoned");
     };
     assert!(guard.hard_mute);
 }
@@ -3737,8 +3763,7 @@ fn panel_config_cues_gesture_pad_and_midi_dispatch_branches() {
     rx[0x28..=0x29].copy_from_slice(&0xFFFFu16.to_be_bytes());
     rx[0x2A..=0x2B].copy_from_slice(&0xFFFFu16.to_be_bytes());
     let Some(pots) = parse_panel_rx_pots(&rx) else {
-        assert!(false, "expected pot readings");
-        return;
+        panic!("expected pot readings");
     };
     assert_eq!(pots.dsf_drive_raw, 0);
     assert_eq!(pots.main_volume_raw, 1023);
@@ -3867,7 +3892,14 @@ fn panel_config_cues_gesture_pad_and_midi_dispatch_branches() {
     for (rack_layer, silent, event) in [
         (true, false, PadEvent::NoteOff { pad: 1 }),
         (false, true, PadEvent::NoteOff { pad: 1 }),
-        (false, false, PadEvent::NoteOn { pad: 1, velocity: 90 }),
+        (
+            false,
+            false,
+            PadEvent::NoteOn {
+                pad: 1,
+                velocity: 90,
+            },
+        ),
     ] {
         dispatch_pad_aftertouch_or_noteoff(
             event,
@@ -3983,7 +4015,11 @@ fn panel_config_cues_gesture_pad_and_midi_dispatch_branches() {
     assert!(cmd_ring.try_pop().is_none());
     // Default generic profile maps CC 1/2 to macro1/macro2.
     route_incoming_midi_with_profile_and_transport(
-        MidiMessage::ControlChange { ch: 0, cc: 1, val: 127 },
+        MidiMessage::ControlChange {
+            ch: 0,
+            cc: 1,
+            val: 127,
+        },
         sel,
         true,
         true,
@@ -4000,7 +4036,11 @@ fn panel_config_cues_gesture_pad_and_midi_dispatch_branches() {
             if (inputs.macro1 - 1.0).abs() < 1e-6
     ));
     route_incoming_midi_with_profile_and_transport(
-        MidiMessage::ControlChange { ch: 0, cc: 2, val: 64 },
+        MidiMessage::ControlChange {
+            ch: 0,
+            cc: 2,
+            val: 64,
+        },
         sel,
         true,
         true,
@@ -4018,7 +4058,11 @@ fn panel_config_cues_gesture_pad_and_midi_dispatch_branches() {
     ));
     // Unknown CC on default profile emits nothing.
     route_incoming_midi_with_profile_and_transport(
-        MidiMessage::ControlChange { ch: 0, cc: 55, val: 64 },
+        MidiMessage::ControlChange {
+            ch: 0,
+            cc: 55,
+            val: 64,
+        },
         sel,
         true,
         true,
@@ -4032,7 +4076,11 @@ fn panel_config_cues_gesture_pad_and_midi_dispatch_branches() {
     assert!(cmd_ring.try_pop().is_none());
     // CC 91 / 93 update paired rack sends.
     route_incoming_midi_with_profile_and_transport(
-        MidiMessage::ControlChange { ch: 0, cc: 91, val: 64 },
+        MidiMessage::ControlChange {
+            ch: 0,
+            cc: 91,
+            val: 64,
+        },
         sel,
         true,
         true,
@@ -4049,7 +4097,11 @@ fn panel_config_cues_gesture_pad_and_midi_dispatch_branches() {
             if (send_a - (64.0 / 127.0)).abs() < 1e-4 && send_b == 0.0
     ));
     route_incoming_midi_with_profile_and_transport(
-        MidiMessage::ControlChange { ch: 0, cc: 93, val: 127 },
+        MidiMessage::ControlChange {
+            ch: 0,
+            cc: 93,
+            val: 127,
+        },
         sel,
         true,
         true,
@@ -4189,7 +4241,9 @@ fn wave_edit_validation_silence_and_audio_control_retirement_branches() {
     .is_err());
 
     let tmp_dir_bundle = base.join("tmp_dir_bundle");
-    assert!(std::fs::create_dir_all(tmp_dir_bundle.join("samples").join("track-0-0.wav.tmp")).is_ok());
+    assert!(
+        std::fs::create_dir_all(tmp_dir_bundle.join("samples").join("track-0-0.wav.tmp")).is_ok()
+    );
     assert!(apply_destructive_wave_edit_to_track(
         &mut model,
         rack,
@@ -4220,7 +4274,10 @@ fn wave_edit_validation_silence_and_audio_control_retirement_branches() {
             &sym_tmp_bundle
         )
         .is_err());
-        assert_eq!(std::fs::read(&sentinel).unwrap_or_default(), b"keep".to_vec());
+        assert_eq!(
+            std::fs::read(&sentinel).unwrap_or_default(),
+            b"keep".to_vec()
+        );
     }
 
     // Stale regular temp cleaned + Silence zeroes output; Trim end<=start is a no-op.
@@ -4288,7 +4345,9 @@ fn wave_edit_validation_silence_and_audio_control_retirement_branches() {
     assert!(engine.samples.get(5).is_some());
     assert_eq!(engine.samples.total_resident_bytes(), sample_a_bytes);
     assert_eq!(
-        engine.track_config(RackId::ZERO, TrackId::from_const(2)).sample_slot,
+        engine
+            .track_config(RackId::ZERO, TrackId::from_const(2))
+            .sample_slot,
         Some(5)
     );
     assert_eq!(chan.drain_retired(), 0);
@@ -4353,13 +4412,7 @@ fn wave_edit_validation_silence_and_audio_control_retirement_branches() {
 
     // Arranger sync retires its owned section list.
     chan.push(AudioControlMsg::SyncArrangerSections {
-        sections: vec![ArrangerRtSection::with_config(
-            4,
-            1,
-            0xFFFF,
-            [0; 16],
-            None,
-        )],
+        sections: vec![ArrangerRtSection::with_config(4, 1, 0xFFFF, [0; 16], None)],
     });
     chan.drain_into(&mut engine);
     assert_eq!(chan.drain_retired(), 1);
