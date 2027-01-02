@@ -544,6 +544,7 @@ mod tests {
 
     #[test]
     fn muted_rack_zero_cost_gate_skips_dsp_and_reengages_phase_locked() {
+        const TEST_BLOCK_US: f32 = 300.0;
         let mut engine = AudioEngine::new();
         let r0 = RackId::from_const(0);
         let r1 = RackId::from_const(1);
@@ -559,11 +560,14 @@ mod tests {
         for r in [r0, r1] {
             engine.set_pattern_data(r, t0, sp16_seq::PatternData::new());
             for step in [0u8, 4, 8, 12] {
+                let mut step_ev = sp16_seq::StepEvent::trigger(100);
+                step_ev.gate_ticks = 0;
                 assert!(engine
-                    .push_command(RtCommand::ToggleStep {
+                    .push_command(RtCommand::SetStepEvent {
                         rack: r,
                         track: t0,
                         step: StepIdx::from_const(step),
+                        event: step_ev,
                     })
                     .is_ok());
             }
@@ -582,7 +586,7 @@ mod tests {
 
         // Run 10 blocks so racks 2..16 settle into MutedZeroCost (4 silent blocks).
         for _ in 0..10 {
-            let out = engine.process_block();
+            let out = engine.process_block_with_elapsed_us(TEST_BLOCK_US);
             assert_output_clean(out);
         }
         assert_eq!(engine.active_racks_mask(), 0b0000_0000_0000_0011);
@@ -595,14 +599,14 @@ mod tests {
             })
             .is_ok());
         for _ in 0..16 {
-            let _ = engine.process_block();
+            let _ = engine.process_block_with_elapsed_us(TEST_BLOCK_US);
         }
         assert_eq!(engine.active_racks_mask(), 0b0000_0000_0000_0001);
 
         // Over 100 blocks with ONLY Rack 0 active, racks_processed_blocks MUST increment by EXACTLY 100!
         let before_racks = engine.racks_processed_blocks();
         for _ in 0..100 {
-            let out = engine.process_block();
+            let out = engine.process_block_with_elapsed_us(TEST_BLOCK_US);
             assert_output_clean(out);
         }
         assert_eq!(engine.racks_processed_blocks() - before_racks, 100);
@@ -628,12 +632,12 @@ mod tests {
                 muted: false,
             })
             .is_ok());
-        let _ = engine.process_block();
+        let _ = engine.process_block_with_elapsed_us(TEST_BLOCK_US);
         assert_eq!(engine.active_racks_mask(), 0b0000_0000_0000_0011);
 
         let mut r1_peak_seen = 0.0f32;
         for _ in 0..500 {
-            let _ = engine.process_block();
+            let _ = engine.process_block_with_elapsed_us(TEST_BLOCK_US);
             r1_peak_seen = r1_peak_seen.max(engine.last_telemetry().rack_vu[1].max_peak());
         }
         assert!(r1_peak_seen > 0.05, "unmuted R1 produced no audio");
