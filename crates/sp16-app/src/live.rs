@@ -14380,6 +14380,7 @@ mod pr33_regression_tests {
             Ok(bytes) => bytes,
             Err(_) => Vec::new(),
         };
+        const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
         assert!(png.starts_with(&PNG_SIGNATURE));
         assert!(is_dev_ctl_screenshot_path(&unique));
         let wrote = write_dev_ctl_png_atomic(&unique, &png);
